@@ -25732,9 +25732,11 @@ function interceptForwardPayload(queue, record, { text, bytes, edited }) {
     return { response: parseEditableRawResponse(text, held, record.method, { bytes }), edited };
   }
   const request = parseEditableRawRequest(text, held, true, { bytes });
-  // It goes on through an HTTP client, which puts right what Replay sends as written.
-  validateRawHttpBodyFraming(request.headers, editableRequestBodyLength(request.body, request.body_encoding));
-  if (record.is_websocket && request.body) throw new Error("WebSocket upgrade requests must not include a request body.");
+  // An upgrade goes on through an HTTP client. Any other edit goes out as written.
+  if (record.is_websocket) {
+    validateRawHttpBodyFraming(request.headers, editableRequestBodyLength(request.body, request.body_encoding));
+    if (request.body) throw new Error("WebSocket upgrade requests must not include a request body.");
+  }
   return { request, edited };
 }
 

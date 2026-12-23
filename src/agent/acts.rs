@@ -27,7 +27,7 @@ use crate::{
         url_as_written, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
         RequestTargetOverride,
     },
-    proxy::goes_to,
+    proxy::{check_agent_ask, goes_to},
     recon::StartRecon,
     runtime::RuntimeSettingsSnapshot,
     sequence::{SequenceDefinition, SequenceStep},
@@ -1167,6 +1167,7 @@ async fn held(session: &SessionContext, response: bool, id: &str) -> Result<Stri
 }
 
 async fn of_a_held(
+    state: &AppState,
     session: &SessionContext,
     response: bool,
     rest: &[&str],
@@ -1219,6 +1220,9 @@ async fn of_a_held(
                 if let Some(held) = &now {
                     keep_held_destination(&held.request, &mut request);
                 }
+                check_agent_ask(state, session, &request, None)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let now = now.map_or(Vec::new(), |held| held.request.headers);
                 let detail = format!(
                     "{}\n{}\n{}",
@@ -1617,9 +1621,9 @@ pub async fn read_act(
                 .on("intercept")
                 .again("Intercept")
         }
-        ("POST", ["intercepts", rest @ ..]) => of_a_held(session, false, rest, body).await?,
+        ("POST", ["intercepts", rest @ ..]) => of_a_held(state, session, false, rest, body).await?,
         ("POST", ["response-intercepts", rest @ ..]) => {
-            of_a_held(session, true, rest, body).await?
+            of_a_held(state, session, true, rest, body).await?
         }
 
         ("POST", ["fuzzer", "attacks"]) => attack(body)?,

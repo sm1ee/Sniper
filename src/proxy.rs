@@ -833,9 +833,7 @@ pub async fn try_send_replay_request_for_session(
         // Scope and the person let through what the agent asked for: a rule may
         // change what is sent, never where it goes.
         if destination(&request) != asked {
-            return Err(ReplaySendError::without_record(anyhow!(
-                "A Match & Replace rule would send this somewhere else, so nothing is sent."
-            )));
+            return Err(ReplaySendError::without_record(anyhow!(MOVED_BY_A_RULE)));
         }
         let going = (&request, target.as_ref());
         check_agent_target(&state, &session, true, going, &request)
@@ -977,9 +975,7 @@ pub async fn try_send_replay_request_for_session(
         return Err(ReplaySendError::with_record(message, record));
     }
 
-    let target = target_for_the_log(&record.path);
-    let url = crate::model::url_as_written(&record.host, &target);
-    let sent = format!("{} {url}", record.method);
+    let sent = request_for_the_log(&record.method, &record.host, &record.path);
     let line = match sent_from {
         SentFrom::Replay | SentFrom::Sequence { .. } => Some(("replay", sent)),
         SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
@@ -1102,12 +1098,14 @@ fn build_client(
         None,
         RelayedOver::Http1,
         false,
+        None,
     )
 }
 
 /// `build_client`, with every connection made to `dialed` where one is given,
 /// in another version of HTTP, and shared with no other client connection where
-/// it is to be its `own`.
+/// it is to be its `own`. One that carries a request `as_written` is for that
+/// request alone.
 fn build_client_to(
     session: Uuid,
     upstream_insecure: bool,
@@ -1115,6 +1113,7 @@ fn build_client_to(
     dialed: Option<&str>,
     over: RelayedOver,
     own: bool,
+    as_written: Option<&AsWritten>,
 ) -> Result<ProxyClient> {
     let connection = CLIENT_CONNECTION.try_with(Arc::clone).ok();
     let clients = match connection.as_ref().filter(|_| own) {
@@ -1127,12 +1126,12 @@ fn build_client_to(
     let mut key = ProxyClientCacheKey::from_config(session, upstream_insecure, proxy);
     key.dialed = dialed.map(str::to_string);
     key.over = over;
-    if let Some(client) = clients
+    let kept = clients
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(&key)
-        .cloned()
-    {
+        .cloned();
+    if let Some(client) = kept.filter(|_| as_written.is_none()) {
         return Ok(client);
     }
     let mut builder = client_builder(upstream_insecure, proxy)?
@@ -1149,9 +1148,15 @@ fn build_client_to(
             .no_proxy()
             .dns_resolver(Arc::new(LeadsTo(dialed.clone())));
     }
+    if let Some(as_written) = as_written {
+        builder = as_written.on(builder);
+    }
     let client = builder
         .build()
         .context("failed to build upstream HTTP client")?;
+    if as_written.is_some() {
+        return Ok(client);
+    }
     let mut cache = clients.lock().unwrap_or_else(|error| error.into_inner());
     if cache.len() >= MAX_CACHED_PROXY_CLIENTS {
         cache.clear();
@@ -1265,8 +1270,12 @@ fn forward_route(
     request: &EditableRequest,
     asked: Option<&AskedName>,
     client_version: Version,
+    as_written: Option<&AsWritten>,
 ) -> Result<ForwardRoute> {
-    let over = RelayedOver::for_client(client_version, request, proxy);
+    let over = match as_written {
+        Some(_) if as_written::is_for_http1(request) => RelayedOver::Http1,
+        _ => RelayedOver::for_client(client_version, request, proxy),
+    };
     // A server takes so many calls at once on an HTTP/2 connection, and the next
     // one waits. A client is to wait for its own calls alone.
     let own = over != RelayedOver::Http1 || needs_its_own_connection(session, request);
@@ -1286,6 +1295,7 @@ fn forward_route(
                     Some(&target.host),
                     over,
                     own,
+                    as_written,
                 )?,
                 named: Some(format!("{name}:{port}")),
                 peer: crate::upstream_proxy::UpstreamProxy::default().route_snapshot(),
@@ -1293,7 +1303,15 @@ fn forward_route(
         }
     }
     Ok(ForwardRoute {
-        client: build_client_to(session, upstream_insecure, proxy, None, over, own)?,
+        client: build_client_to(
+            session,
+            upstream_insecure,
+            proxy,
+            None,
+            over,
+            own,
+            as_written,
+        )?,
         named: None,
         peer: proxy.route_snapshot(),
     })
@@ -1480,6 +1498,9 @@ pub(crate) async fn send_template_scan_request(
     }
 }
 
+const MOVED_BY_A_RULE: &str =
+    "A Match & Replace rule would send this somewhere else, so nothing is sent.";
+
 /// Where a request goes: the scheme, the host, and each host it names.
 pub(crate) fn destination(request: &EditableRequest) -> Vec<String> {
     [&*request.scheme, &*request.host]
@@ -1633,6 +1654,65 @@ pub(crate) async fn check_agent_ask(
     }
     let proxy = session.runtime.upstream_proxy().await;
     check_read_one_way(&proxy, &request, target, true, false).await
+}
+
+/// Whether an edited held request may go out as it is written, with the length
+/// of its body said where that is left to Sniper.
+pub(crate) async fn check_edit(
+    state: &AppState,
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    request: &mut EditableRequest,
+    by_agent: bool,
+) -> Result<()> {
+    if state.ui_settings.snapshot().await.auto_content_length {
+        as_written::say_length_of_body(request);
+    }
+    check_read_one_way(proxy, request, None, by_agent, true).await
+}
+
+/// The bytes of an edited held request, as from Replay. `None` where the relay
+/// still writes it: HTTP/2 without TLS has bytes of its own, and a connection
+/// that is signed in, as NTLM does, is the one that the client's other requests
+/// use. `agent_asked` is where the agent's edit went before the rules.
+async fn edit_as_written(
+    state: &AppState,
+    session: &SessionContext,
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    request: &mut EditableRequest,
+    client_version: Version,
+    agent_asked: Option<Vec<String>>,
+    notes: &mut Vec<String>,
+) -> Result<Option<AsWritten>> {
+    let by_agent = agent_asked.is_some();
+    if let Some(asked) = agent_asked {
+        if destination(request) != asked {
+            bail!(MOVED_BY_A_RULE);
+        }
+        // What it says was checked while it was held. A sign-in that the client
+        // itself sends there is in no row before this request has one.
+        let address = EditableRequest {
+            path: "/".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+            ..request.clone()
+        };
+        check_agent_target(state, session, true, (&*request, None), &address).await?;
+    }
+    check_edit(state, proxy, request, by_agent).await?;
+    if needs_its_own_connection(session.id(), request)
+        || RelayedOver::for_client(client_version, request, proxy) == RelayedOver::Http2
+    {
+        *request = crate::api::canonicalize_intercept_forward_request(request.clone())
+            .map_err(|why| anyhow!("This request cannot go out as it is written: {why}"))?;
+        return Ok(None);
+    }
+    notes.extend(as_written::wrong_length_note(request));
+    let chain = chain_reads_request(proxy, request, None)?;
+    Ok(Some(AsWritten::new(
+        request,
+        Version::HTTP_11,
+        chain.then_some(proxy),
+    )))
 }
 
 /// What a request that a page or a template chose never goes to: Sniper's own
@@ -1922,6 +2002,12 @@ fn client_certificate_hint(error: &reqwest::Error) -> &'static str {
         };
     }
     ""
+}
+
+/// A request as a line of the event log names it.
+pub(crate) fn request_for_the_log(method: &str, host: &str, target: &str) -> String {
+    let url = crate::model::url_as_written(host, &target_for_the_log(target));
+    format!("{method} {url}")
 }
 
 /// A target as the event log may have it: without its query, and without the
@@ -5581,6 +5667,7 @@ async fn forward_http_request(
         Some(_) => Ok(InterceptResolution::Forward {
             request: editable_request,
             edited: false,
+            by_agent: false,
         }),
         None => {
             maybe_intercept_request(
@@ -5590,14 +5677,18 @@ async fn forward_http_request(
                 editable_request,
                 false,
                 (started_at, started),
-                Some(request_http_version),
+                Some(&parts),
             )
             .await
         }
     };
-    let (intercepted_request, intercept_edited) = match resolution {
+    let (intercepted_request, intercept_edited, by_agent) = match resolution {
         Err(_) => return cancelled_intercept_response(parts.method.as_str()),
-        Ok(InterceptResolution::Forward { request, edited }) => (request, edited),
+        Ok(InterceptResolution::Forward {
+            request,
+            edited,
+            by_agent,
+        }) => (request, edited, by_agent),
         Ok(InterceptResolution::Drop(request)) => {
             let dropped = build_dropped_transaction(
                 state.as_ref(),
@@ -5611,9 +5702,13 @@ async fn forward_http_request(
             return dropped.response;
         }
     };
-    let intercept_original = intercept_edited
+    let agent_asked = by_agent.then(|| destination(&intercepted_request));
+    let mut intercept_original = intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
-    let (forwarded_request, notes, match_replace_original, request_color) = match &live {
+    if let Some(original) = &mut intercept_original {
+        name_headers_as_the_client(&mut original.message.headers, &parts).await;
+    }
+    let (mut forwarded_request, mut notes, match_replace_original, request_color) = match &live {
         // A rule replaces in a whole one.
         Some(live) if live.over_limit => {
             let note = format!(
@@ -5657,6 +5752,7 @@ async fn forward_http_request(
             &session,
             peer_addr.ip(),
             &forwarded_request,
+            intercept_edited,
             request_http_version,
             started_at,
             started,
@@ -5684,6 +5780,38 @@ async fn forward_http_request(
 
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
+    let mut as_written = None;
+    if intercept_edited && !special_host::is_special_host(&forwarded_request.host) {
+        let written = edit_as_written(
+            &state,
+            &session,
+            &upstream_proxy,
+            &mut forwarded_request,
+            request_http_version,
+            agent_asked,
+            &mut notes,
+        );
+        as_written = match written.await {
+            Ok(written) => written,
+            // A rule changed it since it was let go, or the relay writes it.
+            Err(why) => {
+                return record_http_rejection(
+                    &state,
+                    &session,
+                    RejectedRequestIdentity::of_editable(&forwarded_request),
+                    &header_map_from_records(&forwarded_request.headers),
+                    &forwarded_request.body_bytes(),
+                    Some(request_http_version),
+                    started_at,
+                    started,
+                    StatusCode::BAD_REQUEST,
+                    why.to_string(),
+                    "edited request",
+                )
+                .await
+            }
+        };
+    }
     let route = forward_route(
         session.id(),
         upstream_insecure,
@@ -5691,6 +5819,7 @@ async fn forward_http_request(
         &forwarded_request,
         asked.as_ref(),
         request_http_version,
+        as_written.as_ref(),
     );
     let ForwardRoute {
         client,
@@ -5727,6 +5856,7 @@ async fn forward_http_request(
             raw_request_headers,
             Some(parts.extensions),
             live,
+            as_written,
         )
         .await;
     }
@@ -5880,12 +6010,14 @@ async fn forward_websocket_request(
         editable_request,
         true,
         (started_at, started),
-        Some(request_http_version),
+        Some(&parts),
     )
     .await
     {
         Err(_) => return cancelled_intercept_response(parts.method.as_str()),
-        Ok(InterceptResolution::Forward { request, edited }) => (request, edited),
+        Ok(InterceptResolution::Forward {
+            request, edited, ..
+        }) => (request, edited),
         Ok(InterceptResolution::Drop(request)) => {
             let dropped = build_dropped_transaction(
                 state.as_ref(),
@@ -5922,6 +6054,7 @@ async fn forward_websocket_request(
             &session,
             peer_addr.ip(),
             &forwarded_request,
+            false,
             request_http_version,
             started_at,
             started,
@@ -5956,6 +6089,7 @@ async fn forward_websocket_request(
             &forwarded_request,
             asked.as_ref(),
             request_http_version,
+            None,
         );
         let ForwardRoute { client, named, .. } = match route {
             Ok(route) => route,
@@ -6372,12 +6506,13 @@ async fn maybe_intercept_request(
     request: EditableRequest,
     is_websocket: bool,
     (started_at, started): (chrono::DateTime<Utc>, Instant),
-    request_version: Option<Version>,
+    client: Option<&Parts>,
 ) -> std::result::Result<InterceptResolution, futures_util::future::Aborted> {
     if !holds_request(&session, &request).await {
         return Ok(InterceptResolution::Forward {
             request,
             edited: false,
+            by_agent: false,
         });
     }
 
@@ -6417,19 +6552,23 @@ async fn maybe_intercept_request(
             live: None,
             notes: Vec::new(),
             original_request: None,
-            request_version,
+            request_version: client.map(|client| client.version),
             color: None,
         }),
         is_proxied: true,
         note: HELD_REQUEST_CUT_NOTE,
     };
+    let mut shown = with_decoded_body(&request).unwrap_or_else(|| request.clone());
+    if let Some(client) = client {
+        name_headers_as_the_client(&mut shown.headers, client).await;
+    }
     let resolution = run_abortable_intercept_wait(
         session.id(),
         session.intercepts.enqueue(InterceptRecord {
             id,
             started_at: Utc::now(),
             peer_addr: peer_addr.to_string(),
-            request: with_decoded_body(&request).unwrap_or_else(|| request.clone()),
+            request: shown,
             is_websocket,
         }),
     )
@@ -6439,6 +6578,7 @@ async fn maybe_intercept_request(
         InterceptResolution::Forward { edited: false, .. } => InterceptResolution::Forward {
             request,
             edited: false,
+            by_agent: false,
         },
         InterceptResolution::Drop(_) => InterceptResolution::Drop(request),
         edited => edited,
@@ -7210,16 +7350,22 @@ async fn execute_streaming_http_exchange(
     raw_request_headers: Option<HeaderMap>,
     came_with: Option<http::Extensions>,
     live: Option<LiveBody>,
+    as_written: Option<AsWritten>,
 ) -> Response<Body> {
     let request_headers =
         raw_request_headers.unwrap_or_else(|| header_map_from_records(&request.headers));
     let request_body = request.body_bytes();
-    let request_capture = MessageRecord::from_headers_and_body(
+    let mut request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
         request_body.as_ref(),
         state.config.body_preview_bytes,
     );
-    let path = normalize_request_path(&request.path);
+    let mut path = normalize_request_path(&request.path);
+    let mut over_http2 = Vec::new();
+    if as_written.is_some() {
+        over_http2 = std::mem::replace(&mut request_capture.headers, request.headers.clone());
+        path.clone_from(&request.path);
+    }
     let method = match Method::from_bytes(request.method.as_bytes()) {
         Ok(method) => method,
         Err(error) => {
@@ -7255,7 +7401,8 @@ async fn execute_streaming_http_exchange(
         }
     };
 
-    let absolute_uri = match build_uri_from_request(&request, outbound_uri_authority) {
+    let absolute_uri = match url_to_send_to(&request, outbound_uri_authority, as_written.is_some())
+    {
         Ok(uri) => uri,
         Err(error) => {
             let message = error.to_string();
@@ -7296,7 +7443,7 @@ async fn execute_streaming_http_exchange(
 
     // The streamed path carries proxied requests only, and chunks that pass as
     // they come stay chunks.
-    if live.is_none() {
+    if live.is_none() && as_written.is_none() {
         note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
     }
     let over_h2 = request_http_version == Some(Version::HTTP_2);
@@ -7305,6 +7452,10 @@ async fn execute_streaming_http_exchange(
             .filter(|host| !(over_h2 && names_host_of(host, &absolute_uri)));
     let mut outbound_headers =
         outbound_request_headers(&request_headers, &request_body, host_override, false);
+    let mut left_out = Vec::new();
+    if as_written.is_some() {
+        note_left_out_over_http2(&mut left_out, &request_headers, &outbound_headers);
+    }
     // hyper sends a GET without a body whose size it does not know, unless told.
     // It needs no word for a POST, as each gRPC call is, and HTTP/2 has none.
     let sizeless = |live: &LiveBody| hyper::body::Body::size_hint(&live.body).exact().is_none();
@@ -7376,6 +7527,7 @@ async fn execute_streaming_http_exchange(
     }
     // A body that passed as it came cannot be sent again.
     let sent_again = heard.is_none()
+        && as_written.is_none()
         && send_result
             .as_ref()
             .is_err_and(|error| met_a_closing_connection(error, &method, &request_body));
@@ -7392,9 +7544,12 @@ async fn execute_streaming_http_exchange(
         {
             let upstream_insecure = session.runtime.upstream_insecure().await;
             let upstream_proxy = session.runtime.upstream_proxy().await;
-            if let Some(legacy_client) =
-                build_legacy_tls_client(upstream_insecure, &upstream_proxy, None, None)
-            {
+            if let Some(legacy_client) = build_legacy_tls_client(
+                upstream_insecure,
+                &upstream_proxy,
+                None,
+                as_written.as_ref(),
+            ) {
                 peer_capture.use_attempt(upstream_proxy.route_snapshot());
                 let retried = build_outbound(&legacy_client).send().await;
                 over_legacy_tls = retried.is_ok();
@@ -7422,7 +7577,7 @@ async fn execute_streaming_http_exchange(
         None => (None, Bytes::new()),
     };
     let UnansweredRequest {
-        request: request_capture,
+        request: mut request_capture,
         mut notes,
         original_request: original_request_capture,
         live: live_request,
@@ -7430,6 +7585,20 @@ async fn execute_streaming_http_exchange(
     } = unanswered
         .answered()
         .with_heard(state.config.body_preview_bytes);
+    if let Some(as_written) = &as_written {
+        match &send_result {
+            // The server chose HTTP/2, which has names in lower case only.
+            Ok(response) if response.version() == Version::HTTP_2 => {
+                request_capture.headers = over_http2;
+                notes.extend(left_out);
+            }
+            Ok(_) => {}
+            Err(_) => {
+                let began = as_written.answer_began();
+                notes.extend(began.map(|line| format!("The answer began with {line:?}.")));
+            }
+        }
+    }
     if sent_again {
         notes.push(SENT_AGAIN_NOTE.to_string());
     }
@@ -8301,17 +8470,8 @@ async fn execute_http_exchange_with_rules(
         };
     }
 
-    let mut uri = build_uri_from_request(&request, outbound_uri_authority);
-    if as_written.is_some() && (uri.is_err() || !path.starts_with('/')) {
-        // No URL says such a target, and what goes out is not made of the URL.
-        let to_the_host = EditableRequest {
-            path: "/".to_string(),
-            body: String::new(),
-            ..request.clone()
-        };
-        uri = build_uri_from_request(&to_the_host, outbound_uri_authority);
-    }
-    let absolute_uri = match uri {
+    let absolute_uri = match url_to_send_to(&request, outbound_uri_authority, as_written.is_some())
+    {
         Ok(uri) => uri,
         Err(error) => {
             let message = error.to_string();
@@ -8908,6 +9068,68 @@ fn with_decoded_body(request: &EditableRequest) -> Option<EditableRequest> {
     Some(shown)
 }
 
+/// Gives headers of a held request the names that its client wrote, because an
+/// edit goes out as the editor shows it. The pieces of a `cookie` over HTTP/2,
+/// which has names in lower case alone, are one header, as HTTP/1.1 wants it.
+async fn name_headers_as_the_client(headers: &mut Vec<HeaderRecord>, client: &Parts) {
+    if client.version == Version::HTTP_2 {
+        let is_cookie = |header: &HeaderRecord| header.name.eq_ignore_ascii_case("cookie");
+        let cookies = headers.iter().filter(|header| is_cookie(header));
+        let cookies = cookies.map(|header| header.value.trim());
+        let cookies = cookies.collect::<Vec<_>>().join("; ");
+        let mut first = true;
+        headers.retain(|header| !is_cookie(header) || std::mem::take(&mut first));
+        if let Some(cookie) = headers.iter_mut().find(|header| is_cookie(header)) {
+            cookie.value = cookies;
+        }
+        return;
+    }
+    let head = head_of_the_client(client).await.unwrap_or_default();
+    let head = String::from_utf8_lossy(&head);
+    let lines = head.lines().skip(1);
+    let mut names: Vec<&str> = lines
+        .filter_map(|line| Some(line.split_once(':')?.0))
+        .collect();
+    for header in headers {
+        let same = |name: &&str| name.eq_ignore_ascii_case(&header.name);
+        if let Some(at) = names.iter().position(same) {
+            header.name = names.remove(at).to_string();
+        }
+    }
+}
+
+/// The head of a client's request in the case that it had. hyper keeps the case
+/// to itself, for the place where it writes the request: so it writes it here,
+/// to nobody.
+async fn head_of_the_client(client: &Parts) -> Option<Vec<u8>> {
+    let mut request = Request::new(http_body_util::Empty::<Bytes>::new());
+    request.headers_mut().clone_from(&client.headers);
+    request.extensions_mut().clone_from(&client.extensions);
+    let (near, mut far) = tokio::io::duplex(64 * 1024);
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .handshake(TokioIo::new(near))
+        .await
+        .ok()?;
+    let write = async { tokio::join!(connection, sender.send_request(request)) };
+    let read = async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            if !matches!(
+                tokio::io::AsyncReadExt::read_buf(&mut far, &mut head).await,
+                Ok(1..)
+            ) {
+                return None;
+            }
+        }
+        Some(head)
+    };
+    tokio::select! {
+        head = read => head,
+        _ = write => None,
+    }
+}
+
 /// A held response, framed the way the editor shows it. As with held requests,
 /// the body is already de-chunked, so a chunked response is described by its
 /// length instead — the editor refuses to forward a message that says chunked.
@@ -9075,11 +9297,13 @@ async fn refuse_mutated_request(
     session: &Arc<SessionContext>,
     peer_ip: std::net::IpAddr,
     request: &EditableRequest,
+    as_written: bool,
     request_http_version: Version,
     started_at: chrono::DateTime<Utc>,
     started: Instant,
 ) -> Option<Response<Body>> {
-    let (status, message) = check_post_mutation_guards(state, session, peer_ip, request).await?;
+    let refused = check_post_mutation_guards(state, session, peer_ip, request, as_written);
+    let (status, message) = refused.await?;
     let identity = RejectedRequestIdentity::of_editable(request);
     let headers = header_map_from_records(&request.headers);
     let version = Some(request_http_version);
@@ -9115,8 +9339,9 @@ async fn check_post_mutation_guards(
     session: &Arc<SessionContext>,
     peer_ip: std::net::IpAddr,
     forwarded_request: &EditableRequest,
+    as_written: bool,
 ) -> Option<(StatusCode, String)> {
-    let dialed_uri = match build_uri_from_request(forwarded_request, None) {
+    let dialed_uri = match url_to_send_to(forwarded_request, None, as_written) {
         Ok(uri) => uri,
         Err(error) => {
             // Fail-closed: if the mutated request cannot form a valid dial
@@ -9178,12 +9403,40 @@ fn build_uri_from_request(
     if path == "*" {
         bail!("star-form request targets are not supported by replay send");
     }
+    build_uri_with_path(request, authority_override, &path)
+}
+
+fn url_of_its_server(request: &EditableRequest, authority_override: Option<&str>) -> Result<Uri> {
+    build_uri_with_path(request, authority_override, "/")
+}
+
+fn build_uri_with_path(
+    request: &EditableRequest,
+    authority_override: Option<&str>,
+    path: &str,
+) -> Result<Uri> {
     Uri::builder()
         .scheme(request.scheme.as_str())
         .authority(authority_override.unwrap_or(request.host.as_str()))
         .path_and_query(path)
         .build()
         .map_err(|error| anyhow!("failed to build upstream URI: {error}"))
+}
+
+/// The URL that a client is given for a request. No URL says some targets, and
+/// what goes out `as_written` is not made of the URL: its server is enough.
+fn url_to_send_to(
+    request: &EditableRequest,
+    authority_override: Option<&str>,
+    as_written: bool,
+) -> Result<Uri> {
+    if as_written && !request.path.starts_with('/') {
+        return url_of_its_server(request, authority_override);
+    }
+    build_uri_from_request(request, authority_override).or_else(|error| match as_written {
+        true => url_of_its_server(request, authority_override),
+        false => Err(error),
+    })
 }
 
 fn replay_host_override(
@@ -17229,9 +17482,17 @@ mod tests {
         };
         let named = |proxy: &crate::upstream_proxy::UpstreamProxy| {
             let version = Version::HTTP_11;
-            forward_route(Uuid::new_v4(), true, proxy, &request, Some(&asked), version)
-                .unwrap()
-                .named
+            forward_route(
+                Uuid::new_v4(),
+                true,
+                proxy,
+                &request,
+                Some(&asked),
+                version,
+                None,
+            )
+            .unwrap()
+            .named
         };
         let there = Some("shop.example.com:8443".to_string());
         assert_eq!(named(&Default::default()), there);
@@ -17274,7 +17535,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             preview_truncated: false,
         };
-        let res = check_post_mutation_guards(&state, &session, local_peer, &invalid)
+        let res = check_post_mutation_guards(&state, &session, local_peer, &invalid, false)
             .await
             .expect("invalid mutated host must fail closed");
         assert_eq!(res.0, StatusCode::BAD_REQUEST);
@@ -17294,7 +17555,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             preview_truncated: false,
         };
-        let res = check_post_mutation_guards(&state, &session, local_peer, &loop_req)
+        let res = check_post_mutation_guards(&state, &session, local_peer, &loop_req, false)
             .await
             .expect("dialed own proxy listener must be refused");
         assert_eq!(res.0, StatusCode::LOOP_DETECTED);
@@ -17313,7 +17574,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             preview_truncated: false,
         };
-        let res = check_post_mutation_guards(&state, &session, remote_peer, &ui_req)
+        let res = check_post_mutation_guards(&state, &session, remote_peer, &ui_req, false)
             .await
             .expect("remote client targeting UI must be refused");
         assert_eq!(res.0, StatusCode::FORBIDDEN);
@@ -17324,11 +17585,12 @@ mod tests {
             .guard_capture_listener("127.0.0.1:18942".parse().unwrap());
         let mut relay_req = ui_req.clone();
         relay_req.host = "localhost:18942".into();
-        let res = check_post_mutation_guards(&state, &session, remote_peer, &relay_req)
+        let res = check_post_mutation_guards(&state, &session, remote_peer, &relay_req, false)
             .await
             .expect("remote client targeting a relay must be refused");
         assert_eq!(res.0, StatusCode::FORBIDDEN);
-        let local = check_post_mutation_guards(&state, &session, local_peer, &relay_req).await;
+        let local =
+            check_post_mutation_guards(&state, &session, local_peer, &relay_req, false).await;
         assert!(local.is_none());
 
         drop(session);

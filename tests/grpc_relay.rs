@@ -4,6 +4,7 @@
 
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
@@ -143,7 +144,22 @@ async fn serve_connection(stream: impl Io, go_on: Arc<Notify>, calls: u32) {
         .await;
 }
 
-/// An origin on loopback that speaks HTTP/2 alone.
+/// Gives back in HTTP/1.1 the bytes of a request that ends in HELLO.
+async fn give_back(mut stream: impl Io) {
+    let mut came = Vec::new();
+    while !came.ends_with(b"HELLO") {
+        if !matches!(stream.read_buf(&mut came).await, Ok(1..)) {
+            return;
+        }
+    }
+    let length = came.len();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+    let _ = stream.write_all(&[head.as_bytes(), &came].concat()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// An origin on loopback that speaks HTTP/2, and HTTP/1.1 to who asks for that
+/// alone.
 async fn origin(tls: bool, go_on: Arc<Notify>) -> SocketAddr {
     origin_that_takes(200, tls, go_on).await
 }
@@ -163,7 +179,7 @@ async fn origin_that_takes(calls: u32, tls: bool, go_on: Arc<Notify>) -> SocketA
                 )),
             )
             .unwrap();
-    config.alpn_protocols = vec![b"h2".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let acceptor = TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -174,7 +190,10 @@ async fn origin_that_takes(calls: u32, tls: bool, go_on: Arc<Notify>) -> SocketA
                 if !tls {
                     serve_connection(stream, go_on, calls).await;
                 } else if let Ok(stream) = acceptor.accept(stream).await {
-                    serve_connection(stream, go_on, calls).await;
+                    match stream.get_ref().1.alpn_protocol() {
+                        Some(b"http/1.1") => give_back(stream).await,
+                        _ => serve_connection(stream, go_on, calls).await,
+                    }
                 }
             });
         }
@@ -437,6 +456,89 @@ async fn an_answer_that_was_held_keeps_its_status() {
         .unwrap();
     assert_eq!(answer.trailers(), Some(&status("0", "fine")));
     record_for(&state, "/echo.Echo/Unary").await;
+}
+
+// An edit that HTTP/2 can say goes out over it, and another one over HTTP/1.1.
+// A server without TLS is spoken to in HTTP/2 alone, so the other is refused
+// there, with a row.
+#[tokio::test]
+async fn an_edited_call_goes_out_over_http2() {
+    for (tls, odd) in [(true, false), (true, true), (false, false), (false, true)] {
+        let origin = origin(tls, Arc::default()).await;
+        let (state, proxy) = start_proxy("grpc-edited").await;
+        let session = state.session().await;
+        let holds = RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        };
+        session.runtime.update(holds).await.unwrap();
+        let requests = serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "enabled": true, "scope": "request",
+        });
+        let requests = serde_json::from_value(requests).unwrap();
+        session.intercept_rules.upsert(requests).await;
+
+        let mut ask = unary(origin, "Unary");
+        for cookie in ["a=1", "b=2"] {
+            let cookie = HeaderValue::from_static(cookie);
+            ask.headers_mut().append("cookie", cookie);
+        }
+        let mut channel = if tls {
+            channel(&state, proxy, origin).await
+        } else {
+            let uri = ask.uri().to_string().replace("https:", "http:");
+            *ask.uri_mut() = uri.parse().unwrap();
+            speak_http2(tunnel(proxy, origin).await).await
+        };
+        let answer = tokio::spawn(channel.send_request(ask));
+        let edit = async {
+            while session.intercepts.held().await == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let id = session.intercepts.list().await[0].id;
+            let mut request = session.intercepts.get(id).await.unwrap().request;
+            // The pieces that HTTP/2 makes of it are one header to edit.
+            let cookies = request.headers.iter().filter(|it| it.name == "cookie");
+            let cookies: Vec<_> = cookies.map(|it| &*it.value).collect();
+            assert_eq!(cookies, ["a=1; b=2"]);
+            request.body = STANDARD.encode(message("HELLO"));
+            if odd {
+                request.headers.push(HeaderRecord {
+                    name: "X-Odd ".into(),
+                    value: "1".into(),
+                });
+            }
+            session.intercepts.forward(id, request, true).await.unwrap();
+        };
+        soon("the held call", edit).await;
+        let answer = soon("the answer", answer).await.unwrap().unwrap();
+        let status_is = answer.status();
+        let answer = soon("the body", answer.into_body().collect())
+            .await
+            .unwrap();
+        if odd && tls {
+            let came = String::from_utf8(answer.to_bytes().to_vec()).unwrap();
+            let line = "POST /echo.Echo/Unary HTTP/1.1\r\n";
+            assert!(came.starts_with(line), "{came}");
+            assert!(came.contains("\r\ncookie: a=1; b=2\r\n"), "{came}");
+            assert!(came.contains("\r\nX-Odd : 1\r\n"), "{came}");
+            continue;
+        }
+        if odd {
+            assert_eq!(status_is, 400);
+            let said = String::from_utf8(answer.to_bytes().to_vec()).unwrap();
+            assert!(said.contains("cannot go out as it is written"), "{said}");
+            record_that(&state, "/echo.Echo/Unary", |row| row.status == Some(400)).await;
+            continue;
+        }
+        assert_eq!(answer.trailers(), Some(&status("0", "fine")), "tls: {tls}");
+        assert_eq!(answer.to_bytes(), message("HELLO"), "tls: {tls}");
+        let record = record_for(&state, "/echo.Echo/Unary").await;
+        assert_eq!(record.request.body_bytes(), message("HELLO"));
+        let notes = record.notes.join(" ");
+        assert!(!notes.contains("Not sent"), "{notes}");
+    }
 }
 
 /// A captured call sent again from Replay, whose version is left to Sniper.

@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::model::{EditableRequest, EditableResponse};
+use crate::{
+    model::{EditableRequest, EditableResponse},
+    proxy::request_for_the_log,
+};
 
 pub(crate) const MAX_INTERCEPT_QUEUE_ENTRIES: usize = 512;
 
@@ -159,7 +162,7 @@ impl InterceptRecord {
     /// As the event log names it.
     pub(crate) fn named(&self) -> String {
         let request = &self.request;
-        format!("{} {}{}", request.method, request.host, request.path)
+        request_for_the_log(&request.method, &request.host, &request.path)
     }
 
     pub fn summary(&self) -> InterceptSummary {
@@ -197,6 +200,8 @@ pub enum InterceptResolution {
     Forward {
         request: EditableRequest,
         edited: bool,
+        /// Whether the edit is the agent's: what one may hide in it is refused.
+        by_agent: bool,
     },
     Drop(EditableRequest),
 }
@@ -307,6 +312,16 @@ impl InterceptQueue {
     }
 
     pub async fn forward(&self, id: Uuid, request: EditableRequest, edited: bool) -> Result<()> {
+        self.forward_from(id, request, edited, false).await
+    }
+
+    pub async fn forward_from(
+        &self,
+        id: Uuid,
+        request: EditableRequest,
+        edited: bool,
+        by_agent: bool,
+    ) -> Result<()> {
         let mut queue = self.queue.lock().await;
         let index = queue
             .iter()
@@ -317,7 +332,11 @@ impl InterceptQueue {
             .ok_or_else(|| anyhow!("failed to remove intercept item {id}"))?;
         pending
             .responder
-            .send(InterceptResolution::Forward { request, edited })
+            .send(InterceptResolution::Forward {
+                request,
+                edited,
+                by_agent,
+            })
             .map_err(|_| anyhow!("intercept consumer dropped before forward"))?;
         Ok(())
     }
@@ -330,6 +349,7 @@ impl InterceptQueue {
             let _ = pending.responder.send(InterceptResolution::Forward {
                 request: pending.record.request,
                 edited: false,
+                by_agent: false,
             });
         }
         count
@@ -382,6 +402,7 @@ fn trim_pending_request_intercepts(
         let _ = pending.responder.send(InterceptResolution::Forward {
             request: pending.record.request,
             edited: false,
+            by_agent: false,
         });
         evicted += 1;
     }
@@ -412,7 +433,8 @@ impl ResponseInterceptRecord {
             response,
             ..
         } = self;
-        format!("{method} {host}{path} answered {}", response.status)
+        let answered = request_for_the_log(method, host, path);
+        format!("{answered} answered {}", response.status)
     }
 
     pub fn summary(&self) -> ResponseInterceptSummary {

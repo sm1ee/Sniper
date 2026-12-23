@@ -16,8 +16,9 @@ use rustls::{
 use sniper::{
     config::AppConfig,
     fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackRecord, FuzzerAttackType},
+    intercept::{InterceptRule, InterceptScope},
     model::{EditableRequest, HeaderRecord, RequestTargetOverride, TransactionRecord},
-    proxy::{send_replay_request, try_send_replay_request_for_session, SentFrom},
+    proxy::{send_replay_request, serve_proxy, try_send_replay_request_for_session, SentFrom},
     runtime::RuntimeSettingsUpdate,
     sequence::{run_sequence, SequenceDefinition, SequenceStep},
     session::SessionContext,
@@ -26,7 +27,7 @@ use sniper::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
 };
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
@@ -241,6 +242,98 @@ async fn replay_sends_a_request_as_written() {
         let wrong = wrong.iter().any(|wrong| what.contains(wrong));
         assert_eq!(notes.contains("over a body of"), wrong, "{what}: {notes}");
     }
+}
+
+/// A proxy on which Intercept holds every request, and no answer.
+async fn proxy_that_holds(state: &Arc<AppState>) -> SocketAddr {
+    let session = state.session().await;
+    let holds = RuntimeSettingsUpdate {
+        intercept_enabled: Some(true),
+        intercept_scope_only: Some(false),
+        ..Default::default()
+    };
+    session.runtime.update(holds).await.unwrap();
+    let requests = InterceptRule {
+        id: Uuid::new_v4(),
+        enabled: true,
+        scope: InterceptScope::Request,
+        host_pattern: String::new(),
+        path_pattern: String::new(),
+        method_filter: Vec::new(),
+    };
+    session.intercept_rules.upsert(requests).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve_proxy(listener, state.clone()));
+    addr
+}
+
+/// Asks the proxy for a page of the request's host, edits what is held into
+/// the request, and gives what the client got.
+async fn send_held(
+    state: &Arc<AppState>,
+    proxy: SocketAddr,
+    request: &EditableRequest,
+    by_agent: bool,
+) -> String {
+    let session = state.session().await;
+    let host = request.host.clone();
+    let client = tokio::spawn(async move {
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        let page =
+            format!("GET http://{host}/held HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(page.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        let read = stream.read_to_end(&mut answer);
+        let _ = tokio::time::timeout(Duration::from_secs(20), read).await;
+        String::from_utf8_lossy(&answer).into_owned()
+    });
+    while session.intercepts.held().await == 0 {
+        assert!(!client.is_finished(), "{}", client.await.unwrap());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let id = session.intercepts.list().await[0].id;
+    let queue = &session.intercepts;
+    let edited = queue.forward_from(id, request.clone(), true, by_agent);
+    edited.await.unwrap();
+    client.await.unwrap()
+}
+
+// What the editor of Intercept shows went through an HTTP client, which put it
+// right: the same text gave another request than from Replay.
+#[tokio::test]
+async fn an_edited_held_request_goes_out_as_written() {
+    let origin = Origin::start().await;
+    let state = state("written-held");
+    let proxy = proxy_that_holds(&state).await;
+    let session = state.session().await;
+    let mut changed = Vec::new();
+    for (what, text) in CASES {
+        let text = text.replace("{host}", &origin.addr.to_string());
+        let (request, version) = read(&text, &origin.addr.to_string());
+        // What is held says no version: it goes out in the client's.
+        let wanted = text.replacen(&version, "HTTP/1.1", 1);
+        origin.expect(&wanted, OK);
+        let answer = send_held(&state, proxy, &request, false).await;
+        // The row of an answer that passes on as it comes is made at its end.
+        while session.store.is_empty().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let row = session.store.snapshot(None).await.pop().unwrap();
+        session.store.delete_all().await.unwrap();
+        let came = origin.came();
+        let listed = (&row.request.headers, &row.path) == (&request.headers, &request.path);
+        if came != [wanted] || !answer.ends_with("\r\n\r\nok") || !listed {
+            changed.push(format!("{what}: {came:?}, listed as sent: {listed}"));
+            continue;
+        }
+        let notes = row.notes.join(" ");
+        assert!(!notes.contains("Transfer-Encoding"), "{what}: {notes}");
+        let wrong = ["too short", "too long", "two Content-Length"];
+        let wrong = wrong.iter().any(|wrong| what.contains(wrong));
+        assert_eq!(notes.contains("over a body of"), wrong, "{what}: {notes}");
+    }
+    assert!(changed.is_empty(), "{}", changed.join("\n"));
 }
 
 /// Runs an attack to its end.
@@ -654,10 +747,11 @@ const SECOND: &str = "GET http://other.example.com/x HTTP/1.1\r\nHost: other.exa
 async fn send_each_way(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
+    proxy: SocketAddr,
     text: &str,
     host: &str,
     by_agent: bool,
-) -> [Option<String>; 3] {
+) -> [Option<String>; 4] {
     let (request, _) = read(text, host);
     let version = || Some("HTTP/1.1".to_string());
     let from = if by_agent {
@@ -666,6 +760,8 @@ async fn send_each_way(
         SentFrom::Replay
     };
     let (state, session) = (state.clone(), session.clone());
+    let answer = send_held(&state, proxy, &request, by_agent).await;
+    let held = (!answer.starts_with("HTTP/1.1 200")).then_some(answer);
     let replayed = try_send_replay_request_for_session(
         state.clone(),
         session.clone(),
@@ -741,7 +837,7 @@ async fn send_each_way(
         Ok(run) => run.step_results[0].error.clone(),
         Err(error) => Some(error.to_string()),
     };
-    [replayed, fuzzed, ran]
+    [replayed, fuzzed, ran, held]
 }
 
 // A proxy sends on to the host that it reads, in a request that it finds:
@@ -751,6 +847,7 @@ async fn a_proxy_can_read_what_was_checked_in_one_way_alone() {
     let (chain, came) = lenient_chain().await;
     let state = state("written-one-way");
     keep_lengths(&state).await;
+    let proxy = proxy_that_holds(&state).await;
     let session = state.session().await;
     let through = |chain: Option<SocketAddr>, blocks: bool| {
         let update = RuntimeSettingsUpdate {
@@ -788,9 +885,10 @@ async fn a_proxy_can_read_what_was_checked_in_one_way_alone() {
         through(chain, blocks).await;
         for (what, text) in SAID_TWO_WAYS {
             let text = text.replace("{second}", SECOND).replace("{host}", host);
-            let refused = send_each_way(&state, &session, &text, host, by_agent).await;
+            let refused = send_each_way(&state, &session, proxy, &text, host, by_agent).await;
             let read = std::mem::take(&mut *came.lock().unwrap());
-            for (way, refused) in ["Replay", "Fuzzer", "Sequence"].iter().zip(refused) {
+            let ways = ["Replay", "Fuzzer", "Sequence", "Intercept"];
+            for (way, refused) in ways.iter().zip(refused) {
                 // One line that says what to change, or that it goes elsewhere.
                 let said = refused.is_some_and(|why| {
                     why.contains("could read another request in this one")
@@ -811,18 +909,20 @@ async fn a_proxy_can_read_what_was_checked_in_one_way_alone() {
         let text = format!(
             "POST /a?b=1 HTTP/1.1\r\nhOST: {host}\r\nContent-Length: 3\r\nX-A: 1\r\nx-a: 2\r\n\r\n{body}"
         );
-        let refused = send_each_way(&state, &session, &text, host, by_agent).await;
-        assert_eq!(refused, [None, None, None], "{who}");
-        assert_eq!(std::mem::take(&mut *came.lock().unwrap()).len(), 3, "{who}");
+        let refused = send_each_way(&state, &session, proxy, &text, host, by_agent).await;
+        assert_eq!(refused, [const { None }; 4], "{who}");
+        assert_eq!(std::mem::take(&mut *came.lock().unwrap()).len(), 4, "{who}");
     }
     assert!(went.is_empty(), "{}", went.join("\n"));
     // The names of this machine that a URL can have.
     for host in ["localhost", "[::1]", "127.1", "0", "[::ffff:127.0.0.1]"] {
         let host = format!("{host}:{}", chain.port());
         let text = SAID_TWO_WAYS[0].1.replace("{host}", &host);
-        let refused = send_each_way(&state, &session, &text, &host, true).await;
-        let why = refused[0].clone().unwrap_or_default();
-        assert!(why.contains("another request in this one"), "{host}: {why}");
+        let refused = send_each_way(&state, &session, proxy, &text, &host, true).await;
+        for why in [&refused[0], &refused[3]] {
+            let why = why.clone().unwrap_or_default();
+            assert!(why.contains("another request in this one"), "{host}: {why}");
+        }
     }
 
     // A person's own test of a proxy goes out as it is written.
@@ -830,10 +930,10 @@ async fn a_proxy_can_read_what_was_checked_in_one_way_alone() {
     let host = "shop.example.com:81";
     for (what, text) in SAID_TWO_WAYS {
         let text = text.replace("{second}", SECOND).replace("{host}", host);
-        let refused = send_each_way(&state, &session, &text, host, false).await;
-        assert_eq!(refused, [None, None, None], "{what}");
+        let refused = send_each_way(&state, &session, proxy, &text, host, false).await;
+        assert_eq!(refused, [const { None }; 4], "{what}");
         let read = std::mem::take(&mut *came.lock().unwrap());
         let each = if text.contains(SECOND) { 2 } else { 1 };
-        assert_eq!(read.len(), 3 * each, "{what}: {read:?}");
+        assert_eq!(read.len(), 4 * each, "{what}: {read:?}");
     }
 }

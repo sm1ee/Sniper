@@ -85,6 +85,7 @@ given change, including the parts that are easy to miss.
 | Change | Files |
 | --- | --- |
 | Proxy path, MITM, replay | `src/proxy.rs` |
+| A request that goes out byte for byte: from Replay, the Fuzzer, Sequence, and an edit in Intercept | `src/as_written.rs`, `AsWrittenConn` in `vendor/reqwest/src/as_written.rs`, `edit_as_written` in `src/proxy.rs`, and `check_read_one_way` there: what the agent, or a session that blocks outside Scope, may not hide in one from a proxy that reads it |
 | HTTP API and the UI server | `src/api.rs` (largest module, ~17k lines) |
 | Session lifecycle and on-disk format | `src/session.rs`, `src/state.rs` |
 | A proxy port for one session | `src/session_ports.rs` (numbers, the registry, `OwnListeners`), `open_session_port` and `close_session_port` in `src/state.rs`, `serve_session_port` and `end_session_port_work` in `src/proxy.rs`, the `proxy-port` routes in `src/api.rs`, `session port` in `src/bin/sniper-cli.rs` |

@@ -516,7 +516,8 @@ async fn relayed_headers_keep_the_case_and_the_order_the_client_wrote() {
     forward_held(&session, |request| {
         request.body = "longer".into();
         let mut headers = request.headers.iter_mut();
-        let length = headers.find(|header| header.name == "content-length");
+        // As the client wrote it, since it goes out as it is shown.
+        let length = headers.find(|header| header.name == "CONTENT-length");
         length.unwrap().value = "6".into();
     })
     .await;
@@ -526,6 +527,8 @@ async fn relayed_headers_keep_the_case_and_the_order_the_client_wrote() {
             "POST /held",
             "CONTENT-length: 6\r\nCookie: a=1\r\nX-Last: 1\r\n\r\nlonger"
         )
+        // It is written by hand now, and this was in it.
+        .replace("x-low", "Connection: close\r\nx-low")
     );
     waits.abort();
 
@@ -669,11 +672,11 @@ async fn a_body_sent_again_without_its_compression_is_said_on_the_row() {
     }
 }
 
-// A held request that the operator gives a Transfer-Encoding goes out without
-// it: a proxied request is sent with its Content-Length. The forward was
-// accepted and the row showed the header, as if the origin had received it.
+// An edit goes out as it is written, but not where the client signs in a
+// connection: that one is the relay's, and a request on it is sent with its
+// Content-Length. The row showed a Transfer-Encoding as if the origin had it.
 #[tokio::test]
-async fn a_transfer_encoding_added_to_a_held_request_is_said_not_to_be_sent() {
+async fn an_edit_on_a_connection_that_is_signed_in_is_said_to_leave_a_transfer_encoding_out() {
     let origin = origin().await;
     let (state, proxy) = start_proxy("wire-te-held").await;
     let target = origin.addr;
@@ -690,7 +693,7 @@ async fn a_transfer_encoding_added_to_a_held_request_is_said_not_to_be_sent() {
     let client = tokio::spawn(through_proxy(
         proxy,
         format!(
-            "POST http://{target}/held HTTP/1.1\r\nHost: {target}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+            "POST http://{target}/held HTTP/1.1\r\nHost: {target}\r\nAuthorization: NTLM AAAA\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
         ),
     ));
     let mut held = Vec::new();

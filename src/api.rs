@@ -1707,8 +1707,8 @@ fn validate_since(input: &str) -> Option<()> {
     crate::store::parse_history_since(input).map(|_| ())
 }
 
-/// A request in Intercept: it goes on through an HTTP client, which holds only
-/// what is valid.
+/// A request that an HTTP client or HTTP/2 can say, and that every proxy reads in
+/// one way (`is_read_one_way` in as_written.rs).
 pub(crate) fn validate_editable_request(
     request: &EditableRequest,
 ) -> std::result::Result<(), String> {
@@ -1964,7 +1964,9 @@ fn response_content_length_may_describe_representation(status: u16, request_meth
         || (request_method.eq_ignore_ascii_case("HEAD") && !matches!(status, 100..=199 | 204 | 205))
 }
 
-fn canonicalize_intercept_forward_request(
+/// An edit that the relay writes: a WebSocket upgrade, and what `edit_as_written`
+/// in proxy.rs leaves to it.
+pub(crate) fn canonicalize_intercept_forward_request(
     mut request: EditableRequest,
 ) -> std::result::Result<EditableRequest, String> {
     let body = request
@@ -2034,10 +2036,9 @@ fn canonicalize_plain_chunked_transfer_encoding(
             .any(|coding| coding.eq_ignore_ascii_case("chunked"))
     {
         // Leave non-chunked Transfer-Encoding headers (e.g. `xchunked`,
-        // `identity`) in the message, as Replay's
-        // `validate_editable_body_framing` does. They are not forwarded: a
-        // proxied request goes out with its Content-Length, and the row says
-        // so (`note_transfer_encoding_as_sent`).
+        // `identity`) in the message. The relay does not forward them: what it
+        // writes goes out with its Content-Length, and the row says so
+        // (`note_transfer_encoding_as_sent`).
         return Ok(());
     }
     if codings.len() != 1 {
@@ -2099,7 +2100,7 @@ fn validate_editable_body_framing(
     }
     // Any other coding is let through: a tester writes `xchunked` or
     // `identity` on purpose, to see which of two servers reads it as chunked.
-    // From Intercept it is not sent on, and the row says so
+    // Where the relay writes the message it is not sent on, and the row says so
     // (`note_transfer_encoding_as_sent`).
 
     let mut content_length: Option<usize> = None;
@@ -8541,6 +8542,7 @@ async fn forward_intercept(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(query): Query<SessionWriteQuery>,
+    headers: HeaderMap,
     Json(payload): Json<InterceptForwardPayload>,
 ) -> Response {
     let id = ok_or_return!(parse_uuid_param(&id));
@@ -8549,25 +8551,33 @@ async fn forward_intercept(
     let Some(intercept_record) = session.intercepts.get(id).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let by_agent = agent_token(&headers).is_some();
     let payload_edited = payload
         .edited
         .unwrap_or_else(|| payload.request != intercept_record.request);
     let request = if payload_edited {
         let mut edited = payload.request;
         keep_held_destination(&intercept_record.request, &mut edited);
-        ok_or_return!(
-            canonicalize_intercept_forward_request(edited).map_err(|error| (
-                StatusCode::BAD_REQUEST,
-                error
-            )
-                .into_response())
-        )
+        let checked = if intercept_record.is_websocket {
+            canonicalize_intercept_forward_request(edited)
+        } else {
+            // What is refused here stays held, for another edit.
+            let chain = session.runtime.upstream_proxy().await;
+            match validate_runnable_editable_request(&edited) {
+                Ok(()) => proxy::check_edit(&state, &chain, &mut edited, by_agent)
+                    .await
+                    .map(|()| edited)
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error),
+            }
+        };
+        ok_or_return!(checked.map_err(|error| (StatusCode::BAD_REQUEST, error).into_response()))
     } else {
         // Forwarding untouched preserves the original raw request on the proxy
         // path; avoid rejecting non-editable headers/framing on unedited forwards.
         intercept_record.request
     };
-    let forwarded = format!("{} {}{}", request.method, request.host, request.path);
+    let forwarded = proxy::request_for_the_log(&request.method, &request.host, &request.path);
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
     let _mutation_guard = session.mutation_guard().await;
@@ -8577,7 +8587,7 @@ async fn forward_intercept(
         .await;
     if let Err(error) = session
         .intercepts
-        .forward(id, request, payload_edited)
+        .forward_from(id, request, payload_edited, by_agent)
         .await
     {
         return intercept_action_error_status(&error).into_response();
@@ -20053,6 +20063,7 @@ mod tests {
                 session_id: Some(active_id),
                 expected_active_session_id: None,
             }),
+            HeaderMap::new(),
             Json(super::InterceptForwardPayload {
                 session_id: Some(original_id),
                 request: test_editable_request("/conflict"),
@@ -20070,6 +20081,7 @@ mod tests {
                 session_id: None,
                 expected_active_session_id: None,
             }),
+            HeaderMap::new(),
             Json(super::InterceptForwardPayload {
                 session_id: Some(original_id),
                 request: test_editable_request("/forwarded"),
@@ -20103,7 +20115,17 @@ mod tests {
             })
         };
 
-        for (sent, was_edited) in [("/changed", true), ("/held", false)] {
+        let with_a_password = "http://alice:hunter22@example.com/x?token=a";
+        for (sent, was_edited, logged) in [
+            ("/changed", true, "example.test/changed"),
+            ("/held", false, "example.test/held"),
+            // An edit goes out as it is written, but not into the log.
+            (
+                with_a_password,
+                true,
+                "example.test http://…@example.com/x?…",
+            ),
+        ] {
             let record = InterceptRecord {
                 id: Uuid::new_v4(),
                 started_at: Utc::now(),
@@ -20131,17 +20153,22 @@ mod tests {
                 State(state.clone()),
                 Path(id.to_string()),
                 query(),
+                HeaderMap::new(),
                 Json(payload),
             )
             .await;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
             match task.await.unwrap() {
-                InterceptResolution::Forward { request, edited } => {
+                InterceptResolution::Forward {
+                    request, edited, ..
+                } => {
                     assert_eq!(request.path, sent);
                     assert_eq!(edited, was_edited, "{sent}");
                 }
                 other => panic!("expected forward resolution, got {other:?}"),
             }
+            let said = session.event_log.snapshot(Some(1)).await;
+            assert!(said[0].message.ends_with(logged), "{}", said[0].message);
         }
 
         let record = ResponseInterceptRecord {
@@ -20716,6 +20743,7 @@ mod tests {
             State(state.clone()),
             Path(Uuid::new_v4().to_string()),
             Query(stale_query.clone()),
+            HeaderMap::new(),
             Json(super::InterceptForwardPayload {
                 session_id: None,
                 request: test_editable_request("/stale"),

@@ -2312,6 +2312,160 @@ async fn the_agent_hides_no_second_request_in_a_body() {
     assert!(fixture.seen.lock().unwrap().is_empty());
 }
 
+// An edit in Intercept goes out as it is written, and so would a request in it.
+// What is refused stays held, for the person or the agent to change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_of_a_held_request_hides_no_second_one() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let session = fixture.state.session().await;
+    let shop = &fixture.shop;
+    let hidden = format!("POST {}/api/agent/settings HTTP/1.1\r\n\r\n", fixture.api);
+    let record: sniper::intercept::InterceptRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+        "is_websocket": false,
+        "request": {
+            "scheme": "http", "host": shop, "method": "GET", "path": "/orders/1",
+            "headers": [{ "name": "Host", "value": shop }],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        },
+    }))
+    .unwrap();
+    let id = record.id;
+    let queue = session.clone();
+    let went = tokio::spawn(async move { queue.intercepts.enqueue(record).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let forward = json!({
+        "operation": "capture.intercept.forward", "input": { "id": id },
+        "content": format!("POST /orders HTTP/1.1\nHost: {shop}\nContent-Length: 0\n\n{hidden}"),
+    });
+    let told = tools.call("action", forward);
+    let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+    let refused = told.expect("a card came up").unwrap_err();
+    assert!(refused.contains("another request in this one"), "{refused}");
+    assert_eq!(session.intercepts.held().await, 1);
+
+    // The person's own, in a session that blocks: a proxy would read both.
+    let runtime = |blocks: bool| {
+        json!({
+            "session_id": fixture.session, "scope_patterns": ["127.0.0.1"],
+            "block_out_of_scope": blocks,
+            "upstream_proxy": { "enabled": true, "url": "http://127.0.0.1:9" },
+        })
+    };
+    let edit = json!({
+        "session_id": fixture.session, "edited": true,
+        "request": {
+            "scheme": "http", "host": shop, "method": "POST", "path": "/orders",
+            "headers": [
+                { "name": "Host", "value": shop }, { "name": "X-Odd ", "value": "1" },
+                { "name": "Transfer-Encoding", "value": "chunked" },
+            ],
+            "body": format!("0\r\n\r\n{hidden}"),
+            "body_encoding": "utf8", "preview_truncated": false,
+        },
+    });
+    let forward = format!("/api/intercepts/{id}/forward");
+    let set = fixture.post("/api/runtime", &runtime(true)).await;
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+    let answer = fixture.post(&forward, &edit).await;
+    assert_eq!(answer.status(), 400);
+    let refused = answer.text().await.unwrap();
+    assert!(refused.contains("take Transfer-Encoding out"), "{refused}");
+    assert_eq!(session.intercepts.held().await, 1);
+
+    // Without the block it is the person's own test.
+    let set = fixture.post("/api/runtime", &runtime(false)).await;
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+    let answer = fixture.post(&forward, &edit).await;
+    assert_eq!(answer.status(), 204, "{}", answer.text().await.unwrap());
+    let sniper::intercept::InterceptResolution::Forward {
+        request, by_agent, ..
+    } = went.await.unwrap()
+    else {
+        panic!("it was dropped");
+    };
+    assert!(!by_agent);
+    assert_eq!(serde_json::to_value(request).unwrap(), edit["request"]);
+}
+
+// Single sign-on: the client takes its token from one host to another. Its
+// first request there is held, and has no row before it is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_keeps_what_the_client_itself_sends_there() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let session = fixture.state.session().await;
+    let holds = json!({
+        "session_id": fixture.session, "intercept_enabled": true, "intercept_scope_only": false,
+    });
+    let set = fixture.post("/api/runtime", &holds).await;
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+    let requests = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "scope": "request",
+        "host_pattern": "", "path_pattern": "", "method_filter": [],
+    }));
+    session.intercept_rules.upsert(requests.unwrap()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    tokio::spawn(sniper::proxy::serve_proxy(listener, fixture.state.clone()));
+    let elsewhere = fixture.shop.replace("127.0.0.1", "localhost");
+    fixture.seen.lock().unwrap().clear();
+
+    let page = format!(
+        "GET http://{elsewhere}/orders/1 HTTP/1.1\r\nHost: {elsewhere}\r\n\
+         Cookie: session={theirs}\r\nConnection: close\r\n\r\n"
+    );
+    let edit = || async {
+        let page = page.clone();
+        let client = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(proxy).await.unwrap();
+            stream.write_all(page.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut answer).await;
+            String::from_utf8_lossy(&answer).into_owned()
+        });
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let id = session.intercepts.list().await[0].id;
+        let forward = json!({
+            "operation": "capture.intercept.forward", "input": { "id": id },
+            "content": format!("GET /orders/2 HTTP/1.1\nHost: {elsewhere}\nCookie: session={theirs}\n\n"),
+        });
+        let told = tools.call("action", forward).await;
+        told.expect("what the client sends there is let through");
+        client.await.unwrap()
+    };
+
+    let answer = edit().await;
+    assert!(answer.ends_with("order 2"), "{answer}");
+    let cookie = format!("session={theirs}");
+    let sent = ("/orders/2".to_string(), cookie, String::new());
+    assert_eq!(std::mem::take(&mut *fixture.seen.lock().unwrap()), [sent]);
+    session.store.delete_all().await.unwrap();
+
+    // A rule that moves it takes it where nobody looked.
+    let rule: MatchReplaceRule = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "Move", "scope": "request",
+        "target": "header_value", "search": elsewhere, "replace": "127.0.0.1:9",
+        "regex": false, "case_sensitive": true,
+    }))
+    .unwrap();
+    session.match_replace.replace_all(vec![rule]).await;
+    let answer = edit().await;
+    assert!(
+        answer.contains("would send this somewhere else"),
+        "{answer}"
+    );
+    assert!(fixture.seen.lock().unwrap().is_empty());
+}
+
 // A relay sends on to its own target, which no card and no Scope said.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_sends_nothing_through_a_relay_of_this_machine() {

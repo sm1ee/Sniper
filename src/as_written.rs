@@ -1,11 +1,11 @@
 //! A request that a person made, as the bytes they wrote.
 //!
-//! Over HTTP/1.x a request of Replay, the Fuzzer and Sequence goes out byte for
-//! byte: the case and order of its headers, a length that is wrong, two of what
-//! there may be one of. An HTTP client puts such a request right or refuses it,
-//! and what it puts right is what the test was about. The client still
-//! connects, reads the answer and keeps the time (`AsWrittenConn` in
-//! vendor/reqwest); only the bytes are these.
+//! Over HTTP/1.x a request of Replay, the Fuzzer and Sequence, and one that was
+//! edited in Intercept, goes out byte for byte: the case and order of its
+//! headers, a length that is wrong, two of what there may be one of. An HTTP
+//! client puts such a request right or refuses it, and what it puts right is
+//! what the test was about. The client still connects, reads the answer and
+//! keeps the time (`AsWrittenConn` in vendor/reqwest); only the bytes are these.
 
 use std::sync::{Arc, Mutex};
 
