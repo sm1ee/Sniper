@@ -331,7 +331,9 @@ test("a new read of the settings keeps what was typed and shows what others chan
   assert.equal(f.value("proxySettingPassthroughHosts"), "agent.example.com");
   await f.c.saveProxySettings();
   const { session_id, expected_active_session_id, ...sent } = f.posts[0].body;
-  assert.deepEqual(sent, { upstream_insecure: false, scope_patterns: ["typed.example.com"] });
+  // The server refuses a scope typed over one that is no longer there.
+  assert.deepEqual(sent, { upstream_insecure: false, scope_patterns: ["typed.example.com"],
+    expected_scopes: [{ scope_patterns: ["app.example.com"] }] });
 });
 
 test("Revert drops what was typed, and typing during a save is not part of it", async () => {

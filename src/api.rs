@@ -4809,6 +4809,17 @@ async fn guard_ws_replay_connection_owner_operation(
     }
 }
 
+/// A save that began from something another writer has replaced since. The code
+/// tells a window to keep its draft and offer the newer one: a session that is
+/// busy or was left is a conflict as well.
+fn changed_elsewhere(error: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({ "code": "CHANGED_ELSEWHERE", "error": error })),
+    )
+        .into_response()
+}
+
 async fn update_runtime_settings(
     State(state): State<Arc<AppState>>,
     Json(update): Json<RuntimeSettingsUpdate>,
@@ -4854,6 +4865,11 @@ async fn update_runtime_settings(
         };
     let _mutation_guard = session.mutation_guard().await;
     let previous = session.runtime.snapshot().await;
+    if let Some(expected) = &update.expected_scopes {
+        if !expected.iter().any(|scope| scope.is(&previous)) {
+            return changed_elsewhere("The scope was changed elsewhere, so nothing was saved.");
+        }
+    }
     let previous_events = session
         .event_log
         .snapshot(Some(state.config.max_entries))
@@ -24437,6 +24453,54 @@ mod tests {
         assert_eq!(active.scanner.list(Some(10)).await.len(), 1);
 
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    // A window's draft began from lists that sniper-cli, an agent or another
+    // window has replaced since.
+    #[tokio::test]
+    async fn a_scope_saved_over_a_newer_one_is_refused() {
+        let (state, path) = test_state("scope-stale");
+        let session = state.session().await;
+        let save = |body: serde_json::Value| {
+            api_route_json(state.clone(), reqwest::Method::POST, "/api/runtime", body)
+        };
+        let lists = |scope: &[&str], excluded: &[&str]| serde_json::json!({ "scope_patterns": scope, "excluded_scope_patterns": excluded });
+        let with = |mut body: serde_json::Value, expected: serde_json::Value| {
+            body["session_id"] = serde_json::json!(session.id());
+            body["expected_scopes"] = expected;
+            body
+        };
+        let began = lists(&["a.example.com"], &["no.example.com"]);
+        let (status, body) = save(began.clone()).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        // sniper-cli, which names no list, excludes one more.
+        let excluded = serde_json::json!({
+            "excluded_scope_patterns": ["no.example.com", "pay.example.com"]
+        });
+        assert_eq!(save(excluded).await.0, reqwest::StatusCode::OK);
+
+        let draft = lists(&["a.example.com", "b.example.com"], &["no.example.com"]);
+        let (status, body) = save(with(draft.clone(), serde_json::json!([began]))).await;
+        assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["code"], "CHANGED_ELSEWHERE");
+        let kept = session.runtime.scope_lists().await;
+        assert_eq!(kept.0, ["a.example.com"]);
+        assert_eq!(kept.1, ["no.example.com", "pay.example.com"]);
+
+        // One of the lists it names is enough, and a list it leaves out is not
+        // looked at: the Settings form shows only what is in scope.
+        let now = lists(&["a.example.com"], &["no.example.com", "pay.example.com"]);
+        let fresh = with(draft, serde_json::json!([began, now]));
+        assert_eq!(save(fresh).await.0, reqwest::StatusCode::OK);
+        let half = with(
+            serde_json::json!({ "scope_patterns": ["c.example.com"] }),
+            serde_json::json!([{ "scope_patterns": ["a.example.com", "b.example.com"] }]),
+        );
+        assert_eq!(save(half).await.0, reqwest::StatusCode::OK);
+        assert_eq!(session.runtime.scope_lists().await.0, ["c.example.com"]);
+
+        let _ = std::fs::remove_dir_all(path);
     }
 
     #[tokio::test]

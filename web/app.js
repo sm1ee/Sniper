@@ -322,6 +322,10 @@ function showToast(message, type = "success", durationMs = type === "error" ? 60
   toast.className = `toast toast-${type}`;
   toast.textContent = message;
   container.appendChild(toast);
+  expireToast(container, toast, durationMs);
+}
+
+function expireToast(container, toast, durationMs) {
   setTimeout(() => {
     toast.style.opacity = "0";
     setTimeout(() => {
@@ -332,13 +336,38 @@ function showToast(message, type = "success", durationMs = type === "error" ? 60
   }, durationMs);
 }
 
+// Why a save was refused, where that is another writer's change since the draft
+// began. Empty for every other answer: a busy session is a conflict as well.
+async function changedElsewhere(response) {
+  if (response.status !== 409) return "";
+  const refusal = await response.clone().json().catch(() => null);
+  return refusal?.code === "CHANGED_ELSEWHERE" ? refusal.error : "";
+}
+
+let changedElsewhereToast = null;
+// The draft stays. Reload brings in the newer one and puts the draft's changes on
+// top, as it does for the workspace.
+function showChangedElsewhere(message, reload) {
+  changedElsewhereToast?.remove();
+  changedElsewhereToast = showActionToast(message, "Reload", reload, "toast-error", 15000);
+}
+
+// What the next save may take the place of: `began` holds what the draft began
+// from and this window's saves under way, in order. One that was stored ends
+// what came before it.
+function savedOver(began, sent, stored = sent) {
+  const at = began.indexOf(sent);
+  return at < 0 ? began : [stored, ...began.slice(at + 1)];
+}
+
 /** A message with something to do about it. It stays until that is done or the
- * person closes it; an action that did not work gives false. */
-function showActionToast(message, label, action, className = "") {
+ * person closes it, or for `durationMs`; an action that did not work gives false
+ * or throws why. */
+function showActionToast(message, label, action, className = "toast-warning", durationMs = 0) {
   const container = document.getElementById("toastContainer");
   if (!container) return;
   const toast = document.createElement("div");
-  toast.className = `toast toast-warning toast-notice ${className}`;
+  toast.className = `toast toast-notice ${className}`;
   toast.setAttribute("role", "alert");
   const text = document.createElement("span");
   text.textContent = message;
@@ -346,11 +375,21 @@ function showActionToast(message, label, action, className = "") {
     const element = document.createElement("button");
     element.type = "button";
     element.textContent = name;
-    element.addEventListener("click", async () => { if (await run?.() !== false) toast.remove(); });
+    element.addEventListener("click", async () => {
+      element.disabled = true;
+      try {
+        if (await run?.() !== false) toast.remove();
+      } catch (error) {
+        showToast(error.message, "error");
+      }
+      element.disabled = false;
+    });
     return element;
   };
-  toast.append(text, button(label, action), button("Dismiss"));
+  toast.append(text, button(label, action), ...(durationMs ? [] : [button("Dismiss")]));
   container.appendChild(toast);
+  if (durationMs) expireToast(container, toast, durationMs);
+  return toast;
 }
 
 function safeDecodeBase64(value, fallback = "") {
@@ -628,6 +667,7 @@ const state = {
   targetScopeDraft: "",
   targetScopeExcludeDraft: "",
   targetScopeDirty: false,
+  targetScopeBegan: null,
   targetScopeDraftVersion: 0,
   targetScopeSaveToken: 0,
   targetScopeEditorSessionId: null,
@@ -6192,6 +6232,7 @@ function resetSessionScopedUiState() {
   state.targetScopeDraft = "";
   state.targetScopeExcludeDraft = "";
   state.targetScopeDirty = false;
+  state.targetScopeBegan = null;
   state.targetScopeEditorSessionId = null;
   hidePortNotes();
   state.targetExpandedHosts = new Set();
@@ -9276,6 +9317,17 @@ async function flushMatchReplaceDraft(options = {}) {
 
 function formatScopePatternsText(patterns) {
   return (patterns || []).join("\n");
+}
+
+function scopePatternLines(text) {
+  return String(text || "").split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+function scopeLists(runtime) {
+  return {
+    scope_patterns: runtime?.scope_patterns || [],
+    excluded_scope_patterns: runtime?.excluded_scope_patterns || [],
+  };
 }
 
 function syncTargetScopeDraft(force = false) {
@@ -17459,7 +17511,7 @@ function offerLostInterceptDrafts(queue, items) {
         : copyTextToClipboard(text).then(() => showToast("Copied edit"), (error) => {
           handleClipboardActionError(error);
           return false;
-        }), "lost-draft-notice");
+        }), "toast-warning lost-draft-notice");
   }
 }
 
@@ -20553,6 +20605,12 @@ function renderTarget() {
   if (editorSessionMismatch || document.activeElement !== els.targetScopeEditor) {
     state.targetScopeEditorSessionId = sessionId;
   }
+  // A draft begins from what the fields show, and one with the caret in it still
+  // shows the lists it was filled from.
+  if (!state.targetScopeDirty && els.targetScopeEditor.value === state.targetScopeDraft
+    && els.targetScopeExcludeEditor?.value === state.targetScopeExcludeDraft) {
+    state.targetScopeBegan = [scopeLists(state.runtime)];
+  }
   els.saveTargetScopeButton.classList.toggle("hidden", !state.targetScopeDirty);
   renderTargetScopeBlock();
 
@@ -22114,6 +22172,27 @@ async function saveTargetScopeBlock() {
   renderTargetScopeBlock();
 }
 
+// The scope saved elsewhere, with the lines that were added and removed here.
+async function reloadScopeUnderDraft() {
+  if (await loadTargetSiteMap() === false) return;
+  const [began] = state.targetScopeBegan;
+  const saved = scopeLists(state.runtime);
+  const merged = (list, editor) => {
+    const mine = scopePatternLines(editor.value);
+    return formatScopePatternsText([
+      ...saved[list].filter((line) => mine.includes(line) || !began[list].includes(line)),
+      ...mine.filter((line) => !began[list].includes(line) && !saved[list].includes(line)),
+    ]);
+  };
+  state.targetScopeDraft = els.targetScopeEditor.value = merged("scope_patterns", els.targetScopeEditor);
+  state.targetScopeExcludeDraft = els.targetScopeExcludeEditor.value = merged("excluded_scope_patterns", els.targetScopeExcludeEditor);
+  state.targetScopeDraftVersion = (state.targetScopeDraftVersion || 0) + 1;
+  state.targetScopeDirty = state.targetScopeDraft !== formatScopePatternsText(saved.scope_patterns)
+    || state.targetScopeExcludeDraft !== formatScopePatternsText(saved.excluded_scope_patterns);
+  state.targetScopeBegan = [saved];
+  renderTarget();
+}
+
 async function saveTargetScope(options = {}) {
   const sessionId = options.sessionId || currentSessionId();
   if (!sessionId) {
@@ -22144,20 +22223,27 @@ async function saveTargetScope(options = {}) {
     }
     return false;
   };
-  const toPatterns = (text) => String(text || "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const scopePatterns = toPatterns(scopeText);
-  const excludedScopePatterns = toPatterns(excludeText);
+  const lists = {
+    scope_patterns: scopePatternLines(scopeText),
+    excluded_scope_patterns: scopePatternLines(excludeText),
+  };
+  // Typed before anything was read, a draft began from blank fields.
+  const began = state.targetScopeBegan || [scopeLists(null)];
+  state.targetScopeBegan = [...began, lists];
   const response = await postRuntimeSettings("/api/runtime", {
     session_id: sessionId,
     expected_active_session_id: expectedActiveSessionIdForWrite(sessionId, options),
-    scope_patterns: scopePatterns,
-    excluded_scope_patterns: excludedScopePatterns,
+    ...lists,
+    expected_scopes: began,
   });
+  const refused = await changedElsewhere(response);
+  if (refused) {
+    if (ownsWorkspace()) showChangedElsewhere(refused, () => ownsWorkspace() && reloadScopeUnderDraft());
+    return false;
+  }
   await requireOkResponse(response, "Failed to save scope.");
   const runtime = await response.json();
+  state.targetScopeBegan = savedOver(state.targetScopeBegan, lists, scopeLists(runtime));
   // Even a save superseded by a newer editor changed server-side scope. Fence
   // map reads from before that acknowledgement without touching the newer draft.
   if (ownsWorkspace() && typeof targetServiceMapController !== "undefined") {
@@ -24723,10 +24809,7 @@ async function saveProxySettings() {
   // Accepted, these are what the form was filled with. What is typed while the
   // save runs is not part of it.
   const submitted = new Map([...(state.proxySettingsFilled || [])].map(([input, { key }]) => [input, { key, value: input[key] }]));
-  const scopePatterns = els.proxySettingScopePatterns.value
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  const scopePatterns = scopePatternLines(els.proxySettingScopePatterns.value);
   const passthroughHosts = els.proxySettingPassthroughHosts.value
     .split("\n")
     .map((line) => line.trim())
@@ -24798,6 +24881,12 @@ async function saveProxySettings() {
   // would otherwise be put back by a save of something else.
   for (const [key, shown] of Object.entries(state.proxySettingsShown || {})) {
     if (JSON.stringify(runtimeUpdate[key]) === JSON.stringify(shown)) delete runtimeUpdate[key];
+  }
+  // The Scope screen, sniper-cli and an agent change this list as well. Typed in,
+  // the field keeps what it was filled with, and the save began from that.
+  const scopeFilled = state.proxySettingsFilled?.get(els.proxySettingScopePatterns);
+  if (runtimeUpdate.scope_patterns && scopeFilled) {
+    runtimeUpdate.expected_scopes = [{ scope_patterns: scopePatternLines(scopeFilled.value) }];
   }
   if (
     state.oastTokenClearPending ||

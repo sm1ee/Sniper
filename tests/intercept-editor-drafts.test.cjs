@@ -539,6 +539,24 @@ test("a notice goes once its action worked, and not before", async () => {
   assert.equal(container.children.length, 0);
 });
 
+test("a notice with a time goes by itself, and says why its action did not work", async () => {
+  const make = () => ({ children: [], listeners: {}, style: {}, setAttribute() {}, addEventListener(name, run) { this.listeners[name] = run; },
+    append(...nodes) { this.children.push(...nodes); }, appendChild(child) { this.children.push(child); child.remove = () => { this.children = []; }; } });
+  const container = make(), timers = [], toasts = [];
+  const f = loadFunctions(["showActionToast"], { document: { getElementById: () => container, createElement: make },
+    trackMoves: () => () => {}, setTimeout: (run, ms) => timers.push({ run, ms }), showToast: (...args) => toasts.push(args) });
+  let runs = 0;
+  const toast = f.showActionToast("Rule deleted", "Undo", async () => { runs += 1; throw new Error("Not restored."); }, "toast-success", 8000);
+  assert.equal(toast.className, "toast toast-notice toast-success");
+  assert.equal(toast.children.length, 2, "no Dismiss beside what goes by itself");
+  const undo = toast.children[1];
+  undo.listeners.click(); assert.equal(undo.disabled, true, "one press at a time"); await tick();
+  assert.deepEqual([runs, undo.disabled, container.children.length], [1, false, 1]);
+  assert.deepEqual(toasts, [["Not restored.", "error"]]);
+  assert.equal(timers[0].ms, 8000); timers[0].run(); timers[1].run();
+  assert.equal(container.children.length, 0);
+});
+
 test("opening a held request in Replay says whether a tab was made", () => {
   const state = { replayTabs: [] }, none = () => {};
   const f = loadFunctions(["openHeldRequestInReplay"], { state, cloneEditableRequest: copy, setActiveTool: none,

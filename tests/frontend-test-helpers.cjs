@@ -75,6 +75,11 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "replayTabBodyIsBinary", "replayDraftFromEditor", "replayDraftShown",
       "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "binaryBodyText", "binaryBodyBase64"])];
   }
+  // A Scope draft keeps which lists it began from, and its save names them.
+  if (names.some(name => ["saveTargetScope", "renderTarget"].includes(name))) {
+    names = [...new Set([...names, ...["scopeLists", "scopePatternLines", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
+  }
+  if (names.includes("saveProxySettings")) names = [...new Set([...names, "scopePatternLines"])];
   // A refused save of the Replace rules reads them again.
   if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
     names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
@@ -118,7 +123,8 @@ function loadFunctions(names, globals = {}) {
       "fuzzerMarkerDraft", "fuzzerBaseRequestFor"])];
   }
   // What draws rows again lets them slide. The rows of a fixture do not move.
-  const moving = ["renderSessionSidebar", "renderInterceptRules", "renderSequencePanel", "renderReplayTabs", "animateReplayTabStrip", "showToast"];
+  if (names.some(name => ["showToast", "showActionToast"].includes(name))) names = [...new Set([...names, "expireToast"])];
+  const moving = ["renderSessionSidebar", "renderInterceptRules", "renderSequencePanel", "renderReplayTabs", "animateReplayTabStrip", "expireToast"];
   if (names.some(name => moving.includes(name))) {
     names = [...new Set([...names, ...["trackMoves", "slideIn", "prefersReducedMotion"].filter(name => !(name in globals))])];
   }

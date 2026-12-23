@@ -309,6 +309,23 @@ impl RuntimeSettingsSnapshot {
     }
 }
 
+/// A list that is left out is not looked at.
+#[derive(Clone, Debug, Deserialize)]
+pub struct ExpectedScope {
+    scope_patterns: Option<Vec<String>>,
+    excluded_scope_patterns: Option<Vec<String>>,
+}
+
+impl ExpectedScope {
+    pub fn is(&self, now: &RuntimeSettingsSnapshot) -> bool {
+        let same = |expected: &Option<Vec<String>>, now: &Vec<String>| {
+            expected.as_ref().is_none_or(|expected| expected == now)
+        };
+        same(&self.scope_patterns, &now.scope_patterns)
+            && same(&self.excluded_scope_patterns, &now.excluded_scope_patterns)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RuntimeSettingsUpdate {
     pub upstream_proxy: Option<crate::upstream_proxy::UpstreamProxy>,
@@ -324,6 +341,11 @@ pub struct RuntimeSettingsUpdate {
     pub scope_patterns: Option<Vec<String>>,
     #[serde(default)]
     pub excluded_scope_patterns: Option<Vec<String>>,
+    /// The Scopes this one may take the place of: the one a window read, and
+    /// those of its own saves that are under way. A writer that names none, as
+    /// sniper-cli, replaces whatever is there.
+    #[serde(default)]
+    pub expected_scopes: Option<Vec<ExpectedScope>>,
     #[serde(default)]
     pub block_out_of_scope: Option<bool>,
     pub passthrough_hosts: Option<Vec<String>>,
