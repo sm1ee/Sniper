@@ -77,7 +77,7 @@ pub struct Act {
     /// could talk it into either.
     pub risky: bool,
     /// Why it is refused in "Never ask", where no person would see it.
-    pub needs_person: Option<String>,
+    pub needs_person: Option<&'static str>,
 }
 
 /// Where a request goes.
@@ -1487,15 +1487,16 @@ pub async fn read_act(
             .detail(detail)
             .on("replace")
             .risky();
-            // A piece of what is hidden from the agent reads as any other text.
+            // A pattern can leave a piece of what is hidden from the agent, which
+            // reads as any other text.
             let had: Vec<_> = now.iter().map(|rule| json!(rule)).collect();
-            let new = next.iter().filter(|rule| !had.contains(&json!(rule)));
-            act.needs_person = new.filter_map(MatchReplaceRule::copies).next().map(|part| {
-                format!(
-                    "This rule copies a part of a message with {part}. In Never ask no rule may \
-                     do that: write the text itself, or ask the person to make the rule."
-                )
+            let replaces = next.iter().any(|rule| {
+                rule.regex && rule.replacement_enabled() && !had.contains(&json!(rule))
             });
+            act.needs_person = replaces.then_some(
+                "In Never ask no rule with a regular expression may replace anything: use plain \
+                 text, or ask the person to make the rule.",
+            );
             act
         }
 

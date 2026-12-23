@@ -3630,7 +3630,7 @@ async fn a_saved_value_stays_at_its_host_in_the_browser_too() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_rule_that_copies_a_part_of_a_message_is_not_set_without_the_person() {
+async fn a_pattern_that_replaces_is_not_set_without_the_person() {
     let fixture = Fixture::start().await;
     let (tools, _messages) = fixture.agent();
     let rule = |search: &str, replace: &str, regex: bool| {
@@ -3651,17 +3651,17 @@ async fn a_rule_that_copies_a_part_of_a_message_is_not_set_without_the_person() 
             .await
             .len()
     };
-    let copying = [
-        ("session=(.{16})", "note $1 session=$1", "$1"),
-        ("session=(.{16})", "$1x", "$1"),
-        ("session=.{16}", "$0 $0", "$0"),
-        ("session=(?P<half>.{16})", "$$ ${half}", "$half"),
+    // The first leaves the other half of a value, with no name beside it.
+    let patterns = [
+        ("session=.{16}", ""),
+        ("session=(.{16})", "note $1 session=$1"),
+        ("price: .", "$$1"),
     ];
     // Every card is one of its own, in each mode that has one.
     for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
         fixture.state.agents.set_mode(fixture.session, mode);
         for answer in [Answer::SendAndStopAsking, Answer::Skip] {
-            let (search, replace, _) = copying[0];
+            let (search, replace) = patterns[0];
             let rules = set(json!([rule(search, replace, true)]));
             let (_, told) = fixture.asked(&tools, "action", rules, answer).await;
             assert_eq!(told.is_ok(), count().await == 1, "{mode:?}");
@@ -3677,22 +3677,18 @@ async fn a_rule_that_copies_a_part_of_a_message_is_not_set_without_the_person() 
 
     fixture.state.agents.set_mode(fixture.session, Mode::Never);
     let plain = || rule("X-Old", "X-New", false);
-    for (search, replace, named) in copying {
+    for (search, replace) in patterns {
         let rules = set(json!([plain(), rule(search, replace, true)]));
         let told = tools.call("action", rules).await.expect_err(replace);
-        let why = format!(
-            "This rule copies a part of a message with {named}. In Never ask no rule may do \
-             that: write the text itself, or ask the person to make the rule."
-        );
-        assert!(told.contains(&why), "{replace}: {told}");
+        let why = "In Never ask no rule with a regular expression may replace anything: use \
+                   plain text, or ask the person to make the rule.";
+        assert!(told.contains(why), "{replace}: {told}");
         assert_eq!(count().await, 0, "{replace}");
     }
-    for rules in [
-        json!([rule("price", "$1", false)]),
-        json!([rule("price: .", "$$1", true)]),
-        json!([rule("price: .", "$5", true)]),
-        json!([rule("price: .", "US$ 5", true)]),
-    ] {
+    let mut noted = rule("price: .", "", true);
+    noted["annotation_only_enabled"] = json!(true);
+    noted["annotation_note"] = json!("A price");
+    for rules in [json!([rule("price", "$1", false)]), json!([noted])] {
         tools
             .call("action", set(rules.clone()))
             .await
@@ -3701,7 +3697,7 @@ async fn a_rule_that_copies_a_part_of_a_message_is_not_set_without_the_person() 
 
     // One of the person's stays when the agent sets another beside it, and it
     // can be turned off, but not on.
-    let mut theirs = rule(copying[0].0, copying[0].1, true);
+    let mut theirs = rule(patterns[0].0, patterns[0].1, true);
     let person = json!({ "session_id": fixture.session, "rules": [theirs] });
     let done = fixture.post("/api/match-replace", &person).await;
     assert!(done.status().is_success());
@@ -3717,7 +3713,10 @@ async fn a_rule_that_copies_a_part_of_a_message_is_not_set_without_the_person() 
         .call("action", set(json!([theirs])))
         .await
         .unwrap_err();
-    assert!(told.contains("In Never ask no rule may do that"), "{told}");
+    assert!(
+        told.contains("In Never ask no rule with a regular expression"),
+        "{told}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

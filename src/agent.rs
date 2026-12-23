@@ -577,8 +577,8 @@ impl Conversation {
         if let Some(at) = reaches(Reach::Outside) {
             return Decision::Refuse(going[at].out_of_scope());
         }
-        if let (Mode::Never, Some(why)) = (self.mode, &act.needs_person) {
-            return Decision::Refuse(why.clone());
+        if let (Mode::Never, Some(why)) = (self.mode, act.needs_person) {
+            return Decision::Refuse(why.to_string());
         }
         let inside = !going.is_empty() && reaches(Reach::Unset).is_none();
         if self.mode == Mode::Scope && inside && !act.always_asks
@@ -1259,7 +1259,7 @@ mod tests {
             ..act(&[])
         };
         let persons = Act {
-            needs_person: Some("Ask the person.".to_string()),
+            needs_person: Some("Ask the person."),
             ..risky.clone()
         };
         for (mode, scope, act, expected) in [
