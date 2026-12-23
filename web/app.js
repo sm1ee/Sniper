@@ -1899,6 +1899,7 @@ function bindEvents() {
   els.historyTableBody.addEventListener("click", (event) => {
     const bodies = event.target.closest?.("[data-search-bodies]");
     if (bodies) withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
+    if (event.target.closest?.("[data-resume-capture]")) document.getElementById("httpCaptureToggle").click();
     const button = event.target.closest?.("[data-feed-action]");
     if (!button) return;
     withButtonProgress(button, () => runSessionFeedAction(button.dataset.feedAction, currentSessionId()))
@@ -15289,16 +15290,18 @@ function renderSessionFeed() {
   updateProxyStatusIndicator();
   syncHttpCapturePill({ redrawSidebar: false });
   renderDashboard();
-  // An empty history names the feed and offers what changes it.
-  if (Array.isArray(state._historyEntries) && !state._historyEntries.length) renderHistory();
 }
 
-// Beside the browser button of an empty history: what makes traffic reach a
-// session that gets none.
+// What an empty history offers: the browser button, beside it what makes
+// traffic reach a session that gets none, or the way out of a paused capture.
 function emptySessionActions() {
-  if (sessionFeed(currentSessionId()).kind !== "none") return "";
+  const browser = "<span data-browser-launcher></span>";
+  if (sessionFeed(currentSessionId()).kind !== "none") {
+    return state.runtime?.http_capture_enabled === false
+      ? '<button class="secondary-action" type="button" data-resume-capture>Resume</button>' : browser;
+  }
   return `<button class="secondary-action" type="button" data-feed-action="record">${escapeHtml(recordHereLabel())}</button>`
-    + '<button class="secondary-action" type="button" data-feed-action="open-port">Open a port</button>';
+    + `<button class="secondary-action" type="button" data-feed-action="open-port">Open a port</button>${browser}`;
 }
 
 // The hosts whose HTTPS was to be read and was not. A client that does not take
@@ -15459,7 +15462,7 @@ function renderHistory(options = {}) {
     // the toolbar. Any other empty list is a filter problem and keeps its message.
     const nothingCaptured = isSessionEmpty(hiddenConnectCount, paging);
     const message = nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging);
-    const actions = nothingCaptured ? `${emptySessionActions()}<span data-browser-launcher></span>`
+    const actions = nothingCaptured ? emptySessionActions()
       : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>' : "";
     const emptyMarkup = `
       <tr class="empty-row">
@@ -15572,6 +15575,7 @@ function emptySessionMessage() {
   if (!address && sessionFeed(currentSessionId()).kind === "none") {
     return `No traffic reaches this session. The proxy on ${state.settings?.proxy_addr || "its port"} records into ${mainListenerSession()?.name || "another session"}.`;
   }
+  if (state.runtime?.http_capture_enabled === false) return "Capture is paused.";
   return `Nothing captured yet. Open a browser that already sends its traffic through Sniper, or point any client at ${address || "the proxy"}.`;
 }
 
@@ -30141,6 +30145,8 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   // Only explicit Capture success or an ownership-accepted runtime GET clears
   // this local warning. Other settings/workspace refreshes are conservative.
   if (confirmed) state.httpCaptureUnconfirmedSessions?.delete(currentSessionId());
+  // An empty history names the feed and the pause, and offers what changes it.
+  if (Array.isArray(state._historyEntries) && !state._historyEntries.length) renderHistory();
   const pill = document.getElementById("httpCaptureToggle");
   if (!pill) return;
   const unconfirmed = state.httpCaptureUnconfirmedSessions?.has(currentSessionId()) || false;

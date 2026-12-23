@@ -145,6 +145,28 @@ test("an empty history says where the proxy records and where to point a client"
   assert.equal(message("idle"), "No traffic reaches this session. The proxy on 127.0.0.1:8080 records into Session main.");
 });
 
+// It told the person to send traffic, which they had done, and kept none of it.
+test("an empty history says that capture is paused and offers to go on", () => {
+  const drawn = [];
+  const f = fixture(["emptySessionMessage", "emptySessionActions", "syncHttpCapturePill"], { shown: "agent", extra: {
+    document: { getElementById: () => element() }, renderSessionSidebar() {}, renderHistory: () => drawn.push("history"),
+  } });
+  const row = () => [f.context.emptySessionMessage(), f.context.emptySessionActions()];
+  f.state.runtime.http_capture_enabled = false;
+  assert.equal(row()[0], "Capture is paused.");
+  assert.match(row()[1], /^<button class="secondary-action" type="button" data-resume-capture>Resume<\/button>$/);
+  f.state._historyEntries = [];
+  f.context.syncHttpCapturePill();
+  assert.deepEqual(drawn, ["history"], "the row follows the state");
+  f.state.runtime.http_capture_enabled = true;
+  assert.match(row()[0], /^Nothing captured yet\./);
+  assert.equal(row()[1], "<span data-browser-launcher></span>");
+  // Nothing reaches a session without a feed, paused or not.
+  const idle = fixture(["emptySessionMessage"], { shown: "idle" });
+  idle.state.runtime.http_capture_enabled = false;
+  assert.match(idle.context.emptySessionMessage(), /^No traffic reaches this session\./);
+});
+
 test("the activity read says where the listener records and which ports are open", () => {
   const drawn = [];
   const f = fixture(["applySessionActivity"], {
