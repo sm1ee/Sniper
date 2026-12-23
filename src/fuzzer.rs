@@ -960,29 +960,34 @@ impl AttackRun {
                 if record.running {
                     end_record(record, stopped);
                 }
-                ended = Some((record.results.len(), record.planned));
+                // The words the list of attacks has for the same record.
+                let (level, title) = if record.stopped {
+                    (EventLevel::Info, "Attack stopped")
+                } else if record.status == FuzzerAttackStatus::Failed {
+                    (EventLevel::Warn, "Attack failed")
+                } else {
+                    (EventLevel::Info, "Attack completed")
+                };
+                let failed = record.results.iter().filter(|it| it.note.is_some()).count();
+                let mut message = format!(
+                    "{} of {} sent to {}{}",
+                    record.results.len(),
+                    count_of(record.planned, "request"),
+                    self.template.host,
+                    self.template.path
+                );
+                if failed > 0 {
+                    message.push_str(&format!("; {failed} failed"));
+                }
+                ended = Some((level, title, message));
             })
             .await;
         ends.armed = false;
         self.session.fuzzer.clear_running(self.id);
-        if let Some((sent, planned)) = ended {
+        if let Some((level, title, message)) = ended {
             self.session
                 .event_log
-                .push(
-                    EventLevel::Info,
-                    "fuzzer",
-                    if stopped {
-                        "Attack stopped"
-                    } else {
-                        "Attack completed"
-                    },
-                    format!(
-                        "{sent} of {} sent to {}{}",
-                        count_of(planned, "request"),
-                        self.template.host,
-                        self.template.path
-                    ),
-                )
+                .push(level, "fuzzer", title, message)
                 .await;
         }
         self.session.schedule_state_persist();
@@ -2331,6 +2336,57 @@ mod tests {
             [Some(200), Some(200)]
         );
         assert_eq!(attack.notes.len(), 1);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The event log said "Attack completed" of an attack that the list of
+    // attacks called failed.
+    #[tokio::test]
+    async fn the_event_log_ends_an_attack_with_the_word_the_list_has() {
+        let addr = upstream(Duration::ZERO).await;
+        let refused = "127.0.0.1:1".parse().unwrap();
+        let (state, session, data_dir) = scratch_state("event-word").await;
+        for (addr, payloads, status, title, tail) in [
+            (
+                addr,
+                ["a", "b"],
+                "completed",
+                "Attack completed",
+                "/$payload$",
+            ),
+            (addr, ["a", "b c"], "failed", "Attack failed", "; 1 failed"),
+            (refused, ["a", "b"], "failed", "Attack failed", "; 2 failed"),
+        ] {
+            session.event_log.clear().await;
+            let attack = run_to_end(
+                Arc::clone(&state),
+                Arc::clone(&session),
+                local_template(addr, "/$payload$"),
+                payloads.map(str::to_string).to_vec(),
+                None,
+            )
+            .await;
+            let listed = &session.fuzzer.list(None).await[0];
+            assert_eq!(listed.id, attack.id);
+            assert_eq!(serde_json::to_value(&listed.status).unwrap(), status);
+            // The event comes just after the record has ended.
+            let mut ended = None;
+            for _ in 0..200 {
+                ended = session
+                    .event_log
+                    .snapshot(None)
+                    .await
+                    .into_iter()
+                    .find(|event| event.source == "fuzzer" && event.title != "Attack started");
+                if ended.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ended = ended.expect("the attack's end is logged");
+            assert_eq!(ended.title, title, "{}", ended.message);
+            assert!(ended.message.ends_with(tail), "{}", ended.message);
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
