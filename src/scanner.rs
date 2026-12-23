@@ -987,6 +987,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         check_source_code_disclosure(record, &mut findings);
         check_exposed_data_files(record, &mut findings);
         check_exposures(record, &mut findings);
+        check_actuator(record, &mut findings);
     }
     if config.is_rule_enabled("auth") {
         check_auth_issues(record, &mut findings);
@@ -5895,7 +5896,9 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
         for detection in crate::service_map_servers::detect_body(head) {
             // A page about a project quotes these files in its code blocks; the
             // files themselves are served as text.
-            if html && matches!(detection.product_id.as_str(), "git_config" | "dotenv") {
+            if html && matches!(detection.product_id.as_str(), "git_config" | "dotenv")
+                || record.status != Some(200) && detection.product_id == "spring_actuator"
+            {
                 continue;
             }
             let shown = crate::service_map_servers::shown_in_body(&detection.product_id, head);
@@ -5921,6 +5924,118 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
             push(&detection, evidence, false);
         }
     }
+}
+
+/// Spring Boot Actuator's endpoints by how their answers begin, how much each
+/// gives away, and what. The server chooses the path (`/shop/manage/env`), so
+/// a path tells nothing.
+static ACTUATOR_ENDPOINTS: LazyLock<Vec<(&str, Severity, Regex, &str)>> = LazyLock::new(|| {
+    let first_bean =
+        r#""contexts"\s*:\s*\{\s*"[^"]*"\s*:\s*\{\s*"beans"\s*:\s*\{\s*"[^"]*"\s*:\s*\{\s*"#;
+    [
+        (
+            "env",
+            Severity::High,
+            r#""activeProfiles"\s*:\s*\[[^\]]*\]\s*,\s*(?:"defaultProfiles"\s*:\s*\[[^\]]*\]\s*,\s*)?"propertySources"\s*:\s*\["#.into(),
+            "the server's properties and environment, which can hold passwords and keys",
+        ),
+        (
+            "configprops",
+            Severity::High,
+            format!(r#"{first_bean}"prefix"\s*:"#),
+            "the application's settings, which can hold passwords and keys",
+        ),
+        (
+            "beans",
+            Severity::Medium,
+            format!(r#"{first_bean}"aliases"\s*:"#),
+            "the classes the application is made of",
+        ),
+        (
+            "mappings",
+            Severity::Medium,
+            r#""contexts"\s*:\s*\{\s*"[^"]*"\s*:\s*\{\s*"mappings"\s*:\s*\{"#.into(),
+            "every route of the application",
+        ),
+        (
+            "threaddump",
+            Severity::Medium,
+            r#""threads"\s*:\s*\[\s*\{\s*"threadName"\s*:"#.into(),
+            "what each thread of the application is doing",
+        ),
+        (
+            "loggers",
+            Severity::Low,
+            r#""levels"\s*:\s*\[[^\]]*\]\s*,\s*"loggers"\s*:\s*\{"#.into(),
+            "the application's packages and their log levels",
+        ),
+        (
+            "health",
+            Severity::Low,
+            r#""status"\s*:\s*"[A-Z_]+"\s*,\s*"(?:components|details)"\s*:\s*\{\s*"[^"]*"\s*:\s*\{\s*"status"\s*:"#.into(),
+            "the services the application depends on",
+        ),
+        // The index at a path of its own; at `/actuator` the map names it.
+        (
+            "",
+            Severity::Medium,
+            r#""_links"\s*:\s*\{\s*"self"\s*:\s*\{\s*"href"\s*:\s*"[^"]*"\s*,\s*"templated"\s*:\s*false\s*\}\s*,\s*"(?:auditevents|beans|caches|conditions|configprops|env|flyway|health|heapdump|httpexchanges|httptrace|info|integrationgraph|liquibase|logfile|loggers|mappings|metrics|prometheus|quartz|sbom|scheduledtasks|shutdown|startup|threaddump)(?:-[^"]*)?"\s*:"#.into(),
+            "which of its endpoints answer",
+        ),
+    ]
+    .map(|(name, severity, body, shows)| {
+        let body = Regex::new(&format!(r"\A\s*\{{\s*{body}")).expect("valid actuator pattern");
+        (name, severity, body, shows)
+    })
+    .into()
+});
+
+fn check_actuator(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+    let Some(response) = &record.response else {
+        return;
+    };
+    if record.status != Some(200) {
+        return;
+    }
+    let body = &response.body_preview;
+    if is_binary_body(response) {
+        // `JAVA PROFILE 1.`, which a heap dump begins with, in Base64.
+        if body.starts_with("SkFWQSBQUk9GSUxFIDEu") {
+            findings.push(make_finding(
+                record,
+                Severity::High,
+                "info",
+                "Java heap dump exposed",
+                "The memory of a Java application is served at this path. It holds what the application had in memory: passwords, keys, sessions and users' data.",
+                "JAVA PROFILE 1.",
+            ));
+        }
+        return;
+    }
+    if is_html_page_response(response) || javascript_or_css_response(record, response) {
+        return;
+    }
+    let head = &body[..previous_char_boundary(body, body.len().min(EXPOSURE_BODY_BYTES))];
+    let found = ACTUATOR_ENDPOINTS
+        .iter()
+        .find_map(|(name, severity, begins, shows)| {
+            Some((name, severity, begins.find(head)?, shows))
+        });
+    let Some((name, severity, shown, shows)) = found else {
+        return;
+    };
+    let title = format!("Spring Boot Actuator {name} exposed").replace("  ", " ");
+    if findings.iter().any(|finding| finding.title == title) {
+        return;
+    }
+    findings.push(make_finding(
+        record,
+        severity.clone(),
+        "info",
+        title,
+        format!("Spring Boot Actuator answers at this path. It shows {shows}, and should not be reachable from outside."),
+        truncate_evidence(shown.as_str().trim_start(), 120),
+    ));
 }
 
 const EXPOSURE_BODY_BYTES: usize = 64 * 1024;
@@ -12184,6 +12299,128 @@ mod tests {
                 finding_dedup_key(&finding),
                 finding_dedup_key(&scan(&format!("/shop{path}")))
             );
+        }
+    }
+
+    // Only `/actuator` itself was found. The server chooses its path, so
+    // `/shop/manage/env` is told by its answer.
+    #[test]
+    fn actuator_endpoints_are_told_by_their_answers() {
+        let scan = |status: u16, kind: &str, body: &str| -> Vec<(String, Severity, String)> {
+            let mut record = make_record(vec![], vec![("content-type", kind)], body, status);
+            record.path = "/shop/manage/x".into();
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .filter(|finding| finding.title.ends_with(" exposed"))
+                .map(|finding| (finding.title, finding.severity, finding.evidence))
+                .collect()
+        };
+        let json = "application/vnd.spring-boot.actuator.v3+json";
+        let env = r#"{"activeProfiles":["prod"],"propertySources":[{"name":"server.ports","properties":{}}]}"#;
+        for (endpoint, severity, body) in [
+            ("env", Severity::High, env),
+            (
+                "env",
+                Severity::High,
+                "{\n  \"activeProfiles\" : [ ],\n  \"defaultProfiles\" : [ \"default\" ],\n  \"propertySources\" : [ ]\n}",
+            ),
+            (
+                "configprops",
+                Severity::High,
+                r#"{"contexts":{"shop":{"beans":{"a.b-c":{"prefix":"spring.mail","properties":{}}}}}}"#,
+            ),
+            (
+                "beans",
+                Severity::Medium,
+                r#"{"contexts":{"shop":{"beans":{"orders":{"aliases":[],"scope":"singleton"}}}}}"#,
+            ),
+            (
+                "mappings",
+                Severity::Medium,
+                r#"{"contexts":{"shop":{"mappings":{"dispatcherServlets":{}}}}}"#,
+            ),
+            (
+                "threaddump",
+                Severity::Medium,
+                r#"{"threads":[{"threadName":"main","threadId":1}]}"#,
+            ),
+            (
+                "loggers",
+                Severity::Low,
+                r#"{"levels":["OFF","INFO"],"loggers":{"ROOT":{"effectiveLevel":"INFO"}}}"#,
+            ),
+            (
+                "health",
+                Severity::Low,
+                r#"{"status":"UP","components":{"db":{"status":"UP","details":{"database":"H2"}}}}"#,
+            ),
+        ] {
+            let found = scan(200, json, body);
+            assert_eq!(found.len(), 1, "{endpoint}: {found:?}");
+            let (title, how_bad, evidence) = &found[0];
+            assert_eq!(title, &format!("Spring Boot Actuator {endpoint} exposed"));
+            assert_eq!(how_bad, &severity, "{endpoint}");
+            assert!(!evidence.is_empty(), "{endpoint}");
+            assert!(body.contains(evidence.trim_end_matches("...")), "{evidence}");
+        }
+        let index = r#"{"_links":{"self":{"href":"https://example.com/shop/manage","templated":false},"health-path":{"href":"https://example.com/shop/manage/health/{*path}","templated":true}}}"#;
+        let found = scan(200, json, index);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "Spring Boot Actuator exposed");
+        let index = index.replace("/shop/manage", "/actuator");
+        assert_eq!(scan(200, json, &index).len(), 1, "named once");
+
+        let mut headers = http::HeaderMap::new();
+        let kind = http::header::CONTENT_TYPE;
+        headers.insert(kind, "application/octet-stream".parse().unwrap());
+        let dump = b"JAVA PROFILE 1.0.2\0\0\0\0\x08\0\0\x01\x9a\xff\xfe\x01";
+        let mut record = make_record(vec![], vec![], "", 200);
+        record.response = Some(MessageRecord::from_headers_and_body(&headers, dump, 1024));
+        let found = scan_transaction(&record, &ScannerConfig::default());
+        let dump = found
+            .iter()
+            .find(|finding| finding.title == "Java heap dump exposed")
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!(dump.severity, Severity::High);
+
+        for (status, kind, body) in [
+            (404, json, env),
+            (503, json, index.as_str()),
+            (200, "text/html", env),
+            (200, "application/javascript", env),
+            (200, json, r#"{"status":"UP"}"#),
+            (
+                200,
+                json,
+                r#"{"status":"UP","groups":["liveness","readiness"]}"#,
+            ),
+            // A page that quotes one, its schema, and answers that are like one.
+            (
+                200,
+                json,
+                r#"{"text":"{\"activeProfiles\":[],\"propertySources\":[]}"}"#,
+            ),
+            (
+                200,
+                json,
+                r#"{"activeProfiles":{"type":"array"},"propertySources":{"type":"array"}}"#,
+            ),
+            (
+                200,
+                json,
+                r#"{"name":"shop","profiles":["prod"],"propertySources":[]}"#,
+            ),
+            (200, json, r#"{"levels":["easy","hard"],"scores":{}}"#),
+            (200, json, r#"{"contexts":{"shop":{"title":"Orders"}}}"#),
+            (200, json, r#"{"threads":[{"id":1,"title":"Hello"}]}"#),
+            (200, json, r#"{"status":"UP","details":{"count":3}}"#),
+            (
+                200,
+                json,
+                r#"{"_links":{"self":{"href":"https://example.com/api","templated":false},"orders":{"href":"https://example.com/api/orders","templated":false}}}"#,
+            ),
+        ] {
+            assert_eq!(scan(status, kind, body), vec![], "{status} {kind} {body}");
         }
     }
 
