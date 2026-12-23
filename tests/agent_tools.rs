@@ -18,6 +18,7 @@ use sniper::{
     agent::{Answer, AskState, Kind, Mode, Step, Turn, What},
     config::AppConfig,
     match_replace::MatchReplaceRule,
+    model::{MessageRecord, TransactionRecord},
     state::AppState,
 };
 use tokio::{
@@ -118,8 +119,8 @@ impl Fixture {
                 data_dir: dir.clone(),
                 proxy_addr: "127.0.0.1:0".parse().unwrap(),
                 ui_addr: "127.0.0.1:0".parse().unwrap(),
-                max_entries: 100,
-                max_transaction_entries: 100,
+                max_entries: 1_000,
+                max_transaction_entries: 1_000,
                 body_preview_bytes: 256 * 1024,
             })
             .unwrap(),
@@ -165,6 +166,31 @@ impl Fixture {
             )
             .await;
         assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    }
+
+    /// Puts a request in History that nobody sent. One with no path is a
+    /// CONNECT tunnel.
+    async fn row(&self, scheme: &str, host: &str, path: &str) {
+        let message = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+        let (now, host) = (chrono::Utc::now(), host.to_string());
+        let record = match path {
+            "" => TransactionRecord::tunnel(now, host, Some(200), 1, message, vec![]),
+            path => TransactionRecord::http(
+                now,
+                "GET".into(),
+                scheme.into(),
+                host,
+                path.into(),
+                Some(200),
+                1,
+                message.clone(),
+                Some(message),
+                vec![],
+                None,
+                None,
+            ),
+        };
+        self.state.session().await.store.insert(record).await;
     }
 
     async fn post(&self, path: &str, body: &Value) -> reqwest::Response {
@@ -706,6 +732,48 @@ async fn a_request_leaves_with_its_body() {
         .answer(fixture.session, card, Answer::Send);
     let answer = sending.await.unwrap().unwrap();
     assert!(answer.contains("found name=alice"), "{answer}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_map_says_what_its_limits_left_out() {
+    let fixture = Fixture::start().await;
+    for number in 0..502 {
+        let host = format!("host-{number}.example.com");
+        fixture.row("https", &host, "/orders").await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let map = tools.call("service_map", json!({})).await.unwrap();
+    assert!(!map.contains("host-0.example.com"), "{map}");
+    let line = "2 of 502 requests are left out: the Map holds 500 origins. \
+        With `origin` it reads one alone, also one that is not here.\n";
+    assert!(map.contains(line), "{map}");
+    // The newest are in it, and one that is not can be read.
+    let alone = json!({ "origin": "https://host-0.example.com" });
+    let alone = tools.call("service_map", alone).await.unwrap();
+    assert!(alone.contains("/orders"), "{alone}");
+    assert!(!alone.contains("left out"), "{alone}");
+
+    let fixture = Fixture::start().await;
+    for number in 0..501 {
+        let path = format!("/orders/{number}");
+        fixture.row("https", "example.com", &path).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    for (arguments, line) in [
+        (
+            json!({}),
+            "Some endpoints are left out: the Map holds 2000, and 500 of one origin. \
+             With `origin` it reads one alone, also one that is not here.\n",
+        ),
+        (
+            json!({ "origin": "https://example.com" }),
+            "Some endpoints are left out: the Map holds 500 of one origin. \
+             history_search with `host` finds the rest.\n",
+        ),
+    ] {
+        let map = tools.call("service_map", arguments).await.unwrap();
+        assert!(map.contains(line), "{map}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

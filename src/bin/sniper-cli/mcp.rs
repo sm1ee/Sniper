@@ -14,6 +14,7 @@ use std::{
 
 use sniper::{
     agent::hidden::{Text, CUT},
+    service_map::ServiceMapSnapshot,
     service_map_auth::{mask, signs_in},
 };
 use tokio::{
@@ -1131,6 +1132,45 @@ fn finding_text(finding: &FindingSummary) -> String {
     )
 }
 
+/// What the limits of the Map left out of it, in one line.
+fn left_out_text(snapshot: &ServiceMapSnapshot, whole: bool) -> String {
+    let stopped = |by: &str| snapshot.stopped_by.iter().any(|reason| reason == by);
+    let limits = &snapshot.limits;
+    let mut text = String::new();
+    // Read alone, an origin has all its rows.
+    if snapshot.omitted_rows > 0 && !whole {
+        text += &format!(
+            "{} of {} requests are left out: {}. ",
+            snapshot.omitted_rows,
+            snapshot.considered_rows - snapshot.non_http_rows,
+            match stopped("origins_limit") {
+                true => format!("the Map holds {} origins", limits.origins),
+                false => "their address cannot be read".to_string(),
+            }
+        );
+    }
+    if stopped("endpoints_limit") {
+        let one = limits.endpoints_per_origin;
+        text += &match whole {
+            true => format!(
+                "Some endpoints are left out: the Map holds {one} of one origin. \
+                 history_search with `host` finds the rest."
+            ),
+            false => format!(
+                "Some endpoints are left out: the Map holds {}, and {one} of one origin. ",
+                limits.endpoints
+            ),
+        };
+    }
+    if !whole && (stopped("origins_limit") || stopped("endpoints_limit")) {
+        text += "With `origin` it reads one alone, also one that is not here.";
+    }
+    match text.trim_end() {
+        "" => String::new(),
+        text => format!("{text}\n"),
+    }
+}
+
 fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) -> String {
     let mut text = match runtime.scope_patterns.as_slice() {
         [] => "Scope: not set\n".to_string(),
@@ -1142,6 +1182,7 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
             runtime.excluded_scope_patterns.join(", ")
         );
     }
+    text += &left_out_text(&map.snapshot, whole);
     let endpoints = if whole { 500 } else { 40 };
     for origin in &map.origins {
         let place = match (runtime.scope_patterns.is_empty(), origin.in_scope) {
