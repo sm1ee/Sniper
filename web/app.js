@@ -9222,6 +9222,7 @@ function resetEventLogUiState() {
 async function loadEventLog() {
   const sessionId = currentSessionId();
   const loadGeneration = ++_eventLogLoadGeneration;
+  const newest = state.eventLog[0];
   const mutationGeneration = _eventLogMutationGeneration;
   const clearGeneration = _eventLogClearGeneration;
   // The whole log is megabytes. It is read once, for the screen that shows it.
@@ -9236,7 +9237,9 @@ async function loadEventLog() {
     const entries = jsonArray(await response.json());
     if (!isCurrent()) return;
     // What came while this was read is at the top of what is held.
-    const came = _eventLogMutationGeneration - mutationGeneration;
+    let came = _eventLogMutationGeneration - mutationGeneration;
+    // The one that was the newest can have gone on since.
+    if (state.eventLog[came] !== newest) came += 1;
     const ids = new Set(entries.map((entry) => entry.id));
     // A part goes on in what is held, unless events were missed between them.
     const isPart = limit === EVENT_LOG_PAGE && entries.length >= limit;
@@ -9267,7 +9270,8 @@ function applyEventLogEntry(entry) {
   if (!entry || typeof entry !== "object" || !entry.id) {
     return false;
   }
-  _eventLogMutationGeneration += 1;
+  // The newest one goes on, with a new count, or another one came.
+  if (entry.id !== state.eventLog[0]?.id) _eventLogMutationGeneration += 1;
   state.eventLog = mergeEventLogEntries([entry], state.eventLog);
   // Many can come at once: they are drawn once a frame.
   _eventLogFrame ||= requestAnimationFrame(() => {
@@ -20296,6 +20300,12 @@ function eventLogMessage(message) {
   return [before, pill, message.slice(before.length + method.length)].filter(Boolean);
 }
 
+// How many times what a row says was said: the server counts what is said
+// again and again in one entry.
+function eventLogTimes(row) {
+  return (row.entries || [row.entry]).reduce((times, { count }) => times + (count || 1), 0);
+}
+
 function eventLogNode(row, lead) {
   const make = (tag, name, ...inside) => {
     const node = document.createElement(tag);
@@ -20309,6 +20319,7 @@ function eventLogNode(row, lead) {
     return heading;
   }
   const { entry, count, isOpen, isInside } = row;
+  const times = eventLogTimes(row);
   const { title, level } = entry;
   const place = eventLogFacts(entry).place;
   const node = make("div", "event-log-row");
@@ -20338,7 +20349,7 @@ function eventLogNode(row, lead) {
     node.append(from);
   }
   if (!isInside || !message) text.append(make("span", "event-log-title", title));
-  if (count) text.append(" ", make("span", "event-log-count", `×${count}`));
+  if (times > 1) text.append(" ", make("span", "event-log-count", `×${times}`));
   if (message && !isOpen) text.append(isInside ? "" : " ", make("span", "event-log-message", ...eventLogMessage(message)));
   node.append(text);
   if (lead) {
@@ -20367,7 +20378,7 @@ function drawEventLog() {
   let at = list.firstChild;
   for (const row of eventLogRows()) {
     const lead = row.day || row.count ? "" : eventLogLead(row.entry);
-    const is = [row.day, row.count, row.isOpen, row.isInside, lead, view.place, row.entry?.id].join();
+    const is = [row.day, row.count, row.isOpen, row.isInside, lead, view.place, row.entry?.id, row.entry?.captured_at].join();
     let node = have.get(row.key);
     if (!node || node._is !== is) {
       const made = eventLogNode(row, lead);
@@ -20447,7 +20458,8 @@ function eventLogCopyText(row) {
   return (row.entries || [row.entry]).map((entry) => {
     const { title, message } = entry;
     const said = message.startsWith(`${title}: `) ? message : [title, message].filter(Boolean).join("  ");
-    return [formatTimestamp(entry.captured_at), eventLogFacts(entry).place, said].join("  ");
+    const times = entry.count ? [`×${entry.count}`] : [];
+    return [formatTimestamp(entry.captured_at), eventLogFacts(entry).place, said, ...times].join("  ");
   }).join("\n");
 }
 

@@ -58,7 +58,7 @@ function fixture(log = []) {
   const list = new Node("div"), went = [], toasts = [];
   const els = { eventLogList: list, eventLogSearch: { value: "" }, eventLogProblems: new Node("button") };
   const context = loadFunctions([
-    "newEventLogView", "eventLogFacts", "eventLogRows", "eventLogDay", "eventLogLead", "eventLogNode", "eventLogMessage", "drawEventLog",
+    "newEventLogView", "eventLogFacts", "eventLogRows", "eventLogDay", "eventLogLead", "eventLogTimes", "eventLogNode", "eventLogMessage", "drawEventLog",
     "markEventLogSelection", "selectEventLogRow", "moveEventLogSelection", "toggleEventLogGroup", "openEventLogEntry",
     "eventLogCopyText", "renderEventLog", "methodTone", "formatHeldTime", "formatTimestamp", "setToggleButton",
   ], {
@@ -105,6 +105,26 @@ test("entries that follow each other and say the same are one row with a count, 
   // Another level is another thing.
   const mixed = fixture([event("OAST", { level: "warn" }), event("OAST")]);
   assert.equal(mixed.rows().length, 2);
+});
+
+test("an entry that the server counted says so, alone and in a group", () => {
+  const unread = event("Request not read", { level: "warn", message: "It said no." });
+  const f = fixture([{ ...unread, count: 12 }]);
+  assert.equal(inText(f.rows()[0], "event-log-count"), "×12");
+  assert.equal(inText(f.rows()[0], "event-log-message"), "It said no.");
+  assert.equal(f.rows()[0].attributes["aria-expanded"], undefined, "there is nothing to open");
+  assert.match(f.context.eventLogCopyText(f.rows()[0]._row), /It said no\.\s+×12$/);
+  // It goes on in its place, and its row says the new number and time.
+  f.state.eventLog = [{ ...unread, count: 13, captured_at: event("later").captured_at }];
+  f.context.drawEventLog();
+  assert.equal(inText(f.rows()[0], "event-log-count"), "×13");
+  assert.equal(f.rows().length, 1);
+  // Another message of the same title: the group's row says them all.
+  f.state.eventLog = [event("Request not read", { level: "warn", message: "Another." }), ...f.state.eventLog];
+  f.context.drawEventLog();
+  assert.equal(inText(f.rows()[0], "event-log-count"), "×14");
+  f.context.toggleEventLogGroup(f.rows()[0]._row);
+  assert.deepEqual(f.rows().slice(1).map(row => inText(row, "event-log-count")), [undefined, "×13"]);
 });
 
 test("only a warning and an error have a mark", () => {

@@ -6927,7 +6927,8 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
                     "captured_at":{"type":"string","format":"date-time"},
                     "level":{"type":"string","enum":["info","warn","error"]},
                     "source":{"type":"string"}, "title":{"type":"string"},
-                    "message":{"type":"string"}
+                    "message":{"type":"string"},
+                    "count":{"type":"integer","minimum":2,"description":"How many times it was said in a row; captured_at is the last. Absent for once."}
                 }
             }
         }),

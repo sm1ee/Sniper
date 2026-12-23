@@ -80,6 +80,31 @@ test("event-log parsing completed after a newer read stays stale", async () => {
   assert.equal(f.rendered.length, 2);
 });
 
+test("an entry that goes on while the log is read keeps its place and its count", async () => {
+  const f = fixture();
+  const loading = f.context.loadEventLog();
+  // Said twice more, then something else, which goes on too.
+  for (const [id, count] of [["fixture-saved", 2], ["fixture-saved", 3], ["fixture-new", undefined], ["fixture-new", 2]]) {
+    f.context.applyEventLogEntry({ ...entry(id), count });
+  }
+  // The answer is from before that, and has one that was missed.
+  f.resolve(0, [entry("fixture-saved"), entry("fixture-missed"), entry("fixture-old")]);
+  await loading;
+  assert.deepEqual(ids(f), ["fixture-new", "fixture-saved", "fixture-missed", "fixture-old"]);
+  assert.deepEqual(Array.from(f.state.eventLog.slice(0, 2), item => item.count), [2, 3]);
+});
+
+test("an entry of the log that only went on does not push missed ones down", async () => {
+  const f = fixture();
+  f.state.eventLog = [entry("fixture-saved"), entry("fixture-old")];
+  const loading = f.context.loadEventLog();
+  for (const count of [2, 3, 4]) f.context.applyEventLogEntry({ ...entry("fixture-saved"), count });
+  f.resolve(0, [{ ...entry("fixture-saved"), count: 2 }, entry("fixture-missed"), entry("fixture-old")]);
+  await loading;
+  assert.deepEqual(ids(f), ["fixture-saved", "fixture-missed", "fixture-old"]);
+  assert.equal(f.state.eventLog[0].count, 4);
+});
+
 for (const duringParsing of [false, true]) {
   test(`switching sessions rejects old event-log data ${duringParsing ? "during parsing" : "before the response"}`, async () => {
     const f = fixture(), body = deferred();

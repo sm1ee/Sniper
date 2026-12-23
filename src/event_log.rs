@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 const MAX_EVENT_LOG_BROADCAST_CAPACITY: usize = 4096;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventLevel {
     Info,
@@ -51,6 +51,10 @@ pub struct EventLogEntry {
     pub source: String,
     pub title: String,
     pub message: String,
+    /// How many times it was said in a row, once more than once; `captured_at`
+    /// is the last. An older version reads the entry without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
 }
 
 pub struct EventLogStore {
@@ -117,9 +121,25 @@ impl EventLogStore {
             source: source.into(),
             title: without_queries(&title.into()),
             message: without_queries(&message.into()),
+            count: None,
         };
 
         let mut entries = self.entries.write().await;
+        let newest = entries.front_mut().filter(|newest| {
+            newest.level == entry.level
+                && newest.source == entry.source
+                && newest.title == entry.title
+                && newest.message == entry.message
+                && newest.about == entry.about
+        });
+        // A device that says the same all day would push the rest out.
+        if let Some(newest) = newest {
+            newest.count = Some(newest.count.unwrap_or(1) + 1);
+            newest.captured_at = entry.captured_at;
+            let entry = newest.clone();
+            let _ = self.events.send(entry.clone());
+            return (entry, Vec::new());
+        }
         entries.push_front(entry.clone());
         let mut evicted = Vec::new();
         while entries.len() > self.max_entries {
@@ -133,6 +153,11 @@ impl EventLogStore {
 
     pub async fn remove_and_restore(&self, id: Uuid, restore: Vec<EventLogEntry>) -> bool {
         let mut entries = self.entries.write().await;
+        let said = entries.iter_mut().find(|entry| entry.id == id);
+        if let Some((entry, count)) = said.and_then(|entry| entry.count.map(|n| (entry, n))) {
+            entry.count = (count > 2).then_some(count - 1);
+            return true;
+        }
         let before = entries.len();
         entries.retain(|entry| entry.id != id);
         let removed = entries.len() < before;
@@ -278,6 +303,59 @@ mod tests {
             entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
             vec![old.id]
         );
+    }
+
+    // A device whose requests nobody can read filled the log with one line.
+    #[tokio::test]
+    async fn an_entry_that_says_what_the_newest_one_says_is_counted_in_it() {
+        let store = EventLogStore::new(10);
+        let mut told = store.subscribe();
+        let say = |title| store.push(EventLevel::Warn, "proxy", title, "It said no.");
+        let first = say("Request not read").await;
+        for _ in 0..2 {
+            say("Request not read").await;
+        }
+        let read = |entries: &Vec<EventLogEntry>| serde_json::to_value(entries).unwrap();
+        let written = read(&store.snapshot(None).await);
+        assert_eq!(written.as_array().unwrap().len(), 1, "{written}");
+        assert_eq!(written[0]["count"], 3);
+        // The window puts it in the place of the one with its id.
+        assert_eq!(written[0]["id"], serde_json::json!(first.id));
+        assert!(store.snapshot(None).await[0].captured_at >= first.captured_at);
+        let mut last = None;
+        while let Ok(entry) = told.try_recv() {
+            last = Some(entry);
+        }
+        assert_eq!(serde_json::to_value(last).unwrap(), written[0]);
+
+        // Another one between them starts a new one, and so does another item.
+        say("Something else").await;
+        say("Request not read").await;
+        for item in [Uuid::new_v4(), Uuid::new_v4()] {
+            store
+                .push_about(
+                    EventLevel::Info,
+                    "replay",
+                    "Request sent",
+                    "",
+                    ("history", item),
+                )
+                .await;
+        }
+        let written = read(&store.snapshot(None).await);
+        assert_eq!(written.as_array().unwrap().len(), 5, "{written}");
+        assert!(written[2].get("count").is_none(), "{written}");
+        assert_eq!(written[4]["count"], 3);
+
+        // What is taken back takes back itself alone.
+        let store = EventLogStore::new(10);
+        let once = || store.push_with_evicted(EventLevel::Info, "sequence", "Started", "", None);
+        once().await;
+        let (again, evicted) = once().await;
+        assert!(store.remove_and_restore(again.id, evicted).await);
+        let written = read(&store.snapshot(None).await);
+        assert_eq!(written.as_array().unwrap().len(), 1, "{written}");
+        assert!(written[0].get("count").is_none(), "{written}");
     }
 
     #[tokio::test]

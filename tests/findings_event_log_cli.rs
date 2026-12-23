@@ -73,6 +73,7 @@ impl SessionData {
                     "title": format!("{label} event {index}"),
                     "message": "Synthetic saved event only.",
                     "about": {"screen": "history", "id": Uuid::new_v4()},
+                    "count": index + 2,
                 })
             })
             .collect();
