@@ -2286,10 +2286,11 @@ pub async fn running(ctx: &LaunchContext<'_>, kind: BrowserKind) -> Running {
     let written = profile.join(driver.port_file());
     let server_name = driver.server_name(ctx.proxy_addr.port(), &profile);
     let owner = tokio::task::spawn_blocking(move || {
+        // Held over what follows, as a launch does: a record that is found dead is
+        // removed, and that one must not be the launch's new one.
         let live = live_profiles()
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let exe = find_executable(kind).unwrap_or_default();
         current_owner(&profile, &live, &exe, driver)
     });
