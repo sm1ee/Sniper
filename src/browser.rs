@@ -977,6 +977,8 @@ enum Started {
     },
     /// An already-running browser took the request.
     Reused(Owner),
+    /// A browser still opening its first window, which can take the page then.
+    Settling(std::time::Instant),
 }
 
 async fn launch_at(
@@ -1038,10 +1040,11 @@ async fn launch_at(
                 // starting the binary again just opens another window in it. This
                 // is what makes the button work on macOS, where closing the last
                 // window leaves the process running.
-                let still_starting = owner
+                let settles = owner
                     .started
-                    .is_some_and(|at| at.elapsed() < ctx.startup_settle);
-                if !still_starting {
+                    .map(|at| at + ctx.startup_settle)
+                    .filter(|at| *at > std::time::Instant::now());
+                if settles.is_none() {
                     let Some(slot) = HandoffSlot::take(&profile) else {
                         return Err(LaunchError::TooMany(format!(
                             "{MAX_HANDOFFS_PER_PROFILE} windows are already being opened in \
@@ -1068,7 +1071,11 @@ async fn launch_at(
                     let child = spawn_browser(exe, &args, &profile, false)?;
                     reap_in_background(child, slot);
                 }
-                Started::Reused(owner)
+                match settles {
+                    // Two requests that name no page are one intent.
+                    Some(at) if request.url.is_some() => Started::Settling(at),
+                    _ => Started::Reused(owner),
+                }
             }
             Some(owner) => {
                 let detail = if owner.proxy.is_empty() {
@@ -1208,6 +1215,11 @@ async fn launch_at(
 
     let mut reused_has_port = false;
     let (mut pid, mut reused, mut exited, own_port, color, sign_ins_copied) = match started {
+        Started::Settling(at) => {
+            tokio::time::sleep_until(at.into()).await;
+            // Decided again, since the browser may have quit meanwhile.
+            return Box::pin(launch_at(ctx, kind, exe, request)).await;
+        }
         Started::New {
             pid,
             exited,
@@ -5079,6 +5091,48 @@ mod tests {
                 fs::read_to_string(&calls).unwrap().lines().count(),
                 1,
                 "the second request started nothing"
+            );
+        }
+
+        // The answer named the page as opened, and nothing had opened it.
+        #[tokio::test]
+        async fn a_page_asked_for_while_the_browser_starts_is_opened_once_it_has_settled() {
+            let fixture = Fixture::new();
+            let calls = fixture.dir.join("calls.txt");
+            let exe = fixture.open_browser(&format!(
+                "for page; do :; done; echo \"$page\" >> '{}'",
+                calls.display()
+            ));
+            let mut ctx = fixture.ctx();
+            ctx.startup_settle = Duration::from_millis(1500);
+            let page = |name: &str| LaunchRequest {
+                url: Some(format!("https://example.com/{name}")),
+                ..LaunchRequest::default()
+            };
+
+            let started = std::time::Instant::now();
+            let first = launch_at(&ctx, BrowserKind::Chromium, &exe, page("a"))
+                .await
+                .unwrap();
+            let second = launch_at(&ctx, BrowserKind::Chromium, &exe, page("b"))
+                .await
+                .unwrap();
+            assert!(second.reused);
+            assert_eq!(second.pid, first.pid);
+
+            for _ in 0..100 {
+                if fs::read_to_string(&calls).is_ok_and(|text| text.lines().count() == 2) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                fs::read_to_string(&calls).unwrap(),
+                "https://example.com/a\nhttps://example.com/b\n"
+            );
+            assert!(
+                started.elapsed() > ctx.startup_settle,
+                "not while the first window opens"
             );
         }
 
