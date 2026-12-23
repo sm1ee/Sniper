@@ -6415,17 +6415,43 @@ body.pane-resizing-y {
   opacity: 0.4;
 }
 
-/* A group of tabs: a tray under its name and its tabs, as high as one tab so
-   that the row is. A folded one is its name, and the open tab if it is in it. */
+/* A group of tabs: one frame around its name and its tabs, which have none of
+   their own, as high as one tab so that the row is. A folded one is its name,
+   and the open tab if it is in it. */
 .replay-tab-group {
+  --group: var(--text);
   display: flex;
   align-items: center;
   flex: 0 0 auto;
   flex-wrap: inherit;
-  gap: 4px;
+  gap: 2px;
   min-width: 0;
+  padding: 2px;
+  border: 1px solid color-mix(in srgb, var(--group) 30%, transparent);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--text) 7%, transparent);
+  background: color-mix(in srgb, var(--group) 5%, transparent);
+}
+
+.replay-tab-group > .replay-tab {
+  border: none;
+  border-radius: 6px;
+  background: none;
+}
+
+.replay-tab-group > .replay-tab.active {
+  background: var(--point-soft);
+}
+
+.replay-tab-group > .replay-tab:is(.active, .selected) {
+  box-shadow: inset 0 0 0 1px var(--point-border);
+}
+
+.replay-tab-group > .replay-tab > :is(.replay-tab-button, .replay-tab-name-input) {
+  padding-block: 2px;
+}
+
+.replay-tab-group > .replay-tab > .replay-tab-close:hover {
+  border-radius: 0 6px 6px 0;
 }
 
 .replay-tab-rows.wrap .replay-tab-group {
@@ -6439,12 +6465,12 @@ body.pane-resizing-y {
   align-items: center;
   gap: 6px;
   max-width: 180px;
-  min-height: 26px;
+  min-height: 25px;
   padding: 0 8px;
   border: none;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--text-soft);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--group) 16%, transparent);
+  color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -6467,8 +6493,7 @@ body.pane-resizing-y {
 }
 
 .replay-tab-group-name:hover {
-  color: var(--text);
-  background: color-mix(in srgb, var(--text) 7%, transparent);
+  background: color-mix(in srgb, var(--group) 26%, transparent);
 }
 
 .replay-tab-button,
@@ -6606,12 +6631,22 @@ body.pane-resizing-y {
 }
 
 /* A group on their row. */
-.replay-tab-list-agent > .replay-tab-group:not(.dragging) {
-  background: rgba(70, 130, 210, 0.16);
+.replay-tab-list-agent > .replay-tab-group {
+  --group: rgb(70, 130, 210);
+  border-color: rgba(70, 130, 210, 0.5);
 }
 
-.replay-tab-list-agent > .replay-tab-group > .replay-tab-group-name:not(:hover) {
-  color: var(--info);
+.replay-tab-list-agent > .replay-tab-group > .replay-tab-group-name {
+  background: rgba(70, 130, 210, 0.3);
+}
+
+.replay-tab-list-agent > .replay-tab-group > .replay-tab {
+  background: none;
+}
+
+.replay-tab-list-agent > .replay-tab-group > .replay-tab.active {
+  background: rgba(70, 130, 210, 0.22);
+  box-shadow: inset 0 0 0 1px rgba(70, 130, 210, 0.8);
 }
 
 /* Who opened the tab, before its name. The name keeps the room it has on any
