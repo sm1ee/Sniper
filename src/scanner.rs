@@ -4785,6 +4785,31 @@ fn is_auth_cookie_name(name: &str) -> bool {
 
 // ── Rule 9: Information Disclosure ──
 
+/// Whether a page is a listing that a server made of a directory. Each has the
+/// path in its title or its heading, and then what that server alone writes: an
+/// article that speaks of "Index of /" has one of the two at most.
+fn is_directory_listing(body: &str) -> bool {
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)<(?:title|h[1-6])>\s*(?:index of|directory listing for)\s*\[?/").unwrap()
+    });
+    // Python's list, and IIS's, whose heading is the host and the path.
+    static WHOLE: LazyLock<Regex> = LazyLock::new(|| {
+        let python = r"directory listing for /[^<]*</h1>\s*<hr>\s*<ul>";
+        let iis = r"[^<]* - /[^<]*</h1><hr>\s*<pre>";
+        Regex::new(&format!("(?i)<h1>(?:{python}|{iis})")).unwrap()
+    });
+    // nginx has only the link in place of Apache's words.
+    [
+        "parent directory",
+        "last modified",
+        r#"<a href="../">../</a>"#,
+    ]
+    .iter()
+    .any(|row| contains_ascii_ci(body, row))
+        && HEADING.is_match(body)
+        || WHOLE.is_match(body)
+}
+
 fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let response = match &record.response {
         Some(r) => r,
@@ -4809,6 +4834,8 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
             .build([
                 "index of /",
                 "directory listing for",
+                // IIS names neither.
+                "</h1><hr>",
                 "<wsdl:definitions",
                 "<definitions",
             ])
@@ -4818,7 +4845,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     let mut may_wsdl = false;
     if INFO_MARKERS.is_match(body) {
         for m in INFO_MARKERS.find_iter(body) {
-            if m.pattern().as_usize() < 2 {
+            if m.pattern().as_usize() < 3 {
                 may_dir_listing = true;
             } else {
                 may_wsdl = true;
@@ -4829,10 +4856,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         }
     }
 
-    // Directory listing detection (zero-alloc ASCII-CI search)
-    if may_dir_listing
-        && (contains_ascii_ci(body, "parent directory") || contains_ascii_ci(body, "last modified"))
-    {
+    if may_dir_listing && is_directory_listing(body) {
         findings.push(make_finding(
             record,
             Severity::Medium,
@@ -10452,6 +10476,78 @@ mod tests {
                 .any(|f| f.category == "info" && f.title.contains("Directory listing")),
             "Should detect directory listing"
         );
+    }
+
+    // nginx writes no "Parent Directory", and Python and IIS have headings of
+    // their own: only Apache's listing was found.
+    #[test]
+    fn a_directory_listing_is_told_by_what_its_server_writes() {
+        let is_listing = |body: &str| {
+            let record = make_record(vec![], vec![("content-type", "text/html")], body, 200);
+            findings_for_rule(&record, "info")
+                .iter()
+                .any(|found| found.title == "Directory listing enabled")
+        };
+        for (server, body) in [
+            (
+                "nginx",
+                "<html>\r\n<head><title>Index of /files/</title></head>\r\n<body>\r\n<h1>Index of /files/</h1><hr><pre><a href=\"../\">../</a>\r\n<a href=\"a.txt\">a.txt</a>      01-Jan-2026 00:00      12\r\n</pre><hr></body>\r\n</html>",
+            ),
+            (
+                "Apache",
+                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\n<html>\n <head>\n  <title>Index of /files</title>\n </head>\n <body>\n<h1>Index of /files</h1>\n  <table>\n   <tr><th><a href=\"?C=N;O=D\">Name</a></th><th><a href=\"?C=M;O=A\">Last modified</a></th></tr>\n",
+            ),
+            (
+                "Apache without FancyIndexing",
+                "<html>\n <head>\n  <title>Index of /files</title>\n </head>\n <body>\n<h1>Index of /files</h1>\n<ul><li><a href=\"/\"> Parent Directory</a></li>\n<li><a href=\"a.txt\"> a.txt</a></li>\n</ul>",
+            ),
+            (
+                "lighttpd",
+                "<title>Index of /files/</title>\n</head>\n<body>\n<h2>Index of /files/</h2>\n<div class=\"list\">\n<table><thead><tr><th class=\"n\">Name</th><th class=\"m\">Last Modified</th>",
+            ),
+            (
+                "Tomcat",
+                "<html><head><title>Directory Listing For [/files/]</title></head><body><h1>Directory Listing For [/files/]</h1><td><strong>Last Modified</strong></td>",
+            ),
+            (
+                "Python",
+                "<!DOCTYPE HTML>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Directory listing for /files/</title>\n</head>\n<body>\n<h1>Directory listing for /files/</h1>\n<hr>\n<ul>\n<li><a href=\"a.txt\">a.txt</a></li>\n</ul>\n<hr>\n</body>\n</html>\n",
+            ),
+            (
+                "IIS",
+                "<html><head><title>shop.example.com - /files/</title></head><body><H1>shop.example.com - /files/</H1><hr>\r\n\r\n<pre><A HREF=\"/\">[To Parent Directory]</A><br><br> 1/1/2026 10:00 AM &lt;dir&gt; <A HREF=\"/files/old/\">old</A><br></pre><hr></body></html>",
+            ),
+            (
+                "IIS at the root",
+                "<html><head><title>shop.example.com - /</title></head><body><H1>shop.example.com - /</H1><hr>\r\n\r\n<pre> 1/1/2026 10:00 AM 12 <A HREF=\"/a.txt\">a.txt</A><br></pre><hr></body></html>",
+            ),
+        ] {
+            assert!(is_listing(body), "{server}");
+        }
+        for (page, body) in [
+            (
+                "an article on listings",
+                "<title>Turn off directory listings</title><h1>Turn off directory listings</h1><p>A page that says \"Index of /files\" with a link to the Parent Directory shows your files.</p><footer>Last modified: 2026-01-01</footer>",
+            ),
+            (
+                "an article that quotes one",
+                "<h1>nginx autoindex</h1><pre>&lt;h1&gt;Index of /files/&lt;/h1&gt;&lt;hr&gt;&lt;pre&gt;&lt;a href=\"../\"&gt;../&lt;/a&gt;</pre><p>Last modified 1 January</p><a href=\"../\">Up</a>",
+            ),
+            (
+                "the index of a book",
+                "<title>Index of terms</title><h1>Index of terms</h1><hr><ul><li><a href=\"a.html\">A</a></li></ul><a href=\"../\">Parent directory</a>",
+            ),
+            (
+                "a manual of a command",
+                "<h1>ls</h1><hr><p>Prints a directory listing for /var/www, for one.</p><ul><li><a href=\"-l\">-l</a> shows when a file was last modified</li></ul>",
+            ),
+            (
+                "a heading with a dash",
+                "<h1>Prices - /month</h1><hr><p>Last modified today</p><pre>12</pre>",
+            ),
+        ] {
+            assert!(!is_listing(body), "{page}");
+        }
     }
 
     #[test]
