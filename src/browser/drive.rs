@@ -702,7 +702,7 @@ const SLOW: &str =
      close the tab if it is yours.";
 const NOT_READ: &str = "This page is not read, so no text in it is waited for.";
 const NOT_KEPT: &str =
-    "A new tab did not stay open: it was for a download, or the browser blocked it.";
+    "A new tab did not stay open: it was for a download, closed itself, or the browser blocked it.";
 const NOT_THEIRS: &str = "This tab is the person's, so it stays open.";
 const A_FILE: &str = "The page asks for a file, which only the person can choose.";
 

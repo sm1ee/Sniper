@@ -919,16 +919,33 @@ impl Driver<'_> {
             return Ok(());
         }
         for _ in 0..10 {
-            let tabs = self.browser.tabs().await?;
-            let new = tabs.into_iter().find(|tab| !self.seen.contains(&tab.id));
-            if let Some(tab) = new {
-                self.seen.insert(tab.id.clone());
-                self.drive.own.insert(tab.id.clone());
+            let wire = self.wire().await?;
+            let targets = wire.call("Target.getTargets", json!({})).await?;
+            // The person can open a tab at any time, and that one is theirs.
+            let new = targets["targetInfos"].as_array().into_iter().flatten();
+            let new = new
+                .filter(|it| {
+                    it["type"] == "page" && it["openerId"].as_str() == self.drive.tab.as_deref()
+                })
+                .filter_map(|it| it["targetId"].as_str())
+                .find(|id| !self.seen.contains(*id));
+            if let Some(id) = new {
+                self.seen.insert(id.to_string());
+                self.drive.own.insert(id.to_string());
                 self.drive.before = self.drive.tab.clone();
-                self.switch(tab.id.clone()).await?;
+                self.take_notes();
+                let told = self.notes.len();
                 self.notes.push("It opened in a new tab.".to_string());
-                self.arrives(&tab.id).await?;
-                return quiet(self.wire().await?).await;
+                let arrived = self.arrives(id).await;
+                let there = |tab: &Target| tab.id == id;
+                if arrived.is_err() && !self.browser.tabs().await?.iter().any(there) {
+                    self.take_notes();
+                    self.notes[told] = NOT_KEPT.to_string();
+                    self.wire = None;
+                    self.drive.tab = self.drive.before.take();
+                    return Ok(());
+                }
+                return arrived;
             }
             sleep(Duration::from_millis(100)).await;
         }
@@ -936,10 +953,11 @@ impl Driver<'_> {
         Ok(())
     }
 
-    /// Waits for the first page of a new tab. Its request was sent before this
-    /// connection was there, and until it is answered the tab shows an empty
-    /// page that is as quiet as one can be.
+    /// Goes to a new tab and waits for its first page. The request for it was
+    /// sent before this connection was there, and until it is answered the tab
+    /// shows an empty page that is as quiet as one can be.
     async fn arrives(&mut self, id: &str) -> Result<(), String> {
+        self.switch(id.to_string()).await?;
         let until = Instant::now() + QUIET;
         while origin(&self.document().await?.1).is_none() {
             let tabs = self.browser.tabs().await?;
@@ -954,7 +972,7 @@ impl Driver<'_> {
             let wire = self.wire().await?;
             wire.pause(Duration::from_millis(200)).await?;
         }
-        Ok(())
+        quiet(self.wire().await?).await
     }
 
     async fn read(&mut self) -> Result<Page, String> {
@@ -2032,11 +2050,30 @@ mod tests {
     async fn a_tab_that_does_not_stay_is_told() {
         let (shop, mut drive) = (shop().await, Drive::default());
         round(&shop, &mut drive, &[]).await.unwrap();
-        shop.with(|browser| browser.click = Some(Brings::NoTab));
-        let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
-        assert_eq!((outcome.done, outcome.failed), (1, None));
-        assert_eq!(outcome.notes, [NOT_KEPT]);
-        assert_eq!(drive.page.unwrap().url, SHOP);
+        for brings in [Brings::NoTab, Brings::Tab("https://shop.example.com/a.zip")] {
+            shop.with(|browser| (browser.click, browser.fleeting) = (Some(brings), true));
+            let outcome = round(&shop, &mut drive, &[click(false)]).await.unwrap();
+            assert_eq!((outcome.done, outcome.failed), (1, None));
+            assert_eq!(outcome.notes, [NOT_KEPT]);
+            assert_eq!(drive.page.as_ref().unwrap().url, SHOP);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tab_that_the_person_opens_meanwhile_stays_theirs() {
+        let help = "https://shop.example.com/help";
+        for (brings, url) in [(Brings::NoTab, SHOP), (Brings::Tab(help), help)] {
+            let (shop, mut drive) = (shop().await, Drive::default());
+            round(&shop, &mut drive, &[]).await.unwrap();
+            shop.with(|browser| {
+                browser.click = Some(brings);
+                browser.theirs = Some("https://mail.example.com/draft");
+            });
+            round(&shop, &mut drive, &[click(false)]).await.unwrap();
+            assert_eq!(drive.page.as_ref().unwrap().url, url);
+            let theirs = shop.with(|browser| browser.tabs[0].0.clone());
+            assert!(!drive.own.contains(&theirs));
+        }
     }
 
     #[tokio::test]

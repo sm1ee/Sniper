@@ -62,6 +62,12 @@ pub struct Browser {
     /// The tab with one that was there before. Chrome says nothing of it, and the
     /// page answers nothing.
     pub held_up: Option<&'static str>,
+    /// The tabs that a page opened, and the one it is in.
+    pub opened_by: HashMap<String, String>,
+    /// A tab that the person opens right after a click.
+    pub theirs: Option<&'static str>,
+    /// Whether a new tab is gone as soon as somebody connects to it.
+    pub fleeting: bool,
     /// How often a new tab still says that its page has not come.
     pub on_its_way: usize,
     /// Whether the page asks before it is left.
@@ -161,6 +167,9 @@ impl Devtools {
 
     async fn page(self, tab: String, stream: TcpStream) {
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        if tab != "T1" && self.with(|browser| browser.fleeting) {
+            return self.with(|browser| browser.tabs.retain(|(id, _)| *id != tab));
+        }
         // What the page answers once its dialog is closed.
         let mut held = None;
         while let Some(Ok(Message::Text(call))) = socket.next().await {
@@ -329,6 +338,16 @@ impl Browser {
             "Page.getLayoutMetrics" => json!({
                 "cssVisualViewport": { "clientWidth": 1000, "clientHeight": 500 },
             }),
+            "Target.getTargets" => {
+                let info = |(id, url): &(String, String)| {
+                    let mut info = json!({ "targetId": id, "type": "page", "url": url });
+                    if let Some(opener) = self.opened_by.get(id) {
+                        info["openerId"] = json!(opener);
+                    }
+                    info
+                };
+                json!({ "targetInfos": self.tabs.iter().map(info).collect::<Vec<_>>() })
+            }
             "Page.getNavigationHistory" => json!({ "currentIndex": 1, "entries": [
                 { "id": 3, "url": "https://other.example.com/" },
                 { "id": 4, "url": "https://shop.example.com/" },
@@ -389,6 +408,8 @@ impl Browser {
                     }
                     Some(Brings::Tab(url)) => {
                         self.add(url);
+                        let id = self.tabs[0].0.clone();
+                        self.opened_by.insert(id, tab.to_string());
                         event("Page.windowOpen", json!({ "url": url }))
                     }
                     Some(Brings::Loads) => {
@@ -420,6 +441,9 @@ impl Browser {
                     }
                     None => None,
                 };
+                if let Some(url) = self.theirs.take() {
+                    self.add(url);
+                }
                 return (json!({}), event);
             }
             _ => json!({}),
