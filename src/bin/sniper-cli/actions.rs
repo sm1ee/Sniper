@@ -791,9 +791,7 @@ impl Tools {
         let version = going.http_version.as_deref();
         let text = build_editable_raw_request_with_version(&going.request, version);
         let mut unseen = Unseen(self.values_in(&text).await?);
-        unseen
-            .0
-            .extend(self.secrets.lock().unwrap().0.keys().cloned());
+        unseen.0.extend(self.secrets.lock().unwrap().known());
         let head = text.find("\n\n").unwrap_or(text.len());
         let text = mark(&text, &unseen.blank(&text, head), &run.positions)?;
         let template = parse_fuzzer_template(&text, Some(&going.request))?;

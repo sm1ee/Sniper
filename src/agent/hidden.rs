@@ -6,6 +6,7 @@ use aho_corasick::AhoCorasick;
 use regex::Regex;
 
 use crate::{
+    model::percent_encode,
     scanner::{percent_decode, spells_letters_of_another_script},
     service_map_auth::{is_scheme, mask},
 };
@@ -107,6 +108,13 @@ impl<'a> Text<'a> {
         }
         found
     }
+}
+
+/// A value as Sniper writes it in a URL or a form.
+pub fn encoded(value: &str) -> String {
+    percent_encode(value, |byte| {
+        byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+    })
 }
 
 /// The values an agent is not shown. A text it searches is searched without
@@ -530,6 +538,7 @@ mod tests {
             unseen.row(&says, &path),
             format!("get example.com /a?sid={zeros} 200")
         );
+        assert_eq!(encoded("a+b/c=.%"), "a%2Bb%2Fc%3D.%25");
     }
 
     #[test]

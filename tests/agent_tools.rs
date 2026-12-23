@@ -1424,11 +1424,18 @@ async fn a_saved_value_that_sniper_encoded_goes_to_no_other_host() {
         numbers.push(row.unwrap_or_else(|| panic!("{path}"))["sequence"].clone());
     }
     for number in numbers {
+        // It reads as hidden there too, and is not found by a guess.
+        let read = json!({ "request": number });
+        let read = tools.call("request_read", read).await.unwrap();
+        assert!(!read.contains(encoded) && read.contains(HIDDEN), "{read}");
         tools
             .call("replay_open", json!({ "from": number }))
             .await
             .unwrap();
     }
+    let guess = json!({ "contains": "=5d2e8%2F0a" });
+    let told = tools.call("history_search", guess).await.unwrap();
+    assert!(told.contains("No request has it"), "{told}");
     fixture.move_tabs_to_localhost().await;
     for (what, tab, position) in [("the query", 3, "/orders/§1§"), ("the form", 4, "§q§=")] {
         let run = json!({ "tab": tab, "positions": [position], "payloads": ["2"] });

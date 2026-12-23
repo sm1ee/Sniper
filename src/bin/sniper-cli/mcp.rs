@@ -14,7 +14,7 @@ use std::{
 
 use sniper::{
     agent::{
-        hidden::{named, Text, CUT},
+        hidden::{encoded, named, Text, CUT},
         pictures,
     },
     browser::drive,
@@ -337,6 +337,13 @@ impl Secrets {
         format!("{HIDDEN}: value {number}]")
     }
 
+    /// The values that have a number, as they are and encoded.
+    fn known(&self) -> impl Iterator<Item = String> + '_ {
+        self.0
+            .keys()
+            .flat_map(|value| [value.clone(), encoded(value)])
+    }
+
     /// A text without these values, the ones that have a number and the ones
     /// that their names tell. `session` is Sniper's own id of the session.
     fn hide(&mut self, text: &str, mut values: HashSet<String>, session: &str) -> Result<String> {
@@ -350,7 +357,7 @@ impl Secrets {
         };
         let (named, parts): (Vec<_>, Vec<_>) = named.into_iter().partition(whole);
         values.extend(named.iter().map(|at| text[at.clone()].to_string()));
-        values.extend(self.0.keys().cloned());
+        values.extend(self.known());
         let within = Text::new(text)?;
         let mut found: Vec<_> = values
             .iter()

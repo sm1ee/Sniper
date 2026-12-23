@@ -224,9 +224,10 @@ what comes of it tells whether the pattern was there.
 **The rest of a URL, a body or a page in the browser is sent as it is**, personal
 data included. So is a token under a name that does not tell, when no header in the
 session has carried it, when it is shorter than 16 characters, or when it is written
-another way there, such as percent-encoded. Outside a URL or a form, a password that
-is one capitalized word, several words, or not in Latin letters reads as a label and
-is sent too.
+another way there, such as in Base64. Percent-encoded, as Sniper writes it in a URL or
+a form, it is hidden and has a number of its own. Outside a URL or a form, a password
+that is one capitalized word, several words, or not in Latin letters reads as a label
+and is sent too.
 
 Binary data is shown as hex with its text beside it, 256 bytes at a time, and where
 something in it is hidden, as text or by its size alone. Nothing in such data may

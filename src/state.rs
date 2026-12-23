@@ -20,7 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::{
-    agent::hidden::Unseen,
+    agent::hidden::{encoded, Unseen},
     certificate::{CertificateAuthority, CertificateExport},
     config::{AppConfig, StartupSettingsStore, StartupSettingsView},
     event_log::{EventAbout, EventLevel},
@@ -772,10 +772,14 @@ impl AppState {
     }
 
     /// The values that sign in which are `wanted` and which the session's agent
-    /// is not shown. One of another session can be in this one's answers too.
+    /// is not shown, as they are and encoded. One of another session can be in
+    /// this one's answers too.
     pub async fn unseen(&self, session: &SessionContext, wanted: impl Fn(&str) -> bool) -> Unseen {
-        let mut values = session.store.sign_in_values(&wanted).await;
-        values.extend(self.sign_ins.values(&wanted));
+        let either = |value: &str| wanted(value) || wanted(&encoded(value));
+        let mut values = session.store.sign_in_values(either).await;
+        values.extend(self.sign_ins.values(either));
+        let written: Vec<_> = values.iter().map(|value| encoded(value)).collect();
+        values.extend(written);
         Unseen(values)
     }
 
