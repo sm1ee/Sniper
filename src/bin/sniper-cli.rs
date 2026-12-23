@@ -23963,6 +23963,7 @@ mod tests {
             location: "query".into(),
             rows: 2,
             examples: vec!["shoes".into()],
+            text_type: None,
         });
         assert!(super::validate_service_map_parameters_response(&result, &args).is_ok());
         let mut other = result.clone();

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     service_map_auth::AuthSignal,
-    service_map_parameters::{body_parameter_location, EndpointParameter},
+    service_map_parameters::{body_parameter_location, wider_type, EndpointParameter},
 };
 
 #[cfg(test)]
@@ -132,7 +132,7 @@ pub fn document(
             .iter()
             .filter(|parameter| parameter.location == "query")
             .map(|parameter| {
-                json!({"name": parameter.name, "in": "query", "schema": schema(&parameter.examples)})
+                json!({"name": parameter.name, "in": "query", "schema": text_schema(parameter)})
             })
             .collect();
             if !query.is_empty() {
@@ -273,7 +273,7 @@ fn path_template(paths: &BTreeSet<&str>) -> (String, Vec<Value>) {
 
 fn merge_operations(sources: &[&Operation]) -> Operation {
     let mut target = Operation::default();
-    let mut parameters: BTreeMap<(&str, &str), (usize, BTreeSet<&str>)> = BTreeMap::new();
+    let mut parameters: BTreeMap<(&str, &str), (usize, Option<&'static str>)> = BTreeMap::new();
     for source in sources {
         target.requests += source.requests;
         target.parameter_cap_truncated |= source.parameter_cap_truncated;
@@ -308,48 +308,33 @@ fn merge_operations(sources: &[&Operation]) -> Operation {
                     })
                     .or_insert(types);
             }
-            let (rows, examples) = parameters
+            let (rows, text_type) = parameters
                 .entry((&parameter.location, &parameter.name))
                 .or_default();
             *rows += parameter.rows;
-            // Index both names and examples: many colliding variants can have
-            // distinct fields. Repeated vector scans would make merging quadratic.
-            // Keep every retained example for textual type inference.
-            examples.extend(parameter.examples.iter().map(String::as_str));
+            *text_type = [*text_type, parameter.text_type]
+                .into_iter()
+                .flatten()
+                .reduce(wider_type);
         }
     }
     target.parameters = parameters
         .into_iter()
-        .map(|((location, name), (rows, examples))| EndpointParameter {
+        .map(|((location, name), (rows, text_type))| EndpointParameter {
             name: name.into(),
             location: location.into(),
             rows,
-            examples: examples.into_iter().map(str::to_string).collect(),
+            // No captured value goes into the document, and the type is known.
+            examples: Vec::new(),
+            text_type,
         })
         .collect();
     target
 }
 
-/// A type every value seen fits, or a string. A leading zero (`007`) marks a
-/// code rather than a number.
-fn schema(examples: &[String]) -> Value {
-    let every = |test: &dyn Fn(&str) -> bool| {
-        !examples.is_empty() && examples.iter().all(|value| test(value))
-    };
-    let numeric = |value: &str| {
-        !(value.len() > 1 && value.starts_with('0') && value.as_bytes()[1].is_ascii_digit())
-            && value.parse::<f64>().is_ok_and(f64::is_finite)
-    };
-    let kind = if every(&|value| numeric(value) && value.parse::<i64>().is_ok()) {
-        "integer"
-    } else if every(&numeric) {
-        "number"
-    } else if every(&|value| value == "true" || value == "false") {
-        "boolean"
-    } else {
-        "string"
-    };
-    json!({ "type": kind })
+/// A type every value read fits, or a string.
+fn text_schema(parameter: &EndpointParameter) -> Value {
+    json!({ "type": parameter.text_type.unwrap_or("string") })
 }
 
 fn json_schema(types: Option<&BTreeSet<&str>>) -> Value {
@@ -388,7 +373,7 @@ fn request_body(operation: &Operation) -> Option<Value> {
                     let schema = if location == "json" {
                         json_schema(operation.json_types.get(&parameter.name))
                     } else {
-                        schema(&parameter.examples)
+                        text_schema(parameter)
                     };
                     (parameter.name.clone(), schema)
                 })
@@ -483,6 +468,7 @@ fn scheme_key(signal: &AuthSignal, schemes: &mut Map<String, Value>) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service_map_parameters::text_type;
 
     fn parameter(location: &str, name: &str, examples: &[&str]) -> EndpointParameter {
         EndpointParameter {
@@ -490,6 +476,10 @@ mod tests {
             location: location.into(),
             rows: 1,
             examples: examples.iter().map(|value| value.to_string()).collect(),
+            text_type: examples
+                .iter()
+                .map(|value| text_type(value))
+                .reduce(wider_type),
         }
     }
 
@@ -568,8 +558,10 @@ mod tests {
     #[test]
     fn types_are_guessed_from_values_that_are_then_dropped() {
         let kind = |values: &[&str]| {
-            let values: Vec<String> = values.iter().map(|value| value.to_string()).collect();
-            schema(&values)["type"].as_str().unwrap().to_string()
+            text_schema(&parameter("query", "q", values))["type"]
+                .as_str()
+                .unwrap()
+                .to_string()
         };
         assert_eq!(kind(&["1", "-20"]), "integer");
         assert_eq!(kind(&["1", "2.5"]), "number");
@@ -650,6 +642,53 @@ mod tests {
                 ["application/json"]
                 .get("schema")
                 .is_none());
+        }
+    }
+
+    #[test]
+    fn a_text_field_has_a_type_every_value_read_fits_not_only_the_examples() {
+        let operation = |rows: &[&str]| {
+            let form = "application/x-www-form-urlencoded";
+            let mut tally = crate::service_map_parameters::ParameterTally::named_only();
+            for row in rows {
+                tally.add_row(Some(row), Some(form), row);
+            }
+            Operation {
+                requests: rows.len(),
+                request_types: BTreeSet::from([form.into()]),
+                parameters: tally.finish().0,
+                ..Default::default()
+            }
+        };
+        // Newest first, as they are read: three examples are kept.
+        let rows = [
+            "q=3&size=3&on=true&n=1",
+            "q=2&size=2&on=false&n=2",
+            "q=1&size=1&on=true&n=3",
+            "q=shoes&size=2.5&on=true&n=4",
+        ];
+        let (newer, older) = (operation(&rows[..3]), operation(&rows[3..]));
+        for operation in [operation(&rows), merge_operations(&[&newer, &older])] {
+            let operations = BTreeMap::from([(("/search".into(), "post".into()), operation)]);
+            let document = document("https://api.example.com", &operations, 0, 0);
+            let post = &document["paths"]["/search"]["post"];
+            let query: BTreeMap<_, _> = post["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|parameter| (parameter["name"].as_str().unwrap(), &parameter["schema"]))
+                .collect();
+            let form = &post["requestBody"]["content"]["application/x-www-form-urlencoded"]
+                ["schema"]["properties"];
+            for (name, kind) in [
+                ("q", "string"),
+                ("size", "number"),
+                ("on", "boolean"),
+                ("n", "integer"),
+            ] {
+                assert_eq!(*query[name], json!({ "type": kind }), "query {name}");
+                assert_eq!(form[name], json!({ "type": kind }), "form {name}");
+            }
         }
     }
 
@@ -813,7 +852,7 @@ mod tests {
         assert!(merged
             .parameters
             .iter()
-            .all(|parameter| parameter.rows == 1 && parameter.examples.len() == 3));
+            .all(|parameter| parameter.rows == 1 && parameter.text_type == Some("integer")));
     }
 
     #[test]
