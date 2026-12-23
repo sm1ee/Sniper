@@ -1032,6 +1032,11 @@ async fn a_saved_value_is_found_wherever_a_request_has_it() {
             "a short one by its name",
             header("Cookie", "user=kim.example@mail.example.com"),
         ),
+        // Replay sends it as it is written, and many servers read it.
+        (
+            "a short one behind a name with a blank",
+            header("Cookie ", "user=kim.example@mail.example.com"),
+        ),
     ] {
         let why = sign_ins.check(&request, place, &session).await.err();
         let why = why.unwrap_or_else(|| panic!("{what} passes"));

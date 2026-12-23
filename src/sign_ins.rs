@@ -511,9 +511,10 @@ fn by_client(record: &TransactionRecord) -> &MessageRecord {
 }
 
 /// The headers that sign a request in. HTTP/2 lets a client split its cookies
-/// over several headers; they are one here.
+/// over several headers; they are one here. `Cookie : a=1` goes out as it is
+/// written, and many servers read it.
 pub fn of(headers: &[HeaderRecord]) -> Vec<HeaderRecord> {
-    let is_cookie = |header: &HeaderRecord| header.name.eq_ignore_ascii_case("cookie");
+    let is_cookie = |header: &HeaderRecord| header.name.trim().eq_ignore_ascii_case("cookie");
     let mut found: Vec<HeaderRecord> = Vec::new();
     for header in headers {
         let value = header.value.trim();
@@ -709,7 +710,7 @@ type Pair = (String, String);
 fn pairs(headers: &[HeaderRecord]) -> Vec<(Pair, bool)> {
     let mut found = Vec::new();
     for header in of(headers) {
-        let name = header.name.to_ascii_lowercase();
+        let name = header.name.trim().to_ascii_lowercase();
         if name != "cookie" {
             found.push(((name, header.value.trim().to_string()), true));
             continue;
