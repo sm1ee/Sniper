@@ -82,7 +82,7 @@ const HISTORY_COLUMN_RULES = {
   index: { default: 48, min: 40, max: 88 },
   host: { default: 320, min: 160, max: 720 },
   method: { default: 110, min: 90, max: 180 },
-  path: { default: 420, min: 180, max: 1200 },
+  path: { default: 420, min: 180, max: 4096 },
   status: { default: 110, min: 94, max: 180 },
   length: { default: 104, min: 82, max: 180 },
   mime: { default: 128, min: 100, max: 260 },
@@ -1691,6 +1691,7 @@ function bindEvents() {
   wireReplayHistorySwipe();
   wireTabIndicator(document.querySelector(".main-tabs"));
   wireTopStripFit(document.querySelector(".top-strip"));
+  wireHistoryColumnFit();
   document.querySelectorAll(".sub-tabs, .target-tabs, .compare-tabs, .view-tabs").forEach(wireTabIndicator);
   wireTabIndicator(els.displaySettingsModal.querySelector(".settings-tabs"));
   wireTabIndicator(document.getElementById("tabs"));
@@ -27367,6 +27368,14 @@ function wireTopStripFit(strip) {
   for (const element of strip.querySelectorAll(".main-tab, .top-utilities > *")) resizes.observe(element);
 }
 
+// The window, the two side panels and a tab that is opened change the width;
+// the text size changes the height of the header row.
+function wireHistoryColumnFit() {
+  const resizes = new ResizeObserver(() => applyHistoryColumnWidths());
+  resizes.observe(els.historyTable.parentElement);
+  resizes.observe(els.historyTable.tHead);
+}
+
 function selectSettingsTab(name) {
   const modal = els.displaySettingsModal;
   modal.querySelectorAll("[data-settings-tab]").forEach((tab) => {
@@ -28063,19 +28072,49 @@ function saveHistoryColumnWidths() {
   scheduleUiSettingsSave();
 }
 
-function applyHistoryColumnWidths() {
+// The defaults together are wider than most windows, and the last columns were
+// out of sight. A column at its default, which nobody has set, gives way until
+// the table fits: the short ones first, then Host and URL. What is over goes to
+// the URL.
+function fittedHistoryColumnWidths() {
+  const shown = { ...state.historyColumnWidths };
+  const room = els.historyTable.parentElement?.clientWidth;
+  if (!room) return shown;
+  const { sizePx } = state.displaySettings;
+  const total = () => Object.values(shown).reduce((sum, width) => sum + width, 0);
+  const isSet = (key) => state.historyColumnWidths[key] !== HISTORY_COLUMN_RULES[key].default;
+  // As the style sheet has it: five digits and the padding.
+  shown.index = Math.max(shown.index, Math.ceil(5 * 0.6 * sizePx + 12));
+  const give = (key) => {
+    const { default: width, min } = HISTORY_COLUMN_RULES[key];
+    return key === "index" || isSet(key) ? 0 : Math.max(0, width - Math.round(min * Math.max(1, sizePx / 15)));
+  };
+  const wide = ["host", "path"];
+  for (const keys of [Object.keys(shown).filter((key) => !wide.includes(key)), wide]) {
+    const over = total() - room;
+    const most = keys.reduce((sum, key) => sum + give(key), 0);
+    if (over <= 0 || !most) continue;
+    keys.forEach((key) => { shown[key] -= Math.ceil(give(key) * Math.min(1, over / most)); });
+  }
+  const last = isSet("path") ? state.historyColumnOrder.at(-1) : "path";
+  shown[last] += Math.max(0, room - total());
+  return shown;
+}
+
+function applyHistoryColumnWidths(held = null) {
   if (!els.historyTable) {
     return;
   }
 
+  const widths = held || fittedHistoryColumnWidths();
   let totalWidth = 0;
-  Object.entries(state.historyColumnWidths).forEach(([key, width]) => {
+  Object.entries(widths).forEach(([key, width]) => {
     els.historyTable.style.setProperty(`--history-col-${key}`, `${width}px`);
     totalWidth += width;
   });
-  els.historyTable.style.setProperty("--history-table-width", `${Math.max(totalWidth, 1160)}px`);
+  els.historyTable.style.setProperty("--history-table-width", `${totalWidth}px`);
   els.historyTable.querySelectorAll(".column-resize-handle").forEach((handle) => {
-    const width = state.historyColumnWidths[handle.dataset.columnKey];
+    const width = widths[handle.dataset.columnKey];
     handle.setAttribute("aria-valuenow", String(width));
     handle.setAttribute("aria-valuetext", `${width} pixels`);
   });
@@ -30780,10 +30819,9 @@ function bindHistoryColumnResizers() {
       event.preventDefault();
       event.stopPropagation();
       finishResize?.();
-      const current = state.historyColumnWidths[key] ?? limits.default;
       const next = event.key === "Enter" ? limits.default
-        : clamp(Math.round(current + (event.key === "ArrowLeft" ? -8 : 8)), limits.min, limits.max);
-      if (next === current) return;
+        : clamp(Math.round(fittedHistoryColumnWidths()[key] + (event.key === "ArrowLeft" ? -8 : 8)), limits.min, limits.max);
+      if (next === state.historyColumnWidths[key]) return;
       state.historyColumnWidths[key] = next;
       applyHistoryColumnWidths();
       saveHistoryColumnWidths();
@@ -30806,16 +30844,21 @@ function bindHistoryColumnResizers() {
       event.preventDefault();
       event.stopPropagation();
       const startWidth = handle.closest("th")?.getBoundingClientRect().width ?? limits.default;
+      // The others stay as they are until the button is let go: one that gave
+      // way at once would move the edge away from the pointer.
+      const held = fittedHistoryColumnWidths();
       const cancelResize = () => stop(false);
       const stop = startDragResize(handle, {
         axisClass: "pane-resizing-x",
         onMove: (moveEvent) => {
-          state.historyColumnWidths[key] = clamp(Math.round(startWidth + moveEvent.clientX - event.clientX), limits.min, limits.max);
-          applyHistoryColumnWidths();
+          held[key] = clamp(Math.round(startWidth + moveEvent.clientX - event.clientX), limits.min, limits.max);
+          state.historyColumnWidths[key] = held[key];
+          applyHistoryColumnWidths(held);
         },
         onFinish: (save) => {
           finishResize = null;
           if (table._cancelHistoryColumnResize === cancelResize) table._cancelHistoryColumnResize = null;
+          applyHistoryColumnWidths();
           if (save) saveHistoryColumnWidths();
         },
       });

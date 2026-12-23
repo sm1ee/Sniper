@@ -36,7 +36,7 @@ function historyLayoutFixture() {
   const handle = { dataset: { columnKey: "notes" }, addEventListener: (name, callback) => handlers.set(name, callback), setAttribute() {} };
   const context = loadFunctions([
     "clamp", "createDefaultHistoryColumnWidths", "sanitizeHistoryColumnWidths",
-    "bindHistoryColumnResizers", "applyHistoryColumnWidths",
+    "bindHistoryColumnResizers", "applyHistoryColumnWidths", "fittedHistoryColumnWidths",
   ], {
     state,
     historyColumnHandles: [handle],

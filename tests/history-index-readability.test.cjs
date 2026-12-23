@@ -80,7 +80,7 @@ function layoutFixture() {
   handle.closest = () => ({ getBoundingClientRect: () => ({ width: state.historyColumnWidths.index }) });
   const c = loadFunctions([
     "clamp", "createDefaultHistoryColumnWidths", "sanitizeHistoryColumnWidths",
-    "bindHistoryColumnResizers", "applyHistoryColumnWidths",
+    "bindHistoryColumnResizers", "applyHistoryColumnWidths", "fittedHistoryColumnWidths",
   ], {
     state, document, window, historyColumnHandles: [handle],
     els: { historyTable: { querySelectorAll: () => [handle], style: { setProperty(key, value) { styles[key] = value; } } } },

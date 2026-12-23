@@ -3770,6 +3770,12 @@ input.switch-input:focus-visible {
   z-index: 3;
 }
 
+/* Half of it would stand outside the table, which then scrolls sideways. */
+.history-table th:last-child .column-resize-handle {
+  right: 0;
+  width: 7px;
+}
+
 .column-resize-handle:focus-visible {
   outline: 2px solid var(--point);
   outline-offset: -2px;
