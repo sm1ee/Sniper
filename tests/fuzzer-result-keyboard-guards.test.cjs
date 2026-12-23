@@ -133,7 +133,8 @@ function resultDetailFixture(count = 1) {
       Object.assign(this, { id, tagName: 'DIV', isContentEditable: false, handlers: new Map(),
         attributes: {}, innerHTML: '', textContent: '', scrollTop: 0, clientHeight: 180 });
       const classes = new Set();
-      this.classList = { add: x => classes.add(x), remove: x => classes.delete(x), contains: x => classes.has(x) };
+      this.classList = { add: x => classes.add(x), remove: x => classes.delete(x), contains: x => classes.has(x),
+        toggle: (x, on) => on ? classes.add(x) : classes.delete(x) };
     }
     addEventListener(type, callback) { this.handlers.set(type, callback); }
     setAttribute(name, value) { this.attributes[name] = value; }

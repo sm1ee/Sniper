@@ -25,7 +25,7 @@ function setup() {
     }
   };
   for (const side of ['Req', 'Res']) f.els[`fuzzerDetail${side}CM`] = element(`fuzzerDetail${side}CM`);
-  f.els.fuzzerDetailPanel = { classList: { remove() {} } };
+  f.els.fuzzerDetailPanel = { classList: { toggle() {} } };
   f.els.fuzzerDetailResponseMeta = { textContent: '' };
   Object.assign(f.state, { fuzzerAttackRecordId: 'synthetic-run', _selectedFuzzerResultKey: 'tx:synthetic' });
   Object.assign(f.context, {
@@ -36,7 +36,7 @@ function setup() {
     transactionPath: id => `/synthetic/${id}`,
     fetch: url => new Promise((resolve, reject) => pending.push({ url, resolve, reject })),
   });
-  for (const name of ['shownResponseView', 'responseRenders', 'renderFuzzerDetailPanes', 'clearFuzzerResponsePane', 'showFuzzerResultDetail'])
+  for (const name of ['shownResponseView', 'responseRenders', 'renderFuzzerDetailPanes', 'clearFuzzerResponsePane', 'showFuzzerDetailPanel', 'showFuzzerResultDetail'])
     vm.runInContext(source(name), f.context);
   f.detailView = side => f.context.getCMView(`fuzzerDetail${side}`);
   f.assertNames = () => {

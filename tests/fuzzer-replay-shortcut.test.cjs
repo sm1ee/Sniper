@@ -30,7 +30,7 @@ test("Cmd+R on a Fuzzer result opens its request in Replay", () => {
   const record = { id: "tx-1", host: "example.com" };
   const c = vm.createContext({
     state: { activeTool: "fuzzer", _fuzzerDetailRecord: record },
-    fuzzerSelectedTransactionId: () => "tx-1",
+    fuzzerSelectedRecord: () => record,
     openTransactionRecordInReplay: (shown) => opened.push(shown),
     handleSendActionError() {},
   });
@@ -48,7 +48,7 @@ test("Cmd+R on a Fuzzer result opens its request in Replay", () => {
   c.state.activeTool = "replay";
   assert.equal(press(c).prevented, false);
   c.state.activeTool = "fuzzer";
-  c.fuzzerSelectedTransactionId = () => null;
+  c.fuzzerSelectedRecord = () => null;
   assert.equal(press(c).prevented, false);
   assert.equal(opened.length, 3);
 });
@@ -56,8 +56,8 @@ test("Cmd+R on a Fuzzer result opens its request in Replay", () => {
 test("a result Replay refuses is reported, not thrown out of the key handler", () => {
   const errors = [];
   const c = vm.createContext({
-    state: { activeTool: "fuzzer", _fuzzerDetailRecord: { id: "tx-1" } },
-    fuzzerSelectedTransactionId: () => "tx-1",
+    state: { activeTool: "fuzzer" },
+    fuzzerSelectedRecord: () => ({ id: "tx-1" }),
     openTransactionRecordInReplay: () => { throw new Error("Tunnel records cannot be sent to Replay."); },
     handleSendActionError: (error) => errors.push(error.message),
   });

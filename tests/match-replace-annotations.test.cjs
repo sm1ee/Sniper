@@ -488,14 +488,13 @@ test('a refusal that is not about the rules says its own reason', async () => {
   const saving = f.c.saveMatchReplaceRules(); refuse(f, 0); await tick(); f.respond(1);
   await assert.rejects(saving, /synthetic save failure/); assert.equal(f.state.matchReplaceRules[0].replace, 'mine');
 });
-test('Replace on screen follows rules saved elsewhere, but not over a new rule', async () => {
+test('the window follows rules saved elsewhere, but not over a new rule', async () => {
   const f = fixture([rule()], true); const event = title => ({ data: JSON.stringify({ id: 'e', source: 'match_replace', title }) });
-  f.state.activeTool = 'proxy'; f.state.activeProxyTab = 'http-history';
-  f.c.followMatchReplaceChange(event('Rules updated')); assert.equal(f.requests.length, 0, 'not on screen');
-  f.state.activeProxyTab = 'replace';
+  // On any screen: the Fuzzer says whether rules change its requests.
+  f.state.activeTool = 'fuzzer'; let shown = 0; f.c.scheduleFuzzerSetupRender = () => { shown += 1; };
   f.c.followMatchReplaceChange(event('Rules applied')); assert.equal(f.requests.length, 0, 'logged for each request a rule changes');
   f.c.followMatchReplaceChange(event('Rules updated')); f.respond(0, [rule(), rule({ id: 'c' })]); await tick();
-  assert.deepEqual(f.state.matchReplaceRules.map(r => r.id), ['rule-a', 'c']);
+  assert.deepEqual(f.state.matchReplaceRules.map(r => r.id), ['rule-a', 'c']); assert.equal(shown, 1);
   // New rule is clicked while the rules are being read.
   f.c.followMatchReplaceChange(event('Rules updated')); f.c.createNewMatchReplaceRule(); f.respond(1, [rule()]); await tick();
   assert.equal(f.state.matchReplaceRules[0].id, 'new-rule');

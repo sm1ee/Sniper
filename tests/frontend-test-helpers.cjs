@@ -184,8 +184,19 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["showSessionViewMenu", "toggleSessionRowDetail"].includes(name))) {
     names = [...new Set([...names, "sessionRowDetailChoices"])];
   }
-  if (names.some(name => ["visibleFuzzerResults", "renderFuzzerResultsVirtual"].includes(name))) {
-    names = [...new Set([...names, ...["fuzzerResultOdd", "fuzzerResultMetric"].filter(name => !(name in globals))])];
+  // The Fuzzer's parts that other parts of it call.
+  for (const [callers, called] of [
+    [["visibleFuzzerResults", "renderFuzzerResultsVirtual"], ["fuzzerResultOdd", "fuzzerResultMetric"]],
+    [["renderEmptyFuzzerResults", "renderFuzzerResultsVirtual"], ["syncFuzzerNoteColumn", "fuzzerShortNote"]],
+    [["hideFuzzerDetailPanel", "selectFuzzerResultIndex", "showFuzzerResultDetail"], ["showFuzzerDetailPanel"]],
+    [["renderFuzzerResultsWorkflow"], ["fuzzerCompareLabel"]],
+    [["initFuzzerSetupControls"], ["askFuzzerPayloadMode", "offerFuzzerPayloads"]],
+    [["renderFuzzerSetup"], ["displayHost", "defaultSummaryPortForScheme", "extractHostPort"]],
+    [["fuzzerSetupPreflight", "syncFuzzerNoteColumn"], ["jsonArray"]],
+  ]) {
+    if (names.some(name => callers.includes(name))) {
+      names = [...new Set([...names, ...called.filter(name => !(name in globals))])];
+    }
   }
   // Whatever asks HTTP history's filter asks since when it shows rows.
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "renderHistory", "historyEmptyMessage",

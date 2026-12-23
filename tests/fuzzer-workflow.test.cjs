@@ -297,7 +297,8 @@ test("preflight reports one planned request per payload, repeated markers, exact
   assert.equal(checked.samples[1].payload, "é");
   assert.equal(checked.samples[1].request.path, "/items?q=é");
   assert.equal(checked.samples[1].request.body, "é");
-  assert.match(checked.warnings.join(" "), /Replace rules/);
+  assert.deepEqual([...checked.warnings], []);
+  assert.match(workflow.preflight(template, ["a"], { replaceRules: true }).warnings.join(" "), /Replace rules apply/);
   const sniper = workflow.preflight(template, ["", "é\r", "😀", "extra"], { attackType: "sniper" });
   assert.equal(sniper.requestCount, 8, "each of the two positions takes every payload");
   assert.deepEqual(sniper.samples.map(sample => sample.position), [0, 0, 0]);
@@ -403,7 +404,7 @@ test("preflight samples are bounded and never silently truncate generated reques
   assert.ok(checked.samples.length < 3);
   assert.equal(checked.samples.length + checked.samplesOmitted, 3);
   assert.ok(checked.samples.every(sample => sample.request.body === "a".repeat(800 * 32)));
-  assert.match(checked.warnings.join(" "), /omitted/);
+  assert.match(checked.warnings.join(" "), /too large to preview/);
   const oversizedSample = workflow.preflight(request(), ["a".repeat(65536)]);
   assert.equal(oversizedSample.valid, true);
   assert.equal(oversizedSample.samples.length, 0);

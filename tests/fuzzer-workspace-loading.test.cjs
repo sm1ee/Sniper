@@ -200,8 +200,7 @@ test('loading setup disables marker, file, preset, range, options and Start cont
   const controls = ['startFuzzerButton', 'fuzzerCandidateSelect', 'fuzzerAttackType',
     'fuzzerUrlEncode', 'fuzzerConcurrency', 'fuzzerMarkSelectionButton', 'fuzzerClearMarkersButton',
     'fuzzerMarkCandidateButton', 'fuzzerImportPayloadButton', 'fuzzerApplyPresetButton',
-    'fuzzerGenerateRangeButton', 'fuzzerRemoveMarkerButton', 'fuzzerUndoMarkerButton',
-    'fuzzerPayloadFile', 'fuzzerPayloadImportMode', 'fuzzerPayloadPreset',
+    'fuzzerGenerateRangeButton', 'fuzzerPayloadFile', 'fuzzerPayloadPreset',
     'fuzzerRangeStart', 'fuzzerRangeEnd', 'fuzzerRangeStep'];
   for (const id of [...controls, 'fuzzerPreflightSummary', 'fuzzerPreflightNotice']) nodes[id] = f.control();
   Object.assign(f.context, {
@@ -211,9 +210,9 @@ test('loading setup disables marker, file, preset, range, options and Start cont
     fuzzerSetupPreflight: () => ({ valid: true, markerCount: 1, payloadCount: 1, requestCount: 1, warnings: [], errors: [] }),
     fuzzerPayloadCount: () => 1, escapeHtml: value => value,
     SniperFuzzerWorkflow: { candidates: () => [{ label: 'value' }], clearRequestPositions: () => 'clear' },
-    fuzzerMarkerRemoval: () => ({ text: 'remove' }),
+    fuzzerPositionSelected: () => true,
   });
-  for (const name of ['renderFuzzerSetup', 'renderFuzzerRemoveMarkerControl']) vm.runInContext(source(name), f.context);
+  for (const name of ['renderFuzzerSetup', 'renderFuzzerMarkerControl']) vm.runInContext(source(name), f.context);
   f.context.workspaceLoaded = false; f.context.renderFuzzerSetup();
   for (const id of controls) assert.equal(nodes[id].disabled, true, id);
   assert.match(nodes.fuzzerPreflightNotice.textContent + nodes.fuzzerPreflightSummary.textContent, /Loading session/);
@@ -222,7 +221,7 @@ test('loading setup disables marker, file, preset, range, options and Start cont
 for (const [name, args] of [
   ['resetFuzzer', []], ['runFuzzerAttack', []],
   ['markFuzzerPosition', [0, 1, '']], ['removeFuzzerEditorPosition', []],
-  ['clearFuzzerMarkers', []], ['undoFuzzerMarker', []],
+  ['clearFuzzerMarkers', []],
   ['applyFuzzerPayloadList', [['attempted'], 'replace']],
   ['importFuzzerPayloadFile', [{ size: 1, arrayBuffer() { throw new Error('file read must not begin'); } }]],
   ['openFuzzerFromRecord', [{ kind: 'http', id: 'synthetic' }]],

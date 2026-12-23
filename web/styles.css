@@ -5621,9 +5621,6 @@ body.pane-resizing-y {
   font-variant-numeric: tabular-nums;
 }
 
-.fuzzer-results-table .cell-odd.is-none {
-  color: var(--text-dim);
-}
 
 .fuzzer-result-matched > td:first-child {
   box-shadow: inset 3px 0 0 var(--point);
@@ -5727,9 +5724,6 @@ body.pane-resizing-y {
 }
 
 .fuzzer-preview-samples {
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel-code);
   user-select: text;
   -webkit-user-select: text;
   overflow-wrap: anywhere;
@@ -5769,37 +5763,18 @@ body.pane-resizing-y {
   min-width: 0;
 }
 
-.fuzzer-control-row > .secondary-action,
-.fuzzer-range-fields > .secondary-action {
+.fuzzer-control-row > .secondary-action {
   min-height: var(--control-h);
   padding: 4px 10px;
   border-radius: 6px;
   font-size: var(--font-xs);
 }
 
-.fuzzer-range-fields {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  margin: 0;
-  padding: 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
+.fuzzer-range-field {
+  flex: 1 1 64px;
 }
 
-.fuzzer-range-fields legend {
-  padding: 0 4px;
-  font-size: var(--font-xs);
-  color: var(--text-soft);
-}
-
-.fuzzer-range-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.fuzzer-range-grid .compact-field,
+.fuzzer-range-field,
 .fuzzer-filter-grid .compact-field {
   min-width: 0;
 }
@@ -7762,6 +7737,11 @@ button.utility-button.replay-tab-add {
   cursor: pointer;
   user-select: none;
   white-space: nowrap;
+}
+
+.table-sortable:focus-visible {
+  outline: 2px solid var(--point);
+  outline-offset: -2px;
 }
 
 .findings-sortable:hover,
@@ -11923,6 +11903,12 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 /* Local setup helpers share the card scroll instead of nesting another scrollbar. */
 .fuzzer-top-row .fuzzer-control-disclosure > .fuzzer-disclosure-body { max-height: none; overflow: visible; }
 .fuzzer-count { color: var(--text-soft); font-size: var(--font-xs); white-space: nowrap; }
+/* Wide enough for either of its words. */
+#fuzzerMarkSelectionButton { min-width: 84px; }
+.fuzzer-running-link { padding: 0; border: 0; background: none; color: var(--point); font-size: var(--font-xs); cursor: pointer; }
+.fuzzer-results-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.fuzzer-results-title .inline-copy { font-size: var(--font-xs); }
+.fuzzer-request-sample + .fuzzer-request-sample { margin-top: 8px; }
 .fuzzer-top-row .toolbar-actions { margin-left: auto; }
 .fuzzer-input-label { margin: 0; padding: 8px 10px; color: var(--text-soft); font-size: var(--font-xs); }
 .fuzzer-template-card > .fuzzer-input-label { border-bottom: 1px solid var(--line); }

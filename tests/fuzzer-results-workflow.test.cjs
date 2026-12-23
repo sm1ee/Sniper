@@ -28,14 +28,15 @@ const response = (body, status = 200) => ({ ok: status < 400, status, json: asyn
   headers: { get: () => 'text/plain' }, text: async () => 'Synthetic read failure.' });
 function fixture() {
   const ids = ['fuzzerShell', 'fuzzerResultStatus', 'fuzzerResultMinBytes', 'fuzzerResultMaxBytes', 'fuzzerResultMinMs', 'fuzzerResultMaxMs',
-    'fuzzerResultSort', 'fuzzerResultDirection', 'fuzzerResultFilterCount', 'fuzzerResultsHead',
-    'fuzzerResultFilterBadge', 'fuzzerResultFilterSummary', 'fuzzerClearResultFiltersButton', 'fuzzerResultStatusRow', 'fuzzerCompareBaseButton', 'fuzzerCompareButton',
-    'fuzzerSavedRunSelect', 'fuzzerRefreshRunsButton', 'fuzzerViewRunButton', 'fuzzerReuseRunButton', 'fuzzerSavedRunNotice',
+    'fuzzerResultFilterCount', 'fuzzerResultsHead', 'fuzzerNoteHead', 'fuzzerDetailClose', 'fuzzerShowRunningButton', 'fuzzerSavedRuns',
+    'fuzzerResultFilterBadge', 'fuzzerResultFilterSummary', 'fuzzerClearResultFiltersButton', 'fuzzerResultStatusRow', 'fuzzerCompareButton',
+    'fuzzerSavedRunSelect', 'fuzzerReuseRunButton', 'fuzzerSavedRunNotice',
     'fuzzerRequestEditor', 'fuzzerPayloadsEditor', 'fuzzerResultsBody', 'fuzzerDetailPanel', 'fuzzerDetailReqCM',
     'fuzzerDetailResCM', 'fuzzerDetailResponseMeta', 'fuzzerMeta', 'startFuzzerButton', 'stopFuzzerButton', 'resetFuzzerButton',
     'fuzzerStopStatus', 'fuzzerDetailResizer', 'compareModal', 'closeCompareButton', 'compareWithBaseBtn'];
   const els = Object.fromEntries(ids.map(id => [id, node(id)])), shell = node('shell');
   els.fuzzerResultsBody.closest = () => shell;
+  els.fuzzerSavedRuns.open = true;
   const state = { activeSession: { id: 'session-a' }, fuzzerDraftVersion: 0, fuzzerRunToken: 0,
     fuzzerRequestText: 'GET /typed HTTP/2\nHost: example.com', fuzzerPayloadsText: 'typed-payload', fuzzerNotice: 'typed notice',
     fuzzerBaseRequest: { host: 'example.com', path: '/typed', method: 'GET' }, fuzzerSourceTransactionId: 'source-draft',
@@ -80,9 +81,16 @@ function fixture() {
   c.setFuzzerAttackRecord(run()); c.renderFuzzer();
   return { c, state, els, shell, requests, confirmations, panes, toasts, timers,
     get saves() { return saves; }, get compares() { return compares; },
-    setFilter(id, value) { els[id].value = value; els[id].dispatch(/Status|Sort|Direction/.test(id) ? 'change' : 'input'); },
-    pick(id) { els.fuzzerSavedRunSelect.value = id; els.fuzzerSavedRunSelect.dispatch('change'); },
-    view() { return els.fuzzerViewRunButton.dispatch('click'); }, reuse() { return els.fuzzerReuseRunButton.dispatch('click'); },
+    setFilter(id, value) { els[id].value = value; els[id].dispatch(/Status/.test(id) ? 'change' : 'input'); },
+    // A click on a column's head, and another where the order is the other one.
+    sort(key = c.fuzzerResultsWorkflowState().sort, direction = key === 'odd' ? 'desc' : 'asc') {
+      const head = { dataset: { sort: key } }, view = c.fuzzerResultsWorkflowState();
+      do els.fuzzerResultsHead.dispatch('click', { target: { closest: selector => selector === '[data-sort]' ? head : null } });
+      while (view.direction !== direction);
+    },
+    // By an arrow key, which waits before the run is read; Enter does not.
+    pick(id) { els.fuzzerSavedRunSelect.value = id; els.fuzzerSavedRunSelect.dispatch('keydown', { key: 'ArrowDown' }); els.fuzzerSavedRunSelect.dispatch('change'); timers.pop(); },
+    view() { return els.fuzzerSavedRunSelect.dispatch('keydown', { key: 'Enter' }); }, refresh() { return els.fuzzerSavedRuns.dispatch('toggle'); }, reuse() { return els.fuzzerReuseRunButton.dispatch('click'); },
     key(key) { shell.dispatch('keydown', { key }); },
     select(index) { c.selectFuzzerResultIndex(index, { scroll: false }); return requests.at(-1); },
     resetSession(id) { state.activeSession = { id }; c.clearFuzzerAttackRecord(); c.renderFuzzer(); },
@@ -97,7 +105,7 @@ function indexes(f) { return Array.from(f.c.visibleFuzzerResults(), entry => ent
 const retainedNoticeRuns = [{ id: 'run-a', host: 'example.com', path: '/a' }, { id: 'run-b', host: 'example.com', path: '/b' }];
 async function retainedNoticeFixture() {
   const f = fixture(); f.state.activeTool = 'fuzzer';
-  const listing = f.els.fuzzerRefreshRunsButton.dispatch('click');
+  const listing = f.refresh();
   f.requests.at(-1).resolve(response(retainedNoticeRuns)); await listing;
   f.pick('run-b'); return f;
 }
@@ -105,19 +113,18 @@ async function retainedNoticeFixture() {
 for (const action of ['view', 'reuse']) for (const outcome of ['success', 'failure']) {
   test(`retained notice: pending ${action} keeps loading feedback through list ${outcome}`, async () => {
     const f = await retainedNoticeFixture(), before = draft(f.state), read = f[action](), selected = f.requests.at(-1);
-    assert.equal(f.els.fuzzerRefreshRunsButton.disabled, false);
-    const listing = f.els.fuzzerRefreshRunsButton.dispatch('click');
+    const listing = f.refresh();
     assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading saved run…');
     const updated = [...retainedNoticeRuns, { id: 'run-c', host: 'example.com', path: '/c' }];
     f.requests.at(-1).resolve(response(outcome === 'success' ? updated : null, outcome === 'success' ? 200 : 500));
     await listing;
     assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading saved run…');
-    assert.equal(f.c.fuzzerResultsWorkflowState().readBusy, true); assert.equal(f.els.fuzzerViewRunButton.disabled, true);
-    assert.equal(f.els.fuzzerReuseRunButton.disabled, true); assert.equal(f.els.fuzzerRefreshRunsButton.disabled, false);
+    assert.equal(f.c.fuzzerResultsWorkflowState().readBusy, true);
+    assert.equal(f.els.fuzzerReuseRunButton.disabled, true);
     assert.equal(f.c.fuzzerResultsWorkflowState().runs.length, outcome === 'success' ? 3 : 2);
     assert.equal(f.state.fuzzerAttackRecordId, 'run-a'); assert.equal(draft(f.state), before); assert.equal(f.saves, 0);
     selected.resolve(response(run('run-b'))); await read;
-    assert.match(f.els.fuzzerSavedRunNotice.textContent, action === 'view' ? /Viewing retained results/ : /Reuse requires confirmation/);
+    assert.equal(f.els.fuzzerSavedRunNotice.textContent, '');
     assert.equal(f.state.fuzzerAttackRecordId, action === 'view' ? 'run-b' : 'run-a'); assert.equal(draft(f.state), before);
   });
 }
@@ -125,7 +132,7 @@ for (const action of ['view', 'reuse']) for (const outcome of ['success', 'failu
 for (const action of ['view', 'reuse']) for (const status of [404, 500]) for (const outcome of ['success', 'failure']) {
   test(`retained notice: settled ${action} ${status} remains after concurrent list ${outcome}`, async () => {
     const f = await retainedNoticeFixture(), before = draft(f.state), read = f[action](), selected = f.requests.at(-1);
-    const listing = f.els.fuzzerRefreshRunsButton.dispatch('click'), listRead = f.requests.at(-1);
+    const listing = f.refresh(), listRead = f.requests.at(-1);
     selected.resolve(response(null, status)); await read;
     const notice = f.els.fuzzerSavedRunNotice.textContent;
     assert.match(notice, status === 404 ? /no longer available/ : /Synthetic read failure/);
@@ -133,24 +140,24 @@ for (const action of ['view', 'reuse']) for (const status of [404, 500]) for (co
     else listRead.reject(new Error('Retained-list refresh failed.'));
     await listing;
     assert.equal(f.els.fuzzerSavedRunNotice.textContent, notice);
-    assert.equal(f.els.fuzzerViewRunButton.disabled, false); assert.equal(f.els.fuzzerReuseRunButton.disabled, false);
+    assert.equal(f.els.fuzzerReuseRunButton.disabled, false);
     assert.equal(f.state.fuzzerAttackRecordId, 'run-a'); assert.equal(draft(f.state), before); assert.equal(f.saves, 0);
     // A later explicit Refresh may own feedback normally after the read has settled.
-    const retry = f.els.fuzzerRefreshRunsButton.dispatch('click'); assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading retained runs…');
+    const retry = f.refresh(); assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading saved runs…');
     if (outcome === 'success') f.requests.at(-1).resolve(response(retainedNoticeRuns));
     else f.requests.at(-1).reject(new Error('Fresh retained-list refresh failed.'));
     await retry;
-    assert.match(f.els.fuzzerSavedRunNotice.textContent, outcome === 'success' ? /^2 retained runs/ : /Fresh retained-list refresh failed/);
+    assert.match(f.els.fuzzerSavedRunNotice.textContent, outcome === 'success' ? /^$/ : /Fresh retained-list refresh failed/);
   });
 }
 
 for (const action of ['view', 'reuse']) for (const outcome of ['success', 'failure']) {
   test(`retained notice: settled ${action} success remains after concurrent list ${outcome}`, async () => {
     const f = await retainedNoticeFixture(), before = draft(f.state), read = f[action](), selected = f.requests.at(-1);
-    const listing = f.els.fuzzerRefreshRunsButton.dispatch('click'), listRead = f.requests.at(-1);
+    const listing = f.refresh(), listRead = f.requests.at(-1);
     selected.resolve(response(run('run-b'))); await read;
     const notice = f.els.fuzzerSavedRunNotice.textContent;
-    assert.match(notice, action === 'view' ? /Viewing retained results/ : /Reuse requires confirmation/);
+    assert.equal(notice, '');
     if (outcome === 'success') listRead.resolve(response(retainedNoticeRuns));
     else listRead.reject(new Error('Retained-list refresh failed.'));
     await listing;
@@ -162,12 +169,12 @@ for (const action of ['view', 'reuse']) for (const outcome of ['success', 'failu
 for (const action of ['view', 'reuse']) for (const empty of [false, true]) for (const outcome of ['success', 'failure']) {
   test(`retained notice: ${empty ? 'empty' : 'changed'} list retires removed ${action} selection before late ${outcome}`, async () => {
     const f = await retainedNoticeFixture(), before = draft(f.state), read = f[action](), selected = f.requests.at(-1);
-    const listing = f.els.fuzzerRefreshRunsButton.dispatch('click');
+    const listing = f.refresh();
     f.requests.at(-1).resolve(response(empty ? [] : [retainedNoticeRuns[0]])); await listing;
     const workflow = f.c.fuzzerResultsWorkflowState(), notice = f.els.fuzzerSavedRunNotice.textContent;
     assert.equal(workflow.selectedRunId, ''); assert.equal(workflow.readBusy, false);
-    assert.equal(f.els.fuzzerViewRunButton.disabled, true); assert.equal(f.els.fuzzerReuseRunButton.disabled, true);
-    assert.match(notice, empty ? /No retained fuzzer runs/ : /selected run is no longer listed.*Choose another retained run/);
+    assert.equal(f.els.fuzzerReuseRunButton.disabled, true);
+    assert.match(notice, empty ? /^No saved runs yet\.$/ : /selected run is no longer listed.*Choose another/);
     assert.doesNotMatch(notice, /Loading/);
     if (outcome === 'success') selected.resolve(response(run('run-b'))); else selected.reject(new Error('Retired read failed'));
     await read;
@@ -178,25 +185,25 @@ for (const action of ['view', 'reuse']) for (const empty of [false, true]) for (
 
 for (const outcome of ['success', 'failure']) test(`retained notice: newer replacement View owns feedback over list ${outcome}`, async () => {
   const f = await retainedNoticeFixture(), old = f.view(), oldRead = f.requests.at(-1);
-  const listing = f.els.fuzzerRefreshRunsButton.dispatch('click'), listRead = f.requests.at(-1);
+  const listing = f.refresh(), listRead = f.requests.at(-1);
   f.pick('run-a'); const current = f.view(), currentRead = f.requests.at(-1);
   listRead.resolve(response(outcome === 'success' ? [] : null, outcome === 'success' ? 200 : 500)); await listing;
   assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading saved run…'); assert.equal(f.c.fuzzerResultsWorkflowState().readBusy, true);
   oldRead.resolve(response(run('run-b'))); await old; assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading saved run…');
   currentRead.resolve(response(run('run-a'))); await current;
-  assert.match(f.els.fuzzerSavedRunNotice.textContent, /Viewing retained results/); assert.equal(f.state.fuzzerAttackRecordId, 'run-a');
+  assert.equal(f.els.fuzzerSavedRunNotice.textContent, ''); assert.equal(f.state.fuzzerAttackRecordId, 'run-a');
 });
 
 for (const action of ['view', 'reuse']) for (const empty of [false, true]) {
   test(`retained notice: ${empty ? 'empty' : 'changed'} list clears a removed selection after its ${action} failure`, async () => {
     const f = await retainedNoticeFixture(), before = draft(f.state), read = f[action](), selected = f.requests.at(-1);
-    const listing = f.els.fuzzerRefreshRunsButton.dispatch('click'), listRead = f.requests.at(-1);
+    const listing = f.refresh(), listRead = f.requests.at(-1);
     selected.resolve(response(null, 500)); await read;
     assert.match(f.els.fuzzerSavedRunNotice.textContent, /Synthetic read failure/);
     listRead.resolve(response(empty ? [] : [retainedNoticeRuns[0]])); await listing;
-    assert.match(f.els.fuzzerSavedRunNotice.textContent, empty ? /No retained fuzzer runs/ : /selected run is no longer listed.*Choose another retained run/);
+    assert.match(f.els.fuzzerSavedRunNotice.textContent, empty ? /^No saved runs yet\.$/ : /selected run is no longer listed.*Choose another/);
     assert.equal(f.c.fuzzerResultsWorkflowState().selectedRunId, ''); assert.equal(f.c.fuzzerResultsWorkflowState().readBusy, false);
-    assert.equal(f.els.fuzzerViewRunButton.disabled, true); assert.equal(f.state.fuzzerAttackRecordId, 'run-a');
+    assert.equal(f.state.fuzzerAttackRecordId, 'run-a');
     assert.equal(draft(f.state), before); assert.equal(f.saves, 0);
   });
 }
@@ -204,14 +211,14 @@ for (const action of ['view', 'reuse']) for (const empty of [false, true]) {
 for (const action of ['view', 'reuse']) for (const outcome of ['success', 'failure']) {
   test(`retained notice: clearing the picker keeps truthful list guidance before late ${action} ${outcome}`, async () => {
     const f = await retainedNoticeFixture(), before = draft(f.state), read = f[action](), selected = f.requests.at(-1);
-    const listing = f.els.fuzzerRefreshRunsButton.dispatch('click'), listRead = f.requests.at(-1);
+    const listing = f.refresh(), listRead = f.requests.at(-1);
     f.pick('');
     listRead.resolve(response(retainedNoticeRuns)); await listing;
     const notice = f.els.fuzzerSavedRunNotice.textContent, workflow = f.c.fuzzerResultsWorkflowState();
-    assert.match(notice, /^2 retained runs/); assert.doesNotMatch(notice, /Loading|no longer listed/);
+    assert.equal(notice, '');
     assert.equal(workflow.selectedRunId, ''); assert.equal(workflow.readBusy, false);
     assert.equal(workflow.runs.some(saved => saved.id === 'run-b'), true);
-    assert.equal(f.els.fuzzerViewRunButton.disabled, true); assert.equal(f.els.fuzzerReuseRunButton.disabled, true);
+    assert.equal(f.els.fuzzerReuseRunButton.disabled, true);
     if (outcome === 'success') selected.resolve(response(run('run-b'))); else selected.reject(new Error('Retired read failed'));
     await read;
     assert.equal(f.els.fuzzerSavedRunNotice.textContent, notice); assert.equal(f.state.fuzzerAttackRecordId, 'run-a');
@@ -220,15 +227,15 @@ for (const action of ['view', 'reuse']) for (const outcome of ['success', 'failu
 }
 
 for (const outcome of ['success', 'empty', 'failure']) test(`retained notice: plain Refresh still reports ${outcome}`, async () => {
-  const f = fixture(), listing = f.els.fuzzerRefreshRunsButton.dispatch('click');
-  assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading retained runs…');
+  const f = fixture(), listing = f.refresh();
+  assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading saved runs…');
   f.requests.at(-1).resolve(response(outcome === 'success' ? retainedNoticeRuns : outcome === 'empty' ? [] : null, outcome === 'failure' ? 500 : 200));
   await listing;
-  assert.match(f.els.fuzzerSavedRunNotice.textContent, outcome === 'success' ? /^2 retained runs/ : outcome === 'empty' ? /No retained fuzzer runs/ : /Synthetic read failure/);
+  assert.match(f.els.fuzzerSavedRunNotice.textContent, outcome === 'success' ? /^$/ : outcome === 'empty' ? /^No saved runs yet\.$/ : /Synthetic read failure/);
 });
 
 test('retained notice: earlier Refresh is already fenced by a newer View generation', async () => {
-  const f = await retainedNoticeFixture(), listing = f.els.fuzzerRefreshRunsButton.dispatch('click'), listRead = f.requests.at(-1);
+  const f = await retainedNoticeFixture(), listing = f.refresh(), listRead = f.requests.at(-1);
   const read = f.view(); f.requests.at(-1).resolve(response(null, 404)); await read;
   const notice = f.els.fuzzerSavedRunNotice.textContent;
   listRead.resolve(response(retainedNoticeRuns)); await listing;
@@ -253,15 +260,15 @@ test('a request that got no answer is an error, not a 5xx of the target, and its
   f.setFilter('fuzzerResultStatus', '5xx'); assert.deepEqual(indexes(f), [0]);
   f.setFilter('fuzzerResultStatus', 'error'); assert.deepEqual(indexes(f), [1]);
   const row = f.els.fuzzerResultsBody.innerHTML;
-  assert.match(row, /<td>Error<\/td>/); assert.match(row, />Upstream request failed: connection refused</);
+  assert.match(row, /<td>Error<\/td>/); assert.match(row, /title="Upstream request failed: connection refused">Connection refused</);
 });
 for (const [sort, values] of [['status', [200, 404]], ['bytes', [10, 20]], ['duration', [1, 2]]]) {
   test(`${sort} sorting has stable ties and puts unknown metrics last both ways`, () => {
     const f = fixture(), rows = [result(8), result(8), result(8), result(8)];
     const key = { status: 'status', bytes: 'response_bytes', duration: 'duration_ms' }[sort];
     [values[1], null, values[0], values[1]].forEach((value, i) => { rows[i][key] = value; });
-    f.c.setFuzzerAttackRecord(run('run-a', rows)); f.setFilter('fuzzerResultSort', sort);
-    assert.deepEqual(indexes(f), [2, 0, 3, 1]); f.setFilter('fuzzerResultDirection', 'desc');
+    f.c.setFuzzerAttackRecord(run('run-a', rows)); f.sort(sort);
+    assert.deepEqual(indexes(f), [2, 0, 3, 1]); f.sort(undefined, 'desc');
     assert.deepEqual(indexes(f), [0, 3, 2, 1]);
   });
 }
@@ -283,8 +290,6 @@ test('a header sorts the results by its column, a second click reverses it, and 
   f.c.setFuzzerAttackRecord(run('run-a', [result(0, 404), result(1, 200), result(2, 500)]));
   f.els.fuzzerResultsHead.dispatch('click', { target: headers.status });
   assert.deepEqual(indexes(f), [1, 0, 2]);
-  assert.equal(f.els.fuzzerResultSort.value, 'status');
-  assert.equal(f.els.fuzzerResultDirection.value, 'asc');
   assert.equal(headers.status.attributes['aria-sort'], 'ascending');
   assert.equal(headers.status.indicator.textContent, '↑');
   assert.equal(headers.index.attributes['aria-sort'], 'none');
@@ -296,26 +301,20 @@ test('a header sorts the results by its column, a second click reverses it, and 
   // Dragging a header's edge sizes the column; it does not sort.
   const edge = { closest: selector => (selector === '.table-col-resize' ? edge : headers.payload) };
   f.els.fuzzerResultsHead.dispatch('click', { target: edge });
-  assert.equal(f.els.fuzzerResultSort.value, 'status');
-  // The Sort by field and the headers stay one setting.
-  f.setFilter('fuzzerResultSort', 'duration');
-  assert.equal(headers.duration.attributes['aria-sort'], 'descending');
-  assert.equal(headers.status.attributes['aria-sort'], 'none');
+  assert.equal(headers.status.attributes['aria-sort'], 'descending');
 });
 test('Odd puts first what answered unlike the others, one read or many', async () => {
   const f = fixture(), headers = sortHeaders(f);
   f.c.setFuzzerAttackRecord({ ...run('run-a', [result(0), result(1), result(2), result(3)]), odd: [0, 9, 0, 21] }); f.c.renderFuzzer();
   assert.deepEqual(indexes(f), [0, 1, 2, 3], 'the order of the attack stays until it is asked for');
   assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-odd">21<\/td>/);
-  assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-odd is-none">0<\/td>/);
+  assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-odd"><\/td>/);
   f.els.fuzzerResultsHead.dispatch('click', { target: headers.odd });
   assert.deepEqual(indexes(f), [3, 1, 0, 2]);
   assert.equal(headers.odd.attributes['aria-sort'], 'descending');
   f.els.fuzzerResultsHead.dispatch('click', { target: headers.odd });
   assert.deepEqual(indexes(f), [0, 2, 1, 3]);
-  f.setFilter('fuzzerResultSort', 'index');
-  f.setFilter('fuzzerResultSort', 'odd');
-  assert.deepEqual(indexes(f), [3, 1, 0, 2], 'Sort by starts it with the oddest too');
+  f.sort('odd');
   // A run read while it goes on: its numbers are for all that came, not only for the new ones.
   f.state.fuzzerAttackRecord.running = true;
   const following = f.c.followRestoredFuzzerAttack(f.state.fuzzerAttackRecord, 'session-a', () => true);
@@ -333,17 +332,17 @@ test('Odd puts first what answered unlike the others, one read or many', async (
 test('a result whose number is not known yet is last and says so', () => {
   const f = fixture();
   f.c.setFuzzerAttackRecord({ ...run('run-a', [result(0), result(1)]), odd: [0] });
-  f.setFilter('fuzzerResultSort', 'odd');
+  f.sort('odd');
   assert.deepEqual(indexes(f), [0, 1]);
-  assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-odd is-none">-<\/td>/);
+  assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-odd">-<\/td>/);
 });
 test('payloads sort in natural order', () => {
   const f = fixture(), rows = [result(0), result(1), result(2)];
   [rows[0].payload, rows[1].payload, rows[2].payload] = ['p10', 'p2', 'P1'];
   f.c.setFuzzerAttackRecord(run('run-a', rows));
-  f.setFilter('fuzzerResultSort', 'payload');
+  f.sort('payload');
   assert.deepEqual(indexes(f), [2, 1, 0]);
-  f.setFilter('fuzzerResultDirection', 'desc');
+  f.sort(undefined, 'desc');
   assert.deepEqual(indexes(f), [0, 1, 2]);
 });
 test('error rows with duplicate legacy indexes keep underlying identity after sort and keyboard navigation', () => {
@@ -351,10 +350,10 @@ test('error rows with duplicate legacy indexes keep underlying identity after so
     { index: 0, payload: 'first', duration_ms: 5, note: 'First error.' },
     { index: 0, payload: 'second', duration_ms: 10, note: 'Second error.' }, result(2, 200, 1, 1),
   ]));
-  f.setFilter('fuzzerResultSort', 'duration'); f.setFilter('fuzzerResultDirection', 'desc');
+  f.sort('duration', 'desc');
   f.select(0); assert.equal(f.state._selectedFuzzerResultKey, 'row:1'); assert.equal(f.panes.get('fuzzerDetailReq'), 'Second error.');
   f.key('ArrowDown'); assert.equal(f.state._selectedFuzzerResultKey, 'row:0'); assert.equal(f.panes.get('fuzzerDetailReq'), 'First error.');
-  f.setFilter('fuzzerResultDirection', 'asc'); assert.equal(f.c.fuzzerSelectedResultIndex(), 1);
+  f.sort(undefined, 'asc'); assert.equal(f.c.fuzzerSelectedResultIndex(), 1);
   f.key('ArrowDown'); assert.equal(f.state._selectedFuzzerResultKey, 'row:1'); assert.equal(f.panes.get('fuzzerDetailReq'), 'Second error.');
   assert.equal(f.requests.length, 0);
 });
@@ -367,7 +366,7 @@ test('filtering the selected row away clears details and rejects its late respon
 });
 test('virtualized arrow navigation follows the filtered sorted projection beyond the viewport', () => {
   const f = fixture(); f.c.setFuzzerAttackRecord(run('many', Array.from({ length: 1000 }, (_, i) => result(i))));
-  f.setFilter('fuzzerResultMinBytes', '500'); f.setFilter('fuzzerResultSort', 'bytes'); f.setFilter('fuzzerResultDirection', 'desc');
+  f.setFilter('fuzzerResultMinBytes', '500'); f.sort('bytes', 'desc');
   f.key('ArrowUp'); assert.equal(f.state._selectedFuzzerResultKey, 'tx:tx-500');
   assert.ok(f.shell.scrollTop > 10000); assert.match(f.els.fuzzerResultsBody.innerHTML, /data-source-index="500"/);
   assert.ok((f.els.fuzzerResultsBody.innerHTML.match(/class="fuzzer-result-row/g) || []).length < 10);
@@ -382,7 +381,7 @@ for (const [index, key] of [[0, 'ArrowUp'], [1, 'ArrowDown']]) {
     f.key('Home'); f.key('End'); // These keys do not select rows in this table.
     assert.equal(f.requests.length, 1);
     assert.equal(f.state._fuzzerDetailRecord, detail);
-    assert.equal(f.els.fuzzerCompareBaseButton.disabled, false);
+    assert.equal(f.els.fuzzerDetailPanel.classList.contains('hidden'), false);
     assert.equal(draft(f.state), before); assert.equal(f.saves, 0);
     // Moving in the other direction remains an intentional new selection.
     f.key(key === 'ArrowUp' ? 'ArrowDown' : 'ArrowUp');
@@ -392,7 +391,7 @@ for (const [index, key] of [[0, 'ArrowUp'], [1, 'ArrowDown']]) {
 }
 test('boundary arrows preserve the pending read of a single filtered result and explicit retry still works', async () => {
   const f = fixture(); f.setFilter('fuzzerResultMinBytes', '1');
-  f.setFilter('fuzzerResultDirection', 'desc');
+  f.sort(undefined, 'desc');
   f.key('ArrowDown'); const pending = f.requests[0];
   f.key('ArrowUp'); f.key('ArrowDown');
   assert.equal(f.requests.length, 1);
@@ -405,7 +404,7 @@ test('boundary arrows preserve the pending read of a single filtered result and 
 test('arrow boundaries use the filtered sorted order rather than source indexes', async () => {
   const f = fixture();
   f.c.setFuzzerAttackRecord(run('sorted', [result(0, 200, 30), result(1, 404, 20), result(2, 200, 10)]));
-  f.setFilter('fuzzerResultStatus', '2xx'); f.setFilter('fuzzerResultSort', 'bytes');
+  f.setFilter('fuzzerResultStatus', '2xx'); f.sort('bytes');
   f.key('ArrowDown');
   assert.equal(f.state._selectedFuzzerResultKey, 'tx:tx-2');
   const first = f.requests[0]; f.key('ArrowUp'); assert.equal(f.requests.length, 1);
@@ -419,7 +418,6 @@ test('arrow boundaries use the filtered sorted order rather than source indexes'
 });
 test('with no results there is nothing to compare or count, and one empty message', () => {
   const f = fixture();
-  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton']) assert.equal(f.els[id].classList.contains('hidden'), false, id);
   // The heading counts them; how many are left is for a filter to say.
   assert.equal(f.els.fuzzerResultStatusRow.classList.contains('hidden'), true);
   f.setFilter('fuzzerResultStatus', '2xx');
@@ -428,7 +426,7 @@ test('with no results there is nothing to compare or count, and one empty messag
   assert.equal(f.els.fuzzerResultStatusRow.classList.contains('hidden'), true);
   f.state.fuzzerNotice = '';
   f.c.clearFuzzerAttackRecord(); f.c.renderFuzzer();
-  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton']) assert.equal(f.els[id].classList.contains('hidden'), true, id);
+  assert.equal(f.els.fuzzerCompareButton.classList.contains('hidden'), true);
   assert.equal(f.els.fuzzerMeta.textContent, '');
   assert.match(f.els.fuzzerResultsBody.innerHTML, /Results appear here after running\./);
   // The row that holds the count and Clear filters leaves no gap until
@@ -473,13 +471,13 @@ test('modeled no-run rendering and visible loaded-run filters keep distinct mess
   assert.equal(f.els.fuzzerResultFilterCount.textContent, '2 of 2 results');
 });
 
-test('comparison requires a selected fetched transaction and uses existing pinned transaction reads', async () => {
-  const f = fixture(); assert.equal(f.els.fuzzerCompareBaseButton.disabled, true);
-  f.select(0).resolve(response({ id: 'tx-0' })); await tick();
-  await f.els.fuzzerCompareBaseButton.dispatch('click'); assert.equal(f.c.compareBaseId, 'tx-0');
-  assert.equal(f.els.fuzzerCompareButton.disabled, true);
-  f.select(1); assert.equal(f.els.fuzzerCompareBaseButton.disabled, true);
-  f.requests.at(-1).resolve(response({ id: 'tx-1' })); await tick(); assert.equal(f.els.fuzzerCompareButton.disabled, false);
+test('Compare names the base by its number, shows for another row alone and reads both transactions', async () => {
+  const f = fixture(), hidden = () => f.els.fuzzerCompareButton.classList.contains('hidden');
+  f.select(0).resolve(response({ id: 'tx-0' })); await tick(); assert.equal(hidden(), true);
+  await f.c.useFuzzerComparisonBase('tx-0'); assert.equal(f.c.compareBaseId, 'tx-0');
+  assert.equal(hidden(), true, 'the base itself is selected');
+  f.select(1); assert.equal(hidden(), false); assert.equal(f.els.fuzzerCompareButton.textContent, 'Compare with #1');
+  f.requests.at(-1).resolve(response({ id: 'tx-1' })); await tick();
   const compare = f.els.fuzzerCompareButton.dispatch('click');
   assert.match(f.requests.at(-2).url, /transactions\/tx-0\?session_id=session-a/);
   assert.match(f.requests.at(-1).url, /transactions\/tx-1\?session_id=session-a/);
@@ -494,18 +492,18 @@ test('changing selection while comparison loads prevents delayed modal reveal', 
   assert.equal(f.compares, 0);
 });
 test('Refresh lists only this session and escapes picker content without replacing the draft', async () => {
-  const f = fixture(), before = draft(f.state), refresh = f.els.fuzzerRefreshRunsButton.dispatch('click');
+  const f = fixture(), before = draft(f.state), refresh = f.refresh();
   assert.equal(f.requests[0].url, '/api/fuzzer/attacks?session_id=session-a');
   f.requests[0].resolve(response([{ id: 'run-a', host: 'example.com', path: '/<script>', payload_count: 2, started_at: '2025-10-19T12:34:56.123456Z' }]));
   await refresh; assert.match(f.els.fuzzerSavedRunSelect.innerHTML, /&lt;script&gt;/);
-  assert.match(f.els.fuzzerSavedRunSelect.innerHTML, />time of 2025-10-19T12:34:56\.123456Z · example\.com/);
+  assert.match(f.els.fuzzerSavedRunSelect.innerHTML, />time of 2025-10-19T12:34:56\.123456Z · \/&lt;script&gt; · 2 payloads</);
   assert.equal(draft(f.state), before); assert.equal(f.saves, 0);
 });
 test('View replaces results only, retaining every typed draft and provenance field', async () => {
   const f = fixture(), before = draft(f.state); f.pick('run-b'); const read = f.view();
   f.requests.at(-1).resolve(response(run('run-b'))); await read;
   assert.equal(f.state.fuzzerAttackRecordId, 'run-b'); assert.equal(draft(f.state), before);
-  assert.equal(f.confirmations.length, 0); assert.match(f.els.fuzzerSavedRunNotice.textContent, /unchanged/);
+  assert.equal(f.confirmations.length, 0); assert.equal(f.els.fuzzerSavedRunNotice.textContent, '');
 });
 for (const stage of ['fetch', 'json']) for (const outcome of ['success', 'failure', 'missing']) {
   if (stage === 'json' && outcome === 'missing') continue;
@@ -545,7 +543,7 @@ for (const scheme of ['http', 'https']) test(`Reuse waits for confirmation, clea
   saved.results = [{ payload: 'a' }, { payload: '' }]; f.pick('run-b'); const read = f.reuse();
   f.requests.at(-1).resolve(response(saved)); await read;
   assert.equal(draft(f.state), before); assert.equal(f.confirmations.length, 1);
-  assert.match(f.confirmations[0].message, /original raw formatting, source request and target override are unavailable/i);
+  assert.match(f.confirmations[0].message, /no target of its own: check the target and the HTTP version/);
   f.confirmations[0].confirm();
   assert.equal(f.state.fuzzerSourceTransactionId, null); assert.equal(f.state.fuzzerTarget, null);
   assert.equal(f.state.fuzzerTargetRequestText, null); assert.equal(f.state.fuzzerBaseRequest.http_version, 'HTTP/2');
@@ -560,12 +558,12 @@ test('Reuse keeps the target that the run was sent to', async () => {
   saved.target = { scheme: 'https', host: '127.0.0.1', port: '19211' };
   f.pick('run-b'); const read = f.reuse();
   f.requests.at(-1).resolve(response(saved)); await read;
-  assert.doesNotMatch(f.confirmations[0].message, /target override/i);
+  assert.doesNotMatch(f.confirmations[0].message, /target/);
   f.confirmations[0].confirm();
   assert.deepEqual({ ...f.state.fuzzerTarget }, saved.target);
   assert.equal(f.state.fuzzerTargetRequestText, 'https://example.com', 'it holds while the Host does');
   assert.equal(f.state.fuzzerSourceTransactionId, null);
-  assert.doesNotMatch(f.state.fuzzerNotice, /cleared/);
+  assert.doesNotMatch(f.state.fuzzerNotice, /target/);
 });
 test('Reuse of a Sniper run restores its payload list once and its attack options', async () => {
   const f = fixture(), saved = run('run-b');
@@ -596,7 +594,7 @@ test('a run stopped by a matching response marks that row and says which', () =>
   const f = fixture(), stopped = run('run-m', [result(0), { ...result(1), matched: true }]);
   Object.assign(stopped, { stopped: true, planned: 5 });
   f.c.setFuzzerAttackRecord(stopped); f.c.renderFuzzer();
-  assert.match(f.els.fuzzerMeta.textContent, /^Stopped after 2 of 5 requests: #2 matched · /);
+  assert.match(f.els.fuzzerMeta.textContent, /^Stopped after 2 of 5 requests: #2 matched$/);
   const rows = f.els.fuzzerResultsBody.innerHTML.match(/<tr class="fuzzer-result-row[^"]*"/g);
   assert.deepEqual(rows, ['<tr class="fuzzer-result-row"', '<tr class="fuzzer-result-row fuzzer-result-matched"']);
 });
@@ -604,15 +602,15 @@ test('an attack tells the requests that went out from those that failed', () => 
   const failed = index => ({ ...result(index, 502), note: 'Not sent: synthetic' });
   const results = [result(0), failed(1), failed(2)];
   const f = fixture(), meta = record => { f.c.setFuzzerAttackRecord(record); f.c.renderFuzzer(); return f.els.fuzzerMeta.textContent; };
-  assert.equal(meta({ ...run('run-f', results), status: 'failed', planned: 3 }), '3 payloads · 1 position · failed · 1 sent, 2 failed');
-  assert.equal(meta({ ...run('run-f', results), running: true, planned: 9 }), 'Sending… 3 of 9 requests · 1 position · 1 sent, 2 failed');
-  assert.equal(meta({ ...run('run-f', results), stopped: true, status: 'failed', planned: 9 }), 'Stopped after 3 of 9 requests · 1 position · 1 sent, 2 failed');
+  assert.equal(meta({ ...run('run-f', results), status: 'failed', planned: 3 }), '3 payloads · failed · 1 sent, 2 failed');
+  assert.equal(meta({ ...run('run-f', results), running: true, planned: 9 }), 'Sending… 3 of 9 requests · 1 sent, 2 failed');
+  assert.equal(meta({ ...run('run-f', results), stopped: true, status: 'failed', planned: 9 }), 'Stopped after 3 of 9 requests · 1 sent, 2 failed');
   // A crash took its last results: the count is not exact.
   const notes = ['Sniper ended during this attack. Results of the last seconds may be missing; History has the requests.'];
-  assert.equal(meta({ ...run('run-f', results), stopped: true, planned: 9, notes }), 'Cut off after at least 3 of 9 requests: Sniper ended · 1 position · 1 sent, 2 failed');
+  assert.equal(meta({ ...run('run-f', results), stopped: true, planned: 9, notes }), 'Cut off after at least 3 of 9 requests: Sniper ended · 1 sent, 2 failed');
   f.c.fuzzerResultsWorkflowState().runs = [{ id: 'run-f', status: 'failed', payload_count: 3, result_count: 3, failed_count: 2 }];
   f.c.renderFuzzer();
-  assert.match(f.els.fuzzerSavedRunSelect.innerHTML, /3 payloads · failed · 1 sent, 2 failed</);
+  assert.match(f.els.fuzzerSavedRunSelect.innerHTML, /3 payloads · failed · 2 failed</);
 });
 for (const boundary of ['draft', 'reset', 'session-bounce', 'new-run', 'picker-bounce', 'new-view']) {
   test(`Reuse confirmation cannot replace newer work after ${boundary}`, async () => {
@@ -632,7 +630,7 @@ test('current missing/error saved runs leave the visible run and draft intact', 
     f.requests.at(-1).resolve(response(null, status)); await read;
     assert.equal(f.state.fuzzerAttackRecordId, 'run-a'); assert.equal(draft(f.state), before);
     assert.match(f.els.fuzzerSavedRunNotice.textContent, status === 404 ? /no longer available/ : /Synthetic read failure/);
-    assert.equal(f.els.fuzzerViewRunButton.disabled, false);
+   
   }
 });
 test('Reuse cannot silently split a retained multiline payload into extra requests', async () => {
@@ -650,7 +648,7 @@ for (const boundary of ['request-bytes', 'payload-text-bytes', 'payload-count'])
   f.pick('run-b'); const read = f.reuse(); f.requests.at(-1).resolve(response(saved)); await read;
   assert.equal(f.confirmations.length, 0);
   assert.equal(draft(f.state), before);
-  assert.match(f.els.fuzzerSavedRunNotice.textContent, /editor limits/);
+  assert.match(f.els.fuzzerSavedRunNotice.textContent, /too large for the editors/);
 });
 
 for (const [id, value] of [['fuzzerResultMinBytes', '-1'], ['fuzzerResultMaxBytes', '1.5'], ['fuzzerResultMinMs', 'Infinity'], ['fuzzerResultMaxMs', 'oops'], ['fuzzerResultMaxBytes', '9007199254740992']]) {
@@ -814,7 +812,7 @@ test('active filters remain visible when collapsed and clear without touching dr
   const saved = f.state.fuzzerAttackRecord, before = draft(f.state);
   f.setFilter('fuzzerResultStatus', '2xx');
   f.setFilter('fuzzerResultMinBytes', '0');
-  f.setFilter('fuzzerResultSort', 'duration'); f.setFilter('fuzzerResultDirection', 'desc');
+  f.sort('duration', 'desc');
   assert.equal(f.els.fuzzerResultFilterBadge.textContent, '2 active');
   assert.equal(f.els.fuzzerResultFilterBadge.classList.contains('hidden'), false);
   assert.equal(f.els.fuzzerClearResultFiltersButton.classList.contains('hidden'), false);
@@ -897,7 +895,7 @@ test('Reuse recovers every original Sniper payload from the actual interrupted r
   const f = fixture();
   await prepareReuse(f, structuredClone(stoppedGapRecord));
   assert.equal(f.confirmations.length, 1);
-  assert.doesNotMatch(f.confirmations[0].message, /Only \d+ of \d+ original payload slots/);
+  assert.doesNotMatch(f.confirmations[0].message, /payloads were saved/);
   f.confirmations[0].confirm();
   assert.deepEqual(reusedPayloads(f), ['A', 'B', 'C']);
   assert.equal(f.state.fuzzerSourceTransactionId, null); assert.equal(f.state.fuzzerTarget, null);
@@ -921,8 +919,7 @@ for (const [label, payloads, indexes, expected] of [
 ]) test(`Reuse explicitly confirms a safe partial Sniper subset: ${label}`, async () => {
   const f = fixture(); await prepareReuse(f, sniperSavedRun(payloads, indexes));
   assert.equal(f.confirmations.length, 1);
-  assert.match(f.confirmations[0].message, /Only 2 of 3 original payload slots remain/);
-  assert.match(f.confirmations[0].message, /Missing payloads will not be restored/);
+  assert.match(f.confirmations[0].message, /Only 2 of its 3 payloads were saved/);
   f.confirmations[0].confirm();
   assert.deepEqual(reusedPayloads(f), expected);
   assert.equal(f.requests.length, 1);
@@ -989,7 +986,7 @@ test('legacy Battering ram Reuse still accepts missing slot metadata and literal
   const f = fixture(), saved = run('legacy-run', [{ payload: 'same' }, { payload: 'same' }, { payload: '' }]);
   delete saved.payload_count; delete saved.marker_count; delete saved.attack_type;
   await prepareReuse(f, saved); assert.equal(f.confirmations.length, 1);
-  assert.doesNotMatch(f.confirmations[0].message, /original payload slots remain/);
+  assert.doesNotMatch(f.confirmations[0].message, /payloads were saved/);
   f.confirmations[0].confirm(); assert.deepEqual(reusedPayloads(f), ['same', 'same', '']);
 });
 
@@ -1008,7 +1005,7 @@ test('Sniper Reuse still refuses multiline payloads after slot recovery', async 
 test('Sniper slot recovery still enforces payload editor byte limits before confirmation', async () => {
   const f = fixture(), saved = sniperSavedRun(['x'.repeat(4 * 1024 * 1024), 'B', 'C']);
   await prepareReuse(f, saved);
-  assert.equal(f.confirmations.length, 0); assert.match(f.els.fuzzerSavedRunNotice.textContent, /editor limits/);
+  assert.equal(f.confirmations.length, 0); assert.match(f.els.fuzzerSavedRunNotice.textContent, /too large for the editors/);
 });
 
 // Exercise the real setup listeners, not direct state mutation: these controls
@@ -1017,7 +1014,7 @@ function wireReuseSetupControls(f) {
   for (const id of ['fuzzerAttackType', 'fuzzerUrlEncode', 'fuzzerConcurrency']) f.els[id] = node(id);
   f.c.fuzzerSetupNode = id => f.els[id];
   f.c.renderFuzzerSetup = () => {};
-  for (const name of ['markFuzzerEditorSelection', 'removeFuzzerEditorPosition', 'renderFuzzerRemoveMarkerControl', 'undoFuzzerMarker', 'clearFuzzerMarkers']) f.c[name] = () => {};
+  for (const name of ['markFuzzerEditorSelection', 'removeFuzzerEditorPosition', 'renderFuzzerMarkerControl', 'clearFuzzerMarkers']) f.c[name] = () => {};
   vm.runInContext(appSource.match(/^function finishFuzzerOptionChange\([^]*?^\}/m)[0], f.c);
   vm.runInContext(appSource.match(/^function initFuzzerSetupControls\([^]*?^\}/m)[0], f.c);
   f.c.initFuzzerSetupControls();
@@ -1062,8 +1059,7 @@ test('stopped Battering ram Reuse discloses the retained subset before replaceme
   Object.assign(saved, { attack_type: 'battering_ram', payload_count: 10, stopped: true, running: false, planned: 10 });
   await prepareReuse(f, saved);
   assert.equal(f.confirmations.length, 1);
-  assert.match(f.confirmations[0].message, /Only 2 of 10 original payload slots remain/);
-  assert.match(f.confirmations[0].message, /Missing payloads will not be restored/);
+  assert.match(f.confirmations[0].message, /Only 2 of its 10 payloads were saved/);
   f.confirmations[0].confirm();
   assert.deepEqual(reusedPayloads(f), ['synthetic-0', 'synthetic-2']);
   assert.equal(f.requests.length, 1);
@@ -1073,7 +1069,7 @@ test('complete Battering ram Reuse does not claim payloads are missing', async (
   const f = fixture(), saved = run('complete-ram'); saved.attack_type = 'battering_ram';
   await prepareReuse(f, saved);
   assert.equal(f.confirmations.length, 1);
-  assert.doesNotMatch(f.confirmations[0].message, /original payload slots remain/);
+  assert.doesNotMatch(f.confirmations[0].message, /payloads were saved/);
 });
 
 for (const count of [undefined, '10', -1, 10.5]) test(`legacy Battering ram count ${count} does not invent a partial count warning`, async () => {
@@ -1082,7 +1078,7 @@ for (const count of [undefined, '10', -1, 10.5]) test(`legacy Battering ram coun
   if (count === undefined) delete saved.payload_count; else saved.payload_count = count;
   await prepareReuse(f, saved);
   assert.equal(f.confirmations.length, 1);
-  assert.doesNotMatch(f.confirmations[0].message, /original payload slots remain/);
+  assert.doesNotMatch(f.confirmations[0].message, /payloads were saved/);
   f.confirmations[0].confirm();
   assert.deepEqual(reusedPayloads(f), ['synthetic-0', 'synthetic-1']);
 });
@@ -1142,7 +1138,7 @@ test('picker View follows a running retained run without replacing the draft or 
   assert.equal(f.els.startFuzzerButton.disabled, true);
   assert.equal(f.els.stopFuzzerButton.classList.contains('hidden'), false);
   assert.equal(f.c.fuzzerResultsWorkflowState().readBusy, false);
-  assert.equal(f.els.fuzzerViewRunButton.disabled, false);
+ 
   f.timers.shift()(); await tick();
   f.requests.at(-1).resolve(response({ ...run('external-live', [result(0), result(1), result(2)]), running: false }));
   await tick();
@@ -1220,7 +1216,7 @@ for (const newerWorkflow of [false, true]) test(`terminal picker follow ${newerW
       payload_count: 3, started_at: 'original time', host: 'example.com', path: '/original' });
     assert.deepEqual(unrelated, { id: 'other', running: true, status: 'running', payload_count: 9 });
     assert.equal(workflow.selectedRunId, 'other');
-    assert.match(f.els.fuzzerSavedRunSelect.innerHTML, /original time.*completed/);
+    assert.match(f.els.fuzzerSavedRunSelect.innerHTML, /original time · example\.com\/original · 3 payloads</);
   }
 });
 
@@ -1244,7 +1240,7 @@ for (const side of ['base', 'target']) for (const outcome of [404, 500, 'network
     assert.match(f.toasts[0], side === 'base' ? /[Cc]omparison base/ : /[Ss]elected request/);
     const cleared = side === 'base' && outcome === 404;
     assert.equal(f.c.compareBaseId, cleared ? null : 'tx-0');
-    assert.equal(f.els.fuzzerCompareButton.disabled, cleared);
+    assert.equal(f.els.fuzzerCompareButton.classList.contains('hidden'), cleared);
   });
 }
 for (const boundary of ['base', 'selection', 'session', 'leave']) for (const status of [404, 500]) {
@@ -1365,8 +1361,7 @@ for (const selection of ['none', 'visible', 'filtered-away']) {
     f.shell.dispatch('scroll');
     assert.equal(projections, 1);
     assert.equal(f.els.fuzzerResultFilterCount.textContent, `500 of ${(1000).toLocaleString()} results`);
-    assert.equal(f.els.fuzzerCompareBaseButton.disabled, selection !== 'visible');
-    assert.equal(f.els.fuzzerCompareButton.disabled, selection !== 'visible');
+    assert.equal(f.els.fuzzerCompareButton.classList.contains('hidden'), selection !== 'visible');
     if (selection === 'filtered-away') assert.equal(f.state._selectedFuzzerResultKey, null);
     const rendered = (f.els.fuzzerResultsBody.innerHTML.match(/class="fuzzer-result-row/g) || []).length;
     assert.ok(rendered > 0 && rendered <= Math.ceil(600 / rowHeight) + 2 * bufferRows + 1);
@@ -1384,7 +1379,7 @@ for (const invalid of [false, true]) {
     assert.equal(projections, 1);
     assert.match(f.els.fuzzerResultsBody.innerHTML, invalid ? /Fix the result filters/ : /No results match/);
     assert.equal(f.state._selectedFuzzerResultKey, null);
-    assert.equal(f.els.fuzzerCompareBaseButton.disabled, true);
+    assert.equal(f.els.fuzzerCompareButton.classList.contains('hidden'), true);
   });
 }
 test('optional projection helpers use supplied rows and no-argument calls follow changed current state', () => {
@@ -1401,7 +1396,8 @@ test('optional projection helpers use supplied rows and no-argument calls follow
   f.c.fuzzerResultsWorkflowState().status = 'all'; f.c.setFuzzerAttackRecord(run('replacement', [result(2)]));
   f.c.renderFuzzerResultsWorkflow(); assert.equal(f.els.fuzzerResultFilterCount.textContent, '1 of 1 results');
   f.state._selectedFuzzerResultKey = 'tx:tx-2'; f.state._fuzzerDetailRecord = { id: 'tx-1' };
-  assert.equal(f.c.fuzzerSelectedTransactionId(), null, 'comparison still needs the selected detail record');
+  assert.equal(f.c.fuzzerSelectedTransactionId(), 'tx-2');
+  assert.equal(f.c.fuzzerSelectedRecord(), null, 'what is sent on is the record that was read for this row');
 });
 test('payload collator preserves locale comparison, natural ties and direction using one comparator per projection', () => {
   const f = fixture(), payloads = ['p10', 'p2', 'P1', 'p1', 'p01', '', 'ä', 'a', 'é', 'e', '001', '1', '-1', '🦊', '漢字', 'p2'];
@@ -1416,4 +1412,52 @@ test('payload collator preserves locale comparison, natural ties and direction u
     assert.deepEqual(indexes(f), expected); assert.equal(constructions, 1);
   }
   workflow.sort = 'index'; constructions = 0; f.c.visibleFuzzerResults(); assert.equal(constructions, 0);
+});
+
+test('a run chosen with the mouse shows at once; the arrow keys rest first', async () => {
+  const f = fixture(), select = f.els.fuzzerSavedRunSelect;
+  select.value = 'run-b'; select.dispatch('change');
+  assert.match(f.requests.at(-1).url, /attacks\/run-b\?/); assert.equal(f.requests.length, 1);
+  for (const id of ['run-c', 'run-d']) { select.dispatch('keydown', { key: 'ArrowDown' }); select.value = id; select.dispatch('change'); }
+  assert.equal(f.requests.length, 1);
+  for (const due of f.timers.splice(0)) due();
+  assert.equal(f.requests.length, 2, 'only the run the keys rested on is read');
+  assert.match(f.requests.at(-1).url, /attacks\/run-d\?/);
+});
+test('several hosts are told apart in the list of saved runs', async () => {
+  const f = fixture(), refresh = f.refresh();
+  f.requests[0].resolve(response([{ id: 'a', host: 'example.com', path: '/a', payload_count: 1, status: 'completed' },
+    { id: 'b', host: 'api.example.com', path: '/b', payload_count: 2, status: 'completed', stopped: true }])); await refresh;
+  assert.match(f.els.fuzzerSavedRunSelect.innerHTML, />Saved run · example\.com\/a · 1 payload</);
+  assert.match(f.els.fuzzerSavedRunSelect.innerHTML, />Saved run · api\.example\.com\/b · 2 payloads · stopped</);
+});
+test('an attack behind other results is counted beside Start, one on screen in its own head', async () => {
+  const f = fixture(), link = f.els.fuzzerShowRunningButton;
+  assert.equal(link.classList.contains('hidden'), true);
+  const live = { ...run('live', [result(0)]), running: true, status: 'running', planned: 3 };
+  f.c.setFuzzerAttackRecord(live); f.c.followRestoredFuzzerAttack(live, 'session-a', () => true);
+  assert.equal(link.classList.contains('hidden'), true); assert.match(f.els.fuzzerMeta.textContent, /^Sending… 1 of 3/);
+  f.c.setFuzzerAttackRecord(run('run-a')); f.c.renderFuzzer();
+  f.timers.shift()(); await tick();
+  f.requests.at(-1).resolve(response({ ...live, results: [result(0), result(1)] })); await tick();
+  assert.equal(link.classList.contains('hidden'), false); assert.equal(link.textContent, '2 of 3 sent');
+});
+test('the detail closes with its row still selected, and the Note column shows only where a result has one', async () => {
+  const f = fixture(); f.select(1).resolve(response({ id: 'tx-1' })); await tick();
+  f.els.fuzzerDetailClose.dispatch('click');
+  assert.equal(f.els.fuzzerDetailPanel.classList.contains('hidden'), true);
+  assert.equal(f.state._selectedFuzzerResultKey, 'tx:tx-1'); assert.equal(f.c.fuzzerSelectedRecord().id, 'tx-1');
+  assert.equal(f.els.fuzzerNoteHead.hidden, true); assert.equal(f.els.fuzzerResultsBody.innerHTML.match(/<td/g).length, 12);
+  f.c.setFuzzerAttackRecord(run('run-n', [result(0), { ...result(1), cut_off: 'error reading a body from connection: unexpected end of file' }])); f.c.renderFuzzer();
+  assert.equal(f.els.fuzzerNoteHead.hidden, false); assert.match(f.els.fuzzerResultsBody.innerHTML, />Connection closed</);
+});
+test('a failure is told in a word or two, and in its own words where none fits', () => {
+  const { fuzzerShortNote: short } = fixture().c, sent = 'Upstream request failed: error sending request: ';
+  assert.equal(short(`${sent}operation timed out, for https://example.com/a`), 'Timed out');
+  assert.equal(short(`${sent}client error (Connect): dns error: failed to lookup address information: nodename nor servname provided, for https://example.com/`), 'Name not found');
+  assert.equal(short(`${sent}tcp connect error: Connection refused (os error 61), for https://example.com/`), 'Connection refused');
+  assert.equal(short(`${sent}Connection reset by peer (os error 54), for https://example.com/`), 'Connection closed');
+  const own = `${sent}invalid peer certificate, for https://example.com/timeout`;
+  assert.equal(short(own), own, 'a word of the address is not the reason');
+  assert.equal(short('Not sent: the payload makes it go to another host'), 'Not sent: the payload makes it go to another host');
 });

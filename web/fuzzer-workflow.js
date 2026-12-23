@@ -496,12 +496,12 @@
     return `${scheme}://${destination.host}:${port}`;
   }
 
-  function preflight(template, payloads, { target = null, httpVersion = null, attackType = "battering_ram", urlEncode = false, setsLength = true, namesAServer = undefined } = {}) {
+  function preflight(template, payloads, { target = null, httpVersion = null, attackType = "battering_ram", urlEncode = false, setsLength = true, namesAServer = undefined, replaceRules = false } = {}) {
     templateShape(template);
     const validation = validatePayloads(payloads);
     const budget = requestBudget(template, urlEncode);
     const errors = validation.errors.slice();
-    const warnings = ["Replace rules can still change what is sent."];
+    const warnings = replaceRules ? ["Replace rules apply to these requests."] : [];
     if (!budget.markers) errors.push("Mark at least one position: choose a value and mark it, or write §value§ or $payload$ in the request.");
     if (budget.markers > limits.markers) errors.push(`Fuzzer request templates cannot contain more than ${limits.markers} positions`);
     const plan = planRequests(attackType, budget.markers, validation.count);
@@ -522,10 +522,10 @@
     }
     const hostHeader = template.headers.find(header => isHeader(header, "host"));
     if (markerCount(hostHeader ? hostHeader.value : template.host)) {
-      warnings.push("Host markers can change the request authority by payload. Check the sample requests and connection target.");
+      warnings.push("Host markers can send payloads to other hosts. Check where each request goes.");
     }
     if (template.headers.some(header => markerCount(header.name))) {
-      warnings.push("Header-name markers can change request authority or framing. Check the expanded samples.");
+      warnings.push("Header-name markers can change the host or length headers. Check each request.");
     }
     const samples = [];
     let sampleBytes = 0, samplesOmitted = 0;
@@ -543,7 +543,7 @@
         sampleBytes += previewBytes;
       }
     }
-    if (samplesOmitted) warnings.push(`${samplesOmitted} sample(s) omitted to keep the local preview bounded.`);
+    if (samplesOmitted) warnings.push(`${samplesOmitted} request${samplesOmitted === 1 ? " is" : "s are"} too large to preview.`);
     return {
       valid: !errors.length, errors, warnings,
       markerCount: budget.markers, payloadCount: validation.count, requestCount: plan.length, attackType,

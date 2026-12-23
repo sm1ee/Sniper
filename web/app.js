@@ -1054,10 +1054,10 @@ for (const id of `
   targetScopeEditor targetScopeExcludeEditor targetScopeBlock saveTargetScopeButton targetTree
   fuzzerRequestHighlight fuzzerRequestEditor fuzzerPayloadsEditor fuzzerMeta
   fuzzerRetryWorkspaceButton fuzzerResultStatus fuzzerResultMinBytes fuzzerResultMaxBytes
-  fuzzerResultMinMs fuzzerResultMaxMs fuzzerResultSort fuzzerResultDirection
+  fuzzerResultMinMs fuzzerResultMaxMs
   fuzzerResultFilterCount fuzzerResultFilterBadge fuzzerResultFilterSummary
-  fuzzerClearResultFiltersButton fuzzerResultStatusRow fuzzerCompareBaseButton fuzzerCompareButton
-  fuzzerSavedRunSelect fuzzerRefreshRunsButton fuzzerViewRunButton fuzzerReuseRunButton
+  fuzzerClearResultFiltersButton fuzzerResultStatusRow fuzzerCompareButton
+  fuzzerSavedRuns fuzzerShowRunningButton fuzzerSavedRunSelect fuzzerReuseRunButton fuzzerDetailClose fuzzerNoteHead
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
@@ -2357,6 +2357,13 @@ function bindEvents() {
     paneMenuOpen = (event, target, side = "response") => {
       paneContextMenuTarget = target;
       offerMenuEdits(paneCtx, event.target);
+      paneCtx.querySelector?.("#paneCompareItems")?.classList.toggle("hidden", !target.compares);
+      const compareWithBase = paneCtx.querySelector?.('[data-pane-action="compare-with-base"]');
+      if (compareWithBase) {
+        const label = target.compares ? fuzzerCompareLabel(target.id) : "";
+        compareWithBase.classList.toggle("hidden", !label);
+        compareWithBase.textContent = label;
+      }
       for (const button of paneCtx.querySelectorAll?.("[data-pane-action]") || []) {
         // The three copies are of the message whose pane was clicked.
         const part = /^copy-(?:request|response)-(\w+)$/.exec(button.dataset.paneAction)?.[1];
@@ -2425,7 +2432,7 @@ function bindEvents() {
         if (!recordId) return;
         e.preventDefault();
         if (rows !== sequenceSteps) row.click();
-        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
+        paneMenuOpen(e, { ...createTransactionRecordMenuTarget(recordId, currentSessionId()), compares: rows === els.fuzzerResultsBody });
       });
     }
     document.addEventListener("click", () => {
@@ -2448,6 +2455,8 @@ function bindEvents() {
         return;
       }
       if (action === "copy-url") copyMenuTargetUrl(target);
+      else if (action === "compare-set-base") useFuzzerComparisonBase(target.id);
+      else if (action === "compare-with-base") compareSelectedFuzzerResult();
       else if (action === "send-to-replay") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;
@@ -2640,6 +2649,14 @@ function bindEvents() {
         e.preventDefault();
         // Pointer reactivation already retries a selected row's failed detail.
         selectFuzzerResultIndex(selectedIndex, { scroll: true });
+        return;
+      }
+      if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+        const row = els.fuzzerResultsBody.querySelector(".fuzzer-result-selected");
+        if (!row) return;
+        e.preventDefault();
+        const { left, bottom } = row.getBoundingClientRect();
+        row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left + 16, clientY: bottom }));
         return;
       }
       const step = e.isComposing ? 0 : tableArrowStep(e);
@@ -3452,7 +3469,7 @@ function bindEvents() {
       !event.altKey &&
       event.key.toLowerCase() === "r" &&
       state.activeTool === "fuzzer" &&
-      fuzzerSelectedTransactionId() &&
+      fuzzerSelectedRecord() &&
       !event.target?.closest?.("input, textarea, select, #fuzzerRequestCM")
     ) {
       event.preventDefault();
@@ -3517,7 +3534,7 @@ function bindEvents() {
         runPacketMenuAction(serviceMapPacketMenuTarget, "send-to-fuzzer").catch(handleSendActionError);
       } else if (
         state.activeTool === "fuzzer" &&
-        fuzzerSelectedTransactionId() &&
+        fuzzerSelectedRecord() &&
         !event.target?.closest?.("input, textarea, select, #fuzzerRequestCM")
       ) {
         event.preventDefault();
@@ -9330,6 +9347,8 @@ async function loadMatchReplaceRules() {
   if (state.matchReplaceDirty && state.matchReplaceEditorSessionId === sessionId) {
     return;
   }
+  // The Fuzzer says when a rule applies to what it sends.
+  if (state.activeTool === "fuzzer") scheduleFuzzerSetupRender();
   state.matchReplaceRules = rules;
   state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
   if (!state.matchReplaceRules.some((rule) => rule.id === state.selectedMatchReplaceRuleId)) {
@@ -9340,10 +9359,10 @@ async function loadMatchReplaceRules() {
   renderMatchReplaceRules();
 }
 
-// sniper-cli, an agent or another window saved rules while Replace shows them.
-// An edit or a new rule here stays: its save is refused, and reads them then.
+// sniper-cli, an agent or another window saved rules. Replace shows them, and
+// the Fuzzer says whether one applies to what it sends. An edit or a new rule
+// here stays: its save is refused, and reads them then.
 function followMatchReplaceChange(event) {
-  if (state.activeTool !== "proxy" || state.activeProxyTab !== "replace") return;
   // "Rules applied" has the same source, for each request a rule changes.
   if (!String(event.data).includes('"Rules updated"') || untouchedNewMatchReplaceRule()) return;
   loadMatchReplaceRules().catch((error) => console.error(error));
@@ -13033,7 +13052,7 @@ function openGoTo() {
   input.focus();
 }
 
-function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel = "Delete", cancelLabel = "Cancel", confirmClass = "danger-action" } = {}) {
+function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel = "Delete", cancelLabel = "Cancel", confirmClass = "danger-action", otherLabel = "", onOther } = {}) {
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop confirm-dialog-backdrop";
   backdrop.innerHTML = `
@@ -13046,6 +13065,7 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
       </div>
       <div style="display:flex; justify-content:flex-end; gap:8px; padding: 12px 20px; border-top: 1px solid var(--line);">
         <button class="secondary-action confirm-dialog-cancel" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(cancelLabel)}</button>
+        ${otherLabel ? `<button class="secondary-action confirm-dialog-other" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(otherLabel)}</button>` : ""}
         <button class="${escapeHtml(confirmClass)} confirm-dialog-ok" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(confirmLabel)}</button>
       </div>
     </div>
@@ -13053,6 +13073,7 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
   const close = openOneUseDialog(backdrop);
   backdrop.querySelector(".confirm-dialog-cancel").addEventListener("click", close);
   backdrop.querySelector(".confirm-dialog-ok").addEventListener("click", () => { close(); onConfirm(); });
+  if (otherLabel) backdrop.querySelector(".confirm-dialog-other").addEventListener("click", () => { close(); onOther(); });
   backdrop.querySelector(".confirm-dialog-cancel").focus();
 }
 
@@ -21162,7 +21183,6 @@ function renderFuzzer() {
         state.fuzzerBaseRequest = { ...base, body: encoded, body_encoding: "base64" };
         state.fuzzerBinaryPresentationRevision = (state.fuzzerBinaryPresentationRevision || 0) + 1;
         state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
-        state._fuzzerMarkerUndo = null;
         scheduleWorkspaceStateSave();
       }
     }
@@ -21239,6 +21259,14 @@ function renderFuzzer() {
   if (els.resetFuzzerButton) {
     els.resetFuzzerButton.disabled = !workspaceLoaded || attackRunning;
   }
+  // The head of Results counts an attack on screen; one behind other results,
+  // or behind an edited draft, is counted here and leads there.
+  if (els.fuzzerShowRunningButton) {
+    const id = state.fuzzerRunningAttackId, progress = state.fuzzerRunningProgress;
+    els.fuzzerShowRunningButton.classList.toggle("hidden", !id || state.fuzzerAttackRecordId === id);
+    els.fuzzerShowRunningButton.textContent = id && progress?.id === id && progress.planned
+      ? `${progress.sent.toLocaleString()} of ${progress.planned.toLocaleString()} sent` : "Running…";
+  }
 
   if (typeof renderFuzzerSetup === "function") renderFuzzerSetup();
   if (!workspaceLoaded) {
@@ -21268,8 +21296,7 @@ function renderFuzzer() {
       : cut ? `Cut off after at least ${sent.toLocaleString()} of ${planned.toLocaleString()} requests: Sniper ended`
       : attackRecord.stopped ? `Stopped after ${sent.toLocaleString()} of ${planned.toLocaleString()} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
         : `${(attackRecord.payload_count ?? sent).toLocaleString()} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
-    `${attackRecord.marker_count ?? 0} position${attackRecord.marker_count === 1 ? "" : "s"}`,
-    ...(attackRecord.running || attackRecord.stopped ? [] : [attackRecord.status || "completed"]),
+    ...(attackRecord.running || attackRecord.stopped || (attackRecord.status || "completed") === "completed" ? [] : [attackRecord.status]),
   ].join(" · ") + fuzzerFailedText(sent, fuzzerFailedCount(attackRecord.results));
   renderFuzzerResultsVirtual();
 }
@@ -21280,7 +21307,7 @@ function fuzzerResultsWorkflowState() {
     state.fuzzerResultsWorkflow = {
       sessionId, status: "all", minBytes: "", maxBytes: "", minMs: "", maxMs: "",
       sort: "index", direction: "asc", runs: [], selectedRunId: "", listGeneration: 0,
-      readGeneration: 0, listBusy: false, readBusy: false, invalidInputs: {}, notice: "Refresh to list retained runs in this session.",
+      readGeneration: 0, listBusy: false, readBusy: false, invalidInputs: {}, notice: "",
       compareGeneration: null,
     };
   }
@@ -21295,6 +21322,20 @@ function fuzzerFailedText(results, failed) {
 
 function fuzzerFailedCount(results) {
   return results.filter((result) => result?.note).length;
+}
+
+// A reason in a word or two, for a table cell; the whole text is its tooltip.
+// What Sniper did not send says why in its own words. An address may hold any
+// of these words, so it is left out of the search.
+function fuzzerShortNote(text) {
+  if (!text || text.startsWith("Not sent")) return text;
+  const said = text.replace(/https?:\/\/\S+/g, "");
+  return [
+    [/timed out|timeout/i, "Timed out"],
+    [/dns error|failed to lookup|resolving/i, "Name not found"],
+    [/refused/i, "Connection refused"],
+    [/end of file|connection closed|reset by peer|broken pipe/i, "Connection closed"],
+  ].find(([pattern]) => pattern.test(said))?.[1] || text;
 }
 
 function fuzzerResultMetric(value) {
@@ -21420,14 +21461,13 @@ function clearFuzzerResultFilters() {
 function initFuzzerResultsWorkflow() {
   const fields = {
     fuzzerResultStatus: "status", fuzzerResultMinBytes: "minBytes", fuzzerResultMaxBytes: "maxBytes",
-    fuzzerResultMinMs: "minMs", fuzzerResultMaxMs: "maxMs", fuzzerResultSort: "sort", fuzzerResultDirection: "direction",
+    fuzzerResultMinMs: "minMs", fuzzerResultMaxMs: "maxMs",
   };
   for (const [id, field] of Object.entries(fields)) {
     const input = els[id];
-    input?.addEventListener(["status", "sort", "direction"].includes(field) ? "change" : "input", () => {
+    input?.addEventListener(field === "status" ? "change" : "input", () => {
       const workflow = fuzzerResultsWorkflowState();
       workflow[field] = input.value;
-      if (field === "sort" && input.value === "odd") workflow.direction = "desc";
       workflow.invalidInputs ||= {};
       workflow.invalidInputs[field] = !!(input.validity?.badInput || input.validity?.stepMismatch);
       const shell = fuzzerResultsShell();
@@ -21437,8 +21477,8 @@ function initFuzzerResultsWorkflow() {
     });
   }
   els.fuzzerClearResultFiltersButton?.addEventListener("click", clearFuzzerResultFilters);
-  // A header sorts as Sort by does, and a second click reverses it. Of the odd
-  // ones the oddest is wanted, so there the largest comes first.
+  // A second click on a header reverses the order. Of the odd ones the oddest
+  // is wanted, so there the largest comes first.
   els.fuzzerResultsHead?.addEventListener("click", (event) => {
     if (event.target.closest(".table-col-resize")) return;
     const header = event.target.closest("[data-sort]");
@@ -21453,25 +21493,61 @@ function initFuzzerResultsWorkflow() {
     renderFuzzerResultsVirtual();
     renderFuzzerResultsWorkflow();
   });
+  // The heads are the one way to sort, so they take the keyboard as well.
+  for (const header of els.fuzzerResultsHead?.querySelectorAll("[data-sort]") || []) header.tabIndex = 0;
+  els.fuzzerResultsHead?.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    event.target.click();
+  });
+  // A closed list takes each arrow key as a choice where it does not open. The
+  // run is shown at Enter or once the keys rest, not one after another.
+  let keyAt = 0;
+  els.fuzzerSavedRunSelect?.addEventListener("keydown", (event) => {
+    keyAt = Date.now();
+    if (event.key === "Enter") return readFuzzerSavedRun("view");
+  });
   els.fuzzerSavedRunSelect?.addEventListener("change", () => {
     const workflow = fuzzerResultsWorkflowState();
     workflow.selectedRunId = els.fuzzerSavedRunSelect.value;
     workflow.readGeneration += 1;
     workflow.readBusy = false;
-    workflow.notice = "View keeps the current draft. Reuse asks before replacing it.";
+    workflow.notice = "";
     renderFuzzerResultsWorkflow();
+    if (Date.now() - keyAt > 100) return readFuzzerSavedRun("view");
+    const generation = workflow.readGeneration;
+    setTimeout(() => {
+      if (workflow === state.fuzzerResultsWorkflow && workflow.readGeneration === generation) readFuzzerSavedRun("view");
+    }, 500);
   });
-  els.fuzzerRefreshRunsButton?.addEventListener("click", () => refreshFuzzerSavedRuns());
-  els.fuzzerViewRunButton?.addEventListener("click", () => readFuzzerSavedRun("view"));
+  els.fuzzerSavedRuns?.addEventListener("toggle", () => els.fuzzerSavedRuns.open && refreshFuzzerSavedRuns());
+  els.fuzzerShowRunningButton?.addEventListener("click", () => openAgentAttack(state.fuzzerRunningAttackId));
   els.fuzzerReuseRunButton?.addEventListener("click", () => readFuzzerSavedRun("reuse"));
-  els.fuzzerCompareBaseButton?.addEventListener("click", () => useFuzzerComparisonBase());
   els.fuzzerCompareButton?.addEventListener("click", () => compareSelectedFuzzerResult());
+  // The row stays selected, so its request can still be compared or sent on.
+  els.fuzzerDetailClose?.addEventListener("click", () => {
+    showFuzzerDetailPanel(false);
+    renderFuzzerResultsVirtual();
+    fuzzerResultsShell()?.focus({ preventScroll: true });
+  });
 }
 
 function fuzzerSelectedTransactionId(results = visibleFuzzerResults()) {
-  const entry = results[fuzzerSelectedResultIndex(results)];
-  const transactionId = entry?.result?.transaction_id;
-  return transactionId && state._fuzzerDetailRecord?.id === transactionId ? transactionId : null;
+  return results[fuzzerSelectedResultIndex(results)]?.result?.transaction_id || null;
+}
+
+function fuzzerSelectedRecord() {
+  const record = state._fuzzerDetailRecord;
+  return record && record.id === fuzzerSelectedTransactionId() ? record : null;
+}
+
+// "Compare with #2", by the number the base has in these results. Nothing where
+// there is no base, or it is this one.
+function fuzzerCompareLabel(transactionId) {
+  if (!transactionId || !compareBaseId || compareBaseSessionId !== currentSessionId() || compareBaseId === transactionId) return "";
+  const results = jsonArray(state.fuzzerAttackRecord?.results);
+  const at = results.findIndex((result) => result?.transaction_id === compareBaseId);
+  return `Compare with ${at < 0 ? "base" : `#${(fuzzerResultMetric(results[at].index) ?? at) + 1}`}`;
 }
 
 function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
@@ -21479,7 +21555,7 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
   const validation = fuzzerResultFilterValidation(workflow);
   const fields = {
     fuzzerResultStatus: "status", fuzzerResultMinBytes: "minBytes", fuzzerResultMaxBytes: "maxBytes",
-    fuzzerResultMinMs: "minMs", fuzzerResultMaxMs: "maxMs", fuzzerResultSort: "sort", fuzzerResultDirection: "direction",
+    fuzzerResultMinMs: "minMs", fuzzerResultMaxMs: "maxMs",
   };
   for (const [id, field] of Object.entries(fields)) {
     const input = els[id];
@@ -21503,10 +21579,7 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
       ? `${results.length.toLocaleString()} of ${resultCount.toLocaleString()} results`
       : `Invalid filters: ${validation.message}`;
   }
-  // Comparing waits for results; the table says there are none.
-  for (const node of [els.fuzzerCompareBaseButton, els.fuzzerCompareButton]) {
-    node?.classList.toggle("hidden", resultCount === 0);
-  }
+
   const activeFilterCount = Number(workflow.status !== "all") + ["minBytes", "maxBytes", "minMs", "maxMs"]
     .filter((field) => String(workflow[field] || "").trim() || workflow.invalidInputs?.[field]).length;
   if (els.fuzzerResultFilterBadge) {
@@ -21516,25 +21589,32 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
   els.fuzzerClearResultFiltersButton?.classList.toggle("hidden", !activeFilterCount);
   // The heading counts the results; this row is for what a filter leaves.
   els.fuzzerResultStatusRow?.classList.toggle("hidden", !activeFilterCount);
-  const transactionId = fuzzerSelectedTransactionId(results);
-  if (els.fuzzerCompareBaseButton) els.fuzzerCompareBaseButton.disabled = !transactionId;
   if (els.fuzzerCompareButton) {
-    els.fuzzerCompareButton.disabled = !transactionId || !compareBaseId
-      || compareBaseSessionId !== currentSessionId() || compareBaseId === transactionId;
+    const label = fuzzerCompareLabel(fuzzerSelectedTransactionId(results));
+    els.fuzzerCompareButton.classList.toggle("hidden", !label);
+    if (label) els.fuzzerCompareButton.textContent = label;
   }
   if (els.fuzzerSavedRunSelect) {
-    const options = '<option value="">Choose a retained run</option>' + workflow.runs.map((run) => {
-      const state = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
-      const label = `${run.started_at ? formatTimestamp(run.started_at) : "Saved run"} · ${run.host || ""}${run.path || ""} · ${run.payload_count ?? run.result_count ?? 0} payload${(run.payload_count ?? run.result_count) === 1 ? "" : "s"} · ${state}${fuzzerFailedText(run.result_count, run.failed_count)}`;
+    const severalHosts = new Set(workflow.runs.map((run) => run.host)).size > 1;
+    const options = '<option value="">Choose a saved run</option>' + workflow.runs.map((run) => {
+      const ended = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
+      const payloads = run.payload_count ?? run.result_count ?? 0;
+      const label = [
+        run.started_at ? formatTimestamp(run.started_at) : "Saved run",
+        `${severalHosts ? run.host || "" : ""}${run.path || ""}`,
+        `${payloads} payload${payloads === 1 ? "" : "s"}`,
+        ...(ended === "completed" ? [] : [ended]),
+        ...(run.failed_count ? [`${run.failed_count.toLocaleString()} failed`] : []),
+      ].join(" · ");
       return `<option value="${escapeHtml(run.id)}">${escapeHtml(label)}</option>`;
     }).join("");
     if (els.fuzzerSavedRunSelect.innerHTML !== options) els.fuzzerSavedRunSelect.innerHTML = options;
     els.fuzzerSavedRunSelect.value = workflow.selectedRunId;
+    els.fuzzerSavedRunSelect.disabled = !workspaceLoaded || !!state.fuzzerRunning;
   }
-  if (els.fuzzerRefreshRunsButton) els.fuzzerRefreshRunsButton.disabled = workflow.listBusy;
-  const unavailable = !workspaceLoaded || !workflow.selectedRunId || workflow.readBusy || !!state.fuzzerRunning;
-  if (els.fuzzerViewRunButton) els.fuzzerViewRunButton.disabled = unavailable;
-  if (els.fuzzerReuseRunButton) els.fuzzerReuseRunButton.disabled = unavailable;
+  if (els.fuzzerReuseRunButton) {
+    els.fuzzerReuseRunButton.disabled = !workspaceLoaded || !workflow.selectedRunId || workflow.readBusy || !!state.fuzzerRunning;
+  }
   if (els.fuzzerSavedRunNotice) els.fuzzerSavedRunNotice.textContent = workflow.notice;
 }
 
@@ -21546,8 +21626,7 @@ function cancelPendingFuzzerComparison() {
   }
 }
 
-async function useFuzzerComparisonBase() {
-  const transactionId = fuzzerSelectedTransactionId();
+async function useFuzzerComparisonBase(transactionId = fuzzerSelectedTransactionId()) {
   if (!transactionId) return;
   await setCompareBase(transactionId);
   renderFuzzerResultsWorkflow();
@@ -21592,8 +21671,8 @@ async function refreshFuzzerSavedRuns() {
   const generation = ++workflow.listGeneration;
   const ownsRead = fuzzerSavedReadOwner(workflow, generation, "listGeneration");
   workflow.listBusy = true;
-  const loadingNotice = "Loading retained runs…";
-  // Refresh may update the picker while View/Reuse is pending, but must not
+  const loadingNotice = "Loading saved runs…";
+  // Refresh may update the picker while a run is read, but must not
   // hide that read's progress or its eventual failure/confirmation notice.
   const preserveReadNotice = workflow.readBusy;
   if (!preserveReadNotice) workflow.notice = loadingNotice;
@@ -21614,9 +21693,8 @@ async function refreshFuzzerSavedRuns() {
     }
     if (!preserveReadNotice || selectionUnavailable) {
       workflow.notice = workflow.runs.length
-        ? preserveReadNotice && selectionRemoved ? "The selected run is no longer listed. Choose another retained run."
-          : `${workflow.runs.length} retained run${workflow.runs.length === 1 ? "" : "s"}. View keeps the current draft; Reuse asks before replacing it.`
-        : "No retained fuzzer runs are available in this session.";
+        ? preserveReadNotice && selectionRemoved ? "The selected run is no longer listed. Choose another." : ""
+        : "No saved runs yet.";
     }
   } catch (error) {
     if (ownsRead() && !preserveReadNotice) workflow.notice = error?.message || "Failed to list saved fuzzer runs.";
@@ -21633,7 +21711,7 @@ async function refreshFuzzerSavedRuns() {
 // row order is not the original payload list, so recover slots from the plan's
 // index/position metadata, never by deduplicating payload text.
 function reusableSniperPayloads(record) {
-  const invalid = () => new Error("This saved Sniper run has invalid payload metadata. View results instead.");
+  const invalid = () => new Error("The payloads of this saved run cannot be read back. Its results still show.");
   const count = record.payload_count, markers = record.marker_count;
   if (!Number.isSafeInteger(count) || count < 1 || count > 5000
     || !Number.isSafeInteger(markers) || markers < 1 || markers > 128
@@ -21650,7 +21728,7 @@ function reusableSniperPayloads(record) {
     indexes.add(row.index);
     slots.set(slot, row.payload);
   }
-  if (!slots.size) throw new Error("No saved payloads are available to reuse. View results instead.");
+  if (!slots.size) throw new Error("This saved run has no payloads to reuse.");
   return {
     payloads: [...slots.entries()].sort(([left], [right]) => left - right).map(([, payload]) => payload),
     originalCount: count,
@@ -21661,7 +21739,9 @@ async function readFuzzerSavedRun(action) {
   if (!workspaceLoaded) return;
   const workflow = fuzzerResultsWorkflowState();
   const recordId = workflow.selectedRunId;
-  if (!recordId || !workflow.sessionId || state.fuzzerRunning || !["view", "reuse"].includes(action)) return;
+  if (!recordId || !workflow.sessionId || !["view", "reuse"].includes(action)) return;
+  // While an attack runs, it alone can be shown: its Stop stays with its owner.
+  if (state.fuzzerRunning && !(action === "view" && recordId === state.fuzzerRunningAttackId)) return;
   // A picker load supersedes workspace hydration without changing the draft or
   // discarding the currently displayed results before the replacement is ready.
   _fuzzerAttackLoadGeneration += 1;
@@ -21676,7 +21756,7 @@ async function readFuzzerSavedRun(action) {
     const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?odd=true`, workflow.sessionId));
     if (!ownsSelection()) return;
     if (response.status === 404) {
-      workflow.notice = "This saved run is no longer available. Refresh the retained-run list.";
+      workflow.notice = "This saved run is no longer available.";
       return;
     }
     await requireOkResponse(response, "Failed to load saved fuzzer run.");
@@ -21686,14 +21766,14 @@ async function readFuzzerSavedRun(action) {
     if (!record || record.id !== recordId) throw new Error("Saved-run response did not match the selected run.");
     if (action === "view") {
       setFuzzerAttackRecord(record);
-      workflow.notice = "Viewing retained results. Your request, payloads and target are unchanged.";
+      workflow.notice = "";
       scheduleWorkspaceStateSave();
       renderFuzzer();
       const viewGeneration = _fuzzerAttackLoadGeneration;
       const ownsView = () => viewGeneration === _fuzzerAttackLoadGeneration
         && currentSessionId() === workflow.sessionId && state.fuzzerAttackRecordId === recordId;
-      // Keep the picker usable while the run is followed; View itself is only
-      // a read, and a later completed View must not release this run's Stop.
+      // Keep the picker usable while the run is followed; showing it is only
+      // a read, and showing another later must not release this run's Stop.
       followRestoredFuzzerAttack(record, workflow.sessionId, ownsView).catch((error) => console.error(error));
     } else {
       if (!record.template || typeof record.template !== "object") throw new Error("This run has no reusable request template.");
@@ -21711,20 +21791,17 @@ async function readFuzzerSavedRun(action) {
       const originalCount = recovered?.originalCount
         ?? (Number.isSafeInteger(savedRecord.payload_count) && savedRecord.payload_count > 0 ? savedRecord.payload_count : null);
       const partialNotice = originalCount != null && payloads.length < originalCount
-        ? `\n\nOnly ${payloads.length} of ${originalCount} original payload slots remain. Missing payloads will not be restored.`
+        ? `\n\nOnly ${payloads.length} of its ${originalCount} payloads were saved.`
         : "";
       const payloadsText = payloads.join("\n") + (payloads.at(-1) === "" ? "\n" : "");
       if (new TextEncoder().encode(requestText).length > 2 * 1024 * 1024
         || new TextEncoder().encode(payloadsText).length > 4 * 1024 * 1024 || payloads.length > 5000) {
-        throw new Error("This retained run exceeds the request or payload editor limits. The current draft was not replaced.");
+        throw new Error("This saved run is too large for the editors. Your draft was not replaced.");
       }
       const target = normalizeFuzzerTargetOverride(record.target);
-      workflow.notice = "Reuse requires confirmation.";
+      workflow.notice = "";
       showConfirmDialog(
-        "Replace the current request and payload draft with this retained run?\n\nThe request is reconstructed from its saved template"
-        + (target ? " and target; original raw formatting and source request are unavailable."
-          : "; original raw formatting, source request and target override are unavailable. Any current source and target override will be cleared.")
-        + " A saved template HTTP version is kept when present; otherwise the draft uses HTTP/1.1. The original separate HTTP-version override cannot be recovered. Review the destination and HTTP version before starting. Reuse does not send requests." + partialNotice,
+        `Replace the request and payloads with this run's?\n\n${target ? "Check the HTTP version" : "The run has no target of its own: check the target and the HTTP version"} before you start.${partialNotice}`,
         () => {
           if (!ownsSelection()) return;
           invalidateFuzzerRun();
@@ -21744,14 +21821,11 @@ async function readFuzzerSavedRun(action) {
           state.fuzzerTargetRequestText = null;
           if (target) bindFuzzerTarget(requestText);
           clearFuzzerAttackRecord();
-          state.fuzzerNotice = target
-            ? "Reused saved template, target and result payloads. Review the HTTP version before starting."
-            : "Reused saved template and result payloads. Source and target overrides were cleared; review the destination and HTTP version before starting.";
-          workflow.notice = "Saved run reused as a new draft. No requests were sent.";
+          state.fuzzerNotice = `Check the ${target ? "" : "target and the "}HTTP version before you start.`;
           scheduleWorkspaceStateSave();
           renderFuzzer();
         },
-        { title: "Reuse saved fuzzer run?", confirmLabel: "Replace draft" },
+        { title: "Reuse setup", confirmLabel: "Replace" },
       );
     }
   } catch (error) {
@@ -21780,11 +21854,20 @@ function fuzzerResultsShell() {
   return els.fuzzerResultsBody?.closest(".history-table-shell") || null;
 }
 
+// The column shows where a result of the run has something to say, also one a
+// filter leaves out: it must not come and go with the filter. Gives the number
+// of columns, which a wide cell spans.
+function syncFuzzerNoteColumn() {
+  const noted = jsonArray(state.fuzzerAttackRecord?.results).some((result) => result?.note || result?.cut_off);
+  if (els.fuzzerNoteHead) els.fuzzerNoteHead.hidden = !noted;
+  return noted ? 7 : 6;
+}
+
 function renderEmptyFuzzerResults(message, results) {
   if (els.fuzzerResultsBody) {
     const emptyMarkup = `
       <tr class="empty-row">
-        <td colspan="7">${escapeHtml(message || "No fuzzer results.")}</td>
+        <td colspan="${syncFuzzerNoteColumn()}">${escapeHtml(message || "No fuzzer results.")}</td>
       </tr>
     `;
     els.fuzzerResultsBody.innerHTML = emptyMarkup;
@@ -21842,6 +21925,7 @@ function renderFuzzerResultsVirtual() {
   const topPadding = startIdx * rowHeight;
   const bottomPadding = Math.max(0, (totalCount - endIdx) * rowHeight);
 
+  const columns = syncFuzzerNoteColumn();
   const rows = [];
   for (let rowIndex = startIdx; rowIndex < endIdx; rowIndex++) {
     const { result, sourceIndex } = results[rowIndex];
@@ -21857,16 +21941,16 @@ function renderFuzzerResultsVirtual() {
         <td>${result.note ? "Error" : escapeHtml(formatStatus(result.status))}</td>
         <td>${result.duration_ms == null ? "-" : `${result.duration_ms} ms`}</td>
         <td>${escapeHtml(formatSize(result.response_bytes))}</td>
-        <td class="cell-odd${odd ? "" : " is-none"}">${odd ?? "-"}</td>
-        <td title="${escapeHtml(result.note || result.cut_off || "")}">${escapeHtml(result.note || result.cut_off || String(result.transaction_id || "-").slice(0, 8))}</td>
+        <td class="cell-odd">${odd == null ? "-" : odd || ""}</td>
+        ${columns === 7 ? `<td title="${escapeHtml(result.note || result.cut_off || "")}">${escapeHtml(fuzzerShortNote(result.note || result.cut_off || ""))}</td>` : ""}
       </tr>
     `);
   }
 
   const fuzzerMarkup =
-    (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="7" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
+    (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="${columns}" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
     rows.join("") +
-    (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="7" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : "");
+    (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="${columns}" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : "");
   if (els.fuzzerResultsBody._rows !== fuzzerMarkup) {
     els.fuzzerResultsBody.innerHTML = fuzzerMarkup;
     els.fuzzerResultsBody._rows = fuzzerMarkup;
@@ -21916,9 +22000,7 @@ function selectFuzzerResultIndex(rowIndex, options = {}) {
   } else {
     _fuzzerDetailGeneration += 1;
     state._fuzzerDetailRecord = null;
-    if (els.fuzzerDetailPanel) els.fuzzerDetailPanel.classList.remove("hidden");
-    const detailResizer = document.getElementById("fuzzerDetailResizer");
-    if (detailResizer) detailResizer.classList.remove("hidden");
+    showFuzzerDetailPanel(true);
     if (els.fuzzerDetailReqCM) updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, result?.note || "No request was captured for this payload.", { mode: "http" });
     clearFuzzerResponsePane();
     if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
@@ -22112,9 +22194,7 @@ async function showFuzzerResultDetail(transactionId, selectionKey = `tx:${transa
     && sessionId === currentSessionId() && attackRecordId === state.fuzzerAttackRecordId
     && state._selectedFuzzerResultKey === selectionKey;
 
-  els.fuzzerDetailPanel.classList.remove("hidden");
-  const detailResizer = document.getElementById("fuzzerDetailResizer");
-  if (detailResizer) detailResizer.classList.remove("hidden");
+  showFuzzerDetailPanel(true);
   state._fuzzerDetailRecord = null;
   if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
   updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, "Loading the request…", { mode: "http" });
@@ -22206,12 +22286,16 @@ function renderFuzzerDetailPanes(record) {
   syncFuzzerResponsePreview(record);
 }
 
+function showFuzzerDetailPanel(shown) {
+  for (const part of [els.fuzzerDetailPanel, document.getElementById("fuzzerDetailResizer")]) {
+    part?.classList.toggle("hidden", !shown);
+  }
+}
+
 function hideFuzzerDetailPanel() {
   cancelPendingFuzzerComparison();
   _fuzzerDetailGeneration += 1;
-  if (els.fuzzerDetailPanel) els.fuzzerDetailPanel.classList.add("hidden");
-  const dr = document.getElementById("fuzzerDetailResizer");
-  if (dr) dr.classList.add("hidden");
+  showFuzzerDetailPanel(false);
   state._fuzzerDetailRecord = null;
 }
 
@@ -22858,7 +22942,7 @@ function fuzzerPayloadTextWithinLimits(text, payloads) {
 }
 
 function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
-  if (!raw.trim()) throw new Error("Choose a captured request or paste a raw HTTP request to begin.");
+  if (!raw.trim()) throw new Error("Paste a request first.");
   if (new TextEncoder().encode(raw).length > 2 * 1024 * 1024) throw new Error("Request editor text cannot exceed 2 MiB.");
   const template = parseFuzzerRequestTemplate(raw);
   const payloadText = state.fuzzerPayloadsText || "";
@@ -22867,8 +22951,9 @@ function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   const payloads = splitFuzzerPayloadLines(payloadText);
   const target = activeFuzzerTargetForRequest(raw);
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
+  const replaceRules = jsonArray(state.matchReplaceSavedRules).some((rule) => rule.enabled && rule.scope !== "response");
   const options = {
-    target, httpVersion, attackType: state.fuzzerAttackType || "sniper", urlEncode: state.fuzzerUrlEncode !== false,
+    target, httpVersion, replaceRules, attackType: state.fuzzerAttackType || "sniper", urlEncode: state.fuzzerUrlEncode !== false,
     setsLength: state.autoContentLength !== false, namesAServer: namesARequestHost,
   };
   const checked = SniperFuzzerWorkflow.preflight(template, payloads, options);
@@ -22910,8 +22995,7 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
     if (!target && /^\S+\s+https?:\/\//i.test(firstLine)) {
       return { scheme, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
     }
-    const running = state.fuzzerRunning || state.fuzzerRunningAttackId;
-    return { scheme, disabled: false, help: running ? "Edits apply to the next Start." : "", target };
+    return { scheme, disabled: false, help: "", target };
   } catch (_) {
     return { ...unavailable, help: "Fix the request to choose transport." };
   }
@@ -23015,12 +23099,15 @@ function renderFuzzerSetup() {
     select._fuzzerCandidates = candidates;
   }
   const busy = !workspaceLoaded || !!state.fuzzerRunning || !!state.fuzzerRunningAttackId;
-  for (const id of ["fuzzerPayloadFile", "fuzzerPayloadImportMode", "fuzzerPayloadPreset", "fuzzerRangeStart", "fuzzerRangeEnd", "fuzzerRangeStep"]) {
+  for (const id of ["fuzzerPayloadFile", "fuzzerPayloadPreset", "fuzzerRangeStart", "fuzzerRangeEnd", "fuzzerRangeStep"]) {
     const input = fuzzerSetupNode(id);
     if (input) input.disabled = busy;
   }
   const startButton = fuzzerSetupNode("startFuzzerButton");
-  if (startButton) startButton.disabled = busy || !model?.valid;
+  if (startButton) {
+    startButton.disabled = busy || !model?.valid;
+    startButton.title = workspaceLoaded && busy ? "Edits apply to the next run" : "";
+  }
   if (select) select.disabled = busy || candidates.length === 0;
   const attackType = fuzzerSetupNode("fuzzerAttackType");
   const urlEncode = fuzzerSetupNode("fuzzerUrlEncode");
@@ -23042,17 +23129,17 @@ function renderFuzzerSetup() {
   if (addPosition) addPosition.disabled = busy || !raw.trim();
   const markCandidate = fuzzerSetupNode("fuzzerMarkCandidateButton");
   if (markCandidate) markCandidate.disabled = busy || !select?.value || candidates.length === 0;
-  renderFuzzerRemoveMarkerControl();
-  const undo = state._fuzzerMarkerUndo;
-  const undoButton = fuzzerSetupNode("fuzzerUndoMarkerButton");
-  if (undoButton) undoButton.disabled = busy || !undo || undo.after !== raw || undo.sessionId !== currentSessionId() || undo.runToken !== state.fuzzerRunToken;
+  renderFuzzerMarkerControl();
   const positions = fuzzerSetupNode("fuzzerPositionCount");
   if (positions) positions.textContent = model ? `${model.markerCount} position${model.markerCount === 1 ? "" : "s"}` : raw.trim() ? "— positions" : "0 positions";
   const payloadCount = fuzzerPayloadCount(state.fuzzerPayloadsText || "");
   const payloadLabel = fuzzerSetupNode("fuzzerPayloadCount");
   if (payloadLabel) payloadLabel.textContent = payloadCount.toLocaleString();
   const clearButton = fuzzerSetupNode("fuzzerClearMarkersButton");
-  if (clearButton) clearButton.disabled = busy || SniperFuzzerWorkflow.clearRequestPositions(raw) === raw;
+  // One position goes with Remove. A draft that does not parse has no count.
+  if (clearButton) {
+    clearButton.classList.toggle("hidden", model ? model.markerCount < 2 : SniperFuzzerWorkflow.clearRequestPositions(raw) === raw);
+  }
   const summary = fuzzerSetupNode("fuzzerPreflightSummary");
   const notice = fuzzerSetupNode("fuzzerPreflightNotice");
   const targetSummary = fuzzerSetupNode("fuzzerTargetSummary");
@@ -23078,16 +23165,24 @@ function renderFuzzerSetup() {
   const destination = typeof model.effectiveTarget === "string" ? model.effectiveTarget : JSON.stringify(model.effectiveTarget);
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
   summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}`;
-  if (targetSummary) targetSummary.textContent = `${authorityMayChange && model.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget) ? "Template target: " : ""}${destination || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
+  if (targetSummary) {
+    // The scheme is in the menu beside it. A connection to another host than
+    // the Host header names shows its whole address.
+    const [, scheme, authority] = /^(\w+):\/\/(.*)$/.exec(destination) || [];
+    const named = template?.headers?.find((header) => /^host$/i.test(header.name))?.value || template?.host || "";
+    const shown = authority ? displayHost(authority, scheme) : "";
+    const address = shown && (!model.target || shown === displayHost(named, scheme)) ? shown : destination;
+    targetSummary.textContent = `${authorityMayChange && model.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget) ? "Template target: " : ""}${address || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
+  }
   const errors = (model.errors || []).filter((message) => !message.startsWith("Mark at least one position") && message !== "Fuzzer needs at least one payload.");
-  const running = state.fuzzerAttackRecord?.running ? state.fuzzerAttackRecord : null;
   // A start that failed says so here, beside Start, until the draft changes.
   const failed = state.fuzzerNoticeError && state.fuzzerNotice ? state.fuzzerNotice : "";
-  notice.textContent = failed || (busy ? (running ? `Sending… ${running.results.length.toLocaleString()} of ${(running.planned || model.requestCount).toLocaleString()}${fuzzerFailedText(running.results.length, fuzzerFailedCount(running.results))}` : state.fuzzerRunningAttackId ? "Run in progress…" : "Starting…")
+  // The head of Results counts what an attack has sent.
+  notice.textContent = failed || (busy ? (state.fuzzerRunningAttackId ? "" : "Starting…")
     : errors[0] || (!model.markerCount ? "Select a value to replace." : !model.payloadCount ? "Add payloads." : ""));
   notice.classList?.toggle("fuzzer-notice-error", !!failed || (!busy && !!errors[0]));
   if (!notice.textContent && authorityMayChange) {
-    notice.textContent = "Request authority or framing may change. Check Preview.";
+    notice.textContent = "A position changes the host or length headers. Check the preview.";
   }
   if (previewNotes) previewNotes.textContent = (model.warnings || []).join(" ");
   if (samples) {
@@ -23095,8 +23190,8 @@ function renderFuzzerSetup() {
       // A binary body shows as in the editor.
       const text = buildEditableRawRequest(sample.request, false, { bytes: true, opened: state.fuzzerBaseRequest });
       const preview = text.slice(0, 16384);
-      return `<details class="fuzzer-request-sample"><summary>Template-expanded sample ${sample.index + 1} · ${escapeHtml(sample.effectiveTarget || destination || "")}${text.length > preview.length ? " (display truncated)" : ""}</summary><pre>${escapeHtml(preview)}</pre></details>`;
-    }).join("") || (model.samplesOmitted ? "Samples omitted because the expanded requests exceed the local preview budget." : "Samples appear after adding at least one payload and one marker.");
+      return `<details class="fuzzer-request-sample"><summary>Request ${sample.index + 1}${authorityMayChange ? ` · ${escapeHtml(sample.effectiveTarget || destination || "")}` : ""}${text.length > preview.length ? " · cut short here" : ""}</summary><pre>${escapeHtml(preview)}</pre></details>`;
+    }).join("") || (model.samplesOmitted ? "Too large to preview." : "Mark a value and add a payload to preview.");
   }
 }
 
@@ -23154,7 +23249,6 @@ function markFuzzerPosition(start, end, expectedRaw = fuzzerRequestTextForAction
   const marked = SniperFuzzerWorkflow.markRequestSelection(draft.text, start, end);
   const next = draft.stored(marked);
   parseFuzzerRequestTemplate(next);
-  state._fuzzerMarkerUndo = { before: raw, after: next, sessionId: currentSessionId(), runToken: state.fuzzerRunToken };
   updateFuzzerRequestText(next, { userEdit: true });
   getCMView("fuzzerReq")?.setContent?.(marked);
   scheduleWorkspaceStateSave();
@@ -23199,27 +23293,36 @@ function wireFuzzerMarkerSelection(editor) {
   if (!editor?.view || editor._fuzzerMarkerSelectionWired) return;
   editor._fuzzerMarkerSelectionWired = true;
   editor.view.dispatch({ effects: CM.StateEffect.appendConfig.of(CM.EditorView.updateListener.of((update) => {
-    if (update.selectionSet || update.docChanged) renderFuzzerRemoveMarkerControl();
+    if (update.selectionSet || update.docChanged) renderFuzzerMarkerControl();
   })) });
 }
 
-function renderFuzzerRemoveMarkerControl() {
-  const button = fuzzerSetupNode("fuzzerRemoveMarkerButton");
-  if (!button) return;
-  button.disabled = true;
-  if (!workspaceLoaded || state.fuzzerRunning || state.fuzzerRunningAttackId) return;
+function fuzzerPositionSelected() {
   try {
-    fuzzerMarkerRemoval();
-    button.disabled = false;
-  } catch (_) { /* No unambiguous marked position is selected. */ }
+    return !!fuzzerMarkerRemoval();
+  } catch (_) {
+    return false; // No unambiguous marked position is selected.
+  }
+}
+
+// One button: in a marked value it takes the marks away, elsewhere it adds them.
+function renderFuzzerMarkerControl() {
+  const button = fuzzerSetupNode("fuzzerMarkSelectionButton");
+  if (!button) return;
+  const marked = fuzzerPositionSelected();
+  button.textContent = marked ? "Remove §" : "Add §";
+  button.title = marked ? "Keep the value, drop its marks" : "Mark the selection";
+}
+
+function toggleFuzzerPosition() {
+  if (fuzzerPositionSelected()) removeFuzzerEditorPosition();
+  else markFuzzerEditorSelection();
 }
 
 function removeFuzzerEditorPosition() {
   if (!workspaceLoaded) return false;
   if (state.fuzzerRunning || state.fuzzerRunningAttackId) throw new Error("Wait for the current run to finish before changing positions.");
-  const raw = fuzzerRequestTextForAction();
   const result = fuzzerMarkerRemoval();
-  state._fuzzerMarkerUndo = { before: raw, after: result.draft, sessionId: currentSessionId(), runToken: state.fuzzerRunToken };
   updateFuzzerRequestText(result.draft, { userEdit: true });
   getCMView("fuzzerReq")?.setContent?.(result.text);
   scheduleWorkspaceStateSave();
@@ -23234,7 +23337,7 @@ function removeFuzzerEditorPosition() {
     els.fuzzerRequestEditor.setSelectionRange(anchor, head);
     els.fuzzerRequestEditor.focus();
   }
-  renderFuzzerRemoveMarkerControl();
+  renderFuzzerMarkerControl();
 }
 
 function clearFuzzerMarkers() {
@@ -23245,7 +23348,6 @@ function clearFuzzerMarkers() {
   const cleared = SniperFuzzerWorkflow.clearRequestPositions(draft.text);
   const next = draft.stored(cleared);
   if (next === raw) return;
-  state._fuzzerMarkerUndo = { before: raw, after: next, sessionId: currentSessionId(), runToken: state.fuzzerRunToken };
   updateFuzzerRequestText(next, { userEdit: true });
   getCMView("fuzzerReq")?.setContent?.(cleared);
   scheduleWorkspaceStateSave();
@@ -23253,20 +23355,6 @@ function clearFuzzerMarkers() {
   getCMView("fuzzerReq")?.view?.focus();
 }
 
-function undoFuzzerMarker() {
-  if (!workspaceLoaded) return false;
-  const undo = state._fuzzerMarkerUndo;
-  if (state.fuzzerRunning || state.fuzzerRunningAttackId || !undo || undo.after !== fuzzerRequestTextForAction() || undo.sessionId !== currentSessionId() || undo.runToken !== state.fuzzerRunToken) {
-    throw new Error("The request changed after the marker action. Use the editor's undo instead.");
-  }
-  state._fuzzerMarkerUndo = null;
-  updateFuzzerRequestText(undo.before, { userEdit: true });
-  scheduleWorkspaceStateSave();
-  renderFuzzer();
-  const editor = getCMView("fuzzerReq");
-  if (editor?.view) editor.view.focus();
-  else els.fuzzerRequestEditor?.focus();
-}
 
 function applyFuzzerPayloadList(payloads, mode = "append") {
   if (!workspaceLoaded) return false;
@@ -23283,6 +23371,28 @@ function applyFuzzerPayloadList(payloads, mode = "append") {
   updateFuzzerPayloadsText(text, { userEdit: true });
   scheduleWorkspaceStateSave();
   renderFuzzer();
+}
+
+// An empty list takes what was chosen; with payloads in it the person says what
+// becomes of them.
+function askFuzzerPayloadMode(incoming, load) {
+  const had = fuzzerPayloadCount(state.fuzzerPayloadsText || "");
+  if (!had) return load("append");
+  const sessionId = currentSessionId();
+  const choose = (mode) => {
+    if (currentSessionId() !== sessionId) return;
+    try { load(mode); } catch (error) { fuzzerSetupError(error); }
+  };
+  showConfirmDialog(
+    `Add ${incoming}, or replace the ${had.toLocaleString()} in the list?`,
+    () => choose("replace"),
+    { title: "Payloads", confirmLabel: "Replace", otherLabel: "Add", onOther: () => choose("append") },
+  );
+}
+
+function offerFuzzerPayloads(payloads) {
+  askFuzzerPayloadMode(`${payloads.length.toLocaleString()} payload${payloads.length === 1 ? "" : "s"}`,
+    (mode) => applyFuzzerPayloadList(payloads, mode));
 }
 
 async function importFuzzerPayloadFile(file, mode = "append") {
@@ -23348,20 +23458,20 @@ function finishFuzzerOptionChange(changed) {
 }
 
 function initFuzzerSetupControls() {
-  const bind = (id, callback) => fuzzerSetupNode(id)?.addEventListener("click", () => {
+  const bind = (id, callback) => fuzzerSetupNode(id)?.addEventListener("click", (event) => {
     if (!workspaceLoaded) return;
-    try { callback(); } catch (error) { fuzzerSetupError(error); }
+    try { callback(event); } catch (error) { fuzzerSetupError(error); }
   });
   fuzzerSetupNode("fuzzerClearTargetButton")?.addEventListener("click", clearFuzzerTarget);
   fuzzerSetupNode("fuzzerTransportSelect")?.addEventListener("change", (event) => {
     setFuzzerTransport(event.target.value);
   });
-  bind("fuzzerMarkSelectionButton", markFuzzerEditorSelection);
-  bind("fuzzerRemoveMarkerButton", removeFuzzerEditorPosition);
+  // The value just marked stays selected, so the second click of a double click
+  // would take the marks away again.
+  bind("fuzzerMarkSelectionButton", (event) => { if (!(event?.detail > 1)) toggleFuzzerPosition(); });
   for (const event of ["select", "keyup", "mouseup"]) {
-    els.fuzzerRequestEditor?.addEventListener(event, renderFuzzerRemoveMarkerControl);
+    els.fuzzerRequestEditor?.addEventListener(event, renderFuzzerMarkerControl);
   }
-  bind("fuzzerUndoMarkerButton", undoFuzzerMarker);
   bind("fuzzerClearMarkersButton", clearFuzzerMarkers);
   fuzzerSetupNode("fuzzerCandidateSelect")?.addEventListener("change", (event) => {
     if (!workspaceLoaded) return;
@@ -23417,21 +23527,20 @@ function initFuzzerSetupControls() {
   fuzzerSetupNode("fuzzerPayloadFile")?.addEventListener("change", (event) => {
     if (!workspaceLoaded) return;
     const file = event.target.files?.[0];
-    const mode = fuzzerSetupNode("fuzzerPayloadImportMode")?.value || "append";
     event.target.value = "";
     // The importer retains failures beside the file controls, without a global toast.
-    importFuzzerPayloadFile(file, mode).catch(() => {});
+    if (file) askFuzzerPayloadMode(`the payloads of ${file.name}`, (mode) => { importFuzzerPayloadFile(file, mode).catch(() => {}); });
   });
   bind("fuzzerApplyPresetButton", () => {
     const preset = SniperFuzzerWorkflow.presets.find((item) => item.id === fuzzerSetupNode("fuzzerPayloadPreset")?.value);
-    if (!preset) throw new Error("Choose a payload preset first.");
-    applyFuzzerPayloadList([...preset.payloads], fuzzerSetupNode("fuzzerPayloadImportMode")?.value || "append");
+    if (!preset) throw new Error("Choose the edge cases first.");
+    offerFuzzerPayloads([...preset.payloads]);
   });
-  bind("fuzzerGenerateRangeButton", () => applyFuzzerPayloadList(SniperFuzzerWorkflow.numericRange(
+  bind("fuzzerGenerateRangeButton", () => offerFuzzerPayloads(SniperFuzzerWorkflow.numericRange(
     fuzzerSetupNode("fuzzerRangeStart")?.value,
     fuzzerSetupNode("fuzzerRangeEnd")?.value,
     fuzzerSetupNode("fuzzerRangeStep")?.value,
-  ), fuzzerSetupNode("fuzzerPayloadImportMode")?.value || "append"));
+  )));
 }
 
 async function openFuzzerFromReplay() {
@@ -23731,7 +23840,7 @@ function confirmFuzzerReset() {
   // the local draft/run counters. Their existing read owner still retires them.
   const readGeneration = workflow.readGeneration;
   showConfirmDialog(
-    "Reset the request template, clear the payload list, and hide the current results?\n\nConnection overrides, run options, and saved runs will be kept.",
+    `${state.fuzzerBaseRequest ? "Put the request back as it came, and clear the payloads and results?" : "Clear the request, payloads and results?"} Saved runs stay.`,
     () => {
       if (!workspaceLoaded || state.fuzzerRunning || state.fuzzerRunningAttackId
         || currentSessionId() !== sessionId || workspaceStateGeneration !== workspaceGeneration
@@ -23746,7 +23855,7 @@ function confirmFuzzerReset() {
       }
       return resetFuzzer();
     },
-    { title: "Reset Fuzzer draft?", confirmLabel: "Reset draft" },
+    { title: "Reset", confirmLabel: "Reset" },
   );
 }
 
@@ -23949,7 +24058,7 @@ async function runFuzzerAttack() {
     const fuzzerReqText = fuzzerRequestTextForAction();
     if (!fuzzerReqText.trim()) {
       clearFuzzerAttackRecord();
-      state.fuzzerNotice = "Request template is empty. Paste a raw HTTP request and mark the values to fuzz, or send one from HTTP (Command+I).";
+      state.fuzzerNotice = "Paste a request first.";
       scheduleWorkspaceStateSave();
       renderFuzzer();
       return;
@@ -24062,6 +24171,13 @@ async function runFuzzerAttack() {
       if (!attackRecord) return;
     }
     const draftUnchanged = (state.fuzzerDraftVersion || 0) === draftVersion;
+    // The person asked for the attack back on screen after the draft changed.
+    if (!draftUnchanged && state.fuzzerAttackRecord?.id === attackRecord.id) {
+      state.fuzzerAttackRecord = attackRecord;
+      renderFuzzer();
+      scheduleRefresh();
+      return;
+    }
     if (!draftUnchanged) {
       clearFuzzerAttackRecord();
       state.fuzzerNotice = "Fuzzer run completed, but the draft changed while it was running. Start again to see current results.";
@@ -24112,6 +24228,7 @@ async function runFuzzerAttack() {
       state.fuzzerRunning = false;
       state.fuzzerRunningAttackId = null;
       renderFuzzer();
+      if (els.fuzzerSavedRuns?.open) refreshFuzzerSavedRuns();
     }
   }
 }
@@ -24153,6 +24270,7 @@ async function followFuzzerAttack(recordId, sessionId, owns, ownsView = owns) {
       readErrorNotice = "";
       if (!record.running) return record;
       results = record.results = results.concat(record.results);
+      state.fuzzerRunningProgress = { id: recordId, sent: results.length, planned: record.planned };
       if (ownsView() && state.fuzzerAttackRecord?.id === record.id) state.fuzzerAttackRecord = record;
       renderFuzzer();
     } catch (error) {
@@ -36850,6 +36968,10 @@ const SHORTCUT_REFERENCE = [
   ["Fuzzer", [
     ["mod+r", "Send the selected result to Replay"],
     ["mod+i", "Use the selected result as the request"],
+    ["up", "Previous result"],
+    ["down", "Next result"],
+    ["enter", "Open the selected result again"],
+    ["shift+f10", "Open the menu of the selected result"],
   ]],
   ["Findings and Map details", [
     ["mod+r", "Send to Replay"],

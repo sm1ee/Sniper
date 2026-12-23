@@ -10,12 +10,13 @@ function fixture() {
   const classes = new Set(['hidden']);
   const notice = {textContent:'', classList:{toggle(name,on){if(on)classes.add(name);else classes.delete(name);}}};
   const nodes = {fuzzerPayloadImportStatus:notice};
-  const effects = {toasts:0,focus:0};
+  const effects = {toasts:0,focus:0,question:null};
   const c = loadFunctions(['renderFuzzerPayloadImportStatus','fuzzerSetupNode','importFuzzerPayloadFile','applyFuzzerPayloadList','updateFuzzerPayloadsText','markFuzzerDraftChanged','fuzzerPayloadTextWithinLimits','fuzzerPayloadCount','splitFuzzerPayloadLines','initFuzzerSetupControls'], {
     workspaceLoaded:true,state,els:{},TextEncoder,TextDecoder,SniperFuzzerWorkflow:workflow,document:{getElementById:id=>nodes[id] || null},
     currentSessionId:()=>state.activeSession.id, renderFuzzer(){c.renderFuzzerPayloadImportStatus();},scheduleWorkspaceStateSave(){},
     scheduleFuzzerSetupRender(){c.renderFuzzerPayloadImportStatus();},showToast(){effects.toasts++;},
-    markFuzzerEditorSelection(){},removeFuzzerEditorPosition(){},undoFuzzerMarker(){},clearFuzzerMarkers(){},fuzzerSetupError(){effects.toasts++;},
+    clearFuzzerMarkers(){},fuzzerSetupError(){effects.toasts++;},
+    showConfirmDialog(message,replace,options){effects.question={message,replace,add:options.onOther};},
   });
   function begin(mode='replace') {const d=deferred();const promise=c.importFuzzerPayloadFile({size:5,arrayBuffer:()=>d.promise},mode);return {...d,promise};}
   return {c,state,notice,classes,nodes,effects,begin};
@@ -57,9 +58,9 @@ test('immediate size refusal has retained local error and does not read file',as
 });
 test('file change handler resets picker for retry and handles rejection without global toast',async()=>{
  const f=fixture(), listeners={};const d=deferred();
- f.nodes.fuzzerPayloadFile={value:'same.txt',files:[{size:5,arrayBuffer:()=>d.promise}],addEventListener:(type,fn)=>listeners[type]=fn};
- f.nodes.fuzzerPayloadImportMode={value:'replace'};f.c.initFuzzerSetupControls();listeners.change({target:f.nodes.fuzzerPayloadFile});
- assert.equal(f.nodes.fuzzerPayloadFile.value,'');d.reject(new Error('failure'));await new Promise(resolve=>setImmediate(resolve));
+ f.nodes.fuzzerPayloadFile={value:'same.txt',files:[{name:'same.txt',size:5,arrayBuffer:()=>d.promise}],addEventListener:(type,fn)=>listeners[type]=fn};
+ f.c.initFuzzerSetupControls();listeners.change({target:f.nodes.fuzzerPayloadFile});
+ assert.equal(f.nodes.fuzzerPayloadFile.value,'');f.effects.question.replace();d.reject(new Error('failure'));await new Promise(resolve=>setImmediate(resolve));
  assert.match(f.notice.textContent,/Import failed/);assert.equal(f.effects.toasts,0);
 });
 test('session reset discards transient file status',()=>{
@@ -72,11 +73,15 @@ test('cancelled retry preserves the last failure until a file is actually chosen
  const message=f.notice.textContent;await f.c.importFuzzerPayloadFile(undefined);
  f.c.renderFuzzerPayloadImportStatus();assert.equal(f.notice.textContent,message);
 });
-test('changing the picker mode does not change or cancel a pending file operation', async () => {
- const f=fixture(), listeners={}, d=deferred();
- f.nodes.fuzzerPayloadFile={value:'synthetic.txt',files:[{size:5,arrayBuffer:()=>d.promise}],addEventListener:(type,fn)=>listeners[type]=fn};
- f.nodes.fuzzerPayloadImportMode={value:'append'};f.c.initFuzzerSetupControls();listeners.change({target:f.nodes.fuzzerPayloadFile});
- f.nodes.fuzzerPayloadImportMode.value='replace';assert.match(f.notice.textContent,/append/);
- d.resolve(bytes('fresh'));await new Promise(resolve=>setImmediate(resolve));
- assert.equal(f.state.fuzzerPayloadsText,'original\nfresh');assert.equal(f.classes.has('hidden'),true);
+test('a file is read once the person said Add or Replace, and an empty list is not asked about', async () => {
+ for(const [had,answer,expected] of [['original','add','original\nfresh'],['original','replace','fresh'],['',null,'fresh']]){
+  const f=fixture(), listeners={}, d=deferred();let reads=0;f.state.fuzzerPayloadsText=had;
+  f.nodes.fuzzerPayloadFile={value:'synthetic.txt',files:[{name:'synthetic.txt',size:5,arrayBuffer(){reads++;return d.promise;}}],addEventListener:(type,fn)=>listeners[type]=fn};
+  f.c.initFuzzerSetupControls();listeners.change({target:f.nodes.fuzzerPayloadFile});
+  assert.equal(reads,answer?0:1);
+  if(answer){assert.equal(f.effects.question.message,'Add the payloads of synthetic.txt, or replace the 1 in the list?');f.effects.question[answer]();}
+  else assert.equal(f.effects.question,null);
+  assert.equal(reads,1);d.resolve(bytes('fresh'));await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(f.state.fuzzerPayloadsText,expected);assert.equal(f.classes.has('hidden'),true);
+ }
 });

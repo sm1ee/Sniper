@@ -32,5 +32,5 @@ test("a Fuzzer result that was cut off keeps its status and says so", () => {
   });
   c.renderFuzzerResultsVirtual();
   assert.match(body.innerHTML, /<td>200[^<]*<\/td>/);
-  assert.match(body.innerHTML, /title="Failed to read upstream response body: [^"]*">Failed to read/);
+  assert.match(body.innerHTML, /title="Failed to read upstream response body: [^"]*">Connection closed</);
 });

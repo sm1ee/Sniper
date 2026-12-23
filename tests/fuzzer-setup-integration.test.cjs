@@ -8,7 +8,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const deferred = () => { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; };
 const raw = 'POST /items?id=one&id=two%2Fthree HTTP/1.0\r\nHost: example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 3\r\n\r\na=1';
 const parserNames = ['parseFuzzerRequestTemplate', 'parseEditableRawRequest', 'splitRawHttpMessage', 'editableRequestBodyLength', 'decodedBase64Length', 'parseReplayHttpVersionToken', 'normalizeReplayHttpVersion', 'headerValue', 'headerNameEquals', 'normalizedHeaders', 'validateRawHttpBodyFraming', 'buildEditableRawRequest', 'mergeHeaders', 'httpRequestAuthoritiesEquivalent', 'normalizeHttpRequestAuthority', 'authorityToTargetState', 'stripIpv6Brackets', 'defaultHttpPortForScheme', 'createDefaultEditableRequest'];
-const names = [...parserNames, 'renderFuzzerSetup', 'renderFuzzerPayloadImportStatus', 'fuzzerSetupNode', 'escapeHtml', 'initFuzzerSetupControls', 'finishFuzzerOptionChange', 'fuzzerRequestTextForAction', 'fuzzerRawOffsetForEditorOffset', 'splitFuzzerPayloadLines', 'fuzzerPayloadCount', 'fuzzerPayloadTextWithinLimits', 'fuzzerSetupPreflight', 'fuzzerRunControls', 'markFuzzerPosition', 'markFuzzerEditorSelection', 'fuzzerMarkerRemoval', 'renderFuzzerRemoveMarkerControl', 'removeFuzzerEditorPosition', 'undoFuzzerMarker', 'clearFuzzerMarkers', 'applyFuzzerPayloadList', 'importFuzzerPayloadFile', 'updateFuzzerRequestText', 'updateFuzzerPayloadsText', 'markFuzzerDraftChanged', 'invalidateFuzzerRun', 'openFuzzerFromRecord', 'openFuzzerFromReplay', 'runFuzzerAttack', 'followFuzzerAttack', 'isCurrentFuzzerRun', 'replayHttpVersionFromText', 'validateManualRepeaterTargetInput', 'explicitAuthorityPort', 'normalizePortValue', 'isLikelyIpv6Literal', 'setReplayTargetInputValidity'];
+const names = [...parserNames, 'renderFuzzerSetup', 'renderFuzzerPayloadImportStatus', 'fuzzerSetupNode', 'escapeHtml', 'initFuzzerSetupControls', 'finishFuzzerOptionChange', 'fuzzerRequestTextForAction', 'fuzzerRawOffsetForEditorOffset', 'splitFuzzerPayloadLines', 'fuzzerPayloadCount', 'fuzzerPayloadTextWithinLimits', 'fuzzerSetupPreflight', 'fuzzerRunControls', 'markFuzzerPosition', 'markFuzzerEditorSelection', 'fuzzerMarkerRemoval', 'renderFuzzerMarkerControl', 'removeFuzzerEditorPosition', 'fuzzerPositionSelected', 'toggleFuzzerPosition', 'clearFuzzerMarkers', 'applyFuzzerPayloadList', 'importFuzzerPayloadFile', 'updateFuzzerRequestText', 'updateFuzzerPayloadsText', 'markFuzzerDraftChanged', 'invalidateFuzzerRun', 'openFuzzerFromRecord', 'openFuzzerFromReplay', 'runFuzzerAttack', 'followFuzzerAttack', 'isCurrentFuzzerRun', 'replayHttpVersionFromText', 'validateManualRepeaterTargetInput', 'explicitAuthorityPort', 'normalizePortValue', 'isLikelyIpv6Literal', 'setReplayTargetInputValidity'];
 function fixture() {
   const state = { activeSession: { id: 'session-a' }, fuzzerBaseRequest: { scheme: 'https', host: 'example.com', method: 'POST', path: '/items', body: 'a=1', body_encoding: 'utf8', preview_truncated: false }, fuzzerRequestText: raw, fuzzerPayloadsText: 'x', fuzzerDraftVersion: 0, fuzzerRunToken: 0, fuzzerRunning: false, fuzzerSourceTransactionId: 'source-a' };
   const els = { fuzzerPayloadsEditor: { value: 'x' } };
@@ -72,22 +72,16 @@ test('unchanged CodeMirror line normalization retains source CRLF bytes and maps
   assert.equal(f.c.fuzzerRawOffsetForEditorOffset(text, offset), index);
   assert.throws(() => f.c.fuzzerRawOffsetForEditorOffset(text, 10000));
 });
-test('candidate marking changes only its exact duplicate value and undo restores raw bytes', () => {
+test('candidate marking changes only its exact duplicate value', () => {
   const f = fixture(), candidate = workflow.candidates(raw)[1];
   f.c.markFuzzerPosition(candidate.start, candidate.end, raw);
   assert.equal(f.state.fuzzerRequestText, raw.replace('two%2Fthree', '§two%2Fthree§'));
   assert.equal(f.state.fuzzerPayloadsText, 'x');
-  f.c.undoFuzzerMarker();
-  assert.equal(f.state.fuzzerRequestText, raw);
 });
-test('stale candidate and undo cannot overwrite newer editor content', () => {
+test('a stale candidate cannot overwrite newer editor content', () => {
   const f = fixture(), candidate = workflow.candidates(raw)[0];
   f.state.fuzzerRequestText += '\n';
   assert.throws(() => f.c.markFuzzerPosition(candidate.start, candidate.end, raw), /changed/);
-  f.state.fuzzerRequestText = raw;
-  f.c.markFuzzerPosition(candidate.start, candidate.end, raw);
-  f.state.fuzzerRequestText += '\n';
-  assert.throws(() => f.c.undoFuzzerMarker(), /changed/);
 });
 test('truncated source body is not offered for marking', () => {
   const f = fixture();
@@ -216,8 +210,8 @@ test('a started attack is followed to its end with the chosen options, then show
 
 test('render enables exact candidates and recomputes safety when source flags change with identical raw text', () => {
   const f = fixture();
-  const ids = ['fuzzerMarkSelectionButton', 'startFuzzerButton', 'fuzzerPreflightSummary', 'fuzzerPositionCount', 'fuzzerPayloadCount', 'fuzzerClearMarkersButton', 'fuzzerTargetSummary', 'fuzzerPreflightNotice', 'fuzzerPreviewSamples', 'fuzzerCandidateSelect', 'fuzzerUndoMarkerButton'];
-  const nodes = Object.fromEntries(ids.map(id => [id, { value: '', textContent: '', innerHTML: '', disabled: true }]));
+  const ids = ['fuzzerMarkSelectionButton', 'startFuzzerButton', 'fuzzerPreflightSummary', 'fuzzerPositionCount', 'fuzzerPayloadCount', 'fuzzerClearMarkersButton', 'fuzzerTargetSummary', 'fuzzerPreflightNotice', 'fuzzerPreviewSamples', 'fuzzerCandidateSelect'];
+  const nodes = Object.fromEntries(ids.map(id => [id, { value: '', textContent: '', innerHTML: '', disabled: true, classList: { toggle() {} } }]));
   f.c.document.getElementById = id => nodes[id] || null;
   f.c.renderFuzzerSetup();
   assert.equal(nodes.fuzzerCandidateSelect.disabled, false);
@@ -246,6 +240,7 @@ function setupNodes(f) {
   const ids = ['fuzzerMarkSelectionButton', 'startFuzzerButton', 'fuzzerPreflightSummary', 'fuzzerPositionCount', 'fuzzerPayloadCount', 'fuzzerClearMarkersButton', 'fuzzerTargetSummary', 'fuzzerPreflightNotice', 'fuzzerPreviewSamples', 'fuzzerPreviewNotes', 'fuzzerCandidateSelect', 'fuzzerMarkCandidateButton', 'fuzzerRequestHelp'];
   const nodes = Object.fromEntries(ids.map(id => [id, { value: '', textContent: '', innerHTML: '', disabled: true, listeners: {},
     addEventListener(name, callback) { this.listeners[name] = callback; } }]));
+  for (const node of Object.values(nodes)) node.classList = { toggle(name, on) { if (name === 'hidden') node.hidden = !!on; } };
   f.c.document.getElementById = id => nodes[id] || null;
   return nodes;
 }
@@ -326,7 +321,11 @@ test('ready setup keeps target, count and protocol visible with details off the 
   assert.equal(nodes.fuzzerPositionCount.textContent, '1 position');
   assert.match(nodes.fuzzerTargetSummary.textContent, /127\.0\.0\.1:8443.*HTTP\/1\.0/);
   assert.equal(nodes.fuzzerPreflightNotice.textContent, '');
-  assert.match(nodes.fuzzerPreviewNotes.textContent, /Replace rules/);
+  assert.equal(nodes.fuzzerPreviewNotes.textContent, '');
+  f.state.matchReplaceSavedRules = [{ enabled: true, scope: 'response' }, { enabled: false, scope: 'request' }];
+  f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerPreviewNotes.textContent, '', 'no rule changes a request');
+  f.state.matchReplaceSavedRules.push({ enabled: true, scope: 'any' });
+  f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerPreviewNotes.textContent, 'Replace rules apply to these requests.');
   f.state.fuzzerRequestText = raw.replace('one', '$payload$').replace('two%2Fthree', '$payload$');
   f.c.renderFuzzerSetup();
   assert.match(nodes.fuzzerPreflightSummary.textContent, /^2 requests$/);
@@ -345,10 +344,8 @@ test('empty setup gives one actionable next step; running state remains honest',
   assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Add payloads.');
   f.state.fuzzerPayloadsText = 'x'; f.state.fuzzerRunning = true; f.c.renderFuzzerSetup();
   assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Starting…');
-  f.state.fuzzerAttackRecord = { running: true, planned: 4, results: [{}, {}] }; f.c.renderFuzzerSetup();
-  assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Sending… 2 of 4');
-  f.state.fuzzerAttackRecord.results[1].note = 'Not sent: synthetic'; f.c.renderFuzzerSetup();
-  assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Sending… 2 of 4 · 1 sent, 1 failed');
+  f.state.fuzzerRunningAttackId = 'active-run'; f.c.renderFuzzerSetup();
+  assert.equal(nodes.fuzzerPreflightNotice.textContent, '', 'the head of Results counts what was sent');
 });
 test('the value row and the preview wait until there is something to show', () => {
   const f = fixture(), nodes = setupNodes(f);
@@ -382,7 +379,7 @@ for (const rawHeader of ['$payload$: new.example.com', 'Host: $payload$']) test(
   f.c.activeFuzzerTargetForRequest = () => null;
   f.c.renderFuzzerSetup();
   assert.match(nodes.fuzzerTargetSummary.textContent, /Template target:/);
-  assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Request authority or framing may change. Check Preview.');
+  assert.equal(nodes.fuzzerPreflightNotice.textContent, 'A position changes the host or length headers. Check the preview.');
   assert.match(nodes.fuzzerPreviewSamples.innerHTML, /https:\/\/new\.example\.com:443/);
 });
 
@@ -398,28 +395,16 @@ test('Start follows preflight validity and still respects the active attack ID',
   f.c.renderFuzzerSetup(); assert.equal(nodes.startFuzzerButton.disabled, true);
 });
 
-test('Clear removes recognized delimiters only, keeps CRLF and original values, and Undo restores exact bytes', () => {
+test('Clear removes recognized delimiters only and keeps CRLF and original values', () => {
   const f = fixture();
   const before = raw.replace('one', '§one§').replace('two%2Fthree', '$payload$').replace('a=1', 'a=§1§&literal=§');
   f.state.fuzzerRequestText = before;
   f.c.clearFuzzerMarkers();
   assert.equal(f.state.fuzzerRequestText, raw.replace('two%2Fthree', '').replace('a=1', 'a=1&literal=§'));
   assert.equal(f.state.fuzzerPayloadsText, 'x');
-  f.c.undoFuzzerMarker(); assert.equal(f.state.fuzzerRequestText, before);
-  f.c.clearFuzzerMarkers();
   const saves = f.saves; f.c.clearFuzzerMarkers(); assert.equal(f.saves, saves);
 });
 
-for (const fence of ['session', 'run', 'draft']) test(`Clear undo rejects changed ${fence} ownership`, () => {
-  const f = fixture(); f.state.fuzzerRequestText = raw.replace('one', '§one§');
-  f.c.clearFuzzerMarkers();
-  if (fence === 'session') f.state.activeSession.id = 'other';
-  if (fence === 'run') f.state.fuzzerRunToken++;
-  if (fence === 'draft') f.state.fuzzerRequestText += 'new';
-  const current = f.state.fuzzerRequestText;
-  assert.throws(() => f.c.undoFuzzerMarker(), /changed/);
-  assert.equal(f.state.fuzzerRequestText, current);
-});
 
 test('caret Add inserts an empty position and leaves the caret between markers after a CRLF header', () => {
   const f = fixture(), at = raw.indexOf('a=1') + 2;
@@ -440,13 +425,11 @@ test('Clear is disabled during a run and Add rejects a caret at an opaque body s
 });
 
 
-test('Undo returns keyboard focus to the existing request editor', () => {
+test('Clear returns keyboard focus to the existing request editor', () => {
   const f = fixture(); let focused = 0;
   f.state.fuzzerRequestText = raw.replace('one', '§one§');
   f.setEditor({ getContent: () => f.state.fuzzerRequestText.replace(/\r\n?/g, '\n'), view: { focus() { focused++; } } });
   f.c.clearFuzzerMarkers(); assert.equal(focused, 1);
-  f.c.undoFuzzerMarker(); assert.equal(focused, 2);
-  assert.equal(f.state.fuzzerRequestText, raw.replace('one', '§one§'));
 });
 
 test('Clear never pairs literal section signs across different engine fields', () => {
@@ -454,7 +437,7 @@ test('Clear never pairs literal section signs across different engine fields', (
   const text = 'GET /literal§ HTTP/1.1\r\nHost: example.com\r\nX-Note: lone§\r\n\r\n';
   f.state.fuzzerRequestText = text;
   f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerPositionCount.textContent, '0 positions');
-  assert.equal(nodes.fuzzerClearMarkersButton.disabled, true);
+  assert.equal(nodes.fuzzerClearMarkersButton.hidden, true);
   f.c.clearFuzzerMarkers(); assert.equal(f.state.fuzzerRequestText, text); assert.equal(f.saves, 0);
 });
 
@@ -463,7 +446,6 @@ test('Clear preserves literal delimiters across header names, values and body wh
   const text = 'GET /§kept§/literal§ HTTP/1.1\r\nHost: example.com\r\nX-§: lone§\r\n\r\nbody§';
   f.state.fuzzerRequestText = text;
   f.c.clearFuzzerMarkers(); assert.equal(f.state.fuzzerRequestText, text.replace('§kept§', 'kept'));
-  f.c.undoFuzzerMarker(); assert.equal(f.state.fuzzerRequestText, text);
 });
 
 test('Add cannot create a position spanning engine fields or invalid request syntax', () => {
@@ -473,13 +455,12 @@ test('Add cannot create a position spanning engine fields or invalid request syn
   assert.equal(f.state.fuzzerRequestText, raw); assert.equal(f.saves, 0);
 });
 
-test('restored active attack blocks Add, Clear and Undo even without local running flag', () => {
+test('restored active attack blocks Add and Clear even without local running flag', () => {
   const f = fixture(), nodes = setupNodes(f);
   f.state.fuzzerRequestText = raw.replace('one', '§one§');
   f.c.clearFuzzerMarkers(); f.state.fuzzerRunningAttackId = 'restored-active';
   assert.throws(() => f.c.clearFuzzerMarkers(), /Wait/);
   assert.throws(() => f.c.markFuzzerPosition(raw.indexOf('one'), raw.indexOf('one') + 3), /Wait/);
-  assert.throws(() => f.c.undoFuzzerMarker(), /changed/);
   f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerClearMarkersButton.disabled, true);
 });
 
@@ -604,8 +585,6 @@ test('targeted removal maps normalized editor offsets, preserves CRLF, saves and
   assert.equal(f.saves, 1);
   assert.equal(focused, 1);
   assert.deepEqual(plain(dispatched[0].selection), { anchor: offset - 1, head: offset + 3 });
-  f.c.undoFuzzerMarker();
-  assert.equal(f.state.fuzzerRequestText, text);
 });
 
 test('targeted removal rejects partial selection and active runs without mutation or saves', () => {
@@ -626,20 +605,42 @@ test('targeted removal rejects partial selection and active runs without mutatio
 });
 
 
-test('Remove button follows current selection and active-run state without mutating the draft', () => {
-  const f = fixture(), button = { disabled: true };
-  f.c.document.getElementById = id => id === 'fuzzerRemoveMarkerButton' ? button : null;
+test('the one button says Remove in a marked value and Add elsewhere, without mutating the draft', () => {
+  const f = fixture(), button = {};
+  f.c.document.getElementById = id => id === 'fuzzerMarkSelectionButton' ? button : null;
   const text = raw.replace('a=1', 'a=§one§');
   f.state.fuzzerRequestText = text;
   const visible = text.replace(/\r\n?/g, '\n');
   const selection = { from: 0, to: 0 };
   f.setEditor({ getContent: () => visible, view: { state: { selection: { main: selection } } } });
-  f.c.renderFuzzerRemoveMarkerControl(); assert.equal(button.disabled, true);
-  selection.from = selection.to = visible.lastIndexOf('one');
-  f.c.renderFuzzerRemoveMarkerControl(); assert.equal(button.disabled, false);
-  f.state.fuzzerRunningAttackId = 'active';
-  f.c.renderFuzzerRemoveMarkerControl(); assert.equal(button.disabled, true);
+  f.c.renderFuzzerMarkerControl(); assert.equal(button.textContent, 'Add §');
+  selection.from = selection.to = visible.lastIndexOf('one') + 1;
+  f.c.renderFuzzerMarkerControl(); assert.equal(button.textContent, 'Remove §');
   assert.equal(f.saves, 0); assert.equal(f.state.fuzzerRequestText, text);
+});
+
+test('one click marks the value, and the second click of a double click does not take the marks away', () => {
+  const f = fixture(), nodes = setupNodes(f);
+  f.c.initFuzzerSetupControls();
+  const at = raw.replace(/\r\n?/g, '\n').lastIndexOf('two%2Fthree');
+  const main = { from: at, to: at + 'two%2Fthree'.length };
+  f.setEditor({ getContent: () => f.state.fuzzerRequestText.replace(/\r\n?/g, '\n'), view: {
+    state: { selection: { main } }, dispatch: ({ selection }) => Object.assign(main, { from: selection.anchor, to: selection.head }), focus() {},
+  } });
+  const click = (detail) => nodes.fuzzerMarkSelectionButton.listeners.click({ detail });
+  const marked = raw.replace('two%2Fthree', '§two%2Fthree§');
+  click(1); click(2);
+  assert.equal(f.state.fuzzerRequestText, marked);
+  click(1); assert.equal(f.state.fuzzerRequestText, raw);
+  click(0); assert.equal(f.state.fuzzerRequestText, marked, 'the keyboard clicks with no count');
+});
+
+test('Clear shows from the second position on', () => {
+  const f = fixture(), nodes = setupNodes(f);
+  f.state.fuzzerRequestText = raw.replace('one', '§one§');
+  f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerClearMarkersButton.hidden, true);
+  f.state.fuzzerRequestText = raw.replace('one', '§one§').replace('two%2Fthree', '§two%2Fthree§');
+  f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerClearMarkersButton.hidden, false);
 });
 
 
@@ -665,7 +666,7 @@ test('CodeMirror selection listener is installed once and refreshes only the Rem
   let dispatches = 0, refreshes = 0, listener;
   const c = loadFunctions(['wireFuzzerMarkerSelection'], {
     CM: { StateEffect: { appendConfig: { of: value => value } }, EditorView: { updateListener: { of: callback => callback } } },
-    renderFuzzerRemoveMarkerControl() { refreshes++; },
+    renderFuzzerMarkerControl() { refreshes++; },
   });
   const editor = { view: { dispatch(value) { dispatches++; listener = value.effects; } } };
   c.wireFuzzerMarkerSelection(editor); c.wireFuzzerMarkerSelection(editor);
@@ -688,7 +689,7 @@ test('raw offset LF fast path preserves UTF-16 coordinates and rejects invalid o
 });
 
 for (const nl of ['\n', '\r\n']) for (const value of ['😀한e\u0301', 'oneone']) {
-  test(`actual marker actions create Undo records and preserve raw bytes (${JSON.stringify({ nl, value })})`, () => {
+  test(`marker actions preserve raw bytes (${JSON.stringify({ nl, value })})`, () => {
     const f = fixture();
     const before = `POST /?q=${value}&q=${value} HTTP/1.1${nl}Host: example.com${nl}X-Repeat: ${value}${nl}${nl}body=${value}`;
     f.state.fuzzerRequestText = before;
@@ -712,27 +713,14 @@ for (const nl of ['\n', '\r\n']) for (const value of ['😀한e\u0301', 'oneone'
     select(before, start, end);
     f.c.markFuzzerEditorSelection();
     assert.equal(f.state.fuzzerRequestText, marked);
-    assert.equal(f.state._fuzzerMarkerUndo.before, before);
-    assert.equal(f.state._fuzzerMarkerUndo.after, marked);
-    f.c.undoFuzzerMarker();
-    assert.equal(f.state.fuzzerRequestText, before);
-    assert.equal(f.state._fuzzerMarkerUndo, null);
-    select(before, start, end);
-    f.c.markFuzzerEditorSelection();
     select(marked, start, end + 2);
     f.c.removeFuzzerEditorPosition();
     assert.equal(f.state.fuzzerRequestText, before);
-    assert.equal(f.state._fuzzerMarkerUndo.before, marked);
-    assert.equal(f.state._fuzzerMarkerUndo.after, before);
-    f.c.undoFuzzerMarker();
-    assert.equal(f.state.fuzzerRequestText, marked);
-    assert.equal(f.state._fuzzerMarkerUndo, null);
+    select(before, start, end);
+    f.c.markFuzzerEditorSelection();
     input.value = marked.replace(/\r\n/g, '\n');
     f.c.clearFuzzerMarkers();
     assert.equal(f.state.fuzzerRequestText, before);
-    f.c.undoFuzzerMarker();
-    assert.equal(f.state.fuzzerRequestText, marked);
-    assert.equal(f.state._fuzzerMarkerUndo, null);
   });
 }
 
@@ -760,11 +748,12 @@ test('setup repaints preserve local helper disclosure state and focused range co
   assert.equal(payloadDisclosure.open, true);
 });
 
-for (const action of ['file', 'preset', 'range']) for (const mode of ['append', 'replace', '']) {
-  test(`shared list action ${mode || 'default append'} governs ${action} through its bound control`, async () => {
+for (const action of ['file', 'preset', 'range']) for (const mode of ['append', 'replace']) {
+  test(`the answer to the question, ${mode}, governs ${action}`, async () => {
     const f = fixture(), nodes = setupNodes(f);
+    let asked = '';
     const values = {
-      fuzzerPayloadImportMode: mode, fuzzerPayloadPreset: workflow.presets[0].id,
+      fuzzerPayloadPreset: workflow.presets[0].id,
       fuzzerRangeStart: '1', fuzzerRangeEnd: '2', fuzzerRangeStep: '1',
       fuzzerPayloadFile: '', fuzzerApplyPresetButton: '', fuzzerGenerateRangeButton: '',
     };
@@ -772,11 +761,12 @@ for (const action of ['file', 'preset', 'range']) for (const mode of ['append', 
       value, listeners: {}, addEventListener(name, callback) { this.listeners[name] = callback; },
     };
     f.c.fuzzerSetupError = error => { throw error; };
+    f.c.showConfirmDialog = (message, replace, { onOther }) => { asked = message; (mode === 'replace' ? replace : onOther)(); };
     f.c.initFuzzerSetupControls();
     const incoming = action === 'preset' ? [...workflow.presets[0].payloads] : action === 'range' ? ['1', '2'] : ['file-a', 'file-b'];
     if (action === 'file') {
       const bytes = new TextEncoder().encode(incoming.join('\n'));
-      nodes.fuzzerPayloadFile.files = [{ size: bytes.length, arrayBuffer: async () => bytes }];
+      nodes.fuzzerPayloadFile.files = [{ name: 'list.txt', size: bytes.length, arrayBuffer: async () => bytes }];
       const importer = f.c.importFuzzerPayloadFile;
       let pendingImport;
       f.c.importFuzzerPayloadFile = (...args) => (pendingImport = importer(...args));
@@ -785,7 +775,7 @@ for (const action of ['file', 'preset', 'range']) for (const mode of ['append', 
       assert.equal(nodes.fuzzerPayloadFile.value, '');
     } else nodes[action === 'preset' ? 'fuzzerApplyPresetButton' : 'fuzzerGenerateRangeButton'].listeners.click();
     assert.deepEqual(Array.from(f.c.splitFuzzerPayloadLines(f.state.fuzzerPayloadsText)), mode === 'replace' ? incoming : ['x', ...incoming]);
-    assert.equal(nodes.fuzzerPayloadImportMode.value, mode);
+    assert.match(asked, /^Add .+, or replace the 1 in the list\?$/);
     assert.equal(f.requests.length, 0);
   });
 }
@@ -794,4 +784,14 @@ test('a length whose name has a blank is not the one that is set', () => {
   const f = fixture(), text = raw.replace('Content-Length: 3', 'Content-Length: 5\r\nContent-Length : 99');
   const lengths = f.c.parseFuzzerRequestTemplate(text).headers.filter(h => /^content-length/i.test(h.name));
   assert.deepEqual(plain(lengths), [{ name: 'Content-Length', value: '3' }, { name: 'Content-Length ', value: '99' }]);
+});
+
+test('the target drops its usual port, and shows whole where it is not what the Host header names', () => {
+  const f = fixture(), nodes = setupNodes(f), base = f.state.fuzzerBaseRequest;
+  f.c.activeFuzzerTargetForRequest = () => null;
+  f.state.fuzzerBaseRequest = { ...base, scheme: 'https', host: 'example.com', body: '' };
+  f.state.fuzzerRequestText = 'GET /?q=§x§ HTTP/1.1\r\nHost: example.com\r\n\r\n';
+  f.c.renderFuzzerSetup(); assert.match(nodes.fuzzerTargetSummary.textContent, /^example\.com · /);
+  f.c.activeFuzzerTargetForRequest = () => ({ scheme: 'https', host: 'api.example.com', port: 443 });
+  f.c.renderFuzzerSetup(); assert.match(nodes.fuzzerTargetSummary.textContent, /^https:\/\/api\.example\.com:443 · /);
 });

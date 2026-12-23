@@ -184,14 +184,14 @@ for (const payloads of ['', 'a'.repeat(65537)]) test(`actual setup render keeps 
   const f = fixture(['renderFuzzerSetup', 'renderFuzzerPayloadImportStatus', 'fuzzerSetupPreflight','fuzzerRunControls',
     'fuzzerPayloadCount', 'splitFuzzerPayloadLines', 'replayHttpVersionFromText', 'escapeHtml']);
   for (const id of ['fuzzerPreflightSummary', 'fuzzerPreflightNotice', 'fuzzerTargetSummary', 'startFuzzerButton']) f.nodes[id] = control();
-  f.c.renderFuzzerRemoveMarkerControl = () => {};
+  f.c.renderFuzzerMarkerControl = () => {};
   f.state.fuzzerRequestText = rawRequest().replace('§x§', 'x'); f.state.fuzzerPayloadsText = payloads;
   f.c.renderFuzzerSetup();
   assert.equal(f.nodes.startFuzzerButton.disabled, true);
   assert.equal(f.nodes.fuzzerTransportSelect.disabled, false);
   assert.equal(f.c.setFuzzerTransport('http'), true); f.c.renderFuzzerSetup();
   assert.equal(f.nodes.fuzzerTransportSelect.value, 'http');
-  assert.match(f.nodes.fuzzerTargetSummary.textContent, /^http:\/\/example.com:8080/);
+  assert.match(f.nodes.fuzzerTargetSummary.textContent, /^example\.com:8080 · /);
 });
 
 test('handler rechecks a request changed to absolute-form since its last render', () => {
@@ -211,7 +211,6 @@ for (const phase of ['pending-start', 'running', 'restored-running']) test(`${ph
   if (phase === 'restored-running') f.state.fuzzerRestoredRun = { id: 'active-run' };
   const token = f.state.fuzzerRunToken, running = f.state.fuzzerRunning, restored = f.state.fuzzerRestoredRun;
   f.c.renderFuzzerTransport(); assert.equal(f.nodes.fuzzerTransportSelect.disabled, false);
-  assert.match(f.nodes.fuzzerTransportHelp.textContent, /next/i);
   f.c.setFuzzerTransport('http');
   assert.equal(f.state.fuzzerRunToken, token); assert.equal(f.state.fuzzerRunning, running);
   assert.equal(f.state.fuzzerRestoredRun, restored);
@@ -282,8 +281,8 @@ test('restored-run transport edit retains the real poll and Stop ownership until
 
 test('native selector change is wired to transport edit and guarded after loading changes', () => {
   const f = fixture(['initFuzzerSetupControls']);
-  for (const name of ['markFuzzerEditorSelection', 'removeFuzzerEditorPosition', 'renderFuzzerRemoveMarkerControl',
-    'undoFuzzerMarker', 'clearFuzzerMarkers']) f.c[name] = () => {};
+  for (const name of ['markFuzzerEditorSelection', 'removeFuzzerEditorPosition', 'renderFuzzerMarkerControl',
+    'clearFuzzerMarkers']) f.c[name] = () => {};
   f.c.initFuzzerSetupControls();
   const select = f.nodes.fuzzerTransportSelect;
   select.value = 'http'; select.listeners.change({ target: select });

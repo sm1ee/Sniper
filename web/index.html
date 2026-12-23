@@ -1386,20 +1386,17 @@
                   <h2 id="fuzzerRequestHeading">Request</h2>
                   <span class="fuzzer-count" id="fuzzerPositionCount">0 positions</span>
                   <div class="toolbar-actions">
-                    <button class="secondary-action" id="fuzzerMarkSelectionButton" type="button" title="Wrap selected text in § markers, or insert an empty position at the caret">Add §</button>
-                    <button class="secondary-action" id="fuzzerRemoveMarkerButton" type="button" title="Remove markers around the selected value; keep the value" disabled>Remove §</button>
-                    <button class="secondary-action" id="fuzzerClearMarkersButton" type="button" title="Remove recognized position markers, keeping their original values">Clear §</button>
-                    <button class="secondary-action" id="fuzzerUndoMarkerButton" type="button" title="Undo the last Add, Remove or Clear markers action" disabled>Undo</button>
+                    <button class="secondary-action hidden" id="fuzzerClearMarkersButton" type="button" title="Drop all marks, keep the values">Clear §</button>
+                    <button class="secondary-action" id="fuzzerMarkSelectionButton" type="button" title="Mark the selection">Add §</button>
                   </div>
                 </header>
                 <div class="fuzzer-request-target">
-                  <label class="compact-field fuzzer-transport-field" for="fuzzerTransportSelect">
-                    <span>Transport</span>
-                    <select id="fuzzerTransportSelect" aria-describedby="fuzzerTransportHelp fuzzerTargetSummary" disabled>
+                  <span class="compact-field fuzzer-transport-field">
+                    <select id="fuzzerTransportSelect" aria-label="Transport" aria-describedby="fuzzerTransportHelp fuzzerTargetSummary" disabled>
                       <option value="https">HTTPS</option>
                       <option value="http">HTTP</option>
                     </select>
-                  </label>
+                  </span>
                   <span class="fuzzer-target-shown">
                     <span id="fuzzerTargetSummary" class="fuzzer-target-summary"></span>
                     <button class="fuzzer-target-clear hidden" id="fuzzerClearTargetButton" type="button" title="Connect to the host instead" aria-label="Connect to the host instead">&times;</button>
@@ -1429,10 +1426,6 @@
                   <h2><label for="fuzzerPayloadsEditor">Payloads</label></h2>
                   <span class="fuzzer-count" id="fuzzerPayloadCount">0 payloads</span>
                   <div class="toolbar-actions">
-                    <label class="select-box"><select id="fuzzerPayloadImportMode" aria-label="Imported and generated payloads">
-                      <option value="append" selected>Add to list</option>
-                      <option value="replace">Replace list</option>
-                    </select></label>
                     <input id="fuzzerPayloadFile" type="file" accept=".txt,text/plain" hidden aria-label="Payload text file" />
                     <button class="secondary-action" id="fuzzerImportPayloadButton" type="button" aria-controls="fuzzerPayloadFile" aria-describedby="fuzzerPayloadImportStatus">Import file</button>
                   </div>
@@ -1443,23 +1436,20 @@
                   <div class="fuzzer-disclosure-body">
                     <div class="fuzzer-control-row">
                       <label class="compact-field fuzzer-field-grow" for="fuzzerPayloadPreset">
-                        <span>Boundary preset</span>
+                        <span>Edge cases</span>
                         <select id="fuzzerPayloadPreset">
-                          <option value="text-boundaries">Text boundaries</option>
-                          <option value="number-boundaries">Number boundaries</option>
+                          <option value="text-boundaries">Text</option>
+                          <option value="number-boundaries">Numbers</option>
                         </select>
                       </label>
-                      <button class="secondary-action" id="fuzzerApplyPresetButton" type="button">Use preset</button>
+                      <button class="secondary-action" id="fuzzerApplyPresetButton" type="button">Use</button>
                     </div>
-                    <fieldset class="fuzzer-range-fields">
-                      <legend>Inclusive number range</legend>
-                      <div class="fuzzer-range-grid">
-                        <label class="compact-field" for="fuzzerRangeStart"><span>From</span><input id="fuzzerRangeStart" type="number" value="1" step="1" /></label>
-                        <label class="compact-field" for="fuzzerRangeEnd"><span>Through</span><input id="fuzzerRangeEnd" type="number" value="10" step="1" /></label>
-                        <label class="compact-field" for="fuzzerRangeStep"><span>Step</span><input id="fuzzerRangeStep" type="number" value="1" step="1" /></label>
-                      </div>
-                      <button class="secondary-action" id="fuzzerGenerateRangeButton" type="button">Generate range</button>
-                    </fieldset>
+                    <div class="fuzzer-control-row" role="group" aria-label="Number range">
+                      <label class="compact-field fuzzer-range-field" for="fuzzerRangeStart"><span>From</span><input id="fuzzerRangeStart" type="number" value="1" step="1" /></label>
+                      <label class="compact-field fuzzer-range-field" for="fuzzerRangeEnd"><span>Through</span><input id="fuzzerRangeEnd" type="number" value="10" step="1" /></label>
+                      <label class="compact-field fuzzer-range-field" for="fuzzerRangeStep"><span>Step</span><input id="fuzzerRangeStep" type="number" value="1" step="1" /></label>
+                      <button class="secondary-action" id="fuzzerGenerateRangeButton" type="button">Generate</button>
+                    </div>
                   </div>
                 </details>
                 <div class="editor-panel">
@@ -1470,14 +1460,14 @@
             <header class="panel-toolbar replay-header fuzzer-workflow-header">
               <div class="fuzzer-header-row">
                 <h2>Run</h2>
-                <label class="compact-field fuzzer-mode-field" for="fuzzerAttackType">
-                  <span>Attack</span>
-                  <select id="fuzzerAttackType">
+                <span class="compact-field fuzzer-mode-field">
+                  <select id="fuzzerAttackType" aria-label="Attack">
                     <option value="sniper" selected>Sniper · one at a time</option>
                     <option value="battering_ram">Battering ram · all positions</option>
                   </select>
-                </label>
+                </span>
                 <div id="fuzzerPreflightSummary" class="fuzzer-preflight-summary" role="status" aria-live="polite">No request selected.</div>
+                <button class="fuzzer-running-link hidden" id="fuzzerShowRunningButton" type="button" title="Show the running attack"></button>
                 <div class="toolbar-actions">
                   <button class="secondary-action" id="resetFuzzerButton" type="button">Reset</button>
                   <button class="secondary-action hidden" id="stopFuzzerButton" type="button" aria-describedby="fuzzerStopStatus">Stop</button>
@@ -1524,14 +1514,13 @@
             <!-- Bottom: Run results + detail -->
             <section class="panel-card fuzzer-results-card" style="display:flex;flex-direction:column;min-height:0">
               <header class="panel-toolbar">
-                <div>
+                <div class="fuzzer-results-title">
                   <h2>Results</h2>
                   <p class="inline-copy" id="fuzzerMeta">No results yet.</p>
                   <button class="secondary-action hidden" id="fuzzerRetryWorkspaceButton" type="button">Retry load</button>
                 </div>
                 <div class="toolbar-actions">
-                  <button class="secondary-action" id="fuzzerCompareBaseButton" type="button" disabled title="Use the selected result as the comparison baseline">Set compare base</button>
-                  <button class="secondary-action" id="fuzzerCompareButton" type="button" disabled title="Compare the selected result with the comparison baseline">Compare selected</button>
+                  <button class="secondary-action hidden" id="fuzzerCompareButton" type="button">Compare with base</button>
                 </div>
               </header>
               <div class="fuzzer-result-tools">
@@ -1554,34 +1543,14 @@
                       <label class="compact-field" for="fuzzerResultMaxBytes"><span>Max bytes</span><input id="fuzzerResultMaxBytes" type="number" min="0" step="1" placeholder="Any" /></label>
                       <label class="compact-field" for="fuzzerResultMinMs"><span>Min ms</span><input id="fuzzerResultMinMs" type="number" min="0" step="any" placeholder="Any" /></label>
                       <label class="compact-field" for="fuzzerResultMaxMs"><span>Max ms</span><input id="fuzzerResultMaxMs" type="number" min="0" step="any" placeholder="Any" /></label>
-                      <label class="compact-field" for="fuzzerResultSort">
-                        <span>Sort by</span>
-                        <select id="fuzzerResultSort">
-                          <option value="index">Request order</option>
-                          <option value="payload">Payload</option>
-                          <option value="status">Status</option>
-                          <option value="bytes">Response bytes</option>
-                          <option value="duration">Duration</option>
-                          <option value="odd">Odd</option>
-                        </select>
-                      </label>
-                      <label class="compact-field" for="fuzzerResultDirection">
-                        <span>Direction</span>
-                        <select id="fuzzerResultDirection">
-                          <option value="asc">Ascending</option>
-                          <option value="desc">Descending</option>
-                        </select>
-                      </label>
                     </div>
                   </div>
                 </details>
-                <details class="fuzzer-disclosure fuzzer-saved-runs">
+                <details class="fuzzer-disclosure fuzzer-saved-runs" id="fuzzerSavedRuns">
                   <summary>Saved runs</summary>
                   <div class="fuzzer-disclosure-body">
                     <div class="fuzzer-control-row">
-                      <label class="compact-field fuzzer-field-grow" for="fuzzerSavedRunSelect"><span>Saved run</span><select id="fuzzerSavedRunSelect"><option value="">Choose a saved run</option></select></label>
-                      <button class="secondary-action" id="fuzzerRefreshRunsButton" type="button">Refresh</button>
-                      <button class="secondary-action" id="fuzzerViewRunButton" type="button" disabled>View results</button>
+                      <span class="compact-field fuzzer-field-grow"><select id="fuzzerSavedRunSelect" aria-label="Saved run"><option value="">Choose a saved run</option></select></span>
                       <button class="secondary-action" id="fuzzerReuseRunButton" type="button" disabled>Reuse setup</button>
                     </div>
                     <p class="fuzzer-help" id="fuzzerSavedRunNotice" role="status" aria-live="polite"></p>
@@ -1590,10 +1559,10 @@
               </div>
               <div class="fuzzer-result-status" id="fuzzerResultStatusRow">
                 <p class="fuzzer-help fuzzer-filter-count" id="fuzzerResultFilterCount" role="status" aria-live="polite">No results to filter.</p>
-                <span class="fuzzer-help" id="fuzzerResultKeyboardHelp">↑/↓ select · Enter reopens selected details.</span>
                 <button class="secondary-action hidden" id="fuzzerClearResultFiltersButton" type="button">Clear filters</button>
               </div>
-              <div class="history-table-shell" style="flex:1;min-height:0;overflow:auto" aria-describedby="fuzzerResultKeyboardHelp" title="↑/↓ select · Enter reopens selected details.">
+              <span id="fuzzerResultKeyboardHelp">↑/↓ select · Enter reopens selected details.</span>
+              <div class="history-table-shell" style="flex:1;min-height:0;overflow:auto" aria-describedby="fuzzerResultKeyboardHelp">
                 <table class="mini-table fuzzer-results-table">
                   <thead id="fuzzerResultsHead">
                     <tr>
@@ -1601,9 +1570,9 @@
                       <th class="table-sortable" data-sort="payload" aria-sort="none">Payload <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
                       <th class="table-sortable" data-sort="status" aria-sort="none">Status <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
                       <th class="table-sortable" data-sort="duration" aria-sort="none">Duration <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
-                      <th class="table-sortable" data-sort="bytes" aria-sort="none">Response <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
+                      <th class="table-sortable" data-sort="bytes" aria-sort="none">Size <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
                       <th class="table-sortable" data-sort="odd" aria-sort="none">Odd <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
-                      <th>Transaction</th>
+                      <th id="fuzzerNoteHead" hidden>Note</th>
                     </tr>
                   </thead>
                   <tbody id="fuzzerResultsBody"></tbody>
@@ -1636,6 +1605,7 @@
                         <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="hex">Hex</button>
                         <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="render" title="Drawn without scripts or network">Render</button>
                       </div>
+                      <button class="frame-detail-close" id="fuzzerDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close result detail">&times;</button>
                     </header>
                     <div class="editor-shell" style="flex:1;min-height:0">
                       <div id="fuzzerDetailResCM" class="cm-container" data-editor-label="Fuzzer result response"></div>
@@ -2492,6 +2462,13 @@
       <div class="context-menu-section">
         <button class="context-menu-item" data-pane-action="send-to-replay" data-shortcut="mod+r">Send to Replay</button>
         <button class="context-menu-item" data-pane-action="send-to-fuzzer" data-shortcut="mod+i">Send to Fuzzer</button>
+      </div>
+      <div class="hidden" id="paneCompareItems">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-pane-action="compare-set-base">Set as compare base</button>
+          <button class="context-menu-item" data-pane-action="compare-with-base">Compare with base</button>
+        </div>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">

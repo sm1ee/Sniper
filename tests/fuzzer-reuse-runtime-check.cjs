@@ -31,8 +31,8 @@ async function reuse(record, expected, subset = false, superseded = false) {
   assert.equal(draft(f.state), before, 'Fetching retained results must not replace the draft');
   assert.equal(f.confirmations.length, 1, f.state.fuzzerResultsWorkflow?.notice);
   const message = f.confirmations[0].message;
-  if (subset) assert.ok(message.includes('Only 2 of 3 original payload slots remain. Missing payloads will not be restored.'));
-  else assert.ok(!message.includes('original payload slots remain'));
+  if (subset) assert.ok(message.includes('Only 2 of its 3 payloads were saved.'));
+  else assert.ok(!message.includes('payloads were saved'));
   if (superseded) f.c.updateFuzzerPayloadsText('newer draft', { userEdit: true });
   const newer = draft(f.state);
   f.confirmations[0].confirm();
