@@ -606,15 +606,33 @@ fn callback_dedup_key(callback: &OastCallback) -> Option<OastCallbackDedupKey> {
     })
 }
 
-/// Tells equal entries of one answer apart, which are as many calls.
-fn count_equal_entries(callbacks: &mut [OastCallback]) {
+/// The callbacks a server lists at each poll. Equal entries of one answer are
+/// as many calls, and what is past the limits is told.
+fn listed_poll(mut callbacks: Vec<OastCallback>) -> OastPoll {
     let mut listed = HashMap::new();
-    for callback in callbacks {
+    for callback in &mut callbacks {
+        cut_raw_data(&mut callback.raw_data);
         let before: &mut usize = listed.entry(callback_dedup_key(callback)).or_default();
         if let Some(listing) = &mut callback.listing {
             listing.push_str(&format!(" {before}"));
         }
         *before += 1;
+    }
+    let total = callbacks.len();
+    // An entry without a time has that of its reading, so that such a list
+    // keeps its order.
+    callbacks.sort_by_key(|callback| callback.received_at);
+    callbacks.drain(..total.saturating_sub(MAX_OAST_POLL_CALLBACKS));
+    callbacks.retain(callback_fields_within_oast_limits);
+    let read = callbacks.len();
+    OastPoll {
+        lost: (read < total).then(|| {
+            format!(
+                "The OAST server lists {total} callbacks, and Sniper read {read} of them. It reads the last {MAX_OAST_POLL_CALLBACKS} of a list, and none with an address or an id over {} KB.",
+                MAX_OAST_CALLBACK_FIELD_BYTES / 1024
+            )
+        }),
+        ..callbacks.into()
     }
 }
 
@@ -771,13 +789,21 @@ fn request_failure(error: &reqwest::Error) -> &'static str {
     }
 }
 
-/// The body, or why there is none.
+/// The body, or the poll that ends without one.
 async fn read_limited_oast_poll_body(
     response: reqwest::Response,
     provider: &'static str,
     max: usize,
-) -> Result<Vec<u8>, String> {
-    let too_long = || format!("the answer was over {} MB", max / 1_048_576);
+) -> Result<Vec<u8>, OastPoll> {
+    let too_long = || {
+        let mb = max / 1_048_576;
+        OastPoll {
+            lost: Some(format!(
+                "The answer of the OAST server was over {mb} MB, and Sniper read none of the callbacks in it."
+            )),
+            ..OastPoll::failed(format_args!("the answer was over {mb} MB"))
+        }
+    };
     if let Some(length) = response.content_length() {
         if length > max as u64 {
             debug!(
@@ -795,7 +821,7 @@ async fn read_limited_oast_poll_body(
             Ok(chunk) => chunk,
             Err(error) => {
                 debug!(provider, error = %error.without_url(), "OAST poll body read failed");
-                return Err("the answer broke off".to_string());
+                return Err(OastPoll::failed("the answer broke off"));
             }
         };
         if body.len().saturating_add(chunk.len()) > max {
@@ -1110,13 +1136,13 @@ async fn poll_interactsh(
     .await
     {
         Ok(body) => body,
-        Err(reason) => {
+        Err(poll) => {
             return OastPoll {
                 lost: Some(format!(
                     "An answer of the Interactsh server was over {} MB or broke off. The server does not send the callbacks in it again.",
                     MAX_INTERACTSH_POLL_BODY_BYTES / 1_048_576
                 )),
-                ..OastPoll::failed(reason)
+                ..poll
             }
         }
     };
@@ -1335,7 +1361,7 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> OastPoll {
 
     let body = match read_limited_oast_poll_body(resp, "boast", MAX_OAST_POLL_BODY_BYTES).await {
         Ok(body) => body,
-        Err(reason) => return OastPoll::failed(reason),
+        Err(poll) => return poll,
     };
 
     #[derive(Deserialize)]
@@ -1358,15 +1384,7 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> OastPoll {
         }
     };
 
-    if events.len() > MAX_OAST_POLL_CALLBACKS {
-        debug!(
-            received = events.len(),
-            max = MAX_OAST_POLL_CALLBACKS,
-            "BOAST poll response truncated to callback limit"
-        );
-    }
-
-    let mut callbacks: Vec<_> = events
+    let callbacks = events
         .into_iter()
         .map(|ev| OastCallback {
             id: Uuid::new_v4(),
@@ -1379,10 +1397,7 @@ async fn poll_boast(base_url: &str, client: &reqwest::Client) -> OastPoll {
             listing: Some(String::new()),
         })
         .collect();
-    count_equal_entries(&mut callbacks);
-    callbacks.truncate(MAX_OAST_POLL_CALLBACKS);
-    callbacks.retain(callback_fields_within_oast_limits);
-    callbacks.into()
+    listed_poll(callbacks)
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1462,7 +1477,7 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> OastPoll 
     let body = match read_limited_oast_poll_body(response, "custom", MAX_OAST_POLL_BODY_BYTES).await
     {
         Ok(body) => body,
-        Err(reason) => return OastPoll::failed(reason),
+        Err(poll) => return poll,
     };
 
     let raw_callbacks: Vec<RawCallback> = match serde_json::from_slice::<PollResponse>(&body) {
@@ -1474,15 +1489,7 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> OastPoll 
         }
     };
 
-    if raw_callbacks.len() > MAX_OAST_POLL_CALLBACKS {
-        debug!(
-            received = raw_callbacks.len(),
-            max = MAX_OAST_POLL_CALLBACKS,
-            "custom OAST poll response truncated to callback limit"
-        );
-    }
-
-    let mut callbacks: Vec<_> = raw_callbacks
+    let callbacks = raw_callbacks
         .into_iter()
         .map(|raw| {
             let given = [raw.id, raw.received_at, raw.timestamp, raw.time];
@@ -1505,10 +1512,7 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> OastPoll 
             }
         })
         .collect();
-    count_equal_entries(&mut callbacks);
-    callbacks.truncate(MAX_OAST_POLL_CALLBACKS);
-    callbacks.retain(callback_fields_within_oast_limits);
-    callbacks.into()
+    listed_poll(callbacks)
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -1649,6 +1653,7 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
     let mut prev_token: Option<String> = None;
     let mut prev_store: Option<Arc<OastStore>> = None;
     let mut unregistered_session: Option<Uuid> = None;
+    let mut lost_session: Option<Uuid> = None;
 
     loop {
         let session = state.session().await;
@@ -1885,7 +1890,14 @@ pub async fn run_oast_poller_for_state(state: Arc<AppState>) {
             log_unregistered(&session, "so Sniper makes a new one").await;
         }
         unregistered_session = poll.unregistered.then(|| session.id());
-        if let Some(lost) = poll.lost {
+        // A list stays too long at each poll until one answer fits. Interactsh
+        // does not send again what was lost.
+        let told =
+            config.provider != OastProvider::Interactsh && lost_session == Some(session.id());
+        if poll.lost.is_some() || poll.failed.is_none() {
+            lost_session = poll.lost.is_some().then(|| session.id());
+        }
+        if let Some(lost) = poll.lost.filter(|_| !told) {
             log_oast_warning(&session, "OAST callbacks lost", lost).await;
         }
 
@@ -2748,18 +2760,22 @@ mod tests {
         assert!(callbacks.is_empty());
     }
 
-    /// Files what a Custom server that answers with `list` gives, as the poller
-    /// does.
-    async fn poll_custom_into(store: &OastStore, list: serde_json::Value) {
-        let body = list.to_string();
-        let (server_url, server) = serve_interactsh(move |_| ("200 OK", body.clone())).await;
-        let config = OastConfig {
+    fn custom_config(server_url: String) -> OastConfig {
+        OastConfig {
             enabled: true,
             server_url,
             token: String::new(),
             polling_interval_secs: 1,
             provider: OastProvider::Custom,
-        };
+        }
+    }
+
+    /// Files what a Custom server that answers with `list` gives, as the poller
+    /// does.
+    async fn poll_custom_into(store: &OastStore, list: serde_json::Value) {
+        let body = list.to_string();
+        let (url, server) = serve_interactsh(move |_| ("200 OK", body.clone())).await;
+        let config = custom_config(url);
         let generation = store.clear_generation();
         let poll = poll_custom(&config, &reqwest::Client::new()).await;
         server.abort();
@@ -2885,7 +2901,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn custom_poll_rejects_oversized_callback_fields() {
+    async fn custom_poll_cuts_long_raw_data_and_says_so_in_it() {
         let raw_data = "x".repeat(MAX_OAST_CALLBACK_FIELD_BYTES + 1);
         let body = serde_json::json!([{
             "protocol": "http",
@@ -2900,19 +2916,88 @@ mod tests {
             body
         ))
         .await;
-        let config = OastConfig {
-            enabled: true,
-            server_url: base,
-            token: String::new(),
-            polling_interval_secs: 1,
-            provider: OastProvider::Custom,
-        };
+        let config = custom_config(base);
 
         let callbacks = poll_custom(&config, &reqwest::Client::new())
             .await
             .callbacks;
 
-        assert!(callbacks.is_empty());
+        assert_eq!(callbacks.len(), 1);
+        assert!(callbacks[0].raw_data.len() <= MAX_OAST_CALLBACK_FIELD_BYTES);
+        assert!(callbacks[0]
+            .raw_data
+            .ends_with("x\n[Cut. 65537 bytes in all]"));
+    }
+
+    // Such a list only grows, and each callback after the limit was left out
+    // without a word.
+    #[tokio::test]
+    async fn a_list_over_the_limit_keeps_the_newest_and_says_so() {
+        let total = MAX_OAST_POLL_CALLBACKS + 2;
+        for timed in [false, true] {
+            let mut entries: Vec<_> = (0..total)
+                .map(|number| {
+                    let at = DateTime::from_timestamp(number as i64, 0).unwrap();
+                    let time = timed.then(|| at.to_rfc3339());
+                    listed(
+                        serde_json::json!({ "correlation_id": number.to_string(), "time": time }),
+                    )
+                })
+                .collect();
+            // Newest first, which only the times tell.
+            if timed {
+                entries.reverse();
+            }
+            let body = serde_json::json!(entries).to_string();
+            let (url, server) = serve_interactsh(move |_| ("200 OK", body.clone())).await;
+            let config = custom_config(url);
+
+            let poll = poll_custom(&config, &reqwest::Client::new()).await;
+            server.abort();
+
+            assert!(poll.lost.unwrap().contains("4098 callbacks"));
+            assert_eq!(poll.failed, None);
+            let ids: Vec<_> = poll
+                .callbacks
+                .iter()
+                .map(|row| &row.correlation_id)
+                .collect();
+            assert_eq!(ids.len(), MAX_OAST_POLL_CALLBACKS);
+            assert_eq!(
+                (ids[0].as_str(), ids[ids.len() - 1].as_str()),
+                ("2", "4097")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_limit_is_told_once_until_one_fits() {
+        let too_long = ("200 OK", " ".repeat(MAX_OAST_POLL_BODY_BYTES + 1));
+        let answer = Arc::new(std::sync::Mutex::new(too_long.clone()));
+        let (state, polls, tasks) = polled_by_state(OastProvider::Custom, answer.clone()).await;
+        let session = state.session().await;
+
+        wait_for_polls(&polls, 2).await;
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 1, "one line, not one a poll: {events:?}");
+        assert!(events[0].contains("OAST callbacks lost"), "{events:?}");
+        assert!(events[0].contains("over 1 MB"), "{events:?}");
+        assert!(session.oast.last_failure().await.is_some());
+
+        *answer.lock().unwrap() = ("200 OK", "[]".to_string());
+        wait_for_polls(&polls, 1).await;
+        assert_eq!(session.oast.last_failure().await, None);
+        *answer.lock().unwrap() = too_long;
+        wait_for_polls(&polls, 2).await;
+        let events = oast_events(&session).await;
+        assert_eq!(events.len(), 3, "{events:?}");
+        assert!(events[0].contains("OAST callbacks lost"), "{events:?}");
+        assert!(events[1].contains("works again"), "{events:?}");
+
+        for task in tasks {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
     }
 
     #[tokio::test]
