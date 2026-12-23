@@ -78,6 +78,23 @@ struct EntityIdArgs {
     id: Uuid,
 }
 
+#[derive(Args, Debug, Clone, Serialize)]
+struct SessionSwitchArgs {
+    #[arg(long)]
+    id: Uuid,
+    /// Cut what still runs in the session the proxy records into now, such as
+    /// an open WebSocket. Without it the switch is refused while that runs.
+    #[arg(long)]
+    force: bool,
+}
+
+impl SessionSwitchArgs {
+    fn path(&self) -> String {
+        let force = if self.force { "?force=true" } else { "" };
+        format!("/api/sessions/{}/activate{force}", self.id)
+    }
+}
+
 #[derive(Debug, Clone, Args, Serialize)]
 struct ServiceMapEvidenceIdArgs {
     /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
@@ -2116,7 +2133,8 @@ enum SessionCommand {
     List,
     /// Create and activate a new Sniper session; `--no-activate` only creates it.
     Create(CreateSessionArgs),
-    Switch(EntityIdArgs),
+    /// Record what the proxy listener receives into another session.
+    Switch(SessionSwitchArgs),
     Delete(EntityIdArgs),
     Rename(IdNameArgs),
     Reveal(EntityIdArgs),
@@ -2433,6 +2451,9 @@ struct HistorySearchArgs {
     /// Filter by response MIME type (substring match), e.g. "json"
     #[arg(long)]
     mime: Option<String>,
+    /// Search only records older than this capture sequence.
+    #[arg(long)]
+    before_sequence: Option<u64>,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -3338,10 +3359,23 @@ struct WebSocketGetArgs {
     id: Uuid,
     #[arg(long)]
     session_id: Option<Uuid>,
+    /// How many frames, counted back from the newest; 1000 unless given, and at most.
     #[arg(long)]
     frame_limit: Option<usize>,
+    /// Only frames older than this index: the `older_before_index` of the
+    /// answer before.
     #[arg(long)]
     before_index: Option<usize>,
+}
+
+/// The answer has no word on what it leaves out, and a message that is not in
+/// it reads as one that was never sent.
+fn with_older_frames(record: &WebSocketSessionRecord) -> Value {
+    let mut value = json_preview(record);
+    if let Some(first) = record.frames.first().filter(|frame| frame.index > 0) {
+        value["older_before_index"] = json!(first.index);
+    }
+    value
 }
 
 #[derive(Subcommand, Debug)]
@@ -4623,7 +4657,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("templates.get", "templates get --id <id>", "Read one template: metadata, description, references, why Sniper can or cannot run it, and its YAML text.", Read, false, &["id"], vec![json!({"id":"tech-detect"})]);
         ("templates.passive.set_enabled", "templates passive set-enabled --enabled <true|false>", "Turn passive templates on or off, by ids, by a filter, or all passive-capable ones. Enabled passive templates judge captured responses whose host is in a non-empty Scope include list while Passive Scan is on; they never send requests. Findings appear under category nuclei; Rescan applies a change to stored history.", Write, true, &["enabled"], vec![json!({"ids":["tech-detect"],"enabled":true}), json!({"tag":"waf","enabled":false})]);
         ("templates.scan.preview", "templates scan preview --target <url>", "Count what a manual scan would send: the templates selected by ids or a filter that can run actively, the requests they make before any redirect, the templates left out by risk, and the out-of-band templates left out because the session has no Interactsh server (oast_unavailable). Checks every target is an http(s) origin and not Sniper itself; Scope does not limit a manual scan. Sends nothing.", Read, false, &["targets"], vec![json!({"targets":["https://app.example.com"],"severity":"high,critical"}), json!({"targets":["https://app.example.com"],"ids":["git-config"]})]);
-        ("templates.scan.start", "templates scan start --target <url>", "Send each selected template's requests to each target, paced and bounded, and keep in HTTP history only the exchanges a template matched; their findings appear under category nuclei as nuclei:<template-id>. Redirects are followed only to one of the targets; Scope does not limit a manual scan. Templates with risk tags or PUT, DELETE or PATCH are left out unless allowed; dos never runs. Out-of-band templates ({{interactsh-url}}) are sent only where the session has an Interactsh server (capture oast) and match when the target calls back. Returns once the scan starts; read it with templates scan get.", Write, true, &["targets"], vec![json!({"targets":["https://app.example.com"],"severity":"high,critical","rate":5})]);
+        ("templates.scan.start", "templates scan start --target <url>", "Send each selected template's requests to each target, paced and bounded. HTTP history keeps every exchange, or with history matched only those a template matched; their findings appear under category nuclei as nuclei:<template-id>. Redirects are followed only to one of the targets; Scope does not limit a manual scan. Templates with risk tags or PUT, DELETE or PATCH are left out unless allowed; dos never runs. Out-of-band templates ({{interactsh-url}}) are sent only where the session has an Interactsh server (capture oast) and match when the target calls back. Returns once the scan starts; read it with templates scan get.", Write, true, &["targets"], vec![json!({"targets":["https://app.example.com"],"severity":"high,critical","rate":5})]);
         ("templates.scan.list", "templates scan list", "List the session's scans, manual and auto, newest first: status, targets, counts of planned, sent, failed, blocked and matched requests, warnings. Results and the request log are left out; templates scan get has them.", Read, false, &[], vec![json!({})]);
         ("templates.scan.get", "templates scan get --id <uuid>", "Read one scan with its results (each naming the matched history record) and its latest 200 requests with status, time and errors.", Read, false, &["id"], vec![json!({"id":"22222222-2222-2222-2222-222222222222"})]);
         ("templates.scan.stop", "templates scan stop --id <uuid>", "Stop the session's running scan. Requests in flight are dropped; matches already stored stay.", Write, true, &["id"], vec![json!({"id":"22222222-2222-2222-2222-222222222222"})]);
@@ -4668,7 +4702,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.intercept.drop", "capture intercept drop --id <uuid>", "Drop one held request.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.intercept.forward_all", "capture intercept forward-all", "Forward all held requests.", Write, true, &[], vec![json!({})]);
         ("capture.websocket.list", "capture web-socket list", "List captured WebSocket sessions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
-        ("capture.websocket.get", "capture web-socket get --id <uuid>", "Get one WebSocket session and frames.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.websocket.get", "capture web-socket get --id <uuid>", "Get one WebSocket session and its newest frames, 1000 at most. `older_before_index` is there when older ones exist: pass it as before_index to read on.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.auto_replace.list", "capture auto-replace list", "List match/replace rules.", Read, false, &[], vec![json!({})]);
         ("capture.auto_replace.set", "capture auto-replace set", "Replace match/replace rules.", Write, false, &[], vec![json!({"stdin":true})]);
         ("capture.response_intercept.list", "capture response-intercept list", "List held responses.", Read, false, &[], vec![json!({})]);
@@ -7028,6 +7062,13 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             }),
         );
     }
+    if operation == "session.switch" {
+        properties.insert("force".into(), json!({
+            "type":"boolean",
+            "default":false,
+            "description":"Cut what still runs in the session the proxy records into now, such as an open WebSocket. Without it the switch is refused while that runs."
+        }));
+    }
     if operation == "session.group.set" {
         properties.insert("name".into(), json!({
             "type":"string",
@@ -7213,8 +7254,8 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "mime",
             "selection_token",
         ],
-        "session.switch"
-        | "session.delete"
+        "session.switch" => &["id", "force"],
+        "session.delete"
         | "session.reveal"
         | "session.port.open"
         | "session.port.close"
@@ -7305,6 +7346,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "status_range",
             "since",
             "mime",
+            "before_sequence",
         ],
         "capture.http.replay" | "capture.http.fuzzer" => {
             &["id", "session_id", "scheme", "host", "port"]
@@ -7514,9 +7556,8 @@ fn command_input_preview(command: &Command) -> Value {
         Command::Session { command } => match command {
             SessionCommand::List => json!({}),
             SessionCommand::Create(args) => args.body(),
-            SessionCommand::Switch(args)
-            | SessionCommand::Delete(args)
-            | SessionCommand::Reveal(args) => json_preview(args),
+            SessionCommand::Switch(args) => json_preview(args),
+            SessionCommand::Delete(args) | SessionCommand::Reveal(args) => json_preview(args),
             SessionCommand::Rename(args) => json_preview(args),
             SessionCommand::Port { command } => match command {
                 SessionPortCommand::Open(args) | SessionPortCommand::Close(args) => {
@@ -7802,11 +7843,7 @@ fn command_api_preview(command: &Command) -> Result<Value> {
         Command::Session { command } => match command {
             SessionCommand::List => api_preview("GET", "/api/sessions", None),
             SessionCommand::Create(args) => api_preview("POST", "/api/sessions", Some(args.body())),
-            SessionCommand::Switch(args) => api_preview(
-                "POST",
-                format!("/api/sessions/{}/activate", args.id),
-                Some(json!({})),
-            ),
+            SessionCommand::Switch(args) => api_preview("POST", args.path(), Some(json!({}))),
             SessionCommand::Delete(args) => {
                 api_preview("DELETE", format!("/api/sessions/{}", args.id), None)
             }
@@ -8796,7 +8833,10 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }),
         },
         "session.switch" => Command::Session {
-            command: SessionCommand::Switch(call_entity_id(operation, input)?),
+            command: SessionCommand::Switch(SessionSwitchArgs {
+                id: call_required(operation, input, "id")?,
+                force: call_bool(operation, input, "force")?,
+            }),
         },
         "session.delete" => Command::Session {
             command: SessionCommand::Delete(call_entity_id(operation, input)?),
@@ -8983,6 +9023,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     status_range: call_optional(operation, input, "status_range")?,
                     since: call_optional(operation, input, "since")?,
                     mime: call_optional(operation, input, "mime")?,
+                    before_sequence: call_optional(operation, input, "before_sequence")?,
                 }),
             },
         },
@@ -10642,6 +10683,33 @@ fn validate_command_preflight(command: &Command) -> Result<()> {
         check_scope_patterns("--pattern", &args.patterns)?;
         check_scope_patterns("--exclude", &args.excludes)?;
     }
+    // The Fuzzer keeps its payloads as lines of one text.
+    if let Command::Fuzzer {
+        command: FuzzerCommand::SetPayloads(args),
+    } = command
+    {
+        if let Some(payload) = args
+            .payloads
+            .iter()
+            .find(|payload| payload.contains('\n') || payload.ends_with('\r'))
+        {
+            bail!("invalid payload {payload:?}: a line break would make it several payloads; write it as the target reads it, such as %0d%0a");
+        }
+    }
+    if let Command::Websocket {
+        command: WebSocketCommand::Get(args),
+    }
+    | Command::Capture {
+        command:
+            CaptureCommand::WebSocket {
+                command: WebSocketCommand::Get(args),
+            },
+    } = command
+    {
+        if args.frame_limit > Some(MAX_WEBSOCKET_DETAIL_FRAME_LIMIT) {
+            bail!("invalid frame_limit: {MAX_WEBSOCKET_DETAIL_FRAME_LIMIT} at most; go on with before_index");
+        }
+    }
     match command {
         Command::Capture {
             command:
@@ -11393,9 +11461,7 @@ async fn handle_session(mut api: ApiClient, command: SessionCommand) -> Result<(
             print_json(&session)
         }
         SessionCommand::Switch(args) => {
-            let session: SessionSummary = api
-                .post_json(&format!("/api/sessions/{}/activate", args.id), &json!({}))
-                .await?;
+            let session: SessionSummary = api.post_json(&args.path(), &json!({})).await?;
             validate_session_metadata_response_id(&session, args.id)?;
             print_json(&session)
         }
@@ -13570,9 +13636,7 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
             } else {
                 // The preflight read the flags; a file's or stdin's lines are
                 // known only now.
-                let lines = read_lines_input(args.patterns, args.file, args.stdin)?;
-                check_scope_patterns("scope pattern", &lines)?;
-                Some(lines)
+                Some(read_scope_patterns(args.patterns, args.file, args.stdin)?)
             };
             let excluded_scope_patterns = if args.clear_excludes {
                 Some(Vec::new())
@@ -13918,8 +13982,6 @@ struct SavedReplayTabMetadata {
     id: String,
     #[serde(rename = "type", default)]
     tab_type: String,
-    #[serde(default)]
-    pinned: bool,
 }
 
 struct SavedReplayTabSnapshot {
@@ -14077,25 +14139,23 @@ fn checked_saved_replay_snapshot(
     })
 }
 
-fn saved_replay_expected_active(
+/// Whether the answer's active tab can be right. Only closing the active tab
+/// moves it, and which tab follows is Sniper's to say: a copy of its rule here
+/// called a close that was done a failure when the rule changed.
+fn saved_replay_active_fits(
     snapshot: &SavedReplayTabSnapshot,
     tab_id: &str,
-    duplicate: bool,
-) -> Option<String> {
-    if !duplicate && snapshot.tabs.len() == 1 {
-        return None;
+    closed: bool,
+    active: &Value,
+) -> bool {
+    if closed && snapshot.tabs.len() == 1 {
+        return active.is_null();
     }
-    if duplicate || snapshot.active_tab_id.as_deref() != Some(tab_id) {
-        return snapshot.active_tab_id.clone();
+    if !closed || snapshot.active_tab_id.as_deref() != Some(tab_id) {
+        return *active == json!(snapshot.active_tab_id);
     }
-    let mut visual: Vec<_> = snapshot.tabs.iter().collect();
-    visual.sort_by_key(|tab| !tab.pinned);
-    let index = visual.iter().position(|tab| tab.id == tab_id)?;
-    index
-        .checked_sub(1)
-        .and_then(|previous| visual.get(previous))
-        .or_else(|| visual.get(index + 1))
-        .map(|tab| tab.id.clone())
+    let mut tabs = snapshot.tabs.iter();
+    tabs.any(|tab| tab.id != tab_id && Some(tab.id.as_str()) == active.as_str())
 }
 
 fn checked_saved_replay_ack(
@@ -14144,12 +14204,12 @@ fn checked_saved_replay_ack(
         != Some(session_id)
         || value["revision"].as_u64() != snapshot.revision.checked_add(1)
         || value[target_key].as_str() != Some(tab_id)
-        || value["active_tab_id"]
-            != json!(saved_replay_expected_active(
-                snapshot,
-                tab_id,
-                !matches!(action, SavedReplayTabAction::Close)
-            ))
+        || !saved_replay_active_fits(
+            snapshot,
+            tab_id,
+            matches!(action, SavedReplayTabAction::Close),
+            &value["active_tab_id"],
+        )
     {
         return Err(invalid());
     }
@@ -14859,7 +14919,7 @@ async fn handle_websocket(api: ApiClient, command: WebSocketCommand) -> Result<(
                     args.before_index,
                 ))
                 .await?;
-            print_json(&websocket)
+            print_json(&with_older_frames(&websocket))
         }
     }
 }
@@ -17018,6 +17078,10 @@ fn history_search_path(session_id: Option<Uuid>, args: &HistorySearchArgs) -> St
     push("status_range", args.status_range.clone());
     push("since", args.since.clone());
     push("mime", args.mime.clone());
+    push(
+        "before_sequence",
+        args.before_sequence.map(|value| value.to_string()),
+    );
     format!("/api/transactions-search?{}", encode_query(params))
 }
 
@@ -17632,6 +17696,21 @@ fn read_lines_input(
         .filter(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .collect())
+}
+
+fn read_scope_patterns(
+    patterns: Vec<String>,
+    file: Option<PathBuf>,
+    stdin: bool,
+) -> Result<Vec<String>> {
+    let lines = read_lines_input(patterns, file, stdin)?;
+    // Nothing in it is more often a command that failed than a wish for no
+    // Scope, and no Scope lets every host through.
+    if lines.is_empty() {
+        bail!("invalid scope patterns: the input has none; use --clear to empty the Scope");
+    }
+    check_scope_patterns("scope pattern", &lines)?;
+    Ok(lines)
 }
 
 fn read_text_input(file: Option<PathBuf>, stdin: bool) -> Result<String> {
@@ -19693,7 +19772,11 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
         return CliErrorPayload {
             code: "HTTP_STATUS_ERROR",
             message: write.to_string(),
-            hint: Some("Inspect session list and current state before deliberately issuing another write; never automatically retry."),
+            hint: Some(if (operation, status) == ("session.switch", 409) {
+                "Work may still run in the session the proxy records into, such as an open WebSocket, or the session has its own port open. Close that, or cut the work with --force."
+            } else {
+                "Inspect session list and current state before deliberately issuing another write; never automatically retry."
+            }),
             retryable: false,
             details: json!({"status":status,"idempotent":false,"outcome":"unknown"}),
             exit_code: if status < 500 { 5 } else { 6 },
@@ -25438,9 +25521,11 @@ mod tests {
                         "status":status.as_u16(),"idempotent":false,"outcome":"unknown"
                     })
                 );
-                assert_eq!(payload.hint, Some(
-                    "Inspect session list and current state before deliberately issuing another write; never automatically retry."
-                ));
+                if (operation, status.as_u16()) != ("session.switch", 409) {
+                    assert_eq!(payload.hint, Some(
+                        "Inspect session list and current state before deliberately issuing another write; never automatically retry."
+                    ));
+                }
             }
         }
     }
@@ -27612,6 +27697,107 @@ mod tests {
         }
         command_from_operation_input("scope.set", &json!({"clear": true, "clear_excludes": true}))
             .unwrap();
+    }
+
+    // `make-list | sniper-cli scope set-scope --stdin` with a make-list that
+    // failed left the session with no Scope, and the block on other hosts off.
+    #[test]
+    fn scope_input_with_nothing_in_it_does_not_clear_the_scope() {
+        let file = std::env::temp_dir().join(format!("sniper-scope-{}", Uuid::new_v4()));
+        for (text, fits) in [("", false), (" \n\n", false), ("*.example.com\n", true)] {
+            std::fs::write(&file, text).unwrap();
+            let read = super::read_scope_patterns(Vec::new(), Some(file.clone()), false);
+            assert_eq!(read.is_ok(), fits, "{text:?}");
+            if let Err(error) = read {
+                assert!(error.to_string().contains("--clear"), "{error}");
+            }
+        }
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    // The Fuzzer keeps its payloads as lines of one text: "a\r\nX-Test: 1"
+    // went out as two payloads, and the one asked for never did.
+    #[test]
+    fn a_payload_with_a_line_break_is_refused() {
+        for (payload, fits) in [("a\r\nX-Test: 1", false), ("a\r", false), ("a\rb", true)] {
+            let input = json!({ "payloads": ["one", payload] });
+            let command = command_from_operation_input("fuzzer.set_payloads", &input).unwrap();
+            let checked = validate_command_preflight(&command);
+            assert_eq!(checked.is_ok(), fits, "{payload:?}");
+            if let Err(error) = checked {
+                let error = cli_error_payload("fuzzer.set_payloads", &error);
+                assert_eq!(error.code, "INVALID_INPUT", "{}", error.message);
+            }
+        }
+    }
+
+    // `--frame-limit 5000` gave 1,000 frames, and nothing said there were more.
+    #[test]
+    fn a_socket_says_when_it_has_older_frames() {
+        let id = Uuid::new_v4();
+        for (limit, fits) in [(1_000, true), (5_000, false)] {
+            let input = json!({ "id": id, "frame_limit": limit });
+            let command = command_from_operation_input("capture.websocket.get", &input).unwrap();
+            assert_eq!(
+                validate_command_preflight(&command).is_ok(),
+                fits,
+                "{limit}"
+            );
+        }
+        let frame = |index: usize| {
+            json!({
+                "index": index, "captured_at": Utc::now(), "direction": "client_to_server",
+                "kind": "text",
+            })
+        };
+        let record = |frames: Vec<Value>| -> super::WebSocketSessionRecord {
+            serde_json::from_value(json!({
+                "id": id, "started_at": Utc::now(), "closed_at": null, "duration_ms": null,
+                "scheme": "wss", "host": "example.com", "path": "/", "status": 101,
+                "request": { "headers": [], "body_preview": "", "body_encoding": "utf8",
+                    "body_size": 0, "preview_truncated": false },
+                "response": null, "frames": frames,
+            }))
+            .unwrap()
+        };
+        let newest = super::with_older_frames(&record(vec![frame(3_000), frame(3_001)]));
+        assert_eq!(newest["older_before_index"], 3_000);
+        let all = super::with_older_frames(&record(vec![frame(0), frame(1)]));
+        assert!(all.get("older_before_index").is_none(), "{all}");
+    }
+
+    // Five guides named an option the command did not have.
+    #[test]
+    fn a_session_switch_can_cut_what_still_runs() {
+        let id = Uuid::new_v4();
+        let parsed = Cli::try_parse_from([
+            "sniper-cli",
+            "session",
+            "switch",
+            "--id",
+            &id.to_string(),
+            "--force",
+        ])
+        .unwrap();
+        let called =
+            command_from_operation_input("session.switch", &json!({ "id": id, "force": true }))
+                .unwrap();
+        for command in [parsed.command, called] {
+            let Command::Session {
+                command: super::SessionCommand::Switch(args),
+            } = command
+            else {
+                panic!("a switch");
+            };
+            assert_eq!(
+                args.path(),
+                format!("/api/sessions/{id}/activate?force=true")
+            );
+        }
+        let status = reqwest::StatusCode::CONFLICT;
+        let error = anyhow::Error::new(super::SessionMetadataHttpStatusError { status });
+        let hint = cli_error_payload("session.switch", &error).hint.unwrap();
+        assert!(hint.contains("--force"), "{hint}");
     }
 
     // `scope get-scope` printed the two lists and not the session they are

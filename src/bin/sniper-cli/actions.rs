@@ -777,11 +777,16 @@ impl Tools {
             record.planned.max(total)
         );
         for result in shown {
-            let number = result.transaction_id.and_then(|id| numbers.get(&id));
+            // Its number is known only among the newest requests; request_read
+            // takes the id as well.
+            let request = result.transaction_id.map(|id| match numbers.get(&id) {
+                Some(number) => format!("#{number}"),
+                None => format!("id {id}"),
+            });
             let status = result.status.map(|status| status.to_string());
             text += &format!(
                 "{} {} → {} {} B {} ms{}{}\n",
-                number.map_or("-".to_string(), |number| format!("#{number}")),
+                request.as_deref().unwrap_or("-"),
                 match result.position {
                     Some(at) => format!("position {}: {}", at + 1, cut(&result.payload, 200)),
                     None => cut(&result.payload, 200),

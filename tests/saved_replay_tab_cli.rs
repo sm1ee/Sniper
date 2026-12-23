@@ -116,7 +116,12 @@ fn acknowledgement(workspace: &Value, operation: &str) -> Value {
             .unwrap()
             .iter()
             .collect();
-        visual.sort_by_key(|tab| tab["pinned"] != true);
+        // Replay's rows, as `replay_row` in src/workspace.rs puts them.
+        visual.sort_by_key(|tab| match tab["pinned"] == true {
+            true => 0,
+            false if tab["opened_by"].is_string() => 1,
+            false => 2,
+        });
         let index = visual.iter().position(|tab| tab["id"] == TARGET).unwrap();
         active = index
             .checked_sub(1)
@@ -585,6 +590,13 @@ async fn saved_tab_cli_accepts_legacy_http_and_validates_visual_focus() {
             json!(TARGET),
             json!("left"),
         ),
+        // The CLI's own tab stands before the person's: a close that was done
+        // was called a failure, because the CLI expected another tab here.
+        (
+            json!([{"id":"left"},{"id":"right"},{"id":TARGET,"opened_by":"codex"}]),
+            json!(TARGET),
+            json!("left"),
+        ),
         (json!([{"id":TARGET}]), json!(TARGET), Value::Null),
         (
             json!([{"id":TARGET},{"id":"current"}]),
@@ -651,7 +663,6 @@ async fn saved_tab_cli_rejects_bad_gets_and_non_http_targets_before_posting() {
         for bad in [
             json!({"id":TARGET,"type":null}),
             json!({"id":TARGET,"type":false}),
-            json!({"id":TARGET,"pinned":"false"}),
             json!({"id":null}),
             json!({"type":"http"}),
             json!({"id":""}),

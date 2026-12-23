@@ -728,7 +728,11 @@ async fn of_a_session(
             "Apply",
             format!("The proxy records into “{name}”"),
         )
-        .detail("The proxy stops recording into the session it records into now.")
+        .detail(if body["force"] == true {
+            "The proxy stops recording into the session it records into now, and the connections still open there are cut."
+        } else {
+            "The proxy stops recording into the session it records into now."
+        })
         .risky(),
         ("POST", "group") => {
             let group = cut(text(body, "group"), 80);

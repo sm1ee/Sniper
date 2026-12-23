@@ -3665,6 +3665,11 @@ impl TransactionStore {
                 .iter()
                 .enumerate()
                 .filter(|(_, cached)| {
+                    filters
+                        .before_sequence
+                        .is_none_or(|before| cached.summary.sequence < before)
+                })
+                .filter(|(_, cached)| {
                     matches_filters_with_scope(
                         cached,
                         query.as_deref(),
@@ -10555,6 +10560,34 @@ pub(crate) mod tests {
             .await;
         assert_eq!(in_header.match_count, 1);
         assert_eq!(in_header.transactions[0].matches[0].side, "request-headers");
+    }
+
+    // The route took `before_sequence` and the search did not look at it, so a
+    // reader who went on with it got the same newest matches again.
+    #[tokio::test]
+    async fn a_body_search_goes_on_from_an_older_record() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        for _ in 0..3 {
+            store
+                .insert(record_with_bodies("orders.example", "", "needle here"))
+                .await;
+        }
+        let found = |before_sequence| {
+            let filters = ListFilters {
+                before_sequence,
+                ..Default::default()
+            };
+            let store = &store;
+            async move {
+                let request = search_request("needle");
+                let found = store.search_bodies(&filters, &request).await;
+                let rows = found.transactions.iter();
+                rows.map(|row| row.sequence).collect::<Vec<_>>()
+            }
+        };
+        let all = found(None).await;
+        assert_eq!(all.len(), 3);
+        assert_eq!(found(Some(all[2])).await, all[..2]);
     }
 
     // A budget that runs out must not look like an answer. An agent that reads

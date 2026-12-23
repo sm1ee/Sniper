@@ -990,11 +990,20 @@ async fn allow_act(
     body: &[u8],
 ) -> std::result::Result<Act, String> {
     let path = parts.uri.path();
-    let fields = match body {
+    let mut fields = match body {
         [] => serde_json::Value::Null,
         body => serde_json::from_slice(body).map_err(|error| error.to_string())?,
     };
     let query = parts.uri.query().unwrap_or_default();
+    // The one write whose query changes what it does, which its card must say.
+    // The route reads no body.
+    if path.ends_with("/activate") {
+        let forced = |(name, value): (std::borrow::Cow<str>, std::borrow::Cow<str>)| {
+            name == "force" && value != "false"
+        };
+        let force = url::form_urlencoded::parse(query.as_bytes()).any(forced);
+        fields = serde_json::json!({ "force": force });
+    }
     let mut named: Vec<_> = url::form_urlencoded::parse(query.as_bytes())
         .filter(|(name, _)| name == "session_id")
         .map(|(_, id)| id.into_owned())
@@ -12354,6 +12363,14 @@ mod tests {
             detail.contains("public scan of https://shop.example.com/a"),
             "{detail}"
         );
+
+        // A forced switch cuts connections, and only its query says so.
+        let switch = format!("/api/sessions/{}/activate", it.session);
+        for (path, cuts) in [(switch.clone(), false), (switch + "?force=true", true)] {
+            let empty = serde_json::json!({});
+            let (_, detail, ..) = it.asked("POST", &path, empty, super::Answer::Skip).await;
+            assert_eq!(detail.contains("are cut"), cuts, "{path}: {detail}");
+        }
     }
 
     #[tokio::test]

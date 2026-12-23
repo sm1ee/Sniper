@@ -458,6 +458,7 @@ impl Tools {
                 status_range,
                 mime: search.mime,
                 value,
+                before_sequence: search.before,
                 // Some seconds of reading, so that "no request has it" is
                 // about all of a long session.
                 byte_budget: Some(1 << 30),
@@ -1066,7 +1067,8 @@ fn matches_text(found: &Value, limit: usize) -> String {
         .map_or(&[][..], Vec::as_slice);
     let mut text = String::new();
     // They come in the order of capture, and the newest is worth the most.
-    for hit in hits.iter().rev().take(limit) {
+    let shown = || hits.iter().rev().take(limit);
+    for hit in shown() {
         text += &format!(
             "#{} {} {}{}\n",
             hit["sequence"],
@@ -1100,7 +1102,11 @@ fn matches_text(found: &Value, limit: usize) -> String {
     } else {
         return text;
     }
-    text + " Narrow it with `host`, `method` or `mime`.\n"
+    text += " Narrow it with `host`, `method` or `mime`";
+    if let Some(last) = shown().last() {
+        text += &format!(", or go on with `before`: {}", last["sequence"]);
+    }
+    text + ".\n"
 }
 
 fn finding_text(finding: &FindingSummary) -> String {
@@ -1339,6 +1345,20 @@ fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_search_that_shows_a_part_says_how_to_go_on() {
+        let hit = |sequence: u64| {
+            json!({ "sequence": sequence, "method": "GET", "host": "example.com", "path": "/",
+                "matches": [] })
+        };
+        let found = json!({ "complete": true, "transactions": [hit(3), hit(5), hit(9)] });
+        assert!(matches_text(&found, 2).ends_with("or go on with `before`: 5.\n"));
+        assert!(matches_text(&found, 3).ends_with("#3 GET example.com/\n"));
+        let none = json!({ "complete": false, "transactions": [],
+            "records_scanned": 1, "records_considered": 9 });
+        assert!(matches_text(&none, 3).ends_with("`method` or `mime`.\n"));
+    }
 
     #[test]
     fn a_hidden_value_has_one_number_and_a_part_of_it_none() {
