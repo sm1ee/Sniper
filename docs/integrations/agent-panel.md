@@ -144,8 +144,8 @@ it either, because a part of a cookie does not look like one.
 **The rest of a URL or a body is sent as it is**, personal data included. So is a
 token under a name that does not tell, when no header in the session has carried it,
 when it is shorter than 16 characters, or when it is written another way there, such
-as percent-encoded. A password that is one capitalized word, or has a space in it,
-reads as a label and is sent too.
+as percent-encoded. Outside a URL or a form, a password that is one capitalized
+word, several words, or not in Latin letters reads as a label and is sent too.
 
 Sniper keeps the conversation and the one before it in the session's folder,
 beside the traffic, and deletes them with the session. What the agent may do is not kept: after a restart it

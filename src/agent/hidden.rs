@@ -169,20 +169,25 @@ fn shortest(name: &str, in_url: bool, after_cut: bool) -> Option<usize> {
     }
 }
 
+fn is_word(word: &str) -> bool {
+    !word.is_empty() && word.len() < SHORTEST && word.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// Whether a text is a place to fill in, or a mask.
+fn is_to_fill_in(value: &str) -> bool {
+    let wrapped = |open: char, close: char| value.starts_with(open) && value.ends_with(close);
+    ["{{", "${", "(["].iter().any(|part| value.contains(part))
+        || [('<', '>'), ('%', '%'), ('{', '}'), ('[', ']')]
+            .iter()
+            .any(|(open, close)| wrapped(*open, *close))
+        || value.strip_prefix(['$', ':']).is_some_and(is_word)
+        || value.chars().all(|mark| "*•.-_xX".contains(mark))
+}
+
 /// Whether a text under such a name is no value of it: a label, the name of a
 /// field, or a place to fill in. A `password` can be one word.
 pub fn says_nothing(value: &str, password: bool) -> bool {
     let value = value.trim();
-    let wrapped = |open: char, close: char| value.starts_with(open) && value.ends_with(close);
-    let word = |word: &str| {
-        !word.is_empty() && word.len() < SHORTEST && word.bytes().all(|b| b.is_ascii_alphabetic())
-    };
-    let to_fill = ["{{", "${", "(["].iter().any(|part| value.contains(part))
-        || [('<', '>'), ('%', '%'), ('{', '}'), ('[', ']')]
-            .iter()
-            .any(|(open, close)| wrapped(*open, *close))
-        || value.strip_prefix(['$', ':']).is_some_and(word)
-        || value.chars().all(|mark| "*•.-_xX".contains(mark));
     let label = value.contains(char::is_whitespace) && !value.starts_with("-----BEGIN")
         || value
             .chars()
@@ -191,11 +196,11 @@ pub fn says_nothing(value: &str, password: bool) -> bool {
     let words = value.contains(['_', '-', '.', '/', '+'])
         && value
             .split(['_', '-', '.', '/', '+'])
-            .all(|part| part.is_empty() || word(part));
-    if to_fill || label || words || value.contains("://") {
+            .all(|part| part.is_empty() || is_word(part));
+    if is_to_fill_in(value) || label || words || value.contains("://") {
         return true;
     }
-    if !word(value) {
+    if !is_word(value) {
         return false;
     }
     let lower = value.to_ascii_lowercase();
@@ -310,7 +315,15 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             true => shortest.min(SHORTEST_PART),
             false => shortest,
         };
-        if meant.len() >= shortest && counts && !says_nothing(&meant, shortest < SHORTEST_PART) {
+        let password = shortest < SHORTEST_PART;
+        // A form has what somebody typed, and no label. A script's `;a.b=c` and
+        // `a = b` are none.
+        let typed = in_url && spaced.is_empty() && !before.ends_with(';');
+        let nothing = match password && typed {
+            true => is_to_fill_in(&meant),
+            false => says_nothing(&meant, password),
+        };
+        if meant.len() >= shortest && counts && !nothing {
             found.push(value);
         }
     }
@@ -320,7 +333,7 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         let end = [rest.find(['\r', '\n', CUT]), rest.find("\\r\\n")];
         let end = end.into_iter().flatten().min().unwrap_or(rest.len());
         if shortest(&part[1], true, false).is_some_and(|shortest| end >= shortest)
-            && !says_nothing(&rest[..end], true)
+            && !is_to_fill_in(&rest[..end])
         {
             found.push(from..from + end);
         }
@@ -443,6 +456,23 @@ mod tests {
         ] {
             assert_eq!(told(text).join("|"), value, "{text}");
         }
+        // Nobody sends a label: in a form and in a URL a word is what was typed.
+        for value in [
+            "Sunshine",
+            "correct-horse-battery",
+            "%EB%B9%84%EB%B0%80",
+            "my+pass+word",
+        ] {
+            for text in [
+                format!("username=alice&password={value}&remember=1"),
+                format!("/login?password={value}"),
+            ] {
+                assert_eq!(told(&text), [value], "{text}");
+            }
+        }
+        let part =
+            "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nmy pass word\r\n";
+        assert_eq!(told(part), ["my pass word"]);
         // As far as a cut left it.
         let cut = format!("/cb?access_token={}…", &HEX[..12]);
         assert_eq!(told(&cut), [&HEX[..12]]);
