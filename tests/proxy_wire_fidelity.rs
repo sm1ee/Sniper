@@ -776,6 +776,83 @@ async fn a_held_request_whose_client_leaves_keeps_its_row() {
     }
 }
 
+// History, Replay and a replace rule read a compressed body. Intercept showed
+// its raw bytes, so it could be neither read nor edited there.
+#[tokio::test]
+async fn a_held_compressed_request_is_read_decoded_and_forwarded_as_it_came() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-held-gzip").await;
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let plain = r#"{"user":"alice","role":"user"}"#;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, plain.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    for (path, edit) in [("/as-it-came", false), ("/edited", true)] {
+        let (host, length) = (origin.addr, compressed.len());
+        let mut request = format!(
+            "POST http://{host}{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        request.extend(&compressed);
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(proxy).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            let _ = stream.read_to_end(&mut Vec::new()).await;
+        });
+        for _ in 0..500 {
+            if session.intercepts.held().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = session.intercepts.list().await[0].id;
+        let mut held = session.intercepts.get(id).await.unwrap().request;
+        assert_eq!(held.body, plain);
+        let shown = |name: &str| {
+            let mut headers = held.headers.iter();
+            headers
+                .find(|header| header.name.eq_ignore_ascii_case(name))
+                .map(|header| header.value.clone())
+        };
+        assert_eq!(shown("content-encoding"), None);
+        assert_eq!(shown("content-length"), Some(plain.len().to_string()));
+        if edit {
+            held.body = plain.replace(r#""role":"user""#, r#""role":"boss""#);
+        }
+        session.intercepts.forward(id, held, edit).await.unwrap();
+        // Its answer is held too.
+        while !client.is_finished() {
+            session.response_intercepts.forward_all().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        origin.request(path).await;
+        let sent = origin.seen.lock().unwrap().last().unwrap().clone();
+        let text = String::from_utf8_lossy(&sent).to_ascii_lowercase();
+        assert_eq!(text.contains("content-encoding: gzip"), !edit, "{text}");
+        if edit {
+            assert!(
+                text.ends_with(r#"{"user":"alice","role":"boss"}"#),
+                "{text}"
+            );
+        } else {
+            assert!(sent.ends_with(&compressed), "{text}");
+        }
+        let record = record_for(&state, path).await;
+        assert_eq!(record.original_request.is_some(), edit);
+    }
+}
+
 /// An origin that takes a request and does not answer it. It says when it
 /// has one.
 async fn silent_origin() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {

@@ -64,10 +64,10 @@ use crate::{
     },
     match_replace::{self, MatchReplaceRule},
     model::{
-        BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, MessageRecord,
-        ObservedSocketPeer, ObservedSocketPeerRoute, OriginalRequest, RequestTargetOverride,
-        TransactionRecord, WebSocketFrameDirection, WebSocketFrameKind, WebSocketFrameRecord,
-        WebSocketSessionRecord,
+        decode_content_encoding, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
+        MessageRecord, ObservedSocketPeer, ObservedSocketPeerRoute, OriginalRequest,
+        RequestTargetOverride, TransactionRecord, WebSocketFrameDirection, WebSocketFrameKind,
+        WebSocketFrameRecord, WebSocketSessionRecord,
     },
     runtime_state::{self, RuntimeStateSnapshot},
     session::SessionContext,
@@ -5748,11 +5748,20 @@ async fn maybe_intercept_request(
             id,
             started_at: Utc::now(),
             peer_addr: peer_addr.to_string(),
-            request,
+            request: with_decoded_body(&request).unwrap_or_else(|| request.clone()),
             is_websocket,
         }),
     )
-    .await;
+    .await
+    .map(|resolution| match resolution {
+        // What the client sent, and not the copy that the editor had.
+        InterceptResolution::Forward { edited: false, .. } => InterceptResolution::Forward {
+            request,
+            edited: false,
+        },
+        InterceptResolution::Drop(_) => InterceptResolution::Drop(request),
+        edited => edited,
+    });
     // The wait came back, so its caller decides what is recorded.
     kept.request = None;
     if resolution.is_err() {
@@ -7935,19 +7944,7 @@ fn editable_request_from_parts(
         });
     }
 
-    let binary_mime = headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case("content-type")
-            && crate::model::is_binary_body_content_type(Some(&header.value))
-    });
-    let body_encoding = if !binary_mime && is_raw_request_body_utf8(request_bytes.as_ref()) {
-        BodyEncoding::Utf8
-    } else {
-        BodyEncoding::Base64
-    };
-    let body = match &body_encoding {
-        BodyEncoding::Utf8 => String::from_utf8_lossy(request_bytes.as_ref()).into_owned(),
-        BodyEncoding::Base64 => STANDARD.encode(request_bytes.as_ref()),
-    };
+    let (body, body_encoding) = editable_request_body(&headers, request_bytes);
 
     EditableRequest {
         scheme,
@@ -7959,6 +7956,37 @@ fn editable_request_from_parts(
         body_encoding,
         preview_truncated: false,
     }
+}
+
+fn editable_request_body(headers: &[HeaderRecord], bytes: &[u8]) -> (String, BodyEncoding) {
+    let binary_mime = headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("content-type")
+            && crate::model::is_binary_body_content_type(Some(&header.value))
+    });
+    if !binary_mime && is_raw_request_body_utf8(bytes) {
+        let text = String::from_utf8_lossy(bytes).into_owned();
+        (text, BodyEncoding::Utf8)
+    } else {
+        (STANDARD.encode(bytes), BodyEncoding::Base64)
+    }
+}
+
+/// A request with a compressed body as the editor shows it: decoded, as a held
+/// response is. An edit of it goes out like that, as after a replace rule.
+fn with_decoded_body(request: &EditableRequest) -> Option<EditableRequest> {
+    let headers = header_map_from_records(&request.headers);
+    let decoded = decode_content_encoding(&headers, &request.body_bytes())?;
+    let mut shown = request.clone();
+    shown
+        .headers
+        .retain(|header| !header.name.eq_ignore_ascii_case("content-encoding"));
+    for header in &mut shown.headers {
+        if header.name.eq_ignore_ascii_case("content-length") {
+            header.value = decoded.len().to_string();
+        }
+    }
+    (shown.body, shown.body_encoding) = editable_request_body(&shown.headers, &decoded);
+    Some(shown)
 }
 
 /// A held response, framed the way the editor shows it. As with held requests,
