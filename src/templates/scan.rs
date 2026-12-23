@@ -1238,21 +1238,19 @@ pub async fn set_auto_scan(
             "Limits: rate 1–50 requests a second, concurrency 1–8.",
         ));
     }
-    let hosts = request.hosts.map(|hosts| {
-        hosts
-            .into_iter()
-            .map(|host| host.trim().to_ascii_lowercase())
-            .filter(|host| !host.is_empty())
-            .collect::<Vec<_>>()
-    });
+    let hosts = request
+        .hosts
+        .map(|mut hosts| {
+            hosts.retain(|host| !host.trim().is_empty());
+            crate::runtime::scope_hosts(&hosts)
+        })
+        .transpose()
+        .map_err(|error| bad_request(error.to_string()))?;
     if hosts.as_ref().is_some_and(|hosts| {
-        hosts.len() > MAX_AUTO_HOSTS
-            || hosts.iter().any(|host| {
-                host.len() > 253 || host.contains('/') || host.chars().any(char::is_whitespace)
-            })
+        hosts.len() > MAX_AUTO_HOSTS || hosts.iter().any(|host| host.len() > 253)
     }) {
         return Err(bad_request(format!(
-            "Name at most {MAX_AUTO_HOSTS} hosts as Scope takes them: example.com, *.example.com, example.com:8443."
+            "Name at most {MAX_AUTO_HOSTS} hosts as Scope takes them: example.com, *.example.com."
         )));
     }
     if request.enabled && !request.acknowledged {
@@ -3533,9 +3531,14 @@ mod tests {
         let session = state.session().await;
         turn_auto(
             &state,
-            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50, "hosts": ["127.0.0.1"]}),
+            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50, "hosts": ["shop.example.com, 127.0.0.1:8443"]}),
         )
         .await;
+        // One entry can name several, as in a Scope list.
+        assert_eq!(
+            session.template_scans.snapshot.lock().unwrap().auto.hosts,
+            ["shop.example.com", "127.0.0.1"]
+        );
         observe(&state, &session, "http", &address.to_string()).await;
         let jobs = auto_settled(&session).await;
         assert_eq!(jobs.len(), 1);

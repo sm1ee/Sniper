@@ -322,7 +322,7 @@
     if (hosts.length > 50) throw new Error("List at most 50 hosts.");
     for (const host of hosts) {
       if (host.includes("/") || host.length > 253) {
-        throw new Error(`${host}: list a host as Scope takes it, such as *.example.com or example.com:8443.`);
+        throw new Error(`${host}: list a host as Scope takes it, such as *.example.com.`);
       }
     }
     const body = { session_id: sessionId, enabled: !!enabled, hosts, rate: boundedInteger(values.rate, 1, 50, "Requests a second") };
