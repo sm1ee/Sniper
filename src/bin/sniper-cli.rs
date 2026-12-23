@@ -2499,6 +2499,8 @@ struct HistoryAnnotateArgs {
 #[derive(Subcommand, Debug)]
 enum TargetCommand {
     GetScope(SessionIdArgs),
+    /// Replace the hosts in scope, those left out of it, or both. A list that is
+    /// given takes the place of the saved one; one that is not given stays.
     SetScope(TargetSetScopeArgs),
     /// Summarize retained captured metadata; never contacts an upstream service.
     ServiceMap(ServiceMapArgs),
@@ -3329,6 +3331,8 @@ enum WebSocketCommand {
 #[derive(Subcommand, Debug)]
 enum AutoReplaceCommand {
     List(SessionIdArgs),
+    /// Replace the whole list of rules. A saved rule that is not in the new list
+    /// is deleted.
     Set(AutoReplaceSetArgs),
 }
 
@@ -3601,6 +3605,8 @@ struct InterceptRuleSetEnabledArgs {
 enum SequenceCommand {
     List(SessionIdArgs),
     Get(SessionItemIdArgs),
+    /// Save a sequence. A saved one with the same id is replaced, with all its
+    /// steps.
     Create(SequenceCreateArgs),
     Run(SessionItemIdArgs),
     #[command(name = "run-get")]
@@ -4770,7 +4776,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.websocket.list", "capture web-socket list", "List captured WebSocket sessions.", Read, false, &[], vec![json!({"limit":20,"page":true})]);
         ("capture.websocket.get", "capture web-socket get --id <uuid>", "Get one WebSocket session and its newest frames, 1000 at most. `older_before_index` is there when older ones exist: pass it as before_index to read on.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.auto_replace.list", "capture auto-replace list", "List match/replace rules.", Read, false, &[], vec![json!({})]);
-        ("capture.auto_replace.set", "capture auto-replace set", "Replace match/replace rules.", Write, false, &[], vec![json!({"stdin":true})]);
+        ("capture.auto_replace.set", "capture auto-replace set", "Replace the whole list of match/replace rules. A saved rule that is not in the new list is deleted.", Write, false, &[], vec![json!({"stdin":true})]);
         ("capture.response_intercept.list", "capture response-intercept list", "List held responses.", Read, false, &[], vec![json!({})]);
         ("capture.response_intercept.wait", "capture response-intercept wait", "Poll for a held response, then return its full detail without forwarding it. Timeout zero performs one queue check; the polling budget excludes API discovery and detail retrieval.", Read, false, &[], vec![json!({"timeout":30,"poll_interval":200})]);
         ("capture.response_intercept.get", "capture response-intercept get --id <uuid>", "Get one held response.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
@@ -4784,7 +4790,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.intercept_rule.delete", "capture intercept-rule delete --id <uuid>", "Delete an intercept rule.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("sequence.list", "sequence list", "List saved sequences.", Read, false, &[], vec![json!({})]);
         ("sequence.get", "sequence get --id <uuid>", "Get one saved sequence.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
-        ("sequence.create", "sequence create", "Create a saved sequence. A {{variable}} goes in as its place needs it: percent-encoded in a URL or a form, escaped in a JSON string.", Write, false, &[], vec![json!({"file":"sequence.json"})]);
+        ("sequence.create", "sequence create", "Save a sequence. A saved one with the same id is replaced, with all its steps. A {{variable}} goes in as its place needs it: percent-encoded in a URL or a form, escaped in a JSON string.", Write, false, &[], vec![json!({"file":"sequence.json"})]);
         ("sequence.run", "sequence run --id <uuid>", "Run a saved sequence, sending HTTP requests.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("sequence.run_get", "sequence run-get --id <uuid>", "Get one sequence run result.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("sequence.delete", "sequence delete --id <uuid>", "Delete a saved sequence.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
