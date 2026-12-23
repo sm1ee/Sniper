@@ -1994,6 +1994,46 @@ http:
         assert_eq!(hits[0].0.info.id, "regex-ci-check");
     }
 
+    // The empty answers to a preflight and a HEAD request lack whatever a
+    // template for a page looks for.
+    #[test]
+    fn a_template_for_a_get_judges_no_other_answer() {
+        let missing = |id: &str, request: &str| {
+            Arc::new(compiled(&format!(
+                "id: {id}\ninfo: {{}}\nhttp:\n  - {request}\n    matchers:\n      - type: dsl\n        dsl: ['!contains(tolower(all_headers), \"x-frame-options\")']\n"
+            )))
+        };
+        let set = PassiveSet::new(vec![
+            missing("example-get", "path: ['{{BaseURL}}']"),
+            missing("example-global", "global-matchers: true"),
+        ]);
+        let found = |method: &str| {
+            let record = TransactionRecord::http(
+                chrono::Utc::now(),
+                method.into(),
+                "https".into(),
+                "example.com".into(),
+                "/app".into(),
+                Some(204),
+                1,
+                message(&[], ""),
+                Some(message(&[], "")),
+                Vec::new(),
+                None,
+                None,
+            );
+            crate::templates::passive_findings(&set, &record)
+                .into_iter()
+                .map(|finding| finding.rule_id)
+                .collect::<Vec<_>>()
+        };
+        let global = "nuclei-passive:example-global";
+        assert_eq!(found("GET"), ["nuclei-passive:example-get", global]);
+        for method in ["OPTIONS", "HEAD", "POST"] {
+            assert_eq!(found(method), [global], "{method}");
+        }
+    }
+
     #[test]
     fn dsl_tolower_and_case_insensitive_words_handle_unicode_lowercase_equivalents() {
         // Exhaustively verify against Rust's own Unicode tables that U+0130 ('İ')

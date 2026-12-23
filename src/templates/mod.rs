@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::model::{TrafficKind, TransactionRecord};
 use crate::scanner::{ScannerFinding, Severity};
 use engine::{CompiledTemplate, PassiveSet, ResponseView, TemplateMatch, UrlVars};
+use model::PassiveKind;
 
 /// Bumped whenever classification or compilation changes, so an index built
 /// by an older engine is rebuilt instead of trusted.
@@ -79,8 +80,14 @@ pub fn passive_findings(set: &PassiveSet, record: &TransactionRecord) -> Vec<Sca
     let Some(view) = ResponseView::from_record(record, url, engine::MAX_PASSIVE_BODY_BYTES) else {
         return Vec::new();
     };
+    // A template's own request is a GET, and the answers to HEAD and OPTIONS
+    // lack what it may look for. Global matchers are for every answer.
+    let judges = |template: &CompiledTemplate| {
+        record.method == "GET" || template.passive != Some(PassiveKind::BaseUrlGet)
+    };
     set.scan(&view)
         .into_iter()
+        .filter(|(template, _)| judges(template))
         .map(|(template, result)| finding(&template, &result, record, PASSIVE_RULE_PREFIX))
         .collect()
 }
