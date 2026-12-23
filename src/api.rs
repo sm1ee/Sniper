@@ -4855,28 +4855,12 @@ async fn update_runtime_settings(
     Json(update): Json<RuntimeSettingsUpdate>,
 ) -> Response {
     if let Some(proxy) = &update.upstream_proxy {
-        if let Err(error) = proxy.validate() {
+        let proxy = crate::upstream_proxy::UpstreamProxy {
+            own_listeners: state.own_listeners().clone(),
+            ..proxy.clone()
+        };
+        if let Err(error) = proxy.validate().and_then(|()| proxy.check_ready()) {
             return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
-        }
-        if proxy.enabled {
-            if let Ok(uri) = url::Url::parse(&proxy.url)
-                .expect("validated proxy address")
-                .as_str()
-                .parse::<http::Uri>()
-            {
-                if state
-                    .own_listeners()
-                    .proxies()
-                    .iter()
-                    .any(|addr| crate::proxy::request_targets_own_listener(&uri, *addr))
-                {
-                    return (
-                        StatusCode::BAD_REQUEST,
-                        "Upstream proxy cannot be Sniper's own listener",
-                    )
-                        .into_response();
-                }
-            }
         }
     }
     let target_session_id = update.session_id;
@@ -24003,6 +23987,43 @@ mod tests {
         assert_eq!(response.status(), super::StatusCode::CONFLICT);
         assert!(!original.runtime.snapshot().await.intercept_enabled);
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn sniper_itself_is_refused_as_the_upstream_proxy_when_it_is_saved() {
+        let (state, data_dir) = test_state("sniper-upstream-is-sniper");
+        state
+            .set_active_proxy_addr("127.0.0.1:18080".parse().unwrap())
+            .await;
+        state
+            .set_active_ui_addr("127.0.0.1:18099".parse().unwrap())
+            .await;
+        let relay = "127.0.0.1:18200".parse().unwrap();
+        let _relay = state.own_listeners().guard_capture_listener(relay);
+        // A relay may lead to a proxy that is somebody's own.
+        for (url, saved) in [
+            ("http://127.0.0.1:18080", false),
+            ("socks5h://localhost:18080", false),
+            ("http://127.0.0.1:18099", false),
+            ("http://localhost:18099", false),
+            ("http://127.0.0.1:18200", true),
+            ("http://127.0.0.1:18081", true),
+        ] {
+            let response = super::update_runtime_settings(
+                State(state.clone()),
+                Json(RuntimeSettingsUpdate {
+                    upstream_proxy: Some(crate::upstream_proxy::UpstreamProxy {
+                        enabled: true,
+                        url: url.into(),
+                        ..Default::default()
+                    }),
+                    ..RuntimeSettingsUpdate::default()
+                }),
+            )
+            .await;
+            assert_eq!(response.status().is_success(), saved, "{url}");
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

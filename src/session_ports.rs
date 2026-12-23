@@ -200,6 +200,10 @@ impl OwnListeners {
         Self::with_ports(own.main.filter(|_| !own.main_down), &own)
     }
 
+    pub(crate) fn ui(&self) -> Option<SocketAddr> {
+        self.read().ui
+    }
+
     /// Every listener a request can lead back into: the UI, `proxies`, and
     /// active TCP/UDP capture listeners.
     pub fn all(&self) -> Vec<SocketAddr> {
