@@ -652,9 +652,11 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // endpoints and one cache policy.
         ("misconfig", title) if title.starts_with("Cache-Control: public") => endpoint(),
         ("info", title) if ENDPOINT_INFO_TITLES.contains(&title) => endpoint(),
-        // A page the map names as exposed carries no evidence; one named from
-        // a header or a cookie is on every answer of the host.
-        ("info", title) if title.ends_with(" exposed") && finding.evidence.is_empty() => endpoint(),
+        // A page the map names as exposed is at its path; what it names from a
+        // header or a cookie is on every answer of the host.
+        ("info", title) if title.ends_with(" exposed") && !title.ends_with("header exposed") => {
+            endpoint()
+        }
         _ => String::new(),
     }
 }
@@ -5845,7 +5847,9 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
     let Some(response) = &record.response else {
         return;
     };
-    let mut push = |detection: &crate::service_map_libraries::Detection, evidence: String| {
+    let mut push = |detection: &crate::service_map_libraries::Detection,
+                    evidence: String,
+                    in_body: bool| {
         let Some(severity) = map_exposure_severity(&detection.product_id) else {
             return;
         };
@@ -5857,7 +5861,7 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
         if findings.iter().any(|finding| finding.title == title) {
             return;
         }
-        let detail = if evidence.is_empty() {
+        let detail = if in_body {
             format!("Found {} at this path. It shows how the server is run or configured, and should not be reachable from outside.", detection.name)
         } else {
             format!("{evidence} gives away the name or address of a server behind the one that answered.")
@@ -5883,7 +5887,8 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
             if html && matches!(detection.product_id.as_str(), "git_config" | "dotenv") {
                 continue;
             }
-            push(&detection, String::new());
+            let shown = crate::service_map_servers::shown_in_body(&detection.product_id, head);
+            push(&detection, truncate_evidence(shown, 120), true);
         }
     }
     for header in &response.headers {
@@ -5902,7 +5907,7 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
                 ),
                 _ => header.name.clone(),
             };
-            push(&detection, evidence);
+            push(&detection, evidence, false);
         }
     }
 }
@@ -12100,6 +12105,44 @@ mod tests {
             !findings.iter().any(|finding| finding.category == "cookie"),
             "the map names this cookie as Adobe Advertising's"
         );
+    }
+
+    // The finding said only that something was there.
+    #[test]
+    fn an_exposed_page_is_shown_by_its_own_words() {
+        for (path, kind, body, title, evidence) in [
+            (
+                "/actuator",
+                "application/json",
+                r#"{"_links":{"self":{"href":"https://example.com/actuator","templated":false}}}"#,
+                "Spring Boot Actuator exposed",
+                r#""_links":{"self":{"href":"https://example.com/actuator""#,
+            ),
+            (
+                "/.env",
+                "text/plain",
+                "APP_NAME=Shop\nDB_PASSWORD=x\n",
+                ".env file exposed",
+                "DB_PASSWORD=",
+            ),
+        ] {
+            let scan = |path: &str| {
+                let mut record = make_record(vec![], vec![("content-type", kind)], body, 200);
+                record.path = path.into();
+                scan_transaction(&record, &ScannerConfig::default())
+                    .into_iter()
+                    .find(|finding| finding.title == title)
+                    .unwrap_or_else(|| panic!("{title}"))
+            };
+            let finding = scan(path);
+            assert_eq!(finding.evidence, evidence);
+            assert!(finding.detail.starts_with("Found "), "{}", finding.detail);
+            // Two services behind one host are two findings, as before.
+            assert_ne!(
+                finding_dedup_key(&finding),
+                finding_dedup_key(&scan(&format!("/shop{path}")))
+            );
+        }
     }
 
     #[test]

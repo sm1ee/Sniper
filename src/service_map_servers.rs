@@ -2111,6 +2111,14 @@ pub(crate) fn detect_body(body: &str) -> Vec<Detection> {
     found
 }
 
+/// The part of a body by which `detect_body` told the product, for a finding.
+pub(crate) fn shown_in_body<'a>(product_id: &str, body: &'a str) -> &'a str {
+    let mut rules = BODY_RULES.iter().zip(&BODIES.each);
+    rules
+        .find_map(|((id, _), rule)| (*id == product_id).then(|| rule.find(body))?)
+        .map_or("", |shown| shown.as_str())
+}
+
 fn detect_body_uncached(body: &str) -> Vec<Detection> {
     detect_body_matches(body, BODIES.matching_indexes(body))
 }
