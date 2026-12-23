@@ -846,7 +846,7 @@ impl Tools {
             };
             (nothing, None)
         };
-        let host = request.host.clone();
+        let place = (request.scheme.clone(), request.host.clone());
         change(&mut request, &open, sign_in.as_ref(), &|value| {
             self.stand_in(value)
         })?;
@@ -856,7 +856,7 @@ impl Tools {
         tab.request_text = build_editable_raw_request_with_version(&request, version.as_deref());
         // As the send will read it, so what does not parse is said now.
         let parsed = parse_editable_raw_request_with_version(&tab.request_text, Some(&request))?;
-        if tab.target_host.is_empty() || request.host != host {
+        if tab.target_host.is_empty() || (&request.scheme, &request.host) != (&place.0, &place.1) {
             let target = normalize_target_inputs(None, None, None, Some(&request))?;
             tab.target_scheme = target.scheme;
             tab.target_host = target.host;

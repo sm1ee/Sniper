@@ -24,8 +24,11 @@ const NOT_OFFERED: &[&str] = &[
     "session.reveal",
     "templates.library.download",
     "templates.library.import",
+    "templates.library.check",
+    "templates.library.set_auto_update",
     "vulndata.update",
     "vulndata.import",
+    "vulndata.set_auto_update",
     "capture.http.list",
     "capture.http.get",
     "capture.http.search",
@@ -62,7 +65,8 @@ const CONTENT: &[(&str, &str)] = &[
         "The whole new list as JSON: what capture.auto_replace.list gives, with your change. A rule: \
          {id: a new UUID, enabled: true, description, scope: request or response, target: path, \
          header_name, header_value, body or any, search, replace, regex, case_sensitive}. It changes \
-         text that is there. It cannot add a header.",
+         text that is there. To add a header: target header_name, an empty search, and \
+         “Name: value” as replace.",
     ),
     (
         "capture.proxy.configure",
@@ -1017,24 +1021,29 @@ impl Tools {
             } else if name.ends_with("base64") {
                 let bytes = STANDARD.decode(&*text).unwrap_or_default();
                 *text = match String::from_utf8(bytes) {
-                    Ok(text) => text,
+                    Ok(text) => self.raw_text(&text, true),
                     Err(error) => format!("(binary, {} bytes)", error.as_bytes().len()),
                 };
-            } else if name == "request_text" {
-                *text = self.raw_text(text);
+            } else if matches!(name.as_str(), "request_text" | "raw_data") {
+                *text = self.raw_text(text, name == "raw_data");
             }
         }
     }
 
-    /// A raw request with its headers as the agent sees them.
-    fn raw_text(&self, text: &str) -> String {
+    /// A raw request with its headers as the agent sees them. In a `stream`
+    /// a head can begin at any line: what came on a connection is cut into
+    /// reads, not into requests.
+    fn raw_text(&self, text: &str, stream: bool) -> String {
         let mut head = true;
         let lines = text.split('\n').map(|line| {
-            head &= !line.trim_end().is_empty();
+            head &= stream || !line.trim_end().is_empty();
             match line.split_once(':') {
                 Some((name, value)) if head => {
-                    let shown = mask(name, value.trim(), &|value| self.stand_in(value));
-                    format!("{name}: {shown}")
+                    let shown = mask(name, value, &|value| self.stand_in(value));
+                    match shown == value.trim() {
+                        true => line.to_string(),
+                        false => format!("{name}: {shown}"),
+                    }
                 }
                 _ => line.to_string(),
             }

@@ -12,6 +12,7 @@ use std::{
 };
 
 use axum::{extract::Path, http::HeaderMap, routing::get};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sniper::{
     agent::{Answer, AskState, Kind, Mode, Step, Turn, What},
@@ -576,6 +577,17 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
     assert!(text.contains(SESSION) && text.contains(TOKEN), "{text}");
     assert_eq!(tab["target_scheme"], "http");
 
+    // The scheme alone is a new place too.
+    let opened = open(json!({ "from_tab": 1, "url": "http://example.com/mine" }))
+        .await
+        .unwrap();
+    assert!(opened.contains("tab 4"), "{opened}");
+    let tab = fixture.tab(4).await;
+    assert_eq!(
+        (&tab["target_scheme"], &tab["target_port"]),
+        (&json!("http"), &json!("80"))
+    );
+
     for (arguments, why) in [
         (
             json!({ "label": "x", "url": url, "headers": { "Authorization": format!("Bearer {HIDDEN} 3]") } }),
@@ -1104,6 +1116,51 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
     }
 }
 
+// One that is offered and always refused sends the agent round in circles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_operation_the_agent_is_offered_is_one_it_may_ask_for() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    tools
+        .call("replay_open", json!({ "from": 1 }))
+        .await
+        .unwrap();
+    // It stops what is known to be a change, and asks nobody.
+    fixture.state.agents.set_mode(fixture.session, Mode::Look);
+    let manifest = std::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+        .args(["--api", &fixture.api, "manifest"])
+        .output()
+        .unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest.stdout).unwrap();
+    let described = tools.request("tools/list", json!({})).await;
+    let list = described["result"]["tools"].as_array().unwrap();
+    let action = list.iter().find(|tool| tool["name"] == "action").unwrap();
+    let offered = action["description"].as_str().unwrap();
+    let (mut tried, mut refused) = (0, Vec::new());
+    for spec in manifest["operations"].as_array().unwrap() {
+        let operation = spec["operation"].as_str().unwrap();
+        if !offered.contains(&format!("\n{operation}(")) || spec["side_effect"] == "read" {
+            continue;
+        }
+        for example in spec["examples"].as_array().unwrap() {
+            tried += 1;
+            let mut input = example.clone();
+            input.as_object_mut().unwrap().remove("session_id");
+            let call = json!({ "operation": operation, "input": input });
+            let answer = format!("{:?}", tools.call("action", call).await);
+            if ["cannot do this", "changes only the session"]
+                .iter()
+                .any(|no| answer.contains(no))
+            {
+                refused.push(format!("{operation} {input}"));
+            }
+        }
+    }
+    assert_eq!(refused, Vec::<String>::new());
+    assert!(tried > 40, "{tried}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_operation_shows_what_signs_in() {
     let fixture = Fixture::start().await;
@@ -1178,6 +1235,47 @@ async fn no_operation_shows_what_signs_in() {
             read.iter().any(|name| name == operation),
             "{operation}: {read:?}"
         );
+    }
+
+    // Places that no header of History is in: a callback, and relayed data.
+    let raw = format!(
+        "GET http://{}/hook HTTP/1.1\r\nAuthorization: Bearer {{}}\r\nX-Order: a:b\r\n\r\nCookie: s={{}}",
+        fixture.shop
+    );
+    let raw = |value: &str| raw.replace("{}", value);
+    let callback = sniper::oast::OastCallback {
+        id: Uuid::new_v4(),
+        received_at: chrono::Utc::now(),
+        protocol: "http".into(),
+        remote_addr: "192.0.2.1".into(),
+        raw_data: raw("callback-secret-0123456789"),
+        correlation_id: "example".into(),
+        delivered_once: false,
+    };
+    let session = fixture.state.session().await;
+    let callback_id = callback.id;
+    session.oast.push(callback).await;
+    let (host, port) = fixture.shop.split_once(':').unwrap();
+    let sent = fixture
+        .post(
+            &format!("/api/tcp/replay?session_id={}", fixture.session),
+            &json!({
+                "target_host": host, "target_port": port.parse::<u16>().unwrap(), "tls": false,
+                "wait_ms": 50, "messages": [STANDARD.encode(raw("relayed-secret-0123456789"))],
+            }),
+        )
+        .await;
+    let sent: Value = sent.json().await.unwrap();
+    for (operation, id) in [
+        ("capture.oast.get", json!(callback_id)),
+        ("tcp.get", sent["id"].clone()),
+    ] {
+        let input = json!({ "operation": operation, "input": { "id": id } });
+        let answer = tools.call("action", input).await.unwrap();
+        assert!(!answer.contains("-secret-"), "{operation}: {answer}");
+        for kept in ["GET http://", "/hook HTTP/1.1", "X-Order: a:b", HIDDEN] {
+            assert!(answer.contains(kept), "{operation}: {kept}: {answer}");
+        }
     }
 
     // The rule goes back with its value, which the agent never had.
