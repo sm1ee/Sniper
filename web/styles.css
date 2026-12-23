@@ -8420,6 +8420,10 @@ button.utility-button.replay-tab-add {
   display: none;
 }
 
+.replay-sign-in-line > button {
+  flex: none;
+}
+
 /* Many names scroll here, and the menu stays in the window. */
 .replay-sign-in-menu {
   max-height: 200px;

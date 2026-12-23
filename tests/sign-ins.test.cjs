@@ -49,6 +49,7 @@ function fixture(answers = {}) {
     },
     session: () => "s1",
     otherSession: (id) => id !== "s1" && "Session B",
+    isHex: () => !!app.hex,
     tab: () => app.active,
     draft: () => ({ request: { host: "shop.example.com" }, target: null }),
     // As the page does it: the response of another request goes.
@@ -160,6 +161,32 @@ test("a name is renamed and removed from the last entry", async () => {
   assert.deepEqual(f.failures, []);
 });
 
+test("Hex, where a choice could not be undone, has none", async () => {
+  const f = fixture({ "/api/sign-ins/for": { host: SHOP, names: ["user A"] }, "/api/sign-ins": [saved("user A")] });
+  await f.controller.drawMenu(f.tab, {});
+  const slow = f.controller.drawMenu(f.tab, {});
+  f.app.hex = true;
+  await Promise.all([f.controller.drawMenu(f.tab, {}), slow]);
+  assert.deepEqual(rows(f), []);
+  const parts = [f.get("replaySignInMenu"), f.get("replaySignInDivider")];
+  assert.deepEqual(parts.map((it) => it.hidden), [true, true]);
+  f.app.hex = false;
+  await f.controller.drawMenu(f.tab, {});
+  assert.deepEqual([rows(f).length, ...parts.map((it) => it.hidden)], [4, false, false]);
+});
+
+test("a choice that changes nothing leaves the response and the line", async () => {
+  const f = fixture({
+    "/api/transactions/r1/sign-in": { name: "user B", host: SHOP, signs_in: true, signed_out: true },
+    "/api/sign-ins/put": (body) => ({ request: {}, text: body.text }),
+  });
+  await f.receive("r1");
+  await f.controller.signIn(f.tab, "user B");
+  await f.controller.signIn(f.tab, null);
+  assert.equal(f.tab.responseRecord?.id, "r1");
+  assert.equal(f.line(), "user B looks signed out [Update]");
+});
+
 test("a choice does not write over what was typed while the server answered", async () => {
   let puts = 0;
   const f = fixture({ "/api/sign-ins/put": (body) => {
@@ -177,7 +204,7 @@ test("one line says who looks signed out, and Update says where the values are f
     "/api/sign-ins/update": saved("user B", { session_id: "s2", hosts: [
       { host: "https://api.example.com", headers: [], request: 3, captured_at: "2026-01-01T01:00:00Z" },
       { host: SHOP, headers: [], request: 128, captured_at: "2026-01-01T09:58:00Z" }] }),
-    "/api/sign-ins/put": { request: {}, text: "GET / HTTP/1.1\nCookie: s=9\n\n" },
+    "/api/sign-ins/put": (body) => ({ request: {}, text: body.name ? "GET / HTTP/1.1\nCookie: s=9\n\n" : "GET / HTTP/1.1\n\n" }),
   });
   f.controller.sync();
   assert.equal(f.line(), null);
@@ -203,6 +230,12 @@ test("one line says who looks signed out, and Update says where the values are f
   f.get("replaySignInUpdate").press();
   await settle();
   assert.equal(f.line(), "From #128 in Session B, 2 min ago");
+  f.controller.sync();
+  assert.equal(f.line(), "From #128 in Session B, 2 min ago", "drawn again");
+  // Nor is it about what an undo or a key leaves there.
+  f.app.setText(f.tab, "GET / HTTP/1.1\nCookie: s=1\n\n");
+  assert.equal(f.line(), null);
+  await f.receive("r3");
   // Another tab has no line, and the next answer takes it away.
   const own = f.app.active;
   f.app.active = { id: "t2", requestText: "", responseRecord: null };
@@ -245,6 +278,23 @@ test("a name that another tab has updated already is only put on", async () => {
   assert.ok(!f.calls.some(([url]) => url === "/api/sign-ins/update"));
 });
 
+test("a sign-in that was renamed is updated under its name", async () => {
+  const names = { "user C": saved("user C") };
+  const known = (body) => names[body.name] || new Error(`There is no sign-in with the name ${body.name}.`);
+  const f = fixture({
+    "/api/transactions/r1/sign-in": { name: "user B", host: SHOP, signs_in: true, signed_out: true },
+    "/api/sign-ins/for": { host: SHOP, names: ["user C"], carries: "user C" },
+    "/api/sign-ins": Object.values(names),
+    "/api/sign-ins/update": known,
+    "/api/sign-ins/put": (body) => (names[body.name] ? { request: {}, text: "new" } : known(body)),
+  });
+  await f.receive("r1");
+  f.get("replaySignInUpdate").press();
+  await settle();
+  assert.equal(f.line(), "From #12, 2 min ago");
+  assert.equal(f.tab.requestText, "new");
+});
+
 test("an answer that is no sign of that, or whose request is gone, has no line", async () => {
   for (const answer of [
     { name: null, host: SHOP, signs_in: true, signed_out: true },
@@ -256,6 +306,10 @@ test("an answer that is no sign of that, or whose request is gone, has no line",
     assert.equal(f.line(), null);
     assert.deepEqual(f.failures, []);
   }
+});
+
+test("the button of the line stays in one piece beside a long name", () => {
+  assert.match(read("../web/styles.css"), /\n\.replay-sign-in-line > button \{\n  flex: none;\n\}/);
 });
 
 test("a time is said as the person reads it", () => {

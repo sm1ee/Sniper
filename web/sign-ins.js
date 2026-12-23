@@ -15,10 +15,10 @@
   }
 
   function createController(app) {
-    const [menu, line, text, button] = ["replaySignInMenu", "replaySignInLine", "replaySignInText", "replaySignInUpdate"]
-      .map((id) => app.document.getElementById(id));
+    const [menu, divider, line, text, button] = ["Menu", "Divider", "Line", "Text", "Update"]
+      .map((part) => app.document.getElementById("replaySignIn" + part));
     // By tab: the response `of` which the line is, the `name` and `host` that
-    // look signed out, and what it `said` instead.
+    // look signed out, and what it `said` instead, of the request's `text`.
     const lines = new WeakMap();
     let drawn = 0, updating = false;
 
@@ -58,6 +58,8 @@
       const changed = await call("/api/sign-ins/put", { ...app.draft(tab), name, text: before });
       // Typed meanwhile.
       if (tab.requestText !== before) return signIn(tab, name);
+      // The response is still that of this request.
+      if (changed.text === before) return;
       // Where the last values were from is not said of these.
       lines.delete(tab);
       app.setText(tab, changed.text);
@@ -82,6 +84,10 @@
     // Fills the part of the request's menu. The names come a moment later.
     async function drawMenu(tab, at) {
       const mine = ++drawn;
+      // Hex has no undo, and what was typed before it could not come back.
+      const hex = app.isHex();
+      for (const part of [menu, divider]) part.classList.toggle("hidden", hex);
+      if (hex) return menu.replaceChildren();
       const show = (names, carries, any) => {
         const label = app.document.createElement("span");
         label.className = "context-menu-label";
@@ -133,7 +139,7 @@
           if (name && signed_out) Object.assign(now, { name, host });
           draw();
         }, () => {}); // The request is not in History any more.
-      } else if (!response && it?.of) {
+      } else if (!response && it && it.text !== tab.requestText) {
         lines.delete(tab);
       }
       draw();
@@ -144,16 +150,18 @@
       if (!it?.name || updating) return;
       updating = true;
       try {
-        const { name, host } = it;
+        const { host } = it;
         const { carries } = await call("/api/sign-ins/for", app.draft(tab));
-        // Another tab can have updated it already.
-        const now = carries === name ? await call("/api/sign-ins/update", { name, host })
+        // It can have another name by now.
+        const name = carries || it.name;
+        // Another tab can have updated it already, and it carries none then.
+        const now = carries ? await call("/api/sign-ins/update", { name, host })
           : (await call("/api/sign-ins")).find((other) => other.name === name);
         const from = now?.hosts.find((other) => other.host === host);
         await signIn(tab, name);
         const other = app.otherSession(now?.session_id);
         const number = from && `From #${from.request}${other ? ` in ${other}` : ""}`;
-        lines.set(tab, { said: number && `${number}, ${ago(from.captured_at, app.now())}` });
+        lines.set(tab, { said: number && `${number}, ${ago(from.captured_at, app.now())}`, text: tab.requestText });
         // The button goes, and takes the focus with it.
         if (app.document.activeElement === button) app.focusRequest();
       } catch (error) {

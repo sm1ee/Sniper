@@ -19599,6 +19599,8 @@ function clearReplayResponseForDraftChange(tab) {
   if (hadResponseState && state.activeTool === "replay" && state.activeReplayTabId === tab.id) {
     renderReplayEmptyResponse(tab);
   }
+  // Its line can be about the values that were in the request.
+  globalThis.SniperSignIns?.controller?.sync();
 }
 
 function renderInterceptRequestHighlight(text) {
@@ -39048,6 +39050,7 @@ function bindSignIns() {
     session: currentSessionId,
     otherSession: (id) => id !== currentSessionId() && state.sessions.find((entry) => entry.id === id)?.name,
     tab: getActiveReplayTab,
+    isHex: () => state.replayMessageViews.request === "hex",
     draft(tab) {
       const request = deriveRepeaterRequest(tab);
       const target = replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request));
