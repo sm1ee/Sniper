@@ -2028,9 +2028,55 @@ document.getElementById("half").textContent = "Half of \ud83d";
     /// A frame of another site, which tells its server of each click and key.
     const PAY: &str = r#"<body style="margin: 0"><button style="width: 100%; height: 80px"
 onclick="fetch('/used')" onkeydown="fetch('/used')">Pay</button>"#;
-    const POPUP: &str = r#"<button onclick="opener.say('Signed in'); close()">Allow</button>"#;
+    // In an attribute, `close` alone is that of the document.
+    const POPUP: &str =
+        r#"<button onclick="opener.say('Signed in'); window.close()">Allow</button>"#;
     const DRAFT: &str = r#"<button>Edit</button>
 <script>addEventListener("beforeunload", (event) => event.preventDefault());</script>"#;
+
+    /// What a page seldom has.
+    const ODD: &str = r#"<!doctype html><title>Odd</title>
+<style>
+  html { scroll-behavior: smooth }
+  #item { position: relative; left: 0; width: 16px; padding: 0; overflow: hidden }
+  .out #item { left: 1100px; transition: left 2s linear }
+  #turns { animation: turn 1s linear infinite }
+  @keyframes turn { to { rotate: 360deg } }
+</style>
+<p id="said"></p>
+<div id="turns" style="width: 20px">o</div>
+<button disabled>Pay</button>
+<fieldset disabled><label><input type="checkbox">Terms</label></fieldset>
+<button onclick="document.body.className = 'out'">Menu</button><br>
+<button id="item" onclick="say('Chosen')">Item</button><br>
+<input id="photo" type="file" aria-label="Photo">
+<button onclick="photo.click()">Add a photo</button>
+<div id="open"></div><div id="shut"></div>
+<select aria-label="City" onchange="say('City ' + this.value)">
+  <option value="">None</option>
+  <optgroup label="Asia"><option value="s">Seoul</option></optgroup>
+  <optgroup label="Europe" disabled><option value="p">Paris</option></optgroup>
+</select>
+<a href="/file">Report</a>
+<button>Before</button>
+<a href="/help">Near</a>
+<a href="OTHER/pay">Bank</a>
+<a href="/welcome" target="_blank">Welcome</a>
+<a href="/file" target="_blank">Print</a>
+<button onclick="setTimeout(alert, 1500, 'Late')">Alarm</button>
+<div style="height: 3000px"></div>
+<button onclick="say('It is the last')">Last</button>
+<script>
+function say(text) { document.getElementById("said").textContent = text; }
+for (const mode of ["open", "closed"]) {
+  const name = mode === "open" ? "Open" : "Shut";
+  const root = document.getElementById(name.toLowerCase()).attachShadow({ mode });
+  root.innerHTML = `<input aria-label="${name} field"><button>${name} part</button>`;
+  root.querySelector("button").onclick = () => say(name + " " + root.querySelector("input").value);
+}
+</script>"#;
+
+    const WELCOME: &str = "<script>alert('Welcome')</script><p>Come in</p>";
 
     struct Real {
         endpoint: String,
@@ -2075,6 +2121,21 @@ onclick="fetch('/used')" onkeydown="fetch('/used')">Pay</button>"#;
             .route("/used", get(count));
         tokio::spawn(async move { axum::serve(pays, pay).await.unwrap() });
         let orders = PAGE.replace("OTHER", &other);
+        let odd = ODD.replace("OTHER", &other);
+        let row = |n| {
+            let took = format!("this.nextSibling.textContent = 'Took {n}'");
+            format!("<div><p>Row {n}</p><button onclick=\"{took}\">Take {n}</button><i></i></div>")
+        };
+        let many: String = (0..5000).map(row).collect();
+        let welcome = || async {
+            // As long as a site far away takes.
+            sleep(Duration::from_millis(500)).await;
+            Html(WELCOME)
+        };
+        let file = || async {
+            let attached = "attachment; filename=\"report.txt\"";
+            ([(axum::http::header::CONTENT_DISPOSITION, attached)], "a,b")
+        };
         let slow = || async {
             sleep(Duration::from_secs(2)).await;
             Html("<p>Here after a while</p>")
@@ -2085,6 +2146,10 @@ onclick="fetch('/used')" onkeydown="fetch('/used')">Pay</button>"#;
             .route("/popup", get(|| async { Html(POPUP) }))
             .route("/draft", get(|| async { Html(DRAFT) }))
             .route("/chat", get(move || async move { Html(chat) }))
+            .route("/odd", get(move || async move { Html(odd) }))
+            .route("/many", get(move || async move { Html(many) }))
+            .route("/file", get(file))
+            .route("/welcome", get(welcome))
             .route("/help", get(|| async { Html("<p>How to order</p>") }));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
@@ -2259,6 +2324,107 @@ onclick="fetch('/used')" onkeydown="fetch('/used')">Pay</button>"#;
             (outcome.done, outcome.failed.as_deref()),
             (1, Some(CHANGED))
         );
+
+        // What is seldom on a page.
+        let odd_page = goto(&format!("{site}/odd"));
+        let (_, odd) = done(real.does(&[odd_page.clone()]).await, "Menu");
+        // No download is kept, as long as this connection is there.
+        let browser = super::Browser::at(&real.endpoint).unwrap();
+        let mut denies = browser
+            .attach(real.drive.tab.as_ref().unwrap())
+            .await
+            .unwrap();
+        let deny = json!({ "behavior": "deny" });
+        denies
+            .call("Browser.setDownloadBehavior", deny)
+            .await
+            .unwrap();
+        let on = |name: &str| mark(&odd, name);
+        let press = |key, target| Step::Press {
+            key,
+            target,
+            accept: false,
+        };
+        let city = |text: &str| Step::Select {
+            target: on("City"),
+            text: text.to_string(),
+        };
+        for (steps, says) in [
+            (vec![click(on("Menu")), click(on("Item"))], "Chosen"),
+            (
+                vec![wrote(on("Open field"), "a"), click(on("Open part"))],
+                "Open a",
+            ),
+            (
+                vec![wrote(on("Shut field"), "b"), click(on("Shut part"))],
+                "Shut b",
+            ),
+            (vec![city("Seoul")], "City s"),
+            (vec![click(on("Last"))], "It is the last"),
+        ] {
+            done(real.does(&steps).await, says);
+        }
+        for (step, why) in [
+            (click(on("Pay")), "is disabled"),
+            (press("Enter", Some(on("Pay"))), "takes no keys"),
+            (click(on("Terms")), "is disabled"),
+            (city("Paris"), "does not offer this choice"),
+            (click(on("Photo")), A_FILE),
+            (click(on("Add a photo")), A_FILE),
+            (wrote(on("Photo"), "a"), "is no text field"),
+        ] {
+            let (outcome, _) = real.does(&[step]).await;
+            let failed = outcome.failed.unwrap();
+            assert!(failed.contains(why), "{why}: {failed}");
+        }
+        for step in [click(on("Report")), goto(&format!("{site}/file"))] {
+            let (outcome, _) = done(real.does(&[step]).await, "Menu");
+            assert_eq!(outcome.notes, ["A download began: “report.txt”."]);
+        }
+        // The tab for it is gone at once, and mostly before it can be seen.
+        let (outcome, _) = done(real.does(&[click(on("Print"))]).await, "Menu");
+        let told = outcome.notes.concat();
+        assert!(told.contains("download"), "{told}");
+        let steps = [press("Tab", Some(on("Near"))), press("Enter", None)];
+        let (outcome, _) = real.does(&steps).await;
+        let why = leads_away(&other);
+        assert_eq!((outcome.done, outcome.failed), (1, Some(why)));
+
+        // An alert while the page loads, and one in a new tab.
+        let said = "The page said “Welcome”.";
+        let welcome = goto(&format!("{site}/welcome"));
+        let (outcome, _) = done(real.does(&[welcome]).await, "Come in");
+        assert_eq!(outcome.notes, [said]);
+        let (_, odd) = done(real.does(&[odd_page]).await, "Menu");
+        let step = click(mark(&odd, "Welcome"));
+        let (outcome, _) = done(real.does(&[step]).await, "Come in");
+        assert_eq!(outcome.notes, ["It opened in a new tab.", said]);
+        done(real.does(&[Step::Close]).await, "Menu");
+        // One that comes up with nobody there holds up the page, and not the
+        // browser.
+        done(real.does(&[click(mark(&odd, "Alarm"))]).await, "Menu");
+        sleep(Duration::from_secs(2)).await;
+        let (outcome, page) = real.does(&[Step::Reload]).await;
+        assert_eq!(outcome.failed.as_deref(), Some(SLOW));
+        assert!(page.tabs.iter().any(|tab| tab.current), "{page:?}");
+        let (outcome, _) = real.does(&[Step::Close]).await;
+        assert_eq!(outcome.failed, None);
+
+        // 20,000 elements.
+        let begun = Instant::now();
+        let steps = [goto(&format!("{site}/many"))];
+        let (_, many) = done(real.does(&steps).await, "\"Take 4999\"");
+        assert!(begun.elapsed() < CALL, "{:?}", begun.elapsed());
+        let steps = [click(mark(&many, "Take 4999"))];
+        done(real.does(&steps).await, "Took 4999");
+        // The person stops the agent in the middle of a round.
+        let never = [Step::Wait {
+            text: Some("Never".to_string()),
+        }];
+        let stopped = timeout_at(Instant::now() + CALL / 5, real.does(&never)).await;
+        assert!(stopped.is_err());
+        let steps = [click(mark(&many, "Take 7"))];
+        done(real.does(&steps).await, "Took 7");
         let (outcome, _) = real.does(&[Step::Close]).await;
         assert_eq!(outcome.failed, None);
     }
