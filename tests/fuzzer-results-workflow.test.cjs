@@ -53,7 +53,7 @@ function fixture() {
     'requireOkResponse', 'readApiErrorMessage', 'cloneEditableRequest', 'buildEditableRawRequest', 'normalizedHeaders', 'mergeHeaders', 'headerNameEquals',
     'normalizeRepeaterTargetInput', 'normalizePortValue', 'stripIpv6Brackets',
     'stopFuzzerAttack', 'setCompareBase', 'openCompareModal', 'closeCompareModal', 'clearCompareState', 'splitFuzzerPayloadLines', 'retireFindingActionProgress', 'invalidateFindingNavigation', 'setActiveTool',
-  ], { refreshHistoryFindings() {}, workspaceLoaded: true, HTMLElement: class HTMLElement {}, state, els, URL, TextEncoder, FUZZER_POLL_MS: 0, setTimeout: callback => { timers.push(callback); return 0; }, document: { getElementById: id => els[id], activeElement: null },
+  ], { refreshHistoryFindings() {}, formatTimestamp: value => `time of ${value}`, workspaceLoaded: true, HTMLElement: class HTMLElement {}, state, els, URL, TextEncoder, FUZZER_POLL_MS: 0, setTimeout: callback => { timers.push(callback); return 0; }, document: { getElementById: id => els[id], activeElement: null },
     _fuzzerAttackLoadGeneration: 0, _fuzzerDetailGeneration: 0,
     compareBaseId: null, compareBaseSessionId: null, compareLoadGeneration: 0,
     compareBaseRecord: null, compareTargetRecord: null, compareActiveTab: 'request', compareReturnFocus: null,
@@ -496,8 +496,9 @@ test('changing selection while comparison loads prevents delayed modal reveal', 
 test('Refresh lists only this session and escapes picker content without replacing the draft', async () => {
   const f = fixture(), before = draft(f.state), refresh = f.els.fuzzerRefreshRunsButton.dispatch('click');
   assert.equal(f.requests[0].url, '/api/fuzzer/attacks?session_id=session-a');
-  f.requests[0].resolve(response([{ id: 'run-a', host: 'example.com', path: '/<script>', payload_count: 2 }]));
+  f.requests[0].resolve(response([{ id: 'run-a', host: 'example.com', path: '/<script>', payload_count: 2, started_at: '2025-10-19T12:34:56.123456Z' }]));
   await refresh; assert.match(f.els.fuzzerSavedRunSelect.innerHTML, /&lt;script&gt;/);
+  assert.match(f.els.fuzzerSavedRunSelect.innerHTML, />time of 2025-10-19T12:34:56\.123456Z · example\.com/);
   assert.equal(draft(f.state), before); assert.equal(f.saves, 0);
 });
 test('View replaces results only, retaining every typed draft and provenance field', async () => {

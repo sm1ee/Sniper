@@ -331,8 +331,8 @@
     }
     function date(value) {
       if (!value) return "—";
-      const parsed = new Date(value);
-      return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toLocaleString();
+      // A provider may give a time in its own form.
+      return Number.isNaN(Date.parse(value)) ? String(value) : (options.formatTime || String)(value);
     }
     function number(value) { return Number.isFinite(Number(value)) ? Number(value).toLocaleString() : "0"; }
     function clearTimer() { if (timer !== null) unschedule(timer); timer = null; }

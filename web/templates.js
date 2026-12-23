@@ -390,6 +390,7 @@
     const fetcher = options.fetch || root.fetch.bind(root);
     const schedule = options.setTimeout || root.setTimeout.bind(root);
     const unschedule = options.clearTimeout || root.clearTimeout.bind(root);
+    const formatTime = options.formatTime || String;
     const ids = ["Version", "Status", "Progress", "ProgressBar", "Download", "Check", "Import", "ImportFile", "Notice", "ScopeNote",
       "More", "Switch", "ImportMenu", "Update", "UpdateNote", "AutoUpdate",
       "Search", "Severity", "Support", "OnCount", "EnableShown", "DisableShown", "Meta", "Head", "Rows", "Detail",
@@ -879,7 +880,7 @@
         const open = view === "results" && openJob?.id === job.id;
         const card = element("article", `recon-job templates-job${open ? " recon-selected" : ""}`);
         card.dataset.openScan = job.id;
-        card.title = `Started ${new Date(job.started_at).toLocaleString()} · ${plural(job.templates, "template")}`;
+        card.title = `Started ${formatTime(job.started_at)} · ${plural(job.templates, "template")}`;
         const header = element("div", "recon-job-header");
         header.append(element("strong", "recon-job-target", (job.targets || []).join(", ") || "Manual scan"));
         if (job.auto) header.append(element("span", "detail-chip", "auto"));

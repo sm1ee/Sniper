@@ -29,8 +29,22 @@ test("timestamp display accepts every server precision and equivalent UTC offset
   ]) assert.equal(c.formatTimestamp(timestamp), expected);
 });
 
+class In2026 extends Date {
+  constructor(...args) { super(...(args.length ? args : [2026, 11, 24])); }
+}
+
 test("the hour after midnight is 00, as the search reads it", () => {
-  assert.equal(fixture().formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 00:05:10");
+  assert.equal(fixture([], { Date: In2026 }).formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 00:05:10");
+});
+
+// A saved run of a year ago read as one of last week.
+test("a time of another year says which", () => {
+  const c = fixture([], { Date: In2026 });
+  assert.equal(c.formatTimestamp(new Date(2025, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 2025, 00:05:10");
+  assert.equal(c.formatTimestamp(new Date(2027, 0, 1, 9, 5, 10).toISOString()), "Jan 01, 2027, 09:05:10");
+  // As WebKit writes it, which the app runs in.
+  const webkit = loadFunctions(["formatTimestamp"], { Date: In2026, HISTORY_TIME_FORMATTER: { format: () => "Dec 23 at 00:05:10" } });
+  assert.equal(webkit.formatTimestamp("2025-06-23T00:05:10Z"), "Dec 23, 2025 at 00:05:10");
 });
 
 // "expires Dec 20" of a root that lasts ten years read as four days ago.

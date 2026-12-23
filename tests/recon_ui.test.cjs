@@ -478,6 +478,14 @@ for (const operation of ["read", "start", "stop"]) {
   }
 }
 
+test("a run says when it started as the rest of the app does", async () => {
+  const f = controllerFixture({ formatTime: value => `time of ${value}` }); await settled();
+  f.node("Target").value = "https://example.com/"; f.node("Crawler").checked = true;
+  f.node("Form").emit("submit"); await settled();
+  assert.match(f.node("Jobs").textContent, /Started time of 2026-10-14T10:00:00Z/);
+  f.controller.dispose();
+});
+
 test("controller renders bounded pages, search and text-only provenance", async () => {
   const f = controllerFixture(); await settled();
   assert.equal(f.node("Endpoints").childNodes.length, 50);

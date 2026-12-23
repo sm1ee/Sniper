@@ -65,7 +65,7 @@ function fixture() {
   let session = SESSION, stream = true;
   const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(key => [key, element()]));
   const requests = [], doc = { activeElement: null, body: {}, querySelector: () => null };
-  const controller = map.createController({ elements: els, document: doc, getSessionId: () => session, getEventStreamReady: () => stream,
+  const controller = map.createController({ elements: els, document: doc, getSessionId: () => session, getEventStreamReady: () => stream, formatTime: value => `time of ${value}`,
     request(url, options) { const wait = pending(); requests.push({ url, options, ...wait }); return wait.promise; } });
   controller.setVisible(true);
   return { controller, els, requests, state: controller.getState(), setSession(value) { session = value; }, setStream(value) { stream = value; },
@@ -361,6 +361,13 @@ test('only three-sample omissions cannot claim projection_byte_limit even with v
   assert.ok(finalRemaining >= 0 && finalRemaining < 1024); assert.ok(value.origins.every(group => group.samples.length === 3));
   assert.equal(normalize(value).counts.omitted_sample_rows, 1);
   value.reasons = ['projection_byte_limit', 'sample_limit']; assert.throws(() => normalize(value));
+});
+// They were the server's own text, in UTC and to the microsecond.
+test('the details say every time as the rest of the app does', async () => {
+  const f = fixture(); await f.show(); const seen = [f.els.detail.innerHTML, f.els.overlayStatus.innerHTML, f.els.boundsDetails.textContent];
+  const task = f.controller.loadPeerEvidence(SAMPLE, MATCH); f.requests.at(-1).resolve(response(evidence(SAMPLE, MATCH))); await task;
+  const said = [...seen, f.els.detail.innerHTML].join(' ');
+  assert.match(said, /Recorded time of 20/); assert.doesNotMatch(said.replaceAll('time of 20', ''), /20\d\d-\d\d-\d\dT/);
 });
 test('peer-only exact sample offers no supplementary reads it cannot make', async () => {
   const f = fixture(); await f.show(); const task = f.controller.loadPeerEvidence(SAMPLE, MATCH); f.requests.at(-1).resolve(response(evidence(SAMPLE, MATCH))); assert.equal(await task, true);

@@ -1390,6 +1390,7 @@ function bindEvents() {
       getSessionGeneration: () => workspaceStateGeneration,
       arrowStep: tableArrowStep,
       copyText: copyReconEndpointUrl,
+      formatTime: formatTimestamp,
       openInReplay: openReconEndpointInReplay,
     });
   }
@@ -1401,6 +1402,7 @@ function bindEvents() {
       getSessionId: currentSessionId,
       openRecord: jumpToTransaction,
       arrowStep: tableArrowStep,
+      formatTime: formatTimestamp,
       // A scan's request reads as HTTP history and Fuzzer show one.
       transactionPath: (id) => transactionPath(id),
       rawExchange: (record) => ({ request: buildRawRequest(record), response: buildRawResponse(record) }),
@@ -20670,6 +20672,7 @@ function initializeTargetWorkspace() {
       apiDocs: document.getElementById("serviceMapApiDocs"),
     },
     getSessionId: currentSessionId,
+    formatTime: (at) => formatTimestamp(at),
     getEventStreamReady: () => targetServiceMapEventStreamReady(),
     getFilterQuery: () => serviceMapFilterQuery(),
     getFilterSummary: () => serviceMapFilterSummary(),
@@ -21333,7 +21336,7 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
   if (els.fuzzerSavedRunSelect) {
     const options = '<option value="">Choose a retained run</option>' + workflow.runs.map((run) => {
       const state = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
-      const label = `${run.started_at || "Saved run"} · ${run.host || ""}${run.path || ""} · ${run.payload_count ?? run.result_count ?? 0} payload${(run.payload_count ?? run.result_count) === 1 ? "" : "s"} · ${state}${fuzzerFailedText(run.result_count, run.failed_count)}`;
+      const label = `${run.started_at ? formatTimestamp(run.started_at) : "Saved run"} · ${run.host || ""}${run.path || ""} · ${run.payload_count ?? run.result_count ?? 0} payload${(run.payload_count ?? run.result_count) === 1 ? "" : "s"} · ${state}${fuzzerFailedText(run.result_count, run.failed_count)}`;
       return `<option value="${escapeHtml(run.id)}">${escapeHtml(label)}</option>`;
     }).join("");
     if (els.fuzzerSavedRunSelect.innerHTML !== options) els.fuzzerSavedRunSelect.innerHTML = options;
@@ -34432,7 +34435,11 @@ function formatTimestamp(value) {
   if (!Number.isFinite(date.getTime())) {
     return "-";
   }
-  return HISTORY_TIME_FORMATTER.format(date);
+  // The year where it is not this one, after the day: what comes next is a
+  // comma or "at", by the browser.
+  const text = HISTORY_TIME_FORMATTER.format(date);
+  const year = date.getFullYear();
+  return year === new Date().getFullYear() ? text : text.replace(/^\w+ \d+/, `$&, ${year}`);
 }
 
 // When Intercept took hold of a message, as its queue says it: the time of
