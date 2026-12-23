@@ -1206,6 +1206,9 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   grid-row: 2;
   min-height: 0;
   overflow: hidden;
+  /* A screen lays itself out by the room it has here. The window's width says
+     little about it: a panel open at each side takes 600px and more. */
+  container: workspace / inline-size;
 }
 
 /* Every session one click away, beside whatever tool is open. It runs the
@@ -5743,12 +5746,6 @@ body.pane-resizing-y {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 }
 
-/* In the smallest window the agent's panel and the session list leave 350px. */
-#interceptPanel > .split-panel {
-  grid-template-columns: minmax(230px, 0.92fr) minmax(250px, 1.08fr);
-  overflow-x: auto;
-}
-
 .websocket-workbench {
   display: grid;
   grid-template-columns:
@@ -8758,19 +8755,10 @@ button.utility-button.replay-tab-add {
   .top-utilities {
     justify-self: end;
   }
+}
 
-  /* Keep the 46px rail: it is the only way to open the inspector and the notes,
-     so hiding the column here removed the panel together with its opener. The
-     message panes give up their 280px floor when it is expanded. */
-  .lower-workbench,
-  .lower-workbench.inspector-collapsed {
-    grid-template-columns:
-      minmax(280px, var(--request-pane-width, 1fr))
-      10px
-      minmax(280px, var(--response-pane-width, 1fr))
-      46px;
-  }
-
+@container workspace (max-width: 900px) {
+  /* The message panes give up their 280px floor while the inspector is open. */
   .lower-workbench:not(.inspector-collapsed) {
     grid-template-columns:
       minmax(0, var(--request-pane-width, 1fr))
@@ -8780,74 +8768,28 @@ button.utility-button.replay-tab-add {
       minmax(0, var(--inspector-pane-width, 300px));
   }
 
-  .replay-toolbar-copy {
-    display: none;
-  }
-}
-
-@media (max-width: 1240px) {
-  /* Stacked panes need more height; see the wrapped tab row cap above. */
-  .replay-tab-rows.wrap > .replay-tab-list:not(.replay-tab-list-pinned):not(.replay-tab-list-agent) {
-    max-height: max(78px, calc(100vh - 805px));
-  }
-
-  /* .split-panel and .split-panel-tight are deliberately not here. They are
-     grids that fill a fixed-height pane, so height:auto left the Intercept and
-     Replay panes' content bunched at the top with the rest of the pane empty.
-     flex-direction did nothing for them either. Fuzzer has its own narrower
-     stacking breakpoint so laptop windows retain two usable inputs. */
-  .dual-code-panel,
-  .modal-grid {
-    flex-direction: column;
-    height: auto !important;
-    min-height: 0;
-  }
-
-  .tools-workbench {
-    grid-template-columns: 1fr;
-  }
-
-  .filter-group-wide {
-    grid-column: span 1;
-  }
-
   .mini-table {
     min-width: 0;
   }
 
-  .replay-workbench {
-    grid-template-columns: 1fr;
-    grid-template-rows: minmax(0, 0.9fr) minmax(0, 1.1fr);
+  /* Its table has seven columns and its form is one column of short fields. */
+  #matchReplacePanel > .split-panel {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(120px, 2fr) minmax(0, 3fr);
+  }
+
+  /* The results lie under the sequence they came from. */
+  .sequence-layout {
+    grid-template-columns: minmax(150px, 190px) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 3fr) minmax(0, 2fr);
+  }
+
+  .sequence-list-card {
+    grid-row: 1 / -1;
   }
 }
 
-@media (max-height: 860px) {
-  .proxy-shell {
-    grid-template-rows:
-      auto
-      auto
-      minmax(132px, 1fr)
-      8px
-      minmax(164px, var(--workbench-pane-height, 36vh));
-  }
-
-  .panel-toolbar,
-  .replay-header {
-    padding-top: 12px;
-    padding-bottom: 12px;
-  }
-}
-
-@media (max-width: 1260px) {
-  .proxy-shell {
-    grid-template-rows:
-      auto
-      auto
-      minmax(132px, 1fr)
-      8px
-      minmax(180px, var(--workbench-pane-height, 38vh));
-  }
-
+@container workspace (max-width: 700px) {
   /* Only the request/response split gives up its handle here: those two panes
      are already at their minimums, while the inspector is the pane that most
      needs trimming at this width. */
@@ -8876,26 +8818,33 @@ button.utility-button.replay-tab-add {
   .response-column {
     border-right: none;
   }
-}
-
-@media (max-width: 980px) {
-  .app-shell {
-    padding: 0;
-  }
-
-  .history-table-shell {
-    min-height: 180px;
-  }
 
   .websocket-workbench {
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(240px, 0.95fr) minmax(220px, 1.05fr);
+    grid-template-rows: minmax(0, 0.95fr) minmax(0, 1.05fr);
   }
 
   .websocket-workbench .pane-resizer {
     display: none;
   }
 
+  .websocket-handshake-column {
+    border-bottom: 1px solid var(--line-strong);
+  }
+
+  .tools-workbench {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+  }
+
+  /* The held message lies under the queue. */
+  #interceptPanel > .split-panel {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+
+@container workspace (max-width: 560px) {
   /* Panes stack, and the rail runs down the side of both so the inspector stays
      reachable. Placement is explicit because the stacked rows would otherwise
      auto-place the rail into a third row of its own. */
@@ -8942,6 +8891,81 @@ button.utility-button.replay-tab-add {
     border-bottom: none;
   }
 
+  .replay-tab-strip {
+    flex-wrap: wrap;
+    align-items: stretch;
+  }
+
+  .replay-tab-list {
+    width: 100%;
+  }
+
+  /* The four fields keep to one line, under Send. */
+  .replay-target-bar {
+    grid-template-columns: 86px minmax(60px, 1fr) 64px 96px;
+  }
+
+  .replay-response-copy {
+    max-width: none;
+    text-align: left;
+  }
+}
+
+@media (max-width: 1240px) {
+  /* .split-panel and .split-panel-tight are deliberately not here. They are
+     grids that fill a fixed-height pane, so height:auto left the Intercept and
+     Replay panes' content bunched at the top with the rest of the pane empty.
+     flex-direction did nothing for them either. Fuzzer has its own narrower
+     stacking breakpoint so laptop windows retain two usable inputs. */
+  .dual-code-panel,
+  .modal-grid {
+    flex-direction: column;
+    height: auto !important;
+    min-height: 0;
+  }
+
+  .filter-group-wide {
+    grid-column: span 1;
+  }
+}
+
+@media (max-height: 860px) {
+  .proxy-shell {
+    grid-template-rows:
+      auto
+      auto
+      minmax(132px, 1fr)
+      1px
+      minmax(164px, var(--workbench-pane-height, 36vh));
+  }
+
+  .panel-toolbar,
+  .replay-header {
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+}
+
+@media (max-width: 1260px) {
+  .proxy-shell {
+    grid-template-rows:
+      auto
+      auto
+      minmax(132px, 1fr)
+      1px
+      minmax(180px, var(--workbench-pane-height, 38vh));
+  }
+}
+
+@media (max-width: 980px) {
+  .app-shell {
+    padding: 0;
+  }
+
+  .history-table-shell {
+    min-height: 180px;
+  }
+
   .history-table {
     width: max(100%, var(--history-table-width, 860px));
     min-width: 860px;
@@ -8979,68 +9003,6 @@ button.utility-button.replay-tab-add {
 
   .utility-button.icon-button {
     flex: 0 0 auto;
-  }
-
-  .replay-tab-strip {
-    flex-wrap: wrap;
-    align-items: stretch;
-  }
-
-  .replay-tab-list {
-    width: 100%;
-  }
-
-  .replay-toolbar,
-  .replay-toolbar-actions,
-  .replay-target-cluster,
-  .replay-panel-toolbar {
-    align-items: flex-start;
-  }
-
-  .replay-toolbar,
-  .replay-target-cluster {
-    flex-direction: column;
-  }
-
-  .replay-target-bar {
-    grid-template-columns: 1fr;
-    min-width: 0;
-  }
-
-  .replay-response-copy {
-    max-width: none;
-    text-align: left;
-  }
-
-  .inspector-layout {
-    grid-template-columns: 1fr;
-    grid-template-rows: 42px minmax(0, 1fr);
-  }
-
-  .inspector-column.collapsed .inspector-layout,
-  .lower-workbench.inspector-collapsed .inspector-column .inspector-layout {
-    grid-template-columns: 0 1fr;
-    grid-template-rows: 42px;
-  }
-
-  .inspector-rail {
-    flex-direction: row;
-    order: -1;
-    border-left: none;
-    border-bottom: 1px solid var(--line);
-  }
-
-  .rail-tab {
-    writing-mode: horizontal-tb;
-    transform: none;
-    flex: 1 1 0;
-    padding: 10px;
-    border-bottom: none;
-    border-right: 1px solid var(--line);
-  }
-
-  .rail-tab:last-child {
-    border-right: none;
   }
 
   .history-table {
@@ -9510,10 +9472,10 @@ button.utility-button.replay-tab-add {
   grid-row: 2 / -1;
 }
 
-@media (max-width: 760px) {
+@container workspace (max-width: 700px) {
   .ws-replay-panel {
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(260px, 1fr) minmax(260px, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
   }
 
   #wsReplayPaneResizer {
@@ -10425,7 +10387,7 @@ button.utility-button.replay-tab-add {
 }
 .capture-settings-savebar span { margin-right: auto; color: var(--text-dim); font-size: var(--font-sm); }
 #proxySettingsPanel .runtime-list { padding: 0; }
-@media (max-width: 760px) {
+@container workspace (max-width: 640px) {
   #proxySettingsPanel.capture-settings { grid-template-columns: minmax(0, 1fr); }
   .capture-settings-nav { display: none; }
   .capture-settings-body { padding: 0 16px; }
@@ -10459,7 +10421,7 @@ button.utility-button.replay-tab-add {
 /* A column, not grid rows: the alert and the inactive view are display:none,
    and fixed rows put the map in an auto row as tall as the inspector. */
 .service-map-content, .service-map-api-catalog { flex: 1; }
-.service-map-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-height: var(--control-h); padding: 0 4px; position: relative; }
+.service-map-toolbar { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 10px; min-height: var(--control-h); padding: 8px 14px; border-bottom: 1px solid var(--line); position: relative; }
 /* Every control in the row has the app's compact toolbar box, as in HTTP
    history. The shared .secondary-action alone is a 40px dialog button, so the
    zoom and Filter buttons stood a third taller than their neighbours. */
@@ -10532,7 +10494,7 @@ button.utility-button.replay-tab-add {
 .service-map-product-icon { width: 1em; height: 1em; margin-right: 2px; vertical-align: -0.12em; }
 .service-map-mark svg { width: 16px; height: 16px; }
 .service-map-exposures h4 { color: var(--danger); }
-@media (max-width: 560px) { .service-map-product-filter-controls { grid-template-columns: minmax(0, 1fr); } .service-map-product-filter-controls > button { justify-self: start; } }
+@container workspace (max-width: 560px) { .service-map-product-filter-controls { grid-template-columns: minmax(0, 1fr); } .service-map-product-filter-controls > button { justify-self: start; } }
 .service-map-zoom-controls { display: inline-flex; align-items: center; gap: 4px; }
 .service-map-toolbar .service-map-zoom-controls > .secondary-action { padding-inline: 8px; min-width: 28px; }
 .service-map-zoom-controls > .service-map-zoom-reset { min-width: 48px; font-variant-numeric: tabular-nums; }
@@ -10782,12 +10744,12 @@ button.utility-button.replay-tab-add {
 .service-map-viewport:focus-visible { outline: 2px solid var(--point); outline-offset: -3px; }
 .service-map-workspace button:focus-visible { outline: 2px solid var(--point); outline-offset: 3px; }
 .target-tab:focus-visible { outline: 2px solid var(--point); outline-offset: -2px; }
-@media (max-width: 1000px) {
-  .service-map-content { grid-template-columns: minmax(min(280px, 50%), 1fr) 10px clamp(min(260px, 46%), var(--service-map-detail-width, max(260px, 38%)), calc(100% - 292px)); }
+@container workspace (max-width: 800px) {
+  .service-map-content { grid-template-columns: minmax(min(280px, 50%), 1fr) 1px clamp(min(260px, 46%), var(--service-map-detail-width, max(260px, 38%)), calc(100% - 292px)); }
   .service-map-detail-header { flex-wrap: wrap; }
 }
-@media (max-width: 720px) {
-  .service-map-workspace { overflow: auto; padding: 8px; }
+@container workspace (max-width: 620px) {
+  .service-map-workspace { overflow: auto; }
   .service-map-content, .service-map-api-catalog { flex: none; }
   .service-map-content { grid-template-columns: minmax(0, 1fr); grid-template-rows: 340px minmax(280px, auto); }
   .service-map-resizer { display: none; }
@@ -10971,13 +10933,14 @@ button.utility-button.replay-tab-add {
 .recon-raw-urls li { margin-bottom: 6px; }
 .recon-evidence-item + .recon-evidence-item { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 8px; }
 .recon-pagination { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--text-dim); }
-@media (max-width: 1200px) {
-  .recon-shell { grid-template-columns: minmax(255px, 290px) minmax(340px, 1fr); }
+/* Beside the form the list has the room for one of the two: the details go under it. */
+@container workspace (max-width: 1100px) {
+  .recon-shell { grid-template-columns: minmax(230px, 27%) minmax(0, 1fr); }
   .recon-results { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(150px, 1fr) minmax(120px, 35%); }
   .recon-detail { border-left: 0; border-top: 1px solid var(--line); }
   .list-detail-resizer { display: none; }
 }
-@media (max-width: 760px) {
+@container workspace (max-width: 600px) {
   .recon-shell { display: flex; flex-direction: column; overflow: auto; }
   .recon-setup { flex: 0 0 auto; overflow: visible; }
   .recon-jobs-panel { flex: 0 0 200px; }
@@ -11152,7 +11115,10 @@ button.utility-button.replay-tab-add {
   background: var(--panel-code); color: var(--token-plain-color); font-family: var(--mono); font-size: var(--font-sm); line-height: 1.5;
   white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
 }
-@media (max-width: 760px) {
+@container workspace (max-width: 1100px) {
+  .templates-shell { grid-template-columns: minmax(230px, 27%) minmax(0, 1fr); }
+}
+@container workspace (max-width: 600px) {
   .templates-shell { display: flex; flex-direction: column; overflow: auto; }
   .templates-side { flex: 0 0 auto; overflow: visible; }
   .templates-list { flex: 0 0 650px; }
@@ -11219,7 +11185,7 @@ button.utility-button.replay-tab-add {
   font: var(--font-md)/1.5 var(--mono);
 }
 
-@media (max-width: 620px) {
+@container workspace (max-width: 560px) {
   .fuzzer-header-row {
     flex-wrap: wrap;
     gap: 6px;
@@ -11331,7 +11297,7 @@ button.utility-button.replay-tab-add {
 .fuzzer-shell.fuzzer-results-empty .fuzzer-results-card { flex: 0 0 auto; min-height: 0 !important; border-top: 1px solid var(--line-strong); }
 .fuzzer-shell.fuzzer-results-empty .fuzzer-results-card > .panel-toolbar { padding-bottom: 0; }
 .fuzzer-shell.fuzzer-results-empty .fuzzer-result-tools { border-bottom: 0; }
-@media (max-width: 900px) {
+@container workspace (max-width: 640px) {
   .fuzzer-top-row { flex-direction: column; height: auto !important; min-height: 0; }
   .fuzzer-col-resizer,
   .fuzzer-row-resizer {
@@ -11547,7 +11513,7 @@ button.utility-button.replay-tab-add {
 .tcp-notice { color: var(--text-dim); }
 .tcp-error { color: var(--danger); }
 .tcp-notice:empty, .tcp-error:empty { display: none; }
-@media (max-width: 680px) { .tcp-event-bytes { grid-template-columns: minmax(0, 1fr); gap: 0; } }
+@container workspace (max-width: 560px) { .tcp-event-bytes { grid-template-columns: minmax(0, 1fr); gap: 0; } }
 /* The listener in Capture Settings: where it listens, an arrow, where it goes. */
 .tcp-listener-form { display: grid; gap: 10px; }
 .tcp-listener-route { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }

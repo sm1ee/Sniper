@@ -33,15 +33,15 @@ function fixture({ swapped = false, hidden = false, narrow = false,
   const context = loadFunctions([
     "clamp", "getWebsocketWorkbenchWidths", "applyWebsocketPaneWidth",
     "applySavedWebsocketPaneWidth", "normalizeWebsocketPaneWidth",
-    "resetWebsocketPaneWidth", "bindWebsocketPaneResizer",
+    "resetWebsocketPaneWidth", "bindWebsocketPaneResizer", "centreWithin",
   ], {
     els, state,
     // These are horizontal track limits in the existing UI. The separate 220
     // constant is a vertical workbench-height minimum, not a frame-pane width.
     WEBSOCKET_WORKBENCH_MIN_WIDTHS: { handshake: 360, frames: 320 },
-    WEBSOCKET_WORKBENCH_BREAKPOINT: "(max-width: 980px)",
-    window: { matchMedia() { return { matches: narrow }; } },
+    WEBSOCKET_WORKBENCH_BREAKPOINT: 700,
     document: {
+      querySelector: () => ({ clientWidth: narrow ? 700 : 701 }),
       body: { classList },
       addEventListener(name, listener) { documentListeners.set(name, listener); },
       removeEventListener(name) { documentListeners.delete(name); },

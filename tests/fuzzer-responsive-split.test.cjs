@@ -53,14 +53,14 @@ test('zero-width hidden editors do not begin a resize or store an invalid ratio'
 });
 
 test('every stacked breakpoint hides ineffective drag handles and keeps editor minimums', () => {
-  const start = css.indexOf('@media (max-width: 900px)');
+  const start = css.indexOf('@container workspace (max-width: 640px) {\n  .fuzzer-top-row');
   const end = css.length;
-  assert.ok(start >= 0 && end > start, 'Expected the complete 900px breakpoint block');
+  assert.ok(start >= 0 && end > start, 'Expected the complete stacked block');
   const stacked = css.slice(start, end);
   assert.match(stacked, /\.fuzzer-top-row\s*\{[^}]*flex-direction: column;[^}]*height: auto !important;/);
   assert.match(stacked, /\.fuzzer-payloads-card\s*\{[^}]*flex: none !important;[^}]*min-height: 220px;/);
   assert.match(stacked, /\.fuzzer-col-resizer,\s*\.fuzzer-row-resizer\s*\{\s*display: none;/);
-  const narrow = css.slice(css.lastIndexOf('@media (max-width: 620px)'));
+  const narrow = css.slice(css.indexOf('@container workspace (max-width: 560px) {\n  .fuzzer-header-row'));
   assert.match(narrow, /\.fuzzer-top-row > \.fuzzer-payloads-card\s*\{[^}]*min-width: 0;/);
 });
 

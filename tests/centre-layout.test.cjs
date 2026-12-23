@@ -21,3 +21,20 @@ test("a pane has no frame, and what parts two of them is a line", () => {
   assert.match(rule(":is(.split-panel, .tools-workbench, .sequence-layout, .recon-shell, .templates-shell)"), /gap: 1px;\s*background: var\(--line-strong\);/);
 });
 
+test("a screen is arranged by the centre's width, not the window's", () => {
+  assert.match(rule(".workspace"), /container: workspace \/ inline-size;/);
+  // What stays with the window: the top strip, dialogs and what they hold.
+  for (const block of css.split(/\n(?=@media \(max-width)/).slice(1)) {
+    const body = block.slice(0, block.indexOf("\n}\n"));
+    assert.doesNotMatch(body, /\.(lower-workbench|replay-workbench|recon-shell|templates-shell|sequence-layout|fuzzer-top-row|tools-workbench|websocket-workbench|service-map-content)\b/, body.slice(0, 60));
+  }
+  assert.doesNotMatch(appSource, /matchMedia\("?\(?max-width/);
+  assert.doesNotMatch(appSource, /matchMedia\([A-Z_]+BREAKPOINT\)/);
+});
+
+test("the room asked for in code is the centre's", () => {
+  const f = loadFunctions(["centreWithin"], { document: { querySelector: (name) => (name === ".workspace" ? { clientWidth: 860 } : null) } });
+  assert.equal(f.centreWithin(900), true);
+  assert.equal(f.centreWithin(860), true);
+  assert.equal(f.centreWithin(700), false);
+});

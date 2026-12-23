@@ -122,7 +122,7 @@ test('helpers load before app and disclosures keep bounded responsive controls',
   for (const node of tags.filter(node => node.tag === 'details')) assert.ok(!('open' in node.attrs));
   assert.match(css, /\.fuzzer-disclosure-body\s*\{[^}]*max-height:[^}]*overflow: auto;/s);
   assert.match(css, /\.fuzzer-top-row \.editor-panel\s*\{[^}]*min-height: 80px;/s);
-  assert.match(css, /@media \(max-width: 620px\)\s*\{[\s\S]*\.fuzzer-filter-grid/);
+  assert.match(css, /@container workspace \(max-width: 560px\)\s*\{[\s\S]*\.fuzzer-filter-grid/);
   assert.match(css, /\.fuzzer-disclosure > summary:focus-visible/);
 });
 
@@ -233,7 +233,7 @@ test('manual payload input names replacement values without opening a generator'
 test('help wraps, and the editors keep their least height', () => {
   assert.match(css, /\.fuzzer-shell \.fuzzer-help\s*\{[^}]*font-size: var\(--font-xs\);[^}]*line-height: 1\.5;[^}]*overflow-wrap: anywhere;/);
   assert.match(css, /\.fuzzer-top-row \.editor-panel\s*\{[^}]*flex: 1 0 80px;[^}]*min-height: 80px;/);
-  const narrow = css.slice(css.indexOf('@media (max-width: 900px)'));
+  const narrow = css.slice(css.indexOf('@container workspace (max-width: 640px) {\n  .fuzzer-top-row'));
   assert.match(narrow, /\.fuzzer-top-row \.editor-panel\s*\{[^}]*min-height: 100px;/);
   assert.match(css, /\.fuzzer-top-row > \.fuzzer-template-card,\s*\.fuzzer-top-row > \.fuzzer-payloads-card\s*\{[^}]*overflow: auto;/);
 });

@@ -931,18 +931,19 @@ let curlImportReturnFocus = null;
 const filterSettingsEditedControls = new Set();
 let activeConfirmDialog = null;
 
-const WORKBENCH_STACK_BREAKPOINT = "(max-width: 1260px)";
+// Widths of the centre, the same as its `@container workspace` rules have.
+const WORKBENCH_STACK_BREAKPOINT = 700;
 // The inspector keeps its handle well past the point where request and response
-// give theirs up: those two hit their minimums at 1260px, but the inspector is
+// give theirs up: those two hit their minimums first, but the inspector is
 // exactly the pane an operator wants to trim on a narrow window. It only stops
-// being resizable at 980px, where the panes stack and the panel is hidden.
-const INSPECTOR_STACK_BREAKPOINT = "(max-width: 980px)";
+// being resizable where the panes stack and the panel is hidden.
+const INSPECTOR_STACK_BREAKPOINT = 560;
 const WORKBENCH_MIN_WIDTHS = {
   request: 320,
   response: 320,
   inspector: 240,
 };
-const WEBSOCKET_WORKBENCH_BREAKPOINT = "(max-width: 980px)";
+const WEBSOCKET_WORKBENCH_BREAKPOINT = 700;
 const WEBSOCKET_WORKBENCH_MIN_WIDTHS = {
   handshake: 360,
   frames: 320,
@@ -3394,11 +3395,12 @@ function bindEvents() {
     });
   }
 
-  window.addEventListener("resize", () => {
+  // The centre changes with the window and with each panel beside it.
+  new ResizeObserver(() => {
     normalizeWorkbenchPaneWidths();
     normalizeWebsocketPaneWidth();
     normalizeWorkbenchStackHeight();
-  });
+  }).observe(document.querySelector(".workspace"));
 
 }
 
@@ -29366,7 +29368,7 @@ function bindServiceMapResizer(handle) {
   bindHorizontalWidthResizer(handle, {
     sign: -1,
     persist: true,
-    canStart: () => Boolean(detail && !window.matchMedia("(max-width: 720px)").matches),
+    canStart: () => Boolean(detail && !centreWithin(620)),
     getWidth: () => detail?.getBoundingClientRect().width || SERVICE_MAP_DETAIL_MIN_WIDTH,
     setWidth: (width) => {
       const room = (content?.getBoundingClientRect().width || 0) - SERVICE_MAP_GRAPH_MIN_WIDTH;
@@ -31153,12 +31155,18 @@ function bindWorkbenchStackResizer(handle) {
   });
 }
 
+// Whether the centre is this narrow. A panel open at each side takes 600px and
+// more of the window, so the window's own width says little about it.
+function centreWithin(width) {
+  return (document.querySelector(".workspace")?.clientWidth ?? 0) <= width;
+}
+
 function bindPaneResizer(handle, mode) {
   if (!handle) return;
   handle.addEventListener("dblclick", () => { resetWorkbenchPaneWidths(); scheduleUiSettingsSave(); });
   const stackBreakpoint = mode === "response-inspector" ? INSPECTOR_STACK_BREAKPOINT : WORKBENCH_STACK_BREAKPOINT;
   handle.addEventListener("mousedown", (event) => {
-    if (window.matchMedia(stackBreakpoint).matches) return;
+    if (centreWithin(stackBreakpoint)) return;
     event.preventDefault();
     const start = getWorkbenchWidths();
     if (!start) return;
@@ -31203,7 +31211,7 @@ function applySavedWorkbenchPaneWidths() {
     return;
   }
   const totalWidth = els.lowerWorkbench.getBoundingClientRect().width;
-  if (!totalWidth || window.matchMedia(INSPECTOR_STACK_BREAKPOINT).matches) {
+  if (!totalWidth || centreWithin(INSPECTOR_STACK_BREAKPOINT)) {
     return;
   }
   const currentRequestWidth = els.requestColumn?.getBoundingClientRect().width || totalWidth / 3;
@@ -31238,7 +31246,7 @@ function applyWorkbenchPaneWidths(
   // Below the stack breakpoint the panes are two equal fr tracks that ignore
   // these variables, so recording what they currently measure would quietly
   // flatten a split the operator chose on a wider window.
-  if (!window.matchMedia(WORKBENCH_STACK_BREAKPOINT).matches) {
+  if (!centreWithin(WORKBENCH_STACK_BREAKPOINT)) {
     const requestPercent = clamp((requestWidth / totalWidth) * 100, 18, 72);
     const responsePercent = clamp((responseWidth / totalWidth) * 100, 18, 72);
     // fr, not %: these two tracks have to soak up whatever the fixed tracks beside
@@ -31277,13 +31285,15 @@ function applyWorkbenchPaneWidths(
 }
 
 function normalizeWorkbenchPaneWidths(options = {}) {
-  if (!els.lowerWorkbench || window.matchMedia(WORKBENCH_STACK_BREAKPOINT).matches) {
+  if (!els.lowerWorkbench || centreWithin(WORKBENCH_STACK_BREAKPOINT)) {
     return;
   }
 
   const hasCustomWidths = els.lowerWorkbench.style.getPropertyValue("--request-pane-width")
     || els.lowerWorkbench.style.getPropertyValue("--response-pane-width");
   if (!hasCustomWidths) {
+    // Saved widths that found the centre too narrow for them.
+    if (state.workbenchPaneWidths) applySavedWorkbenchPaneWidths();
     return;
   }
 
@@ -31325,7 +31335,7 @@ function bindWebsocketPaneResizer(handle) {
   if (!handle) return;
   handle.addEventListener("dblclick", () => { resetWebsocketPaneWidth(); scheduleUiSettingsSave(); });
   handle.addEventListener("mousedown", (event) => {
-    if (window.matchMedia(WEBSOCKET_WORKBENCH_BREAKPOINT).matches) return;
+    if (centreWithin(WEBSOCKET_WORKBENCH_BREAKPOINT)) return;
     event.preventDefault();
     const start = getWebsocketWorkbenchWidths();
     if (!start) return;
@@ -31381,7 +31391,7 @@ function applySavedWebsocketPaneWidth() {
     resetWebsocketPaneWidth(false);
     return;
   }
-  if (window.matchMedia(WEBSOCKET_WORKBENCH_BREAKPOINT).matches) {
+  if (centreWithin(WEBSOCKET_WORKBENCH_BREAKPOINT)) {
     return;
   }
   const bounds = getWebsocketWorkbenchWidths();
@@ -31395,7 +31405,7 @@ function normalizeWebsocketPaneWidth(options = {}) {
   if (!els.websocketWorkbench) {
     return;
   }
-  if (window.matchMedia(WEBSOCKET_WORKBENCH_BREAKPOINT).matches) {
+  if (centreWithin(WEBSOCKET_WORKBENCH_BREAKPOINT)) {
     resetWebsocketPaneWidth(false);
     return;
   }

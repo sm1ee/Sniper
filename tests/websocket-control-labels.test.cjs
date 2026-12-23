@@ -222,7 +222,7 @@ test("the History toolbars wrap when they have no room for their fields", () => 
 test("toolbar change retains the original stack allocation and lower-pane minima", () => {
   assert.match(css, /\.stack-panel > \.panel-card-top\s*\{\s*flex: 0 1 25%;\s*min-height: 120px;\s*overflow: hidden;\s*\}/);
   assert.match(css, /\.stack-panel > \.websocket-workbench\s*\{\s*flex: 1 1 75%;\s*min-height: 220px;\s*\}/);
-  assert.match(css, /grid-template-rows: minmax\(240px, 0\.95fr\) minmax\(220px, 1\.05fr\);/);
+  assert.match(css, /grid-template-rows: minmax\(0, 0\.95fr\) minmax\(0, 1\.05fr\);/);
 });
 
 test("explicit WebSocket split preferences survive reapplication and reset restores CSS", () => {
