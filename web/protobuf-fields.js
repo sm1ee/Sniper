@@ -222,7 +222,7 @@
       else if (!p.formatChosen || p.format === "graphql") p.format = formatFromMime(message);
       // Other pane redraws must not reset this inspector's page or scroll.
       const key = [source.owner, sourceError, message?.body ?? message?.body_preview ?? "",
-        message?.body_encoding, Boolean(message?.preview_truncated), Boolean(message), source.revision, source.editable, source.requestText, p.format, p.messageIndex,
+        message?.body_encoding, Boolean(message?.preview_truncated), Boolean(message), source.revision, source.editable, Boolean(source.writeText), source.requestText, p.format, p.messageIndex,
         JSON.stringify((message?.headers || []).map(h => [String(h.name).toLowerCase(), String(h.value)]))];
       if (p.sourceKey && key.every((value, index) => value === p.sourceKey[index])) continue;
       p.sourceKey = key;

@@ -157,6 +157,26 @@ test("the query in a URL is edited in the request line, and the Pretty view does
   assert.match(pretty.a.requestText, /Content-Length: 18\n\n\{"query":"\{ bc \}"\}$/);
 });
 
+test("the query of a request line that ends the text is edited too", () => {
+  const f = replay("GET /graphql?query=%7Bme%7D HTTP/1.1");
+  f.button.listeners.click();
+  f.type(f.inputs()[0], "{you}");
+  assert.match(f.a.requestText, /^GET \/graphql\?query=%7Byou%7D HTTP\/1\.1\s*$/);
+});
+
+test("the view can be written in as soon as the request can", () => {
+  const f = replay(REQUEST, "pretty");
+  const show = (view) => {
+    f.context.state.replayMessageViews.request = view;
+    f.context.SniperProtobufFields.sync();
+    return f.inputs()[0].readOnly;
+  };
+  f.button.listeners.click();
+  assert.equal(show("pretty"), false);
+  assert.equal(show("hex"), true, "an edit here would be lost");
+  assert.equal(show("pretty"), false);
+});
+
 test("the Hex view is read only, and a request that is no GraphQL keeps its Fields", () => {
   const hex = replay(REQUEST, "hex");
   hex.button.listeners.click();
