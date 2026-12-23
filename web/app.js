@@ -39045,6 +39045,7 @@ function bindSignIns() {
     now: Date.now,
     request: fetch.bind(window),
     session: currentSessionId,
+    otherSession: (id) => id !== currentSessionId() && state.sessions.find((entry) => entry.id === id)?.name,
     tab: getActiveReplayTab,
     draft(tab) {
       const request = deriveRepeaterRequest(tab);

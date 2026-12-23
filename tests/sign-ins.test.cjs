@@ -48,6 +48,7 @@ function fixture(answers = {}) {
       return { ok: !refused, json: async () => answer, text: async () => answer?.message || "" };
     },
     session: () => "s1",
+    otherSession: (id) => id !== "s1" && "Session B",
     tab: () => app.active,
     draft: () => ({ request: { host: "shop.example.com" }, target: null }),
     // As the page does it: the response of another request goes.
@@ -173,7 +174,7 @@ test("one line says who looks signed out, and Update says where the values are f
   const f = fixture({
     "/api/transactions/r1/sign-in": { name: "user B", host: SHOP, signs_in: true, signed_out: true },
     "/api/sign-ins/for": { host: SHOP, names: ["user B"], carries: "user B" },
-    "/api/sign-ins/update": saved("user B", { hosts: [
+    "/api/sign-ins/update": saved("user B", { session_id: "s2", hosts: [
       { host: "https://api.example.com", headers: [], request: 3, captured_at: "2026-01-01T01:00:00Z" },
       { host: SHOP, headers: [], request: 128, captured_at: "2026-01-01T09:58:00Z" }] }),
     "/api/sign-ins/put": { request: {}, text: "GET / HTTP/1.1\nCookie: s=9\n\n" },
@@ -194,14 +195,14 @@ test("one line says who looks signed out, and Update says where the values are f
   assert.deepEqual(updates.map(([, body]) => body), [{ name: "user B", host: SHOP }]);
   assert.equal(f.page.activeElement, "request", "the button is gone, and had the focus");
   assert.equal(f.tab.requestText, "GET / HTTP/1.1\nCookie: s=9\n\n");
-  assert.equal(f.line(), "From #128, 2 min ago");
+  assert.equal(f.line(), "From #128 in Session B, 2 min ago");
   // It is about the values that are in the request: another choice ends it.
   await f.controller.signIn(f.tab, null);
   assert.equal(f.line(), null);
   await f.receive("r1");
   f.get("replaySignInUpdate").press();
   await settle();
-  assert.equal(f.line(), "From #128, 2 min ago");
+  assert.equal(f.line(), "From #128 in Session B, 2 min ago");
   // Another tab has no line, and the next answer takes it away.
   const own = f.app.active;
   f.app.active = { id: "t2", requestText: "", responseRecord: null };

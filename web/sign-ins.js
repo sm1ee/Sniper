@@ -151,7 +151,9 @@
           : (await call("/api/sign-ins")).find((other) => other.name === name);
         const from = now?.hosts.find((other) => other.host === host);
         await signIn(tab, name);
-        lines.set(tab, { said: from && `From #${from.request}, ${ago(from.captured_at, app.now())}` });
+        const other = app.otherSession(now?.session_id);
+        const number = from && `From #${from.request}${other ? ` in ${other}` : ""}`;
+        lines.set(tab, { said: number && `${number}, ${ago(from.captured_at, app.now())}` });
         // The button goes, and takes the focus with it.
         if (app.document.activeElement === button) app.focusRequest();
       } catch (error) {
