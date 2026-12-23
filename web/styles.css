@@ -7587,11 +7587,25 @@ button.utility-button.replay-tab-add {
   background: rgba(169, 186, 205, 0.7);
 }
 
-.findings-table .detail-chip {
-  min-height: 16px;
+/* How many are under a row: as tall as a severity badge, and so as the line. */
+.findings-table .findings-count {
+  flex: none;
+  min-height: 0;
   padding: 0 6px;
-  font-size: var(--font-2xs);
+  border-color: var(--line-strong);
+  border-radius: 3px;
+  background: none;
+  line-height: calc(var(--font-2xs) + 3px);
+  font-variant-numeric: tabular-nums;
 }
+.findings-table .findings-count:hover,
+.findings-table .findings-count[aria-expanded="true"] {
+  border-color: var(--point-border);
+  color: var(--point);
+}
+.findings-title { display: flex; align-items: center; gap: 6px; }
+.findings-title > span { overflow: hidden; text-overflow: ellipsis; }
+.findings-table td.findings-under { padding-left: 24px; color: var(--text-soft); }
 .findings-table .history-row { cursor: pointer; }
 .findings-table .history-row:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .findings-table .history-row.selected {

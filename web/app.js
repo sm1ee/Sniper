@@ -13136,6 +13136,7 @@ function resetFindingsUiState() {
     findingsListRefreshTimer = 0;
   }
   state._findingsEntries = [];
+  state._findingsOpenGroups?.clear();
   clearFindingDetail();
   renderFindings();
   updateFindingsBadge();
@@ -13360,6 +13361,55 @@ function getFilteredFindings() {
   return filtered;
 }
 
+// The server lists a finding once per host and endpoint, or per value it found.
+// Here those of one check on one host are one row, which the most severe stands
+// for, of those the newest, and the others are under it while it is open. What
+// the agent wrote stays alone: two of one title are two things it saw.
+// The rows come in the order given; a group is where the one that stands for it is.
+function groupFindings(findings) {
+  const open = state._findingsOpenGroups ||= new Set();
+  const byKey = new Map();
+  const byId = state._findingsGroups = new Map();
+  const rank = (finding) => SEVERITY_ORDER[finding.severity] ?? 5;
+  for (const finding of findings) {
+    const key = finding.rule_id?.startsWith("agent:") ? finding.id
+      : JSON.stringify([finding.rule_id, finding.category, finding.title,
+        displayHost(finding.host, finding.scheme || "https").toLowerCase()]);
+    let group = byKey.get(key);
+    if (!group) byKey.set(key, group = { key, first: finding, findings: [] });
+    group.findings.push(finding);
+    byId.set(finding.id, group);
+    const order = rank(finding) - rank(group.first) || Date.parse(group.first.found_at) - Date.parse(finding.found_at);
+    if (order < 0) group.first = finding;
+  }
+  // One that comes in must not take the finding that is read out of a closed row.
+  const read = byId.get(selectedFindingId);
+  if (read && !open.has(read.key)) read.first = read.findings.find((finding) => finding.id === selectedFindingId);
+  return findings.flatMap((finding) => {
+    const { key, first, findings: all } = byId.get(finding.id);
+    if (first !== finding) return [];
+    return open.has(key) ? [first, ...all.filter((other) => other !== first)] : [first];
+  });
+}
+
+// Opens or closes the row that holds this finding. False when there is nothing
+// to open or close.
+function toggleFindingsGroup(id, open) {
+  const group = state._findingsGroups?.get(id);
+  const groups = state._findingsOpenGroups;
+  if (!group || group.findings.length < 2 || groups.has(group.key) === open) return false;
+  if (open) groups.add(group.key); else groups.delete(group.key);
+  // One under it that is read goes out of the list, so its row is read instead.
+  const hidesRead = !open && selectedFindingId !== group.first.id && group.findings.some((finding) => finding.id === selectedFindingId);
+  if (hidesRead) selectedFindingId = group.first.id;
+  renderFindings();
+  if (hidesRead) {
+    updateFindingsSelection(selectedFindingId);
+    loadFindingDetail(selectedFindingId);
+  }
+  return true;
+}
+
 function toggleFindingsSort(key) {
   if (findingsSortKey === key) {
     findingsSortDir = findingsSortDir === "asc" ? "desc" : "asc";
@@ -13438,7 +13488,7 @@ function ensureFindingsCategoryOption(category, options = {}) {
 function renderFindings() {
   if (!els.findingsBody) return;
   updateCategoryFilter();
-  state._findingsEntries = getFilteredFindings();
+  state._findingsEntries = groupFindings(getFilteredFindings());
   if (selectedFindingId && !state._findingsEntries.some((finding) => finding.id === selectedFindingId)) {
     clearFindingDetail();
   }
@@ -13516,6 +13566,11 @@ function renderFindingsVirtual() {
     const rows = [];
     for (let i = startIdx; i < endIdx; i++) {
       const f = entries[i];
+      const group = state._findingsGroups?.get(f.id);
+      const count = group?.first === f ? group.findings.length : 1;
+      const title = count > 1
+        ? `<div class="findings-title"><span>${escapeHtml(f.title)}</span><button type="button" class="detail-chip findings-count" tabindex="-1" aria-expanded="${state._findingsOpenGroups.has(group.key)}">×${count.toLocaleString()}</button></div>`
+        : escapeHtml(f.title);
       const selected = !hasQuery && f.id === selectedFindingId ? " selected" : "";
       // HTTPS captured through CONNECT keeps the tunnel's ":443", which Replay
       // and scans store without, so leave the default port out as History does.
@@ -13525,7 +13580,7 @@ function renderFindingsVirtual() {
       rows.push(`<tr class="history-row${selected}" data-finding-id="${f.id}" data-record-id="${f.record_id}">
         <td class="findings-col-severity"><span class="severity-badge ${severityClass(f.severity)}">${severityLabel(f.severity)}</span></td>
         <td class="findings-col-category">${escapeHtml(f.category)}</td>
-        <td class="findings-col-title">${escapeHtml(f.title)}</td>
+        <td class="findings-col-title${group && group.first !== f ? " findings-under" : ""}">${title}</td>
         <td class="findings-col-host">${escapeHtml(displayHost(f.host, f.scheme || "https"))}</td>
         <td class="findings-col-path">${escapeHtml(f.path)}</td>
         <td class="findings-col-time">${escapeHtml(formatTimestamp(f.found_at))}</td>
@@ -14848,13 +14903,17 @@ function bindFindingsEvents() {
       const row = event.target.closest("tr[data-finding-id]");
       if (!row) return;
       const id = row.dataset.findingId;
+      if (event.target.closest(".findings-count")) {
+        toggleFindingsGroup(id, !state._findingsOpenGroups.has(state._findingsGroups.get(id).key));
+        return;
+      }
       selectedFindingId = id;
       updateFindingsSelection(id);
       loadFindingDetail(id);
     });
     els.findingsBody.addEventListener("dblclick", (event) => {
       const row = event.target.closest("tr[data-finding-id]");
-      if (!row) return;
+      if (!row || event.target.closest(".findings-count")) return;
       const recordId = row.dataset.recordId;
       if (recordId) jumpToTransaction(recordId);
     });
@@ -14954,12 +15013,14 @@ function bindFindingsEvents() {
   document.addEventListener("keydown", (e) => {
     // Only handle when findings tab is active and owns unmodified arrow keys
     if (state.activeTool !== "proxy" || state.activeProxyTab !== "findings") return;
-    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
     if (e.defaultPrevented || getActiveModalAction()) return;
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
     if (isEditableTarget(e.target)) return;
     if (e.key === "ArrowDown") { e.preventDefault(); findingsArrowNav(1); }
     if (e.key === "ArrowUp") { e.preventDefault(); findingsArrowNav(-1); }
+    if (e.key === "ArrowRight" && toggleFindingsGroup(selectedFindingId, true)) e.preventDefault();
+    if (e.key === "ArrowLeft" && toggleFindingsGroup(selectedFindingId, false)) e.preventDefault();
   });
 
   // Findings detail search

@@ -122,7 +122,7 @@ function fixture() {
   }
   function doubleClickFinding() {
     const row = { dataset: { findingId: finding.id, recordId: record.id } };
-    els.findingsBody.listeners.dblclick({ target: { closest: () => row } });
+    els.findingsBody.listeners.dblclick({ target: { closest: selector => selector.startsWith('tr') ? row : null } });
   }
   function clickJump() { els.findingsDetailJump.click(); assert.equal(state.activeProxyTab, 'http-history'); }
   async function returnToFindings(checkSelected = true) {

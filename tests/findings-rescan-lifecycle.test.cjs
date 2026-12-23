@@ -110,7 +110,7 @@ function fixture() {
   const click = (name = "findingsRescanButton") => { els[name].listeners.click({}); return works.at(-1); };
   function select(id) {
     const selected = row(id);
-    els.findingsBody.listeners.click({ target: { closest: () => selected } });
+    els.findingsBody.listeners.click({ target: { closest: selector => selector.startsWith("tr") ? selected : null } });
     return reads.at(-1);
   }
   async function loadDetail(id) {

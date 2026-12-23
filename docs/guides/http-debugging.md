@@ -394,6 +394,11 @@ finding get a severity badge in Notes, a row tint (Settings ▸ Display) that th
 colour filter can gather, and the highlighted evidence. A note or colour tag you
 set takes precedence.
 
+In the Findings list, one issue on one host is one row, however many paths it was
+found on: `×42` says how many. Press the count, or `→` on the selected row, to
+open them below it, and `←` to close it. The most severe one stands for the row,
+of those the newest. What the agent added is never put together.
+
 ## Trusting the CA, and what that means
 
 Sniper reads HTTPS by terminating TLS. It creates one root CA on first run,
