@@ -33050,7 +33050,7 @@ function highlightJson(text) {
   while ((match = tokenPattern.exec(source)) !== null) {
     html += escapeHtml(source.slice(cursor, match.index));
     const [token, key, str, num, bool, nul, punct] = match;
-    if (key) html += `<span class="json-key">${escapeHtml(key)}</span>:`;
+    if (key) html += `<span class="json-key">${escapeHtml(key)}</span>${escapeHtml(token.slice(key.length))}`;
     else if (str) html += `<span class="json-string">${escapeHtml(str)}</span>`;
     else if (num) html += `<span class="json-number">${escapeHtml(num)}</span>`;
     else if (bool) html += `<span class="json-bool">${escapeHtml(bool)}</span>`;

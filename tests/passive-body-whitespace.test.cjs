@@ -8,7 +8,7 @@ const els = {
   frameDetailResizer: element(), frameDetailPanel: element(),
 };
 const c = loadFunctions([
-  "highlightBodyLine", "highlightJsonLine", "escapeHtml", "looksLikeJson", "looksLikeMarkup",
+  "highlightBodyLine", "highlightJsonLine", "highlightJson", "escapeHtml", "looksLikeJson", "looksLikeMarkup",
   "looksLikeFormEncoded", "showFrameDetail", "prettyJsonText", "formatSize",
 ], { els });
 function visibleText(html) {
@@ -26,6 +26,7 @@ for (const text of [
   test(`JSON highlighting preserves key separators in ${JSON.stringify(text)}`, () => {
     assert.equal(visibleText(c.highlightJsonLine(text)), text);
     assert.equal(visibleText(c.highlightBodyLine(text, "json")), text);
+    assert.equal(visibleText(c.highlightJson(text)), text, "the WebSocket message editor sends what it shows");
   });
 }
 
