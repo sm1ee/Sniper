@@ -2769,6 +2769,7 @@ impl AppState {
             runtime: session.runtime.snapshot().await.redacted_for_read(),
             startup: self.startup.view(active_addr).await,
             active_session,
+            start_refusal: self.sessions.refused_at_start(),
         }
     }
 
@@ -3310,6 +3311,10 @@ pub struct RuntimeInfo {
     pub runtime: crate::runtime::RuntimeSettingsSnapshot,
     pub startup: StartupSettingsView,
     pub active_session: SessionSummary,
+    /// Why the session that should be the active one did not open, and which
+    /// one records in its place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_refusal: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

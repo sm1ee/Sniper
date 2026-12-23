@@ -149,8 +149,9 @@ directorio de sesiones. Después, cambia el nombre de la cuarentena a
 `<session UUID>` para conservar la sesión, o muévela a otro lugar.
 
 Una sesión que no se abre no detiene a las demás. Si era la activa, Sniper
-arranca con la que se abrió por última vez antes de ella, y el Logger nombra la
-que no se abrió.
+arranca con la que se abrió por última vez antes de ella. La ventana lo dice al
+cargar, y el Logger nombra la que no se abrió. El siguiente arranque vuelve a
+probar primero esa sesión, salvo que entretanto se haya activado otra.
 
 ## Búsqueda en el historial HTTP
 

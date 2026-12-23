@@ -201,6 +201,18 @@ test("a failed update is told once", async () => {
   assert.deepEqual(toasts, [["Did not update. The new version did not start.", "error", 12000]]);
 });
 
+// Traffic goes into another session than the person left active: not only in Logger.
+test("a session that did not open is told when the window loads", async () => {
+  for (const start_refusal of [undefined, "“Default session” did not open: no disk space. Requests are recorded in “Other”."]) {
+    const f = fixture(), toasts = [];
+    f.context.showToast = (...toast) => toasts.push(toast);
+    f.context.loadSettings = async () => { f.state.settings = { start_refusal }; };
+    f.context.init();
+    await nextTurn();
+    assert.deepEqual(toasts, start_refusal ? [[start_refusal, "error", 12000]] : []);
+  }
+});
+
 test("a slow read that finishes after a newer one cannot replace its answer", async () => {
   const f = fixture();
   const older = f.context.loadAppVersionInfo();

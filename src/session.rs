@@ -480,6 +480,10 @@ pub fn directory_bytes(dir: &Path) -> u64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SessionRegistrySnapshot {
     active_session_id: Uuid,
+    /// The session that should be the active one, but did not open at the last
+    /// start. The next start tries it first, unless the person activates one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reopen_session_id: Option<Uuid>,
     sessions: Vec<SessionMetadata>,
     #[serde(default)]
     deleted_session_ids: Vec<Uuid>,
@@ -488,6 +492,8 @@ struct SessionRegistrySnapshot {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct StoredSessionRegistrySnapshot {
     active_session_id: Option<Uuid>,
+    #[serde(default)]
+    reopen_session_id: Option<Uuid>,
     #[serde(default)]
     sessions: Vec<SessionMetadata>,
     #[serde(default)]
@@ -504,6 +510,7 @@ impl StoredSessionRegistrySnapshot {
         (
             SessionRegistrySnapshot {
                 active_session_id,
+                reopen_session_id: self.reopen_session_id,
                 sessions: self.sessions,
                 deleted_session_ids: self.deleted_session_ids,
             },
@@ -2255,6 +2262,8 @@ pub struct SessionRegistry {
     max_transaction_entries: usize,
     max_frames_per_session: usize,
     inner: RwLock<SessionRegistrySnapshot>,
+    /// The session that should be the active one and why it did not open.
+    refused_at_start: Option<(Uuid, String)>,
     #[cfg(test)]
     rename_fault: std::sync::Mutex<Option<SessionRenameFault>>,
     #[cfg(test)]
@@ -2434,10 +2443,13 @@ impl SessionRegistry {
 
         // The registry has the counts of each session's last full save. What it
         // took in after that is in its journals alone if Sniper was killed.
-        let active_session_id = registry.active_session_id;
+        let first_id = registry
+            .reopen_session_id
+            .filter(|id| registry.sessions.iter().any(|session| session.id == *id))
+            .unwrap_or(registry.active_session_id);
         for session in &mut registry.sessions {
             let storage_dir = session_dir(&root_dir, session.id);
-            if session.id == active_session_id || !has_journaled_traffic(&storage_dir) {
+            if session.id == first_id || !has_journaled_traffic(&storage_dir) {
                 continue;
             }
             match load_session_snapshot_read_only(
@@ -2465,13 +2477,14 @@ impl SessionRegistry {
             write_json(&registry_path, &registry)?;
         }
 
-        let this = Self {
+        let mut this = Self {
             root_dir,
             registry_path,
             max_entries,
             max_transaction_entries,
             max_frames_per_session,
             inner: RwLock::new(registry.clone()),
+            refused_at_start: None,
             #[cfg(test)]
             rename_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -2489,17 +2502,23 @@ impl SessionRegistry {
         };
         // The active session, or else the one opened last before it: what is
         // wrong with one session must not keep the others out of reach.
-        let mut candidates =
-            this.ordered_sessions(|session, active| (!active, session.id, session.name.clone()));
-        candidates.sort_by_key(|(not_active, ..)| *not_active);
-        let mut refused = None;
+        let mut candidates = this.ordered_sessions(|session, active| {
+            (
+                (session.id != first_id, !active),
+                session.id,
+                session.name.clone(),
+            )
+        });
+        candidates.sort_by_key(|(order, ..)| *order);
+        let mut refused: Option<(Uuid, String, anyhow::Error)> = None;
         for (_, id, name) in candidates {
             match this.load_context(id) {
                 Ok(context) => {
+                    let instead_of = refused.as_ref().map(|(id, ..)| *id);
                     // Not before it is open: a start that opens none must not
                     // leave another session active than the one it found.
-                    context.replace_metadata(this.touch_active_session(id)?);
-                    if let Some((name, error)) = refused {
+                    context.replace_metadata(this.touch_active_session(id, instead_of)?);
+                    if let Some((id, name, error)) = refused {
                         context.event_log.push_at_load(EventLogEntry::new(
                             EventLevel::Error,
                             "session",
@@ -2507,18 +2526,19 @@ impl SessionRegistry {
                             format!("{name}: {error:#}"),
                             None,
                         ));
+                        this.refused_at_start = Some((id, format!("{error:#}")));
                     }
                     return Ok((this, context));
                 }
                 Err(error) => {
                     warn!(?error, session_id = %id, "a session did not open at the start");
-                    refused.get_or_insert((name, error));
+                    refused.get_or_insert((id, name, error));
                 }
             }
         }
         Err(refused.map_or_else(
             || anyhow!("there is no session to open"),
-            |(_, error)| error,
+            |(.., error)| error,
         ))
     }
 
@@ -2636,7 +2656,7 @@ impl SessionRegistry {
     }
 
     pub fn activate_session(&self, id: Uuid) -> Result<SessionMetadata> {
-        self.touch_active_session(id)
+        self.touch_active_session(id, None)
     }
 
     /// Puts the session in a group, or takes it out when the name is blank
@@ -3232,17 +3252,47 @@ impl SessionRegistry {
         )))
     }
 
-    fn touch_active_session(&self, id: Uuid) -> Result<SessionMetadata> {
-        let commit = self.activate_session_with_commit_status(id)?;
+    fn touch_active_session(
+        &self,
+        id: Uuid,
+        reopen_session_id: Option<Uuid>,
+    ) -> Result<SessionMetadata> {
+        let commit = self.activate_session_instead_of(id, reopen_session_id)?;
         match commit.finalization_error {
             Some(error) => Err(error),
             None => Ok(commit.metadata),
         }
     }
 
+    /// What the window says of a start that went on with another session than
+    /// the active one. A session that the person activates, or a deletion, ends it.
+    pub(crate) fn refused_at_start(&self) -> Option<String> {
+        let (id, reason) = self.refused_at_start.as_ref()?;
+        let registry = self.inner.read().expect("session registry lock poisoned");
+        let name = |id: Uuid| {
+            let session = registry.sessions.iter().find(|session| session.id == id)?;
+            Some(session.name.as_str())
+        };
+        (registry.reopen_session_id == Some(*id)).then_some(())?;
+        Some(format!(
+            "“{}” did not open: {reason}. Requests are recorded in “{}”.",
+            name(*id)?,
+            name(registry.active_session_id)?
+        ))
+    }
+
     pub(crate) fn activate_session_with_commit_status(
         &self,
         id: Uuid,
+    ) -> Result<SessionActivationCommit> {
+        self.activate_session_instead_of(id, None)
+    }
+
+    /// Activates `id` in the place of a session that did not open.
+    fn activate_session_instead_of(
+        &self,
+        id: Uuid,
+        reopen_session_id: Option<Uuid>,
     ) -> Result<SessionActivationCommit> {
         #[cfg(test)]
         {
@@ -3264,6 +3314,7 @@ impl SessionRegistry {
 
         next.sessions[index].last_opened_at = Utc::now();
         next.active_session_id = id;
+        next.reopen_session_id = reopen_session_id;
         let metadata = next.sessions[index].clone();
         let finalization_error = match self.write_activated_registry(&next) {
             Ok(()) => None,
@@ -3807,6 +3858,7 @@ fn rebuild_registry_from_session_dirs_excluding(
     sessions.sort_by_key(|session| std::cmp::Reverse(session.last_opened_at));
     Ok(SessionRegistrySnapshot {
         active_session_id: sessions[0].id,
+        reopen_session_id: None,
         sessions,
         deleted_session_ids: deleted_ids
             .iter()
@@ -8697,6 +8749,7 @@ mod tests {
         std::fs::write(quarantine_path.join("snapshot.json"), b"{}").unwrap();
         let mut snapshot = super::SessionRegistrySnapshot {
             active_session_id: uuid::Uuid::new_v4(),
+            reopen_session_id: None,
             sessions: Vec::new(),
             deleted_session_ids: vec![deleted_id],
         };
@@ -9253,6 +9306,70 @@ mod tests {
         // The next save writes what the session holds over the registry's.
         let held = now.metadata.read().unwrap().last_opened_at;
         assert!(opened().1.contains(&(active_id, held)) && !before.1.contains(&(active_id, held)));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The session that took its place stayed the active one for good, so the
+    // proxy went on recording into it with the cause long gone.
+    #[tokio::test]
+    async fn the_session_that_did_not_open_is_opened_at_the_next_start() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-reopened-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let other = registry.create_session(Some("Other".into())).unwrap();
+        active.store.insert(deletion_test_record(1)).await;
+        let file = active.storage_dir().join("transactions.ndjson");
+        let refused_id = active.id();
+        drop((registry, active));
+        let start = || SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+
+        full_disks().push(file.clone());
+        for _ in 0..2 {
+            let (registry, active) = start();
+            assert_eq!(active.id(), other.id);
+            assert_eq!(registry.active_session_id(), other.id);
+            let told = registry.refused_at_start().unwrap();
+            let event = &active.event_log.list(None).await[0];
+            let (name, reason) = event.message.split_once(": ").unwrap();
+            assert!(reason.contains("free disk space"), "{reason}");
+            assert_eq!(
+                told,
+                format!("“{name}” did not open: {reason}. Requests are recorded in “Other”.")
+            );
+            // Another write of the registry, and a session that is newer.
+            registry.create_session(None).unwrap();
+        }
+        full_disks().retain(|path| *path != file);
+        let (registry, active) = start();
+        assert_eq!(active.id(), refused_id);
+        assert_eq!(registry.refused_at_start(), None);
+        registry.activate_session(other.id).unwrap();
+        drop((registry, active));
+        assert_eq!(start().1.id(), other.id);
+
+        // The person made another one active meanwhile, or deleted it.
+        for deleted in [false, true] {
+            let (registry, active) = start();
+            registry.activate_session(refused_id).unwrap();
+            let session = registry.load_context(refused_id).unwrap();
+            session.store.insert(deletion_test_record(2)).await;
+            drop((registry, active, session));
+            full_disks().push(file.clone());
+            let (registry, active) = start();
+            full_disks().retain(|path| *path != file);
+            assert!(registry.refused_at_start().is_some());
+            let chosen = registry.create_session(Some("Chosen".into())).unwrap();
+            if deleted {
+                registry.delete_session(refused_id).unwrap();
+            } else {
+                registry.activate_session(chosen.id).unwrap();
+            }
+            assert_eq!(registry.refused_at_start(), None);
+            let expected = registry.active_session_id();
+            drop((registry, active));
+            assert_eq!(start().1.id(), expected);
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

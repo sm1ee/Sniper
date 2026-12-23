@@ -1214,6 +1214,8 @@ async function init() {
   }
   await loadSessions();
   await loadSettings();
+  // Traffic goes into another session than the one that was left active.
+  if (state.settings?.start_refusal) showToast(state.settings.start_refusal, "error", 12000);
   const shouldLoadInitialHttpHistory = isHttpHistoryVisible();
   const shouldLoadInitialWebsocketHistory = isWebsocketHistoryVisible();
   if (!shouldLoadInitialHttpHistory) {

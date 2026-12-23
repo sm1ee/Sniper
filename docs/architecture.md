@@ -163,8 +163,9 @@ recover, stop Sniper and back up the whole sessions directory first. Then rename
 the quarantine back to `<session UUID>` to keep the session, or move it away.
 
 A session that does not open does not stop the others. If it was the active one,
-Sniper starts with the one opened last before it, and the Logger names the one
-that did not open.
+Sniper starts with the one opened last before it. The window says so when it
+loads, and the Logger names the one that did not open. The next start tries that
+one first again, unless another session was made active meanwhile.
 
 ## HTTP history search
 
