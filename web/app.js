@@ -35213,6 +35213,10 @@ function runInterceptMenuAction(action, interceptId, clipboardOwner = createReco
       let editedText = null;
       if (draft?.edited) {
         const request = parseEditableRawRequest(draft.text, intercept.request, true, { bytes: draft.bytes });
+        // Forward leaves it at the server it was going to, unless Host was edited.
+        if (headerValue(request.headers, "host") === headerValue(intercept.request.headers, "host")) {
+          request.host = intercept.request.host;
+        }
         editedText = request._normalizedRawText || draft.text;
         // Replay keeps the draft of a binary body as Base64.
         if (draft.bytes && request.body_encoding === "base64") editedText = rawRequestWithBase64Body(editedText);

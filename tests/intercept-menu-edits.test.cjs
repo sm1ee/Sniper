@@ -68,6 +68,19 @@ test("without an edit of this request, the menu gives it as it was held", async 
   assert.deepEqual(f.tabs.map(tab => [tab.requestText, tab.baseRequest.path]), Array(3).fill([untouched, "/pay"]));
 });
 
+// Forward keeps it there too, unless Host is what was edited.
+test("an edit that leaves Host alone keeps the place the held request goes to", async () => {
+  const record = held('{"n":10}'); record.request.host = "192.0.2.10:8443";
+  const f = fixture(record), text = f.text;
+  f.text = text.replace("POST /pay", "PUT /refund");
+  await f.run("send-to-replay"); await f.run("copy-url");
+  assert.deepEqual([f.tabs[0].baseRequest.host, f.copied[0]], ["192.0.2.10:8443", "https://192.0.2.10:8443/refund"]);
+  assert.match(f.tabs[0].requestText, /^Host: example\.com$/m);
+  f.text = text.replace("Host: example.com", "Host: api.example.com");
+  await f.run("send-to-replay");
+  assert.equal(f.tabs[1].baseRequest.host, "api.example.com");
+});
+
 test("an edit that is not a request opens no tab and says why", async () => {
   const f = fixture(held("")); f.text = "not a request line at all";
   await f.run("send-to-replay");
