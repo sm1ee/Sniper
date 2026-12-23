@@ -759,3 +759,63 @@ async fn an_answer_dropped_in_intercept_has_no_status_of_the_server() {
     let record = record_that(&state, "/echo.Echo/Unary", |_| true).await;
     assert_eq!(record.response_trailers, []);
 }
+
+#[tokio::test]
+async fn a_call_given_up_before_its_answer_keeps_what_it_said() {
+    let origin = origin(true, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-given-up").await;
+    let mut channel = channel(&state, proxy, origin).await;
+    let answer = channel.send_request(unary(origin, "Silent"));
+    let gone = tokio::time::timeout(Duration::from_millis(500), answer).await;
+    assert!(gone.is_err(), "the origin says nothing");
+    let record = record_that(&state, "/echo.Echo/Silent", |_| true).await;
+    assert_eq!(record.request.body_bytes(), message("hello"));
+    assert!(record.notes.join(" ").contains("connection ended"));
+}
+
+// A rule that changes a header leaves two requests with one body.
+#[tokio::test]
+async fn the_original_of_a_call_has_its_body_too() {
+    let origin = origin(true, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-original").await;
+    let rule = serde_json::from_value(serde_json::json!({
+        "id": uuid::Uuid::new_v4(), "enabled": true, "description": "Other te",
+        "scope": "request", "target": "header_value",
+        "search": "synthetic", "replace": "changed", "regex": false, "case_sensitive": false,
+    }))
+    .unwrap();
+    let session = state.session().await;
+    session.match_replace.replace_all(vec![rule]).await;
+    let mut channel = channel(&state, proxy, origin).await;
+
+    let (says, body) = as_it_comes();
+    let mut ask = call(origin, "Chat", body);
+    let value = HeaderValue::from_static("synthetic");
+    ask.headers_mut().insert("x-told", value);
+    let answer = channel.send_request(ask);
+    says.send(Frame::data(message("one"))).unwrap();
+    let mut answer = soon("the answer", answer).await.unwrap().into_body();
+    assert_eq!(next(&mut answer).await, message("one"));
+    // After the row was made.
+    says.send(Frame::data(message("two"))).unwrap();
+    assert_eq!(next(&mut answer).await, message("two"));
+    drop(says);
+    soon("the end", answer.collect()).await.unwrap();
+
+    let gives_up = unary(origin, "Silent");
+    let (mut parts, body) = gives_up.into_parts();
+    let value = HeaderValue::from_static("synthetic");
+    parts.headers.insert("x-told", value);
+    let gives_up = channel.send_request(Request::from_parts(parts, body));
+    let gone = tokio::time::timeout(Duration::from_millis(500), gives_up).await;
+    assert!(gone.is_err(), "the origin says nothing");
+
+    let both = [message("one"), message("two")].concat();
+    let record = record_for(&state, "/echo.Echo/Chat").await;
+    let given_up = record_that(&state, "/echo.Echo/Silent", |_| true).await;
+    for (record, said) in [(record, both), (given_up, message("hello").to_vec())] {
+        let original = record.original_request.expect("the rule changed it");
+        assert_eq!(record.request.body_bytes(), said, "{}", record.path);
+        assert_eq!(original.body_bytes(), said, "{}", record.path);
+    }
+}

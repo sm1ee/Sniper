@@ -6604,6 +6604,19 @@ struct UnansweredRequest {
     color: Option<String>,
 }
 
+impl UnansweredRequest {
+    /// With the body as far as it has gone out.
+    fn with_heard(mut self, max_preview: usize) -> Self {
+        if let Some((headers, heard)) = &self.live {
+            self.request = capture_heard(headers, heard, max_preview);
+            if let Some(original) = &mut self.original_request {
+                has_body_of(&mut original.message, &self.request);
+            }
+        }
+        self
+    }
+}
+
 /// A request, kept from the moment it is sent until its answer is read. A row
 /// is made of an exchange only when the answer is there. A client that gives
 /// up first takes the request's future with its connection: the server had the
@@ -6634,18 +6647,15 @@ impl KeepsUnansweredRequest {
 
 impl Drop for KeepsUnansweredRequest {
     fn drop(&mut self) {
-        let Some(mut request) = self.request.take() else {
+        let Some(request) = self.request.take() else {
             return;
         };
+        let mut request = request.with_heard(self.state.config.body_preview_bytes);
         // Nothing runs a task while the runtime goes down.
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
         let is_proxied = self.is_proxied;
-        if let Some((headers, heard)) = &request.live {
-            let max_preview = self.state.config.body_preview_bytes;
-            request.request = capture_heard(headers, heard, max_preview);
-        }
         request.notes.push(self.note.to_string());
         let record = with_auto_color(
             with_record_http_versions(
@@ -7349,15 +7359,13 @@ async fn execute_streaming_http_exchange(
     };
     let UnansweredRequest {
         request: request_capture,
-        live: live_request,
         mut notes,
         original_request: original_request_capture,
+        live: live_request,
         ..
-    } = unanswered.answered();
-    let request_capture = match &live_request {
-        Some((headers, heard)) => capture_heard(headers, heard, state.config.body_preview_bytes),
-        None => request_capture,
-    };
+    } = unanswered
+        .answered()
+        .with_heard(state.config.body_preview_bytes);
     if sent_again {
         notes.push(SENT_AGAIN_NOTE.to_string());
     }
@@ -7839,6 +7847,7 @@ fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &Transac
     stored.duration_ms = record.duration_ms;
     if stored.request.body_size != record.request.body_size {
         stored.request = record.request.clone();
+        stored.original_request = record.original_request.clone();
     }
     stored.response = record.response.clone();
     stored.notes = record.notes.clone();
@@ -7874,6 +7883,16 @@ fn capture_streamed(
         record.body_size = body_size;
         record
     }
+}
+
+/// A body that passes as it comes is that of the original too: a rule changes
+/// the headers of such a request alone.
+fn has_body_of(original: &mut MessageRecord, sent: &MessageRecord) {
+    *original = MessageRecord {
+        headers: std::mem::take(&mut original.headers),
+        content_type: original.content_type.take(),
+        ..sent.clone()
+    };
 }
 
 fn capture_heard(headers: &HeaderMap, heard: &Heard, max_preview: usize) -> MessageRecord {
@@ -7984,6 +8003,13 @@ impl StreamedRecordContext {
             Some((headers, heard)) => capture_heard(headers, heard, self.max_preview),
             None => self.request_capture.clone(),
         };
+        let mut original_request = self.original_request_capture.clone();
+        if let Some(original) = original_request
+            .as_mut()
+            .filter(|_| self.live_request.is_some())
+        {
+            has_body_of(&mut original.message, &request_capture);
+        }
         with_auto_color(
             with_record_http_versions(
                 TransactionRecord::http(
@@ -7997,7 +8023,7 @@ impl StreamedRecordContext {
                     request_capture,
                     Some(capture(&self.response_headers)),
                     notes,
-                    self.original_request_capture.clone(),
+                    original_request,
                     self.original_response_headers.as_ref().map(capture),
                 ),
                 self.request_version,
