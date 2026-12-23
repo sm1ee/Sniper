@@ -204,7 +204,12 @@ it signs in, such as `access_token`, `password`, `client_secret` or `api_key`, i
 URL, JSON, a form or a header of its own name, and an AWS secret key beside its id.
 The name stays, and so do labels and places to fill in, such as `{{token}}`.
 A sign-in you saved in Sniper the agent can put on a request by its name, for the
-hosts it was saved for. It cannot save, update, rename or remove one.
+hosts it was saved for. It cannot save, update, rename or remove one. A request of
+the agent that has a saved value anywhere in it, in its address, a header or its body,
+is refused for any other host, unless a client of the session sends the value there
+too. A value shorter than 16 characters is looked for under its own name only. One
+that is written another way is not found: percent-encoded, in Base64, or cut in two.
+What you send yourself is not checked.
 
 What a sequence or a scanner rule of its own takes out of a header is not shown to
 it either, because a part of a cookie does not look like one.
