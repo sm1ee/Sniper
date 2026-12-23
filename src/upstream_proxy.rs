@@ -126,6 +126,13 @@ impl UpstreamProxy {
     /// patterns name hosts alone, so a tunnel and the requests in it get the
     /// same answer.
     pub fn check_destination(&self, host: &str) -> std::result::Result<(), OutsideScope> {
+        // Read as the client that connects reads it: `2130706433` and `127.1`
+        // are 127.0.0.1 there, and an address on the list must hold for them.
+        let address = match url::Host::parse(crate::scope::host_without_port(host)) {
+            Ok(url::Host::Ipv4(ip)) => Some(ip.to_string()),
+            _ => None,
+        };
+        let host = address.as_deref().unwrap_or(host);
         match &self.blocks_outside {
             Some((include, exclude))
                 if !crate::special_host::is_special_host(host)
@@ -457,6 +464,27 @@ mod peer_route_tests {
         assert!(url.username().contains("%2520"));
         assert!(url.password().unwrap().contains("%2525"));
         assert!(proxy.apply(reqwest::Client::builder()).is_ok());
+    }
+
+    #[test]
+    fn a_blocked_address_is_blocked_however_it_is_written() {
+        let proxy = UpstreamProxy {
+            blocks_outside: Some((Vec::new(), vec!["127.0.0.1".to_string()])),
+            ..Default::default()
+        };
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:80",
+            "127.1",
+            "2130706433:8000",
+            "0x7f.0.0.1",
+            "127.0.0.1.",
+        ] {
+            assert!(proxy.check_destination(host).is_err(), "{host}");
+        }
+        for host in ["127.0.0.2", "example.com", "example.com:443", "[::2]:80"] {
+            assert!(proxy.check_destination(host).is_ok(), "{host}");
+        }
     }
 
     #[test]

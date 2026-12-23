@@ -3080,32 +3080,46 @@ impl RejectedRequestIdentity {
 /// operator's own and is listed each time. Not saved: a restart lists each
 /// once more, and so does a cleared history or a changed Scope.
 #[derive(Default)]
-pub struct ListedRefusals(std::sync::Mutex<std::collections::HashSet<(String, String, String)>>);
+pub struct ListedRefusals(std::sync::Mutex<RefusalsListed>);
+
+#[derive(Default)]
+struct RefusalsListed {
+    requests: std::collections::HashSet<(String, String, String)>,
+    /// Hosts outside a Scope that blocks. Apart from the requests, so that a
+    /// client that fills those does not hide a host that is blocked.
+    hosts: std::collections::HashSet<(String, &'static str)>,
+}
 
 impl ListedRefusals {
     /// How many distinct refusals a run lists. Past it none is: a client that
     /// asks for a new path each time must not fill the history either.
     const LIMIT: usize = 256;
+    /// The same for blocked hosts, of which a day of browsing meets many.
+    const HOSTS: usize = 4096;
 
     /// True the first time this refusal is seen, which is when it is listed.
     /// A request is the same one whatever its query.
     fn first(&self, method: &str, host: &str, path: &str) -> bool {
         let path = path.split(['?', '#']).next().unwrap_or_default();
         let mut listed = self.0.lock().expect("listed refusals lock poisoned");
-        listed.len() < Self::LIMIT
-            && listed.insert((
+        listed.requests.len() < Self::LIMIT
+            && listed.requests.insert((
                 method.to_string(),
                 host.to_ascii_lowercase(),
                 path.to_string(),
             ))
     }
 
+    /// The same for a host outside Scope, once for a request and once for a
+    /// tunnel.
+    fn first_host(&self, refusal: &str, what: &'static str) -> bool {
+        let mut listed = self.0.lock().expect("listed refusals lock poisoned");
+        listed.hosts.len() < Self::HOSTS && listed.hosts.insert((refusal.to_string(), what))
+    }
+
     /// Lists each refusal once more.
     pub(crate) fn forget(&self) {
-        self.0
-            .lock()
-            .expect("listed refusals lock poisoned")
-            .clear();
+        *self.0.lock().expect("listed refusals lock poisoned") = Default::default();
     }
 }
 
@@ -3175,7 +3189,9 @@ async fn refuse_outside_scope(
         .err()?
         .to_string();
     let status = StatusCode::FORBIDDEN;
-    if !lists_refusal(session, "", &message, "request").await {
+    let first = session.runtime.http_capture_enabled().await
+        && session.listed_refusals.first_host(&message, "request");
+    if !first {
         return Some(
             synthetic_error_response_for_method(status, &message, state, &request.method).0,
         );
@@ -3206,7 +3222,7 @@ async fn log_blocked_tunnel(
     refusal: &crate::upstream_proxy::OutsideScope,
 ) {
     let message = refusal.to_string();
-    if session.listed_refusals.first("", &message, "tunnel") {
+    if session.listed_refusals.first_host(&message, "tunnel") {
         session
             .event_log
             .push(EventLevel::Warn, "proxy", "Blocked out of scope", message)
