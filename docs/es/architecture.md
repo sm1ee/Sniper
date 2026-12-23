@@ -135,21 +135,22 @@ origen antes de sustituir el archivo.
 
 Eliminar una sesión mueve su almacenamiento a una cuarentena
 `.deleted-<session UUID>-<UUID>` y luego confirma la marca de borrado
-(tombstone) en el registro. Si fallan tanto esa escritura en el registro como la
-reversión, los datos pueden quedarse en cuarentena mientras el registro sigue
-listando la sesión. En ese caso, el arranque se niega a continuar y deja
-intactos el registro, la cuarentena y cualquier directorio canónico. También se
-niega a arrancar si hay indicios de cuarentena junto a un registro ausente,
-corrupto o incompleto, o si un nombre de cuarentena está mal formado. Un borrado
-incierto no debe completarse solo porque su directorio parezca residuo. Las
-cuarentenas de eliminaciones normales con un registro válido sí se siguen
-limpiando.
+(tombstone) en el registro. Si Sniper termina entre ambos pasos, o si fallan
+tanto esa escritura como la reversión, el registro sigue listando la sesión. Ese
+borrado nunca se confirmó, y el siguiente arranque devuelve la carpeta a su
+sitio. Si la sesión ya tiene otra vez una carpeta propia, la conserva, y la que
+se había apartado vuelve como sesión recuperada. Las cuarentenas de eliminaciones
+confirmadas se limpian.
 
-Para recuperar el estado, detén Sniper y haz antes una copia de seguridad de todo
-el directorio de sesiones, porque borrar una cuarentena puede descartar los
-datos originales. La comprobación solo se ejecuta al arrancar, así que un
-proceso activo aún puede recrear almacenamiento canónico parcial tras una
-reversión fallida. El siguiente arranque se detendrá conservando ambas copias.
+Junto a un registro ausente, corrupto o incompleto, nada indica si el borrado se
+confirmó. El arranque se niega entonces a continuar y no cambia nada. Para
+recuperar el estado, detén Sniper y haz antes una copia de seguridad de todo el
+directorio de sesiones. Después, cambia el nombre de la cuarentena a
+`<session UUID>` para conservar la sesión, o muévela a otro lugar.
+
+Una sesión que no se abre no detiene a las demás. Si era la activa, Sniper
+arranca con la que se abrió por última vez antes de ella, y el Logger nombra la
+que no se abrió.
 
 ## Búsqueda en el historial HTTP
 

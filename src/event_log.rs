@@ -57,6 +57,27 @@ pub struct EventLogEntry {
     pub count: Option<usize>,
 }
 
+impl EventLogEntry {
+    pub(crate) fn new(
+        level: EventLevel,
+        source: impl Into<String>,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        about: Option<EventAbout>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            captured_at: Utc::now(),
+            about,
+            level,
+            source: source.into(),
+            title: without_queries(&title.into()),
+            message: without_queries(&message.into()),
+            count: None,
+        }
+    }
+}
+
 pub struct EventLogStore {
     max_entries: usize,
     entries: RwLock<VecDeque<EventLogEntry>>,
@@ -113,16 +134,7 @@ impl EventLogStore {
         message: impl Into<String>,
         about: Option<EventAbout>,
     ) -> (EventLogEntry, Vec<EventLogEntry>) {
-        let entry = EventLogEntry {
-            id: Uuid::new_v4(),
-            captured_at: Utc::now(),
-            about,
-            level,
-            source: source.into(),
-            title: without_queries(&title.into()),
-            message: without_queries(&message.into()),
-            count: None,
-        };
+        let entry = EventLogEntry::new(level, source, title, message, about);
 
         let mut entries = self.entries.write().await;
         let newest = entries.front_mut().filter(|newest| {
@@ -149,6 +161,14 @@ impl EventLogStore {
         }
         let _ = self.events.send(entry.clone());
         (entry, evicted)
+    }
+
+    /// What a load has to say, before anyone else holds its session.
+    pub(crate) fn push_at_load(&self, entry: EventLogEntry) {
+        if let Ok(mut entries) = self.entries.try_write() {
+            entries.push_front(entry);
+            entries.truncate(self.max_entries);
+        }
     }
 
     pub async fn remove_and_restore(&self, id: Uuid, restore: Vec<EventLogEntry>) -> bool {

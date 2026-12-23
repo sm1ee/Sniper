@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     api::validate_workspace_state,
-    event_log::{EventLogEntry, EventLogStore},
+    event_log::{EventLevel, EventLogEntry, EventLogStore},
     fuzzer::{FuzzerAttackRecord, FuzzerStore},
     intercept::{InterceptQueue, ResponseInterceptQueue},
     match_replace::{MatchReplaceRule, MatchReplaceScope, MatchReplaceStore, MatchReplaceTarget},
@@ -2181,7 +2181,7 @@ impl SessionRegistry {
                         ));
                     }
                     let (snapshot, repaired) = snapshot.into_snapshot();
-                    validate_quarantined_session_storage(&root_dir, &snapshot, &quarantines)?;
+                    restore_uncommitted_deletions(&root_dir, &snapshot, &quarantines)?;
                     repair_registry |= repaired;
                     snapshot
                 }
@@ -2320,9 +2320,39 @@ impl SessionRegistry {
             #[cfg(test)]
             context_load_gate: std::sync::Mutex::new(None),
         };
-        let active_metadata = this.touch_active_session(registry.active_session_id)?;
-        let active_context = this.load_context(active_metadata.id)?;
-        Ok((this, active_context))
+        // The active session, or else the one opened last before it: what is
+        // wrong with one session must not keep the others out of reach.
+        let mut candidates =
+            this.ordered_sessions(|session, active| (!active, session.id, session.name.clone()));
+        candidates.sort_by_key(|(not_active, ..)| *not_active);
+        let mut refused = None;
+        for (_, id, name) in candidates {
+            match this
+                .touch_active_session(id)
+                .and_then(|metadata| this.load_context(metadata.id))
+            {
+                Ok(context) => {
+                    if let Some((name, error)) = refused {
+                        context.event_log.push_at_load(EventLogEntry::new(
+                            EventLevel::Error,
+                            "session",
+                            "A session did not open",
+                            format!("{name}: {error:#}"),
+                            None,
+                        ));
+                    }
+                    return Ok((this, context));
+                }
+                Err(error) => {
+                    warn!(?error, session_id = %id, "a session did not open at the start");
+                    refused.get_or_insert((name, error));
+                }
+            }
+        }
+        Err(refused.map_or_else(
+            || anyhow!("there is no session to open"),
+            |(_, error)| error,
+        ))
     }
 
     // Sort references so a poll never copies overviews or builds storage paths.
@@ -3248,7 +3278,6 @@ fn remove_quarantined_deleted_session_storage(root_dir: &Path, id: Uuid) -> bool
             return true;
         }
     };
-    let prefix = format!(".deleted-{id}-");
     let mut still_exists = false;
     for entry in entries {
         let entry = match entry {
@@ -3265,7 +3294,7 @@ fn remove_quarantined_deleted_session_storage(root_dir: &Path, id: Uuid) -> bool
             }
         };
         let file_name = entry.file_name();
-        if !file_name.to_string_lossy().starts_with(&prefix) {
+        if quarantined_deleted_session_id_from_name(&file_name.to_string_lossy()) != Some(id) {
             continue;
         }
         still_exists |= remove_deleted_session_storage_path(&entry.path(), id);
@@ -3314,37 +3343,48 @@ fn quarantine_recovery_required(root_dir: &Path, path: &Path, reason: &str) -> a
     )
 }
 
-fn validate_quarantined_session_storage(
+/// Undoes each deletion that was never committed: the registry still lists the
+/// session, so Sniper ended between the move of its folder and that write. A
+/// session with a folder of its own again keeps it, and the one moved aside
+/// comes back as a recovered session, so that neither is lost. What is not a
+/// folder of a session stays where it is.
+fn restore_uncommitted_deletions(
     root_dir: &Path,
     registry: &SessionRegistrySnapshot,
     quarantines: &[PathBuf],
 ) -> Result<()> {
-    let live = registry
-        .sessions
-        .iter()
-        .map(|session| session.id)
-        .collect::<HashSet<_>>();
-    let deleted = registry
-        .deleted_session_ids
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
     for path in quarantines {
         let name = path.file_name().unwrap().to_string_lossy();
-        let Some(id) = quarantined_deleted_session_id_from_name(&name) else {
-            return Err(quarantine_recovery_required(
-                root_dir,
-                path,
-                "the quarantine name is not a complete generated deletion name",
-            ));
+        let owner = quarantined_session_owner_from_name(&name)
+            .filter(|_| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()));
+        let Some(id) = owner else {
+            warn!(path = %path.display(), "leaving an entry that no session deletion made");
+            continue;
         };
-        if live.contains(&id) && !deleted.contains(&id) {
-            return Err(quarantine_recovery_required(
+        if registry.deleted_session_ids.contains(&id)
+            || !registry.sessions.iter().any(|session| session.id == id)
+        {
+            continue;
+        }
+        let own = session_dir(root_dir, id);
+        let target = match fs::symlink_metadata(&own) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => own,
+            _ => session_dir(root_dir, Uuid::new_v4()),
+        };
+        // Going on without it would drop the session from the registry, and
+        // the next start would take its folder for the rest of a deletion.
+        crate::platform::rename(path, &target).map_err(|error| {
+            quarantine_recovery_required(
                 root_dir,
                 path,
-                "the registry still lists this session without a deletion tombstone",
-            ));
-        }
+                &format!("its deletion could not be undone: {error}"),
+            )
+        })?;
+        warn!(
+            session_id = %id,
+            path = %target.display(),
+            "undid a session deletion that was never committed"
+        );
     }
     Ok(())
 }
@@ -3375,6 +3415,10 @@ fn remove_orphan_quarantined_deleted_session_storage(root_dir: &Path) -> bool {
                 continue;
             }
         };
+        // A deletion moves folders. A file or a link of that name is not its.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let file_name = entry.file_name();
         let Some(id) =
             quarantined_deleted_session_id_from_name(file_name.to_string_lossy().as_ref())
@@ -8315,6 +8359,16 @@ mod tests {
         tree
     }
 
+    fn quarantined_names(root_dir: &std::path::Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(root_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".deleted-"))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
     fn assert_quarantine_startup_refused_without_changes(data_dir: &std::path::Path) -> String {
         let before = quarantine_fixture_tree(data_dir);
         let mut last_error = String::new();
@@ -8338,7 +8392,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_quarantine_live_session_requires_recovery_before_normalization() {
+    fn an_interrupted_deletion_is_undone_at_the_start() {
         let data_dir =
             std::env::temp_dir().join(format!("sniper-live-quarantine-{}", Uuid::new_v4()));
         let root_dir = data_dir.join(super::SESSIONS_DIR);
@@ -8360,8 +8414,7 @@ mod tests {
         )
         .unwrap();
         crate::platform::rename(&canonical, &quarantine).unwrap();
-        // Eligible cleanup elsewhere must also wait until all evidence passes
-        // preflight; an error must not leave a partially cleaned session root.
+        // Deletions that were committed are finished in the same start.
         let tombstoned = super::default_session_metadata("Committed deletion");
         let orphan = super::default_session_metadata("Unreferenced deletion");
         for metadata in [&tombstoned, &orphan] {
@@ -8384,8 +8437,7 @@ mod tests {
             b"preserve before cleanup",
         )
         .unwrap();
-        // Missing active_session_id is supported legacy input. Refusal must
-        // precede the repaired-registry write as well as destructive cleanup.
+        // Missing active_session_id is supported legacy input.
         super::write_json(
             &root_dir.join(super::REGISTRY_FILE),
             &serde_json::json!({
@@ -8394,20 +8446,28 @@ mod tests {
             }),
         )
         .unwrap();
-        let error = assert_quarantine_startup_refused_without_changes(&data_dir);
-        assert!(error.contains(&target.id.to_string()));
-        assert!(error.contains(&canonical.display().to_string()));
-        assert!(error.contains(&quarantine.display().to_string()));
-        assert!(!canonical.exists());
-        assert_eq!(
-            std::fs::read(quarantine.join("synthetic-original")).unwrap(),
-            b"preserve original bytes"
-        );
+        for _ in 0..2 {
+            let (registry, loaded) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+            let mut names = registry
+                .summaries()
+                .into_iter()
+                .map(|session| session.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(names, ["Active", "Interrupted deletion"]);
+            assert_eq!(
+                std::fs::read(canonical.join("synthetic-original")).unwrap(),
+                b"preserve original bytes"
+            );
+            assert!(quarantined_names(&root_dir).is_empty());
+            assert!(!tombstoned_canonical.exists());
+            drop(loaded);
+        }
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[tokio::test]
-    async fn registry_quarantine_preserves_cached_write_divergence_on_repeated_startup() {
+    async fn an_undone_deletion_keeps_both_copies_that_differ() {
         for mode in ["none", "unrelated", "workspace", "state", "full"] {
             let data_dir = std::env::temp_dir().join(format!(
                 "sniper-quarantine-cached-{mode}-{}",
@@ -8474,8 +8534,6 @@ mod tests {
             drop(cached);
             drop(active);
             drop(registry);
-            assert_quarantine_startup_refused_without_changes(&data_dir);
-
             if matches!(mode, "workspace" | "state" | "full") {
                 // Older builds or external writers can still leave divergent
                 // canonical files. Construct that evidence explicitly instead
@@ -8509,15 +8567,48 @@ mod tests {
                     };
                     super::write_json(&path, &snapshot).unwrap();
                 }
-                assert_quarantine_startup_refused_without_changes(&data_dir);
-                assert_eq!(quarantine_fixture_tree(&quarantine), original_quarantine);
+            }
+            let own = canonical
+                .exists()
+                .then(|| quarantine_fixture_tree(&canonical));
+            for _ in 0..2 {
+                let (registry, loaded) =
+                    SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+                assert!(registry.contains_session(target.id));
+                assert!(quarantined_names(&registry.root_dir).is_empty());
+                let recovered = registry
+                    .summaries()
+                    .into_iter()
+                    .filter(|session| session.name.starts_with("Recovered session"))
+                    .collect::<Vec<_>>();
+                let original = match &own {
+                    // The folder that was made since stays the session's own.
+                    Some(own) => {
+                        assert_eq!(&quarantine_fixture_tree(&canonical), own);
+                        assert_eq!(recovered.len(), 1);
+                        registry.session_storage_path(recovered[0].id).unwrap()
+                    }
+                    None => {
+                        assert!(recovered.is_empty());
+                        canonical.clone()
+                    }
+                };
+                assert_eq!(
+                    std::fs::read(original.join("snapshot.json")).unwrap(),
+                    original_snapshot
+                );
+                assert_eq!(
+                    std::fs::read(original.join("transactions.ndjson")).unwrap(),
+                    original_transactions
+                );
+                drop(loaded);
             }
             std::fs::remove_dir_all(data_dir).unwrap();
         }
     }
 
     #[test]
-    fn registry_quarantine_preserves_multiple_file_and_malformed_evidence() {
+    fn unusual_deletion_leftovers_are_kept_and_stop_no_start() {
         for kind in [
             "multiple",
             "file",
@@ -8571,12 +8662,30 @@ mod tests {
             }
             drop(active);
             drop(registry);
-            let error = assert_quarantine_startup_refused_without_changes(&data_dir);
-            if matches!(kind, "unknown_owner" | "partial_owner") {
-                assert!(!error.contains("canonical storage"));
-            } else {
-                assert!(error.contains(&target.id.to_string()));
+            for _ in 0..2 {
+                let (registry, loaded) =
+                    SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+                assert_eq!(
+                    registry.contains_session(target.id),
+                    kind != "malformed_tombstoned"
+                );
+                drop(loaded);
             }
+            let root = data_dir.join(super::SESSIONS_DIR);
+            let left = quarantined_names(&root);
+            match kind {
+                // Not a folder that Sniper moved: left where it is.
+                "file" | "unknown_owner" | "partial_owner" | "malformed_tombstoned" => {
+                    assert_eq!(left.len(), 1, "{kind}");
+                    assert!(evidence.exists(), "{kind}");
+                }
+                _ => assert!(left.is_empty(), "{kind}: {left:?}"),
+            }
+            let kept = quarantine_fixture_tree(&root);
+            let holds = |bytes: &[u8]| kept.values().any(|file| file.ends_with(bytes));
+            assert!(holds(b"quarantine file bytes") || holds(b"quarantine original bytes"));
+            assert_eq!(holds(b"keep canonical"), kind != "malformed_tombstoned");
+            assert_eq!(holds(b"keep second candidate"), kind == "multiple");
             std::fs::remove_dir_all(data_dir).unwrap();
         }
     }
@@ -8600,10 +8709,48 @@ mod tests {
             std::os::unix::fs::symlink(&link_target, &evidence).unwrap();
             drop(active);
             drop(registry);
-            assert_quarantine_startup_refused_without_changes(&data_dir);
+            for _ in 0..2 {
+                let (registry, loaded) =
+                    SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+                assert!(registry.contains_session(target.id));
+                drop(loaded);
+            }
             assert_eq!(std::fs::read_link(&evidence).unwrap(), link_target);
+            assert_eq!(link_target.join("marker").exists(), !dangling);
             std::fs::remove_dir_all(data_dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_open_leaves_the_others_open() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "sniper-session-active-does-not-open-{}",
+            Uuid::new_v4()
+        ));
+        let (registry, broken) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let older = registry.create_session(Some("Older".into())).unwrap();
+        let newer = registry.create_session(Some("Newer".into())).unwrap();
+        // A history no load takes: the same id twice, and a journal beside it.
+        let record = deletion_test_record(1);
+        super::write_transactions_file_for_test(broken.storage_dir(), &[record.clone(), record])
+            .unwrap();
+        let journal = super::transaction_journal_path(broken.storage_dir());
+        std::fs::write(&journal, b"synthetic journal").unwrap();
+        let broken_id = broken.id();
+        drop(broken);
+        drop(registry);
+
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+
+        assert_eq!(active.id(), newer.id);
+        assert_eq!(registry.active_session_id(), newer.id);
+        assert!(registry.contains_session(broken_id));
+        assert!(registry.contains_session(older.id));
+        assert_eq!(std::fs::read(&journal).unwrap(), b"synthetic journal");
+        let events = active.event_log.list(None).await;
+        assert_eq!(events[0].title, "A session did not open");
+        assert!(events[0].message.contains("ambiguous transaction recovery"));
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]

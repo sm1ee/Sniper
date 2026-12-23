@@ -150,19 +150,21 @@ use the revision already visible on disk.
 ### Interrupted session deletion
 
 Deleting a session moves its storage into a `.deleted-<session UUID>-<UUID>`
-quarantine, then commits the registry tombstone. If that registry write and the
-rollback both fail, the data can stay in quarantine while the registry still
-lists the session. Startup then refuses to run and leaves the registry, the
-quarantine and any canonical directory untouched. It also refuses to run on
-quarantine evidence beside a missing, corrupt or incomplete registry, or on a
-malformed quarantine name. An uncertain deletion must not be completed only
-because its directory looks like debris. Quarantines from a normal deletion with
-a valid registry are still cleaned up.
+quarantine, then commits the registry tombstone. If Sniper ends between the two,
+or if that registry write and the rollback both fail, the registry still lists
+the session. That deletion was never committed, and the next startup puts the
+folder back. If the session has a folder of its own again, it keeps it, and the
+one moved aside comes back as a recovered session. Quarantines from a committed
+deletion are cleaned up.
 
-To recover, stop Sniper and back up the whole sessions directory first, because
-deleting a quarantine can discard the original data. The check runs only at
-startup, so a running process can still recreate partial canonical storage after
-a failed rollback. The next startup then stops and keeps both copies.
+Beside a missing, corrupt or incomplete registry, nothing says whether a
+deletion was committed. Startup then refuses to run and changes nothing. To
+recover, stop Sniper and back up the whole sessions directory first. Then rename
+the quarantine back to `<session UUID>` to keep the session, or move it away.
+
+A session that does not open does not stop the others. If it was the active one,
+Sniper starts with the one opened last before it, and the Logger names the one
+that did not open.
 
 ## HTTP history search
 
