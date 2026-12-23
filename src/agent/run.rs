@@ -173,7 +173,18 @@ pub struct Place {
     pub folder: PathBuf,
 }
 
-/// What the person wrote, and what goes with it.
+/// What the person wrote, as the panel sends it.
+#[derive(Default)]
+pub struct Message {
+    pub text: String,
+    pub about: Option<About>,
+    /// The person's language, where the words are a button's.
+    pub language: Option<String>,
+    /// The names of the pictures that go with it, which `say` gives them.
+    pub pictures: Vec<Uuid>,
+}
+
+/// A message on its way to the program, and what goes with it.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Turn {
     id: Uuid,
@@ -1925,17 +1936,20 @@ impl Agents {
     }
 
     /// Gives the agent what the person wrote, also while it works: it reads
-    /// that next. `language` is the person's, where the words are a button's,
-    /// and `last` the choice of a conversation that has none yet.
-    pub fn message(
+    /// that next. `last` is the choice of a conversation that has none yet.
+    pub(super) fn message(
         self: &Arc<Self>,
         session: Uuid,
-        text: String,
-        about: Option<About>,
-        language: Option<String>,
+        message: Message,
         last: Choice,
         place: Place,
     ) {
+        let Message {
+            text,
+            about,
+            language,
+            pictures,
+        } = message;
         let start = self.change(|sessions, revision| {
             let conversation = sessions
                 .entry(session)
@@ -1963,6 +1977,7 @@ impl Agents {
                 id,
                 text,
                 about: about.map(|about| about.label),
+                pictures,
             };
             let run = conversation.run.as_ref();
             let helpers = choice.agent.has_helpers() && choice.helpers == Some(true);
@@ -2196,6 +2211,7 @@ async fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::agent::pictures::tests::png;
 
     struct Fixture {
         agents: Arc<Agents>,
@@ -2257,15 +2273,46 @@ mod tests {
         }
 
         fn write_in(&self, kind: Kind, text: &str, language: Option<&str>) {
-            let last = choice(kind, None, None);
-            let place = Place {
+            let (last, place) = (choice(kind, None, None), self.place());
+            let message = Message {
+                text: text.to_string(),
+                language: language.map(str::to_string),
+                ..Message::default()
+            };
+            self.agents.message(self.session, message, last, place);
+        }
+
+        async fn show(&self, kind: Kind, text: &str, pictures: Vec<Vec<u8>>) -> Result<(), String> {
+            let message = Message {
+                text: text.to_string(),
+                ..Message::default()
+            };
+            self.agents
+                .say(
+                    self.session,
+                    message,
+                    pictures,
+                    choice(kind, None, None),
+                    self.place(),
+                )
+                .await
+        }
+
+        fn place(&self) -> Place {
+            Place {
                 api: "127.0.0.1:1".to_string(),
                 cli: PathBuf::from("/opt/sniper/sniper-cli"),
                 folder: self.dir.join("folder"),
-            };
-            let (text, language) = (text.to_string(), language.map(str::to_string));
-            self.agents
-                .message(self.session, text, None, language, last, place);
+            }
+        }
+
+        /// The names of the pictures in the conversation, in order.
+        fn pictures(&self) -> Vec<Uuid> {
+            let items = self.now().1.into_iter().map(|what| match what {
+                What::You { pictures, .. } => pictures,
+                _ => Vec::new(),
+            });
+            items.flatten().collect()
         }
 
         fn choose(&self, kind: Kind, model: &str, effort: Option<&str>) -> Choice {
@@ -2353,6 +2400,7 @@ mod tests {
         What::You {
             text: text.to_string(),
             about: None,
+            pictures: Vec::new(),
         }
     }
 
@@ -2643,6 +2691,69 @@ mod tests {
         assert_eq!(it.now(), (false, second.to_vec()));
         it.agents.previous_conversation(it.session);
         assert_eq!(it.now().1, first);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_kept_for_as_long_as_a_conversation_names_it() {
+        let mut it = Fixture::new();
+        let folder = it.dir.join(it.session.to_string()).join("agent-pictures");
+        let kept = || {
+            let files = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+            let mut names: Vec<_> = files.map(|file| file.file_name()).collect();
+            names.sort();
+            names
+        };
+        let named = |names: &[Uuid]| {
+            let mut names: Vec<_> = names.iter().map(|id| id.to_string().into()).collect();
+            names.sort();
+            names as Vec<OsString>
+        };
+        let (one, two) = (png(1, 1), png(2, 2));
+        it.show(Kind::Codex, "Look", vec![one.clone(), two.clone()])
+            .await
+            .unwrap();
+        it.answer().await;
+        let first = it.pictures();
+        assert_eq!(first.len(), 2);
+        assert_eq!(kept(), named(&first));
+        assert_eq!(it.agents.picture(it.session, first[1]).await, Some(two));
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| path.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&folder), 0o700);
+            assert_eq!(mode(&folder.join(first[0].to_string())), 0o600);
+        }
+
+        // After a restart, and in the conversation before this one.
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        assert_eq!(it.pictures(), first);
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), named(&first));
+        // One that is not named yet stays as well: the agent is not done.
+        it.show(Kind::Codex, "wait", vec![one.clone()])
+            .await
+            .unwrap();
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.agents.save().await;
+        let second = it.pictures();
+        assert_eq!(kept(), named(&[&first[..], &second[..]].concat()));
+
+        // The one before that is gone, and its pictures with it.
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), named(&second));
+        assert_eq!(it.agents.picture(it.session, first[0]).await, None);
+
+        // A session that was deleted gets no folder again.
+        std::fs::remove_dir_all(it.dir.join(it.session.to_string())).unwrap();
+        let refused = it.show(Kind::Codex, "Look", vec![one]).await;
+        assert!(refused
+            .unwrap_err()
+            .starts_with("The picture was not kept: "));
+        assert!(!folder.exists() && it.pictures().is_empty());
     }
 
     #[tokio::test]

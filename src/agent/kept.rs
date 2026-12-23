@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Agents, AskState, Choice, Conversation, Item, Mode, Said, What};
+use super::{pictures, Agents, AskState, Choice, Conversation, Item, Mode, Said, What};
 
 const FILE: &str = "agent.json";
 
@@ -106,11 +106,17 @@ impl Agents {
         let written = tokio::task::spawn_blocking(move || {
             for (path, kept) in due {
                 // The session was deleted meanwhile, and gets no folder again.
-                if !path.parent().is_some_and(Path::is_dir) {
+                let Some(session) = path.parent().filter(|folder| folder.is_dir()) else {
                     continue;
-                }
-                if let Err(error) = crate::session::write_json(&path, &kept) {
-                    tracing::warn!(?error, "failed to keep what was said to an agent");
+                };
+                match crate::session::write_json(&path, &kept) {
+                    Ok(()) => {
+                        let kept = std::iter::once(&kept.said).chain(&kept.previous);
+                        pictures::sweep(session, kept);
+                    }
+                    Err(error) => {
+                        tracing::warn!(?error, "failed to keep what was said to an agent")
+                    }
                 }
             }
         });

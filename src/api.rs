@@ -38,8 +38,8 @@ use crate::{
     agent::{
         self,
         acts::{read_act, Act},
-        is_from_agent, About, Agents, Answer, Changes, Choice, Installed, Job, Mode, Outgoing,
-        Place, Step, RUN_HEADER,
+        is_from_agent, pictures, About, Agents, Answer, Changes, Choice, Installed, Job, Mode,
+        Outgoing, Place, Step, RUN_HEADER,
     },
     browser::{self, BrowserKind, LaunchContext, LaunchError, LaunchRequest},
     config::{StartupSettingsUpdate, StartupSettingsView},
@@ -737,6 +737,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/events", get(events))
         .route("/api/agent", get(list_agents))
         .route("/api/agent/message", post(message_agent))
+        .route("/api/agent/picture/:id", get(agent_picture))
         .route("/api/agent/choice", post(choose_agent))
         .route("/api/agent/settings", post(set_agent_settings))
         .route("/api/agent/answer", post(answer_agent))
@@ -9068,6 +9069,23 @@ struct AgentMessagePayload {
     about: Option<About>,
     /// The language of the page, for a message in the words of a button.
     language: Option<String>,
+    /// In base64.
+    #[serde(default)]
+    pictures: Vec<String>,
+}
+
+/// The bytes of the pictures of a message, or why they are not taken.
+fn read_agent_pictures(pictures: &[String]) -> Result<Vec<Vec<u8>>, String> {
+    if pictures.len() > pictures::MOST {
+        let most = pictures::MOST;
+        return Err(format!("A message takes {most} pictures at most."));
+    }
+    let read = pictures.iter().map(|picture| {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(picture);
+        let bytes = bytes.unwrap_or_default();
+        pictures::check(&bytes).map(|_| bytes)
+    });
+    read.collect()
 }
 
 async fn message_agent(
@@ -9077,9 +9095,13 @@ async fn message_agent(
     if !state.sessions.contains_session(payload.session_id) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    if payload.text.trim().is_empty() {
+    if payload.text.trim().is_empty() && payload.pictures.is_empty() {
         return (StatusCode::BAD_REQUEST, "The message is empty.").into_response();
     }
+    let pictures = match read_agent_pictures(&payload.pictures) {
+        Ok(pictures) => pictures,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
+    };
     let folder = agent_folder(&state);
     let agents = state.agents.installed(agent::Read::None, &folder).await;
     let Some(last) = last_agent_choice(&state, &agents).await else {
@@ -9102,12 +9124,58 @@ async fn message_agent(
         text,
         about,
         language,
+        ..
     } = payload;
     state.agents.open(session_id).await;
-    state
+    let message = agent::Message {
+        text,
+        about,
+        language,
+        ..Default::default()
+    };
+    let said = state
         .agents
-        .message(session_id, text, about, language, last, place);
-    StatusCode::NO_CONTENT.into_response()
+        .say(session_id, message, pictures, last, place)
+        .await;
+    match said {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(why) => (StatusCode::CONFLICT, why).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentPictureQuery {
+    session_id: Uuid,
+}
+
+async fn agent_picture(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<AgentPictureQuery>,
+) -> Response {
+    picture_response(state.agents.picture(query.session_id, id).await)
+}
+
+/// A picture as what its own bytes say it is, with nothing in it that a page
+/// opened at its address could run.
+fn picture_response(bytes: Option<Vec<u8>>) -> Response {
+    let picture = bytes.and_then(|bytes| Some((pictures::kind(&bytes)?, bytes)));
+    let Some((kind, bytes)) = picture else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -12026,7 +12094,12 @@ mod tests {
         // Not without asking, and not by another way.
         let (status, body) = call("/api/replay/send", None, &send).await;
         assert_eq!((status, body.contains("asking")), (403, true), "{body}");
-        for path in ["/api/agent/settings", "/api/self-update", "/api/nothing"] {
+        for path in [
+            "/api/agent/settings",
+            "/api/agent/message",
+            "/api/self-update",
+            "/api/nothing",
+        ] {
             let (status, body) = call(path, None, &send).await;
             assert_eq!((status, body.contains("cannot do this")), (403, true));
         }
@@ -13458,6 +13531,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_takes_no_more_pictures_and_no_others_than_the_programs_do() {
+        use crate::agent::pictures::{tests::png, LARGEST, LONGEST, MOST};
+        use base64::Engine as _;
+        let (state, data_dir) = test_state("sniper-route-agent-pictures");
+        let session = state.session().await.id();
+        // Without words, so that none of these could start a program.
+        let refused = |pictures: Vec<Vec<u8>>| {
+            let pictures: Vec<_> = pictures
+                .iter()
+                .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+                .collect();
+            let message =
+                serde_json::json!({ "session_id": session, "text": "", "pictures": pictures });
+            let state = state.clone();
+            async move {
+                api_route_json(state, reqwest::Method::POST, "/api/agent/message", message).await
+            }
+        };
+        let mut heavy = png(10, 10);
+        heavy.resize(LARGEST + 1, 0);
+        for (pictures, why) in [
+            (
+                vec![png(1, 1); MOST + 1],
+                "A message takes 5 pictures at most.",
+            ),
+            (
+                vec![
+                    png(1, 1),
+                    b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec(),
+                ],
+                "Only PNG, JPEG, GIF and WebP pictures can be sent.",
+            ),
+            (vec![heavy], "A picture can have 1 MB at most."),
+            (
+                vec![png(LONGEST + 1, 1)],
+                "A picture can have 2000 pixels on a side at most.",
+            ),
+        ] {
+            let (status, body) = refused(pictures).await;
+            assert_eq!((status.as_u16(), body.as_str()), (400, why));
+        }
+        assert!(state.agents.changes_since(session, 0).is_none());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_picture_is_served_as_what_its_bytes_say_and_nothing_else() {
+        let (state, data_dir) = test_state("sniper-route-agent-picture");
+        let session = state.session().await.id();
+        let folder = data_dir
+            .join(crate::session::SESSIONS_DIR)
+            .join(session.to_string())
+            .join("agent-pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let png = crate::agent::pictures::tests::png(1, 1);
+        let (picture, drawing) = (Uuid::new_v4(), Uuid::new_v4());
+        std::fs::write(folder.join(picture.to_string()), &png).unwrap();
+        std::fs::write(folder.join(drawing.to_string()), "<svg onload='x()'/>").unwrap();
+        let base = serve_api(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = |id: Uuid, session: Uuid| {
+            let url = format!("{base}/api/agent/picture/{id}?session_id={session}");
+            client.get(url).send()
+        };
+        let response = get(picture, session).await.unwrap();
+        assert_eq!(response.status(), 200);
+        for (name, value) in [
+            ("content-type", "image/png"),
+            ("x-content-type-options", "nosniff"),
+            ("content-security-policy", "default-src 'none'; sandbox"),
+            ("cache-control", "no-store"),
+        ] {
+            assert_eq!(response.headers()[name], value, "{name}");
+        }
+        assert_eq!(response.bytes().await.unwrap(), png);
+        for (id, session) in [(drawing, session), (picture, Uuid::new_v4())] {
+            assert_eq!(get(id, session).await.unwrap().status(), 404);
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
     async fn a_window_is_sent_how_many_oast_callbacks_there_are() {
         let (state, data_dir) = test_state("sniper-route-oast-events");
         let session = state.session().await;
@@ -14090,8 +14245,12 @@ mod tests {
             .build()
             .unwrap();
 
-        let response = client.get(format!("http://{addr}/")).send().await.unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let picture = format!("api/agent/picture/{0}?session_id={0}", Uuid::new_v4());
+        for path in ["", picture.as_str()] {
+            let response = client.get(format!("http://{addr}/{path}")).send();
+            let status = response.await.unwrap().status();
+            assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{path}");
+        }
 
         let response = client
             .get(format!("http://{addr}/?token=wrong"))

@@ -25,10 +25,11 @@ use crate::{
 pub mod acts;
 pub mod hidden;
 mod kept;
+pub mod pictures;
 mod run;
 
 use acts::{Act, Destination};
-pub use run::{Installed, Model, Place, Read, Turn, KEPT};
+pub use run::{Installed, Message, Model, Place, Read, Turn, KEPT};
 
 /// The programs the panel can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -261,6 +262,9 @@ pub enum What {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         about: Option<String>,
+        /// The names of the pictures that went with it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<Uuid>,
     },
     /// What the agent answered.
     Agent {
@@ -360,6 +364,8 @@ pub struct Unread {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Uuid>,
 }
 
 /// The person's answer to a request that waits.
@@ -500,8 +506,13 @@ impl Conversation {
         let all = std::mem::take(&mut self.unread);
         let (read, unread): (Vec<_>, _) = all.into_iter().partition(|it| is(it.id));
         self.unread = unread;
-        for Unread { text, about, .. } in read {
-            self.push(What::You { text, about }, revision);
+        for it in read {
+            let you = What::You {
+                text: it.text,
+                about: it.about,
+                pictures: it.pictures,
+            };
+            self.push(you, revision);
             self.asked_at = Instant::now();
             self.revision = revision;
         }
