@@ -6605,6 +6605,15 @@ body.pane-resizing-y {
   color: var(--text);
 }
 
+/* A group on their row. */
+.replay-tab-list-agent > .replay-tab-group:not(.dragging) {
+  background: rgba(70, 130, 210, 0.16);
+}
+
+.replay-tab-list-agent > .replay-tab-group > .replay-tab-group-name:not(:hover) {
+  color: var(--info);
+}
+
 /* Who opened the tab, before its name. The name keeps the room it has on any
    other tab. */
 .replay-tab-button[data-actor] {
