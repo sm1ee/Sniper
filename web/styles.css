@@ -86,7 +86,11 @@
   --font-xl: calc(var(--ui-root-size) + 4px);
   --radius-md: 10px;
   --radius-lg: 16px;
-  --mono: "JetBrains Mono", "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", "Apple SD Gothic Neo", "Malgun Gothic", "SF Mono", "Menlo", monospace;
+  /* The system's own coding font, and only then the fonts that every Mac and
+     Windows has for Korean: their Latin letters are not of one width. A page
+     reaches SF Mono as ui-monospace, not by its name. */
+  --mono-system: ui-monospace, "SF Mono", "Menlo", "Cascadia Mono", "Consolas", "Apple SD Gothic Neo", "Malgun Gothic", monospace;
+  --mono: "JetBrains Mono", "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", var(--mono-system);
   --sans: "IBM Plex Sans", "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", "Nanum Gothic", "Malgun Gothic", "Segoe UI", sans-serif;
 }
 
@@ -709,23 +713,23 @@ body[data-ui-font="nanumgothic"] {
 }
 
 body[data-mono-font="sfmono"] {
-  --mono: "SF Mono", "D2Coding", "Nanum Gothic Coding", "Apple SD Gothic Neo", "Noto Sans Mono CJK KR", "Menlo", "Monaco", monospace;
+  --mono: ui-monospace, "SF Mono", "Menlo", "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", var(--mono-system);
 }
 
 body[data-mono-font="plexmono"] {
-  --mono: "IBM Plex Mono", "D2Coding", "Nanum Gothic Coding", "Apple SD Gothic Neo", "Noto Sans Mono CJK KR", "SF Mono", "Menlo", monospace;
+  --mono: "IBM Plex Mono", "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", var(--mono-system);
 }
 
 body[data-mono-font="d2coding"] {
-  --mono: "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", "Apple SD Gothic Neo", "JetBrains Mono", "SF Mono", "Menlo", monospace;
+  --mono: "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", "JetBrains Mono", var(--mono-system);
 }
 
 body[data-mono-font="nanumgothiccoding"] {
-  --mono: "Nanum Gothic Coding", "D2Coding", "Noto Sans Mono CJK KR", "Apple SD Gothic Neo", "JetBrains Mono", "SF Mono", "Menlo", monospace;
+  --mono: "Nanum Gothic Coding", "D2Coding", "Noto Sans Mono CJK KR", "JetBrains Mono", var(--mono-system);
 }
 
 body[data-mono-font="notomonokr"] {
-  --mono: "Noto Sans Mono CJK KR", "D2Coding", "Nanum Gothic Coding", "Apple SD Gothic Neo", "JetBrains Mono", "SF Mono", "Menlo", monospace;
+  --mono: "Noto Sans Mono CJK KR", "D2Coding", "Nanum Gothic Coding", "JetBrains Mono", var(--mono-system);
 }
 
 code {
