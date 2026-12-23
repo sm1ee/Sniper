@@ -734,6 +734,46 @@ async fn a_request_leaves_with_its_body() {
     assert!(answer.contains("found name=alice"), "{answer}");
 }
 
+// Two hundred of them stood where the requests of the session should have been.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_leaves_out_the_tunnels_and_says_how_many() {
+    let fixture = Fixture::start().await;
+    fixture.row("https", "example.com", "/orders").await;
+    fixture.row("https", "example.com", "/items").await;
+    for _ in 0..3 {
+        fixture.row("", "example.com:443", "").await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let search = |arguments: Value| {
+        let tools = tools.clone();
+        async move { tools.call("history_search", arguments).await.unwrap() }
+    };
+    let left_out = "\n3 CONNECT tunnels are left out: `method`: CONNECT gives them.\n";
+    for (arguments, rows) in [
+        (json!({ "limit": 2 }), &["#2 GET", "#1 GET"][..]),
+        (json!({ "limit": 1 }), &["#2 GET", "`before`: 2 goes on"]),
+        (json!({ "before": 2 }), &["#1 GET"]),
+        (json!({ "host": "example.com" }), &["#2 GET", "#1 GET"]),
+        (json!({ "contains": "example" }), &["#2 GET", "#1 GET"]),
+    ] {
+        let found = search(arguments.clone()).await;
+        assert!(rows.iter().all(|row| found.contains(row)), "{found}");
+        assert!(!found.contains("#5"), "{arguments}: {found}");
+        assert!(found.ends_with(left_out), "{arguments}: {found}");
+    }
+    for arguments in [
+        json!({ "method": "connect" }),
+        json!({ "method": "CONNECT", "contains": "example" }),
+    ] {
+        let found = search(arguments.clone()).await;
+        assert!(found.contains("#5 CONNECT"), "{arguments}: {found}");
+        assert!(!found.contains("left out"), "{arguments}: {found}");
+    }
+    // One that no tunnel matches has nothing to say of them.
+    let found = search(json!({ "query": "/orders" })).await;
+    assert!(found.contains("#1 GET") && !found.contains("left out"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_map_says_what_its_limits_left_out() {
     let fixture = Fixture::start().await;

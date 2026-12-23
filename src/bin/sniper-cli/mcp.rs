@@ -326,6 +326,25 @@ struct HistorySearch {
     limit: Option<usize>,
 }
 
+impl HistorySearch {
+    /// The rows it is about.
+    fn rows(&self) -> HistoryListArgs {
+        let status = self.status.as_ref().and_then(|text| text.parse().ok());
+        HistoryListArgs {
+            query: self.query.clone(),
+            method: self.method.clone(),
+            host: self.host.clone(),
+            status,
+            status_range: self.status.clone().filter(|_| status.is_none()),
+            mime: self.mime.clone(),
+            before_sequence: self.before,
+            limit: Some(self.limit.unwrap_or(50).clamp(1, 200)),
+            page: true,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RequestRead {
@@ -446,48 +465,49 @@ impl Tools {
         self.secrets.lock().unwrap().hide(text, values)
     }
 
-    async fn history_search(&self, search: HistorySearch) -> Result<String> {
-        let limit = search.limit.unwrap_or(50).clamp(1, 200);
-        let status: Option<u16> = search.status.as_ref().and_then(|text| text.parse().ok());
-        let status_range = search.status.filter(|_| status.is_none());
-        if let Some(value) = search.contains.filter(|value| !value.is_empty()) {
+    async fn history_search(&self, mut search: HistorySearch) -> Result<String> {
+        search.contains = search.contains.filter(|value| !value.is_empty());
+        search.method = search.method.filter(|method| !method.trim().is_empty());
+        let text = self.search(&search).await?;
+        let step = match &search.contains {
+            Some(value) => format!("Searched for “{value}”"),
+            None => "Searched History".to_string(),
+        };
+        self.step(&step, None, None).await;
+        Ok(text + &self.tunnels_text(&search).await?)
+    }
+
+    /// The rows of a search as text.
+    async fn search(&self, search: &HistorySearch) -> Result<String> {
+        let args = search.rows();
+        let limit = args.limit.unwrap_or_default();
+        let without_tunnels = match &search.method {
+            Some(method) if method.trim().eq_ignore_ascii_case("connect") => "",
+            _ => "&hide_connect=true",
+        };
+        if let Some(value) = &search.contains {
             let args = HistorySearchArgs {
-                query: search.query,
-                method: search.method,
-                host: search.host,
-                status,
-                status_range,
-                mime: search.mime,
-                value,
-                before_sequence: search.before,
+                query: args.query,
+                method: args.method,
+                host: args.host,
+                status: args.status,
+                status_range: args.status_range,
+                mime: args.mime,
+                value: value.clone(),
+                before_sequence: args.before_sequence,
                 // Some seconds of reading, so that "no request has it" is
                 // about all of a long session.
                 byte_budget: Some(1 << 30),
                 ..Default::default()
             };
-            let found: Value = self
-                .get(&history_search_path(Some(self.session), &args))
-                .await?;
-            self.step(&format!("Searched for “{}”", args.value), None, None)
-                .await;
+            let path = history_search_path(Some(self.session), &args);
+            let found: Value = self.get(&(path + without_tunnels)).await?;
             return Ok(matches_text(&found, limit));
         }
-        let args = HistoryListArgs {
-            query: search.query,
-            method: search.method,
-            host: search.host,
-            status,
-            status_range,
-            mime: search.mime,
-            before_sequence: search.before,
-            limit: Some(limit),
-            page: true,
-            ..Default::default()
-        };
-        let rows = self.rows(&args).await?;
-        self.step("Searched History", None, None).await;
+        let path = history_list_path(Some(self.session), &args)?;
+        let rows = page_rows(self.get(&(path + without_tunnels)).await?);
         if rows.is_empty() {
-            return Ok("Nothing in History matches.".to_string());
+            return Ok("Nothing in History matches.\n".to_string());
         }
         let mut text: String = rows.iter().map(row_text).collect();
         if rows.len() == limit {
@@ -497,13 +517,38 @@ impl Tools {
         Ok(text)
     }
 
+    /// What a search says of the CONNECT tunnels it left out, as the History
+    /// screen leaves them out.
+    async fn tunnels_text(&self, search: &HistorySearch) -> Result<String> {
+        if search.method.is_some() {
+            return Ok(String::new());
+        }
+        let args = HistoryListArgs {
+            method: Some("CONNECT".to_string()),
+            limit: Some(1),
+            before_sequence: None,
+            // In the order of capture the server stops at the limit, and
+            // knows no total.
+            sort_key: Some("host".to_string()),
+            ..search.rows()
+        };
+        let path = history_list_path(Some(self.session), &args)?;
+        let page: Value = self.get(&path).await?;
+        let left_out = match page["filtered_total"].as_u64().unwrap_or_default() {
+            0 => return Ok(String::new()),
+            1 => "1 CONNECT tunnel is".to_string(),
+            count => format!("{count} CONNECT tunnels are"),
+        };
+        Ok(format!(
+            "{left_out} left out: `method`: CONNECT gives them.\n"
+        ))
+    }
+
     async fn rows(&self, args: &HistoryListArgs) -> Result<Vec<TransactionSummary>> {
         let page = self
             .get(&history_list_path(Some(self.session), args)?)
             .await?;
-        Ok(match page {
-            HistoryListResponse::Items(items) | HistoryListResponse::Page { items, .. } => items,
-        })
+        Ok(page_rows(page))
     }
 
     async fn by_id(&self, id: Uuid) -> Result<TransactionRecord> {
@@ -1038,6 +1083,12 @@ fn cut(text: &str, longest: usize) -> String {
     match text.char_indices().nth(longest) {
         Some((end, _)) => format!("{}{CUT}", &text[..end]),
         None => text.to_string(),
+    }
+}
+
+fn page_rows(page: HistoryListResponse) -> Vec<TransactionSummary> {
+    match page {
+        HistoryListResponse::Items(items) | HistoryListResponse::Page { items, .. } => items,
     }
 }
 
