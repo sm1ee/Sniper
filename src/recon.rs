@@ -1193,6 +1193,8 @@ async fn crawl(
     // Deduplicate when scheduling, so repeated links cannot inflate an unlimited queue.
     let mut scheduled: HashSet<String> = queue.iter().map(|(url, _, _)| url.to_string()).collect();
     let mut seen = HashSet::new();
+    // Where each address that answered with a redirect sent the crawler.
+    let mut redirected: HashMap<String, String> = HashMap::new();
     let mut successful_responses = 0;
     while let Some((mut url, depth, redirects)) = queue.pop_front() {
         if cancel.load(Ordering::Acquire) {
@@ -1277,7 +1279,20 @@ async fn crawl(
                 if let Ok(mut next) = url.join(location) {
                     next.set_fragment(None);
                     let in_scope = scope.contains(&next);
-                    if in_scope && redirects < 5 {
+                    redirected.insert(url.to_string(), next.to_string());
+                    // Six addresses are as far as five hops go.
+                    let leads_back = std::iter::successors(Some(next.as_str()), |at| {
+                        redirected.get(*at).map(String::as_str)
+                    })
+                    .take(6)
+                    .any(|at| at == url.as_str());
+                    if leads_back {
+                        report.truncated = true;
+                        let warning = "A redirect led back to an address already requested, so its page was not seen. The crawler keeps no cookies.";
+                        if !report.warnings.iter().any(|item| item == warning) {
+                            report.warnings.push(warning.into());
+                        }
+                    } else if in_scope && redirects < 5 {
                         if scheduled.insert(next.to_string()) {
                             queue.push_front((next, depth, redirects + 1));
                         }
@@ -2101,6 +2116,80 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
+    }
+
+    // Sites check for cookies this way, and a crawl keeps none: the page behind
+    // the check is never seen, so the crawl did not see the whole site.
+    #[tokio::test]
+    async fn a_redirect_that_leads_back_is_partial_and_one_to_a_known_page_is_not() {
+        use axum::{routing::get, Router};
+        let router = Router::new().fallback(get(|uri: axum::http::Uri| async move {
+            let page = |body: &'static str| (StatusCode::OK, "", body);
+            let (status, location, body) = match uri.to_string().as_str() {
+                "/same" => (StatusCode::FOUND, "/same", ""),
+                "/check" => (StatusCode::FOUND, "/check?cookie=1", ""),
+                "/check?cookie=1" => (StatusCode::FOUND, "/check", ""),
+                // Both are links before either is asked for.
+                "/links" => page("<a href='/there'>a</a><a href='/back'>b</a>"),
+                "/there" => (StatusCode::FOUND, "/back", ""),
+                "/back" => (StatusCode::FOUND, "/there", ""),
+                "/home" => page("<a href='/old'>old</a>"),
+                "/old" => (StatusCode::FOUND, "/home", ""),
+                _ => page(""),
+            };
+            (
+                status,
+                [
+                    (axum::http::header::LOCATION, location),
+                    (axum::http::header::CONTENT_TYPE, "text/html"),
+                ],
+                body,
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for (path, partial) in [
+            ("/same", true),
+            ("/check", true),
+            ("/links", true),
+            ("/home", false),
+        ] {
+            let dir = std::env::temp_dir().join(format!("sniper-recon-loop-{}", Uuid::new_v4()));
+            let (_, session) =
+                crate::session::SessionRegistry::load_or_create(&dir, 32, 32).unwrap();
+            let request: StartRecon = serde_json::from_value(serde_json::json!({
+                "session_id": session.id(), "target_url": format!("http://{address}{path}"),
+                "sources": ["crawler"]
+            }))
+            .unwrap();
+            let report = crawl(
+                &session,
+                Uuid::new_v4(),
+                &request,
+                &validate(&request).unwrap(),
+                false,
+                &client,
+                &AtomicBool::new(false),
+            )
+            .await;
+            assert_eq!(report.truncated, partial, "{path}");
+            assert_eq!(
+                report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("led back")),
+                partial,
+                "{path}"
+            );
+        }
+        server.abort();
+        let _ = server.await;
     }
 
     async fn crawl_static_fixture(
