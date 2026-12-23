@@ -82,6 +82,18 @@ const CONTENT: &[(&str, &str)] = &[
     ),
 ];
 
+/// Words of the command line in what an operation says of itself, and what the
+/// agent reads instead.
+const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
+    (" Requires --yes.", ""),
+    (", separate from --yes", ""),
+    ("; repeat --id in the legacy command", ""),
+    ("`--page`", "`page`"),
+    ("--clear-color", "`clear_color`"),
+    ("`scope service-map --all-rows`", "the service_map tool"),
+    ("`capture http annotate`", "capture.http.annotate"),
+];
+
 /// Every screen: its name here and in the panel, and what the person calls it.
 const SCREENS: &[(&str, &str)] = &[
     ("scope", "Scope"),
@@ -370,6 +382,11 @@ fn takes_content(operation: &str) -> Option<&'static str> {
     found.map(|(_, what)| *what)
 }
 
+/// It is all that they change.
+fn needs_content(operation: &str) -> bool {
+    ["capture.auto_replace.set", "capture.proxy.configure"].contains(&operation)
+}
+
 /// What the command line says about the options of an operation, by field.
 fn option_help(spec: &CliOperationSpec) -> HashMap<String, String> {
     let mut command = Cli::command();
@@ -426,14 +443,49 @@ fn help_text(spec: &CliOperationSpec) -> String {
     if let Some(what) = takes_content(spec.operation) {
         text += &format!("`content`: {what}\n");
     }
+    let mut examples = Vec::new();
     for example in &spec.examples {
         let mut example = example.clone();
-        if let Some(example) = example.as_object_mut() {
-            example.retain(|name, _| !NOT_TAKEN.contains(&name.as_str()));
+        let Some(given) = example.as_object_mut() else {
+            continue;
+        };
+        given.retain(|name, _| !NOT_TAKEN.contains(&name.as_str()));
+        given
+            .iter_mut()
+            .for_each(|(name, value)| name_example_id(name, value));
+        // One about a field that is not offered shows nothing without it.
+        let can_be_made =
+            !needs_content(spec.operation) && given.keys().all(|name| fields(spec).contains(name));
+        if can_be_made && !examples.contains(&example) {
+            examples.push(example);
         }
+    }
+    for example in examples {
         text += &format!("Example `input`: {example}\n");
     }
+    for (words, instead) in COMMAND_LINE_WORDS {
+        text = text.replace(words, instead);
+    }
     text
+}
+
+/// Writes `<id>` for an id in an example. It is nobody's, and one that a
+/// header of the session has too would be hidden as what signs in.
+fn name_example_id(name: &str, value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            let name = name.trim_end_matches('s');
+            items
+                .iter_mut()
+                .for_each(|item| name_example_id(name, item));
+        }
+        Value::String(text)
+            if name == "tab_id" || text.split('.').any(|part| Uuid::parse_str(part).is_ok()) =>
+        {
+            *text = format!("<{name}>");
+        }
+        _ => {}
+    }
 }
 
 /// Puts the places to fill into a request: each is a text of it, with § around
@@ -868,9 +920,7 @@ impl Tools {
                 }
                 Some(self.put_back(operation, &input, content).await?)
             }
-            None if ["capture.auto_replace.set", "capture.proxy.configure"]
-                .contains(&operation) =>
-            {
+            None if needs_content(operation) => {
                 bail!("{operation} needs `content`: action_help says what it is")
             }
             None => None,
@@ -1159,6 +1209,70 @@ mod tests {
             let error = mark(positions).unwrap_err();
             assert!(error.contains(why), "{positions:?}: {error}");
         }
+    }
+
+    // An example is what an agent copies: it has to be a call it can make.
+    #[test]
+    fn the_help_of_an_operation_is_written_for_the_agent() {
+        let option = regex::Regex::new("--[a-z]").unwrap();
+        let mut wrong = Vec::new();
+        for spec in manifest_operations() {
+            if !is_offered(spec.operation) {
+                continue;
+            }
+            let (operation, help, taken) = (spec.operation, help_text(&spec), fields(&spec));
+            let needed = spec.input_schema["required"].as_array();
+            let needed: Vec<_> = needed
+                .into_iter()
+                .flatten()
+                .flat_map(Value::as_str)
+                .collect();
+            if let Some(found) = option.find(&help) {
+                wrong.push(format!(
+                    "{operation}: {}",
+                    &help[found.start()..].lines().next().unwrap()
+                ));
+            }
+            let examples = help
+                .lines()
+                .filter_map(|line| line.strip_prefix("Example `input`: "));
+            let mut seen = Vec::new();
+            for text in examples {
+                let example: Value = serde_json::from_str(text).unwrap();
+                let example = example.as_object().unwrap();
+                let its = |name: &str| example.contains_key(name) || name == "session_id";
+                if !example.keys().all(|name| taken.contains(name))
+                    || !needed.iter().all(|name| its(name))
+                    || seen.contains(&text)
+                    || needs_content(operation)
+                {
+                    wrong.push(format!("{operation}: {text}"));
+                }
+                // The zeros of an example stood in a header of the session,
+                // and were hidden as what signs in.
+                if text.contains("tab-1")
+                    || text
+                        .split(['"', '.'])
+                        .any(|part| part.parse::<Uuid>().is_ok())
+                {
+                    wrong.push(format!("{operation}: {text}"));
+                }
+                seen.push(text);
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} are wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+        let help = |operation| help_text(&offered(operation).unwrap());
+        let update = help("replay.update");
+        assert_eq!(update.matches("Example").count(), 1, "{update}");
+        let delete = help("capture.http.delete");
+        assert!(delete.contains(r#"{"ids":["<id>"]}"#), "{delete}");
+        let evidence = help("target.service_map.packet.get");
+        assert!(evidence.contains(r#"{"evidence_id":"<evidence_id>","variant":"current"}"#));
     }
 
     #[test]

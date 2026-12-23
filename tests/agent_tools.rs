@@ -1498,6 +1498,35 @@ async fn every_operation_the_agent_is_offered_is_one_it_may_ask_for() {
     assert!(tried > 40, "{tried}");
 }
 
+// What an example has can be in a header of the session, as an id of a trace is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_in_the_help_of_an_operation_is_hidden() {
+    let fixture = Fixture::start().await;
+    let cookie = ["0", "1", "2"].map(|digit| {
+        let part = digit.repeat(4);
+        format!("id{digit}={part}{part}-{part}-{part}-{part}-{part}{part}{part}")
+    });
+    let headers = json!([
+        { "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": cookie.join("; ") },
+    ]);
+    fixture.capture_with("/orders", headers).await;
+    let (tools, _messages) = fixture.agent();
+    let described = tools.request("tools/list", json!({})).await;
+    let list = described["result"]["tools"].as_array().unwrap();
+    let action = list.iter().find(|tool| tool["name"] == "action").unwrap();
+    let lines = action["description"].as_str().unwrap().lines().skip(1);
+    let mut read = 0;
+    for line in lines {
+        let operation = line.split('(').next().unwrap();
+        let help = json!({ "operation": operation });
+        let help = tools.call("action_help", help).await.unwrap();
+        assert!(!help.contains(HIDDEN), "{operation}: {help}");
+        read += 1;
+    }
+    assert!(read > 100, "{read}");
+}
+
 // `sniper-cli` says no more than the status of some answers, and what it told
 // the agent was that the outcome is unknown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
