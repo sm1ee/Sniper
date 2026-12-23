@@ -158,7 +158,9 @@ impl Destination {
             Some(port) => format!("{host}:{port}"),
             None => host.to_string(),
         };
-        Ok(Self::new(parsed.scheme(), &host, None))
+        let mut to = Self::new(parsed.scheme(), &host, None);
+        to.says.path = url.to_string();
+        Ok(to)
     }
 
     /// The origin of it, as `drive::origin` writes one.
@@ -875,7 +877,8 @@ pub async fn in_the_browser(
     let names = names.map(|marked| marked.name).collect::<Vec<_>>();
     let names = names.join("\n");
     let text = hidden::Text::new(&names).map_err(|error| error.to_string())?;
-    let values = session.store.sign_in_values(&text).await;
+    let is_there = |value: &str| !text.find(value).is_empty();
+    let values = state.unseen(session, is_there).await.0;
     let secret = |name: &str| {
         !hidden::named(name).is_empty() || values.iter().any(|value| name.contains(value))
     };
@@ -958,9 +961,16 @@ fn round(
             site = at.clone();
         }
         for url in goes {
-            let to = Destination::url(&url)?;
-            if !sends.iter().any(|known| known.origin() == to.origin()) {
-                sends.push(to);
+            let mut to = Destination::url(&url)?;
+            if let Step::Type { text, .. } | Step::Select { text, .. } = step {
+                to.says.body = text.clone();
+            }
+            // One place gets all that the steps say there.
+            match sends.iter_mut().find(|it| it.origin() == to.origin()) {
+                Some(known) => {
+                    known.says.body += &format!("\n{}\n{}", to.says.path, to.says.body);
+                }
+                None => sends.push(to),
             }
         }
         let what = marked.as_ref().map(|marked| match marked.name.as_str() {

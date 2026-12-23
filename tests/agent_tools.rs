@@ -3554,6 +3554,82 @@ async fn the_browser_is_read_freely_and_used_once_the_person_lets_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_value_stays_at_its_host_in_the_browser_too() {
+    let fixture = Fixture::start().await;
+    let (theirs, encoded) = (
+        "5d2e8/0a1b3c+d6e7f8091a==",
+        "5d2e8%2F0a1b3c%2Bd6e7f8091a%3D%3D",
+    );
+    fixture.save_as_user_b(theirs).await;
+    let (tools, _messages) = fixture.agent();
+    let elsewhere = "https://elsewhere.example.com";
+    let mut page = devtools::Browser::sign_in(&format!("{elsewhere}/?x={encoded}"));
+    page.nodes.push(json!({
+        "nodeId": "30", "backendDOMNodeId": 30, "childIds": [],
+        "role": { "value": "button" }, "name": { "value": format!("Copy {theirs}") },
+    }));
+    page.nodes[0]["childIds"] = json!(["21", "7", "30"]);
+    let browser = devtools::Devtools::start(page).await;
+    let proxy = fixture.state.get_active_proxy_addr().await;
+    browser.runs_in(&fixture.dir, &proxy.to_string());
+    let chrome = Some("chrome".to_string());
+    let ui = &fixture.state.ui_settings;
+    ui.set_browser_preferred(chrome).await.unwrap();
+
+    // What it reads, and the words of a card, which the next program is told.
+    let hidden = |text: &str| {
+        assert!(!text.contains(theirs) && !text.contains(encoded), "{text}");
+    };
+    let text = tools.call("browser_read", json!({})).await.unwrap();
+    hidden(&text);
+    assert!(text.contains(&format!("{elsewhere}/?x={HIDDEN}")), "{text}");
+    assert!(text.contains(&format!("button \"Copy {HIDDEN}")), "{text}");
+    let copy = json!({ "steps": [{ "do": "click", "target": "@30" }] });
+    let (card, answer) = fixture
+        .asked(&tools, "browser_do", copy, Answer::Skip)
+        .await;
+    let What::Allow { title, .. } = card else {
+        panic!("{card:?}")
+    };
+    assert_eq!(title, "Click the button on elsewhere.example.com?");
+    hidden(&answer.unwrap_err());
+
+    // What it knows from elsewhere is refused as in any request.
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let goto = |url: String| json!({ "do": "goto", "url": url });
+    let fill = |verb: &str, text: &str| json!({ "do": verb, "target": "@7", "text": text });
+    let away = goto(format!("{elsewhere}/?x={encoded}"));
+    for steps in [
+        json!([away]),
+        json!([goto(format!("{elsewhere}/")), away]),
+        json!([goto(format!("{elsewhere}/#{theirs}"))]),
+        json!([fill("type", theirs)]),
+        json!([
+            fill("type", "alice"),
+            fill("type", &format!("id {encoded}, please"))
+        ]),
+        json!([fill("select", theirs)]),
+    ] {
+        let told = tools.call("browser_do", json!({ "steps": steps })).await;
+        let told = told.expect_err(&steps.to_string());
+        let why = format!("user B was not saved for {elsewhere}");
+        assert!(told.contains(&why), "{steps}: {told}");
+        hidden(&told);
+    }
+    for sent in [
+        "Page.navigate",
+        "Input.insertText",
+        "Input.dispatchMouseEvent",
+    ] {
+        assert!(browser.asked(sent).is_empty(), "{sent}");
+    }
+    let home = goto(format!("http://{}/me?x={encoded}", fixture.shop));
+    let told = tools.call("browser_do", json!({ "steps": [home] })).await;
+    hidden(&told.unwrap());
+    assert_eq!(browser.asked("Page.navigate").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_page_comes_in_parts() {
     let fixture = Fixture::start().await;
     let (tools, _messages) = fixture.agent();

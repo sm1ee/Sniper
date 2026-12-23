@@ -8246,10 +8246,13 @@ async fn not_for_the_agent(
     let Some(to) = to else {
         return Some("This page belongs to the browser, so it is not read.");
     };
-    let session = resolve_read_session_for_optional_id(state, Some(session_id))
-        .await
-        .ok();
-    let allowed = proxy::check_agent_target(state, session.as_deref(), &to.request, None).await;
+    let session = resolve_read_session_for_optional_id(state, Some(session_id)).await;
+    let Ok(session) = session else {
+        return Some("This session is gone, so its page is not read.");
+    };
+    // Its address is no request of the agent's, so what it says is not checked.
+    let going = (&to.request, None);
+    let allowed = proxy::check_agent_target(state, &session, true, going, &to.request).await;
     allowed
         .is_err()
         .then_some("This page is Sniper itself, so it is not read.")
