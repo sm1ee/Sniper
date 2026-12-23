@@ -18,7 +18,7 @@ use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use futures_util::{
     future::{AbortHandle, Abortable},
-    Sink, SinkExt, Stream, StreamExt,
+    FutureExt, Sink, SinkExt, Stream, StreamExt,
 };
 use http::{
     header::{
@@ -33,7 +33,7 @@ use http::{
 };
 use http_body_util::{BodyExt, BodyStream, StreamBody};
 use hyper::{
-    body::{Frame, Incoming, SizeHint},
+    body::{Body as _, Frame, Incoming, SizeHint},
     ext::ReasonPhrase,
     server::conn::http1,
     service::service_fn,
@@ -7549,19 +7549,35 @@ async fn stream_upstream_response_body(
     ahead: Bytes,
     context: StreamedRecordContext,
 ) -> Body {
+    let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
+    let length = response.content_length();
+    let mut ahead = (!ahead.is_empty()).then(|| Ok(Frame::data(ahead)));
+    // A gRPC error without a message is headers alone, and is none to its
+    // client if they do not end the stream. A server that resets the stream
+    // behind them hides their end, so the next frame is asked for too.
+    let has_status = response.headers().contains_key("grpc-status");
+    let mut rest = reqwest::Body::from(response);
+    let mut ended = ahead.is_none() && rest.is_end_stream();
+    if has_status && ahead.is_none() && !ended {
+        match rest.frame().now_or_never() {
+            Some(None) => ended = true,
+            Some(frame) => ahead = frame,
+            None => {}
+        }
+    }
+    if ended {
+        context.store(Vec::new(), 0).await;
+        return Body::empty();
+    }
     let (tx, mut rx) =
         tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(8);
     let pump_id = Uuid::new_v4();
     let session_id = context.session.id();
-    let close_delimited = response_body_is_close_delimited(response.version(), response.headers());
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     remember_streamed_response_pump(pump_id, session_id, shutdown_tx);
     let (listed, has_row) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let length = response.content_length();
-        let ahead = (!ahead.is_empty()).then(|| Ok(Frame::data(ahead)));
-        let rest = BodyStream::new(reqwest::Body::from(response));
-        let mut upstream = futures_util::stream::iter(ahead).chain(rest);
+        let mut upstream = futures_util::stream::iter(ahead).chain(BodyStream::new(rest));
         let mut preview = Vec::new();
         let mut body_size = 0usize;
         let mut complete = false;
@@ -11616,7 +11632,6 @@ mod tests {
     // hyper drops the work of a request when its client goes.
     #[tokio::test]
     async fn a_client_that_leaves_while_its_row_is_written_still_has_one() {
-        use futures_util::FutureExt as _;
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         let (state, data_dir) = test_proxy_state("sniper-left-while-written");
         let session = state.session().await;

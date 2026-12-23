@@ -65,10 +65,26 @@ fn as_it_comes() -> (Frames, Body) {
 async fn serve_call(request: Request<Incoming>, go_on: Arc<Notify>) -> Response<Body> {
     let path = request.uri().path().to_owned();
     let te = request.headers().get("te").cloned();
+    let authority = request.uri().authority().unwrap().to_string();
+    let host = request.headers().get("host").cloned();
     let (frames, body) = as_it_comes();
     let mut answer = Response::builder().header("content-type", "application/grpc");
     if let Some(te) = te {
         answer = answer.header("x-te", te);
+    }
+    answer = answer.header("x-authority", authority);
+    if let Some(host) = host {
+        answer = answer.header("x-host", host);
+    }
+    if path == "/echo.Echo/Silent" {
+        go_on.notified().await;
+    }
+    if let Some(large) = request.headers().get("x-large") {
+        answer = answer.header("x-large", large);
+    }
+    let mut ends = status("0", "fine");
+    if let Some(large) = request.headers().get("x-large") {
+        ends.insert("x-large", large.clone());
     }
     if path == "/echo.Echo/Missing" {
         // An error before any message: the status is in the headers.
@@ -82,6 +98,13 @@ async fn serve_call(request: Request<Incoming>, go_on: Arc<Notify>) -> Response<
                 let asked = asked.collect().await.unwrap().to_bytes();
                 let _ = frames.send(Frame::data(asked));
             }
+            // More than every window on the way.
+            "/echo.Echo/Flood" => {
+                for _ in 0..100 {
+                    let _ = frames.send(Frame::data(vec![0; 65_536].into()));
+                }
+            }
+            "/echo.Echo/Deaf" => go_on.notified().await,
             "/echo.Echo/ServerStream" => {
                 let _ = frames.send(Frame::data(message("one")));
                 go_on.notified().await;
@@ -97,23 +120,36 @@ async fn serve_call(request: Request<Incoming>, go_on: Arc<Notify>) -> Response<
                 }
             }
         }
-        let _ = frames.send(Frame::trailers(status("0", "fine")));
+        let _ = frames.send(Frame::trailers(ends));
     });
     answer.body(body).unwrap()
 }
 
-async fn serve_connection(stream: impl Io, go_on: Arc<Notify>) {
+/// What a connection has of its own: no window of these tests' own servers and
+/// clients is what stops a call.
+const WINDOW: u32 = i32::MAX as u32;
+const HEADERS_LIST: u32 = 1 << 20;
+
+async fn serve_connection(stream: impl Io, go_on: Arc<Notify>, calls: u32) {
     let service = service_fn(move |request| {
         let go_on = go_on.clone();
         async move { Ok::<_, Infallible>(serve_call(request, go_on).await) }
     });
     let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_connection_window_size(WINDOW)
+        .max_header_list_size(HEADERS_LIST)
+        .max_concurrent_streams(calls)
         .serve_connection(TokioIo::new(stream), service)
         .await;
 }
 
 /// An origin on loopback that speaks HTTP/2 alone.
 async fn origin(tls: bool, go_on: Arc<Notify>) -> SocketAddr {
+    origin_that_takes(200, tls, go_on).await
+}
+
+/// One that has no more than `calls` open at once on a connection.
+async fn origin_that_takes(calls: u32, tls: bool, go_on: Arc<Notify>) -> SocketAddr {
     let certificate = generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let mut config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -136,9 +172,9 @@ async fn origin(tls: bool, go_on: Arc<Notify>) -> SocketAddr {
             let (acceptor, go_on) = (acceptor.clone(), go_on.clone());
             tokio::spawn(async move {
                 if !tls {
-                    serve_connection(stream, go_on).await;
+                    serve_connection(stream, go_on, calls).await;
                 } else if let Ok(stream) = acceptor.accept(stream).await {
-                    serve_connection(stream, go_on).await;
+                    serve_connection(stream, go_on, calls).await;
                 }
             });
         }
@@ -167,9 +203,12 @@ async fn start_proxy(name: &str) -> (Arc<AppState>, SocketAddr) {
 
 /// A CONNECT tunnel to `origin`.
 async fn tunnel(proxy: SocketAddr, origin: SocketAddr) -> TcpStream {
-    let port = origin.port();
+    tunnel_to(proxy, &format!("localhost:{}", origin.port())).await
+}
+
+async fn tunnel_to(proxy: SocketAddr, to: &str) -> TcpStream {
     let mut stream = TcpStream::connect(proxy).await.unwrap();
-    let connect = format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+    let connect = format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n");
     stream.write_all(connect.as_bytes()).await.unwrap();
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -179,10 +218,12 @@ async fn tunnel(proxy: SocketAddr, origin: SocketAddr) -> TcpStream {
 }
 
 async fn speak_http2(stream: impl Io) -> SendRequest<Body> {
-    let (sender, connection) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
-            .await
-            .unwrap();
+    let (sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .initial_connection_window_size(WINDOW)
+        .max_header_list_size(HEADERS_LIST)
+        .handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
     tokio::spawn(connection);
     sender
 }
@@ -190,6 +231,11 @@ async fn speak_http2(stream: impl Io) -> SendRequest<Body> {
 /// A gRPC channel to `origin` through the proxy.
 async fn channel(state: &AppState, proxy: SocketAddr, origin: SocketAddr) -> SendRequest<Body> {
     let stream = tunnel(proxy, origin).await;
+    channel_in(state, stream, "localhost").await
+}
+
+/// A gRPC channel in a tunnel, which asks for `name` in TLS.
+async fn channel_in(state: &AppState, stream: TcpStream, name: &str) -> SendRequest<Body> {
     let mut roots = RootCertStore::empty();
     let root = state.certificates.root_der_bytes().to_vec();
     roots.add(CertificateDer::from(root)).unwrap();
@@ -201,7 +247,7 @@ async fn channel(state: &AppState, proxy: SocketAddr, origin: SocketAddr) -> Sen
             .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
     let stream = TlsConnector::from(Arc::new(config))
-        .connect(ServerName::try_from("localhost").unwrap(), stream)
+        .connect(ServerName::try_from(name.to_string()).unwrap(), stream)
         .await
         .expect("a client that speaks HTTP/2 alone gets a connection");
     assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
@@ -219,6 +265,10 @@ fn call(origin: SocketAddr, method: &str, body: Body) -> Request<Body> {
     .unwrap()
 }
 
+fn unary(origin: SocketAddr, method: &str) -> Request<Body> {
+    call(origin, method, Full::new(message("hello")).boxed())
+}
+
 async fn soon<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(10), future)
         .await
@@ -232,18 +282,27 @@ async fn next(body: &mut Incoming) -> Bytes {
 }
 
 async fn record_for(state: &AppState, path: &str) -> TransactionRecord {
+    record_that(state, path, |record| !record.response_trailers.is_empty()).await
+}
+
+/// The row of `path`, as soon as it is as asked.
+async fn record_that(
+    state: &AppState,
+    path: &str,
+    is_as_asked: impl Fn(&TransactionRecord) -> bool,
+) -> TransactionRecord {
     let session = state.session().await;
     for _ in 0..500 {
         let rows = session.store.list(&ListFilters::default()).await;
         if let Some(summary) = rows.into_iter().find(|summary| summary.path == path) {
             let record = session.store.get(summary.id).await.unwrap();
-            if !record.response_trailers.is_empty() {
+            if is_as_asked(&record) {
                 return record;
             }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("no record with trailers for {path}");
+    panic!("no such record for {path}");
 }
 
 #[tokio::test]
@@ -405,4 +464,129 @@ async fn a_replayed_call_says_how_it_went() {
     assert_eq!(replayed.status, Some(200), "{:?}", replayed.notes);
     assert_eq!(replayed.response_http_version.as_deref(), Some("HTTP/2"));
     assert_eq!(replayed.response_trailers, captured.response_trailers);
+}
+
+/// HTTP/2 by hand, for what a library does not do, or does not tell.
+const HEADERS: u8 = 1;
+const RST_STREAM: u8 = 3;
+const SETTINGS: u8 = 4;
+const END_STREAM: u8 = 1;
+const END_HEADERS: u8 = 4;
+
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut frame = (payload.len() as u32).to_be_bytes()[1..].to_vec();
+    frame.extend([kind, flags]);
+    frame.extend(stream.to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
+/// The headers of a message, none of them compressed.
+fn head(flags: u8, stream: u32, fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut block = Vec::new();
+    for (name, value) in fields {
+        block.push(0);
+        for text in [name, value] {
+            block.push(text.len() as u8);
+            block.extend(text.as_bytes());
+        }
+    }
+    frame(HEADERS, END_HEADERS | flags, stream, &block)
+}
+
+fn reset(stream: u32, reason: u32) -> Vec<u8> {
+    frame(RST_STREAM, 0, stream, &reason.to_be_bytes())
+}
+
+/// The kind, the flags and the stream of the next frame.
+async fn read_frame(stream: &mut TcpStream) -> Option<(u8, u8, u32)> {
+    let mut head = [0; 9];
+    stream.read_exact(&mut head).await.ok()?;
+    let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+    stream
+        .read_exact(&mut vec![0; length as usize])
+        .await
+        .ok()?;
+    let id = u32::from_be_bytes(head[5..].try_into().unwrap());
+    Some((head[3], head[4], id))
+}
+
+/// An origin without TLS that answers each request with these frames.
+async fn origin_by_hand(answer: fn(u32) -> Vec<u8>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                stream.read_exact(&mut [0; 24]).await.unwrap();
+                stream.write_all(&frame(SETTINGS, 0, 0, &[])).await.unwrap();
+                while let Some((kind, flags, id)) = read_frame(&mut stream).await {
+                    let said = match kind {
+                        SETTINGS if flags == 0 => frame(SETTINGS, 1, 0, &[]),
+                        HEADERS => answer(id),
+                        _ => continue,
+                    };
+                    let _ = stream.write_all(&said).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+const ANSWER: [(&str, &str); 2] = [(":status", "200"), ("content-type", "application/grpc")];
+
+// `Internal: server closed the stream without sending trailers` is what a gRPC
+// library made of an error whose headers did not end the stream.
+#[tokio::test]
+async fn an_error_without_a_message_ends_with_its_headers() {
+    fn refused(stream: u32) -> Vec<u8> {
+        head(
+            END_STREAM,
+            stream,
+            &[ANSWER[0], ANSWER[1], ("grpc-status", "7")],
+        )
+    }
+    // How a server ends a call whose upload it does not want.
+    fn refused_upload(stream: u32) -> Vec<u8> {
+        [refused(stream), reset(stream, 0)].concat()
+    }
+    for (what, answer, uploads) in [
+        ("a call", refused as fn(u32) -> Vec<u8>, false),
+        ("an upload", refused_upload, true),
+    ] {
+        let origin = origin_by_hand(answer).await;
+        let (state, proxy) = start_proxy("grpc-error").await;
+        let mut stream = tunnel(proxy, origin).await;
+        let to = format!("localhost:{}", origin.port());
+        let asks = [
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/echo.Echo/Refused"),
+            (":authority", &to),
+            ("content-type", "application/grpc"),
+            ("te", "trailers"),
+        ];
+        let ends = if uploads { 0 } else { END_STREAM };
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            .await
+            .unwrap();
+        stream.write_all(&frame(SETTINGS, 0, 0, &[])).await.unwrap();
+        stream.write_all(&head(ends, 1, &asks)).await.unwrap();
+        let flags = loop {
+            let (kind, flags, id) = soon("a frame", read_frame(&mut stream)).await.unwrap();
+            if (kind, id) == (HEADERS, 1) {
+                break flags;
+            }
+        };
+        assert_eq!(flags & END_STREAM, END_STREAM, "{what}");
+        let ended = |record: &TransactionRecord| record.response.is_some();
+        let record = record_that(&state, "/echo.Echo/Refused", ended).await;
+        let headers = record.response.unwrap().headers;
+        assert!(headers
+            .iter()
+            .any(|it| it.name == "grpc-status" && it.value == "7"));
+        assert!(record.notes.is_empty(), "{what}: {:?}", record.notes);
+    }
 }
