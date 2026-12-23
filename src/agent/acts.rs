@@ -873,6 +873,8 @@ fn round(
             ))?),
         };
         let mut goes = Vec::new();
+        // What the line has to add to the step's own words.
+        let mut goes_to = None;
         match step {
             Step::Goto { url } => {
                 at = drive::origin(url);
@@ -882,6 +884,7 @@ fn round(
                 let tab = page.and_then(|page| page.tab(*number));
                 let tab = tab.ok_or(format!("There is no tab {number} in the last answer."))?;
                 at = drive::origin(&tab.url);
+                goes_to = at.as_deref().map(|site| host_of(site).to_string());
             }
             Step::Close => at = None,
             step if step.acts() => {
@@ -912,11 +915,12 @@ fn round(
         let what = what.unwrap_or_default();
         let password = marked.as_ref().is_some_and(|marked| marked.password);
         let words = step_words(step, &what, password, longest.saturating_sub(100));
-        let url = marked.and_then(|marked| marked.leads_to);
-        let url = url.filter(|_| matches!(step, Step::Click { .. }));
+        if matches!(step, Step::Click { .. }) {
+            goes_to = marked.and_then(|marked| marked.leads_to);
+        }
         lines.push(cut(
-            &match url {
-                Some(url) => format!("{} ({url})", words.0),
+            &match goes_to {
+                Some(place) => format!("{} ({place})", words.0),
                 None => words.0.clone(),
             },
             longest,
@@ -924,11 +928,11 @@ fn round(
         last = words;
     }
 
+    // One step names what it leads to itself.
+    let others = steps.len() > 1 && sends.len() > 1;
     let on = site.map_or(String::new(), |site| {
-        let host = site
-            .split_once("://")
-            .map_or(site.as_str(), |(_, host)| host);
-        format!(" on {host}")
+        let others = if others { " and others" } else { "" };
+        format!(" on {}{others}", host_of(&site))
     });
     // The address itself says where that is.
     let on_it = match steps {
@@ -962,6 +966,10 @@ fn round(
     act.detail = lines.join("\n");
     act.always_asks = opens.is_some();
     Ok(act.sending(sends))
+}
+
+fn host_of(origin: &str) -> &str {
+    origin.split_once("://").map_or(origin, |(_, host)| host)
 }
 
 /// What a step does, and what it did.
@@ -1731,6 +1739,7 @@ pub async fn read_act(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browser::drive::Tab;
 
     fn card(steps: Value, page: Option<&Page>, opens: Option<BrowserKind>) -> Result<Act, String> {
         round(&drive::steps(read(&steps)?)?, page, opens)
@@ -1818,13 +1827,13 @@ button @25"#,
             { "do": "reload" },
         ]);
         let act = card(steps, Some(&shop), None).unwrap();
-        assert_eq!(act.title, "Do this on shop.example.com:8443?");
+        assert_eq!(act.title, "Do this on shop.example.com:8443 and others?");
         assert_eq!(
             act.detail,
             "Type “Ann” into “Name”\nPress Enter\nWait until it shows “Thank you”\n\
              Open https://help.example.com/\nReload the page"
         );
-        assert_eq!(act.done, "5 steps on shop.example.com:8443");
+        assert_eq!(act.done, "5 steps on shop.example.com:8443 and others");
         let sends = ["https://shop.example.com:8443", "https://help.example.com"];
         assert_eq!(act.origins(), own(&sends));
 
@@ -1837,6 +1846,33 @@ button @25"#,
         assert!(act.detail.ends_with("\nClick “Sign in”"));
         assert!(act.detail.starts_with(&"Type “aaa"));
         assert!(act.detail.contains("…” into “Name”\n"));
+    }
+
+    #[test]
+    fn a_card_names_every_site_that_the_steps_act_on() {
+        let mut shop = shop();
+        shop.tabs = vec![
+            Tab::made_up(1, "https://shop.example.com:8443/cart"),
+            Tab::made_up(2, "https://bank.example.com/transfer"),
+            Tab::made_up(3, "about:blank"),
+        ];
+        let steps = json!([
+            { "do": "press", "text": "Escape" },
+            { "do": "tab", "text": "2" },
+            { "do": "press", "text": "Enter" },
+        ]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert_eq!(act.title, "Do this on shop.example.com:8443 and others?");
+        assert_eq!(
+            act.detail,
+            "Press Escape\nGo to tab 2 (bank.example.com)\nPress Enter"
+        );
+        let steps = json!([{ "do": "tab", "text": "2" }, { "do": "press", "text": "Enter" }]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert_eq!(act.title, "Do this on bank.example.com?");
+        let steps = json!([{ "do": "press", "text": "Escape" }, { "do": "tab", "text": "3" }]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert_eq!(act.detail, "Press Escape\nGo to tab 3");
     }
 
     #[test]
