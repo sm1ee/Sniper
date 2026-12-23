@@ -1035,7 +1035,7 @@ async fn allow_act(
         Ok::<_, String>((act, context.runtime.scope_lists().await, context))
     };
     let (act, scope, context) = look().await?;
-    for to in &act.sends {
+    for to in act.sends.iter().chain(&act.through) {
         proxy::check_agent_target(state, None, &to.request, to.target.as_ref())
             .await
             .map_err(|error| error.to_string())?;
@@ -1049,7 +1049,7 @@ async fn allow_act(
     }
     state.agents.take_allowance(token, grant, &act, &scope)?;
     // Looking a name up tells it to others, so not before this.
-    for to in &act.sends {
+    for to in act.sends.iter().chain(&act.through) {
         proxy::check_agent_target(state, Some(&context), &to.request, to.target.as_ref())
             .await
             .map_err(|error| error.to_string())?;
@@ -12870,6 +12870,87 @@ mod tests {
         for line in ["Local port: 9000", "Target host: db.example.com"] {
             assert!(detail.contains(line), "{detail}");
         }
+    }
+
+    // A relay sends on what the agent gives it, and a chain what it sends at
+    // all, so either could lead to Sniper or out of Scope.
+    #[tokio::test]
+    async fn what_the_agent_sends_through_is_checked_like_what_it_sends_to() {
+        let it = AgentActs::new("sniper-route-agent-through").await;
+        let own = it.base.trim_start_matches("http://").to_string();
+        it.state.set_active_ui_addr(own.parse().unwrap()).await;
+        let session = it.state.session().await;
+        let update = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".into(), "db.example.com".into()]),
+            ..Default::default()
+        };
+        session.runtime.update(update).await.unwrap();
+        let port: u16 = own.rsplit(':').next().unwrap().parse().unwrap();
+        let relay = |host: &str, port: u16| {
+            serde_json::json!({
+                "enabled": false,
+                "settings": {
+                    "local_port": if host.starts_with("db.") { 9000 } else { 9001 },
+                    "target_host": host, "target_port": port,
+                },
+            })
+        };
+        let of = |path: &str| format!("/api/tcp/{path}?session_id={}", it.session);
+
+        // In Scope, and still a card: what goes through it later has none.
+        it.state.agents.set_mode(it.session, Mode::Scope);
+        let (.., status, text) = it
+            .asked(
+                "POST",
+                &of("listeners"),
+                relay("db.example.com", 5432),
+                super::Answer::Send,
+            )
+            .await;
+        assert!(status < 300, "{status} {text}");
+        let id = session.tcp_capture.listener_configs()[0].id;
+
+        it.state.agents.set_mode(it.session, Mode::Never);
+        for (method, path) in [
+            ("POST", of("listeners")),
+            ("PUT", of(&format!("listeners/{id}"))),
+        ] {
+            for (to, why) in [
+                (relay("127.0.0.1", port), "Sniper itself"),
+                (relay("other.example.com", 5432), "other.example.com"),
+            ] {
+                let (status, text) = it.at_once(method, &path, to).await;
+                assert_eq!((status, text.contains(why)), (403, true), "{method} {text}");
+            }
+        }
+        // The person's own, out of Scope: the agent may still turn it off.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut theirs = relay("other.example.com", 5432);
+        theirs["enabled"] = true.into();
+        theirs["settings"]["local_port"] = free.local_addr().unwrap().port().into();
+        drop(free);
+        let person = reqwest::Client::builder().no_proxy().build().unwrap();
+        let added = format!("{}{}", it.base, of("listeners"));
+        let added = person.post(added).json(&theirs).send().await.unwrap();
+        assert!(added.status().is_success(), "{:?}", added.text().await);
+        let theirs_id = session.tcp_capture.listener_configs()[1].id;
+        theirs["enabled"] = false.into();
+        let off = of(&format!("listeners/{theirs_id}"));
+        let (status, text) = it.at_once("PUT", &off, theirs).await;
+        assert!(status < 300, "{status} {text}");
+
+        let chain = serde_json::json!({
+            "session_id": it.session,
+            "upstream_proxy": {
+                "enabled": true, "url": format!("http://{own}"), "username": "", "password": "",
+            },
+        });
+        let (status, text) = it.at_once("POST", "/api/runtime", chain).await;
+        assert_eq!(
+            (status, text.contains("Sniper itself")),
+            (403, true),
+            "{text}"
+        );
     }
 
     #[tokio::test]

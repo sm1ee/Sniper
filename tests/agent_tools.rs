@@ -1271,6 +1271,37 @@ async fn what_the_agent_sends_stays_where_it_may_go() {
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
 }
 
+// A relay sends on to its own target, which no card and no Scope said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_sends_nothing_through_a_relay_of_this_machine() {
+    let fixture = Fixture::start().await;
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let (to, to_port) = fixture.shop.rsplit_once(':').unwrap();
+    let relay = json!({ "enabled": true, "settings": {
+        "protocol": "tcp", "local_port": port,
+        "target_host": to, "target_port": to_port.parse::<u16>().unwrap(),
+    }});
+    let listeners = format!("/api/tcp/listeners?session_id={}", fixture.session);
+    assert!(fixture.post(&listeners, &relay).await.status().is_success());
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let (tools, _messages) = fixture.agent();
+
+    let open = json!({ "label": "Order", "url": format!("http://127.0.0.1:{port}/orders/1") });
+    tools.call("replay_open", open).await.unwrap();
+    let sent = tools.call("replay_send", json!({ "tab": 1 })).await;
+    let tcp = json!({ "operation": "tcp.replay", "input": {
+        "target_host": "localhost", "target_port": port, "messages": ["GET / HTTP/1.0\r\n\r\n"],
+    }});
+    let bytes = tools.call("action", tcp).await;
+    for answer in [sent, bytes] {
+        let refused = answer.expect_err("sent through the relay");
+        assert!(refused.contains("Sniper itself"), "{refused}");
+    }
+    assert!(fixture.seen.lock().unwrap().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_card_lets_out_only_the_request_it_showed() {
     let fixture = Fixture::start().await;

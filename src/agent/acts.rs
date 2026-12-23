@@ -55,8 +55,12 @@ pub struct Act {
     pub item_id: Option<Uuid>,
     /// Where its requests go. None for a change that sends nothing itself.
     pub sends: Vec<Destination>,
-    /// Asks in "Send in Scope" too: a scan sends thousands of requests, and
-    /// Recon can tell others the name of the target.
+    /// What every request goes through from now on. Kept from Sniper itself
+    /// like `sends`, and not held to Scope: a proxy is no target.
+    pub through: Vec<Destination>,
+    /// Asks in "Send in Scope" too: a scan sends thousands of requests, Recon
+    /// can tell others the name of the target, and a relay sends what comes
+    /// to it later without a card.
     pub always_asks: bool,
     /// Asks in every mode but "Never ask": it moves traffic to another place,
     /// or deletes. What the agent reads comes from the servers it tests, and
@@ -86,6 +90,15 @@ impl Destination {
             },
             target,
         }
+    }
+
+    /// Where bytes go that are no HTTP request.
+    fn port(host: &str, port: impl std::fmt::Display) -> Self {
+        let host = match host.contains(':') && !host.starts_with('[') {
+            true => format!("[{host}]"),
+            false => host.to_string(),
+        };
+        Self::new("http", &format!("{host}:{port}"), None)
     }
 
     /// Every place `request` names: a Host header can lead elsewhere than the
@@ -390,6 +403,14 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot, holds: bool) -> Act {
         }
     };
     act.risky = risky;
+    // The address of a chain can be `socks5h`, which no request goes to.
+    let chain = body["upstream_proxy"]["url"].as_str();
+    let chain = chain.and_then(|url| url::Url::parse(url).ok());
+    act.through = chain
+        .iter()
+        .filter_map(|url| Some((url.host_str()?, url.port_or_known_default()?)))
+        .map(|(host, port)| Destination::port(host, port))
+        .collect();
     act
 }
 
@@ -969,22 +990,37 @@ async fn of_the_relay(
                 format!("Add a {kind} listener?"),
                 format!("Added a {kind} listener"),
             );
-            Act::asks(title, "Add", done)
-                .detail(detail)
-                .on("tcp")
-                .risky()
+            Act {
+                always_asks: true,
+                ..Act::asks(title, "Add", done)
+            }
+            .detail(detail)
+            .on("tcp")
+            .risky()
+            .sending(vec![Destination::port(to, settings.target_port)])
         }
         ("PUT", ["listeners", id]) => {
             // As it is kept, so that what it leaves out does not show as a change.
             let next: TcpListenerInput = read(body)?;
+            let to = Destination::port(&next.settings.target_host, next.settings.target_port);
             let next = json!({ "enabled": next.enabled, "settings": next.settings });
             let (now, next) = (listener(id), listener_lines(&next));
             // The port says which one it is, also when it stays.
             let port = now.iter().find(|line| line.starts_with("Local port"));
             let port = port.map(|line| format!("{line}\n")).unwrap_or_default();
-            plain("Change a TCP listener?", "Apply", "Changed a TCP listener")
-                .detail(port + &difference(&now, &Value::from(next), ""))
-                .risky()
+            let changes = difference(&now, &Value::from(next), "");
+            // One that is only turned off sends nowhere, in Scope or not.
+            let sends = match changes == "− Enabled: on\n+ Enabled: off\n" {
+                true => Vec::new(),
+                false => vec![to],
+            };
+            Act {
+                always_asks: true,
+                ..plain("Change a TCP listener?", "Apply", "Changed a TCP listener")
+            }
+            .detail(port + &changes)
+            .risky()
+            .sending(sends)
         }
         ("DELETE", ["listeners", id]) => {
             plain("Remove a TCP listener?", "Remove", "Removed a TCP listener")
@@ -1097,7 +1133,7 @@ async fn of_the_relay(
             )
             .detail(detail.concat())
             .on("tcp")
-            .sending(vec![Destination::new("http", &to, None)])
+            .sending(vec![Destination::port(host, port)])
         }
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
     })

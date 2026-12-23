@@ -113,6 +113,10 @@ Replace rule would send to another host. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
 changes: all of them have to go where the agent may send. A scan, Recon and the browser show a card in **Send in Scope** too.
 
+A TCP or UDP listener passes on what it gets, so its port counts as Sniper itself.
+The target of a listener that the agent adds or changes has to be one that it may
+send to, and an upstream proxy that it sets cannot be Sniper.
+
 **Stop** ends the program's run, and with it the attack, the scan, the Recon job,
 the sequence or the TCP replay that it started. **Look only** ends those too. What
 you started yourself goes on.

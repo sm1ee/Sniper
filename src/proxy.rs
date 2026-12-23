@@ -1283,9 +1283,10 @@ pub(crate) fn goes_to(
 
 /// Keeps the agent from Sniper itself, whatever Scope says: the API takes a
 /// request from this machine as the person's, and the port a browser is driven
-/// through hands over its sign-ins. Scope looks at no port, so a person who
-/// tests an app on this machine lets the agent reach every port of it. A name
-/// is looked up when `looked_up_by` gives the session that sends.
+/// through hands over its sign-ins. A relay sends on to a target of its own,
+/// which nobody was shown. Scope looks at no port, so a person who tests an
+/// app on this machine lets the agent reach every port of it. A name is
+/// looked up when `looked_up_by` gives the session that sends.
 pub(crate) async fn check_agent_target(
     state: &AppState,
     looked_up_by: Option<&SessionContext>,
@@ -1300,6 +1301,7 @@ pub(crate) async fn check_agent_target(
         .build()
         .context("the target is not an address")?;
     let mut own = state.own_listeners().refused_to_remote();
+    own.extend(state.own_listeners().relays());
     let driven = crate::browser::driver_ports().into_iter();
     own.extend(driven.map(|port| SocketAddr::from(([127, 0, 0, 1], port))));
     for listener in own {
