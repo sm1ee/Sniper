@@ -328,7 +328,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 ## このツールができないこと
 
 - プロキシを経由しないクライアントの通信はキャプチャしません。
-- 証明書ピンニングを行うアプリはSniperのルートCAを拒否します。**Capture ▸ Settings** の **SSL passthrough hosts** にホストを追加すると、復号せずトンネル通過させます。
+- 証明書ピンニングを行うアプリはSniperのルートCAを拒否します。**Capture ▸ Settings** の **TLS passthrough** にホストを追加すると、復号せずトンネル通過させます。
 - MITM経路のクライアント側はHTTP/1.1で話すため、HTTP/2固有の問題の検証には向きません。
 - CLIが対応する機能は `sniper-cli manifest` で一覧できます。履歴のインスコープ切替とToolsタブはCLI対象外です。
 - Findingsは通過済みトラフィックに対するパッシブ検査の結果であり、自動でクロールやプローブは行いません。各問題はホスト・エンドポイント・値ごとに1件として記録され、最初に検出したリクエストへリンクします。

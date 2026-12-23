@@ -559,7 +559,7 @@ ser la que iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
 
 - Sniper solo captura clientes que usen el proxy.
 - Las aplicaciones con fijación de certificados (certificate pinning) rechazan
-  la raíz de Sniper. Añade sus hosts a **SSL passthrough hosts** en
+  la raíz de Sniper. Añade sus hosts a **TLS passthrough** en
   **Capture ▸ Settings** para tunelizar su tráfico sin leerlo.
 - La ruta MITM habla HTTP/1.1 con el cliente, así que no es la herramienta
   adecuada para problemas específicos de HTTP/2.
