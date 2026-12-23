@@ -11,10 +11,10 @@ function fixture(mode) {
   for (const name of ['interceptTableBody', 'responseInterceptTableBody', 'interceptDetailTitle',
     'interceptMeta', 'forwardInterceptButton', 'dropInterceptButton', 'forwardResponseInterceptButton',
     'dropResponseInterceptButton', 'interceptRequestCM', 'interceptResponseCM', 'interceptSearchInput']) els[name] = element();
-  els.interceptSearchMeta = null;
+  els.interceptSearchMeta = null; state.interceptDrafts = new Map();
   Object.assign(context, { escapeHtml: String, formatTimestamp: String, formatHeldTime: String });
   for (const name of ['renderIntercepts', 'renderResponseIntercepts', 'writeRows', 'displayHost', 'extractHostPort', 'defaultSummaryPortForScheme', 'getVisibleRequestInterceptSummaries',
-    'getInterceptDraftRecovery', 'captureInterceptDraftRecoveryOwners', 'handleInterceptDraftReadFailure', 'takeInterceptDraftRecovery',
+    'getInterceptDraftRecovery', 'captureInterceptDraftRecoveryOwners', 'handleInterceptDraftReadFailure', 'takeInterceptDraftRecovery', 'interceptQueueSpec', 'interceptDraft', 'keepInterceptDraft',
     'selectInterceptQueueItem', 'getInterceptDetailRead', 'updateInterceptDetailFeedback', 'retrySelectedInterceptDetail', 'updateInterceptQueueSelectionStatus', 'scrollSelectedInterceptRowIntoView',
     'getVisibleResponseInterceptSummaries', 'reconcileRequestInterceptSelection', 'reconcileResponseInterceptSelection',
     'setInterceptPaneContent', 'buildEditableRawResponse', 'updateInterceptSearch', 'activeInterceptCMKey']) {

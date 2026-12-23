@@ -9511,14 +9511,14 @@ button.utility-button.replay-tab-add {
   --tone: var(--danger);
 }
 
-.workspace-conflict-notice {
+.toast-notice {
   display: flex;
   align-items: center;
   gap: 12px;
   max-width: 520px;
 }
 
-.workspace-conflict-notice button {
+.toast-notice button {
   flex: none;
   padding: 4px 10px;
   border: 1px solid var(--line-strong);
@@ -9529,7 +9529,7 @@ button.utility-button.replay-tab-add {
   cursor: pointer;
 }
 
-.workspace-conflict-notice button:disabled {
+.toast-notice button:disabled {
   opacity: 0.6;
   cursor: default;
 }

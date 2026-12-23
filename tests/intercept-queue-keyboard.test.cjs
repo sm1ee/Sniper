@@ -75,7 +75,7 @@ function fixture(mode, cm = true) {
     getActiveModalAction() { return c.modal; }, isInScopeHost: host => host === "example.com",
     getCMView: key => views.get(key), buildSearchMeta: () => "", escapeHtml: String, formatTimestamp: String,
     updateCodePaneCM(key, _container, text) {
-      if (!views.has(key)) views.set(key, { text: "", getContent() { return this.text; }, applySearch: () => ({ matchCount: 0 }), view: { state: { doc: { lines: 1 } } } });
+      if (!views.has(key)) views.set(key, { text: "", getContent() { return this.text; }, getText() { return this.text; }, applySearch: () => ({ matchCount: 0 }), view: { state: { doc: { lines: 1 } } } });
       views.get(key).text = text; return { lineCount: 1, matchCount: 0 };
     }, renderInterceptRequestHighlight() {}, renderInterceptResponseHighlight() {},
     requireOkResponse: async response => assert.equal(response.ok, true),

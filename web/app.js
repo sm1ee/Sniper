@@ -332,6 +332,27 @@ function showToast(message, type = "success", durationMs = type === "error" ? 60
   }, durationMs);
 }
 
+/** A message with something to do about it. It stays until that is done or the
+ * person closes it. */
+function showActionToast(message, label, action, className = "") {
+  const container = document.getElementById("toastContainer");
+  if (!container) return;
+  const toast = document.createElement("div");
+  toast.className = `toast toast-warning toast-notice ${className}`;
+  toast.setAttribute("role", "alert");
+  const text = document.createElement("span");
+  text.textContent = message;
+  const button = (name, run) => {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.textContent = name;
+    element.addEventListener("click", () => { toast.remove(); run?.(); });
+    return element;
+  };
+  toast.append(text, button(label, action), button("Dismiss"));
+  container.appendChild(toast);
+}
+
 function safeDecodeBase64(value, fallback = "") {
   if (!value) return "";
   try {
@@ -622,6 +643,8 @@ const state = {
   interceptDetailGeneration: 0,
   interceptDetailRead: null,
   interceptDraftRecovery: null,
+  // The unsent edits that are not on screen, by queue and item id.
+  interceptDrafts: new Map(),
   responseInterceptLoadGeneration: 0,
   responseInterceptAcceptedLoadGeneration: 0,
   responseInterceptDetailGeneration: 0,
@@ -5176,7 +5199,7 @@ function showWorkspaceConflictNotice(message, { reload = true } = {}) {
   if (!container) return;
   if (!workspaceConflictNotice?.isConnected) {
     workspaceConflictNotice = document.createElement("div");
-    workspaceConflictNotice.className = "toast toast-error workspace-conflict-notice";
+    workspaceConflictNotice.className = "toast toast-error toast-notice";
     workspaceConflictNotice.setAttribute("role", "alert");
     container.appendChild(workspaceConflictNotice);
   }
@@ -6102,6 +6125,7 @@ function resetSessionScopedUiState() {
   invalidateVisibleEntriesCache();
   state.intercepts = [];
   state.responseIntercepts = [];
+  clearInterceptDrafts();
   state.interceptDraftRecovery = null;
   state.responseInterceptDraftRecovery = null;
   // Invalidate reads even when the operator returns to the same session ID.
@@ -7413,12 +7437,14 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
 
   const visible = q.visible();
   if (!preserveSelection || !visible.some((item) => item.id === state[q.selectedIdKey])) {
+    keepInterceptDraft(q.kind);
     state[q.draftKey] = null;
     state[q.selectedIdKey] = visible[0]?.id ?? null;
     state[q.detailReadKey] = null;
     state[q.recordKey] = null;
     state[q.seedKey] = null;
   }
+  offerLostInterceptDrafts(q.kind, items);
 
   q.render();
   updateInterceptQueueBadges();
@@ -7455,6 +7481,10 @@ async function loadInterceptQueueDetail(kind, id, { explicit = false } = {}) {
     if (!response.ok) {
       read.pending = false;
       read.error = true;
+      if (response.status === 404) {
+        keepInterceptDraft(q.kind);
+        offerLostInterceptDrafts(q.kind, state[q.itemsKey].filter((item) => item.id !== id));
+      }
       if (workspaceGeneration === workspaceStateGeneration) {
         handleInterceptDraftReadFailure(q.kind, response.status, { capture: true, owners: draftOwners });
       }
@@ -7488,6 +7518,7 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   const id = record.id;
 
   const takeOffScreen = () => {
+    state.interceptDrafts.delete(`${kind} ${id}`);
     state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
     if (state[q.selectedIdKey] === id) {
       state[q.recordKey] = null;
@@ -7504,6 +7535,7 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   if (edited) {
     if (state.interceptEditSending === id) return;
     state.interceptEditSending = id;
+    keepInterceptDraft(kind);
   } else {
     takeOffScreen();
   }
@@ -7523,6 +7555,8 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     if (sessionId !== currentSessionId()) return;
     console.error(e);
     showToast(e?.message || errorMessage, "error");
+    // Not on its way any more: gone from the queue, its edit is offered.
+    if (edited) state.interceptEditSending = null;
     await q.loadList(edited).catch(console.error);
   } finally {
     if (edited) state.interceptEditSending = null;
@@ -17215,28 +17249,65 @@ function handleInterceptDraftReadFailure(queue, status, { capture = false, owner
   const seed = response ? state.responseInterceptEditorSeedId : state.interceptEditorSeedId;
   const visible = response ? getVisibleResponseInterceptSummaries() : getVisibleRequestInterceptSummaries();
   if (!record || record.id !== id || seed !== id || !visible.some(item => item.id === id)) return;
-  const view = getCMView(response ? "interceptRes" : "interceptReq");
-  const editor = response ? els.interceptResponseEditor : els.interceptRequestEditor;
-  const text = view ? view.getText() : editor?.value;
-  // Only CM keeps a binary body's CR bytes, so only CM shows the body as bytes.
-  const bytes = Boolean(view);
-  const original = response ? buildEditableRawResponse(record.response, { bytes })
-    : buildEditableRawRequest(record.request, true, { bytes });
-  // Only a native textarea (or a view without exact line-ending tracking)
-  // normalizes line endings; SniperCodeView preserves exact CR/CRLF/LF bytes.
-  const normalize = value => (view?.preservesLineEndings ? value : value.replace(/\r\n?/g, "\n"));
-  const comparableOriginal = normalize(original);
   // Read at failure settlement so typing during the fetch is included. Empty
   // and invalid drafts are still edits; parsing belongs to explicit Forward.
-  state[key] = typeof text === "string" && normalize(text) !== comparableOriginal
+  const { text, edited } = interceptDraft(queue, record);
+  state[key] = edited
     ? { sessionId: currentSessionId(), workspaceGeneration: workspaceStateGeneration, id, owner: {}, text } : null;
 }
 
 function takeInterceptDraftRecovery(queue, record) {
   const draft = getInterceptDraftRecovery(queue);
-  if (!draft || record?.id !== draft.id) return null;
+  const kept = state.interceptDrafts.get(`${queue} ${record?.id}`);
+  state.interceptDrafts.delete(`${queue} ${record?.id}`);
+  if (!draft || record?.id !== draft.id) return kept?.text ?? null;
   state[queue === "response" ? "responseInterceptDraftRecovery" : "interceptDraftRecovery"] = null;
   return draft.text;
+}
+
+// An edit whose message leaves the screen waits here until its row is selected
+// again. The editor has the one that is on screen.
+function keepInterceptDraft(queue) {
+  const q = interceptQueueSpec(queue);
+  const id = state[q.selectedIdKey], record = state[q.recordKey], unread = state[q.draftKey];
+  if (!id) return;
+  if (record?.id === id && state[q.seedKey] === id) {
+    const draft = interceptDraft(queue, record);
+    if (draft.edited) state.interceptDrafts.set(`${queue} ${id}`, { queue, id, record, ...draft });
+    else state.interceptDrafts.delete(`${queue} ${id}`);
+  } else if (unread?.id === id && unread.workspaceGeneration === workspaceStateGeneration) {
+    state.interceptDrafts.set(`${queue} ${id}`, { queue, id, text: unread.text });
+  }
+}
+
+function clearInterceptDrafts() {
+  state.interceptDrafts.clear();
+  document.querySelectorAll(".lost-draft-notice").forEach((notice) => notice.remove());
+}
+
+// Its client gave up, or somebody else sent or dropped it. The text of an edit
+// exists nowhere but here.
+function offerLostInterceptDrafts(queue, items) {
+  for (const [key, draft] of state.interceptDrafts) {
+    if (draft.queue !== queue || draft.id === state.interceptEditSending || items.some((item) => item.id === draft.id)) continue;
+    state.interceptDrafts.delete(key);
+    const { record, text } = draft;
+    if (!record) continue;
+    const response = queue === "response";
+    const path = record.path ?? record.request.path;
+    const name = `${record.method ?? record.request.method} ${path.length > 60 ? `${path.slice(0, 60)}…` : path}`;
+    showActionToast(`${response ? `The response to ${name}` : name} is no longer held. Your edit was not sent.`,
+      response ? "Copy edit" : "Open in Replay", () => {
+        if (response) {
+          copyTextToClipboard(text).then(() => showToast("Copied edit")).catch(handleClipboardActionError);
+          return;
+        }
+        // Replay takes a text that does not read as a request yet, too.
+        let edit = { request: record.request, requestText: text };
+        try { edit = interceptDraftForReplay(draft, record.request); } catch (_error) { /* opened as it is */ }
+        openHeldRequestInReplay(edit.request, edit.requestText);
+      }, "lost-draft-notice");
+  }
 }
 
 function getInterceptDetailRead(queue) {
@@ -17297,6 +17368,7 @@ async function retrySelectedInterceptDetail() {
 function selectInterceptQueueItem(queue, id) {
   if (queue === "response") {
     if (state.selectedResponseInterceptId !== id) {
+      keepInterceptDraft("response");
       state.responseInterceptDraftRecovery = null;
       state.selectedResponseInterceptId = id;
       state.responseInterceptDetailRead = null;
@@ -17307,6 +17379,7 @@ function selectInterceptQueueItem(queue, id) {
     return loadResponseInterceptDetail(id, { explicit: true });
   }
   if (state.selectedInterceptId !== id) {
+    keepInterceptDraft("request");
     state.interceptDraftRecovery = null;
     state.selectedInterceptId = id;
     state.interceptDetailRead = null;
@@ -17379,6 +17452,7 @@ function scrollSelectedInterceptRowIntoView(queue) {
 
 function reconcileRequestInterceptSelection(visibleIntercepts = getVisibleRequestInterceptSummaries()) {
   if (!visibleIntercepts.some((item) => item.id === state.selectedInterceptId)) {
+    keepInterceptDraft("request");
     state.interceptDraftRecovery = state.interceptDetailRead = state.selectedInterceptRecord = state.interceptEditorSeedId = null;
     state.selectedInterceptId = visibleIntercepts[0]?.id ?? null;
   } else if (state.selectedInterceptRecord && state.selectedInterceptRecord.id !== state.selectedInterceptId) {
@@ -17388,6 +17462,7 @@ function reconcileRequestInterceptSelection(visibleIntercepts = getVisibleReques
 
 function reconcileResponseInterceptSelection(visibleIntercepts = getVisibleResponseInterceptSummaries()) {
   if (!visibleIntercepts.some((item) => item.id === state.selectedResponseInterceptId)) {
+    keepInterceptDraft("response");
     state.responseInterceptDraftRecovery = state.responseInterceptDetailRead = state.selectedResponseInterceptRecord = state.responseInterceptEditorSeedId = null;
     state.selectedResponseInterceptId = visibleIntercepts[0]?.id ?? null;
   } else if (state.selectedResponseInterceptRecord && state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) {
@@ -25019,23 +25094,26 @@ function formatStructuredApiErrorMessage(payload) {
   return error;
 }
 
-// The selected held request as the editor has it.
-function interceptRequestDraft(record) {
-  const view = getCMView("interceptReq");
-  const text = view ? view.getText() : (els.interceptRequestEditor ? els.interceptRequestEditor.value : "");
+// The selected held message as its editor has it.
+function interceptDraft(queue, record) {
+  const response = queue === "response";
+  const view = getCMView(response ? "interceptRes" : "interceptReq");
+  const editor = response ? els.interceptResponseEditor : els.interceptRequestEditor;
+  const text = (view ? view.getText() : editor?.value) ?? "";
   // CM shows a binary body as bytes; a native textarea keeps it as Base64.
   const bytes = Boolean(view);
   // The editor is the only place that knows whether anything was actually typed.
-  const original = buildEditableRawRequest(record.request, true, { bytes });
-  const edited = view?.preservesLineEndings
-    ? text !== original
-    : text.replace(/\r\n?/g, "\n") !== original.replace(/\r\n?/g, "\n");
-  return { text, bytes, edited };
+  const original = response ? buildEditableRawResponse(record.response, { bytes })
+    : buildEditableRawRequest(record.request, true, { bytes });
+  // Only a native textarea (or a view without exact line-ending tracking)
+  // normalizes line endings; SniperCodeView preserves exact CR/CRLF/LF bytes.
+  const normalize = value => (view?.preservesLineEndings ? value : value.replace(/\r\n?/g, "\n"));
+  return { text, bytes, edited: normalize(text) !== normalize(original) };
 }
 
 async function forwardSelectedIntercept() {
   if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) return;
-  const { text, bytes, edited } = interceptRequestDraft(state.selectedInterceptRecord);
+  const { text, bytes, edited } = interceptDraft("request", state.selectedInterceptRecord);
   const request = parseEditableRawRequest(text, state.selectedInterceptRecord.request, true, { bytes });
   if (state.selectedInterceptRecord.is_websocket && request.body) {
     showToast("WebSocket upgrade requests must not include a request body.", "error");
@@ -25221,20 +25299,13 @@ function renderResponseIntercepts() {
 
 async function forwardSelectedResponseIntercept() {
   if (!state.selectedResponseInterceptRecord || state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) return;
-  const view = getCMView("interceptRes");
-  const interceptResText = view ? view.getText() : (els.interceptResponseEditor ? els.interceptResponseEditor.value : "");
-  // CM shows a binary body as bytes; a native textarea keeps it as Base64.
-  const bytes = Boolean(view);
+  const { text, bytes, edited } = interceptDraft("response", state.selectedResponseInterceptRecord);
   const editedResponse = parseEditableRawResponse(
-    interceptResText,
+    text,
     state.selectedResponseInterceptRecord.response,
     state.selectedResponseInterceptRecord.method,
     { bytes },
   );
-  const originalResText = buildEditableRawResponse(state.selectedResponseInterceptRecord.response, { bytes });
-  const edited = view?.preservesLineEndings
-    ? interceptResText !== originalResText
-    : interceptResText.replace(/\r\n?/g, "\n") !== originalResText.replace(/\r\n?/g, "\n");
   await performSelectedInterceptAction("response", "forward", { response: editedResponse, edited });
 }
 
@@ -36041,43 +36112,51 @@ async function loadInterceptForMenu(interceptId) {
   return response.json();
 }
 
+// An edit of a held request as Replay takes it.
+function interceptDraftForReplay({ text, bytes }, original) {
+  const request = parseEditableRawRequest(text, original, true, { bytes });
+  // Forward leaves it at the server it was going to, unless Host was edited.
+  if (headerValue(request.headers, "host") === headerValue(original.headers, "host")) request.host = original.host;
+  const requestText = request._normalizedRawText || text;
+  // Replay keeps the draft of a binary body as Base64.
+  return { request, requestText: bytes && request.body_encoding === "base64" ? rawRequestWithBase64Body(requestText) : requestText };
+}
+
+// Deliberately no sourceTransactionId: the id belongs to the intercept queue,
+// and replay would reject a send that cites it as a capture.
+function openHeldRequestInReplay(held, requestText = null) {
+  const request = cloneEditableRequest(held);
+  const tab = createReplayTab({
+    baseRequest: request,
+    sourceTransactionId: null,
+    requestText: requestText ?? buildEditableRawRequest(request),
+  });
+  if (!tab) return;
+  state.replayTabs.push(tab);
+  state.activeReplayTabId = tab.id;
+  setActiveTool("replay");
+  scheduleWorkspaceStateSave();
+  renderToolPanels();
+}
+
 function runInterceptMenuAction(action, interceptId, clipboardOwner = createRecordClipboardOwner()) {
   // The captured session owner also owns the destination of a Replay draft.
   if (!clipboardOwner?.()) return;
   // The server learns of an edit when the request is forwarded. Until then the
   // editor alone has it, once it shows this request.
   const draft = state.selectedInterceptRecord?.id === interceptId && state.interceptEditorSeedId === interceptId
-    ? interceptRequestDraft(state.selectedInterceptRecord) : null;
+    ? interceptDraft("request", state.selectedInterceptRecord) : null;
   loadInterceptForMenu(interceptId)
     .then((intercept) => {
       if (!clipboardOwner()) return;
       let editedText = null;
       if (draft?.edited) {
-        const request = parseEditableRawRequest(draft.text, intercept.request, true, { bytes: draft.bytes });
-        // Forward leaves it at the server it was going to, unless Host was edited.
-        if (headerValue(request.headers, "host") === headerValue(intercept.request.headers, "host")) {
-          request.host = intercept.request.host;
-        }
-        editedText = request._normalizedRawText || draft.text;
-        // Replay keeps the draft of a binary body as Base64.
-        if (draft.bytes && request.body_encoding === "base64") editedText = rawRequestWithBase64Body(editedText);
-        intercept = { ...intercept, request };
+        const edited = interceptDraftForReplay(draft, intercept.request);
+        editedText = edited.requestText;
+        intercept = { ...intercept, request: edited.request };
       }
       if (action === "send-to-replay") {
-        // Deliberately no sourceTransactionId: the id belongs to the intercept
-        // queue, and replay would reject a send that cites it as a capture.
-        const request = cloneEditableRequest(intercept.request);
-        const tab = createReplayTab({
-          baseRequest: request,
-          sourceTransactionId: null,
-          requestText: editedText ?? buildEditableRawRequest(request),
-        });
-        if (!tab) return;
-        state.replayTabs.push(tab);
-        state.activeReplayTabId = tab.id;
-        setActiveTool("replay");
-        scheduleWorkspaceStateSave();
-        renderToolPanels();
+        openHeldRequestInReplay(intercept.request, editedText);
         return;
       }
       const record = interceptRecordAsTransactionShape(intercept);

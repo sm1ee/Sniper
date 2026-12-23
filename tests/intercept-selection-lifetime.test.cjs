@@ -31,7 +31,7 @@ const modes = {
 };
 function fixture(mode, cm = true) {
   const requests = [], errors = [], actions = [], views = new Map();
-  const document = { activeElement: null, body: { tagName: "BODY" }, getElementById: () => null };
+  const document = { activeElement: null, body: { tagName: "BODY" }, getElementById: () => null, querySelectorAll: () => [] };
   const node = () => {
     const handlers = new Map(), classes = new Set();
     let text = "", textWrites = 0, disabled = false;
@@ -77,7 +77,7 @@ function fixture(mode, cm = true) {
     "selectInterceptQueueItem", "getInterceptDetailRead", "updateInterceptDetailFeedback", "retrySelectedInterceptDetail", "updateInterceptQueueSelectionStatus", "scrollSelectedInterceptRowIntoView",
     "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection", "refreshInterceptDetailsForCurrentSelection",
     "applyInterceptScopeFilterLocally", "switchInterceptQueueTab", "updateInterceptQueueBadges",
-    "activeInterceptCMKey", "updateInterceptSearch", "setInterceptPaneContent",
+    "activeInterceptCMKey", "updateInterceptSearch", "setInterceptPaneContent", "clearInterceptDrafts",
     "buildEditableRawRequest", "buildEditableRawResponse", "normalizedHeaders", "mergeHeaders", "headerNameEquals",
     "currentSessionId", "sessionQueryPath", "jsonArray",
     "createHistoryPagingState", "createWebsocketPagingState", "createDefaultFilterSettings", "createDefaultDisplaySettings",
@@ -88,7 +88,7 @@ function fixture(mode, cm = true) {
     console: { ...console, error: error => errors.push(error) },
     getCMView: key => views.get(key),
     updateCodePaneCM(key, _container, text, options) {
-      views.set(key, { text, options, getContent: () => text, applySearch: () => ({ matchCount: 0 }), view: { state: { doc: { lines: 1 } } } });
+      views.set(key, { text, options, getContent: () => text, getText: () => text, applySearch: () => ({ matchCount: 0 }), view: { state: { doc: { lines: 1 } } } });
       return { lineCount: 1, matchCount: 0 };
     },
     buildSearchMeta: () => "", escapeHtml: value => value, formatTimestamp: value => value,

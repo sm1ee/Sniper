@@ -224,9 +224,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => dragResizers.includes(name))) {
     names = [...new Set([...names, "startDragResize", "bindHorizontalWidthResizer"])];
   }
-  // Forward and the queue's menu read the request from the editor.
-  if (names.some(name => ["forwardSelectedIntercept", "runInterceptMenuAction"].includes(name))) {
-    names = [...new Set([...names, "interceptRequestDraft"])];
+  // The edits of held messages go with the session they were typed in.
+  if (names.includes("resetSessionScopedUiState")) context.clearInterceptDrafts ??= () => {};
+  if (names.includes("runInterceptMenuAction")) {
+    names = [...new Set([...names, ...["interceptDraftForReplay", "openHeldRequestInReplay"].filter(name => !(name in globals))])];
   }
   // Request and response intercept queues share one queue loader/action helper.
   const interceptQueueCallers = [
@@ -246,6 +247,15 @@ function loadFunctions(names, globals = {}) {
   context.hidePortNotes ??= () => {};
   context.HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
   context.HISTORY_BODY_HITS_MAX = 5000;
+  // Forward and the queue's menu read a held message from its editor, and
+  // whatever changes the selection keeps an edit that is there.
+  const interceptDraftCallers = [...interceptQueueCallers, "runInterceptMenuAction", "selectInterceptQueueItem",
+    "takeInterceptDraftRecovery", "handleInterceptDraftReadFailure", "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection"];
+  if (names.some(name => interceptDraftCallers.includes(name))) {
+    names = [...new Set([...names, ...["interceptQueueSpec", "interceptDraft", "keepInterceptDraft", "offerLostInterceptDrafts",
+      "interceptDraftForReplay"].filter(name => !(name in globals))])];
+    if (globals.state) globals.state.interceptDrafts ??= new Map();
+  }
   for (const name of names) {
     assert.match(name, /^[A-Za-z_$][\w$]*$/);
     const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));

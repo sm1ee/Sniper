@@ -72,17 +72,18 @@ function fixture(mode, cm) {
     els.interceptRequestCM = element();
     els.interceptResponseCM = element();
   }
-  const views = new Map(), writes = [], requests = [], toasts = [];
+  const views = new Map(), writes = [], requests = [], toasts = [], notices = [];
   const server = { request: [record("held-a"), record("held-b")], response: [] };
   if (mode === "response") [server.request, server.response] = [server.response, server.request];
-  const document = { activeElement: null, getElementById: () => null };
+  const replayed = [], copied = [];
+  const document = { activeElement: null, getElementById: () => null, querySelectorAll: () => [] };
   const context = loadFunctions([
     "loadIntercepts", "loadInterceptDetail", "loadResponseIntercepts", "loadResponseInterceptDetail",
     "renderIntercepts", "renderResponseIntercepts", "displayHost", "extractHostPort", "defaultSummaryPortForScheme", "getVisibleRequestInterceptSummaries", "getVisibleResponseInterceptSummaries",
     "getInterceptDraftRecovery", "captureInterceptDraftRecoveryOwners", "handleInterceptDraftReadFailure", "takeInterceptDraftRecovery",
     "selectInterceptQueueItem", "getInterceptDetailRead", "updateInterceptDetailFeedback", "retrySelectedInterceptDetail", "updateInterceptQueueSelectionStatus", "scrollSelectedInterceptRowIntoView",
     "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection", "refreshInterceptDetailsForCurrentSelection",
-    "applyInterceptScopeFilterLocally", "switchInterceptQueueTab", "updateInterceptQueueBadges",
+    "applyInterceptScopeFilterLocally", "clearInterceptDrafts", "switchInterceptQueueTab", "updateInterceptQueueBadges",
     "activeInterceptCMKey", "updateInterceptSearch", "setInterceptPaneContent",
     "forwardSelectedIntercept", "dropSelectedIntercept", "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
     "buildEditableRawRequest", "buildEditableRawResponse", "parseEditableRawRequest", "parseEditableRawResponse",
@@ -108,6 +109,9 @@ function fixture(mode, cm) {
     renderInterceptRequestHighlight() {}, renderInterceptResponseHighlight() {}, renderInterceptRules() {},
     isInScopeHost: host => host === "example.com", scheduleRefresh() {},
     showToast: (...args) => toasts.push(args),
+    openHeldRequestInReplay: (request, requestText) => replayed.push(copy({ request, requestText })),
+    copyTextToClipboard: async text => copied.push(text), handleClipboardActionError: assert.fail,
+    showActionToast: (message, label, action) => notices.push({ message, label, action }),
     requireOkResponse: async response => assert.equal(response.ok, true),
     async fetch(url, options = {}) {
       requests.push({ url, options });
@@ -135,7 +139,7 @@ function fixture(mode, cm) {
     const text = context[config.build](item[mode]);
     return cm ? text.replace(/\r\n?/g, "\n") : text;
   };
-  return { context, config, state, els, views, writes, requests, server, toasts, content, edit, blur, raw,
+  return { context, config, state, els, views, writes, requests, server, toasts, notices, replayed, copied, content, edit, blur, raw,
     load: () => context[config.load](), render: () => context[config.render](),
     draft: mode === "request" ? "GET /edited HTTP/1.1\nHost: example.com"
       : cm ? "HTTP/1.1 201\n\nedited body" : "HTTP/1.1 201\r\n\r\nedited body",
@@ -169,6 +173,83 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     f.els[f.config.table].rows[0].listeners.click();
     await tick();
     assert.equal(f.content(), f.draft);
+  });
+
+  test(`${label}: each held item keeps its own edit until it is sent`, async () => {
+    const f = fixture(mode, cm);
+    await f.load(); f.edit(f.draft);
+    const other = mode === "request" ? "GET /other HTTP/1.1\nHost: example.com" : f.draft.replace("201", "202");
+    await f.context.selectInterceptQueueItem(mode, "held-b");
+    assert.equal(f.content(), f.raw(f.server[mode][1]));
+    f.edit(other);
+    await f.context.selectInterceptQueueItem(mode, "held-a");
+    assert.equal(f.content(), f.draft);
+    await f.context[f.config.forward]();
+    const sent = JSON.parse(f.requests.find(item => item.options.method === "POST").options.body);
+    assert.equal(sent.edited, true);
+    if (mode === "request") assert.equal(sent.request.path, "/edited");
+    else assert.equal(sent.response.status, 201);
+    assert.equal(f.state[f.config.selected], "held-b");
+    assert.equal(f.content(), other);
+    // Put back as it came, it is no edit any more.
+    f.edit(f.raw(f.server[mode][0]));
+    f.server[mode].push(record("held-c"));
+    await f.load();
+    await f.context.selectInterceptQueueItem(mode, "held-c");
+    await f.context.selectInterceptQueueItem(mode, "held-b");
+    assert.equal(f.content(), f.raw(f.server[mode][0]));
+    assert.deepEqual(f.notices, []);
+  });
+
+  test(`${label}: an edit of an item that leaves the queue is offered, on screen or not`, async () => {
+    const f = fixture(mode, cm);
+    f.server[mode].push(record("held-c"));
+    await f.load(); f.edit(f.draft);
+    await f.context.selectInterceptQueueItem(mode, "held-b");
+    f.edit(f.draft);
+    f.server[mode] = [record("held-c")];
+    await f.load();
+    assert.equal(f.notices.length, 2);
+    for (const { message, label: button } of f.notices) {
+      assert.match(message, /no longer held.*edit was not sent/i);
+      assert.equal(button, mode === "request" ? "Open in Replay" : "Copy edit");
+    }
+    f.notices[0].action();
+    if (mode === "request") {
+      assert.equal(f.replayed.length, 1);
+      assert.equal(f.replayed[0].requestText, f.draft);
+      assert.equal(f.replayed[0].request.path, "/edited");
+    } else assert.deepEqual(f.copied, [f.draft]);
+    await f.load();
+    assert.equal(f.notices.length, 2, "it is offered once");
+  });
+
+  test(`${label}: what leaves unedited, or by this window, is not offered`, async () => {
+    const f = fixture(mode, cm);
+    f.server[mode].push(record("held-c"));
+    await f.load();
+    await f.context.selectInterceptQueueItem(mode, "held-b");
+    f.server[mode].shift();
+    await f.load();
+    f.edit(f.draft); await f.context[f.config.forward]();
+    f.edit(f.draft); await f.context[f.config.drop]();
+    await f.load();
+    assert.deepEqual(f.notices, []);
+  });
+
+  test(`${label}: an edit that the server refuses because the item has gone is offered`, async () => {
+    const f = fixture(mode, cm);
+    await f.load(); f.edit(f.draft);
+    const fetch = f.context.fetch;
+    f.context.fetch = async (url, options = {}) => {
+      if (options.method !== "POST") return fetch(url, options);
+      f.server[mode].shift();
+      // The poll sees it gone before the refusal comes back.
+      await f.load();
+      return { ok: false, status: 404 };
+    };
+    await f.context[f.config.forward]();
+    assert.equal(f.notices.length, 1);
   });
 
   test(`${label}: selecting another row clears the old draft and seeds the new owner`, async () => {
@@ -379,26 +460,35 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     assert.equal(f.content(), f.raw(f.server[mode][0]));
   });
 
-  for (const boundary of ["selection ABA", "removal", "scope", "session", "same-session reset", "workspace", "reset selection"]) {
-    test(`${label}: ${boundary} retires text before the same ID reappears`, async () => {
+  for (const boundary of ["selection ABA", "scope", "reset selection"]) {
+    test(`${label}: ${boundary} gives the text back to an item that is still held`, async () => {
       const f = fixture(mode, cm); await f.load(); f.edit(f.draft); await failDetail(f);
       if (boundary === "selection ABA") {
         await f.context.selectInterceptQueueItem(mode, "held-b");
         await f.context.selectInterceptQueueItem(mode, "held-a");
-      } else if (boundary === "removal") {
-        f.server[mode] = []; await f.load(); f.server[mode] = [record("held-a")]; await f.load();
       } else if (boundary === "scope") {
         f.context.isInScopeHost = () => false; f.state.interceptInScopeOnly = true;
         await f.context.applyInterceptScopeFilterLocally();
         f.state.interceptInScopeOnly = false; await f.context.applyInterceptScopeFilterLocally();
+      } else {
+        await f.context[f.config.load](false);
+      }
+      assert.equal(f.state[f.config.recovery], null);
+      assert.equal(f.content(), f.draft);
+    });
+  }
+
+  for (const boundary of ["removal", "session", "same-session reset", "workspace"]) {
+    test(`${label}: ${boundary} retires text before the same ID reappears`, async () => {
+      const f = fixture(mode, cm); await f.load(); f.edit(f.draft); await failDetail(f);
+      if (boundary === "removal") {
+        f.server[mode] = []; await f.load(); f.server[mode] = [record("held-a")]; await f.load();
       } else if (boundary === "session" || boundary === "same-session reset") {
         if (boundary === "session") f.state.activeSession = { id: "session-b" };
         resetInterceptState(f);
         f.state.activeSession = { id: "session-a" }; await f.load();
-      } else if (boundary === "workspace") {
-        f.context.workspaceStateGeneration++; f.render(); await f.context[f.config.detail]("held-a");
       } else {
-        await f.context[f.config.load](false);
+        f.context.workspaceStateGeneration++; f.render(); await f.context[f.config.detail]("held-a");
       }
       assert.equal(f.state[f.config.recovery], null);
       assert.equal(f.content(), f.raw(record("held-a")));

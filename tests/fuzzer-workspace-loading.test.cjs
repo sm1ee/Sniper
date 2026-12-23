@@ -29,7 +29,7 @@ function fixture() {
     'wireFuzzerMarkerSelection', 'scheduleFuzzerSetupRender', 'retireFindingActionProgress',
     'createHistoryPagingState', 'createWebsocketPagingState', 'closeContextMenu',
     'clearHistoryBackfill', 'cancelHistoryDetailLoading', 'invalidateVisibleEntriesCache',
-    'renderIntercepts', 'renderResponseIntercepts', 'renderInterceptRules', 'updateInterceptQueueBadges',
+    'renderIntercepts', 'renderResponseIntercepts', 'renderInterceptRules', 'updateInterceptQueueBadges', 'clearInterceptDrafts',
     'resetWebsocketFrameScroll', 'cancelWebsocketDetailLoading', 'clearWebsocketQueryBackfill',
     'clearFilteredWebsocketReload', 'clearWebsocketSearchReload', 'resetEventLogUiState',
     'resetOastUiState', 'resetScannerConfigUiState', 'resetFindingsUiState', 'clearFuzzerAttackRecord',

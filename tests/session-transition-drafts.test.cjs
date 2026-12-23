@@ -36,7 +36,7 @@ function setup({ rendered = true } = {}) {
   for (const name of [
     'createHistoryPagingState', 'createWebsocketPagingState', 'closeContextMenu',
     'clearHistoryBackfill', 'cancelHistoryDetailLoading', 'invalidateVisibleEntriesCache',
-    'renderIntercepts', 'renderResponseIntercepts', 'renderInterceptRules', 'updateInterceptQueueBadges',
+    'renderIntercepts', 'renderResponseIntercepts', 'renderInterceptRules', 'updateInterceptQueueBadges', 'clearInterceptDrafts',
     'resetWebsocketFrameScroll', 'cancelWebsocketDetailLoading', 'clearWebsocketQueryBackfill',
     'clearFilteredWebsocketReload', 'clearWebsocketSearchReload', 'resetEventLogUiState',
     'resetOastUiState', 'resetScannerConfigUiState', 'resetFindingsUiState', 'clearFuzzerAttackRecord',
