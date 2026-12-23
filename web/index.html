@@ -1438,7 +1438,10 @@
                       <option value="http">HTTP</option>
                     </select>
                   </label>
-                  <span id="fuzzerTargetSummary" class="fuzzer-target-summary"></span>
+                  <span class="fuzzer-target-shown">
+                    <span id="fuzzerTargetSummary" class="fuzzer-target-summary"></span>
+                    <button class="fuzzer-target-clear hidden" id="fuzzerClearTargetButton" type="button" title="Connect to the host instead" aria-label="Connect to the host instead">&times;</button>
+                  </span>
                   <p id="fuzzerTransportHelp" class="fuzzer-help fuzzer-transport-help hidden"></p>
                 </div>
                 <p class="fuzzer-input-label" id="fuzzerRequestHelp"></p>

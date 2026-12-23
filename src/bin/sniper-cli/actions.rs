@@ -639,7 +639,9 @@ impl Tools {
         change(&mut made.request, &open, None, &|value| {
             self.stand_in(value)
         })?;
-        if made.request.host != host {
+        // A step whose target is not its host can name that host in the URL.
+        let whole = open.url.as_deref().map(str::trim);
+        if made.request.host != host || whole.is_some_and(is_absolute_http_url) {
             made.target = None;
         }
         // It would win over the request that was just changed.

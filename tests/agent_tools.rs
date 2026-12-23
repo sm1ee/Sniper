@@ -959,6 +959,29 @@ async fn the_agent_takes_the_person_to_a_screen() {
     }
 }
 
+/// A step made from a request that went elsewhere than its `Host` says goes
+/// there too, unless the agent names a whole URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_step_with_a_whole_url_goes_to_it() {
+    let fixture = Fixture::start().await;
+    let named = json!([{ "name": "Host", "value": "shop.example.com" }]);
+    fixture.capture_with("/orders", named).await;
+    let (tools, _messages) = fixture.agent();
+    let save = json!({ "name": "Orders", "steps": [
+        { "request": 1, "url": "/orders/2" },
+        { "request": 1, "url": "http://shop.example.com/orders/3" },
+    ] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    let id = saved.split("id is ").nth(1).unwrap()[..36].to_string();
+    let all = fixture.get("/api/sequences").await;
+    let mut all = all.as_array().unwrap().iter();
+    let steps = &all.find(|sequence| sequence["id"] == id).unwrap()["steps"];
+    let port = fixture.shop.rsplit(':').next().unwrap();
+    assert_eq!(steps[0]["target"]["port"], port, "{steps}");
+    assert_eq!(steps[1]["target"], Value::Null, "{steps}");
+    assert_eq!(steps[1]["request"]["host"], "shop.example.com");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_saves_a_sequence_that_signs_in_with_what_it_does_not_see() {
     let fixture = Fixture::start().await;

@@ -21188,12 +21188,22 @@ function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = un
   const transport = fuzzerTransportState(raw, template);
   select.value = transport.scheme;
   select.disabled = transport.disabled;
+  fuzzerSetupNode("fuzzerClearTargetButton")?.classList.toggle("hidden", !transport.target);
   const help = fuzzerSetupNode("fuzzerTransportHelp");
   if (help) {
     const message = workspaceLoaded && !raw.trim() ? "" : transport.help;
     help.textContent = message;
     help.classList.toggle("hidden", !message);
   }
+}
+
+// An upstream proxy takes no other target than the host: this is the way back.
+function clearFuzzerTarget() {
+  state.fuzzerTarget = null;
+  state.fuzzerTargetRequestText = null;
+  markFuzzerDraftChanged();
+  scheduleWorkspaceStateSave();
+  renderFuzzer();
 }
 
 function setFuzzerTransport(scheme) {
@@ -21601,6 +21611,7 @@ function initFuzzerSetupControls() {
     if (!workspaceLoaded) return;
     try { callback(); } catch (error) { fuzzerSetupError(error); }
   });
+  fuzzerSetupNode("fuzzerClearTargetButton")?.addEventListener("click", clearFuzzerTarget);
   fuzzerSetupNode("fuzzerTransportSelect")?.addEventListener("change", (event) => {
     setFuzzerTransport(event.target.value);
   });
@@ -21756,7 +21767,7 @@ function draftOfCapturedRequest(captured) {
   let isHost = false;
   try {
     const url = new URL(`${captured.scheme}://${named}`);
-    isHost = url.pathname === "/" && !url.username;
+    isHost = url.pathname === "/" && !(url.username || url.password || url.search || url.hash);
   } catch (_error) { /* The editor says what is wrong with it. */ }
   if (!named || !isHost || httpRequestAuthoritiesEquivalent(named, captured.host, captured.scheme)) {
     return { request: captured, target: null };

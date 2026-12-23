@@ -17621,8 +17621,13 @@ fn keep_captured_target(request: &mut EditableRequest) -> Result<Option<RequestT
     };
     let named = host.value.trim().to_string();
     // What the send would refuse is left for the send to say.
-    let is_host = Url::parse(&format!("{}://{named}", request.scheme))
-        .is_ok_and(|url| url.path() == "/" && url.username().is_empty());
+    let is_host = Url::parse(&format!("{}://{named}", request.scheme)).is_ok_and(|url| {
+        url.path() == "/"
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    });
     if !is_host || request_authorities_equivalent(&named, &request.host, &request.scheme) {
         return Ok(None);
     }

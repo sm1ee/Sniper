@@ -15,7 +15,7 @@ const parserNames = ['parseFuzzerRequestTemplate', 'parseEditableRawRequest', 's
   'normalizeRepeaterTargetInput', 'normalizeFuzzerTargetOverride', 'normalizeFuzzerTargetAuthority',
   'fuzzerRequestAuthorityFromText', 'fuzzerAuthorityFromSavedValue', 'activeFuzzerTargetForRequest',
   'fuzzerTargetAuthorityFromRequestText', 'fuzzerTargetAuthorityFromEditableRequest', 'joinAuthority'];
-const transportNames = ['fuzzerTransportState', 'renderFuzzerTransport', 'setFuzzerTransport',
+const transportNames = ['fuzzerTransportState', 'renderFuzzerTransport', 'setFuzzerTransport', 'clearFuzzerTarget',
   'fuzzerRequestTextForAction', 'fuzzerSetupNode', 'markFuzzerDraftChanged'];
 function control() {
   const classes = new Set(), listeners = {};
@@ -27,7 +27,7 @@ function fixture(extraNames = []) {
   const state = { activeSession: { id: 'session-a' }, fuzzerBaseRequest: null, fuzzerTarget: null,
     fuzzerTargetRequestText: null, fuzzerRequestText: rawRequest(), fuzzerPayloadsText: 'one',
     fuzzerDraftVersion: 0, fuzzerRunToken: 3, fuzzerRunning: false };
-  const nodes = { fuzzerTransportSelect: control(), fuzzerTransportHelp: control() };
+  const nodes = { fuzzerTransportSelect: control(), fuzzerTransportHelp: control(), fuzzerClearTargetButton: control() };
   const els = { fuzzerPayloadsEditor: { value: 'one' } };
   let saves = 0, renders = 0;
   const c = loadFunctions([...parserNames, ...transportNames, ...extraNames], {
@@ -283,4 +283,16 @@ test('initialized empty draft does not repeat the editor prompt in transport hel
   f.c.renderFuzzerTransport();
   assert.equal(f.nodes.fuzzerTransportHelp.textContent, 'Fix the request to choose transport.');
   assert.equal(f.nodes.fuzzerTransportHelp.classList.contains('hidden'), false);
+});
+
+test('a target of its own can be taken off, so that the request goes to its host', () => {
+  const f = fixture(); f.c.renderFuzzerTransport();
+  const hidden = () => f.nodes.fuzzerClearTargetButton.classList.contains('hidden');
+  assert.equal(hidden(), true);
+  f.override(); f.c.renderFuzzerTransport();
+  assert.equal(hidden(), false);
+  f.c.clearFuzzerTarget();
+  assert.equal(hidden(), true);
+  assert.equal(f.model().effectiveTarget, 'https://example.com:8080');
+  assert.equal(f.state.fuzzerDraftVersion, 1); assert.equal(f.saves, 1);
 });

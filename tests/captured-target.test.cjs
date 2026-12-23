@@ -23,6 +23,9 @@ test("one that went where its Host says has no target of its own", () => {
   assert.deepEqual(draft("Shop.example.com:80", "shop.example.com", "http"), ["Shop.example.com:80", null]);
   assert.deepEqual(draft("shop.example.com", null), ["shop.example.com", null]);
   assert.deepEqual(draft("shop.example.com", "not a host"), ["shop.example.com", null], "the editor says what is wrong with it");
+  for (const named of ["shop.example.com?x", "shop.example.com#x", ":secret@shop.example.com"]) {
+    assert.deepEqual(draft("192.0.2.10", named), ["192.0.2.10", null], named);
+  }
 });
 
 test("the Fuzzer and Sequence take it from a row and from a packet of the Map", async () => {
