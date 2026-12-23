@@ -10332,22 +10332,22 @@ button.utility-button.replay-tab-add {
 .service-map-more { position: fixed; z-index: 30; box-sizing: border-box; min-width: 168px; max-width: min(320px, calc(100vw - 16px)); max-height: min(360px, calc(100vh - 16px)); overflow: hidden; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--panel-elevated); color: var(--text); font-size: var(--font-xs); line-height: 1.4; text-align: left; overflow-wrap: anywhere; box-shadow: 0 10px 28px rgba(0,0,0,.42), 0 1px 0 rgba(255,255,255,.04) inset; pointer-events: none; }
 .service-map-more[hidden] { display: none; }
 .service-map-more-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
-.service-map-more-title { font-size: 11px; font-weight: 500; color: var(--text-dim); }
+.service-map-more-title { font-size: var(--font-sm); font-weight: 500; color: var(--text-dim); }
 .service-map-more-title.is-danger { color: var(--danger); }
-.service-map-more-count { flex: none; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg-glow); color: var(--text-soft); font-size: 10px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.5; }
+.service-map-more-count { flex: none; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; background: var(--bg-glow); color: var(--text-soft); font-size: var(--font-2xs); font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.5; }
 .service-map-more-count.is-danger { color: var(--danger); border-color: var(--danger); }
 .service-map-more-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; min-width: 0; }
 .service-map-more-row { display: grid; gap: 4px; min-width: 0; }
 .service-map-more-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; }
 .service-map-more-label { min-width: 0; color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
-.service-map-more-subcount { flex: none; color: var(--text-dim); font-size: 10px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.service-map-more-subcount { flex: none; color: var(--text-dim); font-size: var(--font-2xs); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .service-map-more-tokens { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
-.service-map-more-code { display: inline-block; max-width: 100%; box-sizing: border-box; padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel-code); color: var(--text-soft); font-family: var(--mono); font-size: 10.5px; line-height: 1.35; overflow-wrap: anywhere; word-break: break-all; }
-.service-map-more-overflow { align-self: center; color: var(--text-dim); font-size: 10px; }
+.service-map-more-code { display: inline-block; max-width: 100%; box-sizing: border-box; padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--panel-code); color: var(--text-soft); font-family: var(--mono); font-size: var(--font-xs); line-height: 1.35; overflow-wrap: anywhere; word-break: break-all; }
+.service-map-more-overflow { align-self: center; color: var(--text-dim); font-size: var(--font-2xs); }
 .service-map-more-tags { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
 .service-map-more-tag { display: inline-flex; align-items: baseline; gap: 4px; max-width: 100%; box-sizing: border-box; padding: 2px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-code); color: var(--text); font-size: var(--font-xs); line-height: 1.35; overflow-wrap: anywhere; }
 .service-map-more-tag-name { font-weight: 500; overflow-wrap: anywhere; }
-.service-map-more-tag-ver { color: var(--text-dim); font-family: var(--mono); font-size: 10.5px; overflow-wrap: anywhere; }
+.service-map-more-tag-ver { color: var(--text-dim); font-family: var(--mono); font-size: var(--font-xs); overflow-wrap: anywhere; }
 .service-map-more-exposure-item { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
 .service-map-more-dot { flex: none; font-size: 10px; line-height: 1; }
 .service-map-more-dot.is-danger { color: var(--danger); }
@@ -10356,9 +10356,9 @@ button.utility-button.replay-tab-add {
 .service-map-exposure::before,
 .service-map-more-dot.is-danger::before { content: ""; display: inline-block; width: 1em; height: 1em; vertical-align: -0.12em; background: currentColor; -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 3.5 22 20.5H2zM12 9.5v4.5M12 17.5v.01' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 3.5 22 20.5H2zM12 9.5v4.5M12 17.5v.01' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat; }
 .service-map-exposure::before { margin-right: 2px; }
-.service-map-more-meta { color: var(--text-dim); font-size: 10.5px; }
+.service-map-more-meta { color: var(--text-dim); font-size: var(--font-xs); }
 .service-map-more-meta.is-danger { color: var(--danger); font-weight: 500; }
-.service-map-more-note { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--text-dim); font-size: 10.5px; line-height: 1.4; }
+.service-map-more-note { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); color: var(--text-dim); font-size: var(--font-xs); line-height: 1.4; }
 .service-map-products > .service-map-exposure { flex: 0 1 auto; min-width: 44px; color: var(--danger); border-color: var(--danger); }
 .service-map-products > .service-map-auth { flex: 0 1 auto; min-width: 44px; color: var(--token-url-color); }
 .service-map-advisories, .service-map-kev { margin-left: 4px; padding: 0 4px; border: 1px solid var(--line-strong); border-radius: 4px; font-size: var(--font-xs); white-space: nowrap; }
@@ -10550,7 +10550,7 @@ button.utility-button.replay-tab-add {
 .service-map-muted { color: var(--text-dim); font-size: var(--font-xs); line-height: 1.5; }
 /* Filters stay within the two loaded API lists, never the Scope toolbar. */
 .service-map-endpoint-filters { min-inline-size: 0; margin: 8px 0 10px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: rgba(255, 255, 255, 0.015); }
-.service-map-endpoint-filters legend { padding: 0 6px; color: var(--text-dim); font-size: 11px; font-weight: 500; }
+.service-map-endpoint-filters legend { padding: 0 6px; color: var(--text-dim); font-size: var(--font-sm); font-weight: 500; }
 .service-map-endpoint-filter-controls { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 8px; align-items: end; }
 .service-map-endpoint-filter-controls label { min-width: 0; display: grid; gap: 4px; color: var(--text-soft); font-size: var(--font-xs); }
 .service-map-endpoint-filter-controls input, .service-map-endpoint-filter-controls select { width: 100%; min-width: 0; max-width: 100%; margin: 0; font: inherit; text-overflow: ellipsis; }
@@ -11037,7 +11037,7 @@ button.utility-button.replay-tab-add {
   border-radius: 4px;
   background: var(--panel-elevated);
   color: var(--text-soft);
-  font: 11px var(--sans);
+  font: var(--font-sm) var(--sans);
   cursor: pointer;
   opacity: 0;
   pointer-events: none;
@@ -11060,7 +11060,7 @@ button.utility-button.replay-tab-add {
   background: var(--panel-elevated);
   color: var(--text);
   box-shadow: var(--shadow);
-  font: 12px/1.45 var(--sans);
+  font: var(--font-md)/1.45 var(--sans);
   user-select: text;
 }
 .encoded-preview-label:first-child { margin-top: 0; }
@@ -11072,7 +11072,7 @@ button.utility-button.replay-tab-add {
   border-radius: 4px;
   background: transparent;
   color: var(--text-soft);
-  font: 11px var(--sans);
+  font: var(--font-sm) var(--sans);
   cursor: pointer;
 }
 .encoded-preview-copy:hover { border-color: var(--line-strong); color: var(--text); }
@@ -11080,7 +11080,7 @@ button.utility-button.replay-tab-add {
   margin: 4px 0 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  font: 12px/1.5 var(--mono);
+  font: var(--font-md)/1.5 var(--mono);
 }
 
 @media (max-width: 620px) {

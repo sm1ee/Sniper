@@ -22,6 +22,17 @@ test("no text is set below 10px at the default size", () => {
   assert.deepEqual(rem, []);
 });
 
+// Text size in Settings moves the root. Text set in px stays behind: the
+// Map's details and the preview of a decoded value did.
+test("text follows the size chosen in Settings", () => {
+  // A mark in a box of a fixed size, and the Map's flow, a drawing.
+  const fixed = /app-logo|icon-button|-close|-symbol|-chevron|-dot|service-map-flow|-mark|role-label/;
+  const px = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, name, body]) => !fixed.test(name) && /font(?:-size)?: (?:\d+ )?[\d.]+px/.test(body))
+    .map(([, name]) => name.trim());
+  assert.deepEqual(px, []);
+});
+
 // Hierarchy comes from size and colour. At 700 a count or a badge shouted.
 test("type weights stop at 600", () => {
   assert.deepEqual([...css.matchAll(/font-weight:\s*(?:700|800|900|bold)\b/g)].map((m) => m[0]), []);
