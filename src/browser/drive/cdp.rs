@@ -1219,7 +1219,8 @@ const COVERED: &str = r#"function (x, y) {
       } else {
         const whole = hit === page.body || hit === page.documentElement;
         const says = hit.getAttribute("aria-label") || (whole ? "" : hit.innerText) || hit.id || "";
-        return "is covered by " + hit.tagName.toLowerCase() + (says ? " “" + says.trim().slice(0, 100) + "”" : "");
+        const short = says.trim().replace(/^([^]{100})[^]+/, "$1…");
+        return "is covered by " + hit.tagName.toLowerCase() + (says ? " “" + short + "”" : "");
       }
     }
     const box = element.getBoundingClientRect();
@@ -1679,6 +1680,22 @@ mod tests {
                 return;
             };
             assert_eq!(said, why);
+        }
+    }
+
+    #[test]
+    fn what_covers_an_element_is_told_with_its_cut() {
+        // What is hidden of a value that is cut goes by the mark.
+        for (length, told) in [(100, "a".repeat(100)), (101, "a".repeat(100) + "…")] {
+            let made = format!(
+                "const it = node('BUTTON');
+                 const over = node('DIV', {{ innerText: 'a'.repeat({length}) }});
+                 it.ownerDocument = over.ownerDocument = page(over)"
+            );
+            let Some(said) = played(COVERED, &made) else {
+                return;
+            };
+            assert_eq!(said, format!("is covered by div “{told}”"));
         }
     }
 
