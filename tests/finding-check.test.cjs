@@ -68,7 +68,7 @@ function fixture({ check, method } = {}) {
         ? { ok: false, status: 409, headers: new Map([["content-type", "text/plain"]]), text: async () => said.refused }
         : { ok: true, json: async () => said };
     },
-    async compareResponses(before, after) { f.asked = [before.id, after.id]; return { changes: ["one"] }; },
+    async compareResponses(before, after) { f.asked = [before.id, after.id]; return { changes: ["one"], note: f.note }; },
     updateCodePaneCM(key, _container, text, { owner }) { f.texts[key] = text; f.owner = owner; return { lineCount: 8, matchCount: 0 }; },
     getCMView: () => null, findingEvidenceRanges: () => [],
     buildSearchMeta: (lines) => `${lines} lines`,
@@ -128,6 +128,15 @@ test("a press opens the two responses with the changes marked, another the reque
   assert.equal(f.shown.length, 1);
   assert.equal(f.line.button.attributes["aria-pressed"], "false");
   assert.deepEqual([f.panes.left.title.textContent, f.panes.right.title.textContent], ["Request", "Response"]);
+});
+
+test("the line says why a comparison may not have all changes", async () => {
+  const f = fixture({ check: check(reproduced) });
+  f.note = "Sniper kept only the beginning of a body: the rest is not compared.";
+  await f.c.compareFindingCheck();
+  assert.equal(f.line.button.title, f.note);
+  await f.c.compareFindingCheck();
+  assert.equal(f.line.button.title, "Compare with the control");
 });
 
 test("what was not sent again is compared as it was captured", async () => {

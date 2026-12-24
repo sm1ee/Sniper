@@ -14099,7 +14099,7 @@ function showFindingCheck(finding, record, compared = null) {
     ? [last.says, last.sign_in && `as ${last.sign_in}`, formatTimestamp(last.at)].filter(Boolean).join(" · ")
     : "Not checked";
   // Retest sends the control too, and only the request of the finding is on screen.
-  line.title = ["Compare with the control", check?.control].filter(Boolean).join(", ");
+  line.title = compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
   line.setAttribute("aria-pressed", String(Boolean(compared)));
   const names = compared ? ["Control response", "Attack response"] : ["Request", "Response"];
   [els.findingsReqSearchInput, els.findingsResSearchInput].forEach((input, index) => {
@@ -14129,7 +14129,7 @@ async function compareFindingCheck() {
       await requireOkResponse(response, "The response is no longer in History.");
       return response.json();
     }));
-    const { changes } = await compareResponses(control, attack);
+    const { changes, note } = await compareResponses(control, attack);
     if (!isCurrent()) return;
     // An owner of its own takes the marks of these two away with their text.
     const show = (key, container, it, ...search) => updateFindingsCodePaneCM(
@@ -14138,7 +14138,7 @@ async function compareFindingCheck() {
     show("findingsReq", els.findingsReqCM, control, els.findingsReqSearchInput, els.findingsReqSearchMeta);
     show("findingsRes", els.findingsResCM, attack, els.findingsResSearchInput, els.findingsResSearchMeta);
     markFindingChanges(changes, attack);
-    showFindingCheck(finding, record, { records: [control, attack] });
+    showFindingCheck(finding, record, { records: [control, attack], note });
   } catch (error) {
     if (isCurrent()) handleFindingActionError(error);
   }
