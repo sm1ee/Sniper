@@ -1017,7 +1017,7 @@ enum SignInCommand {
 
 #[derive(Args, Debug, Serialize)]
 struct SignInSaveArgs {
-    /// The captured request, by its ID or its number in HTTP history.
+    /// The captured request, by its ID or its number in HTTP.
     #[arg(long, value_name = "ID_OR_NUMBER")]
     request: String,
     /// One name serves many hosts: save it again from a request to another one.
@@ -1098,7 +1098,7 @@ enum AccessCommand {
 struct AccessCheckArgs {
     #[arg(long)]
     session_id: Option<Uuid>,
-    /// A captured request, by its ID or its number in HTTP history. Repeat it
+    /// A captured request, by its ID or its number in HTTP. Repeat it
     /// or comma-separate; not with a filter.
     #[arg(long = "request", value_name = "ID_OR_NUMBER", value_delimiter = ',')]
     requests: Vec<String>,
@@ -7150,7 +7150,7 @@ fn sign_in_input_schema(operation: &str) -> Option<Value> {
         "sign_in.save" => json!({
             "type":"object","additionalProperties":false,"required":["request","name"],
             "properties":{
-                "request":{"type":"string","minLength":1,"description":"The captured request, by its ID or its number in HTTP history."},
+                "request":{"type":"string","minLength":1,"description":"The captured request, by its ID or its number in HTTP."},
                 "name":name,
                 "session_id":legacy_uuid_input_schema(true, "Session UUID. Omitted or null selects the active session.")
             }
@@ -7174,7 +7174,7 @@ fn access_input_schema(operation: &str) -> Option<Value> {
             "id":{"type":"string","format":"uuid","description":"The id of the check, from access.check or access.list."}
         }),
         "access.check" => json!({
-            "requests":{"type":"array","items":{"type":["string","integer"]},"description":"Captured requests, each by its number in HTTP history or its ID. Not with a filter."},
+            "requests":{"type":"array","items":{"type":["string","integer"]},"description":"Captured requests, each by its number in HTTP or its ID. Not with a filter."},
             "query":{"type":"string","minLength":1,"description":"With the other filters, chooses every request that has all of them, as in capture.http.select."},
             "method":{"type":"string","minLength":1},
             "host":{"type":"string","minLength":1,"description":"The whole host: `example.com` for any of its ports, `example.com:8443`, or `*.example.com` for it and its subdomains."},
