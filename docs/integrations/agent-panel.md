@@ -223,7 +223,7 @@ A request that waits is a card with the address and the request. **Edit** opens
 its Replay tab, and **Send** sends what the tab holds then. **Don't ask again**
 covers GET and HEAD to the host it names until you start a new conversation. If
 the request in Replay is not the one the card showed, nothing is sent and the
-card stays.
+card stays. The agent cannot change the tab while its card waits.
 
 Sniper checks this, not the agent, and checks again just before a request goes
 out. A request to Sniper itself is never sent, and neither is one whose `Host` a
@@ -251,6 +251,9 @@ The target of a listener that the agent adds or changes has to be one that it ma
 send to, and an upstream proxy that it sets cannot be Sniper. TCP data of the agent's
 own to a server on this machine shows a card in every mode, and is refused in
 **Never ask**: that server could be a proxy, which goes where the data says.
+The same goes for a request whose body can hold a second one, to any server. Where an
+upstream proxy would read it, or the session blocks what is outside Scope, only you
+can send it.
 
 **Stop** ends the program's run, and with it the attack, the scan, the check of
 access, the Recon job, the sequence or the TCP replay that it started. **Look only**

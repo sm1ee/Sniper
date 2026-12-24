@@ -4258,6 +4258,13 @@ async fn acquire_workspace_update_session(
     Ok((session, workspace_update_guard))
 }
 
+/// The parts of a Replay tab that make its request.
+fn what_it_sends(tab: &ReplayTabState) -> impl PartialEq + '_ {
+    let target = (&tab.target_scheme, &tab.target_host, &tab.target_port);
+    let version = &tab.http_version_mode;
+    (&tab.request_text, &tab.base_request, version, target)
+}
+
 async fn update_workspace_state(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -4293,6 +4300,18 @@ async fn update_workspace_state(
     }
     if let Err(error) = validate_workspace_state(&snapshot) {
         return (StatusCode::BAD_REQUEST, error).into_response();
+    }
+    if let Some(token) = agent_token(&headers) {
+        let before = &current.replay.tabs;
+        let changed = snapshot.replay.tabs.iter().filter(|tab| {
+            let same =
+                |it: &ReplayTabState| it.id == tab.id && what_it_sends(it) == what_it_sends(tab);
+            !before.iter().any(same)
+        });
+        let changed: Vec<_> = changed.map(|tab| tab.id.clone()).collect();
+        if let Err(why) = state.agents.change_tabs(token, &changed) {
+            return (StatusCode::FORBIDDEN, why).into_response();
+        }
     }
     snapshot.session_id = Some(session.id());
     match state

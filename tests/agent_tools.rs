@@ -3600,6 +3600,100 @@ async fn a_card_lets_out_only_the_request_it_showed() {
     assert!(sending.await.unwrap().unwrap().contains("order 1002"));
 }
 
+// What the person reads on a card is what goes out, whatever else the run
+// does meanwhile. The person's own edit goes, unless it needs another card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_changes_no_tab_that_a_card_shows() {
+    let fixture = Fixture::start().await;
+    let (token, _messages) = fixture.state.agents.begin(fixture.session, Kind::Claude);
+    let tools = Tools::start(&fixture, Some(&token));
+    for label in ["One", "Two"] {
+        let open = json!({ "label": label, "url": format!("http://{}/orders/1", fixture.shop) });
+        tools.call("replay_open", open).await.unwrap();
+    }
+    let save = |tab: usize, field: &'static str, value: Value| {
+        let (fixture, token) = (&fixture, &token);
+        async move {
+            let mut workspace = fixture.get("/api/workspace-state").await;
+            workspace["replay"]["tabs"][tab][field] = value;
+            workspace["client_id"] = json!("sniper-cli");
+            workspace["client_version"] = json!(Uuid::new_v4().as_u128() as u32);
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let post = client.post(format!("{}/api/workspace-state", fixture.api));
+            let saved = post.header("x-sniper-agent", token).json(&workspace);
+            let saved = saved.send().await.unwrap();
+            (saved.status().as_u16(), saved.text().await.unwrap())
+        }
+    };
+    let send = || {
+        let tools = tools.clone();
+        tokio::spawn(async move { tools.call("replay_send", json!({ "tab": 1 })).await })
+    };
+
+    let sending = send();
+    let card = fixture.card().await;
+    let mut other = fixture.tab(1).await["base_request"].clone();
+    other["body"] = json!("another");
+    for (field, value) in [
+        ("request_text", json!("GET /orders/2 HTTP/1.1")),
+        ("target_host", json!("localhost")),
+        ("target_port", json!("1")),
+        ("target_scheme", json!("https")),
+        ("http_version_mode", json!("http2")),
+        ("base_request", other),
+    ] {
+        let (status, why) = save(0, field, value).await;
+        assert_eq!(status, 403, "{field}: {why}");
+        assert!(why.contains("while a card shows it to the person"), "{why}");
+    }
+    // What does not go out, and a tab beside it.
+    assert_eq!(save(0, "custom_label", json!("Mine")).await.0, 200);
+    let another = save(1, "request_text", json!("GET /orders/2 HTTP/1.1")).await;
+    assert_eq!(another.0, 200, "{}", another.1);
+    let agents = &fixture.state.agents;
+    assert!(agents.answer(fixture.session, card, Answer::Send));
+    let sent = sending.await.unwrap().unwrap();
+    assert!(sent.contains("order 1"), "{sent}");
+    assert_eq!(save(0, "target_port", json!("1")).await.0, 200);
+
+    // The person makes one of it that can hold a second request: the card they
+    // press did not say so.
+    let held = format!(
+        "POST /orders HTTP/1.1\nHost: {}\nContent-Length: 5\nTransfer-Encoding: chunked\n\n\
+         0\n\nGET /admin HTTP/1.1\nX: y",
+        fixture.shop
+    );
+    let port = fixture.shop.rsplit(':').next().unwrap().to_string();
+    fixture
+        .save_as_the_window(|workspace| workspace["replay"]["tabs"][0]["target_port"] = json!(port))
+        .await;
+    let seen = fixture.seen.lock().unwrap().len();
+    let sending = send();
+    let card = fixture.card().await;
+    fixture
+        .save_as_the_window(|workspace| {
+            workspace["replay"]["tabs"][0]["request_text"] = json!(held)
+        })
+        .await;
+    assert!(agents.answer(fixture.session, card, Answer::Send));
+    let refused = sending.await.unwrap().unwrap_err();
+    assert!(refused.contains("Ask again"), "{refused}");
+    assert_eq!(fixture.seen.lock().unwrap().len(), seen);
+    let (card, _) = fixture
+        .asked(&tools, "replay_send", json!({ "tab": 1 }), Answer::Skip)
+        .await;
+    assert!(
+        matches!(
+            card,
+            What::Ask {
+                holds_another: true,
+                ..
+            }
+        ),
+        "{card:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_finding_the_agent_wrote_outlives_a_rescan() {
     let fixture = Fixture::start().await;
