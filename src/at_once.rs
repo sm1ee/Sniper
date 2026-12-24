@@ -439,6 +439,10 @@ pub struct SentAtOnce {
     /// that is why some were not sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub server_takes: Option<usize>,
+    /// How many did not go out: over what the server takes, or behind a first
+    /// one that got no connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_sent: Option<usize>,
     /// The most frequent first.
     pub answers: Vec<AnswerKind>,
 }
@@ -610,6 +614,7 @@ pub(crate) async fn send(
     if sends.iter().any(differs) {
         what += &format!(" and {}", count_of(asked - 1, "other"));
     }
+    let not_sent = Some(asked - ended.len()).filter(|not_sent| *not_sent > 0);
     let answers = kinds(ended);
     let sent = SentAtOnce {
         session_id: session.id(),
@@ -618,6 +623,7 @@ pub(crate) async fn send(
         answered_early,
         over,
         server_takes,
+        not_sent,
         answers,
     };
     log(session, &what, &sent).await;
@@ -676,6 +682,7 @@ async fn log(session: &SessionContext, what: &str, sent: &SentAtOnce) {
             Some(status) => format!("{} × {status}", kind.count),
             None => format!("{} × no answer", kind.count),
         })
+        .chain(sent.not_sent.map(|count| format!("{count} not sent")))
         .collect();
     let message = format!(
         "{} at the same moment, {what}: {}",

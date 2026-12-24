@@ -12,10 +12,12 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 test("the result says how many went, by which way, and what kept the rest back", () => {
   const sent = { asked: 20, together: 20, answered_early: 0, over: ["HTTP/2"] };
   assert.equal(resultLine(sent), "20 sent at the same moment over HTTP/2.");
-  assert.equal(resultLine({ ...sent, together: 8, server_takes: 8 }), "8 of 20 sent at the same moment over HTTP/2. The server takes 8 at a time.");
+  assert.equal(resultLine({ ...sent, together: 8, server_takes: 8, not_sent: 12 }), "8 of 20 sent at the same moment over HTTP/2. The server takes 8 at a time. 12 were not sent.");
+  assert.equal(resultLine({ ...sent, asked: 2, together: 1, not_sent: 1 }), "1 of 2 sent at the same moment over HTTP/2. 1 was not sent.");
   assert.equal(resultLine({ ...sent, together: 19, answered_early: 1, over: ["HTTP/2", "HTTP/1.1"] }),
     "19 of 20 sent at the same moment over HTTP/2 and HTTP/1.1. 1 was answered before the end of the request went.");
   assert.equal(resultLine({ ...sent, together: 0, over: [] }), "Nothing was sent.");
+  assert.equal(resultLine({ ...sent, together: 0, over: [], not_sent: 19 }), "The first request did not get through, so the other 19 were not sent.");
   assert.equal(answerLabel({ count: 18, status: 200 }), "18 × 200");
   assert.equal(answerLabel({ count: 2, status: null }), "2 × no answer");
 });

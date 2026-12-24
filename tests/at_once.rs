@@ -452,6 +452,31 @@ async fn no_more_go_than_the_server_takes() {
         &answer["server_takes"],
     ];
     assert_eq!(told, [&json!(20), &json!(8), &json!(8)], "{answer}");
+    assert_eq!(answer["not_sent"], 12, "{answer}");
+}
+
+// One that finds no connection keeps the others back, and nothing said so:
+// 4 were asked for and one came back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ones_that_were_not_sent_are_counted() {
+    let bench = Bench::new().await;
+    let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = gone.local_addr().unwrap();
+    drop(gone);
+    let answer = bench
+        .at_once(json!([request("http", closed, "/x", "")]), 4)
+        .await;
+    assert_eq!(answer["answers"][0]["count"], 1, "{answer}");
+    assert_eq!(answer["not_sent"], 3, "{answer}");
+    let log = bench.state.session().await.event_log.list(None).await;
+    let said = &log.iter().find(|it| it.source == "replay").unwrap().message;
+    assert!(said.ends_with("1 × no answer, 3 not sent"), "{said}");
+
+    let open = Origin::default().listen(None).await;
+    let answer = bench
+        .at_once(json!([request("http", open, "/", "")]), 4)
+        .await;
+    assert_eq!(answer.get("not_sent"), None, "{answer}");
 }
 
 /// The tabs of a group: each once, to whatever server it goes.

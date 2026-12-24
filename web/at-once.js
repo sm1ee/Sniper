@@ -8,12 +8,13 @@
   const list = (words) => words.join(" and ");
 
   // What went, by which way, and why the rest did not go with it.
-  function resultLine({ asked, together, answered_early: early, over, server_takes: takes }) {
-    if (!over.length) return "Nothing was sent.";
+  function resultLine({ asked, together, answered_early: early, over, server_takes: takes, not_sent: left }) {
+    if (!over.length) return left ? `The first request did not get through, so the other ${left} were not sent.` : "Nothing was sent.";
     const all = together === asked ? `${asked}` : `${together} of ${asked}`;
     return [
       `${all} sent at the same moment over ${list(over)}.`,
       takes && `The server takes ${takes} at a time.`,
+      left && `${left} ${left === 1 ? "was" : "were"} not sent.`,
       early && `${early} ${early === 1 ? "was" : "were"} answered before the end of the request went.`,
     ].filter(Boolean).join(" ");
   }
