@@ -2271,6 +2271,113 @@ async fn a_row_has_the_names_of_headers_as_the_client_wrote_them() {
     handle.abort();
 }
 
+// `printf ... | nc` says that it sends no more as soon as the request is out.
+// hyper takes that for a client that left, and drops the request: before the
+// server had it, nothing told that there was one.
+#[tokio::test]
+async fn a_client_that_leaves_right_after_its_request_leaves_one_row() {
+    let (state, proxy, handle) = start_proxy("left-at-once").await;
+    let session = state.session().await;
+    // Answers nobody, and has a word when somebody asks.
+    let site = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = site.local_addr().unwrap();
+    let (asked, mut was_asked) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = site.accept().await {
+            let asked = asked.clone();
+            tokio::spawn(async move {
+                let head = read_until(&mut socket, "\r\n\r\n").await;
+                asked.send(head).unwrap();
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    const NOT_SENT: &str = "Not sent: the client's connection ended first.";
+    const HELD: &str = "Not sent: the connection ended while Intercept held this request.";
+    const SENT: &str = "The client's connection ended before the server's answer was read; the request may have reached the server.";
+    let request = |line: &str, more: &str| format!("{line} HTTP/1.1\r\nHoST: {address}\r\n{more}");
+    const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+
+    // Written and closed before Sniper reads any of it.
+    let at_once = [
+        format!("GET http://{address}/plain"),
+        "GET /named".to_string(),
+        format!("GET ws://{address}/socket"),
+    ];
+    for line in at_once {
+        let more = if line.contains("/socket") {
+            UPGRADE
+        } else {
+            "\r\n"
+        };
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(request(&line, more).as_bytes())
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut nothing = Vec::new();
+        client.read_to_end(&mut nothing).await.unwrap();
+    }
+    let mut tunnel = open_tunnel(proxy, address).await;
+    let inside = request("GET /tunnel", "\r\n");
+    tunnel.write_all(inside.as_bytes()).await.unwrap();
+    tunnel.shutdown().await.unwrap();
+
+    // Later: when the server has it, and while Intercept holds it.
+    let mut client = send_through(proxy, plain_get(address, "/sent")).await;
+    let had = tokio::time::timeout(Duration::from_secs(30), was_asked.recv()).await;
+    assert!(
+        had.unwrap().unwrap().starts_with("GET /sent "),
+        "no other got there"
+    );
+    client.shutdown().await.unwrap();
+    let on = serde_json::json!({ "intercept_enabled": true, "intercept_scope_only": false });
+    let on = serde_json::from_value(on).unwrap();
+    session.runtime.update(on).await.unwrap();
+    let mut client = send_through(proxy, plain_get(address, "/held")).await;
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    client.shutdown().await.unwrap();
+
+    let told = [
+        ("/held", HELD),
+        ("/named", NOT_SENT),
+        ("/plain", NOT_SENT),
+        ("/sent", SENT),
+        ("/socket", NOT_SENT),
+        ("/tunnel", NOT_SENT),
+    ];
+    // And the CONNECT of the tunnel.
+    rows(&state, told.len() + 1).await;
+    // A second row for one of them would come now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut rows = rows(&state, told.len() + 1).await;
+    rows.retain(|row| row.method != "CONNECT");
+    rows.sort_by(|one, other| one.path.cmp(&other.path));
+    let had = rows.iter().map(|row| (&*row.path, &*row.notes[0]));
+    assert_eq!(had.collect::<Vec<_>>(), told);
+    for row in rows {
+        assert_eq!(
+            (row.status, &row.host),
+            (None, &address.to_string()),
+            "{}",
+            row.path
+        );
+        let host = row.request.headers.iter().find(|it| it.value == row.host);
+        let written = if ["/held", "/sent"].contains(&&*row.path) {
+            "Host"
+        } else {
+            "HoST"
+        };
+        assert_eq!(host.unwrap().name, written, "{}", row.path);
+        assert!(row.client_address.is_some(), "{}", row.path);
+    }
+    handle.abort();
+}
+
 #[tokio::test]
 async fn a_replace_rule_leaves_event_streams_and_large_downloads_flowing() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();

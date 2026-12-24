@@ -230,6 +230,9 @@ tokio::task_local! {
     /// connection, and carried into the tunnel, MITM and WebSocket work that
     /// connection starts.
     static CLIENT_CONNECTION: Arc<ClientConnection>;
+    /// What becomes of the client's request that this task answers if the
+    /// client leaves now.
+    static IF_CUT: Arc<Mutex<IfCut>>;
     /// How long the scan whose request this task sends waits for the answer.
     static SCAN_WAIT: Arc<ScanWait>;
 }
@@ -645,9 +648,15 @@ async fn serve_listener(
                 clients: Mutex::default(),
             });
             let service = service_fn(move |request| {
+                let read = ReadRequest::new(&request, &state, bound.as_ref(), "http", None);
                 CLIENT_CONNECTION.scope(
                     client.clone(),
-                    handle_request(request, state.clone(), peer_addr, bound.clone()),
+                    read.until_answered(handle_request(
+                        request,
+                        state.clone(),
+                        peer_addr,
+                        bound.clone(),
+                    )),
                 )
             });
 
@@ -2503,6 +2512,7 @@ async fn handle_request(
         }
         None => state.session_with_proxy_owner().await,
     };
+    if_cut(|cut| cut.session = Some(session.clone()));
     let response = if request.method() == Method::CONNECT {
         handle_connect(request, state, session, peer_addr).await
     } else {
@@ -3002,6 +3012,8 @@ async fn handle_forwardable_request(
             }
         }
     };
+
+    if_cut(|cut| cut.body = request_bytes.clone());
 
     // Each step on the way of a request is boxed: held in one another, they need
     // more than the 2 MB of stack that a thread has in a debug build.
@@ -5596,14 +5608,21 @@ where
         if let Some(asked) = asked {
             request.extensions_mut().insert(asked);
         }
-        let answer = handle_tunnel_request(
+        let read = ReadRequest::new(
+            &request,
+            &state,
+            Some(&session),
+            scheme,
+            Some(connect_authority.clone()),
+        );
+        let answer = read.until_answered(handle_tunnel_request(
             request,
             state.clone(),
             session.clone(),
             peer_addr,
             connect_authority.clone(),
             scheme,
-        );
+        ));
         // hyper runs each HTTP/2 stream in a task of its own.
         let client = client.clone();
         async move {
@@ -6393,14 +6412,16 @@ async fn forward_websocket_request(
         original_request_capture.clone(),
         Some(request_http_version),
     );
-    let response = match connect_upstream_websocket(
+    if_cut(|cut| cut.note = Some(CLIENT_LEFT_BEFORE_ANSWER_NOTE));
+    let connected = connect_upstream_websocket(
         &forwarded_request,
         session.runtime.upstream_insecure().await,
         &session.runtime.upstream_proxy().await,
         asked.as_ref().map(|AskedName(name)| &**name),
     )
-    .await
-    {
+    .await;
+    if_cut(|cut| cut.note = None);
+    let response = match connected {
         Ok(response) => response,
         Err(error) => {
             let UpstreamWebSocketConnectError::Http {
@@ -6709,36 +6730,19 @@ async fn maybe_intercept_request(
 
     // Held from here until the operator decides, which can be longer than the
     // client waits.
-    let mut kept = KeepsUnansweredRequest {
-        state: state.clone(),
-        session: session.clone(),
-        request: Some(UnansweredRequest {
-            started_at,
-            started,
-            method: request.method.clone(),
-            scheme: request.scheme.clone(),
-            host: request.host.clone(),
-            path: normalize_request_path(&request.path),
-            request: MessageRecord::from_headers_and_body(
-                &header_map_from_records(&request.headers),
-                &request.body_bytes(),
-                state.config.body_preview_bytes,
-            ),
-            live: None,
-            notes: Vec::new(),
-            original_request: None,
-            request_version: client.map(|client| client.version),
-            color: None,
-        }),
-        is_proxied: true,
-        note: HELD_REQUEST_CUT_NOTE,
-    };
+    let mut kept = KeepsUnansweredRequest::of(
+        state,
+        &session,
+        &request,
+        (started_at, started),
+        client,
+        HELD_REQUEST_CUT_NOTE,
+    )
+    .await;
+    if_cut(|cut| cut.note = None);
     let mut shown = with_decoded_body(&request).unwrap_or_else(|| request.clone());
     if let Some(client) = client {
         name_headers_as_the_client(&mut shown.headers, client).await;
-        if let Some(unanswered) = &mut kept.request {
-            name_headers_as_the_client(&mut unanswered.request.headers, client).await;
-        }
     }
     if !is_websocket {
         take_out_h2c_offer(&mut shown.headers);
@@ -6765,6 +6769,7 @@ async fn maybe_intercept_request(
     });
     // The wait came back, so its caller decides what is recorded.
     kept.request = None;
+    if_cut(|cut| cut.note = Some(CLIENT_LEFT_AT_ONCE_NOTE));
     if resolution.is_err() {
         // Only the cancelled consumer was closed. Keep other live queue entries
         // held even if activation subsequently fails or a different owner is busy.
@@ -7033,6 +7038,45 @@ struct KeepsUnansweredRequest {
 }
 
 impl KeepsUnansweredRequest {
+    /// Of a request that nothing was done to yet, as `client` sent it.
+    async fn of(
+        state: &Arc<AppState>,
+        session: &Arc<SessionContext>,
+        request: &EditableRequest,
+        (started_at, started): (chrono::DateTime<Utc>, Instant),
+        client: Option<&Parts>,
+        note: &'static str,
+    ) -> Self {
+        let mut capture = MessageRecord::from_headers_and_body(
+            &header_map_from_records(&request.headers),
+            &request.body_bytes(),
+            state.config.body_preview_bytes,
+        );
+        if let Some(client) = client {
+            name_headers_as_the_client(&mut capture.headers, client).await;
+        }
+        Self {
+            state: state.clone(),
+            session: session.clone(),
+            request: Some(UnansweredRequest {
+                started_at,
+                started,
+                method: request.method.clone(),
+                scheme: request.scheme.clone(),
+                host: request.host.clone(),
+                path: normalize_request_path(&request.path),
+                request: capture,
+                live: None,
+                notes: Vec::new(),
+                original_request: None,
+                request_version: client.map(|client| client.version),
+                color: None,
+            }),
+            is_proxied: true,
+            note,
+        }
+    }
+
     /// The wait came back, with an answer or an error: the caller makes the
     /// row, of what this hands back.
     fn answered(mut self) -> UnansweredRequest {
@@ -7081,6 +7125,112 @@ impl Drop for KeepsUnansweredRequest {
                 store_record_and_scan_unconditionally(&state, &session, record).await;
             }
         });
+    }
+}
+
+const CLIENT_LEFT_AT_ONCE_NOTE: &str = "Not sent: the client's connection ended first.";
+
+#[derive(Default)]
+struct IfCut {
+    /// What its row says. `None` once a row or a `KeepsUnansweredRequest` has it.
+    note: Option<&'static str>,
+    /// `None` until the request has asked which session is active.
+    session: Option<Arc<SessionContext>>,
+    body: Bytes,
+}
+
+/// Does nothing for a request that no client sent, such as one of Replay.
+fn if_cut(change: impl FnOnce(&mut IfCut)) {
+    let _ = IF_CUT.try_with(|cut| change(&mut cut.lock().unwrap_or_else(|e| e.into_inner())));
+}
+
+/// A client's request, from the moment it is read until something else keeps
+/// it. hyper drops a request's future with its client, and one that ends its
+/// side right after the request is gone before that future ran at all: so this
+/// is made where hyper hands the request over.
+struct ReadRequest {
+    state: Arc<AppState>,
+    client: Parts,
+    scheme: &'static str,
+    /// Where the tunnel goes that it came through.
+    tunnel: Option<String>,
+    started: (chrono::DateTime<Utc>, Instant),
+    cut: Arc<Mutex<IfCut>>,
+}
+
+impl ReadRequest {
+    fn new(
+        request: &Request<Incoming>,
+        state: &Arc<AppState>,
+        session: Option<&Arc<SessionContext>>,
+        scheme: &'static str,
+        tunnel: Option<String>,
+    ) -> Self {
+        let (mut client, ()) = Request::new(()).into_parts();
+        client.method.clone_from(request.method());
+        client.uri.clone_from(request.uri());
+        client.version = request.version();
+        client.headers.clone_from(request.headers());
+        client.extensions.clone_from(request.extensions());
+        let cut = IfCut {
+            // Not for a CONNECT: what its tunnel carries is the request.
+            note: (request.method() != Method::CONNECT).then_some(CLIENT_LEFT_AT_ONCE_NOTE),
+            session: session.cloned(),
+            body: Bytes::new(),
+        };
+        Self {
+            state: state.clone(),
+            client,
+            scheme,
+            tunnel,
+            started: (Utc::now(), Instant::now()),
+            cut: Arc::new(Mutex::new(cut)),
+        }
+    }
+
+    /// Boxes `answer` before anything runs in it, for the stack of a thread.
+    fn until_answered<F: Future>(self, answer: F) -> impl Future<Output = F::Output> {
+        let answer = Box::pin(IF_CUT.scope(self.cut.clone(), answer));
+        async move {
+            let answer = answer.await;
+            self.cut.lock().unwrap_or_else(|e| e.into_inner()).note = None;
+            answer
+        }
+    }
+}
+
+impl Drop for ReadRequest {
+    fn drop(&mut self) {
+        let cut = std::mem::take(&mut *self.cut.lock().unwrap_or_else(|e| e.into_inner()));
+        let (Some(note), Ok(runtime)) = (cut.note, tokio::runtime::Handle::try_current()) else {
+            return;
+        };
+        let session = cut.session.map(|session| {
+            let owner = remember_active_proxy_session_owner(session.id(), PROXY_WORK_CAPTURE_TASK);
+            (session, owner)
+        });
+        let (state, started, scheme) = (self.state.clone(), self.started, self.scheme);
+        let (none, ()) = Request::new(()).into_parts();
+        let client = std::mem::replace(&mut self.client, none);
+        let tunnel = self.tunnel.take();
+        let work = async move {
+            let (session, _owner) = match session {
+                Some(session) => session,
+                None => state.session_with_proxy_owner().await,
+            };
+            let asked = client.extensions.get::<AskedName>();
+            let (uri, headers) = (&client.uri, &client.headers);
+            let uri = resolve_absolute_uri(uri, headers, scheme, tunnel.as_deref(), asked)
+                .unwrap_or_else(|_| uri.clone());
+            let request = editable_request_from_parts(&client, &cut.body, &uri);
+            // It makes the row as it goes.
+            KeepsUnansweredRequest::of(&state, &session, &request, started, Some(&client), note)
+                .await;
+        };
+        match CLIENT_CONNECTION.try_with(Arc::clone) {
+            Ok(connection) => runtime.spawn(CLIENT_CONNECTION.scope(connection, work)),
+            Err(_) => runtime.spawn(work),
+        };
     }
 }
 
@@ -7366,8 +7516,13 @@ async fn insert_and_persist_quiet(
     if !session.runtime.http_capture_enabled().await {
         return;
     }
-    let insert_outcome = insert_transaction_quiet(session, record, context).await;
-    persist_transaction_insert_outcome(state, session, insert_outcome).await;
+    if_cut(|cut| cut.note = None);
+    let (state, session) = (state.clone(), session.clone());
+    in_a_task_of_its_own(session.id(), async move {
+        let insert_outcome = insert_transaction_quiet(&session, record, context).await;
+        persist_transaction_insert_outcome(&state, &session, insert_outcome).await;
+    })
+    .await;
 }
 
 struct ExchangeMeta {
@@ -7789,6 +7944,7 @@ async fn execute_streaming_http_exchange(
         is_proxied: true,
         note: CLIENT_LEFT_BEFORE_ANSWER_NOTE,
     };
+    if_cut(|cut| cut.note = None);
     let mut first = build_outbound(client);
     if let Some(live) = live {
         first = first.body(live.body);
@@ -8908,6 +9064,7 @@ async fn execute_http_exchange_with_rules(
             SEND_STOPPED_BEFORE_ANSWER_NOTE
         },
     });
+    if_cut(|cut| cut.note = None);
     let mut send_result = build_outbound(client).send().await;
     // For a proxied request only: Replay and the Fuzzer show what one send did.
     if is_proxied
