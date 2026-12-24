@@ -186,7 +186,9 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
     if request.body_encoding != BodyEncoding::Utf8 || body.len() > LONGEST_BODY {
     } else if request.has_form_body() {
         pairs(body, 0, Part::Form, &mut found);
-    } else if request.has_json_body() && from_str::<serde::de::IgnoredAny>(body).is_ok() {
+    // Into a `Value`: that parse ends at 128 levels, and `strings` calls itself
+    // for each of them.
+    } else if request.has_json_body() && from_str::<Value>(body).is_ok() {
         strings(body, "", body.trim(), &mut found);
     }
     let mut seen = HashSet::new();

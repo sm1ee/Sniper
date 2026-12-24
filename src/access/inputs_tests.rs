@@ -234,6 +234,9 @@ fn the_values_of_a_request() {
     );
     assert!(names("POST", "/a", "application/json", r#"{"a": "x""#, false).is_empty());
     assert!(names("POST", "/a", "multipart/form-data", "q=1", false).is_empty());
+    // The stack of a thread has no room for each level of such a body.
+    let deep = format!("{}\"a\"{}", "[".repeat(100_000), "]".repeat(100_000));
+    assert!(names("POST", "/a", "application/json", &deep, false).is_empty());
     let body = r#"{"query":"{ a }","operationName":"A","variables":{"id":"7"}}"#;
     assert_eq!(
         names("POST", "/graphql", "application/json", body, true),
