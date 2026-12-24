@@ -2191,6 +2191,51 @@ async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
     assert!(text.contains(&format!("x-example-auth: {asked}")), "{text}");
 }
 
+/// Sniper keeps the beginning of a very long body, and a value can lie across
+/// where that ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_beginning_of_a_value_at_the_end_of_a_cut_body_is_hidden() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/me").await;
+    let id = fixture
+        .answer(200, &[("content-type", "text/plain")], "")
+        .await;
+    let store = &fixture.state.session().await.store;
+    let mut record = store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    let cut = |filler: &str| MessageRecord {
+        body_preview: filler.repeat(13_000) + &TOKEN[..TOKEN.len() - 3],
+        preview_truncated: true,
+        ..record.request.clone()
+    };
+    let changed = |now: &MessageRecord| MessageRecord {
+        body_preview: now.body_preview.replacen("fixture", "was fixture", 1),
+        ..now.clone()
+    };
+    let (request, response) = (cut("a"), cut("b"));
+    record.original_request = Some(changed(&request));
+    record.original_response = Some(changed(&response));
+    record.request = request;
+    record.response = Some(response);
+    store.insert(record).await;
+
+    let (tools, _messages) = fixture.agent();
+    for read in [
+        json!({ "request": 3 }),
+        json!({ "request": 3, "request_body_from": 12_000 }),
+        json!({ "request": 3, "response_body_from": 12_000 }),
+        json!({ "from": 3 }),
+    ] {
+        let tool = if read["from"].is_null() {
+            "request_read"
+        } else {
+            "replay_open"
+        };
+        let told = tools.call(tool, read.clone()).await.unwrap();
+        assert!(!told.contains(&TOKEN[..12]), "{read}: {told}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sign_in_value_is_hidden_before_its_header_is_read() {
     let fixture = Fixture::start().await;

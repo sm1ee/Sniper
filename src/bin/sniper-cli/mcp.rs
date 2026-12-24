@@ -753,13 +753,12 @@ impl Tools {
                 notes += &format!("The {side} body is binary and was not searched.\n");
                 continue;
             }
-            let mut body = message.body_preview.clone();
             if message.preview_truncated {
                 notes += &format!("Sniper has only the beginning of the {side} body.\n");
-                body.push(CUT);
             }
             // Before it is searched: a guess at a value finds nothing. The
             // positions are those of `body_text`, which hides it first too.
+            let body = marked(&message.body_preview, message.preview_truncated);
             let body = self.hide(&body).await?;
             let (mut at, mut position) = (0, 0);
             for place in searcher.find_iter(&body) {
@@ -960,6 +959,7 @@ impl Tools {
                 self.body_text(
                     &request.body,
                     &request.body_encoding,
+                    request.preview_truncated,
                     from,
                     "request_body_from"
                 )
@@ -972,6 +972,7 @@ impl Tools {
                     self.body_text(
                         &response.body_preview,
                         &response.body_encoding,
+                        response.preview_truncated,
                         from,
                         "response_body_from"
                     )
@@ -998,6 +999,7 @@ impl Tools {
             .body_text(
                 &request.body,
                 &request.body_encoding,
+                request.preview_truncated,
                 from,
                 "request_body_from",
             )
@@ -1060,13 +1062,18 @@ impl Tools {
             };
             let part = match was.body_preview.is_empty() || binary(was) || binary(is) {
                 true => {
-                    self.body_text(&was.body_preview, &was.body_encoding, 0, "")
+                    let (body, is_cut) = (&was.body_preview, was.preview_truncated);
+                    self.body_text(body, &was.body_encoding, is_cut, 0, "")
                         .await?
                 }
                 // Before they are cut: a value can lie across the end.
                 false => part_that_differs(
-                    &self.hide(&was.body_preview).await?,
-                    &self.hide(&is.body_preview).await?,
+                    &self
+                        .hide(&marked(&was.body_preview, was.preview_truncated))
+                        .await?,
+                    &self
+                        .hide(&marked(&is.body_preview, is.preview_truncated))
+                        .await?,
                 ),
             };
             text += &format!("Where the body differs, it was:\n{part}\n");
@@ -1083,12 +1090,14 @@ impl Tools {
         for header in &response.headers {
             text += &self.header_text(header);
         }
-        let mut body = response.body_preview.clone();
-        if response.preview_truncated {
-            body.push(CUT);
-        }
         let body = self
-            .body_text(&body, &response.body_encoding, from, "response_body_from")
+            .body_text(
+                &response.body_preview,
+                &response.body_encoding,
+                response.preview_truncated,
+                from,
+                "response_body_from",
+            )
             .await?;
         text += &format!("\n{body}");
         if response.preview_truncated {
@@ -1109,6 +1118,7 @@ impl Tools {
         &self,
         body: &str,
         encoding: &BodyEncoding,
+        is_cut: bool,
         from: usize,
         field: &str,
     ) -> Result<String> {
@@ -1116,8 +1126,7 @@ impl Tools {
             return Ok("(no body)".to_string());
         }
         if matches!(encoding, BodyEncoding::Base64) {
-            let data = STANDARD.decode(body.trim_end_matches(CUT));
-            let data = data.unwrap_or_default();
+            let data = STANDARD.decode(body).unwrap_or_default();
             // Who reads on in one wants its bytes.
             if let Some(text) = picture_text(&data).filter(|_| from == 0) {
                 return Ok(text);
@@ -1130,7 +1139,7 @@ impl Tools {
             return Ok(shown);
         }
         // Before it is cut: a value can lie across two parts.
-        let body = self.hide(body).await?;
+        let body = self.hide(&marked(body, is_cut)).await?;
         let total = body.chars().count();
         let part: String = body.chars().skip(from).take(BODY_PART).collect();
         let end = from + part.chars().count();
@@ -1853,6 +1862,14 @@ fn around_in_headers(place: &Value, around: usize) -> String {
     };
     let lines = text[from..].lines().map(header_line);
     lines.collect::<Vec<_>>().join("\n")
+}
+
+/// A body with a mark where Sniper's copy of it ends too early, so that the
+/// beginning of a value that lies across that end is hidden too.
+fn marked(body: &str, is_cut: bool) -> String {
+    let mut body = body.to_string();
+    body.extend(is_cut.then_some(CUT));
+    body
 }
 
 fn one_line(text: &str) -> String {
