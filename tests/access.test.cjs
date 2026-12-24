@@ -130,6 +130,15 @@ test("the lines say how many requests there are and why the rest is left out", (
   for (const [, name, text] of words) assert.equal(leftOutLine({ [snake(name)]: 2 }), `2 ${text}`);
 });
 
+test("the lines say how many requests a cache takes, and what they leave there", () => {
+  const leaves = "A hit leaves a copy of your page in the cache under a random name. Use a test account.";
+  assert.equal(countsLine({ chosen: 1, endpoints: 1 }, 2, 17), `Sends at most 21 requests. ${leaves}`);
+  assert.equal(
+    countsLine({ chosen: 143, endpoints: 61 }, 1, 1037),
+    `143 requests, 61 after duplicates, GET, HEAD and GraphQL queries. At most 1,037 more through a cache. ${leaves}`,
+  );
+});
+
 test("a cell says the verdict, and why nothing is said", () => {
   const [invoice] = ROWS;
   assert.equal(cellOf(invoice, "owner").text, "ada · 200");
@@ -200,6 +209,46 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   assert.deepEqual(f.sent.at(-1), { session_id: "s1", requests: ["q2"], signed_out: false, as: ["bob"] });
   assert.equal(f.get("accessModal").classList.contains("hidden"), true);
   assert.equal(f.app.screens, 2);
+});
+
+test("a cache is asked signed out, and only where the server saw one", async () => {
+  const f = fixture({ preview: { cache_requests: 15 } });
+  await f.controller.ask("q2");
+  const boxes = f.get("accessWhom").querySelectorAll("input"), [, nobody, cache] = boxes;
+  assert.deepEqual(boxes.map((box) => [box.value, box.checked]), [["as:bob", false], ["signed_out", true], ["cache", false]]);
+  const press = (box, on) => {
+    box.checked = on;
+    f.get("accessWhom").send("change", { target: box });
+  };
+  press(nobody, false);
+  press(cache, true);
+  assert.equal(nobody.checked, true);
+  assert.match(f.get("accessCounts").textContent, /^Sends at most 18 requests\. A hit leaves a copy /);
+  press(nobody, false);
+  assert.equal(cache.checked, false);
+  assert.equal(f.get("accessStart").disabled, true);
+  press(cache, true);
+  f.get("accessForm").send("submit");
+  await settle();
+  const { signed_out, as, through_cache } = f.sent.at(-1);
+  assert.deepEqual([signed_out, as, through_cache], [true, [], true]);
+});
+
+test("a check has a column for what a cache gives away", async () => {
+  const given = row(4, "/me", {
+    stands_out: true, signed_out: answer("refused", 300, 401), cache: { ...answer("same", 301), why: "Anybody can read it at /me;k3f9.css" },
+  });
+  const rows = [given, row(5, "/news", { signed_out: answer("same", 302) })];
+  const f = fixture({ checks: [{ ...summary({ accounts: [], through_cache: true }), rows }] });
+  f.app.showScreen();
+  await settle();
+  const heads = f.get("accessHead").querySelectorAll("th").map((head) => head.textContent.split(" ↕")[0].trim());
+  assert.deepEqual(heads, ["Method", "Endpoint", "Owner", "Signed out", "Cache"]);
+  assert.equal(columnOf(given, ["owner", "signed_out", "cache"]), "cache");
+  assert.deepEqual(cellOf(given, "cache"), { text: "Same", verdict: "same", title: "Anybody can read it at /me;k3f9.css. Answered 200" });
+  assert.equal(cellOf(rows[1], "cache").text, "—");
+  // It opens with what stands out, though no account was asked.
+  assert.equal(f.get("accessRows").querySelectorAll("tr").length, 1);
 });
 
 test("a request with nothing to check cannot be sent", async () => {

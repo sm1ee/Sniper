@@ -40,10 +40,12 @@ use crate::{
 };
 
 pub(crate) mod around;
+mod cache;
 pub(crate) mod change;
 pub(crate) mod plan;
 pub mod verdict;
 
+use cache::{Caches, Learned};
 use plan::{told, Endpoint, LeftOut, Plan};
 use verdict::{graphql_error, judge, may_be_the_token, Verdict, CUT_OFF, OWNERS_TOKEN, SIGNED_OUT};
 
@@ -72,6 +74,9 @@ pub struct AccessSummary {
     /// The names of the sign-ins it sends as, and whether it sends signed out.
     pub accounts: Vec<String>,
     pub signed_out: bool,
+    /// Whether it asks for what a cache gives away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub through_cache: bool,
     /// The requests that were chosen, and why some of them do not go out.
     pub chosen: usize,
     pub left_out: BTreeMap<LeftOut, usize>,
@@ -107,7 +112,8 @@ pub struct AccessRow {
     /// The request of History that stands for the endpoint.
     pub request: Uuid,
     pub number: u64,
-    /// An account was given what the owner is given, and nobody is not.
+    /// An account was given what the owner is given, and nobody is not, or a
+    /// cache gives it to anybody.
     pub stands_out: bool,
     /// Why nothing is said of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +128,9 @@ pub struct AccessRow {
     pub accounts: BTreeMap<String, AccessAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_out: Option<AccessAnswer>,
+    /// What a cache gives anybody of it. None when nothing was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<AccessAnswer>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -292,6 +301,11 @@ async fn number_of(session: &SessionContext, id: Option<Uuid>) -> Option<u64> {
     numbers.into_iter().next().flatten()
 }
 
+/// A name that nobody can guess, and that no site has.
+fn random_name() -> String {
+    format!("k{}", &Uuid::new_v4().simple().to_string()[..15])
+}
+
 #[derive(Deserialize)]
 pub struct SessionQuery {
     pub session_id: Uuid,
@@ -308,6 +322,9 @@ pub struct StartCheck {
     pub accounts: Vec<String>,
     #[serde(default)]
     pub signed_out: bool,
+    /// Whether a cache gives the owner's page away: with `signed_out` only.
+    #[serde(default)]
+    pub through_cache: bool,
     #[serde(default)]
     pub delay: Option<FuzzerDelay>,
     /// Counts, and sends nothing.
@@ -324,12 +341,23 @@ pub struct AccessPreview {
     pub left_out: BTreeMap<LeftOut, usize>,
     pub endpoints: usize,
     pub planned: usize,
+    /// How many more it can take to ask through a cache: 0 where HTTP shows none.
+    pub cache_requests: usize,
     pub hosts: Vec<String>,
     /// The saved sign-ins that fit those hosts, without the owner's.
     pub accounts: Vec<String>,
 }
 
 impl StartCheck {
+    /// The most requests that go out.
+    pub(crate) fn planned(&self, plan: &Plan) -> usize {
+        let cache = match self.through_cache {
+            true => plan.sends_through_cache(),
+            false => 0,
+        };
+        plan.sends(self.signed_out) + cache
+    }
+
     /// The error is a sentence for whoever asked.
     pub(crate) async fn plan(
         &self,
@@ -344,6 +372,9 @@ impl StartCheck {
             ids.push(named(session, request).await?);
         }
         let mut plan = Plan::of(session, &state.sign_ins, &ids).await;
+        if self.preview || self.through_cache {
+            plan.caches = Caches::of(session, &plan.places()).await;
+        }
         if self.preview && self.accounts.is_empty() {
             return Ok(plan);
         }
@@ -363,6 +394,12 @@ impl StartCheck {
         }
         if self.accounts.is_empty() && !self.signed_out {
             return Err("Choose an account, or signed out.".to_string());
+        }
+        if self.through_cache && !self.signed_out {
+            return Err("What a cache gives away is asked for signed out.".to_string());
+        }
+        if self.through_cache && plan.sends_through_cache() == 0 {
+            return Err("HTTP shows no cache before these GET requests.".to_string());
         }
         Ok(plan)
     }
@@ -409,7 +446,8 @@ pub async fn start(
             session_id: session.id(),
             chosen: plan.chosen,
             endpoints: plan.endpoints.len(),
-            planned: plan.sends(asked.signed_out),
+            planned: asked.planned(&plan),
+            cache_requests: plan.sends_through_cache(),
             hosts: plan.places(),
             accounts,
             left_out: plan.left_out,
@@ -434,9 +472,10 @@ pub async fn start(
         finished_at: None,
         running: true,
         stopped: false,
-        planned: plan.sends(asked.signed_out),
+        planned: asked.planned(&plan),
         accounts: asked.accounts,
         signed_out: asked.signed_out,
+        through_cache: asked.through_cache,
         chosen: plan.chosen,
         left_out: plan.left_out,
         endpoints: plan.endpoints.len(),
@@ -456,6 +495,8 @@ pub async fn start(
         next_start: AsyncMutex::new(Instant::now()),
         unsaved: Notify::new(),
         by_agent,
+        caches: asked.through_cache.then_some(plan.caches),
+        learned: Learned::default(),
     });
     let ends = Ends {
         run: Arc::clone(&run),
@@ -526,6 +567,9 @@ struct Run {
     /// A row came that no save was asked for yet.
     unsaved: Notify,
     by_agent: bool,
+    /// None when it was not asked for them.
+    caches: Option<Caches>,
+    learned: Learned,
 }
 
 /// Ends the record with its worker, however the worker goes.
@@ -580,6 +624,15 @@ impl Sent {
             None => Some("No answer".to_string()),
         }
     }
+}
+
+/// Whether a request that signs nobody in was not given the data. A visitor who
+/// is sent home, or told that the request is wrong, was not given it either. A
+/// 5xx can be an outage.
+fn is_kept(it: &AccessAnswer) -> bool {
+    let turned = |status| (300..500).contains(&status) && status != 429;
+    let is_turned_away = it.why.is_none() && it.status.is_some_and(turned);
+    is_turned_away || matches!(it.verdict, Some(Verdict::Refused | Verdict::Different))
 }
 
 /// Without these the server would say that nothing has changed, and no more.
@@ -668,6 +721,7 @@ impl Run {
             owner_answer: None,
             accounts: BTreeMap::new(),
             signed_out: None,
+            cache: None,
         };
         let Some(record) = self.session.store.get(endpoint.request).await else {
             row.not_judged = Some("No longer in HTTP".to_string());
@@ -703,10 +757,12 @@ impl Run {
         }
         let again = self.send(&request, record.id).await;
         row.not_judged = again.no_measure();
-        let is_judged = row.not_judged.is_none();
+        let own = owner.record.zip(again.record);
+        let own = own.filter(|_| row.not_judged.is_none()).map(Arc::new);
+        let measure = own.clone();
         // A long body takes a while to compare.
         let judging = tokio::task::spawn_blocking(move || {
-            if let (true, Some(owner), Some(again)) = (is_judged, &owner.record, &again.record) {
+            if let Some((owner, again)) = measure.as_deref() {
                 for (who, Sent { answer, record }, token) in &mut others {
                     let (verdict, why) = match record {
                         Some(it) if may_be_the_token(*token, it) => {
@@ -730,17 +786,12 @@ impl Run {
             }
         }
         let is_given = |it: &AccessAnswer| it.verdict == Some(Verdict::Same);
-        // A visitor who is sent home, or told that the request is wrong, was
-        // not given the data either. A 5xx can be an outage.
-        let is_turned_away = |it: &AccessAnswer| {
-            let turned = |status| (300..500).contains(&status) && status != 429;
-            it.why.is_none() && it.status.is_some_and(turned)
-        };
-        let is_kept = |it: &AccessAnswer| {
-            matches!(it.verdict, Some(Verdict::Refused | Verdict::Different)) || is_turned_away(it)
-        };
         row.stands_out =
             row.accounts.values().any(is_given) && row.signed_out.as_ref().is_none_or(is_kept);
+        if let Some(own) = own.filter(|_| row.signed_out.as_ref().is_some_and(is_kept)) {
+            row.cache = self.ask_the_cache(&endpoint, &request, &own).await;
+            row.stands_out |= row.cache.as_ref().is_some_and(is_given);
+        }
         row
     }
 

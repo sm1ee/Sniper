@@ -23,7 +23,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    credentials, is_conditional, named, session_load_error,
+    credentials, is_conditional, named, random_name, session_load_error,
     verdict::{graphql_error, in_body, is_time_spent, judge, visible, Verdict, SIGNED_OUT},
     wait_for, AccessAnswer, Sender, Sent,
 };
@@ -293,7 +293,7 @@ impl Names {
                 .gen_range(1_900_000_000..i32::MAX)
                 .to_string(),
             (_, Ok(_)) => Uuid::new_v4().to_string(),
-            _ => format!("k{}", &Uuid::new_v4().simple().to_string()[..11]),
+            _ => random_name(),
         };
         let rest = whole.get(from + real.len()..).unwrap_or_default();
         nowhere.request.path = format!("{}{random}{rest}", &whole[..from]);
@@ -341,7 +341,7 @@ impl Plan {
     }
 }
 
-const RULE: &str = "A Replace rule changed the request";
+pub(super) const RULE: &str = "A Replace rule changed the request";
 
 /// Whether a request went out with the path and the sign-in that it was given.
 fn is_as_sent(sent: &AtOnceRequest, record: &TransactionRecord) -> bool {

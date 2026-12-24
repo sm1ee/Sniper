@@ -1176,6 +1176,11 @@ struct AccessCheckArgs {
     /// Send them without a sign-in too.
     #[arg(long)]
     signed_out: bool,
+    /// Signed out, and also ask whether a cache gives a page away: only where
+    /// HTTP shows one. A hit leaves a copy of the page in the cache, so use a
+    /// test account.
+    #[arg(long)]
+    through_cache: bool,
     /// Wait between requests, in milliseconds: `500`, or a random time in a
     /// range such as `200-800`
     #[arg(long, alias = "sleep", value_parser = parse_fuzzer_delay)]
@@ -1189,15 +1194,21 @@ impl AccessCheckArgs {
     fn body(&self, session_id: Option<Uuid>, requests: &[String]) -> Value {
         json!({
             "session_id": session_id, "requests": requests, "as": self.accounts,
-            "signed_out": self.signed_out, "delay": self.delay, "preview": self.dry_run,
+            "signed_out": self.is_signed_out(), "through_cache": self.through_cache,
+            "delay": self.delay, "preview": self.dry_run,
         })
+    }
+
+    /// What a cache gives away is what it gives to somebody signed out.
+    fn is_signed_out(&self) -> bool {
+        self.signed_out || self.through_cache
     }
 
     fn check(&self) -> Result<()> {
         if self.requests.is_empty() != self.filter.is_given() {
             bail!("choose requests by --request or by a filter such as --host, one of the two");
         }
-        if !self.dry_run && self.accounts.is_empty() && !self.signed_out {
+        if !self.dry_run && self.accounts.is_empty() && !self.is_signed_out() {
             bail!("name an account with --as, or use --signed-out");
         }
         Ok(())
@@ -5333,7 +5344,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("sign_in.save", "sign-in save --request <id or number> --name <name>", "Save the cookies and sign-in headers of a captured request under a name, for the host the request was sent to. The same name saved from a request to another host adds that host. A name belongs to one session.", Write, false, &["request", "name"], vec![json!({"request":"128","name":"user B"})]);
         ("sign_in.update", "sign-in update <name>", "Take newer values of a sign-in from the session it was saved from: the newest request to each of its hosts that signs in and was not answered as signed out. Sends nothing.", Write, false, &["name"], vec![json!({"name":"user B"})]);
         ("sign_in.remove", "sign-in remove <name>", "Remove a saved sign-in from every host. Requests it was put on keep it.", Write, false, &["name"], vec![json!({"name":"user B"})]);
-        ("access.check", "access check --request <id or number> --as <name> --signed-out", "Send captured requests again as other accounts (saved sign-ins) and signed out, to see which endpoints give another user what they give the first. Only GET, HEAD and GraphQL queries go out, one request for each endpoint, and nothing that signs out, is static, carries no sign-in or is outside Scope; the answer counts what was left out. The captured request goes out twice as it is, which shows what changes by itself. Returns once the check starts; read it with access.show. dry_run gives the counts and sends nothing.", Write, true, &[], vec![json!({"requests":[128,131],"as":["user B"],"signed_out":true}), json!({"host":"app.example.com","signed_out":true,"dry_run":true})]);
+        ("access.check", "access check --request <id or number> --as <name> --signed-out", "Send captured requests again as other accounts (saved sign-ins) and signed out, to see which endpoints give another user what they give the first. Only GET, HEAD and GraphQL queries go out, one request for each endpoint, and nothing that signs out, is static, carries no sign-in or is outside Scope; the answer counts what was left out. The captured request goes out twice as it is, which shows what changes by itself. through_cache also asks whether a cache keeps the page of the account where anybody can read it. Returns once the check starts; read it with access.show. dry_run gives the counts and sends nothing: cache_requests is how many more through_cache can take, 0 where HTTP shows no cache.", Write, true, &[], vec![json!({"requests":[128,131],"as":["user B"],"signed_out":true}), json!({"host":"app.example.com","signed_out":true,"dry_run":true})]);
         ("access.list", "access list", "List the checks of access in a session, the newest first, without their endpoints.", Read, false, &[], vec![json!({})]);
         ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
@@ -7393,6 +7404,7 @@ fn access_input_schema(operation: &str) -> Option<Value> {
             "mime":{"type":"string","minLength":1},
             "as":{"type":"array","items":{"type":"string","minLength":1},"description":"Names of saved sign-ins to send them as, from sign_in.list. Each goes only to the hosts it was saved for."},
             "signed_out":{"type":"boolean","description":"Send them without a sign-in too. Without it a row stands out by an account alone, also where everybody may read it."},
+            "through_cache":{"type":"boolean","description":"Signed out, and also ask for the page at forms of its address that a cache may keep, such as /me;<random>.css: as the account, then signed out. GET only, up to 17 requests more for an endpoint. A hit leaves a copy of the page in the cache under a random name, so use a test account."},
             "delay":{"type":["integer","string","null"],"description":"Wait between requests in milliseconds, up to 60000: 500, or a random time in a range such as \"200-800\"."},
             "dry_run":{"type":"boolean","description":"Give the counts, the hosts and the accounts that fit, and send nothing."}
         }),
@@ -8245,7 +8257,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "sign_in.list" => "",
         "sign_in.save" => "request name session_id",
         "sign_in.update" | "sign_in.remove" => "name",
-        "access.check" => "session_id requests query method host status status_range since mime as signed_out delay dry_run",
+        "access.check" => "session_id requests query method host status status_range since mime as signed_out through_cache delay dry_run",
         "access.change" => "tab_id look as signed_out session_id dry_run",
         "access.around" => "request session_id dry_run",
         "access.list" => "session_id",
@@ -10003,6 +10015,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 filter: call_history_filter(operation, input)?,
                 accounts: call_optional(operation, input, "as")?.unwrap_or_default(),
                 signed_out: call_bool(operation, input, "signed_out")?,
+                through_cache: call_bool(operation, input, "through_cache")?,
                 delay: call_delay(operation, input)?,
                 dry_run: call_bool(operation, input, "dry_run")?,
             }),

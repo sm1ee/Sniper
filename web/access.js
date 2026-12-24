@@ -14,7 +14,9 @@
     out_of_scope: "outside Scope", no_other_account: "without another account", gone: "no longer in HTTP",
   };
   // The columns that every check has; an account's is `as:` and its name.
-  const OWNER = "owner", NOBODY = "signed_out";
+  const OWNER = "owner", NOBODY = "signed_out", CACHE = "cache";
+  const COLUMNS = { [OWNER]: "Owner", [NOBODY]: "Signed out", [CACHE]: "Cache" };
+  const LEAVES = "A hit leaves a copy of your page in the cache under a random name. Use a test account.";
 
   const count = (number, what) => `${number.toLocaleString()} ${what}${number === 1 ? "" : "s"}`;
 
@@ -27,18 +29,26 @@
       }).join(", ");
   }
 
-  // For one request, `asked` is how many choose to send it.
-  function countsLine({ chosen, endpoints }, asked = 0) {
-    if (chosen === 1 && endpoints) return asked ? `Sends ${count(2 + asked, "request")}` : "1 request";
+  // For one request, `asked` is how many choose to send it. `cache` is the most
+  // that go out through a cache too.
+  function countsLine({ chosen, endpoints }, asked = 0, cache = 0) {
+    if (chosen === 1 && endpoints) {
+      if (cache) return `Sends at most ${count(2 + asked + cache, "request")}. ${LEAVES}`;
+      return asked ? `Sends ${count(2 + asked, "request")}` : "1 request";
+    }
     const requests = count(chosen, "request");
-    return endpoints ? `${requests}, ${endpoints.toLocaleString()} after duplicates, GET, HEAD and GraphQL queries` : `${requests}, none to check`;
+    if (!endpoints) return `${requests}, none to check`;
+    const line = `${requests}, ${endpoints.toLocaleString()} after duplicates, GET, HEAD and GraphQL queries`;
+    return cache ? `${line}. At most ${cache.toLocaleString()} more through a cache. ${LEAVES}` : line;
   }
 
+  const nameOfColumn = (column) => COLUMNS[column] || column.slice(3);
   const nameOf = ({ path, operation }) => operation ? `${path} · ${operation}` : path;
 
   function answerAt(row, column) {
     if (column === OWNER) return row.owner_answer;
-    return column === NOBODY ? row.signed_out : row.accounts?.[column.slice(3)];
+    if (column === NOBODY || column === CACHE) return row[column];
+    return row.accounts?.[column.slice(3)];
   }
 
   // What a cell says, and what a pointer over it says more.
@@ -129,11 +139,12 @@
     const boxes = () => [...els.Whom.querySelectorAll("input")];
 
     function drawForm(why = "") {
-      const { busy, counts } = asked, on = boxes().filter((box) => box.checked).length;
-      els.Counts.textContent = why || (counts ? countsLine(counts, on) : "Counting…");
+      const { busy, counts } = asked, on = boxes().filter((box) => box.checked).map((box) => box.value);
+      const cache = on.includes(CACHE) ? counts?.cache_requests : 0, asks = on.filter((value) => value !== CACHE).length;
+      els.Counts.textContent = why || (counts ? countsLine(counts, asks, cache) : "Counting…");
       els.Counts.classList.toggle("recon-warning", !!why);
       els.Counts.title = counts ? leftOutLine(counts.left_out) : "";
-      els.Start.disabled = busy || !counts?.endpoints || !on;
+      els.Start.disabled = busy || !counts?.endpoints || !asks;
     }
 
     async function choose(which) {
@@ -150,6 +161,7 @@
         els.Whom.replaceChildren(
           ...counts.accounts.map((name) => box(`as:${name}`, name, on.get(`as:${name}`) || false)),
           box(NOBODY, "Signed out", on.get(NOBODY) ?? true),
+          ...(counts.cache_requests ? [box(CACHE, "Through a cache", on.get(CACHE) || false)] : []),
         );
         drawForm();
       } catch (error) {
@@ -195,7 +207,8 @@
       try {
         const check = await call("/api/access/checks", {
           session_id: mine.session, requests: mine.requests, signed_out: on.includes(NOBODY),
-          as: on.filter((value) => value !== NOBODY).map((value) => value.slice(3)),
+          as: on.filter((value) => value.startsWith("as:")).map((value) => value.slice(3)),
+          ...(on.includes(CACHE) && { through_cache: true }),
         });
         if (asked === mine) close();
         if (mine.session === app.sessionId()) await openCheck(check.id);
@@ -206,7 +219,13 @@
     }
 
     els.Which.addEventListener("change", (event) => choose(event.target.value));
-    els.Whom.addEventListener("change", () => drawForm());
+    els.Whom.addEventListener("change", ({ target }) => {
+      // What a cache gives away is what it gives to somebody signed out.
+      const [nobody, cache] = [NOBODY, CACHE].map((name) => boxes().find((box) => box.value === name));
+      if (target === cache && cache.checked) nobody.checked = true;
+      if (target === nobody && cache && !nobody.checked) cache.checked = false;
+      drawForm();
+    });
     els.Form.addEventListener("submit", (event) => {
       event.preventDefault();
       start();
@@ -223,13 +242,13 @@
     };
 
     function drawHead() {
-      const next = open ? [OWNER, ...open.accounts.map((name) => `as:${name}`), ...(open.signed_out ? [NOBODY] : [])] : [];
+      const next = open ? [OWNER, ...open.accounts.map((name) => `as:${name}`), ...(open.signed_out ? [NOBODY] : []), ...(open.through_cache ? [CACHE] : [])] : [];
       // The widths a person dragged are the cells' own.
       if (next.join("\n") !== columns.join("\n") || !els.Head.firstChild) {
         columns = next;
         const row = element("tr");
         for (const [key, label] of [["method", "Method"], ["path", "Endpoint"], ...columns.map((column) => [
-          column, column === OWNER ? "Owner" : column === NOBODY ? "Signed out" : column.slice(3)])]) {
+          column, nameOfColumn(column)])]) {
           const head = element("th", "table-sortable", `${label} `);
           head.dataset.accessSort = key;
           const [sign, grip] = [element("span", "table-sort-indicator", "↕"), element("span", "table-col-resize")];
@@ -323,7 +342,7 @@
       shown = key;
       const title = (name, answer) => [name, answer?.number && `#${answer.number}`, answer?.status].filter(Boolean).join(" · ");
       els.OwnerTitle.textContent = title(row.owner || "Owner", own);
-      els.OtherTitle.textContent = title(selected.column === NOBODY ? "Signed out" : selected.column.slice(3), other);
+      els.OtherTitle.textContent = title(nameOfColumn(selected.column), other);
       els.Panes.classList.toggle("access-alone", !other);
       els.DetailCount.textContent = "";
       const [before, after] = await Promise.all([own, other].map((it) => it?.request && app.record(it.request)));
@@ -378,8 +397,8 @@
         if (mine !== loads || its !== session) return;
         if (!same && next?.id !== open?.id) {
           selected = null;
-          // With nobody else asked nothing can stand out.
-          all = next ? !next.accounts.length : null;
+          // With nobody else asked nothing can stand out, but for a cache.
+          all = next ? !next.accounts.length && !next.through_cache : null;
           sort = { key: "", direction: "asc" };
         }
         if (!same) {

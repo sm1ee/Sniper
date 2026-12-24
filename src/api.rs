@@ -13485,6 +13485,23 @@ mod tests {
         let stop = serde_json::json!({ "session_id": it.session });
         let (status, _) = it.at_once("POST", &format!("{path}/{id}/stop"), stop).await;
         assert!(status == 200 || status == 404, "{status}");
+
+        // One that leaves copies says so.
+        let mut kept = walk("/style/a.css", host, ada);
+        let headers =
+            HeaderMap::from_iter([(axum::http::header::AGE, HeaderValue::from_static("12"))]);
+        kept.response = Some(MessageRecord::from_headers_and_body(&headers, b"a", 64));
+        session.store.insert(kept).await;
+        it.state.agents.set_mode(it.session, Mode::Any);
+        let mut through = check(&[1, 2]);
+        through["through_cache"] = true.into();
+        let (_, detail, status, _) = it.asked("POST", path, through, super::Answer::Skip).await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            detail,
+            "At most 42 requests in all, GET, HEAD and GraphQL queries: 2 endpoints as captured, and as user B, signed out\n\
+             Through a cache too: leaves copies of the pages in the cache"
+        );
     }
 
     #[tokio::test]

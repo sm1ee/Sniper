@@ -209,7 +209,7 @@ impl App {
             .unwrap();
     }
 
-    async fn ask(&self, body: Value) -> Result<Value, ApiError> {
+    pub(super) async fn ask(&self, body: Value) -> Result<Value, ApiError> {
         let mut asked = json!({ "session_id": self.session.id() });
         let fields = asked.as_object_mut().unwrap();
         fields.extend(body.as_object().unwrap().clone());
@@ -220,7 +220,7 @@ impl App {
             .map(|it| it.0)
     }
 
-    async fn check(&self, body: Value) -> AccessCheck {
+    pub(super) async fn check(&self, body: Value) -> AccessCheck {
         let started = self.ask(body).await.unwrap();
         let id = started["id"].as_str().unwrap().parse().unwrap();
         for _ in 0..3_000 {

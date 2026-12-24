@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::cache::Caches;
 use crate::{
     graphql::{self, Kind},
     model::{EditableRequest, TrafficKind, TransactionRecord},
@@ -101,6 +102,8 @@ pub(crate) struct Plan {
     pub chosen: usize,
     pub left_out: BTreeMap<LeftOut, usize>,
     pub endpoints: Vec<Endpoint>,
+    /// The caches before their hosts, if it was asked for them.
+    pub caches: Caches,
 }
 
 impl Plan {
@@ -197,10 +200,17 @@ impl Plan {
         Ok(())
     }
 
-    /// How many requests go out, if each is answered: the owner's twice.
+    /// How many requests go out, if each is answered: the owner's twice. Without
+    /// those through a cache.
     pub(crate) fn sends(&self, signed_out: bool) -> usize {
         let each = |it: &Endpoint| 2 + it.others.len() + usize::from(signed_out);
         self.endpoints.iter().map(each).sum()
+    }
+
+    /// The most requests that go out through a cache.
+    pub(crate) fn sends_through_cache(&self) -> usize {
+        let sends = self.endpoints.iter().map(|it| self.caches.sends(it));
+        sends.sum()
     }
 
     pub(crate) fn places(&self) -> Vec<String> {

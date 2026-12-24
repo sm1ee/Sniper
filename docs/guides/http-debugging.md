@@ -679,6 +679,34 @@ sniper-cli access show --id <check-id>
 
 Here `--dry-run` asks Sniper for the counts, the hosts and the accounts that fit.
 
+**Through a cache** asks whether a cache keeps the owner's page where anybody can read
+it. When the app reads `/me;x.css` as `/me` and the CDN keeps what ends as a style
+sheet, whoever follows such a link leaves their page there. The box is there only when a
+captured answer of the host has `Age`, `X-Cache`, `X-Cache-Status` or
+`CF-Cache-Status`. It asks signed out, for GET alone, and only where signed out did not
+get the data at the plain address:
+
+1. As the owner, at a form of the address with a random name: `/me/<name>.css`, the same
+   with `;`, `%3b`, `%0a`, `%00`, `%23` or `%3f` before the name, and
+   `/share/%2f..%2fme?<name>` when captured hits show that the cache keeps `/share/`.
+2. Signed out, at the same address, when the owner's data came back.
+3. When that got the data too, signed out at a new name that the owner never asked for.
+
+The column **Cache** says **Same**, and the row stands out, only when the second gets
+the data and the third does not: "Anybody can read it at /me;<name>.css". When the third
+gets it too no cache is needed, so it is **Unclear**: "Open to anybody under this form".
+`X-Cache: HIT` proves nothing, as a sign-in page can be kept too. The first endpoint of
+each first part of the path takes up to 17 requests, and the others there get only the
+forms that brought the data. The line in the dialog counts the most it can be.
+
+A hit leaves a copy of the page in the cache under its random name, so use a test
+account.
+
+```bash
+sniper-cli access check --host app.example.com --through-cache --dry-run
+sniper-cli access check --host app.example.com --through-cache --yes
+```
+
 ### Checking whether a change took effect
 
 A 200 does not prove that user B changed an order of user A: some servers ignore the

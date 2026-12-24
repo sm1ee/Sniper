@@ -496,3 +496,62 @@ async fn ways_around_a_refusal_are_counted_and_tried() {
     assert_eq!(tried["sent"], 1 + 8 + 17 + 1, "{tried}");
     shop.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_through_a_cache_is_signed_out_and_counted() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // Reads a path up to its `;`, and keeps what ends as a style sheet.
+    let kept = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri, headers: HeaderMap| {
+        let path = uri.path().to_string();
+        let (plain, mut kept) = (path.split(';').next() == Some("/me"), kept.lock().unwrap());
+        let given = kept.contains(&path) || plain && headers.contains_key("cookie");
+        if given && path.ends_with(".css") {
+            kept.insert(path.clone());
+        }
+        let answer = match (given, plain) {
+            (true, _) => (axum::http::StatusCode::OK, "{\"name\":\"ada\"}"),
+            (_, true) => (axum::http::StatusCode::UNAUTHORIZED, ""),
+            _ => (axum::http::StatusCode::NOT_FOUND, ""),
+        };
+        async move { answer }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    let id = fixture.capture(&host, COOKIE).await;
+    let check = ["access", "check", "--request", "1", "--through-cache"];
+    let why = fixture.command(&check).await.unwrap_err();
+    assert!(why.contains("HTTP shows no cache before these"), "{why}");
+
+    let store = Arc::clone(&fixture.state.session().await.store);
+    let mut record = store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    let headers = HeaderMap::from_iter([(axum::http::header::AGE, "12".parse().unwrap())]);
+    record.response = Some(MessageRecord::from_headers_and_body(&headers, b"", 0));
+    store.insert(record).await;
+    let dry_run = [&check[..], &["--dry-run"]].concat();
+    let counts = fixture.command(&dry_run).await.unwrap();
+    let counts = data(&counts);
+    assert_eq!(
+        (&counts["planned"], &counts["cache_requests"]),
+        (&json!(3 + 15), &json!(15)),
+        "{counts}"
+    );
+    let check = fixture.command(&check).await.unwrap();
+    let show = data(&check)["id"].as_str().unwrap().to_string();
+    let show = ["access", "show", "--id", &show];
+    let shown = loop {
+        let shown = fixture.command(&show).await.unwrap();
+        if data(&shown)["running"] == false {
+            break data(&shown).clone();
+        }
+    };
+    let row = &shown["rows"][0];
+    assert_eq!(row["signed_out"]["verdict"], "refused", "{shown}");
+    assert_eq!(row["cache"]["verdict"], "same", "{shown}");
+    let why = row["cache"]["why"].as_str().unwrap();
+    assert!(why.starts_with("Anybody can read it at /me;k"), "{why}");
+    assert_eq!(row["stands_out"], true, "{shown}");
+    shop.abort();
+}

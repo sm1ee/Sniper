@@ -86,7 +86,9 @@ works.
   and the endpoints of an API definition into the list of what nobody called.
 - `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` chooses
   one request for each endpoint, `access.rs` sends it as each account, and
-  `verdict.rs` judges the answers by `response_changes.rs`.
+  `verdict.rs` judges the answers by `response_changes.rs`. `cache.rs` asks as the
+  owner at a random address that a cache may keep, then signed out at the same one and
+  at one that the owner never asked for.
 - `src/access/change.rs`, `web/check-change.js`: Replay's Check change. Two looks
   as the owner, one write as another account, and a look: what the owner is given
   tells whether the write took effect, not what the write answered.

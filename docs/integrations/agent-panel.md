@@ -232,7 +232,8 @@ address it goes to, the site of the page it uses, and where a link leads that a 
 or a key would open. A scan, Recon, a check of access and opening a browser show a
 card in **Send in Scope** too. So does a link in ego lite that does not say where it
 leads, and if it leads to another site it is not opened. The card of a check of access
-names the hosts, the accounts and how many requests go out in all.
+names the hosts, the accounts and how many requests go out in all. Through a cache it
+says how many at most, and that they leave copies of the pages there.
 The card of a check of a change shows the write, whom it goes out as, and the GET that
 tells whether it took effect. The card for ways around a 403 shows the refused request
 and how many requests go out at most.

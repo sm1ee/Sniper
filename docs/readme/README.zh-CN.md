@@ -107,7 +107,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 | **Findings** | 针对敏感数据、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个主机、端点或值同类问题只记一条，同一主机上的同类问题合并为一行，可展开；**Rescan** 可重扫已捕获流量 |
 | **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
 | **Scan ▸ Active scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
-| **Scan ▸ Access** | 请求菜单中的 **Check access…** 以你的其他账号和未登录状态发送该请求，或为列表中每个端点各发送一条，并指出谁得到相同的数据。只发送 GET、HEAD 和 GraphQL 查询。对 401 或 403 的请求，**Try ways around…** 用最多 24 种其他写法发送该地址，只列出绕过拒绝的写法 |
+| **Scan ▸ Access** | 请求菜单中的 **Check access…** 以你的其他账号和未登录状态发送该请求，或为列表中每个端点各发送一条，并指出谁得到相同的数据。只发送 GET、HEAD 和 GraphQL 查询。**Through a cache** 还会检查缓存是否把你的页面交给任何人。对 401 或 403 的请求，**Try ways around…** 用最多 24 种其他写法发送该地址，只列出绕过拒绝的写法 |
 | **Sign-ins** | **Save sign-in…** 将请求中的 Cookie 和登录请求头以名称保存。Replay、Check access、`sniper-cli` 和 Agent 都可用该名称使用这个账号 |
 | **Known vulnerabilities** | 前端库已知漏洞通告：每日拉取一次 retire.js、CISA KEV 和 FIRST EPSS 数据并在本地匹配检测到的版本，以 Info 发现项和 Service Map 标记呈现，作为待复核线索 |
 | **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。HTTP/1.x 下每个字节都按你写的发送。**Changes** 标出与上一次响应的不同之处。相关标签页可归入可折叠的分组。Send 旁菜单中的 **Send at once…** 将一个请求最多发送 50 次，或将分组中的每个标签页各发送一次，使它们同时到达。同一菜单中的 **Check change…** 以另一个账号将写请求发送一次，并说明之后返回给所有者的数据是否改变。**Fields** 可解析 Protobuf（无需 schema）、MessagePack、CBOR、gRPC 和 gRPC-Web 正文，并可编辑 Protobuf、MessagePack 和 CBOR 请求字段。**GraphQL** 按原有换行显示请求的查询及变量，并将修改写回请求。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。类型中注明字符集（如 EUC-KR）的文本按文本编辑，并以该字符集发送。**Import cURL** 支持解析 `-F` 表单 |

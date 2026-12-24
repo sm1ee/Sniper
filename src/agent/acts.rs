@@ -911,11 +911,15 @@ async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let mut whom = plan.accounts();
     whom.extend(check.signed_out.then(|| "signed out".to_string()));
     let mut detail = format!(
-        "{} in all, GET, HEAD and GraphQL queries: {} as captured, and as {}",
-        count_of(plan.sends(check.signed_out), "request"),
+        "{}{} in all, GET, HEAD and GraphQL queries: {} as captured, and as {}",
+        if check.through_cache { "At most " } else { "" },
+        count_of(check.planned(&plan), "request"),
         count_of(plan.endpoints.len(), "endpoint"),
         whom.join(", "),
     );
+    if check.through_cache {
+        detail += "\nThrough a cache too: leaves copies of the pages in the cache";
+    }
     if places.len() > 1 {
         detail += &format!("\n{}", places.join("\n"));
     }
@@ -934,7 +938,12 @@ async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Res
     .on("access")
     .sending(sends);
     act.always_asks = true;
-    Ok(act)
+    // The next to know the address can read them.
+    Ok(if check.through_cache {
+        act.risky()
+    } else {
+        act
+    })
 }
 
 /// The card for the one write of Check change, and the GET around it.
