@@ -34,11 +34,15 @@
 </p>
 
 <p align="center">
+  <img src="web/screenshot-agent.png" width="800" alt="HTTP with the Agent panel open: a question about the cart, what the agent read, its answer, and a card that asks before it sends a request to api.example.com" />
+</p>
+
+<p align="center">
   <img src="web/screenshot-map.png" width="800" alt="The Map tool on the same traffic: the browser and curl clients, the shop's origins with the servers, frameworks and sign-in each one shows, and www.example.com's endpoints in the inspector" />
 </p>
 
 <p align="center">
-  <img src="web/architecture.svg" width="800" alt="How Sniper fits together: browsers, an operator and AI agents each reach the same Sniper core — through the MITM proxy, which has a port for each session, the desktop app and sniper-cli — and the core records into several sessions side by side and writes each one to disk" />
+  <img src="web/architecture.svg" width="800" alt="How Sniper fits together: browsers, an operator and AI agents reach the same Sniper core through the MITM proxy, which has a port for each session, the desktop app, its Agent panel, which runs Claude Code, Codex, OMP or OpenCode beside a session, and sniper-cli, and the core records into several sessions side by side and writes each one to disk" />
 </p>
 
 ---
@@ -231,14 +235,6 @@ A pasted JWT opens the JWT tool: header and claims decoded, the token signed wit
 
 <p align="center">
   <img src="docs/assets/sniper-v0.5.0-tools.jpg" width="800" alt="Tools with a JWT pasted in: the decoded header and claims, the token signed with the key entered below, and alg none variants" />
-</p>
-
-### Agent
-
-Ask about the traffic, or say what to do. A card waits for your answer before a request goes out.
-
-<p align="center">
-  <img src="docs/assets/sniper-v0.5.0-agent.jpg" width="800" alt="HTTP with the Agent panel open: a question about the cart, what the agent read, its answer, and a card that asks before it sends a request to api.example.com" />
 </p>
 
 ## CLI and AI agents

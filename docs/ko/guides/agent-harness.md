@@ -15,7 +15,7 @@ LLM API 게이트웨이가 아니다. 제공자 키를 보관하지 않고 모�
 [README](../../readme/README.ko.md)에 실린 [`web/architecture.svg`](../../../web/architecture.svg)가 전체 구조다.
 
 - 프록시 트래픽: 브라우저, 앱, 서비스가 프록시 리스너를 바라본다. Sniper가 자체 CA로 HTTPS를 종단하므로 코어가 평문을 본다.
-- 데스크톱 앱(`sniper-desktop`): 운영자 화면이다. 네이티브 창이 웹 UI를 띄우고 같은 프로세스 안에서 코어를 돌린다.
+- 데스크톱 앱(`sniper-desktop`): 운영자 화면이다. 네이티브 창이 웹 UI를 띄우고 같은 프로세스 안에서 코어를 돌린다. 앱의 [Agent 패널](../../integrations/agent-panel.md)(영문)은 세션 옆에서 코딩 에이전트를 실행한다.
 - `sniper-cli`: 에이전트 인터페이스다. 루프백 HTTP API로 *실행 중인* 인스턴스에 붙는 JSON 우선 CLI다.
 
 데스크톱 앱과 CLI가 같은 로컬 API를 쓰므로 같은 기록을 동시에 본다. 코어는 기록, 스코프, 상태가 분리된 세션을 여러 개 나란히 유지한다. 기본 프록시 리스너는 그중 하나에 기록하고 나머지 세션도 전용 프록시 포트(`sniper-cli session port open`)를 열어 에이전트와 사람이 각자 세션에 동시에 캡처할 수 있다. 코어는 세션마다 디스크의 자기 디렉터리에 기록한다. 경계를 이렇게 나눈 이유는 [아키텍처](../architecture.md)에 적혀 있다.

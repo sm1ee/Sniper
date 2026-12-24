@@ -34,11 +34,15 @@
 </p>
 
 <p align="center">
+  <img src="../../web/screenshot-agent.png" width="800" alt="Agent 패널이 열린 HTTP: 장바구니에 관한 질문, 에이전트가 읽은 것, 답, 그리고 api.example.com으로 요청을 보내기 전에 묻는 카드" />
+</p>
+
+<p align="center">
   <img src="../../web/screenshot-map.png" width="800" alt="같은 트래픽의 Map 화면: 브라우저와 curl 클라이언트, 서버·프레임워크·로그인 방식이 표시된 쇼핑몰의 오리진들, 인스펙터에 나온 www.example.com의 엔드포인트" />
 </p>
 
 <p align="center">
-  <img src="../../web/architecture.svg" width="800" alt="Sniper 구조도: 브라우저, 사용자, AI 에이전트가 MITM 프록시(세션별 포트 포함), 데스크톱 앱, sniper-cli를 거쳐 하나의 Sniper 코어에 붙고 코어가 여러 세션을 나란히 디스크에 기록합니다" />
+  <img src="../../web/architecture.svg" width="800" alt="Sniper 구조도: 브라우저, 사용자, AI 에이전트가 MITM 프록시(세션별 포트 포함), 데스크톱 앱, 세션 옆에서 Claude Code·Codex·OMP·OpenCode를 실행하는 Agent 패널, sniper-cli를 거쳐 하나의 Sniper 코어에 붙고 코어가 여러 세션을 나란히 디스크에 기록합니다" />
 </p>
 
 ---
@@ -196,14 +200,6 @@ JWT를 붙여 넣으면 JWT 도구가 열립니다. 디코드한 헤더와 클�
 
 <p align="center">
   <img src="../assets/sniper-v0.5.0-tools.jpg" width="800" alt="JWT를 붙여 넣은 Tools: 디코드한 헤더와 클레임, 아래에 넣은 키로 서명한 토큰, alg none 변형" />
-</p>
-
-### Agent
-
-트래픽에 관해 묻거나 할 일을 말합니다. 요청이 나가기 전에 카드가 답을 기다립니다.
-
-<p align="center">
-  <img src="../assets/sniper-v0.5.0-agent.jpg" width="800" alt="Agent 패널이 열린 HTTP: 장바구니에 관한 질문, 에이전트가 읽은 것, 답, 그리고 api.example.com으로 요청을 보내기 전에 묻는 카드" />
 </p>
 
 ## CLI와 AI 에이전트

@@ -27,7 +27,8 @@ que el cliente haya pedido.
   en claro.
 - La aplicación de escritorio (`sniper-desktop`), la vista del operador: una
   ventana nativa que aloja la interfaz web y ejecuta el núcleo en el mismo
-  proceso.
+  proceso. Su [panel Agent](../../integrations/agent-panel.md) (en inglés)
+  ejecuta un agente de programación junto a una sesión.
 - `sniper-cli`, la vista del agente: una CLI basada en JSON que habla con una
   instancia *en ejecución* mediante su API HTTP en loopback.
 

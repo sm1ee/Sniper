@@ -76,7 +76,7 @@ instance's scratch directory, was replaced with the default ~/.sniper
 location. The v0.3.2 images are retained for existing direct links.
 
 
-sniper-v0.5.0-*.jpg, and web/screenshot.png and web/screenshot-map.png
+sniper-v0.5.0-*.jpg
 Screenshots of the real Sniper v0.5.0 web interface, captured on 2026-12-24
 in headless Chrome at 1280x800 CSS pixels and device scale 2, with the app's
 text size set to 15px in its Display settings and the scroll bars hidden; the
@@ -93,3 +93,9 @@ session folder's path, which named the isolated instance's scratch directory,
 was replaced with the default ~/.sniper location. In the Agent, Flow and
 Active scan pictures the session list is put away with its own button. The
 v0.3.4 images are retained for existing direct links.
+
+
+web/screenshot.png, web/screenshot-agent.png and web/screenshot-map.png
+Screenshots of a build on the way to v0.5.1, captured on 2026-12-25 in the same
+way and with the same synthetic traffic, local mock server and stand-in for
+Claude Code as the v0.5.0 images above. They are not scaled.

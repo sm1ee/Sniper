@@ -34,11 +34,15 @@
 </p>
 
 <p align="center">
+  <img src="../../web/screenshot-agent.png" width="800" alt="HTTP con el panel Agent abierto: una pregunta sobre el carrito, lo que leyó el agente, su respuesta y una tarjeta que pregunta antes de enviar una petición a api.example.com" />
+</p>
+
+<p align="center">
   <img src="../../web/screenshot-map.png" width="800" alt="La herramienta Map sobre el mismo tráfico: los clientes de navegador y curl, los orígenes de la tienda con los servidores, frameworks y mecanismos de inicio de sesión detectados, y los endpoints de www.example.com en el inspector" />
 </p>
 
 <p align="center">
-  <img src="../../web/architecture.svg" width="800" alt="Cómo encaja Sniper: navegadores, operador y agentes de IA llegan al mismo núcleo de Sniper —mediante el proxy MITM con un puerto por sesión, la aplicación de escritorio y sniper-cli— y el núcleo registra varias sesiones en paralelo y guarda cada una en disco" />
+  <img src="../../web/architecture.svg" width="800" alt="Cómo encaja Sniper: navegadores, operador y agentes de IA llegan al mismo núcleo de Sniper —mediante el proxy MITM con un puerto por sesión, la aplicación de escritorio, su panel Agent, que ejecuta Claude Code, Codex, OMP u OpenCode junto a una sesión, y sniper-cli— y el núcleo registra varias sesiones en paralelo y guarda cada una en disco" />
 </p>
 
 ---
@@ -227,14 +231,6 @@ Pegar un JWT abre la herramienta JWT: cabecera y claims decodificados, el token 
 
 <p align="center">
   <img src="../assets/sniper-v0.5.0-tools.jpg" width="800" alt="Tools con un JWT pegado: cabecera y claims decodificados, el token firmado con la clave escrita abajo y variantes alg none" />
-</p>
-
-### Agent
-
-Pregunta sobre el tráfico o di qué hacer. Una tarjeta espera tu respuesta antes de que salga una petición.
-
-<p align="center">
-  <img src="../assets/sniper-v0.5.0-agent.jpg" width="800" alt="HTTP con el panel Agent abierto: una pregunta sobre el carrito, lo que leyó el agente, su respuesta y una tarjeta que pregunta antes de enviar una petición a api.example.com" />
 </p>
 
 ## CLI y agentes de IA

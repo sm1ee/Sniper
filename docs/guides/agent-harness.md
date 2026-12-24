@@ -24,7 +24,9 @@ which forwards it to whatever host the client asked for.
 - Proxied traffic: a browser, app or service points at the proxy listener.
   Sniper terminates HTTPS with its own CA, so the core sees the plaintext.
 - The desktop app (`sniper-desktop`), the operator's view: a native window that
-  hosts the web UI and runs the core in the same process.
+  hosts the web UI and runs the core in the same process. Its
+  [Agent panel](../integrations/agent-panel.md) runs a coding agent beside a
+  session.
 - `sniper-cli`, the agent's view: a JSON-first CLI that talks to a *running*
   instance over its loopback HTTP API.
 

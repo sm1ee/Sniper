@@ -34,11 +34,15 @@
 </p>
 
 <p align="center">
+  <img src="../../web/screenshot-agent.png" width="800" alt="Agentパネルを開いたHTTP画面。カートについての質問、エージェントが読んだもの、回答、api.example.comへリクエストを送る前に確認するカードを表示" />
+</p>
+
+<p align="center">
   <img src="../../web/screenshot-map.png" width="800" alt="同じトラフィックに対するMapツール。ブラウザとcurlクライアント、各オリジンが示すサーバー・フレームワーク・サインイン情報、およびインスペクタに表示されたwww.example.comのエンドポイント" />
 </p>
 
 <p align="center">
-  <img src="../../web/architecture.svg" width="800" alt="Sniperの全体構成。ブラウザ、オペレーター、AIエージェントがそれぞれセッションごとのポートを持つMITMプロキシ、デスクトップアプリ、sniper-cli経由で同一のSniperコアに接続し、コアが複数セッションを並行記録してディスクに保存する" />
+  <img src="../../web/architecture.svg" width="800" alt="Sniperの全体構成。ブラウザ、オペレーター、AIエージェントが、セッションごとのポートを持つMITMプロキシ、デスクトップアプリ、セッションの横でClaude Code・Codex・OMP・OpenCodeを実行するAgentパネル、sniper-cliを経由して同一のSniperコアに接続し、コアが複数セッションを並行記録してディスクに保存する" />
 </p>
 
 ---
@@ -196,14 +200,6 @@ JWTを貼り付けるとJWTツールが開き、デコードしたヘッダー�
 
 <p align="center">
   <img src="../assets/sniper-v0.5.0-tools.jpg" width="800" alt="JWTを貼り付けたTools画面。デコード済みのヘッダーとクレーム、下に入力した鍵で署名したトークン、alg noneバリアントを表示" />
-</p>
-
-### Agent
-
-トラフィックについて質問したり、やることを伝えたりします。リクエストを送る前にカードが回答を待ちます。
-
-<p align="center">
-  <img src="../assets/sniper-v0.5.0-agent.jpg" width="800" alt="Agentパネルを開いたHTTP画面。カートについての質問、エージェントが読んだもの、回答、api.example.comへリクエストを送る前に確認するカードを表示" />
 </p>
 
 ## CLIとAIエージェント

@@ -15,7 +15,7 @@ Sniper 是一个本地拦截代理。它部署在待测对象一侧，记录经�
 [README](../../readme/README.zh-CN.md) 中展示的 [`web/architecture.svg`](../../../web/architecture.svg) 给出了整体结构：
 
 - 代理流量：浏览器、应用或服务指向代理监听器。Sniper 用自带 CA 终结 HTTPS，核心由此读取明文。
-- 桌面应用（`sniper-desktop`），即操作员视图：原生窗口承载 Web UI，并在同一进程内运行核心。
+- 桌面应用（`sniper-desktop`），即操作员视图：原生窗口承载 Web UI，并在同一进程内运行核心。应用中的 [Agent 面板](../../integrations/agent-panel.md)（英文）在会话旁运行编码 Agent。
 - `sniper-cli`，即 Agent 视图：JSON 优先的命令行工具，通过回环 HTTP API 与*运行中*的实例通信。
 
 桌面应用和 CLI 共用同一个本地 API，因此实时看到完全一致的记录。核心并行维护多个会话，每个会话拥有独立的记录、Scope 和状态。默认代理监听器写入活动会话，其他任意会话都可以开启专属代理端口（`sniper-cli session port open`），让 Agent 和操作员同时向各自会话抓包。核心将每个会话写入磁盘上的独立目录。各边界的划分原因见 [docs/architecture.md](../architecture.md)。

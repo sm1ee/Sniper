@@ -34,11 +34,15 @@
 </p>
 
 <p align="center">
+  <img src="../../web/screenshot-agent.png" width="800" alt="打开 Agent 面板的 HTTP 视图：关于购物车的提问、Agent 读取的内容、它的回答，以及向 api.example.com 发送请求前询问的卡片" />
+</p>
+
+<p align="center">
   <img src="../../web/screenshot-map.png" width="800" alt="同一流量下的 Map 工具：浏览器与 curl 客户端、商店各源站及其显示的服务端、框架和登录方式，以及检查器中 www.example.com 的端点列表" />
 </p>
 
 <p align="center">
-  <img src="../../web/architecture.svg" width="800" alt="Sniper 各组件协作方式：浏览器、操作员和 AI Agent 分别经由支持按会话分配端口的 MITM 代理、桌面应用和 sniper-cli 访问同一个 Sniper 核心，核心并行记录多个会话并将每个会话写入磁盘" />
+  <img src="../../web/architecture.svg" width="800" alt="Sniper 各组件协作方式：浏览器、操作员和 AI Agent 分别经由支持按会话分配端口的 MITM 代理、桌面应用、在会话旁运行 Claude Code、Codex、OMP 或 OpenCode 的 Agent 面板，以及 sniper-cli 访问同一个 Sniper 核心，核心并行记录多个会话并将每个会话写入磁盘" />
 </p>
 
 ---
@@ -196,14 +200,6 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 
 <p align="center">
   <img src="../assets/sniper-v0.5.0-tools.jpg" width="800" alt="粘贴 JWT 后的 Tools 界面：解码后的 header 和 claims、用下方输入的密钥签名的令牌，以及 alg none 变体" />
-</p>
-
-### Agent
-
-询问流量，或告诉它要做什么。请求发出前，卡片会等待你的回答。
-
-<p align="center">
-  <img src="../assets/sniper-v0.5.0-agent.jpg" width="800" alt="打开 Agent 面板的 HTTP 视图：关于购物车的提问、Agent 读取的内容、它的回答，以及向 api.example.com 发送请求前询问的卡片" />
 </p>
 
 ## CLI 与 AI Agent
