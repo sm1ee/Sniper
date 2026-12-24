@@ -8858,7 +8858,7 @@ button.utility-button.replay-tab-add {
 }
 
 /* The buttons of a window are as tall as those of a panel. */
-:is(.modal-actions, .modal-footer) :is(.primary-action, .secondary-action) {
+:is(.modal-actions, .modal-footer, .scanner-rules-section) :is(.primary-action, .secondary-action) {
   min-height: var(--control-h);
   padding: 4px 14px;
   border-radius: 6px;
