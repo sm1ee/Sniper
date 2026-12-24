@@ -207,9 +207,11 @@ impl Plan {
         Ok(())
     }
 
-    /// The requests that go out, and as whom.
+    /// The requests that go out, as whom, and how often through a cache.
     pub(crate) fn reads(&self) -> serde_json::Value {
-        let each = |it: &Endpoint| serde_json::json!([it.request, it.owner, it.others]);
+        let each = |it: &Endpoint| {
+            serde_json::json!([it.request, it.owner, it.others, self.caches.sends(it)])
+        };
         self.endpoints.iter().map(each).collect()
     }
 

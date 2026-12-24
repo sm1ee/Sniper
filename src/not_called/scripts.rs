@@ -26,6 +26,7 @@ use uuid::Uuid;
 use super::{read_aside, requests::MAX_ADDRESS, MAX_ROWS};
 use crate::{
     access::is_conditional,
+    agent::acts::{is_as_allowed, Allowed},
     api::{
         agent_token, begin_session_proxy_operation, resolve_read_session_for_optional_id,
         resolve_session_for_optional_id,
@@ -500,10 +501,11 @@ async fn left(State(state): State<Arc<AppState>>, Query(asked): Query<GetScripts
 
 async fn get_scripts(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Json(asked): Json<GetScripts>,
 ) -> Response {
-    match got(&state, &headers, asked.session_id).await {
+    match got(&state, &allowed, &headers, asked.session_id).await {
         Ok(got) => Json(got).into_response(),
         Err(response) => response,
     }
@@ -511,6 +513,7 @@ async fn get_scripts(
 
 async fn got(
     state: &Arc<AppState>,
+    allowed: &Allowed,
     headers: &HeaderMap,
     session: Option<Uuid>,
 ) -> Result<Got, Response> {
@@ -527,6 +530,8 @@ async fn got(
     if scripts.is_empty() {
         return Err(refuse("No script is named that HTTP does not have."));
     }
+    let changed = |why| (StatusCode::CONFLICT, why).into_response();
+    is_as_allowed(allowed, || json!(scripts)).map_err(changed)?;
     let agent = agent_token(headers).map(str::to_string);
     // It outlives its caller by the request that is out, which gets its row.
     let waits = Arc::new(());

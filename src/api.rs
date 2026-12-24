@@ -14363,6 +14363,60 @@ mod tests {
         session.runtime.update(both).await.unwrap();
         is_refused(it.let_through(&allowed, &path, &body).await, 8);
         assert!(session.access.list().is_empty());
+
+        // HTTP shows a cache before the second host too.
+        let cached = |host| {
+            let mut record = walk(host, "/styles/shop.css", 200, "");
+            record.response.as_mut().unwrap().headers = vec![HeaderRecord {
+                name: "X-Cache".to_string(),
+                value: "HIT".to_string(),
+            }];
+            session.store.insert(record)
+        };
+        cached("127.0.0.1").await;
+        let mut through_cache = body.clone();
+        through_cache["through_cache"] = true.into();
+        let allowed = look(path.clone(), through_cache.clone()).await;
+        cached("localhost").await;
+        is_refused(it.let_through(&allowed, &path, &through_cache).await, 8);
+
+        // The request has the name of an account by then, as with the finding.
+        for (at, (path, address, status)) in [
+            ("/api/access/around", "/admin/users", 403),
+            ("/api/access/inputs", "/search?q=shoe", 200),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cookie = format!("sid={at}c8b7a6d5e4f3a2b1c0e");
+            let captured = walk("127.0.0.1", address, status, &cookie);
+            session.store.insert(captured.clone()).await;
+            let body = serde_json::json!({ "session_id": it.session, "request": captured.id });
+            let allowed = look(path.to_string(), body.clone()).await;
+            let name = format!("user {at}");
+            let saved = sign_ins.save(it.session, &name, &captured).await;
+            saved.unwrap();
+            is_refused(it.let_through(&allowed, path, &body).await, 8);
+        }
+
+        // Another captured script names one more.
+        let script = |name: &str, names: &str| {
+            let mut record = walk("127.0.0.1", &format!("/assets/{name}.js"), 200, ada);
+            let answer = record.response.as_mut().unwrap();
+            answer.content_type = Some("text/javascript".to_string());
+            answer.body_preview = format!("x(()=>import(\"./{names}.js\"))");
+            session.store.insert(record)
+        };
+        script("index", "Orders-4c1f0a2b").await;
+        let own = serde_json::json!({ "session_id": it.session });
+        let get_scripts = "/api/target/service-map/get-scripts".to_string();
+        let allowed = look(get_scripts.clone(), own.clone()).await;
+        script("admin", "Users-9d0c1f2e").await;
+        is_refused(it.let_through(&allowed, &get_scripts, &own).await, 8);
+        let allowed = look(get_scripts.clone(), own.clone()).await;
+        let (status, why) = it.let_through(&allowed, &get_scripts, &own).await;
+        assert_eq!((status, sent()), (200, 10), "{why}");
+
         let allowed = look(path.clone(), body.clone()).await;
         let (status, why) = it.let_through(&allowed, &path, &body).await;
         assert_eq!(status, 200, "{why}");

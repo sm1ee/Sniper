@@ -28,6 +28,7 @@ use super::{
     wait_for, with_why, AccessAnswer, Sender, Sent,
 };
 use crate::{
+    agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
     model::{HeaderRecord, TrafficKind, TransactionRecord},
     recheck::{asks_password, is_cut},
@@ -212,6 +213,8 @@ pub(crate) struct Plan {
     /// The refused row of History.
     number: u64,
     pub status: u16,
+    /// The saved sign-in that it carries.
+    sign_in: Option<String>,
     pairs: Vec<Pair>,
     names: Names,
 }
@@ -240,8 +243,9 @@ impl TryAround {
         let place = place_of(&captured)?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
-        if let Some(name) = state.sign_ins.carried(&request.headers, &place) {
-            let values = state.sign_ins.headers(&name, &place)?;
+        let sign_in = state.sign_ins.carried(&request.headers, &place);
+        if let Some(name) = &sign_in {
+            let values = state.sign_ins.headers(name, &place)?;
             sign_ins::renew(&mut request.headers, &values);
         }
         let refused = AtOnceRequest {
@@ -268,6 +272,7 @@ impl TryAround {
             refused,
             number: captured.sequence,
             status,
+            sign_in,
             pairs,
             names,
         })
@@ -310,6 +315,12 @@ fn read(text: &str) -> String {
 }
 
 impl Plan {
+    /// The request that is tried, and whose sign-in it gets: the values can be
+    /// newer by the time it goes out.
+    pub(crate) fn reads(&self) -> Value {
+        serde_json::json!((self.refused.source_transaction_id, &self.sign_in))
+    }
+
     pub(crate) fn ways(&self) -> usize {
         self.pairs.len()
     }
@@ -744,10 +755,11 @@ fn in_words(ways: usize, answers: &[Tried], stopped: Option<String>) -> String {
 /// Says what a check would send, or runs it and comes back with what it found.
 pub async fn check(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Json(asked): Json<TryAround>,
 ) -> Response {
-    match checked(state, &headers, asked).await {
+    match checked(state, &allowed, &headers, asked).await {
         Ok(answer) => Json(answer).into_response(),
         Err(response) => response,
     }
@@ -755,6 +767,7 @@ pub async fn check(
 
 async fn checked(
     state: Arc<AppState>,
+    allowed: &Allowed,
     headers: &HeaderMap,
     asked: TryAround,
 ) -> Result<Value, Response> {
@@ -777,6 +790,8 @@ async fn checked(
         answer["planned"] = plan.sends().into();
         return Ok(answer);
     }
+    let changed = |why| (StatusCode::CONFLICT, why).into_response();
+    is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
     wait_for(state, session, headers, |sender| async move {
         let run = Run {
             sender,

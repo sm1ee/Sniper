@@ -1103,6 +1103,7 @@ async fn around(state: &AppState, session: &SessionContext, body: &Value) -> Res
         count_of(plan.sends(), "request")
     ))
     .on("history")
+    .reading(plan.reads())
     .sending(Destination::all(&plan.refused.request, None))
     .risky();
     act.always_asks = true;
@@ -1136,6 +1137,7 @@ async fn check_inputs(
         count_of(plan.sends(), "request")
     ))
     .on("history")
+    .reading(plan.reads())
     .sending(Destination::all(&plan.request.request, None))
     .risky();
     act.always_asks = true;
@@ -1208,6 +1210,7 @@ async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
     )
     .detail(detail)
     .on("map")
+    .reading(json!(scripts))
     .sending(sends);
     act.always_asks = true;
     Ok(act)

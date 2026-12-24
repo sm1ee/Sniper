@@ -30,6 +30,7 @@ use super::{
     wait_for, with_why, Sender,
 };
 use crate::{
+    agent::acts::{is_as_allowed, Allowed},
     api::agent_token,
     at_once::AtOnceRequest,
     event_log::count_of,
@@ -250,6 +251,8 @@ pub(crate) struct Plan {
     pub place: String,
     pub request: AtOnceRequest,
     number: u64,
+    /// The saved sign-in that it carries.
+    sign_in: Option<String>,
     inputs: Vec<Input>,
     /// How many values are more than one check takes.
     left_out: usize,
@@ -277,8 +280,9 @@ impl CheckInputs {
         let place = place_of(&captured)?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
-        if let Some(name) = state.sign_ins.carried(&request.headers, &place) {
-            let values = state.sign_ins.headers(&name, &place)?;
+        let sign_in = state.sign_ins.carried(&request.headers, &place);
+        if let Some(name) = &sign_in {
+            let values = state.sign_ins.headers(name, &place)?;
             sign_ins::renew(&mut request.headers, &values);
         }
         let mut inputs = inputs(&request, captured.graphql.is_some());
@@ -299,6 +303,7 @@ impl CheckInputs {
             place,
             request,
             number: captured.sequence,
+            sign_in,
             inputs,
             left_out,
             is_signed_out: looks_signed_out(&captured),
@@ -307,6 +312,12 @@ impl CheckInputs {
 }
 
 impl Plan {
+    /// The request that is checked, and whose sign-in it gets: the values can
+    /// be newer by the time it goes out.
+    pub(crate) fn reads(&self) -> Value {
+        serde_json::json!((self.request.source_transaction_id, &self.sign_in))
+    }
+
     /// Whether each request can change data.
     pub(crate) fn can_change(&self) -> bool {
         !matches!(&*self.request.request.method, "GET" | "HEAD")
@@ -1080,10 +1091,11 @@ fn in_words(values: usize, checked: usize, told: &[Checked], stopped: Option<Str
 /// Says what a check would send, or runs it and comes back with what it found.
 pub async fn check(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Json(asked): Json<CheckInputs>,
 ) -> Response {
-    match checked(state, &headers, asked).await {
+    match checked(state, &allowed, &headers, asked).await {
         Ok(answer) => Json(answer).into_response(),
         Err(response) => response,
     }
@@ -1091,6 +1103,7 @@ pub async fn check(
 
 async fn checked(
     state: Arc<AppState>,
+    allowed: &Allowed,
     headers: &HeaderMap,
     asked: CheckInputs,
 ) -> Result<Value, Response> {
@@ -1118,6 +1131,8 @@ async fn checked(
     if let Some(why) = plan.refuses(agent_token(headers).is_some(), asked.can_change) {
         return Err(refused(why));
     }
+    let changed = |why| (StatusCode::CONFLICT, why).into_response();
+    is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
     wait_for(state, session, headers, |sender| async move {
         let run = Run {
             sender,

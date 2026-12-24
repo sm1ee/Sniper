@@ -138,7 +138,7 @@ async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
     let fields = asked.as_object_mut().unwrap();
     fields.extend(more.as_object().unwrap().clone());
     let asked = serde_json::from_value(asked).unwrap();
-    match checked(Arc::clone(&app.state), &HeaderMap::new(), asked).await {
+    match checked(Arc::clone(&app.state), &None, &HeaderMap::new(), asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let status = response.status().as_u16();
