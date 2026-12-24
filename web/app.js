@@ -19888,7 +19888,7 @@ function accessHost() {
       renderToolPanels();
     },
     menu: (event, id) => openContextMenu(event.clientX, event.clientY, id),
-    restoreFocus: restoreModalFocus,
+    restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
     record: loadTransactionRecordById,
     compare: compareResponses,
     drawResponse(side, owner, record, why) {

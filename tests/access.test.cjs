@@ -312,6 +312,16 @@ test("an event of a check and a step of the agent lead to that check", async () 
   assert.deepEqual(opened, [["access", "c1"]]);
 });
 
+test("after the dialog the arrow keys move in the table, and no button has the focus", () => {
+  const given = [], els = { trafficRegion: {} };
+  const { accessHost } = loadFunctions(["accessHost"], {
+    CM: {}, SniperReplayChanges: { changesField: () => ({}) }, document: {}, els, restoreModalFocus: (...where) => given.push(where),
+    currentSessionId() {}, tableArrowStep() {}, formatTimestamp() {}, loadTransactionRecordById() {}, compareResponses() {}, showToast() {},
+  });
+  accessHost().restoreFocus("the item of the menu");
+  assert.deepEqual(given, [["the item of the menu", els.trafficRegion]]);
+});
+
 test("the page has what the script draws in, and the server gives the script", () => {
   const html = read("../web/index.html"), api = read("../src/api.rs"), app = read("../web/app.js"), script = read("../web/access.js");
   const parts = script.match(/fromEntries\(\[([^\]]+)\]/)[1].match(/\w+/g);
