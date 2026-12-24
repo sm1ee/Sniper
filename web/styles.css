@@ -806,17 +806,19 @@ code {
   gap: 4px;
   min-width: 0;
   overflow-x: auto;
-  scrollbar-width: thin;
-}
-
-/* A scroll bar would make the row higher. Its edge fades instead while there
-   is more to the right. */
-.sub-tabs {
+  /* A scroll bar would make the row higher, and WebKit keeps that height once
+     the tabs fit. The edge fades instead while there is more to the right. */
   scrollbar-width: none;
 }
 
+.main-tabs::-webkit-scrollbar,
 .sub-tabs::-webkit-scrollbar {
   display: none;
+}
+
+.main-tabs.has-more {
+  -webkit-mask: linear-gradient(to left, transparent, #000 28px);
+  mask: linear-gradient(to left, transparent, #000 28px);
 }
 
 .sub-tabs.has-more {
