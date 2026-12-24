@@ -9595,13 +9595,18 @@ async fn send_replay(
             let grant = headers
                 .get("x-sniper-agent-grant")
                 .and_then(|value| Uuid::parse_str(value.to_str().ok()?).ok());
-            let request = Outgoing::new(&payload.request, payload.target.as_ref());
+            let mut request = Outgoing::new(&payload.request, payload.target.as_ref());
+            request.holds_another = proxy::can_hold_another(&state, &payload.request).await;
             let scope = session.runtime.scope_lists().await;
             match state
                 .agents
                 .take_grant(token, session.id(), grant, &request, &scope)
             {
-                Ok(agent) => proxy::SentFrom::Agent(agent.name()),
+                // A rule can still make one of it, which no card has shown.
+                Ok((agent, true)) if request.holds_another => {
+                    proxy::SentFrom::AgentAllowed(agent.name())
+                }
+                Ok((agent, _)) => proxy::SentFrom::Agent(agent.name()),
                 Err(why) => return (StatusCode::FORBIDDEN, why).into_response(),
             }
         }
@@ -10132,7 +10137,7 @@ async fn agent_ask(
     // The person would be asked in vain. A name is looked up once they let it:
     // looking it up tells the name to others.
     let (request, target) = (&payload.request, payload.target.as_ref());
-    if let Err(why) = proxy::check_agent_ask(&state, &session, request, target).await {
+    if let Err(why) = proxy::check_agent_ask(&state, &session, request, target, true).await {
         return (StatusCode::FORBIDDEN, why.to_string()).into_response();
     }
     let scope = session.runtime.scope_lists().await;
@@ -10143,7 +10148,9 @@ async fn agent_ask(
         let sign_ins = &state.sign_ins;
         sign_ins.carried(&request.headers, &place)
     });
-    let request = Outgoing::new(request, target);
+    let holds_another = proxy::can_hold_another(&state, request).await;
+    let mut request = Outgoing::new(request, target);
+    request.holds_another = holds_another;
     let asked = state
         .agents
         .ask(token, payload.tab_id, request, whom, &scope);

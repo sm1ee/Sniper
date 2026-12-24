@@ -766,6 +766,9 @@ pub enum SentFrom {
     Script,
     /// The agent beside the session, by its name.
     Agent(&'static str),
+    /// The same, once the person has let it through on a card that shows all of
+    /// the request.
+    AgentAllowed(&'static str),
 }
 
 impl SentFrom {
@@ -777,7 +780,7 @@ impl SentFrom {
             | Self::Sequence { by_agent }
             | Self::Access { by_agent }
             | Self::AtOnce { by_agent } => by_agent,
-            Self::Script | Self::Agent(_) => true,
+            Self::Script | Self::Agent(_) | Self::AgentAllowed(_) => true,
         }
     }
 
@@ -945,8 +948,12 @@ pub(crate) async fn send_replay_at_once(
     }
     let outbound_uri_authority = build_replay_outbound_uri_authority(&request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
-    let by_agent = sent_from.is_bound();
-    check_read_one_way(&upstream_proxy, &request, target.as_ref(), by_agent, true)
+    let by = match sent_from {
+        SentFrom::AgentAllowed(_) => WrittenBy::AgentShown,
+        _ if sent_from.is_bound() => WrittenBy::Agent,
+        _ => WrittenBy::Person,
+    };
+    check_read_one_way(&upstream_proxy, &request, target.as_ref(), by, true)
         .await
         .map_err(ReplaySendError::without_record)?;
     let chain = chain_asked_for(&upstream_proxy, &request, target.as_ref())
@@ -1001,7 +1008,7 @@ pub(crate) async fn send_replay_at_once(
             SentFrom::Sequence { .. } => crate::model::SEQUENCE_NOTE,
             SentFrom::Access { .. } => crate::model::ACCESS_NOTE,
             SentFrom::Script => crate::model::SCRIPT_NOTE,
-            SentFrom::Agent(_) => crate::model::AGENT_NOTE,
+            SentFrom::Agent(_) | SentFrom::AgentAllowed(_) => crate::model::AGENT_NOTE,
         }
         .to_string(),
     );
@@ -1072,7 +1079,9 @@ pub(crate) async fn send_replay_at_once(
     let line = match sent_from {
         SentFrom::Replay => Some(("replay", sent)),
         SentFrom::Sequence { .. } => Some(("sequence", sent)),
-        SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
+        SentFrom::Agent(name) | SentFrom::AgentAllowed(name) => {
+            Some(("agent", format!("{name}: {sent}")))
+        }
         SentFrom::Fuzzer { .. }
         | SentFrom::Access { .. }
         | SentFrom::AtOnce { .. }
@@ -1719,33 +1728,64 @@ pub(crate) async fn check_agent_target(
     Ok(())
 }
 
+/// Whose request it is, for `check_read_one_way`.
+#[derive(Clone, Copy, PartialEq)]
+enum WrittenBy {
+    Person,
+    Agent,
+    /// The agent's, of which the person sees all on its card.
+    AgentShown,
+}
+
 /// Refuses a request in which a proxy could find another request, or read
 /// another host than the one that was checked. Such a proxy goes there, Sniper's
 /// own API included, and takes no word of Scope or of a card with it. As a
 /// person's own test it goes out; it does not from an agent or a session that
 /// blocks outside Scope, where the proxy of the session reads it, nor from an
-/// agent to this machine, where the server it names may be a proxy.
+/// agent to this machine, where the server it names may be a proxy. There the
+/// person can let a second request in its body through, who sees it on the card.
 async fn check_read_one_way(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
-    by_agent: bool,
+    by: WrittenBy,
     looks_up: bool,
 ) -> Result<()> {
     let Err(why) = as_written::is_read_one_way(request) else {
         return Ok(());
     };
-    let limited = if chain_asked_for(proxy, request, target)?.is_some() {
-        by_agent || proxy.blocks_outside.is_some()
-    } else if by_agent {
-        leads_to_this_machine(proxy, request, target, looks_up).await?
+    let blocks = proxy.blocks_outside.is_some();
+    let instead = if chain_asked_for(proxy, request, target)?.is_some() {
+        if by == WrittenBy::Person && !blocks {
+            return Ok(());
+        }
+        "The upstream proxy of this session reads it. As it is, it goes over https, which that \
+         proxy does not read, or with the proxy turned off."
+    } else if by == WrittenBy::Person
+        || by == WrittenBy::AgentShown && !blocks && as_written::can_hold_another(request)
+        || !leads_to_this_machine(proxy, request, target, looks_up).await?
+    {
+        return Ok(());
+    } else if by == WrittenBy::Agent && !blocks && as_written::can_hold_another(request) {
+        "The server on this machine may be a proxy. As it is, it goes from a Replay tab, where the \
+         person is shown all of it."
     } else {
-        false
+        "The server on this machine may be a proxy. As it is, only the person sends it, from Replay."
     };
-    if limited {
-        bail!("A proxy could read another request in this one, so it is not sent as it is: {why}.");
+    bail!(
+        "A proxy could read another request in this one, so it is not sent as it is: {why}. \
+         {instead}"
+    )
+}
+
+/// Whether the body of what the agent sends can hold another request, once
+/// Sniper has said the length that is left to it.
+pub(crate) async fn can_hold_another(state: &AppState, request: &EditableRequest) -> bool {
+    let mut request = request.clone();
+    if state.ui_settings.snapshot().await.auto_content_length {
+        as_written::say_length_of_body(&mut request);
     }
-    Ok(())
+    as_written::can_hold_another(&request)
 }
 
 /// Whether what goes to `request` or `target` goes to this machine, where the
@@ -1765,12 +1805,14 @@ pub(crate) async fn leads_to_this_machine(
 }
 
 /// Whether the agent may ask to send this: what is refused at the send brings
-/// up no card. No name is looked up before the person has answered.
+/// up no card. No name is looked up before the person has answered. `is_shown`
+/// is whether the card shows all of it.
 pub(crate) async fn check_agent_ask(
     state: &AppState,
     session: &SessionContext,
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
+    is_shown: bool,
 ) -> Result<()> {
     check_agent_target(state, session, false, (request, target), request).await?;
     let mut request = build_replay_exchange_request(request, target)?;
@@ -1778,7 +1820,11 @@ pub(crate) async fn check_agent_ask(
         as_written::say_length_of_body(&mut request);
     }
     let proxy = session.runtime.upstream_proxy().await;
-    check_read_one_way(&proxy, &request, target, true, false).await
+    let by = match is_shown {
+        true => WrittenBy::AgentShown,
+        false => WrittenBy::Agent,
+    };
+    check_read_one_way(&proxy, &request, target, by, false).await
 }
 
 /// Whether an edited held request may go out as it is written, with the length
@@ -1791,7 +1837,11 @@ pub(crate) async fn check_edit(
 ) -> Result<Option<String>> {
     let says_length = state.ui_settings.snapshot().await.auto_content_length;
     let note = says_length.then(|| as_written::say_length_of_body(request));
-    check_read_one_way(proxy, request, None, by_agent, true).await?;
+    let by = match by_agent {
+        true => WrittenBy::Agent,
+        false => WrittenBy::Person,
+    };
+    check_read_one_way(proxy, request, None, by, true).await?;
     Ok(note.flatten())
 }
 

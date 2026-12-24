@@ -26,7 +26,7 @@ use sniper::{
     state::AppState,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -3208,24 +3208,170 @@ async fn what_the_agent_sends_stays_where_it_may_go() {
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
 }
 
-// A server on this machine may be a proxy, which would find the second request
-// and take it to Sniper's own API. Nobody is asked about what cannot be sent.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_agent_hides_no_second_request_in_a_body() {
-    let fixture = Fixture::start().await;
-    let (tools, _messages) = fixture.agent();
-    let open = json!({
-        "label": "Two", "url": format!("http://{}/orders", fixture.shop), "method": "POST",
-        "headers": { "Content-Length": "0" },
-        "body": format!("POST {}/api/agent/settings HTTP/1.1\r\n\r\n", fixture.api),
+/// An origin, an HTTP proxy and a SOCKS proxy in one: what it is asked, up to
+/// `end`. Of a tunnel it takes the first line and no more.
+async fn anything_that_answers(end: &'static [u8]) -> (String, mpsc::UnboundedReceiver<Vec<u8>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (came, asked) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let came = came.clone();
+            tokio::spawn(async move {
+                let (mut read, mut part) = (Vec::new(), [0; 4096]);
+                let has = |read: &[u8], end: &[u8]| read.windows(end.len()).any(|at| at == end);
+                while !has(&read, end) {
+                    let count = stream.read(&mut part).await.unwrap_or(0);
+                    read.extend(&part[..count]);
+                    if count == 0 || read.starts_with(b"CONNECT") {
+                        break;
+                    }
+                    if read == [5, 1, 0] {
+                        read.clear();
+                        stream.write_all(&[5, 0]).await.unwrap();
+                    } else if read.starts_with(&[5, 1, 0, 3]) {
+                        read.clear();
+                        let let_in = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+                        stream.write_all(&let_in).await.unwrap();
+                    }
+                }
+                let answer = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                came.send(read).unwrap();
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
     });
-    tools.call("replay_open", open).await.unwrap();
-    let sent = tools.call("replay_send", json!({ "tab": 1 }));
-    let sent = tokio::time::timeout(Duration::from_secs(20), sent).await;
-    let refused = sent.expect("a card came up").unwrap_err();
-    assert!(refused.contains("another request in this one"), "{refused}");
-    assert!(refused.contains("Content-Length 0"), "{refused}");
-    assert!(fixture.seen.lock().unwrap().is_empty());
+    (address, asked)
+}
+
+// A proxy that reads the request can find the second one in it and take it to
+// another host, Sniper's own API too. Where none reads it, the person decides:
+// they see all of it, in every mode that asks at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_can_hold_a_second_request_goes_once_the_person_has_seen_it() {
+    const BODY: &str = "0\r\n\r\nGET /admin HTTP/1.1\r\nX: y";
+    let fixture = Fixture::start().await;
+    let (here, mut came) = anything_that_answers(BODY.as_bytes()).await;
+    let (tools, _messages) = fixture.agent();
+    let mut tab = 0;
+    for (way, url, proxy, blocks, goes) in [
+        ("direct", format!("http://{here}"), "", false, true),
+        (
+            "SOCKS",
+            "http://shop.example.com".into(),
+            "socks5h",
+            false,
+            true,
+        ),
+        (
+            "a tunnel",
+            "https://shop.example.com".into(),
+            "http",
+            false,
+            true,
+        ),
+        (
+            "a proxy",
+            "http://shop.example.com".into(),
+            "http",
+            false,
+            false,
+        ),
+        ("blocks, direct", format!("http://{here}"), "", true, false),
+        (
+            "blocks, a proxy",
+            "http://shop.example.com".into(),
+            "http",
+            true,
+            false,
+        ),
+    ] {
+        let chain = match proxy {
+            "" => json!({ "enabled": false, "url": "" }),
+            _ => json!({ "enabled": true, "url": format!("{proxy}://{here}") }),
+        };
+        let runtime = json!({
+            "session_id": fixture.session, "scope_patterns": ["127.0.0.1", "shop.example.com"],
+            "block_out_of_scope": blocks, "upstream_proxy": chain,
+        });
+        let set = fixture.post("/api/runtime", &runtime).await;
+        assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any, Mode::Never, Mode::Look] {
+            let what = format!("{way}, {mode:?}");
+            fixture.state.agents.set_mode(fixture.session, mode);
+            tab += 1;
+            let open = json!({
+                "label": "Two", "url": format!("{url}/orders"), "method": "POST", "body": BODY,
+                "headers": { "Content-Length": "5", "Transfer-Encoding": "chunked" },
+            });
+            tools.call("replay_open", open).await.unwrap();
+            let send = json!({ "tab": tab });
+            if !goes || matches!(mode, Mode::Never | Mode::Look) {
+                let told =
+                    tokio::time::timeout(Duration::from_secs(30), tools.call("replay_send", send));
+                let refused = told.await.expect("a card came up").unwrap_err();
+                let why = match (goes, mode) {
+                    (false, _) if proxy.is_empty() => "The server on this machine may be a proxy",
+                    (false, _) => "goes over https",
+                    (_, Mode::Look) => "Look only",
+                    _ => "in Never ask nobody does",
+                };
+                assert!(refused.contains(why), "{what}: {refused}");
+                assert!(came.try_recv().is_err(), "{what}");
+                continue;
+            }
+            let (card, told) = fixture
+                .asked(&tools, "replay_send", send, Answer::SendAndStopAsking)
+                .await;
+            let What::Ask { holds_another, .. } = card else {
+                panic!("{what}: {card:?}");
+            };
+            assert!(holds_another, "{what}");
+            let sent = String::from_utf8(came.recv().await.unwrap()).unwrap();
+            if way == "a tunnel" {
+                assert!(sent.starts_with("CONNECT shop.example.com:443 "), "{sent}");
+                // The proxy lets nobody in, so another try can come.
+                while came.try_recv().is_ok() {}
+                continue;
+            }
+            assert!(told.unwrap().contains("200"), "{what}");
+            let host = url.trim_start_matches("http://");
+            let written = format!(
+                "POST /orders HTTP/1.1\r\nHost: {host}\r\nContent-Length: 5\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n{BODY}"
+            );
+            assert_eq!(sent, written, "{what}");
+        }
+    }
+
+    // An attack with it asks as well, and says why.
+    let direct = json!({
+        "session_id": fixture.session, "block_out_of_scope": false,
+        "upstream_proxy": { "enabled": false, "url": "" },
+    });
+    assert!(fixture
+        .post("/api/runtime", &direct)
+        .await
+        .status()
+        .is_success());
+    let run = json!({ "tab": 1, "positions": ["/§orders§"], "payloads": ["2"] });
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let refused = tools.call("fuzzer_run", run.clone()).await.unwrap_err();
+    assert!(refused.contains("in Never ask nobody does"), "{refused}");
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (card, _) = fixture.asked(&tools, "fuzzer_run", run, Answer::Skip).await;
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert!(
+        detail.starts_with(
+            "The body can hold a second request.
+"
+        ),
+        "{detail}"
+    );
+    assert!(came.try_recv().is_err());
 }
 
 // An edit in Intercept goes out as it is written, and so would a request in it.

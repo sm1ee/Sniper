@@ -374,7 +374,8 @@
     function cardRequest(item) {
       const tab = app.tab(item.tab_id);
       const whole = tab?.text || item.method + " " + item.url;
-      const more = whole.length - CARD_TEXT;
+      // Of one that can hold another, the end is what to look at.
+      const more = item.holds_another ? 0 : whole.length - CARD_TEXT;
       return {
         origin: tab?.origin || item.url.split("/", 3).join("/"),
         text: more > 0 ? `${whole.slice(0, CARD_TEXT)}\n… ${more.toLocaleString("en-US")} more characters in Replay` : whole,
@@ -408,8 +409,9 @@
       const { item } = entry, name = asWhom(entry);
       const { origin, text: shown } = cardRequest(item);
       const whom = name ? " as " + name : "";
-      const again = ["GET", "HEAD"].includes(item.method) && "Don't ask again for GET to " + item.host;
-      return { title: "Send this request to " + origin + whom + "?", text: shown, button: "Send", again };
+      const again = !item.holds_another && ["GET", "HEAD"].includes(item.method) && "Don't ask again for GET to " + item.host;
+      const note = item.holds_another && "Its body can hold a second request. Read it to the end.";
+      return { title: "Send this request to " + origin + whom + "?", note, text: shown, button: "Send", again };
     }
 
     async function answer(entry, reply) {
@@ -453,6 +455,7 @@
       cardAt = Date.now();
       entry.node.className = "agent-card";
       const parts = [make("div", "agent-card-title", card.title)];
+      if (card.note) parts.push(make("div", "agent-card-note", card.note));
       if (card.text) parts.push(make("pre", "", card.text));
       if (card.again) {
         const box = make("input", "switch-input");

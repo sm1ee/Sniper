@@ -2112,6 +2112,10 @@ a.secondary-action {
   padding: 8px 12px;
 }
 
+.agent-card-note {
+  padding: 8px 12px 0;
+}
+
 .agent-card-always {
   display: flex;
   align-items: center;

@@ -3981,6 +3981,7 @@ mod tests {
                 url: "http://shop.example.com/callback?code=fixture-code".to_string(),
                 host: "shop.example.com".to_string(),
                 sign_in: None,
+                holds_another: false,
                 state: AskState::Skipped,
             },
             1,

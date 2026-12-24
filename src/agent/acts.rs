@@ -22,6 +22,7 @@ use crate::{
         StartCheck,
     },
     api::{keep_held_destination, names_a_server},
+    as_written::says_chunks,
     at_once::{AtOncePayload, AtOnceRequest},
     browser::{
         drive::{self, Drive, Found, Page},
@@ -104,6 +105,13 @@ pub struct Act {
 pub const BYTES_HERE: &str = "This goes to this machine, where a proxy may listen, so the person \
                               has to allow it. Name the machine by its address, 127.0.0.1, to \
                               ask them. In Never ask they have to send it themselves.";
+
+/// A second request in a body goes where nobody has looked, with what the
+/// server behind it takes it for.
+pub const HOLDS_ANOTHER: &str = "Its body can hold a second request, so the person has to look at \
+                                 it, and in Never ask nobody does. Leave it in a Replay tab for \
+                                 them to send, or ask them to choose another mode above the \
+                                 conversation.";
 
 /// Where a request goes.
 #[derive(Clone, Debug)]
@@ -256,6 +264,13 @@ impl Act {
     }
 
     fn sending(mut self, sends: Vec<Destination>) -> Self {
+        let holds_another = |to: &Destination| !to.says.body.is_empty() && says_chunks(&to.says);
+        if sends.iter().any(holds_another) {
+            self.always_asks = true;
+            self.risky = true;
+            self.needs_person = Some(HOLDS_ANOTHER);
+            self.detail = format!("The body can hold a second request.\n{}", self.detail);
+        }
         self.sends = sends;
         self
     }
@@ -1628,7 +1643,7 @@ async fn of_a_held(
                 if let Some(held) = &now {
                     keep_held_destination(&held.request, &mut request);
                 }
-                check_agent_ask(state, session, &request, None)
+                check_agent_ask(state, session, &request, None, false)
                     .await
                     .map_err(|error| error.to_string())?;
                 let now = now.map_or(Vec::new(), |held| held.request.headers);

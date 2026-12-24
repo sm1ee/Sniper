@@ -568,6 +568,15 @@ test("a card says how much of a long request it leaves out", () => {
   assert.doesNotMatch(f.shown()[0], /more characters/);
 });
 
+test("a card says that a body can hold a second request, and shows all of it", () => {
+  const f = fixture();
+  f.app.tabs.t1 = { text: "GET /a HTTP/1.1\nTransfer-Encoding: chunked\n\n0\n\n" + "a".repeat(9000) + "end", origin: "http://example.com" };
+  f.say([card("waiting", { holds_another: true })]);
+  assert.match(f.shown()[0], /^Send this request to http:\/\/example\.com\?Its body can hold a second request\. Read it to the end\.GET [^]*aend/);
+  // Each of them is looked at.
+  assert.doesNotMatch(f.shown()[0], /more characters|Don't ask again/);
+});
+
 test("a card can stop asking for reads, and Skip sends nothing", async () => {
   const f = fixture();
   f.say([card()]);

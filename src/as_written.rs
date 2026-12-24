@@ -189,6 +189,25 @@ pub(crate) fn is_read_one_way(request: &EditableRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the body of this can hold another request, for whoever reads it to end
+/// somewhere else than Sniper does. Only a body can: no line of the head has a
+/// break in it.
+pub(crate) fn can_hold_another(request: &EditableRequest) -> bool {
+    // Where it goes, and to how many hosts, is another matter.
+    let mut framed = request.clone();
+    framed.path = "/".to_string();
+    framed
+        .headers
+        .retain(|header| !header.name.trim().eq_ignore_ascii_case("host"));
+    !request.body_bytes().is_empty() && is_read_one_way(&framed).is_err()
+}
+
+/// Whether it says `Transfer-Encoding`, which no payload or value that is filled
+/// in later takes out.
+pub(crate) fn says_chunks(request: &EditableRequest) -> bool {
+    named(&request.headers, "transfer-encoding").is_some()
+}
+
 /// Says that a length is not the body's. A server that waits for the rest
 /// answers nothing, and the row then shows a time that ran out.
 pub(crate) fn wrong_length_note(request: &EditableRequest) -> Option<String> {

@@ -185,6 +185,8 @@ pub struct Outgoing {
     /// Each host it names or connects to. A server behind a shared front is
     /// reached by the name in the request, so both have to be in Scope.
     hosts: Vec<String>,
+    /// Whether its body can hold a second request. The person looks at each.
+    pub holds_another: bool,
 }
 
 impl Changes {
@@ -219,6 +221,7 @@ impl Outgoing {
             method: request.method.clone(),
             url: url_as_written(&acts::origin(request, target), &request.path),
             hosts,
+            holds_another: false,
         }
     }
 
@@ -296,6 +299,9 @@ pub enum What {
         /// The name of the saved sign-in it carries.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sign_in: Option<String>,
+        /// Whether its body can hold a second request, which the card says.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        holds_another: bool,
         state: AskState,
     },
     /// A change that waits for the person, or did. Its requests are many, or
@@ -561,6 +567,10 @@ impl Conversation {
                     .to_string(),
             ),
             (_, Reach::Outside) => Decision::Refuse(request.out_of_scope()),
+            (Mode::Never, _) if request.holds_another => {
+                Decision::Refuse(acts::HOLDS_ANOTHER.to_string())
+            }
+            _ if request.holds_another => Decision::Ask,
             (Mode::Scope, Reach::Inside) | (Mode::Any | Mode::Never, _) => Decision::Send,
             _ if matches!(request.method.as_str(), "GET" | "HEAD")
                 && request.hosts.iter().all(|host| self.no_ask.contains(host)) =>
@@ -861,6 +871,7 @@ impl Agents {
             url: request.url.clone(),
             host: request.hosts.join(", "),
             sign_in,
+            holds_another: request.holds_another,
             state: AskState::Waiting,
         };
         self.settle_or_ask(token, decide, card, request.hosts.clone())
@@ -969,7 +980,8 @@ impl Agents {
 
     /// Uses up the permission to send, just before the request goes out. The
     /// tab, Scope and the mode can have changed since it was given, so they
-    /// are looked at again as they are now. The error is for the agent.
+    /// are looked at again as they are now. Whose it is, and whether the person
+    /// let it through on a card. The error is for the agent.
     pub fn take_grant(
         &self,
         token: &str,
@@ -977,14 +989,13 @@ impl Agents {
         grant: Option<Uuid>,
         request: &Outgoing,
         scope: &(Vec<String>, Vec<String>),
-    ) -> Result<Kind, String> {
+    ) -> Result<(Kind, bool), String> {
         if self.session_of(token) != Some(session) {
             return Err(RUN_ENDED.to_string());
         }
         self.use_up(token, grant, |conversation| {
             conversation.decide(request, scope)
         })
-        .map(|(kind, _)| kind)
     }
 
     /// The same for a change. True when the person let it through on a card.
@@ -1439,7 +1450,7 @@ mod tests {
         assert!(agents
             .take_grant(&token, Uuid::new_v4(), Some(grant), &get, &unset)
             .is_err());
-        assert_eq!(take(Some(grant)), Ok(Kind::Codex));
+        assert_eq!(take(Some(grant)), Ok((Kind::Codex, true)));
         assert!(take(Some(grant)).is_err(), "a grant is good once");
         assert!(!agents.answer(session, card, Answer::Send));
     }
