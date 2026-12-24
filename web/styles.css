@@ -3618,13 +3618,12 @@ a.secondary-action {
 }
 
 /* Two classes: the menu element also carries .context-menu, which is declared
-   later in this file and would otherwise win on min-width and padding. A hint
+   later in this file and would otherwise win on min-width. A hint
    wraps inside max-width instead of stretching the menu to one long line. */
 .context-menu.browser-menu {
   width: max-content;
   min-width: 280px;
   max-width: 340px;
-  padding: 6px;
 }
 
 .browser-menu-row {
@@ -8125,44 +8124,16 @@ button.utility-button.replay-tab-add {
   box-shadow: inset 0 0 0 1px rgba(186, 230, 253, 0.9);
 }
 
+/* A menu that lies over the page, and what else opens from a button like one:
+   the models, the hosts that were not read. */
 .session-context-menu {
   position: fixed;
   z-index: 9999;
   min-width: 180px;
-  padding: 4px 0;
   border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   background: var(--panel-elevated);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-}
-
-.session-context-menu .context-menu-item {
-  display: block;
-  width: 100%;
-  padding: 8px 14px;
-  border: none;
-  background: transparent;
-  color: var(--text);
-  font-size: var(--font-xs);
-  text-align: left;
-  cursor: pointer;
-}
-
-.session-context-menu .context-menu-item:is(:hover, :focus-visible) {
-  background: color-mix(in srgb, var(--text) 7%, transparent);
-}
-
-/* The session list's own menu: what it is sorted by and what a row shows,
-   each under a label that lines up with the items, and a mark at the end of
-   what is in use. */
-.session-context-menu .context-menu-section {
-  padding: 6px 14px 0;
-}
-
-.session-context-menu .context-menu-item[aria-checked] {
-  display: flex;
-  justify-content: space-between;
-  gap: 24px;
+  box-shadow: var(--shadow);
 }
 
 .choice-menu {
@@ -8238,15 +8209,10 @@ button.utility-button.replay-tab-add {
   color: var(--danger);
 }
 
-.session-context-menu .context-menu-item.danger:hover {
+.session-context-menu .context-menu-item.danger:is(:hover, :focus-visible) {
   background: color-mix(in srgb, var(--danger) 10%, transparent);
 }
 
-/* The menu while it asks for a name. */
-.session-context-menu .context-menu-field {
-  width: calc(100% - 12px);
-  margin: 2px 6px;
-}
 
 .editor-panel {
   position: relative;
@@ -8796,10 +8762,6 @@ button.utility-button.replay-tab-add {
   margin-top: 8px;
 }
 
-.go-to-list .context-menu-label {
-  margin: 0;
-  padding: 4px 10px;
-}
 
 /* Its section's name comes into view with the first row. */
 .go-to-list .context-menu-item {
@@ -9786,7 +9748,7 @@ button.utility-button.replay-tab-add {
   z-index: 9999;
   min-width: 200px;
   max-width: 340px;
-  padding: 6px 0;
+  padding: 6px;
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-md);
   background: var(--panel-elevated);
@@ -9819,13 +9781,10 @@ button.utility-button.replay-tab-add {
 
 /* "⋯": a button that drops a menu below it. What is seldom needed waits here. */
 .more-menu { position: relative; }
-.more-menu .more-menu-list { position: absolute; top: calc(100% + 4px); right: 0; width: max-content; min-width: 210px; padding: 6px; }
+.more-menu .more-menu-list { position: absolute; top: calc(100% + 4px); right: 0; width: max-content; min-width: 210px; }
 /* Chromium lets an absolutely placed child out of a closed <details>. */
 .more-menu:not([open]) .more-menu-list { display: none; }
 
-.context-menu-section {
-  padding: 4px 10px;
-}
 
 .context-menu-divider {
   height: 1px;
@@ -9889,9 +9848,10 @@ button.utility-button.replay-tab-add {
   color: var(--point-text, var(--point));
 }
 
+/* What is no item stands in line with the words of the items. */
 .context-menu-label {
   display: block;
-  margin-bottom: 6px;
+  padding: 6px 10px 4px;
   color: var(--text-dim);
   font-size: var(--font-xs);
   font-weight: 500;
@@ -9900,6 +9860,7 @@ button.utility-button.replay-tab-add {
 .context-menu-colors {
   display: flex;
   gap: 6px;
+  margin: 2px 10px 6px;
 }
 
 .color-dot {
@@ -9944,7 +9905,7 @@ button.utility-button.replay-tab-add {
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  margin-top: 4px;
+  margin: 2px 10px 6px;
 }
 
 .context-menu-methods .method-btn {
@@ -10470,14 +10431,11 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-xs);
 }
 
-/* In line with the items above them. */
-#contextMenu :is(.context-menu-label, .context-menu-colors, .context-menu-notes) {
-  margin-inline: 10px;
-}
 
 /* Read-only recorded notes inside the row context menu. Capped so a long note
    scrolls instead of pushing the menu past the viewport. */
 .context-menu-notes {
+  margin: 2px 10px 6px;
   max-height: 180px;
   overflow-y: auto;
   color: var(--text-dim);

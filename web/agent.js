@@ -1161,9 +1161,10 @@
     const moreMenu = () => [{ rows: [
       ...(items.size ? [{ label: "New conversation", pick: () => tell("new") }] : []),
       ...(previous ? [{ label: "Previous conversation", pick: () => tell("previous") }] : []),
-    ] }, { rows: [{ label: "Add file", pick: () => $("agentAddFile").click() }] }, { rows: [{
-      label: "Keep steps open", on: app.keepsSteps(), check: true, pick: () => { app.keepSteps(!app.keepsSteps()); openSteps(); },
-    }] }].filter(({ rows }) => rows.length);
+    ] }, { rows: [
+      { label: "Add file", pick: () => $("agentAddFile").click() },
+      { label: "Keep steps open", on: app.keepsSteps(), check: true, pick: () => { app.keepSteps(!app.keepsSteps()); openSteps(); } },
+    ] }].filter(({ rows }) => rows.length);
     for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
       $(id).addEventListener("click", (event) => {
         // The document closes a menu on any click that reaches it.
