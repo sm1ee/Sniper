@@ -3,11 +3,19 @@
 HTTP history snapshots copy bodies into a private temporary file, then swap in
 the new body file and its in-memory offsets together.
 
+- With no change since the last save, the body file and its metadata cache stay
+  as they are. A purge still writes them again.
+- New and finished rows are added at the end of a copy of the body file, after a
+  blank line. The cache for it is written under a second name before the swap,
+  and a load takes the one whose length fits. Of two lines with one UUID and one
+  number, the last counts. The whole file is written anew when a row was
+  removed, annotated or renumbered, when anything else wrote the file, or when
+  less than three quarters of it is still in use.
 - A record changed since capture keeps its newer body. An annotation-only edit
   keeps its annotations and adopts the moved body.
 - Cancelling a save waiter neither stops a running writer nor frees its lock.
-- The optional metadata cache is durably removed before the swap, and
-  annotations are written into the body file.
+- Before a whole new file is swapped in, the optional metadata cache is durably
+  removed. Annotations are written into the body file.
 - A missing or unreadable source, or a source row that holds another record,
   aborts the snapshot: those mean stale offsets, and the bodies may still be in
   the file.

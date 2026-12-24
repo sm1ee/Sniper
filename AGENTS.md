@@ -173,8 +173,8 @@ several files under the session's storage directory:
 | `snapshot.json` | Session metadata |
 | `state.json` | Small, frequently-changing components. The workspace is in it only while `workspace.json` is missing or older (`write_state` in `src/session.rs`) |
 | `workspace.json` | UI workspace: replay tabs, layout. `snapshot.json` has a copy, as old as the last full save, for when this file is damaged |
-| `transactions.ndjson` | Captured transactions, one JSON object per line |
-| `transactions.meta.ndjson` | The same records without bodies — the load path |
+| `transactions.ndjson` | Captured transactions, one JSON object per line. After a blank line come those that later saves added; the last line with an ID and a number counts |
+| `transactions.meta.ndjson` | The same records without bodies — the load path. `transactions.meta.next.ndjson` is that of a file about to be put in place; a load takes the one that fits |
 | `transactions.journal`, `websockets.journal` | Append-only, compacted on size |
 | `agent.json` | What was said in the Agent panel (`src/agent/kept.rs`) |
 | `agent-pictures/` | The pictures the person put beside a message, a file for each (`src/agent/pictures.rs`). `agent.json` names them, and one it no longer names is deleted with its next save |
@@ -182,10 +182,12 @@ several files under the session's storage directory:
 
 A change to the small components (settings, rules, the event log) is saved
 with `AppState::persist_session_state_mutation_locked`, which writes
-`state.json` alone. The full save rewrites `transactions.ndjson` and is for
-journal compaction, session switches, shutdown and purging deleted traffic; on
-a large session it takes seconds, so a settings change must not go through it,
-nor anything a journal already holds, such as a WebSocket frame.
+`state.json` alone. The full save is for journal compaction, session switches,
+shutdown and purging deleted traffic. It leaves `transactions.ndjson` alone when
+nothing changed and adds new rows to its end (`prepare_transactions_save` in
+`src/session.rs`), but a change to a saved row rewrites the file, which takes
+seconds on a large session. A settings change must not go through it, nor
+anything a journal already holds, such as a WebSocket frame.
 
 The invariants:
 
@@ -195,6 +197,8 @@ The invariants:
    new locators and hand them to `TransactionStore::adopt_written_locators`.
    Skip this and opening a record silently shows another request's traffic —
    no error, no crash, wrong data.
+   A save keeps the lines of rows that have a locator, so an edit of such a row
+   must drop the locator or change `StoreInner::edits` (`src/store.rs`).
 2. **Every write is atomic**: temp file, fsync, rename (`write_json`,
    `TempJsonFile` in `src/session.rs`). Do not write in place.
 3. **Never fsync on the proxy runtime.** A large session takes seconds to

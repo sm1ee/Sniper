@@ -64,6 +64,9 @@ const TRANSACTIONS_FILE: &str = "transactions.ndjson";
 /// load can skip reading the bodies at all. About 1.5 KB per record against 12 KB
 /// in transactions.ndjson. Rebuilt from that file whenever it does not match.
 const TRANSACTIONS_META_FILE: &str = "transactions.meta.ndjson";
+/// The same for a transactions.ndjson that a save is about to put in place. It
+/// is written first, so that one of the two fits whenever Sniper ends.
+const TRANSACTIONS_NEXT_META_FILE: &str = "transactions.meta.next.ndjson";
 /// Batches state-only persists. Long enough to fold a burst of scanner findings
 /// into one write, short enough that a crash loses little.
 const STATE_PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);
@@ -2028,7 +2031,7 @@ impl SessionContext {
             )?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::Prepared);
-            if prepared.temp.is_some() {
+            if prepared.metadata.is_some() {
                 invalidate_transactions_meta(&storage_dir)?;
             }
             let locators = prepared.locators.clone();
@@ -2106,6 +2109,7 @@ fn unsaved_reason(error: &anyhow::Error) -> String {
 
 /// The note on a row whose response is still being read.
 pub(crate) const STREAMING_NOTE: &str = "Streaming response capture is still in progress.";
+const UNSAVED_RESPONSE_NOTE: &str = "The response was not saved before Sniper ended.";
 
 /// Nothing goes on reading a response that Sniper stopped in, and its row said
 /// for good that something did. It may have been read to its end: a full disk
@@ -2113,7 +2117,7 @@ pub(crate) const STREAMING_NOTE: &str = "Streaming response capture is still in 
 fn close_restored_open_responses(records: &mut [TransactionRecord]) {
     for note in records.iter_mut().flat_map(|record| &mut record.notes) {
         if note == STREAMING_NOTE {
-            *note = "The response was not saved before Sniper ended.".to_string();
+            *note = UNSAVED_RESPONSE_NOTE.to_string();
         }
     }
 }
@@ -3826,6 +3830,7 @@ fn remove_interrupted_saves(root_dir: &Path) {
                     | "sign-ins"
                     | "transactions"
                     | "transactions.meta"
+                    | "transactions.meta.next"
                     | ".transactions.journal.checkpoint"
             )
         });
@@ -4179,6 +4184,15 @@ fn transactions_meta_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join(TRANSACTIONS_META_FILE)
 }
 
+/// At most one of them fits the transactions file: a save makes that longer
+/// before it renames the second to the first, and removes both otherwise.
+fn transactions_meta_paths(storage_dir: &Path) -> [PathBuf; 2] {
+    [
+        transactions_meta_path(storage_dir),
+        storage_dir.join(TRANSACTIONS_NEXT_META_FILE),
+    ]
+}
+
 /// First line of the metadata file: what it was written against. A load compares
 /// this with the real transactions.ndjson and falls back to reading that file when
 /// they disagree, so a metadata file can never describe the wrong bodies.
@@ -4207,7 +4221,21 @@ fn write_transactions_meta(
     source_len: u64,
     entries: &[(TransactionRecord, BodyLocator)],
 ) -> Result<()> {
-    let path = transactions_meta_path(storage_dir);
+    write_transactions_meta_of(
+        &transactions_path(storage_dir),
+        source_len,
+        transactions_meta_path(storage_dir),
+        entries.iter().map(|(record, locator)| (record, *locator)),
+    )
+}
+
+/// Writes to `path` the metadata of the transactions file at `source`.
+fn write_transactions_meta_of<'a>(
+    source: &Path,
+    source_len: u64,
+    path: PathBuf,
+    entries: impl ExactSizeIterator<Item = (&'a TransactionRecord, BodyLocator)>,
+) -> Result<()> {
     let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     let mut tmp_guard = TempJsonFile::new(tmp_path.clone());
     {
@@ -4220,7 +4248,7 @@ fn write_transactions_meta(
                 &TransactionsMetaHeader {
                     source_len,
                     records: entries.len(),
-                    source_written: last_written(&transactions_path(storage_dir)),
+                    source_written: last_written(source),
                 },
             )?;
             writer.write_all(b"\n")?;
@@ -4256,44 +4284,50 @@ fn last_written(path: &Path) -> Option<u64> {
     since.as_nanos().try_into().ok()
 }
 
-fn read_transactions_meta_header(storage_dir: &Path) -> Option<TransactionsMetaHeader> {
-    let file = fs::File::open(transactions_meta_path(storage_dir)).ok()?;
+fn read_transactions_meta_header(path: &Path) -> Option<TransactionsMetaHeader> {
+    let file = fs::File::open(path).ok()?;
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
 }
 
-/// The length of the transactions file that the metadata file was written for.
-fn transactions_meta_source_len(storage_dir: &Path) -> Option<u64> {
-    read_transactions_meta_header(storage_dir).map(|header| header.source_len)
+/// Whether there is metadata for a transactions file of this length.
+fn has_transactions_meta_for(storage_dir: &Path, source_len: u64) -> bool {
+    transactions_meta_paths(storage_dir)
+        .iter()
+        .filter_map(|path| read_transactions_meta_header(path))
+        .any(|header| header.source_len == source_len)
 }
 
-/// Whether nobody wrote the transactions file since its metadata was written.
-/// The length alone does not show that a line was damaged or replaced.
-fn transactions_file_is_as_saved(storage_dir: &Path) -> bool {
+/// The length of the transactions file if nobody wrote it since its metadata was
+/// written. The length alone does not show that a line was damaged or replaced.
+fn unchanged_transactions_file_len(storage_dir: &Path) -> Option<u64> {
     let path = transactions_path(storage_dir);
-    let Some(header) = read_transactions_meta_header(storage_dir) else {
-        return false;
-    };
-    header.source_written.is_some()
-        && header.source_written == last_written(&path)
-        && fs::metadata(&path).is_ok_and(|file| file.len() == header.source_len)
+    let len = fs::metadata(&path).ok()?.len();
+    let written = last_written(&path)?;
+    transactions_meta_paths(storage_dir)
+        .iter()
+        .filter_map(|path| read_transactions_meta_header(path))
+        .any(|header| header.source_len == len && header.source_written == Some(written))
+        .then_some(len)
 }
 
 /// Reads the metadata file, or `None` when it is absent or does not describe the
 /// transactions file that is actually there.
 fn read_transactions_meta(storage_dir: &Path) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
     let source_len = fs::metadata(transactions_path(storage_dir)).ok()?.len();
-    read_transactions_meta_rows(storage_dir, Some(source_len))
+    transactions_meta_paths(storage_dir)
+        .iter()
+        .find_map(|path| read_transactions_meta_rows(path, Some(source_len)))
 }
 
 /// Without a `source_len` the rows are returned whatever became of the
 /// transactions file, and their offsets mean nothing.
 fn read_transactions_meta_rows(
-    storage_dir: &Path,
+    path: &Path,
     source_len: Option<u64>,
 ) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
-    let bytes = fs::read(transactions_meta_path(storage_dir)).ok()?;
+    let bytes = fs::read(path).ok()?;
     let (header, lines) = match bytes.iter().position(|byte| *byte == b'\n') {
         Some(end) => (&bytes[..end], &bytes[end + 1..]),
         None => (&bytes[..], &bytes[bytes.len()..]),
@@ -4303,7 +4337,7 @@ fn read_transactions_meta_rows(
         warn!(
             expected = header.source_len,
             actual = source_len,
-            "transaction metadata does not match the transactions file; rereading it"
+            "transaction metadata does not match the transactions file"
         );
         return None;
     }
@@ -4409,10 +4443,34 @@ fn parse_transaction_lines(bytes: &[u8], chunk_start: u64) -> TransactionLines {
 struct TransactionLines {
     records: Vec<(TransactionRecord, BodyLocator)>,
     skipped: usize,
+    /// A blank line stands before the rows that a save appended.
+    appended: bool,
+}
+
+impl TransactionLines {
+    /// Appended rows are not in their place, and one that was finished after an
+    /// earlier save is there twice, with one number: its last line counts. Rows
+    /// with one ID and different numbers are different rows.
+    fn in_order(mut self) -> Self {
+        if self.appended {
+            let last: HashMap<_, _> = (self.records.iter().enumerate())
+                .map(|(index, (record, _))| ((record.id, record.sequence), index))
+                .collect();
+            let mut index = 0;
+            self.records.retain(|(record, _)| {
+                index += 1;
+                last[&(record.id, record.sequence)] + 1 == index
+            });
+            self.records
+                .sort_by_key(|(record, _)| std::cmp::Reverse(record.sequence));
+        }
+        self
+    }
 }
 
 fn push_transaction_line(parsed: &mut TransactionLines, line: &[u8], offset: u64) {
     if trim_ascii_whitespace(line).is_empty() {
+        parsed.appended = true;
         return;
     }
     match serde_json::from_slice::<TransactionRecord>(line) {
@@ -4474,7 +4532,7 @@ fn read_transaction_lines(storage_dir: &Path) -> Result<Option<TransactionLines>
         .map(|count| count.get())
         .unwrap_or(1);
     if threads < 2 || bytes.len() < PARALLEL_TRANSACTION_PARSE_MIN_BYTES {
-        return Ok(Some(parse_transaction_lines(&bytes, 0)));
+        return Ok(Some(parse_transaction_lines(&bytes, 0).in_order()));
     }
     let chunks = split_on_line_boundaries(&bytes, threads);
     let mut chunk_start = 0u64;
@@ -4496,10 +4554,12 @@ fn read_transaction_lines(storage_dir: &Path) -> Result<Option<TransactionLines>
             .map(|handle| handle.join().unwrap_or_default())
             .collect()
     });
-    Ok(Some(TransactionLines {
+    let lines = TransactionLines {
         skipped: parsed.iter().map(|chunk| chunk.skipped).sum(),
+        appended: parsed.iter().any(|chunk| chunk.appended),
         records: parsed.into_iter().flat_map(|chunk| chunk.records).collect(),
-    }))
+    };
+    Ok(Some(lines.in_order()))
 }
 
 #[cfg(test)]
@@ -4515,18 +4575,32 @@ fn bodies_are_lost(record: &TransactionRecord) -> bool {
     record.notes.iter().any(|note| note == LOST_BODIES_NOTE)
 }
 
+fn response_is_open(record: &TransactionRecord) -> bool {
+    (record.notes.iter()).any(|note| note == STREAMING_NOTE || note == UNSAVED_RESPONSE_NOTE)
+}
+
 /// The rows the metadata file has and `read` does not: the transactions file
-/// lost them. Their bodies are gone with it, the rest is not.
+/// lost them. Their bodies are gone with it, the rest is not. For one that was
+/// finished after a save, `read` can still have the line of that save.
 fn rows_only_in_metadata(
     storage_dir: &Path,
     read: &[(TransactionRecord, BodyLocator)],
 ) -> Option<(Vec<TransactionRecord>, usize)> {
-    let known = read_transactions_meta_rows(storage_dir, None)?;
+    // The one of the longer file has the rows that were added last.
+    let known = transactions_meta_paths(storage_dir)
+        .iter()
+        .filter_map(|path| read_transactions_meta_rows(path, None))
+        .max_by_key(Vec::len)?;
     let of = known.len();
-    let mut seen: HashSet<Uuid> = read.iter().map(|(record, _)| record.id).collect();
+    let read: HashMap<_, _> = read.iter().map(|(record, _)| (record.id, record)).collect();
+    let mut seen = HashSet::new();
     let rows = known
         .into_iter()
-        .filter(|(record, _)| seen.insert(record.id))
+        .filter(|(record, _)| {
+            let line = read.get(&record.id);
+            line.is_none_or(|line| response_is_open(line) && !response_is_open(record))
+                && seen.insert(record.id)
+        })
         .map(|(mut record, _)| {
             record.notes.push(LOST_BODIES_NOTE.to_string());
             record
@@ -4547,7 +4621,8 @@ struct PreparedTransactionsFile {
     /// None where the file stays as it is.
     temp: Option<TempJsonFile>,
     locators: HashMap<Uuid, BodyLocator>,
-    metadata: Vec<(TransactionRecord, BodyLocator)>,
+    /// None where it is on disk already, under its second name if the file is new.
+    metadata: Option<Vec<(TransactionRecord, BodyLocator)>>,
     bytes: u64,
 }
 
@@ -4571,7 +4646,18 @@ impl PreparedTransactionsFile {
         // synced. Directory durability is deliberately outside the store lock.
         if let Some(storage_dir) = path.parent() {
             sync_directory(storage_dir, "transactions directory")?;
-            if let Err(error) = write_transactions_meta(storage_dir, self.bytes, &self.metadata) {
+            let [current, next] = transactions_meta_paths(storage_dir);
+            let written = match &self.metadata {
+                Some(metadata) => {
+                    // It can have rows that this file has not any more.
+                    let _ = fs::remove_file(next);
+                    write_transactions_meta(storage_dir, self.bytes, metadata)
+                }
+                None => crate::platform::rename(next, current)
+                    .map_err(Into::into)
+                    .and_then(|()| sync_directory(storage_dir, "transactions metadata directory")),
+            };
+            if let Err(error) = written {
                 warn!(
                     ?error,
                     "failed to write transaction metadata; it will be rebuilt"
@@ -4585,41 +4671,124 @@ impl PreparedTransactionsFile {
 /// Remove the old offset cache durably before replacing its body source. Length
 /// alone cannot distinguish two different snapshots of equal serialized size.
 fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
-    match fs::remove_file(transactions_meta_path(storage_dir)) {
-        Ok(()) => sync_directory(storage_dir, "transaction metadata invalidation directory"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    for path in transactions_meta_paths(storage_dir) {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(error).context("failed to invalidate previous transaction metadata")
+            }
             // A previous unlink may have succeeded while its directory sync
             // failed. A retry must establish durable absence before replacing.
-            sync_directory(storage_dir, "transaction metadata invalidation directory")
+            _ => {}
         }
-        Err(error) => Err(error).context("failed to invalidate previous transaction metadata"),
     }
+    sync_directory(storage_dir, "transaction metadata invalidation directory")
 }
 
-/// Leaves the file alone if `lines_are_rows` and no row is missing from it. A
-/// quit and a new session save everything, and most often there is nothing new.
+/// If `lines_are_rows`, the file lacks no more than the rows without a locator. It
+/// stays as it is if there are none, as for most quits and new sessions, and gets
+/// them at its end otherwise. A row that was finished since the last save leaves
+/// its earlier line behind: with too many of those the file is written anew.
 fn prepare_transactions_save(
     path: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
     lines_are_rows: bool,
 ) -> Result<PreparedTransactionsFile> {
-    let in_file: Option<HashMap<_, _>> = entries
-        .iter()
-        .map(|(record, locator)| locator.map(|locator| (record.id, locator)))
-        .collect();
-    match in_file {
-        Some(locators)
-            if lines_are_rows && path.parent().is_some_and(transactions_file_is_as_saved) =>
-        {
-            Ok(PreparedTransactionsFile {
-                temp: None,
-                locators,
-                metadata: Vec::new(),
-                bytes: 0,
-            })
+    let len = path.parent().and_then(unchanged_transactions_file_len);
+    if let Some(len) = len.filter(|_| lines_are_rows) {
+        let located = || {
+            entries
+                .iter()
+                .filter_map(|(row, at)| Some((row.id, (*at)?)))
+        };
+        let in_use: u64 = located().map(|(_, at)| u64::from(at.len) + 1).sum();
+        if in_use * 4 >= len * 3 {
+            let locators: HashMap<_, _> = located().collect();
+            if locators.len() == entries.len() {
+                return Ok(PreparedTransactionsFile {
+                    temp: None,
+                    locators,
+                    metadata: None,
+                    bytes: len,
+                });
+            }
+            match append_transactions(path, entries, len, locators) {
+                Ok(prepared) => return Ok(prepared),
+                Err(error) => warn!(
+                    ?error,
+                    "failed to append to the transactions file; writing it anew"
+                ),
+            }
         }
-        _ => prepare_transactions_file_streaming(path, entries),
     }
+    prepare_transactions_file_streaming(path, entries)
+}
+
+/// Adds the rows without a locator to a copy of the file, and writes the metadata
+/// for it under its second name.
+fn append_transactions(
+    path: &Path,
+    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    len: u64,
+    mut locators: HashMap<Uuid, BodyLocator>,
+) -> Result<PreparedTransactionsFile> {
+    #[cfg(test)]
+    refuse_on_a_full_disk(path)?;
+    let storage_dir = path
+        .parent()
+        .context("the transactions file has no directory")?;
+    let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    let temp = TempJsonFile::new(tmp_path.clone());
+    // On APFS and some others the copy shares its blocks with the file.
+    fs::copy(path, &tmp_path).context("failed to copy the transactions file")?;
+    let mut file = open_private_append_file(&tmp_path)?;
+    let mut bytes = len + 1;
+    {
+        let mut writer = BufWriter::new(&mut file);
+        writer.write_all(b"\n")?;
+        for (record, _) in entries.iter().filter(|(_, locator)| locator.is_none()) {
+            let mut line =
+                serde_json::to_vec(record).context("failed to serialize transaction record")?;
+            let locator = BodyLocator {
+                offset: bytes,
+                len: u32::try_from(line.len()).context("transaction line exceeds locator size")?,
+            };
+            line.push(b'\n');
+            writer.write_all(&line)?;
+            bytes += line.len() as u64;
+            locators.insert(record.id, locator);
+        }
+        writer.flush()?;
+    }
+    file.sync_all()?;
+    let copied = file.metadata()?.len();
+    // Its time of writing, which goes in the metadata, may change until then.
+    drop(file);
+    if copied != bytes {
+        bail!("the copy of the transactions file has another length");
+    }
+    write_transactions_meta_of(
+        &tmp_path,
+        bytes,
+        storage_dir.join(TRANSACTIONS_NEXT_META_FILE),
+        entries
+            .iter()
+            .map(|(record, _)| (record, locators[&record.id])),
+    )?;
+    Ok(PreparedTransactionsFile {
+        temp: Some(temp),
+        locators,
+        metadata: None,
+        bytes,
+    })
+}
+
+#[cfg(test)]
+fn refuse_on_a_full_disk(path: &Path) -> io::Result<()> {
+    let full_disks = crate::store::FULL_DISKS.lock().unwrap();
+    if full_disks.iter().any(|full| full == path) {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    Ok(())
 }
 
 fn prepare_transactions_file_streaming(
@@ -4643,14 +4812,7 @@ fn prepare_transactions_file_streaming(
     };
     let mut reader_pos: Option<u64> = Some(0);
     #[cfg(test)]
-    if crate::store::FULL_DISKS
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|full| full == path)
-    {
-        return Err(io::Error::from(io::ErrorKind::StorageFull).into());
-    }
+    refuse_on_a_full_disk(path)?;
     let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     let temp = TempJsonFile::new(tmp_path.clone());
     let mut locators = HashMap::with_capacity(entries.len());
@@ -4772,7 +4934,7 @@ fn prepare_transactions_file_streaming(
     Ok(PreparedTransactionsFile {
         temp: Some(temp),
         locators,
-        metadata,
+        metadata: Some(metadata),
         bytes: offset,
     })
 }
@@ -4792,12 +4954,12 @@ fn write_transactions_file_streaming(
     // Until the new file is in place, the old metadata may be all that is left
     // of a row that the old file lost. It goes first only where its length would
     // let it pass for the new file's.
-    if transactions_meta_source_len(storage_dir) == Some(prepared.bytes) {
+    if prepared.metadata.is_some() && has_transactions_meta_for(storage_dir, prepared.bytes) {
         invalidate_transactions_meta(storage_dir)?;
     }
     prepared.rename_into_place(path)?;
     prepared.finalize(path)?;
-    if transactions_meta_source_len(storage_dir) != Some(prepared.bytes) {
+    if !has_transactions_meta_for(storage_dir, prepared.bytes) {
         invalidate_transactions_meta(storage_dir)?;
     }
     Ok(prepared.locators)
@@ -5099,7 +5261,8 @@ fn load_session_snapshot_with_mode(
             };
             if lost > 0 {
                 damaged_history = Some(DamagedHistory { lost, of, listed });
-                lines.get_or_insert_with(Default::default);
+                let lines = lines.get_or_insert_with(Default::default);
+                (lines.records).retain(|(record, _)| !lost_ids.contains(&record.id));
             }
             lines.map(|lines| lines.records)
         }
@@ -9570,6 +9733,7 @@ mod tests {
                 "sign-ins",
                 "transactions",
                 "transactions.meta",
+                "transactions.meta.next",
                 ".transactions.journal.checkpoint",
             ] {
                 left.push(dir.join(format!("{name}.tmp-{id}")));
@@ -13371,6 +13535,215 @@ mod tests {
             assert_opens_with(&registry, id, &rows, change).await;
             let _ = std::fs::remove_dir_all(data_dir);
         }
+    }
+
+    /// Six saved rows and one more whose response was open at that save, and what
+    /// came after: it was finished, and two more rows were captured.
+    async fn rows_since_a_save() -> (
+        std::path::PathBuf,
+        SessionRegistry,
+        std::sync::Arc<super::SessionContext>,
+    ) {
+        let (data_dir, registry, session, _) = six_saved_rows().await;
+        let mut open = deletion_test_record(7);
+        let (id, response) = (open.id, open.response.take());
+        open.notes = vec![super::STREAMING_NOTE.into()];
+        session.store.insert(open).await;
+        session.persist().await.unwrap();
+        session.store.insert(deletion_test_record(8)).await;
+        let finish = session.store.update_record(id, |row| {
+            row.response = response;
+            row.duration_ms = 42;
+            row.notes.clear();
+        });
+        finish.await.unwrap();
+        session.store.insert(deletion_test_record(9)).await;
+        (data_dir, registry, session)
+    }
+
+    // 100 new requests in a session of 540 MB wrote 540 MB.
+    #[tokio::test]
+    async fn a_save_and_a_load_add_new_rows_at_the_end_of_the_history_file() {
+        for by_a_load in [false, true] {
+            let (data_dir, registry, session) = rows_since_a_save().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let rows = whole_rows(&session).await;
+            assert_eq!(rows.len(), 9);
+            let saved = history_files(&dir)[0].1.clone();
+            let session = if by_a_load {
+                session.store.settle_journal().await.unwrap();
+                drop(session);
+                registry.load_context(id).unwrap()
+            } else {
+                session.persist().await.unwrap();
+                session
+            };
+            let file = history_files(&dir)[0].1.clone();
+            assert!(file.starts_with(&saved), "by a load: {by_a_load}");
+            let added = file[saved.len()..].split(|byte| *byte == b'\n');
+            assert_eq!(added.filter(|line| !line.is_empty()).count(), 3);
+            assert_eq!(whole_rows(&session).await, rows);
+
+            // That leaves nothing to do for the next one.
+            let written = history_files(&dir);
+            session.persist().await.unwrap();
+            assert!(history_files(&dir) == written);
+            drop(session);
+            assert_opens_with(&registry, id, &rows, "added").await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The metadata was removed before the file was replaced and written after it.
+    // A file with a row twice and no metadata kept Sniper from starting.
+    #[tokio::test]
+    async fn a_crash_while_a_save_or_a_load_adds_rows_loses_none() {
+        for by_a_load in [false, true] {
+            let (data_dir, registry, session) = rows_since_a_save().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let rows = whole_rows(&session).await;
+            session.store.settle_journal().await.unwrap();
+            let copies_dir = data_dir.join("crashes");
+            let watched = (dir.clone(), copies_dir.clone());
+            let watch = || crate::platform::CRASHES_DURING.lock().unwrap();
+            if by_a_load {
+                drop(session);
+                watch().push(watched.clone());
+                drop(registry.load_context(id).unwrap());
+            } else {
+                watch().push(watched.clone());
+                session.persist().await.unwrap();
+            }
+            watch().retain(|other| *other != watched);
+
+            let mut crashes: Vec<_> = std::fs::read_dir(&copies_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            crashes.sort();
+            let step = |file: &str| {
+                crashes
+                    .iter()
+                    .position(|name| name.ends_with(file))
+                    .unwrap()
+            };
+            assert!(step("-transactions.meta.next.ndjson") < step("-transactions.ndjson"));
+            assert!(step("-transactions.ndjson") < step("-transactions.meta.ndjson"));
+            for at in &crashes {
+                for without_metadata in [false, true] {
+                    std::fs::remove_dir_all(&dir).unwrap();
+                    std::fs::create_dir(&dir).unwrap();
+                    for file in std::fs::read_dir(copies_dir.join(at)).unwrap() {
+                        let file = file.unwrap();
+                        std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+                    }
+                    if without_metadata {
+                        for path in super::transactions_meta_paths(&dir) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    } else {
+                        assert!(super::read_transactions_meta(&dir).is_some(), "{at}");
+                    }
+                    for _ in 0..2 {
+                        let opened = registry.load_context(id).unwrap();
+                        assert_eq!(whole_rows(&opened).await, rows, "a crash before {at}");
+                        assert!(opened.event_log.list(None).await.is_empty(), "{at}");
+                    }
+                    assert_opens_with(&registry, id, &rows, at).await;
+                }
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // Lines that no row uses any more would stay for good.
+    #[tokio::test]
+    async fn a_save_writes_the_history_file_anew_when_it_cannot_add_to_it() {
+        for reason in ["old lines", "no room for the metadata"] {
+            let (data_dir, registry, session) = rows_since_a_save().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let mut rows = whole_rows(&session).await;
+            let next = dir.join(super::TRANSACTIONS_NEXT_META_FILE);
+            let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+            match reason {
+                "old lines" => {
+                    for row in session.store.snapshot(None).await.iter().take(4) {
+                        let finish = session.store.update_record(row.id, |row| {
+                            row.duration_ms = 7;
+                        });
+                        finish.await.unwrap();
+                    }
+                    rows = whole_rows(&session).await;
+                }
+                "no room for the metadata" => full_disks().push(next.clone()),
+                _ => unreachable!(),
+            }
+            session.persist().await.unwrap();
+            full_disks().retain(|full| *full != next);
+            let file = history_files(&dir)[0].1.clone();
+            let lines = file.split(|byte| *byte == b'\n').count() - 1;
+            assert_eq!(lines, rows.len(), "{reason}");
+            assert_eq!(whole_rows(&session).await, rows, "{reason}");
+            drop(session);
+            assert_opens_with(&registry, id, &rows, reason).await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The line of the save before is no sign that the row is whole.
+    #[tokio::test]
+    async fn a_finished_row_that_the_history_file_lost_is_not_shown_as_open() {
+        let (data_dir, registry, session) = rows_since_a_save().await;
+        let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+        session.persist().await.unwrap();
+        let row = session.store.snapshot(None).await[2].clone();
+        drop(session);
+        let path = super::transactions_path(&dir);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 20]).unwrap();
+        for _ in 0..2 {
+            let opened = registry.load_context(id).unwrap();
+            assert_eq!(opened.store.len().await, 9);
+            let read = opened.store.get(row.id).await.unwrap();
+            assert_eq!((read.path.as_str(), read.duration_ms), ("/7", 42));
+            assert!(super::bodies_are_lost(&read), "{:?}", read.notes);
+            let events = opened.event_log.list(None).await;
+            assert_eq!(events.len(), 1);
+            assert!(events[0].message.starts_with("1 of 9 requests"));
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // One ID with two numbers is two rows, however the lines came to be there.
+    #[test]
+    fn of_an_added_line_the_last_with_its_number_counts() {
+        let dir = std::env::temp_dir().join(format!("sniper-added-lines-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rows: Vec<_> = [3, 2, 1, 2, 4].map(deletion_test_record).into();
+        rows[2].id = rows[0].id;
+        rows[3].id = rows[1].id;
+        rows[3].duration_ms = 9;
+        let mut lines: Vec<String> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if index == 3 {
+                lines.push(String::new());
+            }
+            lines.push(serde_json::to_string(row).unwrap());
+        }
+        let path = super::transactions_path(&dir);
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let read = super::read_transaction_lines(&dir).unwrap().unwrap();
+        let read: Vec<_> = (read.records.iter())
+            .map(|(row, at)| {
+                let line = super::read_transaction_at(&dir, *at).unwrap();
+                assert_eq!((line.id, line.sequence), (row.id, row.sequence));
+                (row.id, row.sequence, line.duration_ms)
+            })
+            .collect();
+        let expected = [&rows[4], &rows[0], &rows[3], &rows[2]]
+            .map(|row| (row.id, row.sequence, row.duration_ms));
+        assert_eq!(read, expected);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // A load can find that the file does not hold the rows as it lists them.
