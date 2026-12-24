@@ -1791,7 +1791,7 @@ async fn a_websocket_that_does_not_open_says_why() {
         (
             "HTTP/1.1 403 Origin not allowed\r\nContent-Length: 0\r\n\r\n",
             "Upstream WebSocket handshake returned HTTP 403 Origin not allowed",
-            "the server answered 403 Forbidden",
+            "",
         ),
         (
             "SSH-2.0-example\r\n",
@@ -1805,14 +1805,18 @@ async fn a_websocket_that_does_not_open_says_why() {
             upgrade_answered_with("websocket-why", |_| answer, true).await;
         read_head(&mut client).await;
         let (notes, line) = why_no_websocket(&state).await;
+        handle.abort();
         assert_eq!(notes, noted);
+        if logged.is_empty() {
+            assert_eq!(line, "");
+            continue;
+        }
         // Where it went, and nothing of its query.
         let place = line
             .strip_prefix(logged)
             .unwrap_or_else(|| panic!("{line}"));
         assert!(place.starts_with(", for ws://127.0.0.1:"), "{line}");
         assert!(place.ends_with("/live?…"), "{line}");
-        handle.abort();
     }
 
     // Nobody listens there.

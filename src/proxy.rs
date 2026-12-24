@@ -6379,8 +6379,6 @@ async fn forward_websocket_request(
     {
         Ok(response) => response,
         Err(error) => {
-            let url = websocket_url(&forwarded_request).unwrap_or_default();
-            error.log(&session, "proxy", &url, Some(ws_meta.id)).await;
             let UpstreamWebSocketConnectError::Http {
                 status,
                 line,
@@ -6389,6 +6387,10 @@ async fn forward_websocket_request(
                 cut,
             } = error
             else {
+                // Of a status that the server gave the row says enough, as in
+                // HTTP: a page tries again every second.
+                let url = websocket_url(&forwarded_request).unwrap_or_default();
+                error.log(&session, "proxy", &url, Some(ws_meta.id)).await;
                 let message = format!("WebSocket connect failed: {}", error.why(true));
                 let notes = merge_notes(request_notes, vec![message.clone()]);
                 return ws_meta
