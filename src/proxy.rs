@@ -5,7 +5,7 @@ use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, LazyLock, Mutex,
     },
     time::{Duration, Instant},
@@ -12007,57 +12007,80 @@ async fn relay_websocket_session(
 
     let (mut client_sink, mut client_stream) = client_ws.split();
     let (mut upstream_sink, mut upstream_stream) = upstream_ws.split();
-    // Each way on its own: a send can wait for the other side to be read.
-    let close_note = tokio::select! {
-        ended = relay_websocket_frames(
+    let not_passed_on = AtomicUsize::new(0);
+    let mut server_closed = true;
+    let (by_client, end) = {
+        // Each way on its own: a send can wait for the other side to be read.
+        let mut from_client = std::pin::pin!(relay_websocket_frames(
             &mut client_stream,
             &mut upstream_sink,
             WebSocketFrameDirection::ClientToServer,
             recorder.as_ref(),
-        ) => {
-            match ended.context("failed to relay client websocket frame upstream")? {
-                Some(end) => {
-                    if end == NOT_UTF8 {
-                        refuse_bad_text(&mut client_sink, &mut upstream_sink).await;
-                    }
-                    format!("Client websocket stream {end}")
-                }
-                None => {
-                    if let Err(error) = client_sink.close().await {
-                        warn!(?error, "failed to flush client websocket close reply");
-                    }
-                    if let Err(error) = upstream_sink.close().await {
-                        warn!(?error, "failed to flush upstream websocket close");
-                    }
-                    "Client initiated websocket close.".to_string()
-                }
-            }
-        }
-        ended = relay_websocket_frames(
+            &not_passed_on,
+        ));
+        let mut from_server = std::pin::pin!(relay_websocket_frames(
             &mut upstream_stream,
             &mut client_sink,
             WebSocketFrameDirection::ServerToClient,
             recorder.as_ref(),
-        ) => {
-            match ended.context("failed to relay upstream websocket frame to client")? {
-                Some(end) => {
-                    if end == NOT_UTF8 {
-                        refuse_bad_text(&mut upstream_sink, &mut client_sink).await;
-                    }
-                    format!("Upstream websocket stream {end}")
+            &not_passed_on,
+        ));
+        tokio::select! {
+            ended = &mut from_client => {
+                let end = ended.context("failed to relay client websocket frame upstream")?;
+                if end.is_none() {
+                    // The server may send more before its own close, or send none.
+                    let rest = tokio::time::timeout(Duration::from_secs(2), from_server);
+                    server_closed = rest.await.is_ok();
                 }
-                None => {
-                    if let Err(error) = upstream_sink.close().await {
-                        warn!(?error, "failed to flush upstream websocket close reply");
-                    }
-                    if let Err(error) = client_sink.close().await {
-                        warn!(?error, "failed to flush client websocket close");
-                    }
-                    "Upstream websocket closed the connection.".to_string()
-                }
+                (true, end)
+            }
+            ended = &mut from_server => {
+                (false, ended.context("failed to relay upstream websocket frame to client")?)
             }
         }
     };
+    let mut close_note = match (by_client, end) {
+        (true, Some(end)) => {
+            if end == NOT_UTF8 {
+                refuse_bad_text(&mut client_sink, &mut upstream_sink).await;
+            }
+            format!("Client websocket stream {end}")
+        }
+        (true, None) => {
+            if let Err(error) = client_sink.close().await {
+                warn!(?error, "failed to flush client websocket close reply");
+            }
+            if let Err(error) = upstream_sink.close().await {
+                warn!(?error, "failed to flush upstream websocket close");
+            }
+            "Client initiated websocket close.".to_string()
+        }
+        (false, Some(end)) => {
+            if end == NOT_UTF8 {
+                refuse_bad_text(&mut upstream_sink, &mut client_sink).await;
+            }
+            format!("Upstream websocket stream {end}")
+        }
+        (false, None) => {
+            if let Err(error) = upstream_sink.close().await {
+                warn!(?error, "failed to flush upstream websocket close reply");
+            }
+            if let Err(error) = client_sink.close().await {
+                warn!(?error, "failed to flush client websocket close");
+            }
+            "Upstream websocket closed the connection.".to_string()
+        }
+    };
+    let not_passed_on = not_passed_on.into_inner();
+    if not_passed_on > 0 {
+        close_note.push_str(&format!(
+            " {not_passed_on} of the frames came after a close and were not passed on."
+        ));
+    }
+    if !server_closed {
+        close_note.push_str(" The server sent no close within 2 seconds.");
+    }
 
     Ok(close_note)
 }
@@ -12101,6 +12124,7 @@ async fn relay_websocket_frames(
     to: &mut (impl Sink<WebSocketMessage, Error = TungsteniteError> + Unpin),
     direction: WebSocketFrameDirection,
     recorder: Option<&WebSocketRecorder>,
+    not_passed_on: &AtomicUsize,
 ) -> std::result::Result<Option<String>, TungsteniteError> {
     while let Some(message) = from.next().await {
         let message = match message {
@@ -12128,16 +12152,15 @@ async fn relay_websocket_frames(
         }
         let should_close = message.is_close();
         match to.send(message).await {
-            // That side is closing. The other way has read its close, and ends
-            // the relay once it has passed that on. Two closes that cross end
-            // it here: neither can be passed on.
+            // That side is closing, and the library sends it nothing more. What
+            // still comes is for the history, up to this side's own close.
             Err(
                 TungsteniteError::ConnectionClosed
                 | TungsteniteError::AlreadyClosed
                 | TungsteniteError::Protocol(ProtocolError::SendAfterClosing),
             ) => {
                 if !should_close {
-                    std::future::pending::<()>().await;
+                    not_passed_on.fetch_add(1, Ordering::Relaxed);
                 }
             }
             sent => sent?,

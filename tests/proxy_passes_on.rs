@@ -511,8 +511,8 @@ async fn read_frame(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
     Some((first, payload))
 }
 
-/// The row of the only WebSocket ends, and says why.
-async fn ends_for_its_bad_text(proxy: &Proxy) {
+/// The row of the only WebSocket, once it has ended.
+async fn ended_websocket(proxy: &Proxy) -> WebSocketSessionRecord {
     let session = proxy.state.session().await;
     let mut row: Option<WebSocketSessionRecord> = None;
     for _ in 0..1_500 {
@@ -525,7 +525,12 @@ async fn ends_for_its_bad_text(proxy: &Proxy) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let notes = row.unwrap().notes;
+    row.unwrap()
+}
+
+/// The row of the only WebSocket ends, and says why.
+async fn ends_for_its_bad_text(proxy: &Proxy) {
+    let notes = ended_websocket(proxy).await.notes;
     let told = notes.iter().any(|note| {
         note == "Client websocket stream had text that is not UTF-8. It was not passed on, and Sniper ended the connection."
     });
@@ -569,6 +574,58 @@ async fn a_websocket_text_that_is_not_utf_8_ends_the_socket_with_its_reason() {
     assert_eq!(closed, Some(0x88), "the site is told too");
 
     ends_for_its_bad_text(&proxy).await;
+}
+
+// The relay ended with the client's close. What the server said after it was in
+// no history, its own close neither, and nothing told so.
+#[tokio::test]
+async fn what_a_server_sends_after_the_clients_close_is_in_the_history() {
+    // After `one` and two bytes the first server closes, and the other does not.
+    let late = [0x81, 3, b'o', b'n', b'e', 0x82, 2, 1, 2];
+    let cases = [
+        (&[0x88, 2, 0x0f, 0xa1][..], " 2 of the frames came after a close and were not passed on."),
+        (&[], " 2 of the frames came after a close and were not passed on. The server sent no close within 2 seconds."),
+    ];
+    for (close, rest) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let head = read_head(&mut socket).await;
+            let key = header(&head, "sec-websocket-key").unwrap();
+            let accept =
+                tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+            let answer = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            while read_frame(&mut socket).await.unwrap().0 != 0x88 {}
+            socket.write_all(&[&late, close].concat()).await.unwrap();
+            // Open until Sniper ends it.
+            while read_frame(&mut socket).await.is_some() {}
+        });
+        let proxy = Proxy::start("late-websocket-frames").await;
+        let mut client = TcpStream::connect(proxy.address).await.unwrap();
+        let request = format!("GET http://{site}/chat HTTP/1.1\r\nHost: {site}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+        client.write_all(request.as_bytes()).await.unwrap();
+        assert!(read_head(&mut client).await.contains(" 101 "));
+        // Masked with zeros: `ok`, then a close with 4000.
+        let sent = [
+            &[0x81, 0x82, 0, 0, 0, 0, b'o', b'k'][..],
+            &[0x88, 0x82, 0, 0, 0, 0, 0x0f, 0xa0],
+        ];
+        client.write_all(&sent.concat()).await.unwrap();
+        let answered = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut client)).await;
+        let (kind, reason) = answered.unwrap().expect("a close frame");
+        assert_eq!((kind, reason), (0x88, vec![0x0f, 0xa0]));
+
+        let row = ended_websocket(&proxy).await;
+        let frames = row.frames.iter();
+        let frames: Vec<_> = frames.map(|frame| &*frame.body_preview).collect();
+        let mut all = vec!["ok", "4000 ", "one", "AQI=", "4001 "];
+        all.truncate(if close.is_empty() { 4 } else { 5 });
+        assert_eq!(frames, all);
+        let note = format!("Client initiated websocket close.{rest}");
+        assert!(row.notes.contains(&note), "{:?}", row.notes);
+    }
 }
 
 // The close waited for a client that reads nothing, and the site was not told.
