@@ -107,6 +107,16 @@ impl Drop for Fixture {
     }
 }
 
+async fn until(is_so: impl Fn() -> bool) {
+    let waits = async {
+        while !is_so() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(10), waits);
+    waited.await.expect("what is waited for comes")
+}
+
 fn config(dir: &std::path::Path) -> AppConfig {
     AppConfig {
         data_dir: dir.to_path_buf(),
@@ -668,4 +678,24 @@ async fn nothing_goes_outside_scope_when_that_is_blocked() {
         (fixture.seen().len(), fixture.says(id).await),
         (0, "Not checked".into())
     );
+}
+
+// A write that holds the session can be in between: the run is asked for again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_that_was_stopped_before_the_check_sends_nothing() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let id = fixture.add_the_bug(&token).await;
+    let lock = fixture.state.session_operation_lock(fixture.session).await;
+    let held = lock.lock().await;
+    let before = Arc::strong_count(&lock);
+    let (told, ()) = tokio::join!(fixture.retest(Some(&token), id, ""), async {
+        // The guard has let the call through once it waits for the session.
+        until(|| Arc::strong_count(&lock) > before).await;
+        fixture.state.agents.stop(fixture.session);
+        drop(held);
+    });
+    assert_eq!(told.unwrap_err(), "This agent run has ended.");
+    assert_eq!(fixture.seen().len(), 0);
 }

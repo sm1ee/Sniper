@@ -419,8 +419,16 @@ async fn retested(
     let refuse = |why: String| (StatusCode::CONFLICT, why).into_response();
     let session = resolve_session_for_optional_id(state, query.session_id).await?;
     let _session_owner = begin_session_proxy_operation(state, &session, None, None).await?;
-    let token = agent_token(headers);
-    let agent = token.and_then(|token| Some((token, state.agents.run_of(token)?.1.name())));
+    // It can have ended while the session was waited for. Without its run a call
+    // of the agent would count as one of the person.
+    let agent = match agent_token(headers) {
+        Some(token) => {
+            let run = state.agents.run_of(token);
+            let (_, kind) = run.ok_or_else(|| refuse("This agent run has ended.".into()))?;
+            Some((token, kind.name()))
+        }
+        None => None,
+    };
     let plan = Plan::of(state, &session, id).await.map_err(refuse)?;
     let confirmed = agent.is_none() && query.once;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
