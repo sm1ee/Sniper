@@ -136,8 +136,9 @@ as whom. So check a finding by hand that says an old session still
 works, once you have updated its sign-in.
 
 An answer that is about the server and not about the finding changes nothing: the
-server is busy or down, or the control no longer answers with the status it had when
-it was captured. **Retest** says so, and the finding keeps its last result.
+server is busy or down, or the attack no longer shows the bug and the control has
+another status than when it was captured. **Retest** says so, and the finding keeps
+its last result.
 
 Only a request whose method changes nothing, such as GET, is sent like this. The
 agent cannot send any other again. **Retest** can, once, without the control, after
