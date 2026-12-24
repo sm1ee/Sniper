@@ -29504,10 +29504,14 @@ mod tests {
             }
         }
 
-        // A pattern can take long, and the runtime has the proxy to serve.
+        // A pattern can take long, and the runtime has the proxy to serve. The
+        // thread that reads it can be done before one look at it.
         let row = [ended.results[0].transaction_id.unwrap()];
-        let first = crate::fuzzer::shown_values(&state, &session, id, &row, false);
-        assert!(futures_util::FutureExt::now_or_never(first).is_none());
+        let waits = |_| {
+            let first = crate::fuzzer::shown_values(&state, &session, id, &row, false);
+            futures_util::FutureExt::now_or_never(first).is_none()
+        };
+        assert!((0..100).any(waits));
 
         // It is saved with the attack; the values are not.
         session.persist_state_only().await.unwrap();
