@@ -37,7 +37,7 @@ function fixture() {
   for(const name of ['shownFuzzerPayloadList', 'fuzzerPayloadListText', 'fuzzerPayloadsTextWith', 'renderFuzzerPayloadLists', 'fuzzerPayloadsOf', 'renderFuzzer','renderFuzzerPayloadsEditor','renderFuzzerSetup','renderFuzzerPayloadImportStatus',
     'escapeHtml','fuzzerRequestTextForAction','parseFuzzerRequestTemplate','fuzzerSetupNode','fuzzerSetupPreflight','fuzzerRunControls','fuzzerPayloadCount',
     'splitFuzzerPayloadLines','fuzzerTransportState','renderFuzzerTransport','setFuzzerTransport',
-    'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'updateFuzzerPayloadsText','markFuzzerDraftChanged','scheduleFuzzerSetupRender',
+    'updateFuzzerRequestText', 'fuzzerPayloadsThatFit', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'updateFuzzerPayloadsText','markFuzzerDraftChanged','scheduleFuzzerSetupRender',
     'decodedBase64Length','httpRequestAuthoritiesEquivalent','normalizeHttpRequestAuthority','normalizeFuzzerTargetOverride','normalizeFuzzerTargetAuthority','fuzzerRequestAuthorityFromText',
     'fuzzerAuthorityFromSavedValue','jsonArray','displayHost','defaultSummaryPortForScheme','extractHostPort','activeFuzzerTargetForRequest','fuzzerTargetAuthorityFromRequestText',
     'fuzzerTargetAuthorityFromEditableRequest','initFuzzerSetupControls','fuzzerSetupError',

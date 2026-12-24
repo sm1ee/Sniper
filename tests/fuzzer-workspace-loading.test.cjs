@@ -53,7 +53,7 @@ function fixture() {
   });
   f.context.SniperFuzzerWorkflow = require('../web/fuzzer-workflow.js');
   for (const name of ['shownFuzzerPayloadList', 'fuzzerPayloadListText', 'fuzzerPayloadsTextWith', 'renderFuzzer', 'renderFuzzerPayloadsEditor', 'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget',
-    'updateFuzzerPayloadsText', 'markFuzzerDraftChanged', 'loadWorkspaceState',
+    'updateFuzzerPayloadsText', 'fuzzerPayloadsThatFit', 'fuzzerPayloadCount', 'markFuzzerDraftChanged', 'loadWorkspaceState',
     'applyWorkspaceState', 'reloadSessionWorkspace', 'resetSessionScopedUiState', 'fuzzerBodyIsBinary', 'fuzzerShownText', 'fuzzerStoredText', 'fuzzerDraftShowsBytes']) {
     vm.runInContext(source(name), f.context);
   }

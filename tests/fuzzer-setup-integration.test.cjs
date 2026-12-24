@@ -385,6 +385,38 @@ test('Pitchfork is offered with two positions, and the editor then has a list fo
   const { payloads, payload_lists, attack_type } = f.requests[0].body;
   assert.deepEqual([payloads, payload_lists, attack_type], [[], [['ann', 'ben', 'zoe'], ['pw1', 'pw2']], 'battering_ram']);
 });
+test("lists that only Pitchfork shows leave room for the one that another attack sends", async () => {
+  const lines = count => Array.from({ length: count }, (_, at) => `p${at}`);
+  const chosen = value => ({ target: { value } });
+  for (const [first, second, act] of [
+    [1, 1500, f => f.c.applyFuzzerPayloadList(lines(5000), 'replace')],
+    [4000, 1500, () => {}],
+  ]) {
+    const f = fixture(), nodes = setupNodes(f), listeners = {};
+    nodes.fuzzerAttackType = { options: [], addEventListener(type, listener) { listeners[type] = listener; } };
+    f.c.renderFuzzerPayloadsEditor = () => { f.els.fuzzerPayloadsEditor.value = f.c.fuzzerPayloadListText(); };
+    f.c.initFuzzerSetupControls();
+    f.state.fuzzerRequestText = raw.replace('one', '§one§');
+    f.state.fuzzerAttackType = 'pitchfork';
+    f.state.fuzzerPayloadsText = workflow.withPayloadList(lines(first).join('\n'), 1, lines(second).join('\n'));
+    listeners.change(chosen('sniper'));
+    act(f);
+    f.c.renderFuzzerPayloadsEditor(); f.c.renderFuzzerSetup();
+    const count = Math.max(first, act.length && 5000);
+    assert.equal(nodes.fuzzerPreflightSummary.textContent, `${count.toLocaleString('en-US')} requests`);
+    // The server saves no draft with more lines than that.
+    assert.ok(f.c.fuzzerPayloadCount(f.state.fuzzerPayloadsText) <= 5000);
+    const started = f.c.runFuzzerAttack(); f.pending.resolve(1); await started;
+    assert.equal(f.requests[0].body.payloads.length, count);
+  }
+  // What fits stays, and so does a list that is too long by itself.
+  const f = fixture();
+  f.state.fuzzerPayloadsText = workflow.withPayloadList('a', 1, 'b');
+  f.c.applyFuzzerPayloadList(['c']);
+  assert.deepEqual(plain(workflow.payloadLists(f.state.fuzzerPayloadsText)), ['a\nc', 'b']);
+  assert.throws(() => f.c.applyFuzzerPayloadList(lines(5000)), /cannot exceed 5000/);
+  assert.deepEqual(plain(workflow.payloadLists(f.state.fuzzerPayloadsText)), ['a\nc', 'b']);
+});
 test('empty setup gives one actionable next step; running state remains honest', () => {
   const f = fixture(), nodes = setupNodes(f);
   f.state.fuzzerRequestText = ''; f.state.fuzzerPayloadsText = '';

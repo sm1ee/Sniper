@@ -23573,6 +23573,15 @@ function fuzzerPayloadsOf(text) {
   return state.fuzzerAttackType === "pitchfork" ? lists : lists[0];
 }
 
+// Only Pitchfork shows the lists after the first. Where they are what is too
+// much, nobody could see why, and the server saves no draft with that many.
+function fuzzerPayloadsThatFit(text) {
+  const fits = (part) => fuzzerPayloadCount(part) <= 5000 && new TextEncoder().encode(part).length <= 4 * 1024 * 1024;
+  if (state.fuzzerAttackType === "pitchfork" || fits(text)) return text;
+  const [first] = SniperFuzzerWorkflow.payloadLists(text);
+  return fits(first) ? first : text;
+}
+
 function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   if (!raw.trim()) throw new Error("Paste a request first.");
   if (new TextEncoder().encode(raw).length > 2 * 1024 * 1024) throw new Error("Request editor text cannot exceed 2 MiB.");
@@ -24005,7 +24014,7 @@ function applyFuzzerPayloadList(payloads, mode = "append") {
   const existing = mode === "replace" || !shown ? [] : fuzzerPayloadTextWithinLimits(shown);
   if (existing.length + payloads.length > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
   const next = [...existing, ...payloads];
-  const text = fuzzerPayloadsTextWith(SniperFuzzerWorkflow.payloadText(next));
+  const text = fuzzerPayloadsThatFit(fuzzerPayloadsTextWith(SniperFuzzerWorkflow.payloadText(next)));
   fuzzerPayloadTextWithinLimits(text);
   // An explicit list action supersedes a pending file even when its text is unchanged.
   state._fuzzerFileGeneration = (state._fuzzerFileGeneration || 0) + 1;
@@ -24131,6 +24140,7 @@ function initFuzzerSetupControls() {
     // Setup edits retire pending replacements without hiding historical results.
     const changed = value !== (state.fuzzerAttackType || "sniper");
     state.fuzzerAttackType = value;
+    updateFuzzerPayloadsText(state.fuzzerPayloadsText);
     renderFuzzerPayloadsEditor();
     finishFuzzerOptionChange(changed);
   });
@@ -24556,7 +24566,7 @@ function updateFuzzerRequestText(text, { userEdit = false } = {}) {
 
 function updateFuzzerPayloadsText(text, { userEdit = false } = {}) {
   if (userEdit && !workspaceLoaded) return;
-  const normalized = text || "";
+  const normalized = fuzzerPayloadsThatFit(text || "");
   if (state.fuzzerPayloadsText !== normalized) {
     state.fuzzerPayloadsText = normalized;
     if (userEdit) markFuzzerDraftChanged();

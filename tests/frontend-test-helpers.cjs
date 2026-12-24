@@ -206,6 +206,11 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "sessionRowDetailChoices"])];
   }
   // The draft's text holds a list for each position, and the editor shows one.
+  if (names.some(name => ["applyFuzzerPayloadList", "updateFuzzerPayloadsText", "initFuzzerSetupControls"].includes(name))) {
+    names = [...new Set([...names, ...["fuzzerPayloadsThatFit", "updateFuzzerPayloadsText", "fuzzerPayloadCount"].filter(name => !(name in globals))])];
+    context.TextEncoder ??= TextEncoder;
+    context.SniperFuzzerWorkflow ??= require("../web/fuzzer-workflow.js");
+  }
   const listCallers = ["renderFuzzerPayloadsEditor", "renderFuzzerSetup", "fuzzerSetupPreflight", "applyFuzzerPayloadList", "askFuzzerPayloadMode", "runFuzzerAttack"];
   if (names.some(name => listCallers.includes(name))) {
     names = [...new Set([...names, ...["shownFuzzerPayloadList", "fuzzerPayloadListText", "fuzzerPayloadsTextWith", "fuzzerPayloadsOf",
