@@ -4,7 +4,6 @@
 (function (root) {
   "use strict";
   const METHODS = ["POST", "PUT", "PATCH", "DELETE"];
-  const NO_LOOK = "HTTP has no GET that shows this. Open the page that does, then try again.";
   const VERDICTS = { changed: "Changed", unchanged: "Unchanged", refused: "Refused", unclear: "Unclear" };
 
   const resultLine = ({ verdict, why }) => [VERDICTS[verdict], why].filter(Boolean).join(": ");
@@ -131,7 +130,7 @@
       const before = look.value, looks = plan.looks.map((it) => it.request);
       look.replaceChildren(...plan.looks.map((it) => option(it.request, lookLabel(it))));
       if (looks.length) look.value = looks.includes(before) ? before : looks[0];
-      draw(plan.looks.length ? { line: `${plan.planned} requests. This can change data.` } : { line: NO_LOOK, warns: true });
+      draw(plan.looks.length ? { line: `${plan.planned} requests. This can change data.` } : { line: plan.no_look, warns: true });
     }
 
     as.addEventListener("change", () => preview());

@@ -741,7 +741,9 @@ write and say 200, and some do it and say 404. **Check change…**, in the menu 
 Type the values to send in the Replay tab. **Send as** is a sign-in saved for the
 host, **Signed out**, or **As written** for a field you added yourself, such as
 `is_admin`. **Look at** is a GET that shows the thing: the newest ones in HTTP of the
-same path, then of the path above. When there is none, open the page that shows it.
+same path, then of the path above. Those of the account in **Send as** are not listed:
+what it could see before says nothing of what is somebody else's. When there is none,
+open the page that shows it.
 
 **Send** looks twice as the owner, sends the write once, and looks again. The write
 never goes out a second time, also when no answer comes. When the first look is no

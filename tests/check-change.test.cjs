@@ -150,9 +150,10 @@ test("only a change is offered as a finding, and what did not go out can be sent
 });
 
 test("without a GET that shows it nothing goes out, and a closed dialog ends the check", async () => {
-  const none = await dialog(() => changed, () => ({ accounts: [], planned: 4, looks: [] }));
+  const nothing = "HTTP has no GET that shows this. Open the page that does, then try again.";
+  const none = await dialog(() => changed, () => ({ accounts: [], planned: 4, looks: [], no_look: nothing }));
   assert.equal(none.as.value, "written");
-  assert.equal(none.says().textContent, "HTTP has no GET that shows this. Open the page that does, then try again.");
+  assert.equal(none.says().textContent, nothing);
   assert.equal(none.button("Send").disabled, true);
   await none.submit();
   assert.ok(none.asked.every(([, asked]) => asked.preview));
@@ -169,6 +170,20 @@ test("without a GET that shows it nothing goes out, and a closed dialog ends the
   await settle();
   assert.equal(it.signal.aborted, true);
   assert.equal(it.says().textContent, "Sending…");
+});
+
+// It said that HTTP has no GET of it, beside those that the choice before had.
+test("an account that would look at its own is told to choose another", async () => {
+  const own = "HTTP has only user A's own GETs of this. Send it as another account.";
+  const it = await dialog(() => changed, (asked) => {
+    const all = plan(asked);
+    return asked.as === "user A" ? { ...all, looks: [], no_look: own } : { ...all, no_look: null };
+  });
+  assert.equal(it.says().textContent, "4 requests. This can change data.");
+  it.as.value = "as:user A";
+  await it.as.listeners.change();
+  assert.equal(it.says().textContent, own);
+  assert.equal(it.button("Send").disabled, true);
 });
 
 test("Replay offers it for a request that can change something", () => {

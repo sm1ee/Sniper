@@ -269,6 +269,27 @@ async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
     );
     assert!(app.sent().await.is_empty() && shop.lock().unwrap().writes.is_empty());
 
+    // Ada has seen it, and what ada has seen is no look at somebody else's.
+    app.walk("/carts/7", &[("cookie", ADA)]).await;
+    let mut own = asked.clone();
+    own["request"]["path"] = "/carts/7".into();
+    own["as"] = "ada".into();
+    let alone = "HTTP has only ada's own GETs of this. Send it as another account.";
+    let answer = run(&app, own.clone()).await.unwrap();
+    assert_eq!(
+        (looks(&answer), &answer["no_look"]),
+        (vec![], &json!(alone))
+    );
+    own["preview"] = false.into();
+    assert_eq!(run(&app, own.clone()).await.unwrap_err(), alone);
+    own["as"] = "bob".into();
+    own["preview"] = true.into();
+    let answer = run(&app, own).await.unwrap();
+    assert_eq!(
+        (looks(&answer).len(), &answer["no_look"]),
+        (1, &Value::Null)
+    );
+
     asked["preview"] = false.into();
     asked["request"]["path"] = "/nowhere/1".into();
     assert_eq!(run(&app, asked.clone()).await.unwrap_err(), NO_LOOK);

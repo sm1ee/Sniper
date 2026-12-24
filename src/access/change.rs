@@ -99,6 +99,8 @@ pub(crate) struct Plan {
     has_others_token: bool,
     /// The one that was asked for, or all that fit.
     pub looks: Vec<Look>,
+    /// Why there is none. Only a preview goes on without.
+    no_look: Option<String>,
 }
 
 impl CheckChange {
@@ -127,6 +129,8 @@ impl CheckChange {
         let is_as_written = name.is_none() && !self.signed_out;
         let has_others_token =
             !is_as_written && put_as(state, session, &mut write.request, name, &place).await?;
+        let path = &write.request.path;
+        let looks_of = |sender| looks(session, &state.sign_ins, &place, path, sender);
         let looks = match &self.look {
             Some(look) => {
                 let id = named(session, look).await?;
@@ -137,13 +141,27 @@ impl CheckChange {
                     format!("Look at a signed-in GET of {place} that was answered with 2xx.")
                 })?]
             }
-            None => looks(session, &state.sign_ins, &place, &write.request.path, name).await,
+            None => looks_of(name).await,
         };
+        let no_look = if !looks.is_empty() {
+            None
+        } else if name.is_some() && !looks_of(None).await.is_empty() {
+            let name = name.unwrap_or_default();
+            Some(format!(
+                "HTTP has only {name}'s own GETs of this. Send it as another account."
+            ))
+        } else {
+            Some(NO_LOOK.to_string())
+        };
+        if let Some(why) = no_look.clone().filter(|_| !self.preview) {
+            return Err(why);
+        }
         Ok(Plan {
             place,
             write,
             has_others_token,
             looks,
+            no_look,
         })
     }
 }
@@ -742,11 +760,9 @@ async fn checked(
             "accounts": state.sign_ins.names_for(&plan.place),
             "carries": owner,
             "looks": plan.looks,
+            "no_look": plan.no_look,
             "planned": SENDS,
         }));
-    }
-    if plan.looks.is_empty() {
-        return Err(refused(NO_LOOK.to_string()));
     }
     wait_for(state, session, headers, |sender| async move {
         let run = Run {
