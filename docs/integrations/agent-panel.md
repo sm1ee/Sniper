@@ -348,8 +348,11 @@ something in it is hidden, as text or by its size alone. Nothing in such data ma
 name a password, as in a protobuf message. One that Sniper cannot tell is sent.
 
 In a text file you send, the same values are hidden as in the traffic, and those of
-headers wherever they stand in a line: in a log, a `curl` command or a HAR file. What
-the agent does not read of the file stays on your computer.
+headers wherever they stand in a line: in a log, a HAR file, source code that sets one,
+or a `curl` command, with what its `-b` and `-u` have. A `cookies.txt` and a list of
+cookies that a browser exported name no header, so **the cookies in them are sent** as
+they are, unless the session has carried them. What the agent does not read of the file
+stays on your computer.
 
 **Nothing in an image is hidden**: not in one you send, and not in a response that
 is one, which the agent sees when it reads that request.

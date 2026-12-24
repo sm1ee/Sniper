@@ -232,6 +232,24 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| {
     let header = format!(r#"(?i)([a-z][a-z0-9_-]*)(?:\\*["'])?{value}"#);
     Regex::new(&header).expect("a valid pattern")
 });
+/// The name of a header and its value as code and lists of pairs have them:
+/// `("Cookie", "`, `["Cookie"] = "`, `(b'cookie', b'`.
+static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    let between = format!(r"{GAP}(?:\]{GAP}=|,){GAP}");
+    let pair = format!(r#"(?i)([a-z][a-z0-9_-]*)\\*["']{between}b?(\\*["'])"#);
+    Regex::new(&pair).expect("a valid pattern")
+});
+/// A command, which goes on behind a backslash at the end of a line.
+static CURL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\bcurl(?:\.exe)?\s(?:[\\^`]\r?\n|[^\n])*").expect("a valid pattern")
+});
+/// The options of it that sign in, up to a quote or with their value: `-b '`,
+/// `--user a:b`, `-sua:b`.
+static CURL_OPTION: LazyLock<Regex> = LazyLock::new(|| {
+    let option = r#"\s(?:-[a-zA-Z]*?([buU])|--(cookie|(?:proxy-)?user)\b)[ \t=]*"#;
+    let value = r#"(?:[$^]?(\\*["'])|([^\s"']+))"#;
+    Regex::new(&format!("{option}{value}")).expect("a valid pattern")
+});
 /// A field of JSON with a list of texts, up to the first of them.
 static LIST: LazyLock<Regex> = LazyLock::new(|| {
     let list = format!(r#"(?i)([a-z][a-z0-9_.$-]*)\\*["'][ \t]*:[ \t]*\[{GAP}(\\*["'])"#);
@@ -560,6 +578,23 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
 /// has one on each line; a log, a command or a HAR file has them anywhere.
 pub fn in_headers(text: &str) -> Vec<Range<usize>> {
     let found = RefCell::new(Vec::new());
+    let place = |part: &str| {
+        let start = part.as_ptr() as usize - text.as_ptr() as usize;
+        start..start + part.len()
+    };
+    let hide = |part: &str| {
+        let word = part.split_whitespace().next().unwrap_or_default();
+        // A log goes on behind a value, and a sentence has none.
+        let part = match part.contains(char::is_whitespace) {
+            true if looks_random(word) => word,
+            true if !part.contains('=') => "",
+            _ => part,
+        };
+        if !part.is_empty() {
+            found.borrow_mut().push(place(part));
+        }
+        String::new()
+    };
     let mut done = 0;
     // Whether a quote is open where the last name of a header stood.
     let (mut open, mut read) = ([false; 2], 0);
@@ -607,23 +642,44 @@ pub fn in_headers(text: &str) -> Vec<Range<usize>> {
             let ends = ["\\r", "\\n"].map(|end| text[value.clone()].find(end));
             let length = ends.into_iter().flatten().min().unwrap_or(value.len());
             done = value.start + length;
-            mask(&text[name.clone()], &text[value.start..done], &|part| {
-                let word = part.split_whitespace().next().unwrap_or_default();
-                // A log goes on behind a value, and a sentence has none.
-                let part = match part.contains(char::is_whitespace) {
-                    true if looks_random(word) => word,
-                    true if !part.contains('=') => "",
-                    _ => part,
-                };
-                if !part.is_empty() {
-                    let start = part.as_ptr() as usize - text.as_ptr() as usize;
-                    found.borrow_mut().push(start..start + part.len());
-                }
-                String::new()
-            });
+            mask(&text[name.clone()], &text[value.start..done], &hide);
         }
     }
-    found.into_inner()
+    for pair in PAIR.captures_iter(text) {
+        let value = in_quotes(text, pair.get(2).expect("a quote"), false).remove(0);
+        let value = &text[value];
+        // Not the next name of a list of them.
+        if SIGNS_IN.is_match(&pair[1]) && (value.contains(['=', ' ']) || looks_random(value)) {
+            mask(&pair[1], value, &hide);
+        }
+    }
+    for command in CURL.find_iter(text).map(|it| it.as_str()) {
+        for option in CURL_OPTION.captures_iter(command) {
+            let value = match option.get(3) {
+                Some(opened) => &command[in_quotes(command, opened, false).remove(0)],
+                None => option[4].split("\\n").next().unwrap_or_default(),
+            };
+            let name = option.get(1).or(option.get(2)).expect("an option");
+            // The name of a file has no `=`, and curl asks for a password that
+            // is not there.
+            let is_cookie = matches!(name.as_str(), "b" | "cookie");
+            if is_cookie && value.contains('=') {
+                mask("cookie", value, &hide);
+            } else if !is_cookie && value.contains(':') {
+                found.borrow_mut().push(place(value));
+            }
+        }
+    }
+    let mut found = found.into_inner();
+    found.sort_by_key(|at| (at.start, at.end));
+    found.dedup_by(|next, last| {
+        let is_in_it = next.start < last.end;
+        if is_in_it {
+            last.end = last.end.max(next.end);
+        }
+        is_in_it
+    });
+    found
 }
 
 /// Where the text is that a quote opens, and in a list those after it.
@@ -758,6 +814,37 @@ mod tests {
                 "Authorization: Digest username=\"a\", response=\"b\"",
                 vec!["username=\"a\", response=\"b\""],
             ),
+            // The options of curl, on as many lines as the command has.
+            (
+                "curl 'http://a/' -b 'connect.sid=s%3Aq8; _app=9f' -H 'Accept: a'",
+                vec!["s%3Aq8", "9f"],
+            ),
+            (
+                "curl http://a/ \\\n  -su admin:pw \\\n  --cookie \"a=1\"\nsort -u a:b",
+                vec!["admin:pw", "1"],
+            ),
+            (
+                "curl -uadmin:pw -b cookies.txt -bc=3 -b $'d=4' --user me",
+                vec!["admin:pw", "3", "4"],
+            ),
+            (
+                r#"{"cmd":"curl --user \"a:b c\" http://a/ -b a=1\n"}"#,
+                vec!["a:b c", "1"],
+            ),
+            // Source code, and the pairs of a list.
+            (
+                r#"x.setRequestHeader("Authorization", "Bearer x.y"); h['cookie'] = 'a=1'"#,
+                vec!["x.y", "1"],
+            ),
+            (
+                r#"[["Cookie","a=1; b=2"],["x-api-key","5f2c9a71d0e84b63aa"],["vary","cookie"]]"#,
+                vec!["1", "2", "5f2c9a71d0e84b63aa"],
+            ),
+            ("[(b'authorization', b'Basic YTpi')]", vec!["YTpi"]),
+            (
+                r#"["Cookie","Authorization","Content-Type","X-Requested-With"], ["token","a b"]"#,
+                vec![],
+            ),
             // What says something about one, or has no value of its own.
             (
                 "Cookie: the browser keeps it. Authorization: Users need a role.",
@@ -812,6 +899,8 @@ mod tests {
             many("token:x,"),
             many("token:[x,"),
             many(r"cookie: \n"),
+            many("\"cookie\",\""),
+            format!("curl {}", many(" -b'")),
         ] {
             in_headers(&text);
             assert!(begun.elapsed().as_secs() < 30, "{}", &text[..30]);
