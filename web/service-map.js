@@ -4473,8 +4473,10 @@
     }
     function notCalledMarkup() {
       const has = (text, part) => text.toLowerCase().includes(part.trim().toLowerCase());
-      const rows = (state.notCalled?.rows || []).map((row, index) => ({ row, index }))
-        .filter(({ row }) => has(endpointName(row), state.endpointPath) && has(row.origin, state.query));
+      const loaded = (state.notCalled?.rows || []).map((row, index) => ({ row, index }));
+      const searched = loaded.filter(({ row }) => has(row.origin, state.query));
+      const rows = searched.filter(({ row }) => has(endpointName(row), state.endpointPath));
+      const allHidden = !rows.length && loaded.length > 0;
       const list = rows.map(({ row, index }, at) => {
         const method = typeof row.method === "string" ? row.method : "";
         const name = endpointName(row);
@@ -4484,9 +4486,10 @@
         const file = source.split(/[?#]/)[0].split("/").pop() || "/";
         return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, name]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(name)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count">Open in Replay<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
       }).join("");
-      const empty = state.notCalledError || (!state.notCalled ? "Reading the captured scripts…" : state.notCalled.partial ? "No endpoints in the part that was read" : "No endpoints");
+      const empty = state.notCalledError || (!state.notCalled ? "Reading the captured scripts…" : allHidden ? "No loaded endpoints match current filters."
+        : state.notCalled.partial ? "No endpoints in the part that was read" : "No endpoints");
       const files = (state.notCalled?.definitions || []).map(({ id, name, endpoints }) => `<span class="agent-chip" title="${escape(`${name}: ${amount(endpoints, "endpoint")}`)}"><span>${escape(name)}</span><button type="button" data-service-definition="${escape(id)}" data-service-focus="definition:${escape(id)}" aria-label="Remove ${escape(name)}" title="Remove">×</button></span>`).join("");
-      return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${pathFilterMarkup("serviceMapCatalog")}${files && `<div class="service-map-definitions" role="group" aria-label="Imported files">${files}</div>`}</div></div>${scriptsMarkup()}<div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
+      return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${pathFilterMarkup("serviceMapCatalog")}${files && `<div class="service-map-definitions" role="group" aria-label="Imported files">${files}</div>`}</div></div>${scriptsMarkup()}${allHidden ? endpointCoverageMarkup(0, loaded.length, 0, loaded.length - searched.length) : ""}<div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
     }
     function openNotCalled(index) {
       const row = state.notCalled?.rows[index];

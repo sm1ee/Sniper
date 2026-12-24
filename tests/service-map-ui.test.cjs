@@ -3333,6 +3333,18 @@ test('APIs lists what a script names and nobody called, and a row opens in Repla
     ['newest', { method: 'POST', path: '/refund', origin: originA }],
   ]));
 
+  // Search looks at origins alone. A list that it or the path hides whole says
+  // which one does, as Called does, and not that there is none.
+  const search = (text) => { f.els.search.value = text; f.els.search.dispatch('input'); };
+  search('refund');
+  assert.match(f.els.catalog.innerHTML, />0 endpoints · 2 hidden by origin search<.*>No loaded endpoints match current filters\.</);
+  search('');
+  assert.equal(f.els.catalog.innerHTML, html);
+  const filterPath = (value) => f.els.panel.dispatch('input', { target: { value, dataset: { serviceEndpointFilter: 'path' } } });
+  filterPath('nowhere');
+  assert.match(f.els.catalog.innerHTML, />0 endpoints · 2 hidden by filter</);
+  filterPath('');
+
   // It is read again when the person comes back, since they may have called one.
   f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
   f.requests.findLast((it) => it.url.includes('not-called')).resolve(answer([row('/refund', { method: 'POST' })]));
