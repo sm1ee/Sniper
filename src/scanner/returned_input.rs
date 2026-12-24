@@ -267,7 +267,8 @@ pub(crate) fn findings(
 }
 
 /// Whether an earlier page of the endpoint has the text although no request
-/// had sent it. With no page to compare, one tag alone counts as the page's.
+/// had sent it. With no page to compare, one tag alone counts as the page's, and
+/// so do signs alone: `"` ends each attribute.
 fn stood_there(store: &TransactionStore, record: &TransactionRecord, value: &str) -> bool {
     let earlier = store.earlier_pages(record, EARLIER_PAGES);
     let mut unsent = (earlier.iter())
@@ -275,7 +276,7 @@ fn stood_there(store: &TransactionStore, record: &TransactionRecord, value: &str
         .filter_map(page)
         .peekable();
     if unsent.peek().is_none() {
-        return ONE_TAG.is_match(value);
+        return ONE_TAG.is_match(value) || !value.contains(char::is_alphanumeric);
     }
     unsent.any(|page| page.contains(value))
 }
@@ -439,6 +440,28 @@ mod tests {
         // It stays in the page from now on: that says no less.
         assert_eq!(found(&[sent.clone(), probe("/s")]).await.len(), 1);
         assert!(found(&[probe("/s"), sent]).await.is_empty());
+    }
+
+    // Each page has some: this one escapes what was sent.
+    #[tokio::test]
+    async fn a_quote_alone_is_the_pages_own_until_a_page_shows_otherwise() {
+        let probe = |sent: &str, shown: &str| {
+            let page = format!(r#"<html lang="en"><input value='{shown}'><p>{shown}</p>"#);
+            row(&format!("/s?q={sent}"), None, "text/html", &page)
+        };
+        for quote in ["%22", "%27", "%22%3E"] {
+            let escaped = probe(quote, "&#34;");
+            let first = found(&[escaped.clone()]).await;
+            assert!(first.is_empty(), "the first page, {quote}");
+            // Each of these has the quote too, so none tells what the page has.
+            let mut rows = vec![probe("", "")];
+            rows.extend((0..EARLIER_PAGES).map(|n| probe(&format!("x{quote}{n}"), "x&#34;")));
+            rows.push(escaped);
+            assert!(found(&rows).await.is_empty(), "after probes, {quote}");
+        }
+        let clean = row("/s", None, "text/html", "<p title=x></p>");
+        let back = row("/s?q=%22", None, "text/html", r#"<p title="""></p>"#);
+        assert_eq!(found(&[clean, back]).await.len(), 1);
     }
 
     #[test]

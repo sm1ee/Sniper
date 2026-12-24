@@ -83,8 +83,9 @@ script string around it. There is one for each endpoint and parameter. Values ar
 read from the query, a form or JSON.
 
 A value that comes back harmless is no finding, nor is text that an earlier page
-of the endpoint had without the parameter. A field that is meant to take HTML, as
-a page editor's is, gives one too. Pages over 1 MiB are not read.
+of the endpoint had without the parameter. A quote sent alone, as each page has
+some, counts only against such an earlier page. A field that is meant to take HTML,
+as a page editor's is, gives one too. Pages over 1 MiB are not read.
 
 ## Sign-in links sent to another site
 
