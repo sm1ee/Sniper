@@ -57,7 +57,7 @@ pub(super) fn read(file: &Value, base: Option<&Url>) -> Option<File> {
     let (endpoints, mut unread) = if postman::is_one(file) {
         postman::read(file, place)
     } else {
-        described(file, place)?
+        described(file, place, &Cell::default())?
     };
     if has_no_host.get() && base.is_none() {
         return Some(File::NoHost);

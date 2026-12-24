@@ -3,6 +3,7 @@
 //! that the account does not have are in a file that no request went to.
 
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -73,7 +74,7 @@ pub(super) struct Missing {
     exclude: Vec<String>,
     pub(super) scripts: Vec<NotLoaded>,
     /// Whether a text named more than was read of it.
-    pub(super) partial: bool,
+    pub(super) partial: Cell<bool>,
 }
 
 impl Missing {
@@ -87,7 +88,7 @@ impl Missing {
             include,
             exclude,
             scripts: Vec::new(),
-            partial: false,
+            partial: Cell::new(false),
         }
     }
 
@@ -99,11 +100,11 @@ impl Missing {
         let site = page.origin().ascii_serialization();
         let mut named = Vec::new();
         if script.is_some() {
-            self.partial |= !named_in(script, page, body, &mut named);
+            named_in(script, page, body, &mut named, &self.partial);
         } else {
             let (base, texts) = inline_scripts(page, body);
             for text in texts {
-                self.partial |= !named_in(None, &base, text, &mut named);
+                named_in(None, &base, text, &mut named, &self.partial);
             }
         }
         for url in named {
@@ -141,9 +142,9 @@ fn regex<'a>(kept: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
 
 /// The scripts that the one at `script`, or one in the page itself, loads, as
 /// Vite, Next.js and webpack write them down. What is not read to the letter
-/// gives none: a name that was made up is a request to nothing. False when it
-/// names more than is read.
-fn named_in(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) -> bool {
+/// gives none: a name that was made up is a request to nothing. It is `cut` when
+/// it names more than is read.
+fn named_in(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>, cut: &Cell<bool>) {
     static IMPORT: OnceLock<Regex> = OnceLock::new();
     static LIST: OnceLock<Regex> = OnceLock::new();
     // What stands before the text. `a.import(` is a method of the app's own.
@@ -154,11 +155,11 @@ fn named_in(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) 
     // It is in `/_next/static/<build>/`, and its names are below `/_next/`.
     let next = is_manifest.then(|| at.join("../../").ok()).flatten();
 
-    let (before_it, mut listed, mut is_whole) = (found.len(), Vec::new(), true);
+    let (before_it, mut listed) = (found.len(), Vec::new());
     let (mut end, mut in_list) = (0, false);
     for literal in js_literals(body) {
         if found.len() + listed.len() >= MAX_NAMES {
-            is_whole = false;
+            cut.set(true);
             break;
         }
         // Where its quote is.
@@ -171,9 +172,9 @@ fn named_in(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) 
             listed.push(name);
         } else if let Some(next) = &next {
             let is_file = name.starts_with("static/");
-            found.extend(is_file.then(|| script_at(next, &name)).flatten());
+            found.extend(is_file.then(|| script_at(next, &name, cut)).flatten());
         } else if is_address(&name) && import.is_match(before) {
-            found.extend(script_at(at, &name));
+            found.extend(script_at(at, &name, cut));
         }
     }
     // The list has names below the base of the app, which no text says. One of
@@ -186,17 +187,19 @@ fn named_in(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) 
         });
         Url::parse(base?).ok()
     });
-    is_whole &= base.is_some() || listed.len() <= MAX_TRIED;
+    if base.is_none() && listed.len() > MAX_TRIED {
+        cut.set(true);
+    }
     let listed = listed.iter().filter_map(|name| {
         let base = if is_address(name) {
             Some(at)
         } else {
             base.as_ref()
         };
-        script_at(base?, name)
+        script_at(base?, name, cut)
     });
     found.extend(listed.collect::<Vec<_>>());
-    chunks(script, page, body, found) && is_whole
+    chunks(script, page, body, found, cut);
 }
 
 /// Whether a name is an address, and not that of a package or below a base.
@@ -206,9 +209,10 @@ fn is_address(name: &str) -> bool {
         .any(|start| name.starts_with(start))
 }
 
-fn script_at(base: &Url, name: &str) -> Option<Url> {
+fn script_at(base: &Url, name: &str, cut: &Cell<bool>) -> Option<Url> {
     // A long base makes a long text of many short names.
     if base.path().len() + name.len() > MAX_ADDRESS {
+        cut.set(true);
         return None;
     }
     // A value, or a place that the server fills in, is in it.
@@ -238,9 +242,8 @@ enum Part<'a> {
 
 /// The files of webpack's function that makes a name of a chunk's number:
 /// `n.u=e=>"js/"+({12:"admin"}[e]||e)+"."+{12:"4c1f",40:"9d0c"}[e]+".js"`. The
-/// tables have the numbers. In webpack 4 `n.p+` stands before the name. False
-/// when there are more than are read.
-fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) -> bool {
+/// tables have the numbers. In webpack 4 `n.p+` stands before the name.
+fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>, cut: &Cell<bool>) {
     static NAME: OnceLock<Regex> = OnceLock::new();
     static PART: OnceLock<Regex> = OnceLock::new();
     static ENTRY: OnceLock<Regex> = OnceLock::new();
@@ -265,10 +268,10 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) ->
     );
     let entry = regex(&ENTRY, &entry);
 
-    let (mut publics, mut is_whole) = (None, true);
+    let mut publics = None;
     for (at, function) in name.captures_iter(body).enumerate() {
         if at >= MAX_FUNCTIONS {
-            return false;
+            return cut.set(true);
         }
         if !function["more"].is_empty() {
             continue;
@@ -276,7 +279,7 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) ->
         let publics = publics.get_or_insert_with(|| public_paths(body));
         let public = publics.get(&function["of"]).copied();
         let public = public.unwrap_or(Some(Public::FromScript("")));
-        let Some(public) = public.filter(|it| it.path().len() <= MAX_ADDRESS) else {
+        let Some(public) = public else {
             continue;
         };
         let mut by = None;
@@ -304,14 +307,21 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) ->
             Part::Table(of, or) => Some((or, of)),
             _ => None,
         });
-        let is_read = is_one && parts.len() <= MAX_PARTS;
-        let Some((_, numbers)) = tables.min_by_key(|(or, _)| **or).filter(|_| is_read) else {
+        let numbers = tables.min_by_key(|(or, _)| **or).filter(|_| is_one);
+        let Some((_, numbers)) = numbers else {
             continue;
         };
+        // Each name would be as long.
+        if parts.len() > MAX_PARTS || public.path().len() > MAX_ADDRESS {
+            cut.set(true);
+            continue;
+        }
         let mut numbers: Vec<_> = numbers.keys().collect();
         numbers.sort_by_key(|number| (number.len(), *number));
-        is_whole &= numbers.len() <= MAX_NAMES;
-        numbers.truncate(MAX_NAMES);
+        if numbers.len() > MAX_NAMES {
+            cut.set(true);
+            numbers.truncate(MAX_NAMES);
+        }
         let made = numbers.into_iter().filter_map(|number| {
             parts.iter().try_fold(String::new(), |name, part| {
                 let part = match part {
@@ -322,7 +332,11 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) ->
                         None => or.then_some(number.as_str())?,
                     },
                 };
-                (name.len() + part.len() <= MAX_ADDRESS).then(|| name + part)
+                if name.len() + part.len() > MAX_ADDRESS {
+                    cut.set(true);
+                    return None;
+                }
+                Some(name + part)
             })
         });
         let whole = function.name("whole").map_or("", |it| it.as_str());
@@ -330,17 +344,16 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) ->
         let whole = whole.map(|it| inner(it.as_str()).to_string());
         for name in whole.chain(made) {
             if found.len() >= MAX_NAMES {
-                return false;
+                return cut.set(true);
             }
             found.extend(match public {
-                Public::Path(path) => script_at(page, &format!("{path}{name}")),
+                Public::Path(path) => script_at(page, &format!("{path}{name}"), cut),
                 Public::FromScript(path) => {
-                    script.and_then(|script| script_at(script, &format!("{path}{name}")))
+                    script.and_then(|script| script_at(script, &format!("{path}{name}"), cut))
                 }
             });
         }
     }
-    is_whole
 }
 
 /// Where webpack's files are: a path of the page, or one from the folder of the
@@ -908,7 +921,7 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
             let named: Vec<_> = missing.scripts.iter().map(|it| &*it.url).collect();
             let named = named.join(" ").replace("https://shop.example.com", "");
             assert_eq!(named, expected, "{why}: {text}");
-            assert!(!missing.partial, "{why}");
+            assert!(!missing.partial.get(), "{why}");
         }
     }
 
@@ -922,7 +935,7 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
             let mut missing = Missing::new(HashSet::new(), vec!["*".into()], Vec::new());
             missing.read(Uuid::nil(), Some(&script), &page, &text);
             let urls = missing.scripts.iter().map(|it| it.url.len());
-            let named = (urls.len(), urls.sum(), missing.partial);
+            let named = (urls.len(), urls.sum(), missing.partial.get());
             send.send(named).unwrap();
         });
         let wait = Duration::from_secs(30);
@@ -997,10 +1010,16 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
                 imports.clone(),
             ),
             ("too many names", "/js/app.js".to_string(), imports),
+            (
+                "too many parts of a name",
+                "/js/app.js".to_string(),
+                format!(r#"n.u=e=>{}{}[e]+".js""#, r#""x"+"#.repeat(100), table(10)),
+            ),
         ] {
             let script = format!("https://shop.example.com{script}");
-            let (count, size, _) = named_by(&script, text);
-            if count > 20_000 || size > 4 * 1024 * 1024 {
+            let (count, size, partial) = named_by(&script, text);
+            // What is left out is said.
+            if count > 20_000 || size > 4 * 1024 * 1024 || !partial {
                 over.push((why, count, size));
             }
         }

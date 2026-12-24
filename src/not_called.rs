@@ -7,6 +7,7 @@ mod requests;
 pub(crate) mod scripts;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
@@ -195,9 +196,10 @@ fn named_in(
     content_type: &str,
     body: &str,
     known: impl Fn(&str) -> bool,
+    cut: &Cell<bool>,
 ) -> Vec<Named> {
     let mut named = if content_type.contains("json") {
-        described_in(page, body, &known)
+        described_in(page, body, &known, cut)
     } else {
         // A link is for the person, who sees it in the page.
         let read = extract_named(page, content_type, body).into_iter();
@@ -213,7 +215,12 @@ fn named_in(
 }
 
 /// What a captured OpenAPI or Swagger description lists.
-fn described_in(page: &Url, body: &str, known: impl Fn(&str) -> bool) -> Vec<Named> {
+fn described_in(
+    page: &Url,
+    body: &str,
+    known: impl Fn(&str) -> bool,
+    cut: &Cell<bool>,
+) -> Vec<Named> {
     let Ok(document) = serde_json::from_str(body) else {
         return Vec::new();
     };
@@ -225,16 +232,17 @@ fn described_in(page: &Url, body: &str, known: impl Fn(&str) -> bool) -> Vec<Nam
         // Its authors' own host. The site has it where it has the description.
         page.join(address.path()).ok()
     };
-    described(&document, place).unwrap_or_default().0
+    described(&document, place, cut).unwrap_or_default().0
 }
 
 /// What an OpenAPI or a Swagger description lists, each with a request made of
-/// its examples, and how many paths are described in another document. `place`
-/// makes a whole address of the one that it says its API is at: `/` when it
-/// says none. `None` when it is no description.
+/// its examples, and how many it has besides: in another document, or over a
+/// limit, and then it is `cut`. `place` makes a whole address of the one that it
+/// says its API is at: `/` when it says none. `None` when it is no description.
 pub(crate) fn described(
     document: &Value,
     place: impl Fn(&str) -> Option<Url>,
+    cut: &Cell<bool>,
 ) -> Option<(Vec<Named>, usize)> {
     let text = |name: &str| document.get(name).and_then(Value::as_str);
     let root = if document.get("openapi").is_some() {
@@ -266,6 +274,7 @@ pub(crate) fn described(
                 continue;
             };
             if named.len() >= MAX_ENDPOINTS {
+                cut.set(true);
                 elsewhere += 1;
                 continue;
             }
@@ -276,6 +285,7 @@ pub(crate) fn described(
                 .and_then(&place)
                 .filter(|it| it.as_str().len() <= MAX_ADDRESS);
             let Some(address) = address else {
+                cut.set(true);
                 elsewhere += 1;
                 continue;
             };
@@ -589,7 +599,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             let known = |origin: &str| known.contains(origin);
             let (page, script) = &pages[&record.id];
             let body = &response.body_preview;
-            let found = named_in(page, &content_type, body, known);
+            let found = named_in(page, &content_type, body, known, &missing.partial);
             *size += found.iter().map(Named::size).sum::<usize>();
             named.extend(found.into_iter().map(|it| (it, By::Request(record.id))));
             if !content_type.contains("json") {
@@ -602,7 +612,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         })
         .await;
     let ((named, (written, left), missing, size), unread) = named.unwrap_or_default();
-    partial |= size > MAX_NAMED || missing.partial || left == 0;
+    partial |= size > MAX_NAMED || missing.partial.get() || left == 0;
     let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
     untold.retain(|(origin, path, _)| is_graphql(origin, path));
     let untold = untold.into_iter().map(|(.., id)| id).collect();
@@ -878,7 +888,7 @@ mod tests {
                 paths.entry(key).or_default().insert(method.to_string());
             }
             let known = |origin: &str| origin.ends_with(".example.com");
-            let named = named_in(&page, kind, text, known).into_iter();
+            let named = named_in(&page, kind, text, known, &Cell::default()).into_iter();
             let left: Vec<_> = not_called(named.map(|it| (it, ())).collect(), &paths)
                 .into_iter()
                 .map(|(it, ())| {
@@ -941,6 +951,29 @@ mod tests {
         assert!(list.partial && !list.endpoints.is_empty());
         let list = list_of((0..1).map(one).collect()).await;
         assert!(!list.partial && list.endpoints.len() == 100);
+    }
+
+    // The person sees that endpoints are missing for a limit. Those that the
+    // description has in another document are none of these.
+    #[tokio::test]
+    async fn a_description_that_a_limit_cuts_says_so() {
+        for (base, paths, partial) in [
+            ("/api".to_string(), json!({ "/a": { "get": {} } }), false),
+            (
+                "/api".to_string(),
+                json!({ "/a": { "get": {} }, "/b": { "$ref": "./b.json" } }),
+                false,
+            ),
+            (
+                format!("/{}", "x".repeat(MAX_ADDRESS)),
+                json!({ "/a": { "get": {} } }),
+                true,
+            ),
+        ] {
+            let text = json!({ "swagger": "2.0", "basePath": base, "paths": paths }).to_string();
+            let list = list_of(vec![("/openapi.json".into(), "application/json", text)]).await;
+            assert_eq!(list.partial, partial, "{} {paths}", base.len());
+        }
     }
 
     // Each operation comes with the fragments that it uses, and many can use

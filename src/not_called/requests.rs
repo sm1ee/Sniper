@@ -460,13 +460,20 @@ fn plain(value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::super::described;
     use super::*;
 
     /// Each endpoint of a description with the request that its values make.
     fn shown(document: Value) -> Vec<String> {
         let base = url::Url::parse("https://example.com/").unwrap();
-        let (named, _) = described(&document, |address| base.join(address).ok()).unwrap();
+        let (named, _) = described(
+            &document,
+            |address| base.join(address).ok(),
+            &Cell::default(),
+        )
+        .unwrap();
         let shown = named.iter().map(|it| {
             let sent = it.request.as_ref().expect("a request");
             let headers = sent
@@ -581,7 +588,7 @@ mod tests {
             document["paths"][format!("/p{at}")] = json!({ "post": { "parameters": body(of) } });
         }
         let base = url::Url::parse("https://example.com/").unwrap();
-        let (named, _) = described(&document, |_| Some(base.clone())).unwrap();
+        let (named, _) = described(&document, |_| Some(base.clone()), &Cell::default()).unwrap();
         assert_eq!(
             named.len(),
             2_000,
@@ -660,7 +667,12 @@ mod tests {
             let mut document = document;
             document["openapi"] = json!("3.0.0");
             let base = url::Url::parse("https://example.com/").unwrap();
-            let (named, _) = described(&document, |address| base.join(address).ok()).unwrap();
+            let (named, _) = described(
+                &document,
+                |address| base.join(address).ok(),
+                &Cell::default(),
+            )
+            .unwrap();
             let size = serde_json::to_string(&named).unwrap().len();
             if size > 2 * 1024 * 1024 {
                 over.push((why, size));
