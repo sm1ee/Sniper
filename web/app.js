@@ -19742,7 +19742,8 @@ function changeConnectElsewhereRow(event) {
   if (!row) return;
   if ("elsewhereUp" in button.dataset) {
     row.previousElementSibling?.before(row);
-    button.focus();
+    // The first row's button is hidden, and takes no focus.
+    (row.previousElementSibling ? button : row.querySelector("input")).focus();
   } else {
     (row.nextElementSibling || row.previousElementSibling)?.querySelector("input").focus();
     row.remove();

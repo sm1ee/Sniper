@@ -226,6 +226,29 @@ test("the list of Connect elsewhere is drawn, kept while it is typed and saved a
   assert.equal(Object.hasOwn(sent, "upstream_proxy"), false);
 });
 
+// The first row has nowhere to go: its button is hidden and takes no focus.
+test("a row that is moved up keeps the focus, at the top in its Host", () => {
+  const { changeConnectElsewhereRow } = loadFunctions(["changeConnectElsewhereRow"], {
+    els: {}, readConnectElsewhere() {}, syncCaptureSettingsForm() {},
+  });
+  let rows, focused;
+  rows = ["a", "b", "c"].map((name) => {
+    const row = {
+      get previousElementSibling() { return rows[rows.indexOf(row) - 1]; },
+      before(moved) { rows = rows.filter((other) => other !== moved); rows.splice(rows.indexOf(row), 0, moved); },
+      querySelector: () => ({ focus() { focused = `Host of ${name}`; } }),
+    };
+    row.name = name;
+    row.up = { dataset: { elsewhereUp: "" }, closest: (selector) => (selector === "button" ? row.up : row),
+      focus() { if (row.previousElementSibling) focused = `Move up of ${name}`; } };
+    return row;
+  });
+  const press = (row) => { focused = null; changeConnectElsewhereRow({ target: row.up }); return [rows.map(({ name }) => name).join(""), focused]; };
+  const last = rows[2];
+  assert.deepEqual(press(last), ["acb", "Move up of c"]);
+  assert.deepEqual(press(last), ["cab", "Host of c"]);
+});
+
 // Both have a screen of their own, and a second editor here could put back
 // what was changed there.
 test("Scope and the Intercept switch are not in this form, and a save does not send them", async () => {
