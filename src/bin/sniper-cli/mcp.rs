@@ -425,7 +425,7 @@ impl Secrets {
         let (named, parts): (Vec<_>, Vec<_>) = named.into_iter().partition(whole);
         values.extend(named.iter().map(|at| text[at.clone()].to_string()));
         values.extend(self.known());
-        let mut found = Text::new(text)?.find_all(&values)?;
+        let mut found = Text::new(text)?.find_all(&values);
         found.extend(named.into_iter().map(|at| (at.clone(), &text[at])));
         found.extend(parts.into_iter().map(|at| (at, "")));
         // A value can be the beginning of another: the longer one goes. One that

@@ -2,13 +2,13 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, HashSet},
     fmt,
     ops::Range,
     sync::LazyLock,
 };
 
-use aho_corasick::{AhoCorasick, AhoCorasickKind, BuildError};
+use aho_corasick::AhoCorasick;
 use regex::{Match, Regex};
 
 use crate::{
@@ -39,7 +39,7 @@ pub struct Text<'a> {
 }
 
 impl<'a> Text<'a> {
-    pub fn new(text: &'a str) -> Result<Self, BuildError> {
+    pub fn new(text: &'a str) -> Result<Self, aho_corasick::BuildError> {
         let bytes = text.as_bytes();
         let runs = bytes.windows(SHORTEST_PART);
         let mut pieces = Vec::new();
@@ -73,108 +73,65 @@ impl<'a> Text<'a> {
         })
     }
 
-    /// Where a value is, whole or as far as a cut left it.
-    pub fn find(&self, value: &str) -> Vec<Range<usize>> {
-        let mut found = self.parts(value);
-        if self.may_have(value) {
-            let whole = self.text.match_indices(value);
-            found.extend(whole.map(|(at, value)| at..at + value.len()));
-        }
-        found
-    }
-
-    /// The same for many values, and which one it is; a part of one has none. A
-    /// list of tokens has one on each line, and for each of them alone the whole
-    /// text is read.
-    pub fn find_all<'v>(
-        &self,
-        values: &'v HashSet<String>,
-    ) -> Result<Vec<(Range<usize>, &'v str)>, BuildError> {
-        let long = values.iter().map(String::as_str);
-        let long: Vec<_> = long.filter(|value| value.len() >= SHORTEST).collect();
-        let mut found = self.all_parts(&long)?;
-        let whole = long.into_iter().filter(|value| self.may_have(value));
-        let whole: Vec<_> = whole.collect();
-        // One that lies over the last of the same value is none, as in `find`.
-        let mut ends = vec![0; whole.len()];
-        for at in any_of(&whole)?.find_overlapping_iter(self.text) {
-            let index = at.pattern().as_usize();
-            if at.start() >= ends[index] {
-                ends[index] = at.end();
-                found.push((at.range(), whole[index]));
+    /// Where any of many values is, and what of the text it is: a part of one has
+    /// none. A list of tokens has one on each line, and to read the whole text for
+    /// each of them takes minutes.
+    pub fn find_all(&self, values: &HashSet<String>) -> Vec<(Range<usize>, &'a str)> {
+        let bytes = self.text.as_bytes();
+        let values = values.iter().map(|value| value.as_bytes());
+        let values: Vec<_> = values.filter(|it| it.len() >= SHORTEST).collect();
+        let mut found = Vec::new();
+        let mut begin = Sorted::new(values.iter().map(|it| it.to_vec()).collect());
+        for at in 0..bytes.len() {
+            // Of several that begin here the longest covers the others.
+            if let Some(length) = begin.whole(&bytes[at..]) {
+                found.push((at..at + length, &self.text[at..at + length]));
             }
         }
-        Ok(found)
-    }
-
-    /// The most that the cuts left of any of these values in each piece.
-    fn all_parts<'v>(
-        &self,
-        values: &[&'v str],
-    ) -> Result<Vec<(Range<usize>, &'v str)>, BuildError> {
-        let mut found = Vec::new();
-        if self.ends.is_empty() || values.is_empty() {
-            return Ok(found);
+        let mut end = Sorted::new(Vec::new());
+        let mut middle = HashSet::new();
+        if self.pieces.len() > 1 {
+            end = Sorted::new(values.iter().map(|it| turned(it)).collect());
+            if self.pieces.len() > 2 {
+                middle.extend(values.iter().flat_map(|it| it.windows(SHORTEST_PART)));
+            }
         }
-        let bytes = self.text.as_bytes();
-        // A piece between two cuts can be the middle of a value.
         let last = self.pieces.len() - 1;
-        let inner = self.pieces[1..last].iter().map(|it| &bytes[it.clone()]);
-        let inner: BTreeSet<_> = inner.filter(|it| it.len() >= SHORTEST_PART).collect();
-        let inner: Vec<_> = inner.into_iter().collect();
-        let (each, mut in_one) = (any_of(&inner)?, HashSet::new());
-        for value in values {
-            let within = each.find_overlapping_iter(value.as_bytes());
-            in_one.extend(within.map(|it| inner[it.pattern().as_usize()]));
-        }
-        // How much of the end of a text is the beginning of a value. Turned
-        // round, how much of its beginning is the end of one.
-        let turned = |it: &[u8]| it.iter().rev().copied().collect::<Vec<_>>();
-        let mut begin: Vec<_> = values.iter().map(|it| it.as_bytes().to_vec()).collect();
-        let mut end: Vec<_> = begin.iter().map(|it| turned(it)).collect();
-        let longest = begin.iter().map(Vec::len).max().unwrap_or_default();
-        begin.sort_unstable();
-        end.sort_unstable();
-        let part = |shown: &[u8], values: &[Vec<u8>]| {
-            let from = shown.len().saturating_sub(longest);
-            let begins_one = |at: &usize| {
-                let next = values.partition_point(|it| **it < shown[*at..]);
-                values
-                    .get(next)
-                    .is_some_and(|it| it.starts_with(&shown[*at..]))
-            };
-            let at = (from..(shown.len() + 1).saturating_sub(SHORTEST_PART)).find(begins_one);
-            at.map_or(0, |at| shown.len() - at)
-        };
         for (index, piece) in self.pieces.iter().enumerate() {
             let shown = &bytes[piece.clone()];
-            if index > 0 && index < last && in_one.contains(shown) {
+            // What lies between two cuts can be the middle of a value.
+            let mut runs = shown.windows(SHORTEST_PART);
+            if 0 < index && index < last && runs.len() > 0 && runs.all(|it| middle.contains(it)) {
                 found.push((piece.clone(), ""));
                 continue;
             }
             if index < last {
-                found.push((piece.end - part(shown, &begin)..piece.end, ""));
+                found.push((piece.end - begin.part(shown)..piece.end, ""));
             }
             if index > 0 {
-                found.push((piece.start..piece.start + part(&turned(shown), &end), ""));
+                found.push((piece.start..piece.start + end.part(&turned(shown)), ""));
             }
         }
         found.retain(|(at, _)| !at.is_empty());
-        Ok(found)
+        match begin.left.min(end.left) {
+            0 => vec![(0..self.text.len(), "")],
+            _ => found,
+        }
     }
 
-    /// Whether a value can be here whole, by its two ends.
-    fn may_have(&self, value: &str) -> bool {
-        let (bytes, has) = (value.as_bytes(), |run: &[u8]| self.runs.contains(run));
-        bytes.len() >= SHORTEST
-            && has(&bytes[..SHORTEST_PART])
-            && has(&bytes[bytes.len() - SHORTEST_PART..])
-    }
-
-    /// Where a cut left a part of a value.
-    fn parts(&self, value: &str) -> Vec<Range<usize>> {
-        let (mut found, bytes) = (Vec::new(), value.as_bytes());
-        if bytes.len() < SHORTEST || self.ends.is_empty() {
+    /// Where a value is, whole or as far as a cut left it.
+    pub fn find(&self, value: &str) -> Vec<Range<usize>> {
+        let mut found = Vec::new();
+        if value.len() < SHORTEST {
+            return found;
+        }
+        let bytes = value.as_bytes();
+        let has = |run: &[u8]| self.runs.contains(run);
+        if has(&bytes[..SHORTEST_PART]) && has(&bytes[value.len() - SHORTEST_PART..]) {
+            let whole = self.text.match_indices(value);
+            found.extend(whole.map(|(at, value)| at..at + value.len()));
+        }
+        if self.ends.is_empty() {
             return found;
         }
         let edges = self.edges.find_overlapping_iter(bytes);
@@ -210,10 +167,79 @@ impl<'a> Text<'a> {
     }
 }
 
-/// The kind that takes no memory by the length of what is looked for.
-fn any_of(texts: &[impl AsRef<[u8]>]) -> Result<AhoCorasick, BuildError> {
-    let kind = Some(AhoCorasickKind::ContiguousNFA);
-    AhoCorasick::builder().kind(kind).build(texts)
+fn turned(text: &[u8]) -> Vec<u8> {
+    text.iter().rev().copied().collect()
+}
+
+/// Values in their order, which finds the one that a text begins with.
+struct Sorted {
+    values: Vec<Vec<u8>>,
+    /// For each the longest other one that it begins with.
+    shorter: Vec<Option<usize>>,
+    begins: HashSet<[u8; SHORTEST_PART]>,
+    longest: usize,
+    /// How many bytes may still be compared. A page can be made of values that
+    /// are all alike, which takes hours: with none left, all of it is hidden.
+    left: usize,
+}
+
+impl Sorted {
+    fn new(mut values: Vec<Vec<u8>>) -> Self {
+        values.sort_unstable();
+        let (mut shorter, mut open) = (Vec::new(), Vec::<usize>::new());
+        for (index, value) in values.iter().enumerate() {
+            while open
+                .last()
+                .is_some_and(|it| !value.starts_with(&values[*it]))
+            {
+                open.pop();
+            }
+            shorter.push(open.last().copied());
+            open.push(index);
+        }
+        let begins = values.iter().filter_map(|it| it.first_chunk().copied());
+        Self {
+            begins: begins.collect(),
+            longest: values.iter().map(Vec::len).max().unwrap_or_default(),
+            shorter,
+            values,
+            left: 1 << 31,
+        }
+    }
+
+    /// How many of them come before a text. None where none begins like it.
+    fn before(&mut self, text: &[u8], or_is_it: bool) -> Option<usize> {
+        let begins = self.begins.contains(text.first_chunk::<SHORTEST_PART>()?);
+        (begins && self.left > 0).then(|| {
+            self.values.partition_point(|it| {
+                self.left = self.left.saturating_sub(it.len().min(text.len()));
+                **it < *text || or_is_it && **it == *text
+            })
+        })
+    }
+
+    /// How long the longest of them is that a text begins with.
+    fn whole(&mut self, text: &[u8]) -> Option<usize> {
+        let mut last = self.before(text, true)?.checked_sub(1);
+        while let Some(value) = last.map(|last| &self.values[last]) {
+            if text.starts_with(value) {
+                return Some(value.len());
+            }
+            self.left = self.left.saturating_sub(value.len());
+            last = self.shorter[last?];
+        }
+        None
+    }
+
+    /// How much of the end of a text is what one of them begins with.
+    fn part(&mut self, text: &[u8]) -> usize {
+        let begins = (text.len().saturating_sub(self.longest)..text.len()).find(|at| {
+            let next = self.before(&text[*at..], false);
+            let next = next.and_then(|next| self.values.get(next));
+            next.is_some_and(|it| it.starts_with(&text[*at..]))
+        });
+        text.len() - begins.unwrap_or(text.len())
+    }
 }
 
 /// A value as Sniper writes it in a URL or a form.
@@ -250,8 +276,8 @@ impl Unseen {
             });
         }
         let mut places = places.into_inner();
-        match Text::new(text).and_then(|within| within.find_all(&self.0)) {
-            Ok(found) => places.extend(found.into_iter().map(|(at, _)| at)),
+        match Text::new(text) {
+            Ok(within) => places.extend(within.find_all(&self.0).into_iter().map(|(at, _)| at)),
             Err(_) => places.push(0..text.len()),
         }
         let mut bytes = text.as_bytes().to_vec();
@@ -1133,6 +1159,35 @@ mod tests {
         let long = "a1B2,token=".repeat(1_000);
         let text = format!("id=1&token={long}&sid={HEX}&page=2");
         assert_eq!(told(&text), [&long, HEX]);
+    }
+
+    // Values that are all alike, and texts in which one begins at each letter.
+    #[test]
+    fn values_that_are_alike_are_found_in_a_moment() {
+        let alike = |count: usize| "x".repeat(count);
+        let nested: Vec<_> = (16..1_400).map(alike).collect();
+        let long = 500_000;
+        let begun = std::time::Instant::now();
+        for (values, text) in [
+            (vec![alike(long)], format!("…{}z", alike(long - 1))),
+            (
+                vec![alike(long)],
+                nested.iter().map(|value| format!("…{value}")).collect(),
+            ),
+            (nested.clone(), alike(1 << 20)),
+            (nested.clone(), format!("{}y", alike(600)).repeat(1_700)),
+            (
+                nested
+                    .into_iter()
+                    .chain([format!("y{}", alike(long))])
+                    .collect(),
+                format!("y{}", alike(long)).repeat(2),
+            ),
+        ] {
+            let shown = Unseen(values.into_iter().collect()).blank(&text, 0);
+            assert!(!shown.contains(&alike(16)));
+            assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+        }
     }
 
     #[test]
