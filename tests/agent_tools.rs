@@ -3204,6 +3204,73 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
     }
 }
 
+// A search shows three places of a request with a few words around each, and the
+// code of a page had to be read part by part to see the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_place_in_the_code_of_a_page_is_shown_with_what_is_around_it() {
+    let fixture = Fixture::start().await;
+    let begins = format!("// 주석\nvar k={{\"access_token\":\"{TOKEN}\"}};\n");
+    let part = |n| format!("/* {n} */{}el.innerHTML=e.data;\n", "x=1;".repeat(120));
+    let code: String = [begins].into_iter().chain((1..=60).map(part)).collect();
+    let js = [("content-type", "text/javascript")];
+    fixture.answer(200, &js, &code).await;
+    let (tools, _messages) = fixture.agent();
+    let search = |arguments: Value| {
+        let tools = tools.clone();
+        async move { tools.call("history_search", arguments).await }
+    };
+
+    let listed = json!({ "contains": "innerhtml", "mime": "javascript" });
+    let listed = search(listed).await.unwrap();
+    assert!(
+        listed.contains("60 places in its bodies: `request`: 1 gives all."),
+        "{listed}"
+    );
+    assert!(!listed.contains("/* 1 */"), "{listed}");
+    let wide = json!({ "contains": "innerhtml", "around": 9_000 });
+    let wide = search(wide).await.unwrap();
+    // 400 before it, of the 480 that part the two.
+    assert!(wide.contains(&"x=1;".repeat(99)), "{wide}");
+    assert!(!wide.contains("/* 1 */"), "{wide}");
+
+    let (mut from, mut places, mut parts) = (1, Vec::new(), 0);
+    loop {
+        let asked = json!({ "contains": "innerhtml", "request": 1, "around": 300, "from": from });
+        let text = search(asked).await.unwrap();
+        assert_hidden("a part", &text);
+        parts += 1;
+        for line in text.lines().filter(|line| line.contains("response body, ")) {
+            let (number, rest) = line.split_once(". response body, ").unwrap();
+            assert_eq!(number.parse::<usize>().unwrap(), places.len() + 1);
+            places.push(rest.split_once(": ").unwrap().0.parse::<usize>().unwrap());
+        }
+        assert!(text.contains("Places in #1: 60."), "{text}");
+        let Some((_, next)) = text.split_once("`from`: ") else {
+            break;
+        };
+        from = next.split_once(' ').unwrap().0.parse().unwrap();
+        assert_eq!(from, places.len() + 1);
+    }
+    assert!(parts > 1 && places.len() == 60, "{parts}: {places:?}");
+    for (number, place) in [(1, places[0]), (60, places[59])] {
+        let read = json!({ "request": 1, "response_body_from": place });
+        let read = tools.call("request_read", read).await.unwrap();
+        let shown = read.split_once("\n\n").unwrap().1;
+        assert!(shown.starts_with("innerHTML=e.data;"), "{number}: {read}");
+    }
+
+    let none = json!({ "contains": TOKEN, "request": 1 });
+    assert_eq!(search(none).await.unwrap(), "No body of #1 has it.\n");
+    fixture
+        .answer(200, &[("content-type", "image/png")], picture(40))
+        .await;
+    let binary = json!({ "contains": "PNG", "request": 2 });
+    let binary = search(binary).await.unwrap();
+    assert!(binary.contains("The response body is binary"), "{binary}");
+    let error = search(json!({ "request": 1 })).await.unwrap_err();
+    assert!(error.contains("`contains`"), "{error}");
+}
+
 // An answer that tells a right guess from a wrong one gives a hidden value away
 // letter by letter, whatever is left out of the answer itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3251,6 +3318,15 @@ async fn a_guess_at_a_hidden_value_is_answered_as_a_wrong_one() {
         (
             "contains",
             Box::new(|guess| ("history_search", json!({ "contains": guess }))),
+        ),
+        (
+            "places",
+            Box::new(|guess| {
+                (
+                    "history_search",
+                    json!({ "contains": guess, "request": 1, "around": 400 }),
+                )
+            }),
         ),
         (
             "query",
@@ -3336,6 +3412,7 @@ async fn a_guess_at_a_hidden_value_is_answered_as_a_wrong_one() {
         ("a position", "access_token=", "completed, 1 of 1"),
         ("contains", "session=", "request-headers"),
         ("contains", "ACCESS_TOKEN\":\"", "#1 GET"),
+        ("places", "ACCESS_TOKEN\":\"", "1. response body, 2: "),
         ("query", "orders/1002?access_token=", "#2 GET"),
         ("both", "GET", "#2 GET"),
         ("stop_on", "access_token", "(stopped here)"),

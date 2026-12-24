@@ -12,6 +12,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
         hidden::{encoded, named, Text, CUT},
@@ -43,8 +44,10 @@ pub(super) const CALL_ENV: &str = "SNIPER_AGENT_CALL";
 /// is the value's, so the agent can tell one sign-in from another. Left in a
 /// header it writes, the value is put back.
 const HIDDEN: &str = "[hidden by Sniper";
-/// Bytes on either side of a hit in History.
+/// Bytes on either side of a hit in History, unless the agent asks for more,
+/// and the most the server gives.
 const AROUND: usize = 40;
+const MOST_AROUND: usize = 400;
 /// Characters of one body in one answer.
 const BODY_PART: usize = 12_000;
 /// Bytes of one binary body in one answer, and of all that are in it.
@@ -166,7 +169,9 @@ fn tool_list() -> Vec<Value> {
         tool(
             "history_search",
             true,
-            "Requests captured in this session, newest first: number, method, URL, status, type and size.",
+            "Requests captured in this session, newest first: number, method, URL, status, type and size. \
+             To read client code, search `mime` javascript for what matters in it, such as postMessage, innerHTML or location, \
+             then give `request` for every place in one file.",
             json!({
                 "contains": text("Text to find in URLs, headers and bodies. Shows where it is, and which request had it first."),
                 "query": text("Text to find in the method, host, path, status or type, or the beginning of a URL."),
@@ -176,6 +181,9 @@ fn tool_list() -> Vec<Value> {
                 "mime": text("Part of the response type, such as json."),
                 "before": number("Only requests older than this number, to go on from a full list."),
                 "limit": number("How many, 50 unless given, 200 at most."),
+                "around": number("Characters to show on either side of `contains`, 40 unless given, 400 at most."),
+                "request": number("Looks for `contains` in the bodies of this request alone and gives every place, with its position for request_read."),
+                "from": number("With `request`: go on from this place."),
             }),
             &[],
         ),
@@ -453,9 +461,16 @@ struct HistorySearch {
     mime: Option<String>,
     before: Option<u64>,
     limit: Option<usize>,
+    around: Option<usize>,
+    request: Option<u64>,
+    from: Option<usize>,
 }
 
 impl HistorySearch {
+    fn around(&self) -> usize {
+        self.around.unwrap_or(AROUND).min(MOST_AROUND)
+    }
+
     /// The rows it is about.
     fn rows(&self) -> HistoryListArgs {
         let status = self.status.as_ref().and_then(|text| text.parse().ok());
@@ -703,6 +718,9 @@ impl Tools {
     async fn history_search(&self, mut search: HistorySearch) -> Result<String> {
         search.contains = search.contains.filter(|value| !value.is_empty());
         search.method = search.method.filter(|method| !method.trim().is_empty());
+        if let Some(number) = search.request {
+            return self.places(number, &search).await;
+        }
         let (mut text, matched) = self.search(&search).await?;
         if !matched && search.read_address() {
             (text, _) = self.search(&search).await?;
@@ -713,6 +731,63 @@ impl Tools {
         };
         self.step(&step, None, None).await;
         Ok(text + &self.tunnels_text(&search).await?)
+    }
+
+    /// Every place in the bodies of one request that has a text, in parts.
+    async fn places(&self, number: u64, search: &HistorySearch) -> Result<String> {
+        let value = search.contains.as_ref();
+        let value = value.context("`request` goes with `contains`")?;
+        let record = as_text(self.record(number).await?);
+        let step = format!("Searched #{number} for “{value}”");
+        self.step(&step, Some(record.id), None).await;
+        let searcher = AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build([value])?;
+        let (limit, around) = (search.rows().limit.unwrap_or_default(), search.around());
+        let (mut text, mut notes) = (String::new(), String::new());
+        let (mut count, mut shown, mut next) = (0, 0, None);
+        let request = Some(("request", &record.request));
+        let response = record.response.as_ref().map(|it| ("response", it));
+        for (side, message) in request.into_iter().chain(response) {
+            if message.body_encoding == BodyEncoding::Base64 {
+                notes += &format!("The {side} body is binary and was not searched.\n");
+                continue;
+            }
+            let mut body = message.body_preview.clone();
+            if message.preview_truncated {
+                notes += &format!("Sniper has only the beginning of the {side} body.\n");
+                body.push(CUT);
+            }
+            // Before it is searched: a guess at a value finds nothing. The
+            // positions are those of `body_text`, which hides it first too.
+            let body = self.hide(&body).await?;
+            let (mut at, mut position) = (0, 0);
+            for place in searcher.find_iter(&body) {
+                position += body[at..place.start()].chars().count();
+                at = place.start();
+                count += 1;
+                if count < search.from.unwrap_or(1) || next.is_some() {
+                    continue;
+                }
+                if shown == limit || text.len() > BODY_PART {
+                    next = Some(count);
+                    continue;
+                }
+                shown += 1;
+                let start = body.floor_char_boundary(at.saturating_sub(around));
+                let end = body.ceil_char_boundary(place.end() + around);
+                let part = one_line(&body[start..end]);
+                text += &format!("{count}. {side} body, {position}: {CUT}{part}{CUT}\n");
+            }
+        }
+        text += &match (count, next) {
+            (0, _) => format!("No body of #{number} has it.\n"),
+            (_, None) => format!("Places in #{number}: {count}.\n"),
+            (_, Some(next)) => {
+                format!("Places in #{number}: {count}. `from`: {next} goes on.\n")
+            }
+        };
+        Ok(text + &notes)
     }
 
     /// The rows of a search as text, and whether its filters let any through.
@@ -732,7 +807,7 @@ impl Tools {
                 status_range: args.status_range,
                 mime: args.mime,
                 value: value.clone(),
-                context: Some(AROUND),
+                context: Some(search.around()),
                 before_sequence: args.before_sequence,
                 // Some seconds of reading, so that "no request has it" is
                 // about all of a long session.
@@ -742,7 +817,7 @@ impl Tools {
             let path = history_search_path(Some(self.session), &args);
             let found: Value = self.get(&(path + without_tunnels)).await?;
             let matched = found["records_considered"] != 0;
-            return Ok((matches_text(&found, limit), matched));
+            return Ok((matches_text(&found, limit, search.around()), matched));
         }
         let path = history_list_path(Some(self.session), &args)?;
         let rows = page_rows(self.get(&(path + without_tunnels)).await?);
@@ -1768,26 +1843,36 @@ fn header_line(line: &str) -> String {
 /// The words around a hit in headers, with what signs in hidden by the name of
 /// its header: a short value is told by nothing else. The first line can have
 /// lost its name, so it is left out, and all of them with a hit in it.
-fn around_in_headers(place: &Value) -> String {
+fn around_in_headers(place: &Value, around: usize) -> String {
     let text = place["context"].as_str().unwrap_or_default();
-    let is_whole = place["offset"].as_u64().unwrap_or_default() <= AROUND as u64;
+    let is_whole = place["offset"].as_u64().unwrap_or_default() <= around as u64;
     let from = match text.find('\n') {
         _ if is_whole => 0,
-        Some(end) if end < AROUND => end + 1,
+        Some(end) if end < around => end + 1,
         _ => return String::new(),
     };
     let lines = text[from..].lines().map(header_line);
     lines.collect::<Vec<_>>().join("\n")
 }
 
-fn matches_text(found: &Value, limit: usize) -> String {
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn matches_text(found: &Value, limit: usize, around: usize) -> String {
     let hits = found["transactions"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let mut text = String::new();
     // They come in the order of capture, and the newest is worth the most.
-    let shown = || hits.iter().rev().take(limit);
-    for hit in shown() {
+    let mut last = None;
+    let mut shown = 0;
+    for hit in hits.iter().rev().take(limit) {
+        // Room for how to go on: the end of a long answer is cut off.
+        if text.len() > ANSWER * 3 / 4 {
+            break;
+        }
+        (last, shown) = (Some(hit), shown + 1);
         text += &format!(
             "#{} {} {}{}\n",
             hit["sequence"],
@@ -1798,15 +1883,24 @@ fn matches_text(found: &Value, limit: usize) -> String {
         let places = hit["matches"].as_array().map_or(&[][..], Vec::as_slice);
         for place in places.iter().take(3) {
             let side = place["side"].as_str().unwrap_or_default();
-            let around = match side {
-                "request-headers" | "response-headers" => around_in_headers(place),
+            let words = match side {
+                "request-headers" | "response-headers" => around_in_headers(place, around),
                 _ => place["context"].as_str().unwrap_or_default().to_string(),
             };
-            let around = around.split_whitespace().collect::<Vec<_>>().join(" ");
-            text += &match around.as_str() {
+            text += &match one_line(&words).as_str() {
                 "" => format!("  {side}\n"),
-                around => format!("  {side}: {CUT}{around}{CUT}\n"),
+                words => format!("  {side}: {CUT}{words}{CUT}\n"),
             };
+        }
+        let in_body = |place: &&Value| {
+            place["side"]
+                .as_str()
+                .is_some_and(|it| it.ends_with("body"))
+        };
+        let count = places.iter().filter(in_body).count();
+        if count > 0 && places.len() > 3 {
+            let number = &hit["sequence"];
+            text += &format!("  {count} places in its bodies: `request`: {number} gives all.\n");
         }
     }
     let count = |name: &str| found[name].as_u64().unwrap_or_default();
@@ -1831,12 +1925,12 @@ fn matches_text(found: &Value, limit: usize) -> String {
     if stopped {
         let (read, all) = (&found["records_scanned"], &found["records_considered"]);
         text += &format!("Searched {read} of {all} requests, the newest first.");
-    } else if hits.len() > limit {
+    } else if hits.len() > shown {
         text += &format!("{} requests have it.", hits.len());
     }
-    if stopped || hits.len() > limit {
+    if stopped || hits.len() > shown {
         text += " Narrow it with `host`, `method` or `mime`";
-        if let Some(last) = shown().last() {
+        if let Some(last) = last {
             text += &format!(", or go on with `before`: {}", last["sequence"]);
         }
         text += ".\n";
@@ -2193,11 +2287,34 @@ mod tests {
                 "matches": [] })
         };
         let found = json!({ "complete": true, "transactions": [hit(3), hit(5), hit(9)] });
-        assert!(matches_text(&found, 2).ends_with("or go on with `before`: 5.\nFirst: #3\n"));
-        assert!(matches_text(&found, 3).ends_with("#3 GET example.com/\nFirst: #3\n"));
+        assert!(
+            matches_text(&found, 2, AROUND).ends_with("or go on with `before`: 5.\nFirst: #3\n")
+        );
+        assert!(matches_text(&found, 3, AROUND).ends_with("#3 GET example.com/\nFirst: #3\n"));
         let none = json!({ "complete": false, "transactions": [], "stopped_by": "byte_budget",
             "records_scanned": 1, "records_considered": 9 });
-        assert!(matches_text(&none, 3).ends_with("`method` or `mime`.\n"));
+        assert!(matches_text(&none, 3, AROUND).ends_with("`method` or `mime`.\n"));
+    }
+
+    #[test]
+    fn a_search_with_much_around_each_place_still_says_how_to_go_on() {
+        let place = json!({ "side": "response-body", "offset": 0, "context": "a".repeat(800) });
+        let hits: Vec<_> = (1..=50)
+            .map(|sequence| {
+                json!({ "sequence": sequence, "method": "GET", "host": "example.com", "path": "/",
+                    "matches": [place, place, place, place] })
+            })
+            .collect();
+        let text = matches_text(&json!({ "complete": true, "transactions": hits }), 50, 400);
+        assert_eq!(text, cut(&text, ANSWER));
+        let shown = text.lines().filter(|line| line.starts_with('#')).count();
+        assert!((5..50).contains(&shown), "{shown}");
+        let on = format!("go on with `before`: {}.\nFirst: #1\n", 51 - shown);
+        assert!(text.ends_with(&on), "{text}");
+        assert!(
+            text.contains("  4 places in its bodies: `request`: 50 gives all.\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2221,9 +2338,9 @@ mod tests {
             json!({ "complete": false, "partly_searched": 1, "unsearchable": 1,
                 "records_scanned": 9, "records_considered": 9, "transactions": transactions })
         };
-        let text = matches_text(&found(json!([])), 3);
+        let text = matches_text(&found(json!([])), 3, AROUND);
         assert_eq!(text, format!("Nothing that could be read has it.\n{part}"));
-        let text = matches_text(&found(json!([hit])), 3);
+        let text = matches_text(&found(json!([hit])), 3, AROUND);
         assert_eq!(text, format!("#3 GET example.com/\n{part}"));
     }
 

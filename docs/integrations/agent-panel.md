@@ -88,6 +88,7 @@ session. The other programs have no such switch.
 | Put shop.example.com in Scope | Shows a card with the new line, and changes Scope when you press **Apply** |
 | Show me the login request | Goes to it in History. It can go to every screen |
 | Where does this cart ID come from? | Finds the requests that have it, and the first of them |
+| Where does the page listen for messages from other windows? | Searches the JavaScript in History, and reads what stands around each place |
 | What differs between the answers to #12 and #15? | Reads only what changed, not both responses |
 | Open shop.example.com and put a shirt in the cart | Opens a browser, reads the page, and clicks and types in it, after a card for each round |
 | Make a sequence of the login and the order | Saves both requests, with the token taken from the first response |
