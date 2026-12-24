@@ -4,7 +4,7 @@ const tcp = require("../web/tcp-capture.js");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture() {
-  const nodes = new Map(), requests = [], sent = [];
+  const nodes = new Map(), requests = [], sent = [], typed = [];
   function node() {
     return { value: "", checked: false, children: [], dataset: {}, listeners: {}, textContent: "", disabled: false, hidden: false, attributes: {},
       classList: { toggle() {} }, setAttribute(k, v) { this.attributes[k] = v; }, addEventListener(e, f) { this.listeners[e] = f; },
@@ -18,11 +18,11 @@ function fixture() {
       requests.push({ path, options, resolve(data, status = 200) { resolve({ ok: status === 200, status, json: async () => data, text: async () => typeof data === "string" ? data : JSON.stringify(data) }); } });
       return promise;
     },
-    onSent: record => sent.push(record)
+    onSent: (record, typing) => { sent.push(record); typed.push(typing); }
   });
   const get = id => document.getElementById(id);
   const editors = () => get("tcpReplayMessages").children.map(block => block.children[0]);
-  return { controller, requests, sent, get, editors };
+  return { controller, requests, sent, typed, get, editors };
 }
 const chunk = (sequence, direction, offset, text) => ({ sequence, direction, offset, data_base64: Buffer.from(text).toString("base64") });
 const record = { id: "c1", target: "db.example.com:5432", status: "closed", server_tls: true,
@@ -132,4 +132,28 @@ test("a refused send keeps the messages for another try", async () => {
   assert.deepEqual(await answer("closed", [chunk(0, "client_to_server", 0, "typed")]), ["typed"]);
   f.controller.load(record);
   assert.deepEqual(f.editors().map(editor => editor.value), ["one", "two"], "another connection fills the form");
+});
+
+// The new connection is selected when its answer comes, and it filled the form
+// with what had been sent.
+test("what is typed while a replay is on its way stays, in the field where it is typed", async () => {
+  const f = fixture();
+  f.controller.load(record);
+  f.get("tcpReplayTextMode").listeners.click();
+  const editor = f.editors()[0];
+  const type = text => { editor.value = text; editor.listeners.input(); };
+  const answer = async id => {
+    const made = { ...record, id, source: "replay", chunks: [chunk(0, "client_to_server", 0, "first")] };
+    f.requests.at(-1).resolve(made); await tick(); f.controller.load(made);
+  };
+  type("first"); f.get("tcpReplaySend").listeners.click();
+  type("next"); await answer("r1");
+  assert.equal(f.editors()[0], editor);
+  assert.deepEqual(f.editors().map(node => node.value), ["next", "two"]);
+  assert.equal(f.typed.at(-1), true);
+  // Left alone, the form is that of the new connection, as before.
+  f.get("tcpReplaySend").listeners.click(); await answer("r2");
+  assert.equal(JSON.parse(f.requests.at(-1).options.body).from, "r1");
+  assert.deepEqual(f.editors().map(node => node.value), ["first"]);
+  assert.equal(f.typed.at(-1), false);
 });
