@@ -21,6 +21,8 @@ use crate::{
 pub const CUT: char = '…';
 /// A shorter value is a word that a text can have for another reason.
 pub(crate) const SHORTEST: usize = 16;
+/// A password is one all the same, where its name tells it.
+const SHORTEST_PASSWORD: usize = 4;
 /// As much of a value beside a cut tells that it is a part of it.
 const SHORTEST_PART: usize = 8;
 
@@ -419,6 +421,17 @@ static LIST: LazyLock<Regex> = LazyLock::new(|| {
 static NEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r#"^\\*["']{GAP},{GAP}(\\*["'])"#)).expect("a valid pattern")
 });
+/// The lists of a HAR file with what was sent, up to the first of its pairs,
+/// a pair of one, and the two texts of a pair.
+static SENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(cookies|queryString|params)"\s*:\s*\["#).expect("a valid pattern")
+});
+static SENT_PAIR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^[\s,]*\{(?:[^{}"]|"(?:[^"\\]|\\.)*")*\}"#).expect("a valid pattern")
+});
+static SENT_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(name|value)"\s*:\s*"((?:[^"\\]|\\.)*)""#).expect("a valid pattern")
+});
 /// What the name of each header has that `mask` hides the value of.
 static SIGNS_IN: LazyLock<Regex> = LazyLock::new(|| {
     let words = "(?i)cookie|auth|token|secret|session|jwt|key|credential|password";
@@ -463,6 +476,17 @@ static SET_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
 /// The end of a value in a URL that is in another, by how deep it is encoded.
 static ENCODED_END: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("(?i)%((?:25)*)(?:26|23|3B)").expect("a valid pattern"));
+/// The password in an address, such as `postgres://shop:…@db.example.com`.
+static IN_ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    let address = r#":(?:\\*/){2}[^\s/?\#"'<>@:\\]*:([^\s/?\#"'<>,\\]+)@"#;
+    Regex::new(address).expect("a valid pattern")
+});
+/// A private key, up to where it ends or something else begins.
+static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    let begins = "-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----";
+    let key = r"((?:[A-Za-z0-9+/=:,.()\s]|-[A-Za-z0-9]|\\+[nrt])*[A-Za-z0-9+/=])";
+    Regex::new(&format!("{begins}{GAP}{key}")).expect("a valid pattern")
+});
 /// What stands beside an AWS secret key, and the runs that can be one.
 static AWS_KEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new("(?:AKIA|ASIA)[A-Z0-9]{16}|(?i:secret.{0,20}key)").expect("a valid pattern")
@@ -497,7 +521,7 @@ fn shortest(name: &str, in_url: bool, after_cut: bool) -> Option<usize> {
     if ends("password passwd passphrase pwd secret secretkey secretaccesskey privatekey")
         || is("passwordconfirm passwordconfirmation password1 password2")
     {
-        Some(4)
+        Some(SHORTEST_PASSWORD)
     } else if ["csrf", "xsrf", "captcha", "turnstile"]
         .iter()
         .any(|word| name.contains(word))
@@ -786,6 +810,18 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             found.push(start..start + its.len());
         }
     }
+    for address in IN_ADDRESS.captures_iter(text) {
+        let password = address.get(1).expect("a password");
+        if is_told(SHORTEST_PASSWORD, password.as_str(), true) {
+            found.push(password.range());
+        }
+    }
+    for key in PRIVATE_KEY.captures_iter(text) {
+        let key = key.get(1).expect("a key").range();
+        if key.len() >= SHORTEST {
+            found.push(key);
+        }
+    }
     // The end of a value whose name was cut off.
     for (at, cut) in text.match_indices(CUT) {
         let from = at + cut.len();
@@ -898,6 +934,25 @@ pub fn in_headers(text: &str) -> Vec<Range<usize>> {
             mask(&pair[1], value, &hide);
         }
     }
+    for list in SENT.captures_iter(text) {
+        let mut rest = &text[list.get(0).expect("whole").end()..];
+        while let Some(pair) = SENT_PAIR.find(rest) {
+            let (mut name, mut value) = ("", "");
+            for part in SENT_TEXT.captures_iter(pair.as_str()) {
+                let its = part.get(2).expect("a text").as_str();
+                match &part[1] {
+                    "name" => name = its,
+                    _ => value = its,
+                }
+            }
+            // A cookie can sign in by any name.
+            let is_one = &list[1] == "cookies" && !value.is_empty();
+            if is_one || tells(&percent_decode(name), value, true) {
+                found.borrow_mut().push(place(value));
+            }
+            rest = &rest[pair.end()..];
+        }
+    }
     for command in CURL.find_iter(text).map(|it| it.as_str()) {
         for option in CURL_OPTION.captures_iter(command) {
             let value = match option.get(3) {
@@ -996,6 +1051,7 @@ mod tests {
 
     // Split so secret scanning does not take a test sample for a leaked key.
     const HEX: &str = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
+    const KEY: &str = concat!("PRIVATE", " KEY-----");
     const AWS: &str = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzzzzzz1234");
 
     #[test]
@@ -1086,6 +1142,18 @@ mod tests {
                 vec!["1", "2", "5f2c9a71d0e84b63aa"],
             ),
             ("[(b'authorization', b'Basic YTpi')]", vec!["YTpi"]),
+            // What a HAR file has of a URL, a form and the cookies.
+            (
+                r#"{"queryString": [{"name":"page","value":"tk81Lmz0"}, {"name":"token","value":"tk81Lmz1"}],
+                "postData":{"params":[{"name":"user","value":"Hunter"},{"value":"Hunter","name":"password"}],
+                "text":""},"cookies":[],"headers":[{"name":"token2","value":"Hunter"}]}"#,
+                vec!["tk81Lmz1", "Hunter"],
+            ),
+            (
+                r#""cookies":[{"name":"a","value":"1\"]","path":"/","httpOnly":true},
+                {"name":"b","value":""},{"name":"c","value":"dark"}],"name":"d","value":"2""#,
+                vec!["1\\\"]", "dark"],
+            ),
             (
                 r#"["Cookie","Authorization","Content-Type","X-Requested-With"], ["token","a b"]"#,
                 vec![],
@@ -1140,6 +1208,10 @@ mod tests {
             many(r#""token":["a","#),
             format!(r#""token":[{}"#, many(r#""a","#)),
             many(id) + &many(&format!("{AWS} ")),
+            many("://a:b"),
+            format!("://{}", many(":b@")),
+            many(&format!("-----BEGIN {KEY}")),
+            format!("-----BEGIN {KEY}{}", many("\\")),
         ] {
             named(&text);
             assert!(begun.elapsed().as_secs() < 30, "{}", &text[..30]);
@@ -1151,6 +1223,9 @@ mod tests {
             many(r"cookie: \n"),
             many("\"cookie\",\""),
             format!("curl {}", many(" -b'")),
+            many(r#""cookies":[{"#),
+            many(r#""params":[{"a":""#),
+            format!(r#""cookies":[{}"#, many(r#"{"name":"a","value":"b"},"#)),
         ] {
             in_headers(&text);
             assert!(begun.elapsed().as_secs() < 30, "{}", &text[..30]);
@@ -1349,6 +1424,27 @@ mod tests {
         let part =
             "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nmy pass word\r\n";
         assert_eq!(told(part), ["my pass word"]);
+        // In the address of a database, and a key that no name stands beside.
+        for (text, value) in [
+            ("url: postgres://shop:Hunter@db.example.com:5432/shop", "Hunter"),
+            ("redis://:p@ss!9@cache.example.com, a@b", "p@ss!9"),
+            (r#"{"db":"mysql:\/\/shop:x1y2z3@db.example.com\/shop"}"#, "x1y2z3"),
+            (
+                "a\n-----BEGIN RSA <KEY>\nMIIEowIBAAKCAQEA\nu1SU1LfVLPHCozMx\n-----END RSA <KEY>\nb",
+                "MIIEowIBAAKCAQEA\nu1SU1LfVLPHCozMx",
+            ),
+            (
+                r"k = '-----BEGIN <KEY>\nMIIEowIBAAKCAQEA\n-----END <KEY>'",
+                "MIIEowIBAAKCAQEA",
+            ),
+            (
+                "-----BEGIN EC <KEY>\nProc-Type: 4,ENCRYPTED\n\nMHcCAQEEIIGk…",
+                "Proc-Type: 4,ENCRYPTED\n\nMHcCAQEEIIGk",
+            ),
+        ] {
+            let text = text.replace("<KEY>", KEY);
+            assert_eq!(told(&text), [value], "{text}");
+        }
         // As far as a cut left it.
         let cut = format!("/cb?access_token={}…", &HEX[..12]);
         assert_eq!(told(&cut), [&HEX[..12]]);
@@ -1456,12 +1552,18 @@ mod tests {
             // Code.
             "var t={password:e.password,token:t.token};n.password=r.password;f('&password='+e+'&a=1')",
             "(\"password:\"),a?t.format(\"x1y2z3\"):0",
+            "f('-----BEGIN <KEY>'+e+'-----END <KEY>');g('MIIEowIBAAKCAQEA')",
+            "-----BEGIN PUBLIC KEY-----\nMIIEowIBAAKCAQEA\n-----END PUBLIC KEY-----",
+            // An address without a password, and one to fill in.
+            "http://example.com:8080/a@b http://example.com:8080, a@b http://example.com:8080?a@b",
+            "ssh://git@example.com:22/a postgres://shop:${PASSWORD}@db.example.com/shop",
             // Another part of the page.
             "/orders?password=\n\nResponse 200\nhunter22",
             "…orders/2026/list-of-orders?page=2…",
             "",
         ] {
-            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+            let text = text.replace("<KEY>", KEY);
+            assert!(told(&text).is_empty(), "{text}: {:?}", told(&text));
         }
     }
 
