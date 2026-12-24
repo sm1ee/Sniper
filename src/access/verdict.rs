@@ -72,6 +72,7 @@ pub(super) fn judge(
         };
         if by_itself.iter().any(|own| holds(own, range))
             || change.noise && is_of_a_form(&units, range)
+            || is_time_spent(&change.at)
         {
             continue;
         }
@@ -120,6 +121,22 @@ fn holds(own: &Range<usize>, change: &Range<usize>) -> bool {
         true => own.start < change.start && change.end < own.end,
         false => own.start <= change.start && change.end <= own.end,
     }
+}
+
+/// Whether a field says how long the answer took. Two answers have the same few
+/// milliseconds often enough, so what the owner got does not show that it moves.
+fn is_time_spent(at: &str) -> bool {
+    let name = at.rsplit('.').next().unwrap_or_default();
+    matches!(
+        &*plain(name),
+        "took"
+            | "elapsed"
+            | "elapsedms"
+            | "latency"
+            | "responsetime"
+            | "executiontime"
+            | "processingtime"
+    )
 }
 
 /// Whether a value is the token of a page or a form, by what is written beside
@@ -331,8 +348,7 @@ mod tests {
         let shell = "<!doctype html><html><head><title>Shop</title></head><body>\
                      <noscript>You need JavaScript.</noscript><div id=root></div>\
                      <script src=/app.js></script></body></html>";
-        let table: Vec<(&str, [TransactionRecord; 3], Verdict)> =
-            vec![
+        let table: Vec<(&str, [TransactionRecord; 3], Verdict)> = vec![
             (
                 "the same data",
                 [json(200, order), json(200, order), json(200, order)],
@@ -487,9 +503,28 @@ mod tests {
             (
                 "a counter beside the data",
                 [3, 4, 5].map(|seen| {
-                    json(200, &format!(r#"{{"seen":{seen},"id":1001,"owner":"ada"}}"#))
+                    json(
+                        200,
+                        &format!(r#"{{"seen":{seen},"id":1001,"owner":"ada"}}"#),
+                    )
                 }),
                 Same,
+            ),
+            (
+                "the time it took, which the owner got twice by chance",
+                [4, 4, 6].map(|took| {
+                    json(
+                        200,
+                        &format!(r#"{{"took":{took},"hits":[{{"id":1001,"owner":"ada"}}]}}"#),
+                    )
+                }),
+                Same,
+            ),
+            (
+                "one number of their own",
+                [42, 42, 7]
+                    .map(|left| json(200, &format!(r#"{{"code":"0000","balance":{left}}}"#))),
+                Different,
             ),
             (
                 "the token of the form is each session's own",
