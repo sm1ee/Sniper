@@ -1835,3 +1835,9 @@ test("whether a session has traffic is read from History, or from the list of se
 test("the page loads the panel before the app", () => {
   assert.ok(html.indexOf('src="/agent.js"') > 0 && html.indexOf('src="/agent.js"') < html.indexOf('src="/app.js"'));
 });
+
+test("the conversation has the ring of the other panes", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  assert.match(html, /id="agentLog"[^>]* tabindex="0"/);
+  assert.match(css, /\.agent-log:focus-visible \{\s*outline: 2px solid var\(--point\);\s*outline-offset: -2px;/);
+});

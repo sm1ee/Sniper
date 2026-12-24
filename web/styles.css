@@ -1529,6 +1529,12 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   -webkit-user-select: text;
 }
 
+/* Inside its edge: around it stands the ring of the system. */
+.agent-log:focus-visible {
+  outline: 2px solid var(--point);
+  outline-offset: -2px;
+}
+
 .agent-log > * {
   flex-shrink: 0;
   margin: 0;
