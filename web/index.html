@@ -1656,8 +1656,8 @@
                   <input id="sequenceNameInput" type="text" autocomplete="off" spellcheck="false" disabled />
                 </label>
                 <div class="toolbar-actions">
+                  <button class="secondary-action keeps-place" id="saveSequenceButton" type="button" disabled hidden>Save</button>
                   <button class="secondary-action" id="addSequenceStepButton" type="button" disabled>Add step</button>
-                  <button class="secondary-action" id="saveSequenceButton" type="button" disabled>Save</button>
                   <button class="primary-action" id="runSequenceButton" type="button" disabled>Run</button>
                 </div>
               </header>
@@ -1666,7 +1666,7 @@
 
             <section class="panel-card sequence-results-card">
               <header class="panel-toolbar">
-                <h2>Run results</h2>
+                <h2>Results</h2>
                 <span class="sequence-run-meta" id="sequenceRunMeta"></span>
               </header>
               <div class="history-table-shell">
@@ -1687,9 +1687,8 @@
                 <table class="mini-table sequence-past-runs">
                   <thead>
                     <tr>
-                      <th>Sequence</th>
-                      <th>Status</th>
                       <th>Time</th>
+                      <th>Status</th>
                     </tr>
                   </thead>
                   <tbody id="sequencePastRunsBody"></tbody>

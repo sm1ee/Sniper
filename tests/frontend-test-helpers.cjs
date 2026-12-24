@@ -184,7 +184,7 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["showSessionViewMenu", "toggleSessionRowDetail"].includes(name))) {
     names = [...new Set([...names, "sessionRowDetailChoices"])];
   }
-  // The Fuzzer's parts that other parts of it call.
+  // Parts of the Fuzzer and of Sequence that other parts of them call.
   for (const [callers, called] of [
     [["visibleFuzzerResults", "renderFuzzerResultsVirtual"], ["fuzzerResultOdd", "fuzzerResultMetric"]],
     [["renderEmptyFuzzerResults", "renderFuzzerResultsVirtual"], ["syncFuzzerNoteColumn", "fuzzerShortNote"]],
@@ -193,6 +193,8 @@ function loadFunctions(names, globals = {}) {
     [["initFuzzerSetupControls"], ["askFuzzerPayloadMode", "offerFuzzerPayloads"]],
     [["renderFuzzerSetup"], ["displayHost", "defaultSummaryPortForScheme", "extractHostPort"]],
     [["fuzzerSetupPreflight", "syncFuzzerNoteColumn"], ["jsonArray"]],
+    [["markSequenceDraftDirty", "renderSequencePanel"], ["syncSequenceSaveButton"]],
+    [["openFirstSequence", "selectSequence", "deleteSequence"], ["openLastSequenceRun"]],
   ]) {
     if (names.some(name => callers.includes(name))) {
       names = [...new Set([...names, ...called.filter(name => !(name in globals))])];

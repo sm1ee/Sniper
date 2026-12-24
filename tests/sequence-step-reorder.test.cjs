@@ -139,7 +139,7 @@ test('each step has named native move buttons with focusable aria-disabled bound
   }));
   const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
   assert.match(css, /\.step-move:focus-visible\s*\{[^}]*outline:/);
-  assert.match(css, /\.step-move\[aria-disabled="true"\]\s*\{[^}]*cursor: not-allowed/);
+  assert.match(css, /\.step-move\[aria-disabled="true"\]:not\(:focus\)\s*\{[^}]*opacity: 0;/);
   assert.match(css, /\.step-move:not\(\[aria-disabled="true"\]\):hover\s*\{[^}]*color: var\(--accent\)/);
   assert.match(css, /\.step-header input\s*\{[^}]*min-width: 0/);
 });

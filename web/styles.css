@@ -5162,6 +5162,15 @@ body.pane-resizing-y {
   cursor: pointer;
   font-size: 1rem;
 }
+/* A step's tools, and the × of a sequence, come with the pointer or the focus.
+   A move with nowhere to go shows only while it has the focus, which stays on
+   it at the first and the last place. */
+@media (hover: hover) {
+  .sequence-step-card:not(:hover, :focus-within) .step-header button,
+  .sequence-list-card .history-row:not(:hover, :focus-within) .seq-delete {
+    opacity: 0;
+  }
+}
 .sequence-step-card .step-note button:hover,
 .fuzzer-target-clear:hover,
 .sequence-step-card .step-header .step-remove:hover {
@@ -5171,8 +5180,10 @@ body.pane-resizing-y {
   color: var(--accent);
 }
 .sequence-step-card .step-move[aria-disabled="true"] {
-  opacity: 0.45;
-  cursor: not-allowed;
+  cursor: default;
+}
+.sequence-step-card .step-move[aria-disabled="true"]:not(:focus) {
+  opacity: 0;
 }
 .sequence-step-card .step-move:focus-visible {
   outline: 2px solid var(--accent);
@@ -5218,13 +5229,29 @@ body.pane-resizing-y {
 .sequence-step-card .step-unset {
   color: var(--warning);
 }
+/* The button stands on the line of the summary, open or not. */
 .sequence-step-card .step-extractions-row {
+  display: grid;
   margin-top: 6px;
   font-size: var(--font-xs);
 }
+.sequence-step-card .step-extractions-row > * {
+  grid-area: 1 / 1;
+}
 .sequence-step-card .step-extractions {
   container: sequence-extractions / inline-size;
-  margin-bottom: 8px;
+}
+.sequence-step-card .ext-add {
+  place-self: start end;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-soft);
+  font-size: var(--font-xs);
+  cursor: pointer;
+}
+.sequence-step-card .ext-add:hover {
+  color: var(--text);
 }
 .sequence-step-card .step-extractions summary {
   cursor: pointer;
@@ -5340,6 +5367,9 @@ body.pane-resizing-y {
 .sequence-editor-card > .sequence-editor-header {
   flex-wrap: wrap;
 }
+.sequence-editor-header > .toolbar-actions {
+  margin-left: auto;
+}
 .sequence-editor-heading {
   flex: 1 1 0;
   min-width: 0;
@@ -5399,7 +5429,6 @@ body.pane-resizing-y {
 .sequence-step-results th:nth-child(3) { width: 68px; }
 .sequence-step-results th:nth-child(4) { width: 84px; }
 .sequence-past-runs th:nth-child(2) { width: 92px; }
-.sequence-past-runs th:nth-child(3) { width: 38%; }
 .sequence-step-results td { vertical-align: top; overflow-wrap: anywhere; }
 .sequence-step-results .seq-select { padding: 0; }
 .sequence-step-values,
@@ -11908,7 +11937,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .fuzzer-running-link { padding: 0; border: 0; background: none; color: var(--point); font-size: var(--font-xs); cursor: pointer; }
 .fuzzer-results-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .fuzzer-results-title .inline-copy { font-size: var(--font-xs); }
-.fuzzer-request-sample + .fuzzer-request-sample { margin-top: 8px; }
+.fuzzer-request-sample + .fuzzer-request-sample { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
 .fuzzer-top-row .toolbar-actions { margin-left: auto; }
 .fuzzer-input-label { margin: 0; padding: 8px 10px; color: var(--text-soft); font-size: var(--font-xs); }
 .fuzzer-template-card > .fuzzer-input-label { border-bottom: 1px solid var(--line); }

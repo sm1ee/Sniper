@@ -90,7 +90,7 @@ test("adding the first local step removes the cue and removing the final step re
     assert.equal(step.extractions.length, 0);
     assert.equal(step.target, null);
     assert.match(f.el("sequenceStepsContainer").innerHTML, /class="step-request-text"/);
-    assert.match(f.el("sequenceStepsContainer").innerHTML, />Add extraction</);
+    assert.match(f.el("sequenceStepsContainer").innerHTML, />Save a value from the response</);
     assert.doesNotMatch(f.el("sequenceStepsContainer").innerHTML, /<details/);
     assert.doesNotMatch(f.el("sequenceStepsContainer").innerHTML, /No steps yet/);
     assert.equal(f.el("runSequenceButton").disabled, false);
@@ -101,6 +101,20 @@ test("adding the first local step removes the cue and removing the final step re
   }
   assert.equal(f.state.sequenceDirty, true);
   assert.equal(f.state.sequenceDraftVersion, 4);
+});
+
+test("Save is there only while something is not saved, and keeps its place", () => {
+  const definition = { id: "seq-1", name: "Login", steps: [] };
+  const f = fixture([definition], structuredClone(definition));
+  f.c.renderSequencePanel();
+  assert.equal(f.el("saveSequenceButton").hidden, true);
+  f.c.markSequenceDraftDirty();
+  assert.equal(f.el("saveSequenceButton").hidden, false);
+  f.state.sequenceDirty = false;
+  f.c.renderSequencePanel();
+  assert.equal(f.el("saveSequenceButton").hidden, true);
+  const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+  assert.match(html, /<button class="[^"]*\bkeeps-place\b[^"]*" id="saveSequenceButton"[^>]* hidden/);
 });
 
 // The × sits beside the step that a click opens, and took it with its request.

@@ -10991,6 +10991,7 @@ function renderToolPanels() {
   if (sequenceVisible) {
     openFirstSequence();
     renderSequencePanel();
+    openLastSequenceRun();
     return;
   }
 
@@ -24358,7 +24359,7 @@ async function loadSequences({ sessionId = currentSequenceSessionId() } = {}) {
   const workspaceGeneration = typeof workspaceStateGeneration !== "undefined" ? workspaceStateGeneration : null;
   const [defsResp, runsResp] = await Promise.all([
     fetch(sequenceSessionPath("/api/sequences", sessionId)),
-    fetch(sequenceSessionPath("/api/sequence-runs?limit=20", sessionId)),
+    fetch(sequenceSessionPath("/api/sequence-runs?limit=200", sessionId)),
   ]);
   await requireOkResponse(defsResp, "Failed to load sequences.");
   await requireOkResponse(runsResp, "Failed to load sequence runs.");
@@ -24473,6 +24474,7 @@ async function selectSequence(id) {
   bumpSequenceDraftVersion();
   state.sequenceRunResult = null;
   renderSequencePanel();
+  openLastSequenceRun();
 }
 
 function bumpSequenceDraftVersion() {
@@ -24482,6 +24484,11 @@ function bumpSequenceDraftVersion() {
 function markSequenceDraftDirty() {
   state.sequenceDirty = true;
   bumpSequenceDraftVersion();
+  syncSequenceSaveButton();
+}
+
+function syncSequenceSaveButton() {
+  document.getElementById("saveSequenceButton").hidden = !state.sequenceDirty;
 }
 
 function sequenceDisplayName(value) {
@@ -24902,9 +24909,8 @@ async function saveCurrentSequence({
     state.selectedSequenceId = savedId;
   }
   state.sequenceDirty = false;
-  if (render) {
-    renderSequencePanel();
-  }
+  if (render) renderSequencePanel();
+  else syncSequenceSaveButton();
   return true;
 }
 
@@ -24961,6 +24967,7 @@ async function deleteSequence(id) {
   await loadSequences({ sessionId });
   openFirstSequence();
   renderSequencePanel();
+  openLastSequenceRun();
 }
 
 async function runCurrentSequence() {
@@ -25137,6 +25144,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   const hasSequence = !!editing;
   addStepBtn.disabled = !hasSequence;
   saveBtn.disabled = !hasSequence;
+  syncSequenceSaveButton();
   // The editor's buttons wait for a sequence to act on.
   for (const button of [addStepBtn, saveBtn, runBtn]) button.classList.toggle("hidden", !hasSequence);
   syncSequenceRunButton();
@@ -25229,7 +25237,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
           <summary>${step.extractions.length} extraction${step.extractions.length === 1 ? "" : "s"}</summary>
           ${extractionsHtml}
         </details>` : ""}
-          <button class="secondary-action ext-add" type="button" data-add-ext="${idx}" aria-label="Add extraction to step ${idx + 1}">Add extraction</button>
+          <button class="ext-add" type="button" data-add-ext="${idx}" aria-label="Save a value from the response of step ${idx + 1}">Save a value from the response</button>
         </div>
       </div>`;
     }).join("") || '<p class="empty-copy">No steps yet.</p>';
@@ -25297,8 +25305,14 @@ function sequenceRunStatusLabel(status) {
 function renderSequenceRuns() {
   const run = normalizeSequenceRunResult(state.sequenceRunResult);
   state.sequenceRunResult = run;
+  const openId = state.selectedSequenceId;
+  // Those of the open sequence. A run whose sequence is gone, and any run while
+  // none is open, comes with its name.
+  const own = state.sequencePastRuns.filter((past) => past.sequence_id === openId);
+  const known = new Set(state.sequenceDefinitions.map((def) => def.id));
+  const named = state.sequencePastRuns.filter((past) => past.sequence_id !== openId && !(openId && known.has(past.sequence_id)));
   document.getElementById("sequenceRunMeta").textContent = run
-    ? `${sequenceDisplayName(run.sequence_name)} · ${sequenceRunStatusLabel(run.status)}` : "";
+    ? `${run.sequence_id === openId ? "" : `${sequenceDisplayName(run.sequence_name)} · `}${sequenceRunStatusLabel(run.status)}` : "";
   document.getElementById("sequenceRunResultsBody").innerHTML = run
     ? run.step_results.map((sr, i) => {
         const label = escapeHtml(sr?.label || `Step ${i + 1}`);
@@ -25317,15 +25331,15 @@ function renderSequenceRuns() {
         <td>${sr?.duration_ms != null ? `${sr.duration_ms.toLocaleString()} ms` : "-"}</td>
       </tr>`;
       }).join("")
-    : `<tr class="empty-row"><td colspan="4">No results yet.</td></tr>`;
+    : own.length ? "" : `<tr class="empty-row"><td colspan="4">No results yet.</td></tr>`;
 
-  document.getElementById("sequencePastRunsBody").innerHTML = state.sequencePastRuns.length
-    ? state.sequencePastRuns.map((r) => `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
-        <td><button type="button" class="seq-select">${escapeHtml(sequenceDisplayName(r.sequence_name))}</button></td>
+  document.getElementById("sequencePastRunsBody").innerHTML = [...own, ...named].map((r, index) =>
+    `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
+        <td><button type="button" class="seq-select">${escapeHtml(formatTimestamp(r.started_at))}</button>${
+          index < own.length ? "" : `<p class="sequence-step-values">${escapeHtml(sequenceDisplayName(r.sequence_name))}</p>`}</td>
         <td>${sequenceRunStatusLabel(r.status)}</td>
-        <td>${escapeHtml(formatTimestamp(r.started_at))}</td>
       </tr>`).join("")
-    : `<tr class="empty-row"><td colspan="3">No past runs</td></tr>`;
+    || `<tr class="empty-row"><td colspan="2">No past runs</td></tr>`;
 }
 
 async function showPastSequenceRun(id) {
@@ -25351,7 +25365,16 @@ function openFirstSequence() {
   state.selectedSequenceId = first.id;
   openSequenceDraft(first);
   state.sequenceDirty = false;
+  state.sequenceRunResult = null;
   bumpSequenceDraftVersion();
+}
+
+// A sequence opens with its newest run. A failed read leaves that run to choose
+// in Past runs.
+function openLastSequenceRun() {
+  if (state.sequenceRunResult || state.sequenceRunning) return;
+  const last = state.sequencePastRuns.find((run) => run.sequence_id === state.selectedSequenceId);
+  if (last) showPastSequenceRun(last.id).catch(console.error);
 }
 
 function normalizeSequenceRunResult(run) {
