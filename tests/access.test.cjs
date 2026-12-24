@@ -47,6 +47,8 @@ class Node {
   }
   focus() { Node.focused = this; }
   scrollIntoView() {}
+  get parentElement() { return this.parent; }
+  get style() { return { setProperty: (name, value) => { this.attributes[name] = value; } }; }
 }
 
 const answer = (verdict, number, status = 200) => ({ verdict, status, response_bytes: 10, request: `r${number}`, number });
@@ -81,6 +83,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
   get("accessForm").append(cancel);
   get("accessModal").append(get("accessForm"));
   get("accessModal").classList.add("hidden");
+  get("accessTable").append(get("accessHead"));
   get("accessDetail").append(close);
   const app = {
     document, session: "s1", step: 0,
@@ -195,6 +198,8 @@ test("what stands out is alone until All is chosen, and a cell opens both answer
   const heads = () => f.get("accessHead").children[0].children.map((head) => head.textContent.replace(/ .$/u, ""));
   assert.deepEqual(heads(), ["Method", "Endpoint", "Owner", "bob", "Signed out"]);
   assert.deepEqual(f.table(), [["GET", "/invoices/7", "ada · 200", "Same", "Refused"]]);
+  // The table is as wide as its columns need, and Endpoint is never squeezed out.
+  assert.equal(f.get("accessTable").attributes["--columns"], 3);
   assert.equal(f.get("accessLeftOut").textContent, "Left out: 2 duplicates, 1 signing out");
   assert.equal(f.get("accessViews").textContent, "Stands out 1All 2");
   assert.ok(f.get("accessRows").querySelector(".warn"));
@@ -317,6 +322,11 @@ test("the page has what the script draws in, and the server gives the script", (
   assert.match(app, /action === "check-access"/);
   assert.match(app, /access: \["templates", "access"\]/);
   assert.match(read("../src/bin/sniper-cli/actions.rs"), /\("access", "Access"\)/);
+  const css = read("../web/styles.css");
+  for (const width of [116, 92]) {
+    assert.ok(css.includes(`.scan-shell .access-table { min-width: calc(232px + var(--columns, 3) * ${width}px); }`), `${width}`);
+    assert.ok(css.includes(`.access-table th:nth-child(n + 3) { width: ${width}px; }`), `${width}`);
+  }
   // What was captured is written as text.
   assert.doesNotMatch(script, /innerHTML|insertAdjacentHTML/);
 });

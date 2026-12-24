@@ -234,6 +234,8 @@
           row.append(head);
         }
         els.Head.replaceChildren(row);
+        // Every column has its width before Endpoint gets the rest.
+        els.Head.parentElement.style.setProperty("--columns", columns.length);
       }
       for (const head of els.Head.querySelectorAll("[data-access-sort]")) {
         const key = head.dataset.accessSort, on = key === sort.key, up = sort.direction === "asc";
