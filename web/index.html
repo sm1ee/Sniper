@@ -2396,12 +2396,12 @@
       <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="curlImportTitle">
         <header class="modal-header">
           <h2 id="curlImportTitle">Import cURL</h2>
+          <button class="modal-close" id="closeCurlImportButton" type="button" aria-label="Close">&times;</button>
         </header>
         <div class="modal-body">
           <textarea id="curlImportInput" class="curl-import-textarea" rows="10" spellcheck="false" placeholder="Paste a cURL command here...&#10;&#10;curl -X POST https://api.example.com/login \&#10;  -H 'Content-Type: application/json' \&#10;  -d '{&quot;user&quot;:&quot;admin&quot;}'" aria-label="cURL command"></textarea>
         </div>
         <footer class="modal-footer">
-          <button class="secondary-action" id="closeCurlImportButton" type="button">Cancel</button>
           <button class="primary-action" id="applyCurlImportButton" type="button">Import</button>
         </footer>
       </div>

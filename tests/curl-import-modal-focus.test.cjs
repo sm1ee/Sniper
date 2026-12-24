@@ -90,7 +90,7 @@ function fixture() {
   const modal = els.curlImportModal;
   const markup = indexSource.slice(indexSource.indexOf('<div class="modal-backdrop hidden" id="curlImportModal">'), indexSource.indexOf('<div class="context-menu hidden" id="replayContextMenu">'));
   for (const [, tag, id] of markup.matchAll(/<(textarea|button)[^>]*id="([^"]+)"[^>]*>/g)) new Element(id, tag.toUpperCase(), modal);
-  assert.deepEqual(modal.children.map(node => node.id), ['curlImportInput', 'closeCurlImportButton', 'applyCurlImportButton']);
+  assert.deepEqual(modal.children.map(node => node.id), ['closeCurlImportButton', 'curlImportInput', 'applyCurlImportButton']);
   document.querySelector = () => mainTab;
   document.createElement = () => {
     const confirm = new Element('confirm', 'DIV', document.body);
@@ -142,16 +142,16 @@ function fixture() {
   }
   return { context, nodes, document, modal, mainTab, opener, state, actions, key,
     emptyOpener: els.replayEmptyImportCurlButton,
-    input: nodes.get('curlImportInput'), cancel: nodes.get('closeCurlImportButton'), apply: nodes.get('applyCurlImportButton') };
+    input: nodes.get('curlImportInput'), close: nodes.get('closeCurlImportButton'), apply: nodes.get('applyCurlImportButton') };
 }
 
-test('named cURL dialog preserves empty-Replay opener focus and Cancel without importing', () => {
+test('named cURL dialog preserves empty-Replay opener focus and closes without importing', () => {
   const f = fixture(); f.emptyOpener.focus(); f.emptyOpener.click();
   assert.equal(f.modal.classList.contains('hidden'), false);
   assert.equal(f.document.activeElement, f.input);
   assert.equal(f.context.curlImportReturnFocus, f.emptyOpener);
   assert.equal(f.input.value, '');
-  f.cancel.click();
+  f.close.click();
   assert.equal(f.modal.classList.contains('hidden'), true);
   assert.equal(f.document.activeElement, f.emptyOpener);
   assert.deepEqual(f.actions, []);
@@ -159,18 +159,18 @@ test('named cURL dialog preserves empty-Replay opener focus and Cancel without i
 
 for (const shiftKey of [false, true]) test(`cURL confines ${shiftKey ? 'Shift+Tab' : 'Tab'} instead of activating the workspace`, () => {
   const f = fixture(); f.context.openCurlImportModal();
-  (shiftKey ? f.input : f.apply).focus();
+  (shiftKey ? f.close : f.apply).focus();
   assert.equal(f.key('Tab', { shiftKey }).defaultPrevented, true);
-  assert.equal(f.document.activeElement, shiftKey ? f.apply : f.input);
+  assert.equal(f.document.activeElement, shiftKey ? f.apply : f.close);
   assert.ok(f.modal.contains(f.document.activeElement));
   if (!shiftKey) { f.key('Enter'); assert.deepEqual(f.actions, []); }
   assert.equal(f.state.activeTool, 'replay');
 });
 
-for (const dismissal of ['Escape', 'Cancel', 'backdrop']) test(`cURL ${dismissal} returns focus to its invoking editor`, () => {
+for (const dismissal of ['Escape', 'Close', 'backdrop']) test(`cURL ${dismissal} returns focus to its invoking editor`, () => {
   const f = fixture(); f.context.openCurlImportModal();
   if (dismissal === 'Escape') f.key('Escape');
-  if (dismissal === 'Cancel') { f.cancel.focus(); f.key('Enter'); }
+  if (dismissal === 'Close') { f.close.focus(); f.key('Enter'); }
   if (dismissal === 'backdrop') { f.document.body.focus(); f.modal.click(); }
   assert.equal(f.modal.classList.contains('hidden'), true);
   assert.equal(f.document.activeElement, f.opener);
@@ -187,9 +187,9 @@ for (const unavailable of ['detached', 'hidden', 'disabled']) test(`cURL dismiss
 
 test('repeated cURL opening preserves its draft and original invoker', () => {
   const f = fixture(); f.context.openCurlImportModal(); f.input.value = 'curl https://example.com/';
-  f.cancel.focus(); f.context.openCurlImportModal();
+  f.close.focus(); f.context.openCurlImportModal();
   assert.equal(f.input.value, 'curl https://example.com/');
-  assert.equal(f.document.activeElement, f.cancel);
+  assert.equal(f.document.activeElement, f.close);
   f.key('Escape'); assert.equal(f.document.activeElement, f.opener);
   f.context.openCurlImportModal(); assert.equal(f.input.value, '', 'a fresh opening still starts a new import');
 });
@@ -230,5 +230,5 @@ test('Tab followed by Enter at the Import boundary cannot activate a background 
   f.key('Tab'); f.key('Enter');
   assert.equal(f.state.activeTool, 'replay');
   assert.deepEqual(f.actions, []);
-  assert.equal(f.document.activeElement, f.input);
+  assert.equal(f.modal.classList.contains('hidden'), true, 'it was the × of the dialog');
 });
