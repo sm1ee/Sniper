@@ -972,20 +972,21 @@ impl Agents {
         self.use_up(token, grant, |conversation| {
             conversation.decide(request, scope)
         })
+        .map(|(kind, _)| kind)
     }
 
-    /// The same for a change.
+    /// The same for a change. True when the person let it through on a card.
     pub fn take_allowance(
         &self,
         token: &str,
         grant: Uuid,
         act: &Act,
         scope: &(Vec<String>, Vec<String>),
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.use_up(token, Some(grant), |conversation| {
             conversation.decide_act(act, scope)
         })
-        .map(|_| ())
+        .map(|(_, by_person)| by_person)
     }
 
     fn use_up(
@@ -993,7 +994,7 @@ impl Agents {
         token: &str,
         grant: Option<Uuid>,
         decide: impl FnOnce(&Conversation) -> Decision,
-    ) -> Result<Kind, String> {
+    ) -> Result<(Kind, bool), String> {
         self.change_run(token, |conversation, _| {
             let by_person = grant
                 .and_then(|grant| conversation.grants.remove(&grant))
@@ -1003,10 +1004,10 @@ impl Agents {
                 Decision::Ask if !by_person => {
                     Err("The person has to allow this request now. Ask again.".to_string())
                 }
-                _ => Ok(conversation
-                    .run
-                    .as_ref()
-                    .map_or(Kind::Claude, |run| run.kind)),
+                _ => {
+                    let run = conversation.run.as_ref();
+                    Ok((run.map_or(Kind::Claude, |run| run.kind), by_person))
+                }
             }
         })
         .unwrap_or_else(|| Err(RUN_ENDED.to_string()))

@@ -1106,13 +1106,23 @@ async fn allow_act(
     if now != act {
         return Err("It changed while the person looked at it. Ask again.".to_string());
     }
-    state.agents.take_allowance(token, grant, &act, &scope)?;
+    let by_person = state.agents.take_allowance(token, grant, &act, &scope)?;
     // Looking a name up tells it to others, so not before this.
     for to in act.sends.iter().chain(&act.through) {
         let going = (&to.request, to.target.as_ref());
         proxy::check_agent_target(state, &context, true, going, &to.says)
             .await
             .map_err(|error| error.to_string())?;
+    }
+    if act.bytes && !by_person {
+        let proxy = context.runtime.upstream_proxy().await;
+        for to in &act.sends {
+            let target = to.target.as_ref();
+            let here = proxy::leads_to_this_machine(&proxy, &to.request, target, true).await;
+            if here.unwrap_or(true) {
+                return Err(crate::agent::acts::BYTES_HERE.to_string());
+            }
+        }
     }
     Ok(act)
 }
@@ -12795,7 +12805,18 @@ mod tests {
             body: serde_json::Value,
             answer: super::Answer,
         ) -> (String, String, u16, String) {
-            let call = self.call(method, path, body);
+            let mut call = self.call(method, path, body);
+            let (title, detail) = self.answer(&mut call, answer).await;
+            let (status, text) = call.await.unwrap();
+            (title, detail, status, text)
+        }
+
+        /// Answers the card of `call`, which goes on: what the card says.
+        async fn answer(
+            &self,
+            call: &mut tokio::task::JoinHandle<(u16, String)>,
+            answer: super::Answer,
+        ) -> (String, String) {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (at, title, detail) = loop {
                 let card = self
@@ -12815,13 +12836,12 @@ mod tests {
                     break card;
                 }
                 if call.is_finished() || tokio::time::Instant::now() > deadline {
-                    panic!("{path} brought up no card: {:?}", call.await);
+                    panic!("no card came up: {:?}", call.await);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             };
             assert!(self.state.agents.answer(self.session, at, answer));
-            let (status, text) = call.await.unwrap();
-            (title, detail, status, text)
+            (title, detail)
         }
 
         fn items(&self) -> Vec<What> {
@@ -14224,7 +14244,8 @@ mod tests {
             "messages": ["b25l", "dHdv"],
         });
         let path = format!("/api/tcp/replay?session_id={}", it.session);
-        let call = it.call("POST", &path, replay);
+        let mut call = it.call("POST", &path, replay);
+        it.answer(&mut call, super::Answer::Send).await;
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut read = [0u8; 16];
         assert_eq!(stream.read(&mut read).await.unwrap(), 3);
@@ -14232,6 +14253,55 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(30), stream.read(&mut read)).await;
         assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
         assert_eq!(call.await.unwrap().0, 403);
+    }
+
+    // A server here may be a proxy, which goes where the bytes say: to Sniper's
+    // own API, that lets this machine in.
+    #[tokio::test]
+    async fn the_person_reads_what_bytes_the_agent_sends_to_this_machine() {
+        use base64::Engine as _;
+        let it = AgentActs::new("sniper-route-agent-bytes-here").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let path = format!("/api/tcp/replay?session_id={}", it.session);
+        let scope = serde_json::json!({
+            "session_id": it.session,
+            "scope_patterns": ["127.0.0.1", "127.1", "localhost", "[::1]"],
+        });
+        let post = reqwest::Method::POST;
+        let set = api_route_json(it.state.clone(), post, "/api/runtime", scope).await;
+        assert_eq!(set.0, 200, "{}", set.1);
+        let message = "GET http://127.0.0.1/api/sessions HTTP/1.1\r\n\r\n";
+        let message = base64::engine::general_purpose::STANDARD.encode(message);
+        let bytes = |host: &str| {
+            serde_json::json!({
+                "target_host": host, "target_port": port, "tls": false, "wait_ms": 50,
+                "messages": [&message],
+            })
+        };
+        for mode in [Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            for host in ["127.0.0.1", "localhost", "127.1", "::1"] {
+                let (title, detail, status, _) = it
+                    .asked("POST", &path, bytes(host), super::Answer::Skip)
+                    .await;
+                assert!(title.starts_with("Send TCP data to "), "{title}");
+                assert!(
+                    detail.contains("GET http://127.0.0.1/api/sessions"),
+                    "{detail}"
+                );
+                assert_eq!(status, 403, "{mode:?} {host}");
+            }
+        }
+        it.state.agents.set_mode(it.session, Mode::Never);
+        let (status, text) = it.at_once("POST", &path, bytes("127.0.0.1")).await;
+        assert_eq!(
+            (status, text.contains("this machine")),
+            (403, true),
+            "{text}"
+        );
+        let nobody = tokio::time::timeout(Duration::from_millis(50), listener.accept()).await;
+        assert!(nobody.is_err(), "bytes went out");
     }
 
     // What it sent is there to read, and it sends no more.

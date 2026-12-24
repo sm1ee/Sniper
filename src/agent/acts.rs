@@ -27,7 +27,7 @@ use crate::{
         url_as_written, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
         RequestTargetOverride,
     },
-    proxy::{check_agent_ask, goes_to},
+    proxy::{check_agent_ask, goes_to, leads_to_this_machine},
     recon::StartRecon,
     runtime::RuntimeSettingsSnapshot,
     sequence::{SequenceDefinition, SequenceStep},
@@ -81,7 +81,15 @@ pub struct Act {
     pub risky: bool,
     /// Why it is refused in "Never ask", where no person would see it.
     pub needs_person: Option<&'static str>,
+    /// Sends bytes in which Sniper reads no request.
+    pub bytes: bool,
 }
+
+/// They may ask a proxy on this machine for Sniper's own API, or for any other
+/// place, and nothing but a person sees that they do.
+pub const BYTES_HERE: &str = "This goes to this machine, where a proxy may listen, so the person \
+                              has to allow it. Name the machine by its address, 127.0.0.1, to \
+                              ask them. In Never ask they have to send it themselves.";
 
 /// Where a request goes.
 #[derive(Clone, Debug)]
@@ -235,6 +243,20 @@ impl Act {
     fn sending(mut self, sends: Vec<Destination>) -> Self {
         self.sends = sends;
         self
+    }
+
+    /// Sends bytes of the agent's own to `to`.
+    async fn sending_bytes(mut self, session: &SessionContext, to: Destination) -> Self {
+        let proxy = session.runtime.upstream_proxy().await;
+        // Not an address: refused later, where all that is sent is looked at.
+        let here = leads_to_this_machine(&proxy, &to.request, None, false).await;
+        if here.unwrap_or(true) {
+            self.always_asks = true;
+            self.risky = true;
+            self.needs_person = Some(BYTES_HERE);
+        }
+        self.bytes = true;
+        self.sending(vec![to])
     }
 
     /// The origins that a round in the browser may act on.
@@ -1420,7 +1442,10 @@ async fn of_the_relay(
             .on("tcp");
             match changed.is_some() && from_client {
                 // Bytes of its own: a send like any other.
-                true => act.sending(vec![Destination::new("http", &to, None)]),
+                true => {
+                    let to = Destination::new("http", &to, None);
+                    act.sending_bytes(session, to).await
+                }
                 false => act,
             }
         }
@@ -1449,7 +1474,8 @@ async fn of_the_relay(
             )
             .detail(detail.concat())
             .on("tcp")
-            .sending(vec![Destination::port(host, port)])
+            .sending_bytes(session, Destination::port(host, port))
+            .await
         }
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
     })

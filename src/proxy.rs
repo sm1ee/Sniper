@@ -1625,11 +1625,7 @@ async fn check_read_one_way(
     let limited = if chain_reads_request(proxy, request, target)? {
         by_agent || proxy.blocks_outside.is_some()
     } else if by_agent {
-        let (_, host, port) = connects_to(request, target)?;
-        let host = build_authority_without_port(&host);
-        let anywhere_here = SocketAddr::from(([0, 0, 0, 0], port));
-        host_belongs_to_this_machine(&host, anywhere_here.ip())
-            || looks_up && name_leads_here(proxy, &host, anywhere_here).await
+        leads_to_this_machine(proxy, request, target, looks_up).await?
     } else {
         false
     };
@@ -1637,6 +1633,21 @@ async fn check_read_one_way(
         bail!("A proxy could read another request in this one, so it is not sent as it is: {why}.");
     }
     Ok(())
+}
+
+/// Whether what goes to `request` or `target` goes to this machine, where the
+/// server may be a proxy. By a name only if it `looks_up`.
+pub(crate) async fn leads_to_this_machine(
+    proxy: &crate::upstream_proxy::UpstreamProxy,
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+    looks_up: bool,
+) -> Result<bool> {
+    let (_, host, port) = connects_to(request, target)?;
+    let host = build_authority_without_port(&host);
+    let anywhere_here = SocketAddr::from(([0, 0, 0, 0], port));
+    Ok(host_belongs_to_this_machine(&host, anywhere_here.ip())
+        || looks_up && name_leads_here(proxy, &host, anywhere_here).await)
 }
 
 /// Whether the agent may ask to send this: what is refused at the send brings

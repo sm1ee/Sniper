@@ -176,7 +176,9 @@ the browser.
 
 A TCP or UDP listener passes on what it gets, so its port counts as Sniper itself.
 The target of a listener that the agent adds or changes has to be one that it may
-send to, and an upstream proxy that it sets cannot be Sniper.
+send to, and an upstream proxy that it sets cannot be Sniper. TCP data of the agent's
+own to a server on this machine shows a card in every mode, and is refused in
+**Never ask**: that server could be a proxy, which goes where the data says.
 
 **Stop** ends the program's run, and with it the attack, the scan, the Recon job,
 the sequence or the TCP replay that it started. **Look only** ends those too. What
