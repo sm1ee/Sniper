@@ -573,12 +573,13 @@ as nearly the same, the page is public: the links in its head change when somebo
 signs in. Press a cell to see both responses with the changes marked.
 
 Only GET and HEAD go out, one request for each endpoint, the newest that was answered
-with a 2xx. Where saved accounts asked for it too, the newest of each goes out. Left
-out are static files, WebSockets, paths that sign out, GraphQL mutations, URLs with a
-key or a one-time code, hosts outside Scope, requests without a sign-in and, with
-**Signed out** off, hosts that none of the accounts is saved for. When the owner looks
-signed out or gets no 2xx, the row says so and nobody else is asked. Each session
-keeps its last 20 checks, and the requests are in HTTP history.
+with a 2xx. Where saved accounts asked for it too, the newest of each goes out. A
+value such as that of `route=` or `action=` chooses a page, so each one is an
+endpoint. Left out are static files, WebSockets, paths that sign out, GraphQL
+mutations, URLs with a key or a one-time code, hosts outside Scope, requests without a
+sign-in and, with **Signed out** off, hosts that none of the accounts is saved for.
+When the owner looks signed out or gets no 2xx, the row says so and nobody else is
+asked. Each session keeps its last 20 checks, and the requests are in HTTP history.
 
 ```bash
 sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run

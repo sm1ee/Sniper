@@ -209,6 +209,25 @@ impl Plan {
     }
 }
 
+/// What a value of the query chooses, where it is a page or an operation: one
+/// path can serve all of a site, and all of GraphQL.
+// shortcut: the usual names only, add one when its pages count as duplicates.
+fn choice(name: &str, value: &str) -> Option<String> {
+    static LITERALS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""(?:[^"\\]|\\.)*"|\b\d[\w.]*|[\s,]+"#).expect("a valid pattern")
+    });
+    match &*name.to_ascii_lowercase() {
+        "operationname" => Some(value.to_string()),
+        "query" if value.contains('{') => Some(LITERALS.replace_all(value, "").into_owned()),
+        "act" | "action" | "cmd" | "do" | "method" | "mode" | "module" | "op" | "operation"
+        | "option" | "r" | "route" | "task" | "view" => {
+            // An id in it is one of many, as in a path.
+            Some(path_group(value).unwrap_or_else(|| value.to_string()))
+        }
+        _ => None,
+    }
+}
+
 /// The place, the path without its ids, and the names in the query.
 type Key = (String, String, Vec<String>);
 
@@ -265,10 +284,9 @@ impl Candidate {
         let place = place_of(record).map_err(|_| LeftOut::Gone)?;
         let mut names: Vec<String> = query
             .iter()
-            .map(|(name, value)| match &**name {
-                // One path serves every operation of GraphQL.
-                "operationName" => format!("{name}={value}"),
-                _ => name.to_string(),
+            .map(|(name, value)| match choice(name, value) {
+                Some(choice) => format!("{name}={choice}"),
+                None => name.to_string(),
             })
             .collect();
         names.sort();
@@ -483,6 +501,21 @@ mod tests {
             "/graphql?operationName=a&query=x",
             "/graphql?operationName=b&query=y"
         ));
+
+        // One script serves every page of some sites.
+        let route = |to: &str| format!("/index.php?route={to}");
+        assert!(!same(&route("account/order"), &route("account/address")));
+        assert!(same(&route("order/1001"), &route("order/1002")));
+        assert!(!same("/member.do?method=list", "/member.do?method=detail"));
+        assert!(same("/story?view=123", "/story?view=124"));
+        assert!(same("/orders?sort=asc", "/orders?sort=desc"));
+        let graphql = |query: &str| format!("/graphql?query={query}");
+        assert!(!same(&graphql("{orders{id}}"), &graphql("{invoices{id}}")));
+        assert!(same(
+            &graphql("{order(id:1001,of:\"ada\"){id}}"),
+            &graphql("{order(id:%201002,%20of:\"bob\")%20{id}}")
+        ));
+        assert!(same("/search?query=tent", "/search?query=lamp"));
 
         // The newest one, but not one that got nothing or that Sniper altered.
         let mut rows = [
