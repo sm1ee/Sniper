@@ -2860,14 +2860,14 @@ function bindEvents() {
             || (current.protobufEditRevision || 0) !== snapshot.revision
             || current.requestText !== snapshot.requestText
             || state.replayMessageViews.request !== "raw") throw new Error("stale-source");
-        const parsed = parseEditableRawRequest(current.requestText, current.baseRequest);
+        const parsed = parseEditableRawRequest(current.requestText, replayDraftBase(current));
         if (globalThis.SniperProtobufFields.editBlockReason(parsed, snapshot.format || "protobuf")) throw new Error("editing-blocked");
         let binary = "";
         for (const byte of bytes) binary += String.fromCharCode(byte);
         const { head } = splitRawHttpMessage(current.requestText);
         let next = `${head}\n\n${btoa(binary)}`;
         // Use the existing framing policy; auto-length off may reject a size change.
-        const updated = parseEditableRawRequest(next, current.baseRequest);
+        const updated = parseEditableRawRequest(next, replayDraftBase(current));
         next = updated._normalizedRawText || next;
         if (!acceptReplayRequestEdit(next, current)) throw new Error("The edited request exceeds Replay's save limit. Use a smaller request.");
         const shown = replayDraftShown(next, current);
@@ -2889,7 +2889,7 @@ function bindEvents() {
         if (!tab || tab.type === "websocket") return null;
         // Inspection never falls back to an older request after a parse error.
         if ((tab.requestText || "").length > 2 * 1024 * 1024) throw new Error("limit");
-        return parseEditableRawRequest(tab.requestText, tab.baseRequest);
+        return parseEditableRawRequest(tab.requestText, replayDraftBase(tab));
       },
       response: () => tab?.responseRecord?.response || null,
     };
@@ -24542,7 +24542,7 @@ async function openFuzzerFromReplay() {
   );
   setReplayTargetInputValidity(validation);
   if (!validation.valid) throw new Error(validation.hostError || validation.portError);
-  const request = parseEditableRawRequest(tab.requestText, tab.baseRequest);
+  const request = parseEditableRawRequest(tab.requestText, replayDraftBase(tab));
   const target = getRepeaterTargetConfig(tab, request);
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
@@ -27423,7 +27423,7 @@ async function sendReplay() {
 
   let request, requestText, target;
   try {
-    const fallback = tab.baseRequest || createDefaultEditableRequest();
+    const fallback = replayDraftBase(tab);
     const replayReqText = tab.requestText || "";
     request = parseEditableRawRequest(replayReqText, fallback);
     if (request.preview_truncated) {
@@ -27738,7 +27738,7 @@ async function followRedirect() {
   if (!locationHeader) return;
 
   // Build new request from current request
-  const fallback = tab.baseRequest || createDefaultEditableRequest();
+  const fallback = replayDraftBase(tab);
   const replayReqText = tab.requestText || "";
   let currentRequest;
   let httpVersion;
@@ -28178,7 +28178,7 @@ function duplicateActiveReplayTab() {
   }
 
   if (!preserveActiveHttpReplayDraftBeforeNavigation(tab, "duplicating this tab")) return;
-  const fallback = tab.baseRequest || createDefaultEditableRequest();
+  const fallback = replayDraftBase(tab);
   const requestText = tab.requestText ?? buildEditableRawRequest(fallback);
   let request = cloneEditableRequest(fallback);
   try {
@@ -28266,7 +28266,7 @@ function replayRequestEditCandidate(tab, newText) {
       && Boolean(document.getElementById("proxySettingAutoContentLength")?.checked);
     request = parseEditableRawRequest(
       newText,
-      tab.baseRequest || createDefaultEditableRequest(),
+      replayDraftBase(tab),
       false,
       { autoContentLength },
     );
@@ -28521,7 +28521,7 @@ function showReplaySendMenu(event) {
 
 // The request of a tab as the server takes it for a send.
 function replayTabSend(tab) {
-  const request = parseEditableRawRequest(tab.requestText || "", tab.baseRequest || createDefaultEditableRequest());
+  const request = parseEditableRawRequest(tab.requestText || "", replayDraftBase(tab));
   if (request.preview_truncated) throw new Error("Cannot send Replay because the request body is preview-truncated. Edit the body or reopen it from the original capture.");
   return {
     request,
@@ -29606,8 +29606,16 @@ function replayTabAutoLabel(tab) {
   return `${tab.sequence}. ${method} ${place}`;
 }
 
+// What the text of a tab does not say. A server that was given beside it is where
+// the request goes, so the text needs no Host for that, and may hold any.
+function replayDraftBase(tab) {
+  const base = tab.baseRequest || createDefaultEditableRequest();
+  if (!tab.targetHost || namesARequestHost(base.host || "")) return base;
+  return { ...base, host: joinAuthority(tab.targetHost, tab.targetPort) };
+}
+
 function deriveRepeaterRequest(tab) {
-  const fallback = tab.baseRequest || createDefaultEditableRequest();
+  const fallback = replayDraftBase(tab);
   try {
     return parseEditableRawRequest(tab.requestText, fallback);
   } catch (_error) {

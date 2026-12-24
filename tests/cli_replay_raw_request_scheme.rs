@@ -151,6 +151,44 @@ async fn a_raw_request_follows_the_cli_scheme_on_an_ip_address_host() {
     }
 }
 
+/// With a server given, `Host` is only text: none, an empty one and one that is
+/// no server are what a test of `Host` sends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_to_a_given_server_needs_no_host() {
+    let fixture = Fixture::start("replay-no-host").await;
+    let port = fixture.upstream_port.to_string();
+    let to_it = ["--host", "http://127.0.0.1", "--port", &port, "--yes"];
+    let file = fixture.dir.join("request.txt");
+    let file = file.to_str().unwrap();
+    for host in ["", "Host:\r\n", "Host: evil.example/@127.0.0.1\r\n"] {
+        std::fs::write(file, format!("GET /raw HTTP/1.1\r\n{host}\r\n")).unwrap();
+        let (ok, placeholder) = fixture.command(&["replay", "open", "--yes"]).await;
+        assert!(ok, "{placeholder}");
+        let filled = tab_id(&placeholder);
+        for start in [
+            vec!["replay", "open"],
+            vec!["replay", "update", "--tab-id", &filled],
+        ] {
+            let args = [&start[..], &["--request-file", file], &to_it].concat();
+            let (ok, tab) = fixture.command(&args).await;
+            assert!(ok, "{host:?} {start:?}: {tab}");
+            let (ok, sent) = fixture
+                .command(&["replay", "send", "--tab-id", &tab_id(&tab), "--yes"])
+                .await;
+            assert!(
+                ok && sent.to_string().contains("plain-http-upstream"),
+                "{host:?} {start:?}: {sent}"
+            );
+        }
+    }
+    // Without a server there is nowhere to send it.
+    std::fs::write(file, "GET /raw HTTP/1.1\r\n\r\n").unwrap();
+    let (ok, refused) = fixture
+        .command(&["replay", "open", "--request-file", file, "--yes"])
+        .await;
+    assert!(!ok && refused.to_string().contains("missing a Host header"));
+}
+
 /// The URL in a request line names where the request is to go. The `Host` of a
 /// request does not: a tab keeps its target under another one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

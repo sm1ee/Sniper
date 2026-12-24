@@ -110,6 +110,12 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["saveTargetScope", "renderTarget"].includes(name))) {
     names = [...new Set([...names, ...["scopeLists", "scopePatternLines", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
   }
+  // What reads the text of a Replay tab gives it the tab's own server.
+  if (names.some(name => ["deriveRepeaterRequest", "replayRequestEditCandidate", "replayTabSend", "sendReplay", "followRedirect",
+    "openFuzzerFromReplay", "duplicateReplayTab"].includes(name))) {
+    names = [...new Set([...names, ...["replayDraftBase", "namesARequestHost", "joinAuthority"].filter(name => !(name in globals))])];
+    context.URL ??= URL;
+  }
   // What sends a tab of Replay looks at the fields of its target first.
   if (names.some(name => ["sendReplay", "sendReplayTabsAtOnce"].includes(name)) && !("replayTargetFieldsAreValid" in globals)) {
     names = [...new Set([...names, "replayTargetFieldsAreValid"])];

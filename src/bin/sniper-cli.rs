@@ -1423,8 +1423,7 @@ impl SignInArgs {
         if !self.is_given() {
             return Ok(());
         }
-        let parsed =
-            parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+        let parsed = read_replay_tab(tab)?;
         let target = replay_send_target_for_tab(tab, &parsed.request)?;
         tab.request_text = self
             .change(api, &parsed.request, target, &tab.request_text)
@@ -13081,9 +13080,15 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
         }
         HistoryCommand::Fuzzer(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let (mut base_request, source_transaction_id, request_text) =
-                resolve_request_source(&api, workspace.session_id, Some(args.id), None, false)
-                    .await?;
+            let (mut base_request, source_transaction_id, request_text) = resolve_request_source(
+                &api,
+                workspace.session_id,
+                Some(args.id),
+                None,
+                false,
+                None,
+            )
+            .await?;
             let target = fuzzer_target(base_request.as_mut(), args.scheme, args.host, args.port)?;
             let target_request_authority = target
                 .as_ref()
@@ -15150,11 +15155,11 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             let explicit_target_update =
                 args.scheme.is_some() || args.host.is_some() || args.port.is_some();
             if args.request_file.is_some() || args.stdin {
-                let (parsed_request, request_text) = read_raw_request_input(
-                    args.request_file,
-                    args.stdin,
-                    tab.base_request.as_ref(),
-                )?;
+                let server = given_server(&args.scheme, &args.host, &args.port)?
+                    .or_else(|| replay_tab_target_as_request(tab));
+                let base = base_beside(tab.base_request.clone(), server);
+                let (parsed_request, request_text) =
+                    read_raw_request_input(args.request_file, args.stdin, base.as_ref())?;
                 if !request_text.trim().is_empty() {
                     // A whole URL names the place to go to, unless `Host` names
                     // another: that is a test of the server the tab goes to.
@@ -15733,7 +15738,8 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     (Some(parsed.request), None, request_text)
                 } else {
                     let id = args.transaction_id;
-                    resolve_request_source(&api, workspace.session_id, id, None, false).await?
+                    resolve_request_source(&api, workspace.session_id, id, None, false, None)
+                        .await?
                 };
             // Another `Host` in a new text is asked of the server the draft has, as
             // in a Replay tab. A whole URL, or --host, names another.
@@ -16127,8 +16133,7 @@ fn replay_tab_label(tab: &ReplayTabState, tabs: &[ReplayTabState]) -> String {
     let (method, path) = if tab.tab_type == "websocket" {
         ("WS".to_string(), tab.ws_path.clone())
     } else {
-        let read =
-            parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref());
+        let read = read_replay_tab(tab);
         let request = read.ok().map(|read| read.request);
         request
             .or_else(|| tab.base_request.clone())
@@ -18365,6 +18370,7 @@ async fn open_replay_tab(api: &ApiClient, input: ReplayOpenInput) -> Result<(Opt
         transaction_id,
         request_file,
         stdin,
+        given_server(&scheme, &host, &port)?,
     )
     .await?;
     let normalized = normalize_target_inputs(scheme, host, port, base_request.as_ref())?;
@@ -18464,6 +18470,42 @@ fn replay_tab_target_as_request(tab: &ReplayTabState) -> Option<EditableRequest>
     target_as_request(&tab.target_scheme, &tab.target_host, &tab.target_port)
 }
 
+/// The server that `--host` names, for a request that is read beside it.
+fn given_server(
+    scheme: &Option<String>,
+    host: &Option<String>,
+    port: &Option<String>,
+) -> Result<Option<EditableRequest>> {
+    if host.as_deref().is_none_or(|host| host.trim().is_empty()) {
+        return Ok(None);
+    }
+    let server = normalize_target_inputs(scheme.clone(), host.clone(), port.clone(), None)?;
+    Ok(target_as_request(
+        &server.scheme,
+        &server.host,
+        &server.port,
+    ))
+}
+
+/// What a request does not say by itself. A server that is given is where it
+/// goes, so its text needs no `Host` for that, and may hold any.
+fn base_beside(
+    base: Option<EditableRequest>,
+    server: Option<EditableRequest>,
+) -> Option<EditableRequest> {
+    let mut base = base?;
+    if let Some(server) = server.filter(|_| !sniper::api::names_a_server(&base.host)) {
+        base.host = server.host;
+    }
+    Some(base)
+}
+
+/// The request in a tab. Keep in step with `replayDraftBase` in web/app.js.
+fn read_replay_tab(tab: &ReplayTabState) -> Result<ParsedEditableRequest> {
+    let base = base_beside(tab.base_request.clone(), replay_tab_target_as_request(tab));
+    parse_editable_raw_request_with_version(&tab.request_text, base.as_ref())
+}
+
 fn target_as_request(scheme: &str, host: &str, port: &str) -> Option<EditableRequest> {
     let (scheme, host, port) = (scheme.trim(), host.trim(), port.trim());
     if scheme.is_empty() || host.is_empty() {
@@ -18471,7 +18513,7 @@ fn target_as_request(scheme: &str, host: &str, port: &str) -> Option<EditableReq
     }
     let default_port = default_port_for_scheme(scheme).to_string();
     let host = if port.is_empty() || port == default_port {
-        host.to_string()
+        format_request_authority(host, None)
     } else {
         let port = normalize_replay_port(port).ok()?.parse::<u16>().ok()?;
         format_request_authority(host, Some(port))
@@ -18573,6 +18615,7 @@ async fn resolve_request_source(
     transaction_id: Option<Uuid>,
     request_file: Option<PathBuf>,
     stdin: bool,
+    server: Option<EditableRequest>,
 ) -> Result<(Option<EditableRequest>, Option<Uuid>, String)> {
     if let Some(transaction_id) = transaction_id {
         let record: TransactionRecord = api
@@ -18585,7 +18628,7 @@ async fn resolve_request_source(
     }
 
     if request_file.is_some() || stdin {
-        let (parsed, request_text) = read_raw_request_input(request_file, stdin, None)?;
+        let (parsed, request_text) = read_raw_request_input(request_file, stdin, server.as_ref())?;
         return Ok((Some(parsed.request), None, request_text));
     }
 
@@ -20484,8 +20527,7 @@ fn replay_tab_request(
     Option<RequestTargetOverride>,
     Option<String>,
 )> {
-    let parsed =
-        parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+    let parsed = read_replay_tab(tab)?;
     let http_version = replay_send_http_version(tab, &parsed);
     let target = replay_send_target_for_tab(tab, &parsed.request)?;
     Ok((parsed.request, target, http_version))
@@ -24100,6 +24142,34 @@ mod tests {
         assert_eq!(target.scheme, "http");
         assert_eq!(target.host, "override.example");
         assert_eq!(target.port, "9443");
+    }
+
+    /// As the window keeps a new tab: its request names no server.
+    #[test]
+    fn a_tab_with_a_server_needs_no_host_in_its_request() {
+        let mut tab = ReplayTabState {
+            base_request: Some(sniper::model::EditableRequest {
+                host: String::new(),
+                ..super::default_editable_request()
+            }),
+            request_text: "GET /a HTTP/1.1\n\n".to_string(),
+            target_scheme: "http".to_string(),
+            target_host: "::1".to_string(),
+            target_port: "80".to_string(),
+            ..Default::default()
+        };
+        let (request, target, _) = super::replay_tab_request(&tab).unwrap();
+        assert_eq!((request.host.as_str(), request.headers.len()), ("[::1]", 0));
+        let target = target.unwrap();
+        assert_eq!(
+            (target.scheme.as_str(), target.host.as_str()),
+            ("http", "::1")
+        );
+        assert_eq!(super::replay_tab_label(&tab, &[]), "0. GET /a");
+
+        tab.target_host.clear();
+        let error = super::replay_tab_request(&tab).unwrap_err().to_string();
+        assert!(error.contains("missing a Host header"), "{error}");
     }
 
     #[test]
