@@ -14093,6 +14093,8 @@ function showFindingCheck(finding, record, compared = false) {
   line.textContent = last
     ? [last.says, last.sign_in && `as ${last.sign_in}`, formatTimestamp(last.at)].filter(Boolean).join(" · ")
     : "Not checked";
+  // Retest sends the control too, and only the request of the finding is on screen.
+  line.title = ["Compare with the control", check?.control].filter(Boolean).join(", ");
   line.setAttribute("aria-pressed", String(compared));
   const names = compared ? ["Control response", "Attack response"] : ["Request", "Response"];
   [els.findingsReqSearchInput, els.findingsResSearchInput].forEach((input, index) => {

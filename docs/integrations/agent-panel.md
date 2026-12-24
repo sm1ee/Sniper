@@ -107,9 +107,9 @@ another session. For those it tells you that you can, in the app.
 
 ## Checking a finding
 
-With a finding the agent can name a control, the same request where the bug must
-not show, and what shows the bug in a response: a status, a text of the body or a
-header, up to three of them. Sniper compares the two captured responses with that
+With a finding the agent can name a control, the same request to the same host
+where the bug must not show, and what shows the bug in a response: a status, a text
+of the body or a header, up to three of them. Sniper compares the two captured responses with that
 at once, and refuses the finding when it does not tell them apart.
 
 Then Sniper itself sends the attack three times and the control once, after one
@@ -124,8 +124,8 @@ came of it:
 | Signed out | The server answered as for nobody: a 401, or its page to sign in on |
 | Not checked | The card was skipped, or the server was busy or could not be reached |
 
-Press the line to see the two responses with what differs marked, and again for the
-request. **Retest** sends the requests once more, a day or a release later: **Still
+Point at the line to see which request the control is. Press it to see the two
+responses with what differs marked, and again for the request. **Retest** sends the requests once more, a day or a release later: **Still
 there**, **Gone** or **Signed out**. A request that was signed in with a sign-in you
 saved goes out with its newest values, and the line says as whom.
 

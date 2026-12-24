@@ -105,6 +105,11 @@ test("the line says what came of it, as whom, and when", () => {
   }
 });
 
+test("the line names the control, which Retest sends too", () => {
+  const f = fixture({ check: { ...check(), control: "GET https://shop.example.com/orders/1001" } });
+  assert.equal(f.line.button.title, "Compare with the control, GET https://shop.example.com/orders/1001");
+});
+
 test("a press opens the two responses with the changes marked, another the request", async () => {
   const f = fixture({ check: check(reproduced) });
   await f.c.compareFindingCheck();

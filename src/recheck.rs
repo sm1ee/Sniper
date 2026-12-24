@@ -54,6 +54,10 @@ pub enum Shows {
 pub struct FindingCheck {
     /// The request where the bug must not show.
     pub control_id: Uuid,
+    /// Its method and address. The person sends it with the request of the
+    /// finding, and sees that one alone.
+    #[serde(default)]
+    pub control: String,
     /// All of it has to be in a response that shows the bug.
     pub shows: Vec<Shows>,
     /// The saved sign-ins that the two requests came with. The name tells it
@@ -120,8 +124,13 @@ impl FindingCheck {
         }
         let control = session.store.get(control_id).await;
         let control = control.ok_or("History does not have the control request.")?;
-        if control.method != attack.method {
-            return Err("The control has to be the same request, with the same method.".into());
+        // It goes out by the button of the person, so it must not lead to a
+        // place that the finding does not name.
+        let place = sign_ins::place_of(&control)?;
+        if control.method != attack.method || sign_ins::place_of(attack)? != place {
+            return Err(
+                "The control has to be the same request, with the same method and host.".into(),
+            );
         }
         for record in [attack, &control] {
             let can_go = validate_runnable_editable_request(&record.editable_request());
@@ -139,6 +148,7 @@ impl FindingCheck {
         };
         Ok(Some(Self {
             control_id,
+            control: format!("{} {place}{}", control.method, control.path),
             shows,
             sign_in: carried(attack),
             control_sign_in: carried(&control),

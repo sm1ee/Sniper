@@ -166,14 +166,18 @@ impl Fixture {
 
     /// Sends a request as the person does, so that History has it.
     async fn capture(&self, method: &str, id: u64, cookie: &str) -> Uuid {
-        let mut headers = vec![json!({ "name": "Host", "value": self.shop })];
+        self.capture_at(&self.shop, method, id, cookie).await
+    }
+
+    async fn capture_at(&self, host: &str, method: &str, id: u64, cookie: &str) -> Uuid {
+        let mut headers = vec![json!({ "name": "Host", "value": host })];
         if !cookie.is_empty() {
             headers.push(json!({ "name": "Cookie", "value": cookie }));
         }
         let request = json!({
             "session_id": self.session,
             "request": {
-                "scheme": "http", "host": self.shop, "method": method,
+                "scheme": "http", "host": host, "method": method,
                 "path": format!("/orders/{id}"), "headers": headers,
             },
         });
@@ -698,4 +702,29 @@ async fn a_run_that_was_stopped_before_the_check_sends_nothing() {
     });
     assert_eq!(told.unwrap_err(), "This agent run has ended.");
     assert_eq!(fixture.seen().len(), 0);
+}
+
+// The person sees the request of the finding, and sends the control with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_control_goes_to_the_same_host_and_is_named() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let elsewhere = fixture.shop.replace("127.0.0.1", "localhost");
+    let elsewhere = fixture.capture_at(&elsewhere, "GET", 1001, ALICE).await;
+    let other = fixture.capture("HEAD", 1001, ALICE).await;
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    for control in [elsewhere, other] {
+        let finding = fixture.finding(attack, control, shows.clone());
+        assert_eq!(
+            fixture.add(&token, finding).await.unwrap_err(),
+            "The control has to be the same request, with the same method and host."
+        );
+    }
+    let id = fixture.add_the_bug(&token).await;
+    let finding = fixture.state.session().await.scanner.get(id).await;
+    assert_eq!(
+        json!(finding)["check"]["control"],
+        format!("GET http://{}/orders/1001", fixture.shop)
+    );
 }

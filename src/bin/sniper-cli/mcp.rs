@@ -258,8 +258,8 @@ fn tool_list() -> Vec<Value> {
                 "detail": text("What is wrong, how to repeat it, and what an attacker gets."),
                 "evidence": text("The part of the response that shows it."),
                 "control": number(
-                    "The captured request where the bug must not show: the same request signed out, with \
-                     another id or with a harmless value.",
+                    "The captured request where the bug must not show: the same request to the same host, \
+                     signed out, with another id or with a harmless value.",
                 ),
                 "shows": {
                     "type": "array",
