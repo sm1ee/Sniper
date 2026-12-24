@@ -112,7 +112,8 @@ impl Way {
         let letter = |from: usize, percent: &str| {
             let end = path[from..].find('/').map_or(path.len(), |at| from + at);
             let mut at = from;
-            while path[at..end].starts_with('%') {
+            // A stray `%` can stand before a letter of several bytes.
+            while path.as_bytes()[at..end].first() == Some(&b'%') {
                 at = (at + 3).min(end);
             }
             let letter = *path.as_bytes()[at..end].first()?;

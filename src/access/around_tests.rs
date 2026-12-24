@@ -51,7 +51,7 @@ fn the_ways_to_write_a_path() {
         assert!(!written(path).iter().any(old), "{path}");
     }
     // Nothing in these can be written in another way, or stands twice.
-    for path in ["/", "/7", "/%ED%95%9C", "/a", "//"] {
+    for path in ["/", "/7", "/%ED%95%9C", "/a", "//", "/%aé/é"] {
         assert!(!written(path).iter().any(|way| way == path), "{path}");
     }
 }
