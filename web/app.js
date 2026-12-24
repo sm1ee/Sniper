@@ -2372,7 +2372,9 @@ function bindEvents() {
       target.place = side === "response" && target.kind !== "retained-packet" ? paneMenuPlace(event) : null;
       paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
       const hideFinding = paneCtx.querySelector?.('[data-pane-action="hide-finding"]');
-      if (hideFinding) hideFinding.textContent = state._hiddenFindings ? "Show again" : "Hide";
+      // The list can change while the menu is open.
+      target.hides = !state._hiddenFindings;
+      if (hideFinding) hideFinding.textContent = target.hides ? "Hide" : "Show again";
       const compareWithBase = paneCtx.querySelector?.('[data-pane-action="compare-with-base"]');
       if (compareWithBase) {
         const label = target.compares ? fuzzerCompareLabel(target.id) : "";
@@ -2475,7 +2477,7 @@ function bindEvents() {
       if (action === "copy-url") copyMenuTargetUrl(target);
       else if (action === "compare-set-base") useFuzzerComparisonBase(target.id);
       else if (action === "compare-with-base") compareSelectedFuzzerResult();
-      else if (action === "hide-finding") hideFindings(target.findings, !state._hiddenFindings);
+      else if (action === "hide-finding") hideFindings(target.findings, target.hides);
       else if (action === "send-to-replay") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;

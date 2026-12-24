@@ -157,6 +157,19 @@ for(const [surface,key] of [['fuzzerResultsBody','transactionId'],['findingsBody
   f.requests[0].resolve({ok:true,json:async()=>record});await tick();
   assert.equal(successful(f),true);
 });
+// The list can change under an open menu, when another window shows a finding again.
+for(const [hidden,label] of [[[],'Show again'],[null,'Hide']])test(`the finding's "${label}" does what it said when it was opened`,()=>{
+  const f=fixture(false,'findingsBody'),asked=[],item=element();
+  f.pane.querySelector=(what)=>what.includes('hide-finding')?item:null;
+  f.c.hideFindings=(ids,hide)=>asked.push([[...ids],hide]);
+  f.state._hiddenFindings=hidden;
+  const row={dataset:{recordId:record.id,findingId:'finding-a'},click(){}};
+  f.els.findingsBody.dispatch('contextmenu',{clientX:10,clientY:10,target:{closest:()=>row}});
+  assert.equal(item.textContent,label);
+  f.state._hiddenFindings=hidden?null:[];
+  f.click('hide-finding');
+  assert.deepEqual(asked,[[['finding-a'],label==='Hide']]);
+});
 test('a captured handshake opens the pane menu, and goes to a WebSocket tab in Replay',async()=>{
   const f=fixture(false,'websocketHandshakeCM'),opened=[];f.state.selectedId=null;f.state.selectedRecord=null;
   Object.assign(f.c,{createWsReplayTab:seed=>opened.push(seed),authorityToTargetState:host=>({host,port:''}),normalizePortValue:Number,
