@@ -518,6 +518,40 @@ async fn a_file_for_each_position_is_sent_line_by_line() {
     assert_eq!(paths(&record), ["one", "two"], "{record}");
 }
 
+// Without a template it told of a request line, and without a mark in one that
+// there are no payloads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_says_what_the_draft_lacks() {
+    let fixture = Fixture::start().await;
+    let run = ["fuzzer", "run", "--yes"];
+    let pitchfork = [&run[..], &["--attack-type", "pitchfork"]].concat();
+    let payload = ["fuzzer", "set-payloads", "--payload", "one", "--yes"];
+    let template = fixture.dir.join("template.txt");
+    std::fs::write(&template, "GET /a HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n").unwrap();
+    let file = template.to_str().unwrap();
+    let template = ["fuzzer", "set-template", "--request-file", file, "--yes"];
+
+    let no_template = "No template is set. Set one first, with `fuzzer set-template`.";
+    let no_mark = "Mark at least one position: ";
+    let steps = [
+        (None, no_template),
+        (Some(&template), "fuzzer payloads are empty"),
+        (Some(&payload), no_mark),
+    ];
+    for (set, says) in steps {
+        if let Some(set) = set {
+            let (exit, answer) = fixture.command(set).await;
+            assert_eq!(exit, 0, "{answer}");
+        }
+        for run in [&run[..], &pitchfork] {
+            let (exit, answer) = fixture.command(run).await;
+            assert_ne!(exit, 0, "{answer}");
+            let told = answer["error"]["message"].as_str().unwrap();
+            assert!(told.contains(says), "{run:?}: {told}");
+        }
+    }
+}
+
 // `Host` is what is sent, and not where it goes: a draft or a step that has a
 // server keeps it, as a Replay tab does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

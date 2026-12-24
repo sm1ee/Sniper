@@ -15865,6 +15865,9 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
         }
         FuzzerCommand::Run(args) => {
             let workspace = load_workspace_state(&api, args.session_id).await?;
+            if workspace.fuzzer.request_text.trim().is_empty() {
+                bail!("No template is set. Set one first, with `fuzzer set-template`.");
+            }
             let parsed_template = parse_fuzzer_template(
                 &workspace.fuzzer.request_text,
                 workspace.fuzzer.base_request.as_ref(),
@@ -15881,8 +15884,6 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             });
             if attack_type == FuzzerAttackTypeArg::Pitchfork {
                 lists_of_each = lists.collect();
-                // The editor keeps the list of a position that was taken away.
-                lists_of_each.truncate(count_positions(&template));
                 // The server knows it by its lists.
                 attack_type = FuzzerAttackTypeArg::BatteringRam;
             } else {
@@ -15891,6 +15892,9 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             if payloads.is_empty() && lists_of_each.iter().all(Vec::is_empty) {
                 bail!("fuzzer payloads are empty");
             }
+            // The editor keeps the list of a position that was taken away. Where
+            // none is marked, the server says that.
+            lists_of_each.truncate(count_positions(&template));
             let shortest = shortest_list(&lists_of_each);
 
             let started: FuzzerAttackRecord = api
