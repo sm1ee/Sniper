@@ -4105,7 +4105,10 @@ fn default_session_metadata(name: &str) -> SessionMetadata {
 /// A group's name as it is kept, held to a session name's rules. None takes
 /// the session out of its group.
 fn session_group_name(group: Option<&str>) -> Result<Option<String>> {
-    let Some(group) = group.map(str::trim).filter(|group| !group.is_empty()) else {
+    // Default is the session list's name for no group: one with that name would
+    // stand beside it and look the same.
+    let named = |group: &&str| !group.is_empty() && !group.eq_ignore_ascii_case("default");
+    let Some(group) = group.map(str::trim).filter(named) else {
         return Ok(None);
     };
     if group.len() > MAX_SESSION_NAME_BYTES {
@@ -9068,9 +9071,13 @@ mod tests {
             2
         );
 
-        // A blank name takes the session out of its group.
-        registry.set_session_group(plain.id, Some("  ")).unwrap();
-        assert_eq!(listed(&registry, plain.id).group, None);
+        // A blank name takes the session out of its group, and so does the one
+        // that the list has for no group.
+        for none in ["  ", " default "] {
+            registry.set_session_group(plain.id, Some("acme")).unwrap();
+            registry.set_session_group(plain.id, Some(none)).unwrap();
+            assert_eq!(listed(&registry, plain.id).group, None, "{none:?}");
+        }
         assert!(registry.set_session_group(made.id, Some("a\nb")).is_err());
         assert!(registry
             .set_session_group(
