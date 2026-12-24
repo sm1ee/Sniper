@@ -1779,6 +1779,30 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   margin: 0;
 }
 
+/* Above what scrolls in it, on the line of the button that copies it. */
+.agent-code.is-named {
+  border-radius: 8px;
+  background: var(--panel-code);
+}
+
+.agent-code-name {
+  display: block;
+  padding: 6px 12px 0;
+  color: var(--text-dim);
+  font-size: var(--font-xs);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.agent-code.is-named pre {
+  padding-top: 4px;
+}
+
+/* A line is laid out by itself: one more word does not move the others. */
+.agent-code pre > span {
+  display: block;
+}
+
 /* Over the block, so that a block without it in view is as wide as the text. */
 .agent-code .agent-copy {
   position: absolute;

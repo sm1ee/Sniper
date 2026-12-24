@@ -91,8 +91,7 @@
 
   // `number`, `picture` and `code` make the nodes of a request's number, of the
   // picture it got, and of a block of code, where these do something. `code`
-  // also gets the word after the fence, and nothing while the block is still
-  // being written.
+  // also gets the word after the fence, and whether the block is whole.
   function prose(text, make, { number, picture, code = (text) => make("pre", "", text) } = {}) {
     const words = (text) => inline(text, make, { number, picture });
     const lines = text.split("\n"), blocks = [];
@@ -141,7 +140,12 @@
         // Without the indent of the item it is in, which is no part of the code.
         const inside = new RegExp(`^\\s{0,${line.search(/\S/)}}`);
         for (at += 1; at < lines.length && !/^\s*```/.test(lines[at]); at += 1) block.push(lines[at].replace(inside, ""));
-        blocks.push(code(block.join("\n"), at < lines.length ? line.match(/```\s*(\S*)/)[1].toLowerCase() : ""));
+        const whole = at < lines.length;
+        // Not half of it, which can be the name of another language.
+        const word = whole || block.length ? line.match(/```\s*(\S*)/)[1].toLowerCase() : "";
+        // The half of the fence that ends it.
+        if (!whole && /^\s*`{1,2}$/.test(block.at(-1))) block.pop();
+        blocks.push(code(block.join("\n"), word, whole));
       } else if (/^\s*\|/.test(line) && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(lines[at + 1] || "")) {
         endParagraph();
         const row = (tag, source) => make("tr", "", cells(source).map((cell) => make(tag, "", words(cell))));
@@ -382,10 +386,11 @@
       entry.node.replaceChildren(...parts);
     }
 
+    // `text` gives it when it is pressed: a block grows while it stands there.
     function copyButton(text) {
       const copy = button("agent-copy", "", async () => {
         try {
-          await app.copy(text);
+          await app.copy(text());
         } catch (error) {
           return app.fail(error);
         }
@@ -396,11 +401,48 @@
       copy.setAttribute("aria-label", "Copy");
       return copy;
     }
-    const codeBlock = (text) => make("div", "agent-code", [make("pre", "", text), copyButton(text)]);
+    // A block of code, in the colours of its language. It keeps its lines while
+    // it grows: with each word the last one alone is read, drawn and laid out.
+    function codeBlock(text, word, kept = {}) {
+      if (kept.word !== word) {
+        const language = root.SniperAgentCode?.codeLanguage(word, app.code), pre = make("pre");
+        const name = language ? [make("span", "agent-code-name", language.name)] : [];
+        const node = make("div", "agent-code" + (language ? " is-named" : ""), [...name, pre, copyButton(() => kept.text)]);
+        Object.assign(kept, { word, language, pre, node, lines: [] });
+      }
+      const { language, pre, lines } = kept, next = text.split("\n");
+      const changed = lines.findIndex((line, at) => line.text !== next[at]);
+      for (const { node } of changed < 0 ? [] : lines.splice(changed)) node.remove();
+      for (const text of next.slice(lines.length)) {
+        const { tokens, open } = language?.read(text, lines.at(-1)?.open) || { tokens: [] };
+        const parts = [];
+        let at = 0;
+        for (const { cls, from, to } of tokens) {
+          parts.push(document.createTextNode(text.slice(at, from)), make("span", cls, text.slice(from, to)));
+          at = to;
+        }
+        const node = make("span", "", [...parts, document.createTextNode(text.slice(at) + "\n")]);
+        pre.append(node);
+        lines.push({ text, open, node });
+      }
+      kept.text = text;
+      return kept.node;
+    }
+    // Leaves what is in its place already where it is: taken out and put back,
+    // a block of code would lose where it is scrolled to.
+    function place(node, children) {
+      children.forEach((child, at) => {
+        const now = node.children[at];
+        if (!now) node.append(child);
+        else if (now !== child) now.replaceWith(child);
+      });
+      for (const rest of [...node.children].slice(children.length)) rest.remove();
+    }
     // What the parts of an answer are here. An image stays the same node while
-    // the answer goes on, or it would be text again for a moment with each word.
-    function answers(images) {
-      let at = 0;
+    // the answer goes on, or it would be text again for a moment with each word,
+    // and so does a block of code.
+    function answers({ images, blocks }) {
+      let at = 0, nth = 0;
       const kept = (text, made) => {
         const key = at++ + text;
         if (!images.has(key)) images.set(key, made());
@@ -410,7 +452,7 @@
         number: (part) => button("agent-number", part, () => app.openNumber(Number(part.slice(1))).catch(app.fail)),
         picture: (part, words, number) => kept(part, () => shows(
           make("span", "", part), "agent-shown", `/api/agent/captured/${number}?session_id=${session}`, words || "Image")),
-        code: (text, kind) => (kind === "svg" ? kept(text, () => drawing(text)) : codeBlock(text)),
+        code: (text, word, whole) => (word === "svg" && whole ? kept(text, () => drawing(text)) : codeBlock(text, word, blocks[nth++] ||= {})),
       };
     }
 
@@ -418,9 +460,9 @@
     // browser runs nothing of it and reads nothing from elsewhere.
     function drawing(text) {
       const drawn = drawable(text);
-      if (!drawn) return codeBlock(text);
+      if (!drawn) return codeBlock(text, "svg");
       const source = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(drawn);
-      return make("div", "", [shows(codeBlock(text), "agent-shown is-drawing", source, "Drawing", text)]);
+      return make("div", "", [shows(codeBlock(text, "svg"), "agent-shown is-drawing", source, "Drawing", text)]);
     }
 
     // The images that were loaded since the last frame. One by one, each would have
@@ -481,8 +523,9 @@
       node.className = "agent-" + item.kind;
       if (item.kind === "agent") {
         // The answer a turn ended with can be copied as the agent wrote it.
-        const done = item.took === undefined ? [] : [make("div", "agent-done", [copyButton(item.text)])];
-        node.replaceChildren(...prose(item.text, make, answers(entry.images ||= new Map())), ...done);
+        const done = item.took === undefined ? [] : [make("div", "agent-done", [copyButton(() => item.text)])];
+        entry.kept ||= { images: new Map(), blocks: [] };
+        place(node, [...prose(item.text, make, answers(entry.kept)), ...done]);
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
       } else {

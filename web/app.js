@@ -12850,6 +12850,7 @@ function bindAgentPanel() {
     openScreen: openAgentScreen,
     changed: (screen) => reloadForAgent(screen).catch((error) => console.error(error)),
     signedInAs: async (id) => window.SniperSignIns.controller.nameOf(replayTabById(id)),
+    code: { line: codeLineTokens, mode: inferBodyHighlightMode },
     tab(id) {
       const tab = replayTabById(id);
       if (!tab) return null;
@@ -40668,7 +40669,7 @@ function mapTokenClass(legacyCls) {
 }
 
 /** Parse an HTML-highlighted line into [{cls, start, end}] token ranges. */
-function extractTokenRanges(htmlStr, plainText) {
+function extractTokenRanges(htmlStr, plainText, classOf = mapTokenClass) {
   const ranges = [];
   const tagRe = /<span class="([^"]+)">([^<]*)<\/span>/g;
   const entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#039;": "'", "&nbsp;": "\u00a0" };
@@ -40682,7 +40683,7 @@ function extractTokenRanges(htmlStr, plainText) {
     textOffset += decodeText(htmlStr.slice(htmlOffset, m.index)).length;
     const text = decodeText(m[2]);
     const end = textOffset + text.length;
-    const cls = mapTokenClass(m[1]);
+    const cls = classOf(m[1]);
     if (cls && text && plainText.slice(textOffset, end) === text) {
       ranges.push({ cls, from: textOffset, to: end });
     }
@@ -40690,6 +40691,14 @@ function extractTokenRanges(htmlStr, plainText) {
     htmlOffset = tagRe.lastIndex;
   }
   return ranges;
+}
+
+/** The tokens of a line of code in the agent's answers, as HTTP and Replay have them. */
+function codeLineTokens(line, mode) {
+  const html = mode === "request" || mode === "response" ? highlightStartLine(line, mode)
+    : mode === "header" ? highlightHeaderLine(line) : highlightBodyLine(line, mode);
+  // A comment is a comment in every language there, and not in the colour of a word.
+  return extractTokenRanges(html, line, (cls) => (cls === "token-meta" ? "token-version" : cls));
 }
 
 // A body line longer than this, such as minified JSON, is coloured in parts.

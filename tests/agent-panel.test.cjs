@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 const { createController, drawable, fitImage, prose } = require("../web/agent.js");
+const { codeLanguage } = require("../web/agent-code.js");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
@@ -35,6 +36,7 @@ class Node {
   insertBefore(node, before) { node.parent = this; this.children.splice(this.children.indexOf(before), 0, node); }
   replaceChildren(...nodes) { this.own = ""; this.children = []; this.append(...nodes); }
   remove() { this.parent.children = this.parent.children.filter((child) => child !== this); }
+  replaceWith(node) { const { parent } = this; node.parent?.children.includes(node) && node.remove(); node.parent = parent; parent.children[parent.children.indexOf(this)] = node; }
   setAttribute(name, value) { this.attributes[name] = value; }
   addEventListener(kind, run) { (this.listeners[kind] ||= []).push(run); }
   fire(kind, event = {}) {
@@ -86,6 +88,12 @@ const AGENTS = {
   choice: { agent: "claude" },
 };
 
+// The tokens of a line as app.js has them.
+const { codeLineTokens } = loadFunctions(["codeLineTokens", "extractTokenRanges", "mapTokenClass", "escapeHtml",
+  "highlightStartLine", "highlightRequestTarget", "highlightQueryString", "highlightHeaderLine", "highlightHeaderValue", "highlightBodyLine",
+  "highlightJsonLine", "highlightMarkupLine", "highlightMarkupToken", "highlightMarkupAttributes", "highlightMarkupPunctuation"]);
+const codeLine = (...of) => [...codeLineTokens(...of)].map(({ cls, from, to }) => ({ cls, from, to }));
+
 function fixture({ agents = AGENTS, refuse = {} } = {}) {
   const nodes = new Map(), calls = [], menus = [], picks = [], failures = [], app = {};
   const document = new Node();
@@ -96,6 +104,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
   };
   document.createElement = (tag) => new Node(tag);
   document.createElementNS = (_, tag) => new Node(tag);
+  document.createTextNode = (text) => Object.assign(new Node("#text"), { own: text });
   const get = document.getElementById;
   get("agentPanel").className = get("agentEnd").className = "hidden";
   get("agentLog").clientHeight = 400;
@@ -126,6 +135,7 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     changed: (screen) => calls.push("changed " + screen),
     tab: (id) => app.tabs[id] || null,
     signedInAs: async (id) => app.tabs[id].carries,
+    code: { line: (...of) => (app.read.push(of), codeLine(...of)), mode: () => "json" }, read: [],
   });
   const controller = createController(app);
   controller.show("s1");
@@ -277,6 +287,84 @@ test("an answer is read in the time its length takes, whatever it repeats", () =
   assert.ok(performance.now() - start < 1000, `${performance.now() - start} ms`);
 });
 
+// Each line of a block with what is coloured in it.
+const coloured = (f) => f.get("agentLog").all((node) => node.tag === "pre").map((pre) => pre.children
+  .map((line) => line.children.map((part) => (part.tag === "span" ? `<${part.className.replace("token-", "")} ${part.textContent}>` : part.textContent)).join("")).join(""));
+
+test("code has the colours of its language, and stays the text it is", () => {
+  for (const [word, name, text, shown] of [
+    ["bash", "Bash", "# don't\nfor i in 1; do curl -X POST \"http://example.com/#$i\" --data '{\n\"a\": 1}'; done\necho a#b",
+      "<version # don't>\n<js-keyword for> i <js-keyword in> <json-number 1>; <js-keyword do> curl <method -X> POST <js-string \"http://example.com/#><url $i><js-string \"> <method --data> <js-string '{>"
+      + "\n<js-string \"a\": 1}'>; <js-keyword done>\necho a#b"],
+    ["py", "Python", "def a():\n  \"\"\"It's\n  long\"\"\"\n  return None # x", "<js-keyword def> a():\n  <js-string \"\"\"It's>\n<js-string   long\"\"\">\n  <js-keyword return> <js-keyword None> <version # x>"],
+    ["yaml", "YAML", "a: it's\n- url: http://example.com/#a # b", "<json-key a>: it's\n- <json-key url>: http://example.com/#a <version # b>"],
+    ["sql", "SQL", "select 'a' /* b\nc */ from t", "<js-keyword select> <js-string 'a'> <version /* b>\n<version c */> <js-keyword from> t"],
+    ["rust", "Rust", "fn a<'b>() { 'c' }", "<js-keyword fn> a<'b>() { <js-string 'c'> }"],
+    ["go", "Go", "s := `a\nb` // c", "s := <js-string `a>\n<js-string b`> <version // c>"],
+    ["java", "Java", "return a1; // b", "<js-keyword return> a1; <version // b>"],
+    ["php", "PHP", "echo $a; # b", "<js-keyword echo> <url $a>; <version # b>"],
+    ["ruby", "Ruby", "@a = nil", "<url @a> = <js-keyword nil>"],
+    ["diff", "Diff", "--- a\n@@ -1 @@\n-b\n+c\n d", "<version --- a>\n<url @@ -1 @@>\n<cookie-name -b>\n<method +c>\n d"],
+    ["json", "JSON", "{\n  \"a\": 1\n}", "{\n  <json-key \"a\"><punctuation :> <json-number 1>\n}"],
+    ["http", "HTTP", "GET /a?b=1 HTTP/1.1\nContent-Type: application/json\n\n{\"a\": true}",
+      "<method GET> <target /a><punctuation ?><query-key b><punctuation =><query-value 1> <version HTTP/1.1>\n<header Content-Type><punctuation :> <plain application/json>\n\n{<json-key \"a\"><punctuation :> <json-boolean true>}"],
+    ["html", "HTML", "<img src=x onerror=alert(1)>", null],
+    ["nothing", null, "for <b> in 1", "for <b> in 1"],
+  ]) {
+    const f = fixture();
+    f.say([{ id: 1, kind: "agent", text: "```" + word + "\n" + text + "\n```" }]);
+    const [pre] = f.get("agentLog").all((node) => node.tag === "pre");
+    assert.equal(pre.textContent, text + "\n");
+    if (shown) assert.equal(coloured(f)[0], shown + "\n");
+    const [head] = f.get("agentLog").all((node) => node.className === "agent-code-name");
+    assert.equal(head?.textContent ?? null, name);
+    assert.ok(!f.get("agentLog").all((node) => ["img", "b"].includes(node.tag)).length);
+  }
+});
+
+test("a token never loses or doubles a letter", () => {
+  const parts = ["'", '"', "`", "\\", "#", "$", "/*", "*/", '"""', "--", "//", "a", "for", "1", " ", ":", "-x", "@", "{", "}", "+", "\n"];
+  let next = 7;
+  const any = () => parts[(next = (next * 48271) % 2147483647) % parts.length];
+  for (const word of ["bash", "yaml", "sql", "py", "ruby", "php", "go", "rust", "java", "c", "diff"]) {
+    const { read } = codeLanguage(word, {});
+    for (let round = 0; round < 200; round += 1) {
+      let open;
+      for (const line of Array.from({ length: 30 }, any).join("").split("\n")) {
+        const got = read(line, open);
+        let at = 0;
+        for (const { from, to } of got.tokens) {
+          assert.ok(from >= at && to > from && to <= line.length, `${word}: ${line}`);
+          at = to;
+        }
+        ({ open } = got);
+      }
+    }
+  }
+});
+
+test("a block that is being written keeps its lines, and reads the last one alone again", () => {
+  const f = fixture(), rows = Array.from({ length: 40 }, (_, at) => `  "field ${at}": ${at},`);
+  const says = (text) => f.say([{ id: 1, kind: "agent", text: "Look:\n```json\n" + text }]);
+  const block = () => f.get("agentLog").all((node) => node.tag === "pre")[0];
+  // Half a word can be the name of another language.
+  f.say([{ id: 1, kind: "agent", text: "Look:\n```js" }]);
+  assert.deepEqual(f.get("agentLog").all((node) => node.className === "agent-code-name"), []);
+  says(rows.join("\n"));
+  const pre = block(), lines = [...pre.children];
+  assert.equal(f.app.read.length, 40);
+  f.app.read = [];
+  says(rows.join("\n") + ' "more"');
+  assert.equal(block(), pre);
+  assert.deepEqual(pre.children.slice(0, 39), lines.slice(0, 39));
+  assert.deepEqual(f.app.read, [[rows[39] + ' "more"', "json"]]);
+  // The end of the block comes one letter after the other.
+  for (const end of ["\n`", "\n``", "\n```", "\n```\nDone"]) says(rows.join("\n") + end);
+  assert.equal(block(), pre);
+  assert.equal(pre.textContent, rows.join("\n") + "\n");
+  assert.deepEqual(pre.children.slice(0, 39), lines.slice(0, 39));
+});
+
 test("a number the agent names opens that request, and a block of code can be copied", async () => {
   const f = fixture();
   f.say([{ id: 1, kind: "agent", text: "Compare **#12** with (#7), not a#3, http://example.com/#4 or `#5`.\n\n```\ncurl http://example.com\n```" }]);
@@ -297,7 +385,7 @@ test("a drawing is code until it is whole and shows, and is an image then", () =
   const says = (text) => f.say([{ id: 1, kind: "agent", text }]);
   says("The flow:\n```svg\n" + SVG);
   assert.equal(f.get("agentLog").all((node) => node.tag === "img").length, 0, "it is still being written");
-  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [SVG]);
+  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [SVG + "\n"]);
   says("The flow:\n```svg\n" + SVG + "\n```");
   const [image] = f.get("agentLog").all((node) => node.tag === "img");
   assert.equal(image.src, "data:image/svg+xml;charset=utf-8," + encodeURIComponent(SVG));
@@ -360,7 +448,7 @@ test("a drawing that could multiply itself stays code", () => {
   const f = fixture();
   f.say([{ id: 1, kind: "agent", text: "```svg\n" + inDrawing(uses) + "\n```\n```svg\n" + entities + "\n```" }]);
   assert.equal(f.get("agentLog").all((node) => node.tag === "img").length, 0);
-  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [inDrawing(uses), entities]);
+  assert.deepEqual(seen(f, "pre").map((node) => node.textContent), [inDrawing(uses), entities].map((text) => text + "\n"));
 
   assert.equal(drawable(entities), null);
   for (const [name, inside] of Object.entries(more)) assert.equal(drawable(inDrawing(inside)), null, name);

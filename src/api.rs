@@ -473,6 +473,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/app.js", script!("app.js"))
         .route("/tcp-capture.js", script!("tcp-capture.js"))
         .route("/agent.js", script!("agent.js"))
+        .route("/agent-code.js", script!("agent-code.js"))
         .route("/replay-changes.js", script!("replay-changes.js"))
         .route("/sign-ins.js", script!("sign-ins.js"))
         .route("/access.js", script!("access.js"))
