@@ -1953,7 +1953,8 @@ fn matches_text(found: &Value, limit: usize, around: usize) -> String {
         text += ".\n";
     }
     // Of what this agent may see: the search left out what is hidden from it.
-    match hits.first().filter(|_| found["complete"] == true) {
+    // One that stopped never came to the oldest.
+    match hits.first().filter(|_| !stopped) {
         Some(first) => text + &format!("First: #{}\n", first["sequence"]),
         None => text,
     }
@@ -2358,7 +2359,7 @@ mod tests {
         let text = matches_text(&found(json!([])), 3, AROUND);
         assert_eq!(text, format!("Nothing that could be read has it.\n{part}"));
         let text = matches_text(&found(json!([hit])), 3, AROUND);
-        assert_eq!(text, format!("#3 GET example.com/\n{part}"));
+        assert_eq!(text, format!("#3 GET example.com/\n{part}First: #3\n"));
     }
 
     #[test]

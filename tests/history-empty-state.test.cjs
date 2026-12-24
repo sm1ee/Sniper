@@ -269,7 +269,9 @@ test("the line above the list says that the bodies are searched, then where the 
     [{ transactions: [{ sequence: 7 }], complete: true, items }, "First in #4"],
     [{ transactions: [], complete: true, items }, "First in #4"],
     [{ transactions: [], complete: true, items: [] }, ""],
-    [{ transactions: [{ sequence: 7 }], complete: false, items }, ""],
+    // A cut body somewhere is in every real session; a search that stopped never came to the oldest.
+    [{ transactions: [{ sequence: 7 }], complete: false, items }, "First in #4"],
+    [{ transactions: [{ sequence: 7 }], complete: false, stopped_by: "byte_budget", items }, ""],
   ]) {
     const f = bodySearchFixture(outcome), first = f.els.historyFirst;
     f.c.getVisibleEntries = () => [{ item: http }];
@@ -279,7 +281,8 @@ test("the line above the list says that the bodies are searched, then where the 
     assert.equal(f.message(), "Searching bodies…");
     await done;
     assert.deepEqual([first.textContent, first.disabled, first.classList.contains("hidden")], [line, false, !line]);
-    if (outcome.complete) {
+    assert.equal(/could not be searched/.test(first.title), !!line && !outcome.complete);
+    if (!outcome.stopped_by) {
       const asked = Object.fromEntries(f.calls[1].searchParams);
       assert.deepEqual([asked.q, asked.sort_key, asked.sort_direction, asked.limit], ["access_token", "index", "asc", "1"]);
       assert.equal(asked.body_hits, outcome.transactions.length ? "7" : undefined, "the rows of the list, and no others");

@@ -6968,7 +6968,7 @@ async function searchHistoryBodies() {
   if (hits.length) scheduleRefresh({ resetScroll: true });
   else renderHistory();
   renderHistoryFirst();
-  if (!complete || hits.length < transactions.length) return;
+  if (stoppedBy || hits.length < transactions.length) return;
   // A host, a path or a header brings rows as well: the list says which is first.
   const rows = await fetch(buildTransactionsPageUrl({
     limit: 1, queryState: { ...asked, bodyHits: search.numbers, sortKey: "index", sortDirection: "asc" },
@@ -6978,14 +6978,15 @@ async function searchHistoryBodies() {
 }
 
 // Beside the count: that the bodies are being searched, then where the text was
-// first. A search that left something out cannot tell that.
+// first. A search that stopped never came to the oldest, so it cannot tell that.
 function renderHistoryFirst() {
-  const { running, first } = (state.query && historyBodySearch()) || {};
+  const { running, first, complete } = (state.query && historyBodySearch()) || {};
   const shown = running || (first && state._historyEntries?.length > 0);
   els.historyFirst.classList.toggle("hidden", !shown);
   els.historyFirst.disabled = !!running;
   els.historyFirst.textContent = running ? "Searching bodies…" : shown ? `First in #${first.sequence}` : "";
-  els.historyFirst.title = !running && shown ? `${first.method} ${first.host}${first.path}` : "";
+  els.historyFirst.title = !running && shown
+    ? `${first.method} ${first.host}${first.path}${complete ? "" : "\nSome bodies could not be searched."}` : "";
 }
 
 // The text a person selected in a message, in every request that has it.

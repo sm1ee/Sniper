@@ -347,7 +347,8 @@ In the UI, select a value of 4 to 200 characters in a request or a response and
 choose **Find "…"** from the right-click menu. It lists every request that has the
 value, bodies included, among those your filters let through. **First in #4**
 beside the count goes to the oldest of them, which tells you where the value came
-from. It is missing when some bodies could not be searched.
+from. A body that was cut or could not be read is not searched, and the button's tooltip
+says so. When there are too many matches, the button is missing.
 
 ## Reading one transaction
 
