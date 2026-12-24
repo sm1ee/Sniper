@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use crate::{
     model::{BodyEncoding, WebSocketFrameDirection, WebSocketFrameKind},
-    proxy::{open_upstream_websocket, UpstreamWebSocketConnectError},
+    proxy::open_upstream_websocket,
+    session::SessionContext,
 };
 
 const MAX_WS_REPLAY_FRAMES_PER_CONNECTION: usize = 10_000;
@@ -355,7 +356,9 @@ impl WsReplayStore {
         self.connections.write().await.insert(id, conn);
     }
 
-    /// Connect to a WebSocket server.
+    /// Connect to a WebSocket server. `log_in` is the session whose event log
+    /// says why it did not open.
+    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
         &self,
         id: Uuid,
@@ -364,6 +367,7 @@ impl WsReplayStore {
         extra_headers: Vec<(String, String)>,
         upstream_insecure: bool,
         proxy: crate::upstream_proxy::UpstreamProxy,
+        log_in: Option<Arc<SessionContext>>,
     ) -> Result<()> {
         // Build the tungstenite request with custom headers
         let mut request = url.into_client_request().context("invalid WebSocket URL")?;
@@ -413,10 +417,12 @@ impl WsReplayStore {
 
         // Connect in the background
         let connections = Arc::clone(&self.connections);
+        let url = url.to_string();
         tokio::spawn(Abortable::new(
             async move {
                 match open_upstream_websocket(request, upstream_insecure, &proxy, None).await {
                     Ok(connected) => {
+                        drop(log_in);
                         let mut ws_stream = connected.websocket;
                         if !connection_is_current(&connections, id, &conn).await {
                             let _ = ws_stream.close(None).await;
@@ -567,15 +573,15 @@ impl WsReplayStore {
                             return;
                         }
                         c.status = WsReplayStatus::Error;
-                        c.error = Some(match error {
-                            UpstreamWebSocketConnectError::Http { status, .. } => {
-                                format!("HTTP error: {status}")
-                            }
-                            UpstreamWebSocketConnectError::Other(error) => format!("{error:#}"),
-                        });
+                        c.error = Some(error.why(true));
                         c.sender = None;
                         c.task_abort = None;
                         c.writer_abort = None;
+                        drop(c);
+                        if let Some(session) = log_in {
+                            error.log(&session, "replay", &url, None).await;
+                            session.schedule_state_persist();
+                        }
                     }
                 }
             },
@@ -1412,7 +1418,7 @@ mod tests {
         let owner = Uuid::new_v4();
         let url = format!("ws://{addr}/");
         store
-            .connect(id, owner, &url, Vec::new(), false, Default::default())
+            .connect(id, owner, &url, Vec::new(), false, Default::default(), None)
             .await
             .unwrap();
 
@@ -1483,10 +1489,10 @@ mod tests {
         let store = WsReplayStore::new();
         let owner = Uuid::new_v4();
         let url = format!("ws://{addr}/");
-        for error in [None, Some("HTTP error: 403 Forbidden")] {
+        for error in [None, Some("the server answered 403 Forbidden")] {
             let id = Uuid::new_v4();
             store
-                .connect(id, owner, &url, Vec::new(), false, Default::default())
+                .connect(id, owner, &url, Vec::new(), false, Default::default(), None)
                 .await
                 .unwrap();
             let mut snapshot = store.snapshot(id).await.unwrap();
@@ -1523,6 +1529,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1559,6 +1566,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap_err();
@@ -1599,6 +1607,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1631,6 +1640,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap();
@@ -1663,6 +1673,7 @@ mod tests {
                 Vec::new(),
                 false,
                 Default::default(),
+                None,
             )
             .await
             .unwrap_err();

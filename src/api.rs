@@ -10467,6 +10467,7 @@ async fn ws_replay_connect(
             extra_headers,
             upstream_insecure,
             upstream_proxy,
+            Some(Arc::clone(&session)),
         )
         .await
     {
@@ -15048,6 +15049,38 @@ mod tests {
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
         assert!(body.is_empty());
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_websocket_that_does_not_open_is_in_the_log() {
+        let (state, data_dir) = test_state("sniper-route-ws-replay-log");
+        let session = state.session().await;
+        let connect = serde_json::json!({
+            "session_id": session.id(), "id": Uuid::new_v4(), "scheme": "ws",
+            // Nobody listens there.
+            "host": "127.0.0.1", "port": 1, "path": "/live?token=1", "headers": [],
+        });
+        let path = "/api/replay/ws-connect";
+        let (status, body) =
+            api_route_json(state.clone(), reqwest::Method::POST, path, connect).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        let started = std::time::Instant::now();
+        let entry = loop {
+            let entries = session.event_log.snapshot(None).await;
+            if let Some(entry) = entries.into_iter().find(|entry| entry.source == "replay") {
+                break entry;
+            }
+            assert!(started.elapsed().as_secs() < 30, "nothing in the Logger");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(entry.title, "WebSocket connect failed");
+        assert!(entry.message.contains("os error"), "{}", entry.message);
+        assert!(
+            entry.message.ends_with(", for ws://127.0.0.1:1/live?…"),
+            "{}",
+            entry.message
+        );
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

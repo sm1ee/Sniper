@@ -2071,9 +2071,9 @@ fn error_chain(error: &reqwest::Error) -> String {
 
 /// What the alert means with which a server ended TLS for want of a client
 /// certificate: its own name is all that the error has.
-fn client_certificate_hint(error: &reqwest::Error) -> &'static str {
+fn client_certificate_hint(error: &(dyn std::error::Error + 'static)) -> &'static str {
     use rustls::AlertDescription::{BadCertificate, CertificateRequired, HandshakeFailure};
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let mut source = Some(error);
     while let Some(cause) = source {
         match cause.downcast_ref::<rustls::Error>() {
             Some(rustls::Error::AlertReceived(CertificateRequired | BadCertificate)) => {
@@ -6378,15 +6378,33 @@ async fn forward_websocket_request(
     .await
     {
         Ok(response) => response,
-        Err(UpstreamWebSocketConnectError::Http {
-            status,
-            headers,
-            body,
-            cut,
-        }) => {
-            let mut notes = vec![format!(
-                "Upstream WebSocket handshake returned HTTP {status}"
-            )];
+        Err(error) => {
+            let url = websocket_url(&forwarded_request).unwrap_or_default();
+            error.log(&session, "proxy", &url, Some(ws_meta.id)).await;
+            let UpstreamWebSocketConnectError::Http {
+                status,
+                line,
+                headers,
+                body,
+                cut,
+            } = error
+            else {
+                let message = format!("WebSocket connect failed: {}", error.why(true));
+                let notes = merge_notes(request_notes, vec![message.clone()]);
+                return ws_meta
+                    .persist_error_quiet(
+                        &state,
+                        &session,
+                        StatusCode::BAD_GATEWAY,
+                        message,
+                        notes,
+                        None,
+                        request_color,
+                        "websocket connect failure",
+                    )
+                    .await;
+            };
+            let mut notes = vec![format!("Upstream WebSocket handshake returned HTTP {line}")];
             notes.extend(cut.map(|cut| format!("The response body is incomplete: {cut:#}")));
             let response_capture = MessageRecord::from_headers_and_body(
                 &headers,
@@ -6409,22 +6427,6 @@ async fn forward_websocket_request(
             )
             .await;
             return rebuild_response(headers, status, body, &forwarded_request.method);
-        }
-        Err(UpstreamWebSocketConnectError::Other(error)) => {
-            let message = format!("WebSocket connect failed: {error}");
-            let notes = merge_notes(request_notes, vec![message.clone()]);
-            return ws_meta
-                .persist_error_quiet(
-                    &state,
-                    &session,
-                    StatusCode::BAD_GATEWAY,
-                    message,
-                    notes,
-                    None,
-                    request_color,
-                    "websocket connect failure",
-                )
-                .await;
         }
     };
 
@@ -10005,12 +10007,60 @@ pub(crate) struct ConnectedWebSocket {
 pub(crate) enum UpstreamWebSocketConnectError {
     Http {
         status: StatusCode,
+        /// The status with the server's own words for it.
+        line: String,
         headers: HeaderMap,
         body: Bytes,
         /// Why the body did not come in full.
         cut: Option<anyhow::Error>,
     },
+    /// The server wrote something else, which begins with this line.
+    Unreadable(anyhow::Error, String),
     Other(anyhow::Error),
+}
+
+impl UpstreamWebSocketConnectError {
+    /// Why it did not open. `quoted` is with what the server wrote, which the
+    /// event log must not have.
+    pub(crate) fn why(&self, quoted: bool) -> String {
+        match self {
+            Self::Http { line, .. } if quoted => format!("the server answered {line}"),
+            Self::Http { status, .. } => format!("the server answered {status}"),
+            Self::Unreadable(error, line) if quoted => {
+                format!("{error:#}. The server answered {line:?}")
+            }
+            Self::Unreadable(error, _) | Self::Other(error) => {
+                format!("{error:#}{}", client_certificate_hint(error.as_ref()))
+            }
+        }
+    }
+
+    /// `row` is the one in HTTP, which a WebSocket of Replay has not.
+    pub(crate) async fn log(
+        &self,
+        session: &SessionContext,
+        source: &str,
+        url: &str,
+        row: Option<Uuid>,
+    ) {
+        let title = "WebSocket connect failed";
+        let message = format!("{}, for {}", self.why(false), target_for_the_log(url));
+        let (log, level) = (&session.event_log, EventLevel::Warn);
+        match row {
+            Some(id) => {
+                let about = ("history", id);
+                log.push_about(level, source, title, message, about).await
+            }
+            None => log.push(level, source, title, message).await,
+        };
+    }
+}
+
+/// The first line of what a server wrote, as far as a note shows it.
+fn first_line(read: &[u8]) -> String {
+    let line = read.split(|byte| b"\r\n".contains(byte)).next();
+    let line = String::from_utf8_lossy(line.unwrap_or_default());
+    line.chars().take(200).collect()
 }
 
 async fn connect_upstream_websocket(
@@ -10073,6 +10123,7 @@ pub(crate) async fn open_upstream_websocket(
         .connect(&host, port)
         .await
         .map_err(UpstreamWebSocketConnectError::Other)?;
+    let mut read = BytesMut::new();
     let handshake = async {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -10092,37 +10143,37 @@ pub(crate) async fn open_upstream_websocket(
             let name = rustls::pki_types::ServerName::try_from(name)?;
             let config = crate::ws_tls::client_config(upstream_insecure);
             let connector = tokio_rustls::TlsConnector::from(config);
-            MaybeTlsStream::Rustls(connector.connect(name, stream).await?)
+            let stream = connector.connect(name, stream).await;
+            MaybeTlsStream::Rustls(stream.context("TLS handshake failed")?)
         } else {
             MaybeTlsStream::Plain(stream)
         };
         stream.write_all(&upstream_request).await?;
         stream.flush().await?;
-        let mut read = BytesMut::new();
         loop {
             if stream.read_buf(&mut read).await? == 0 {
                 bail!("the server closed the connection");
             }
-            if let Some((head, response)) = HandshakeResponse::try_parse(&read)? {
-                return Ok((stream, key, response, read.split_off(head)));
+            // Its chain says the same thing three times.
+            let parsed = HandshakeResponse::try_parse(&read).map_err(|error| anyhow!("{error}"))?;
+            if let Some((head, response)) = parsed {
+                return Ok((stream, key, response, head));
             }
             if read.len() > MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES {
                 bail!("the response head exceeds {MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES} bytes");
             }
         }
     };
-    let failed = |error: anyhow::Error| {
-        UpstreamWebSocketConnectError::Other(error.context("upstream WebSocket handshake failed"))
+    let answered = tokio::time::timeout(WEBSOCKET_HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .unwrap_or_else(|_| Err(anyhow!("upstream WebSocket handshake timed out")));
+    let line = first_line(&read);
+    let (stream, key, response, head) = match answered {
+        Ok(answered) => answered,
+        Err(error) if line.is_empty() => return Err(UpstreamWebSocketConnectError::Other(error)),
+        Err(error) => return Err(UpstreamWebSocketConnectError::Unreadable(error, line)),
     };
-    let (stream, key, response, read) =
-        match tokio::time::timeout(WEBSOCKET_HANDSHAKE_TIMEOUT, handshake).await {
-            Ok(answered) => answered.map_err(failed)?,
-            Err(_) => {
-                return Err(UpstreamWebSocketConnectError::Other(anyhow!(
-                    "upstream WebSocket handshake timed out"
-                )))
-            }
-        };
+    let read = read.split_off(head);
 
     let status = response.status();
     let headers = response.headers().clone();
@@ -10137,15 +10188,24 @@ pub(crate) async fn open_upstream_websocket(
             )
             .await
         };
+        let said = line.split_once(' ').map_or("", |(_version, said)| said);
         return Err(UpstreamWebSocketConnectError::Http {
             status,
+            // `403 ` has none.
+            line: match said.trim_end().contains(' ') {
+                true => said.to_string(),
+                false => status.to_string(),
+            },
             headers,
             body,
             cut,
         });
     }
     if let Some(error) = websocket_accept_error(&headers, &key, offered_protocols.as_ref()) {
-        return Err(failed(anyhow!(error)));
+        return Err(UpstreamWebSocketConnectError::Unreadable(
+            anyhow!(error),
+            line,
+        ));
     }
 
     Ok(ConnectedWebSocket {
@@ -16732,10 +16792,15 @@ mod tests {
         });
 
         let direct = Default::default();
-        assert!(matches!(
-            connect_upstream_websocket(&request, false, &direct, None).await,
-            Err(UpstreamWebSocketConnectError::Other(_))
-        ));
+        let Err(UpstreamWebSocketConnectError::Other(refused)) =
+            connect_upstream_websocket(&request, false, &direct, None).await
+        else {
+            panic!("the certificate is taken");
+        };
+        assert_eq!(
+            format!("{refused:#}"),
+            "TLS handshake failed: invalid peer certificate: UnknownIssuer"
+        );
         let Ok(mut connected) = connect_upstream_websocket(&request, true, &direct, None).await
         else {
             panic!("the WebSocket does not open");

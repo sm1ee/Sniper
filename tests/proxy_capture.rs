@@ -1765,6 +1765,71 @@ async fn a_refused_upgrade_keeps_its_whole_body() {
     }
 }
 
+/// The notes of the one row, and what the Logger says of it.
+async fn why_no_websocket(state: &AppState) -> (String, String) {
+    let session = state.session().await;
+    let row = session.store.list(&ListFilters::default()).await[0].id;
+    let notes = session.store.get(row).await.unwrap().notes.join(" | ");
+    let logged = session.event_log.snapshot(None).await;
+    let logged: Vec<_> = (logged.into_iter())
+        .filter(|entry| entry.title == "WebSocket connect failed")
+        .map(|entry| entry.message)
+        .collect();
+    (notes, logged.join(" | "))
+}
+
+// The row said "upstream WebSocket handshake failed" and nothing else, and the
+// Logger had no line.
+#[tokio::test]
+async fn a_websocket_that_does_not_open_says_why() {
+    for (answer, noted, logged) in [
+        (
+            "",
+            "WebSocket connect failed: the server closed the connection",
+            "the server closed the connection",
+        ),
+        (
+            "HTTP/1.1 403 Origin not allowed\r\nContent-Length: 0\r\n\r\n",
+            "Upstream WebSocket handshake returned HTTP 403 Origin not allowed",
+            "the server answered 403 Forbidden",
+        ),
+        (
+            "SSH-2.0-example\r\n",
+            "WebSocket connect failed: WebSocket protocol error: httparse error: \
+             invalid HTTP version. The server answered \"SSH-2.0-example\"",
+            "WebSocket protocol error: httparse error: invalid HTTP version",
+        ),
+    ] {
+        let answer = vec![answer.as_bytes().to_vec()];
+        let (_, mut client, state, handle) =
+            upgrade_answered_with("websocket-why", |_| answer, true).await;
+        read_head(&mut client).await;
+        let (notes, line) = why_no_websocket(&state).await;
+        assert_eq!(notes, noted);
+        // Where it went, and nothing of its query.
+        let place = line
+            .strip_prefix(logged)
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(place.starts_with(", for ws://127.0.0.1:"), "{line}");
+        assert!(place.ends_with("/live?…"), "{line}");
+        handle.abort();
+    }
+
+    // Nobody listens there.
+    let (state, proxy, handle) = start_proxy("websocket-refused-port").await;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let request =
+        format!("GET http://127.0.0.1:1/ HTTP/1.1\r\nHost: 127.0.0.1:1\r\n{UPGRADE_HEADERS}\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    read_head(&mut client).await;
+    let (notes, line) = why_no_websocket(&state).await;
+    for text in [&notes, &line] {
+        assert!(text.contains("Upstream connection failed: "), "{text}");
+        assert!(text.contains("os error"), "{text}");
+    }
+    handle.abort();
+}
+
 // RFC 6455 asks for an `Upgrade` token in Connection, not for that value alone.
 #[tokio::test]
 async fn a_websocket_opens_when_connection_names_keep_alive_too() {
