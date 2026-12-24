@@ -104,7 +104,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 | **Browsers** | 一键启动已配置代理和 CA 的浏览器，也可交由 AI Agent 驱动 |
 | **Capture** | HTTP 历史记录、WebSocket 会话、拦截队列、Replace 规则，以及在沙盒中渲染 HTML 和图片响应。**hosts not read** 列出 Sniper 无法读取其 HTTPS 的主机及原因 |
 | **TCP** | 非 HTTP 协议中继：指向目标的 TCP 或 UDP 监听器，支持 TLS 解密，开启后可接受其他设备接入，同时接管非 TLS、非 HTTP 的 CONNECT 隧道。每条连接可按 Hex 或 Text 以对话形式查看，支持分段与搜索；Intercept 可拦下、编辑、放行或丢弃读取内容，Replay 可重发对话（[指南](../guides/tcp-relay.md)） |
-| **Findings** | 针对敏感数据、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个主机、端点或值同类问题只记一条，同一主机上的同类问题合并为一行，可展开；**Rescan** 可重扫已捕获流量 |
+| **Findings** | 针对敏感数据、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个主机、端点或值同类问题只记一条，同一主机上的同类问题合并为一行，可展开；**Rescan** 可重扫已捕获流量。请求菜单中的 **Check inputs…** 在每个值中发送无害的符号，并列出服务器处理出错的值 |
 | **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
 | **Scan ▸ Active scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
 | **Scan ▸ Access** | 请求菜单中的 **Check access…** 以你的其他账号和未登录状态发送该请求，或为列表中每个端点各发送一条，并指出谁得到相同的数据。只发送 GET、HEAD 和 GraphQL 查询。**Through a cache** 还会检查缓存是否把你的页面交给任何人。对 401 或 403 的请求，**Try ways around…** 用最多 24 种其他写法发送该地址，只列出绕过拒绝的写法 |

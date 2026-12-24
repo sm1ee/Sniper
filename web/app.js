@@ -13400,7 +13400,7 @@ const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
 
 // The word for a finding's category in the row, the detail and the filter. One
 // from a rule of the person is as it was written.
-const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", nuclei: "Nuclei", you: "You" }));
+const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", inputs: "Checked inputs", nuclei: "Nuclei", you: "You" }));
 
 function findingCategoryName(category) {
   return FINDING_CATEGORY_NAMES.get(category) || category;
@@ -14056,6 +14056,23 @@ async function copyFindingsReport({ findings, sessionId, clipboardSessionGenerat
   } catch (error) {
     if (isCurrent()) handleClipboardActionError(error);
   }
+}
+
+// Opens a finding from another screen, also where a filter leaves it out.
+async function openFinding(id) {
+  const sessionId = currentSessionId();
+  if (state._hiddenFindings) showHiddenFindings(false);
+  openAgentScreen("findings");
+  await loadFindings();
+  if (sessionId !== currentSessionId()) return;
+  if (!state._findingsEntries?.some((finding) => finding.id === id)) {
+    for (const filter of [els.findingsFilterSeverity, els.findingsFilterCategory, els.findingsFilterSearch]) if (filter) filter.value = "";
+  }
+  selectedFindingId = id;
+  renderFindings();
+  if (selectedFindingId !== id) return;
+  updateFindingsSelection(id);
+  loadFindingDetail(id);
 }
 
 // The list shows the hidden ones in place of the others.
@@ -39091,6 +39108,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       accessController?.ask(targetId);
     } else if (action === "try-around") {
       SniperAround.open({ ...replayDialogHost(), formatSize }, targetId);
+    } else if (action === "check-inputs") {
+      SniperInputs.open({ ...replayDialogHost(), openFinding }, targetId);
     } else if (action === "add-finding") {
       askForFinding(targetId);
     } else if (action === "save-sign-in") {

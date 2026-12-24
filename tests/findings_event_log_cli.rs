@@ -867,14 +867,20 @@ async fn discovery_exposes_only_stage_one_reads_without_contacting_api() {
             "findings.hide",
             "findings.unhide",
             "findings.report",
-            "findings.retest"
+            "findings.retest",
+            "findings.check_inputs"
         ]
     );
     let of = |name: &str| (operations.iter().find(|spec| spec["operation"] == name)).unwrap();
     let report = of("findings.report");
     assert_eq!(report["side_effect"], "read");
     assert_eq!(report["output_schema"]["type"], "string");
-    for name in ["findings.hide", "findings.unhide", "findings.retest"] {
+    for name in [
+        "findings.hide",
+        "findings.unhide",
+        "findings.retest",
+        "findings.check_inputs",
+    ] {
         assert_eq!(of(name)["side_effect"], "write", "{name}");
         assert_eq!(of(name)["requires_confirmation"], true, "{name}");
     }

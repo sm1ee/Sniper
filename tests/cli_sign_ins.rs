@@ -498,6 +498,65 @@ async fn ways_around_a_refusal_are_counted_and_tried() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_inputs_of_a_request_are_counted_and_checked() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // Puts the word between two quotes of a query.
+    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        match uri.query().unwrap_or_default().matches("%27").count() % 2 {
+            0 => (axum::http::StatusCode::OK, "Shoes"),
+            _ => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "Error"),
+        }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    for method in ["GET", "POST"] {
+        let id = fixture.capture(&host, COOKIE).await;
+        let session = fixture.state.session().await;
+        let mut record = session.store.get(id).await.unwrap();
+        (record.id, record.method) = (Uuid::new_v4(), method.to_string());
+        record.path = "/search?q=shoe".to_string();
+        session.store.insert(record).await;
+    }
+    let check = ["findings", "check-inputs", "--request"];
+    let command = |more: &[&'static str]| {
+        let args = [&check[..], more].concat();
+        async { fixture.command(&{ args }).await }
+    };
+    let counts = command(&["2", "--dry-run"]).await.unwrap();
+    let counts = data(&counts);
+    assert_eq!(counts["values"], json!(["q"]), "{counts}");
+    assert_eq!(
+        (&counts["usual"], &counts["planned"]),
+        (&json!(10), &json!(19))
+    );
+
+    let checked = command(&["2"]).await.unwrap();
+    let checked = data(&checked);
+    assert_eq!(checked["says"], "1 of 1 value reacted.", "{checked}");
+    let reacted = &checked["values"][0];
+    let says = "q reacts to a quote: ' gives 500, '' gives 200";
+    assert_eq!(reacted["says"], says, "{checked}");
+    let finding = [
+        "findings",
+        "get",
+        "--id",
+        reacted["finding"].as_str().unwrap(),
+    ];
+    let finding = fixture.command(&finding).await.unwrap();
+    assert_eq!(data(&finding)["title"], "q reacts to a quote", "{finding}");
+
+    let refused = command(&["4"]).await.unwrap_err();
+    assert!(
+        refused.contains("Add --can-change to send it."),
+        "{refused}"
+    );
+    let checked = command(&["4", "--can-change"]).await.unwrap();
+    assert_eq!(data(&checked)["values"][0]["says"], says, "{checked}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_through_a_cache_is_signed_out_and_counted() {
     let fixture = Fixture::start().await;
     let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

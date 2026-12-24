@@ -1,0 +1,142 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+require("../web/at-once.js");
+const { open, sendsLine, valuesLine } = require("../web/inputs.js");
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+const plan = {
+  number: 7, method: "GET", host: "http://shop.example.com", path: "/search?q=shoe&sort=price&page=2",
+  values: ["q", "sort", "page"], left_out: 0, can_change: false, usual: 25, planned: 51,
+};
+const result = {
+  ...plan, says: "1 of 3 values reacted. 1 value unclear: its answers do not agree.", checked: 3, sent: 31,
+  values: [
+    { name: "sort", came: "reacts", says: "sort reacts to a quote: ' gives 500, '' gives 200", finding: "f1", request: "r9", number: 9 },
+    { name: "page", came: "unclear", says: "its answers do not agree" },
+    { name: "q", came: "nothing" },
+  ],
+};
+
+test("it says which values go out and how often", () => {
+  assert.equal(valuesLine(plan), "GET /search: q, sort, page");
+  assert.equal(valuesLine({ ...plan, left_out: 4 }), "GET /search: q, sort, page. 4 more are left out");
+  assert.equal(sendsLine(plan), "About 25 requests, at most 51, one after the other.");
+});
+
+// As much of a page as the dialog asks for.
+class Node {
+  constructor(tag) { Object.assign(this, { tag, children: [], listeners: {}, classes: new Set(), textContent: "" }); }
+  get classList() { return { toggle: (name, on) => this.classes[on ? "add" : "delete"](name) }; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  setAttribute() {}
+  addEventListener(kind, run) { this.listeners[kind] = run; }
+  focus() { Node.focused = this; }
+  all(tag) { return this.children.flatMap((child) => [...(child.tag === tag ? [child] : []), ...child.all(tag)]); }
+}
+
+async function dialog(answer, preview = () => plan) {
+  const it = { asked: [], opened: [], closes: 0 };
+  open({
+    document: { createElement: (tag) => new Node(tag) },
+    sessionId: () => "s1",
+    request: async (to, { body, signal }) => {
+      const asked = JSON.parse(body);
+      it.asked.push([to, asked]);
+      it.signal = signal;
+      const given = await (asked.preview ? preview : answer)(asked, signal);
+      return given.ok === undefined ? { ok: true, json: async () => given } : given;
+    },
+    openDialog: (backdrop, onClose) => {
+      it.page = backdrop;
+      return () => { it.closes += 1; onClose(); };
+    },
+    openRow: (id) => it.opened.push(["row", id]),
+    openFinding: (id) => it.opened.push(["finding", id]),
+  }, "r7");
+  await settle();
+  it.buttons = () => it.page.all("button").map((button) => button.textContent);
+  it.button = (label) => it.page.all("button").find((button) => button.textContent === label);
+  it.lines = () => it.page.all("p").map((line) => line.textContent).filter(Boolean);
+  it.submit = async () => { it.page.all("form")[0].listeners.submit({ preventDefault() {} }); await settle(); };
+  return it;
+}
+
+test("it counts first, sends once, and a line opens its finding", async () => {
+  const it = await dialog(() => result);
+  assert.deepEqual(it.lines(), ["GET /search: q, sort, page", "About 25 requests, at most 51, one after the other."]);
+  assert.deepEqual(it.asked, [["/api/access/inputs", { session_id: "s1", request: "r7", preview: true }]]);
+  assert.equal(Node.focused, it.button("Check"));
+  await it.submit();
+  assert.deepEqual(it.asked[1], ["/api/access/inputs", { session_id: "s1", request: "r7", can_change: false }]);
+  assert.deepEqual(it.lines(), ["GET /search: q, sort, page", result.says, "page: its answers do not agree"]);
+  assert.deepEqual(it.buttons(), [result.values[0].says, "Close"]);
+  it.button(result.values[0].says).listeners.click();
+  assert.deepEqual([it.opened, it.closes], [[["finding", "f1"]], 1]);
+  await it.submit();
+  assert.equal(it.asked.length, 2);
+});
+
+test("what is unclear for one reason is said once", async () => {
+  const why = "the page changes by itself";
+  const values = ["q", "sort"].map((name) => ({ name, came: "unclear", says: why }));
+  const it = await dialog(() => ({ ...plan, says: `2 values unclear: ${why}.`, values }));
+  await it.submit();
+  assert.deepEqual(it.lines(), ["GET /search: q, sort, page", `2 values unclear: ${why}.`]);
+});
+
+test("a request that can change data says so first, and no key sends it at once", async () => {
+  Node.focused = null;
+  const it = await dialog(() => ({ ...plan, says: "Nothing reacted.", values: [] }), () => ({ ...plan, method: "POST", can_change: true }));
+  assert.equal(it.lines()[0], "Each of these can change data.");
+  assert.equal(Node.focused, it.button("Cancel"));
+  await it.submit();
+  assert.equal(it.asked[1][1].can_change, true);
+  assert.deepEqual(it.buttons(), ["Close"]);
+});
+
+test("Stop ends it, and an error is said", async () => {
+  const refused = await dialog(() => result, () => ({ ok: false, text: async () => "shop.example.com is outside Scope." }));
+  assert.deepEqual(refused.lines(), ["shop.example.com is outside Scope."]);
+  assert.equal(refused.button("Check").disabled, true);
+  await refused.submit();
+  assert.equal(refused.asked.length, 1);
+
+  const it = await dialog((_asked, signal) => new Promise((_, failed) => {
+    signal.addEventListener("abort", () => failed(new Error("aborted")));
+  }));
+  await it.submit();
+  assert.equal(it.lines()[1], "Sending…");
+  it.button("Stop").listeners.click();
+  await settle();
+  assert.deepEqual([it.signal.aborted, it.closes], [true, 1]);
+});
+
+function findings(listed) {
+  const calls = [];
+  const filter = (value) => ({ value });
+  const els = { findingsFilterSeverity: filter("high"), findingsFilterCategory: filter(""), findingsFilterSearch: filter("jwt") };
+  const context = {
+    calls, els, selectedFindingId: null, state: { _findingsEntries: listed, _hiddenFindings: null },
+    currentSessionId: () => "s1",
+    openAgentScreen: (name) => calls.push(name),
+    loadFindings: async () => {},
+    renderFindings: () => calls.push("render"),
+    updateFindingsSelection: (id) => calls.push(`select ${id}`),
+    loadFindingDetail: (id) => calls.push(`read ${id}`),
+  };
+  return loadFunctions(["openFinding"], context);
+}
+
+test("a finding opens, also where a filter leaves it out", async () => {
+  const there = findings([{ id: "f1" }]);
+  await there.openFinding("f1");
+  assert.deepEqual([...there.calls], ["findings", "render", "select f1", "read f1"]);
+  assert.equal(there.els.findingsFilterSeverity.value, "high");
+  const filtered = findings([]);
+  await filtered.openFinding("f1");
+  assert.deepEqual([filtered.els.findingsFilterSeverity.value, filtered.els.findingsFilterSearch.value], ["", ""]);
+  assert.equal(filtered.calls.at(-1), "read f1");
+});

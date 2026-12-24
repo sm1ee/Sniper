@@ -236,7 +236,8 @@ names the hosts, the accounts and how many requests go out in all. Through a cac
 says how many at most, and that they leave copies of the pages there.
 The card of a check of a change shows the write, whom it goes out as, and the GET that
 tells whether it took effect. The card for ways around a 403 shows the refused request
-and how many requests go out at most.
+and how many requests go out at most. The card for a check of inputs shows the request,
+the names of its values and the most requests. The agent can check a GET or HEAD alone.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
 **Block requests outside Scope** stops both.
 
@@ -266,6 +267,7 @@ reads could try to talk it into that.
 - Hiding a finding
 - A check of a change, which sends a write as another account
 - Trying ways around a 401 or 403
+- Checking the inputs of a request
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
 

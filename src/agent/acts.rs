@@ -18,6 +18,7 @@ use crate::{
     access::{
         around::TryAround,
         change::{CheckChange, NO_LOOK},
+        inputs::CheckInputs,
         StartCheck,
     },
     api::{keep_held_destination, names_a_server},
@@ -1045,6 +1046,39 @@ async fn around(state: &AppState, session: &SessionContext, body: &Value) -> Res
     .risky();
     act.always_asks = true;
     act.record_id = plan.refused.source_transaction_id;
+    Ok(act)
+}
+
+/// One card for all that a check of the values of a request sends.
+async fn check_inputs(
+    state: &AppState,
+    session: &SessionContext,
+    body: &Value,
+) -> Result<Act, String> {
+    let asked: CheckInputs = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    if let Some(why) = plan.refuses(true, asked.can_change) {
+        return Err(why);
+    }
+    let request = line(&plan.request.request, None);
+    let mut act = Act::asks(
+        format!("Check inputs at {}?", plan.place),
+        "Send",
+        format!("Checked the inputs of {}", cut(&request, 200)),
+    )
+    .detail(format!(
+        "{request}\n{}\nAt most {}, one after the other",
+        plan.names().join(", "),
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .sending(Destination::all(&plan.request.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.request.source_transaction_id;
     Ok(act)
 }
 
@@ -2115,6 +2149,7 @@ pub async fn read_act(
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
         ("POST", ["access", "change"]) => change(state, session, body).await?,
         ("POST", ["access", "around"]) => around(state, session, body).await?,
+        ("POST", ["access", "inputs"]) => check_inputs(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {
             Act::free("Stopped the check of access").on("access")
         }

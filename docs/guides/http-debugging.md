@@ -800,6 +800,44 @@ sniper-cli access around --request 12 --dry-run
 sniper-cli access around --request 12 --yes
 ```
 
+### Checking the values of a request
+
+Right-click a request in HTTP history and choose **Check inputs…** to see which of its
+values the server takes for more than text. The dialog names the values and says how
+many requests go out: three, and at most 16 for each value. The host has to be in Scope.
+
+The values are those of the query, of a form and of JSON, and the IDs in the path, at
+most 10. Cookies, headers, passwords and tokens against forgery are left out. For each
+value **Check** sends, one after the other:
+
+| What goes out | What it finds |
+| --- | --- |
+| `'` and `''`, `"` and `""`, `\` and `\\` | The first is answered in another way, and the second is not: the value stands between quotes in a query or a script |
+| `/0` and `/1` behind a number | The server works the value out, as a query without quotes does |
+| `/*x*/` and `/x*/` behind any other value | The server steps over a comment, as in `ORDER BY` |
+| `x/../1002` for an ID | The value is put in the address of another request |
+| A sum in `{{ }}`, `${ }`, `#{ }` and `<%= %>` | A template engine works it out |
+| `<`, `"` and `'` | They come back in the page unescaped |
+
+A value that reacts is asked again with other signs, and has to react in the same way
+each time. What comes back unescaped is seen in one answer. At the end the request goes
+out as it is once more, up to eight times after a reaction. Then the value is in
+**Findings**, and its line in the dialog opens it. Where the two answers have different
+statuses, **Retest** works too. **Stop** ends the check, and nothing is written.
+
+`2 values unclear` means that nothing is written, for example because the page changes
+by itself. A 403 or 406 for a sign counts as a filter and not as the app. A 429 or 503
+ends the check, and so do three requests in a row without an answer.
+
+Each request of a POST, PUT, PATCH or DELETE can change data, up to 163 times. The dialog
+says so before you press **Check**.
+
+```bash
+sniper-cli findings check-inputs --request 12 --dry-run
+sniper-cli findings check-inputs --request 12 --yes
+sniper-cli findings check-inputs --request 14 --can-change --yes
+```
+
 ### Finding the request that caused a callback
 
 While OAST is on (**Capture ▸ Settings ▸ OAST**), right-click the request in Replay

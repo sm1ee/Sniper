@@ -37,6 +37,8 @@ pub const AGENT_CATEGORY: &str = "agent";
 /// Who wrote a finding of the person, in its rule and as its category. An older
 /// version takes the rule for an agent's, and so keeps it over a rescan.
 pub const YOU: &str = "you";
+/// The same of what Check inputs found.
+pub const INPUTS: &str = "inputs";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
@@ -510,6 +512,14 @@ impl ScannerStore {
     pub async fn listed_request(&self, finding: &ScannerFinding) -> Option<Uuid> {
         let seen = self.seen.read().await;
         seen.get(&finding_dedup_key(finding)).copied()
+    }
+
+    /// The listed finding of the same issue.
+    pub async fn listed_as(&self, finding: &ScannerFinding) -> Option<Uuid> {
+        let key = finding_dedup_key(finding);
+        let entries = self.entries.read().await;
+        let listed = entries.iter().find(|it| finding_dedup_key(it) == key);
+        listed.map(|it| it.id)
     }
 
     /// Notes on the listed finding of the same cause that `finding` is about

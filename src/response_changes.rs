@@ -471,7 +471,7 @@ fn parts(text: &str) -> Vec<(&str, &str)> {
 }
 
 /// The members of an object. A key can be there twice, so each has its turn too.
-fn members(text: &str) -> Vec<((String, usize), &str)> {
+pub(crate) fn members(text: &str) -> Vec<((String, usize), &str)> {
     let mut turns = HashMap::new();
     let parts = parts(text).into_iter();
     parts

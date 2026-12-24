@@ -101,6 +101,36 @@ struct FindingRetestArgs {
     once: bool,
 }
 
+#[derive(Debug, Clone, Args, Serialize)]
+struct FindingCheckInputsArgs {
+    /// The request, by its ID or its number in HTTP history
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    request: String,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// Send a request that can change data, such as a POST. It goes out as
+    /// often as --dry-run says.
+    #[arg(long)]
+    can_change: bool,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
+}
+
+impl FindingCheckInputsArgs {
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        json!({
+            "session_id": session_id, "request": self.request, "can_change": self.can_change,
+            "preview": self.dry_run,
+        })
+    }
+}
+
+const CHECK_INPUTS: &str = "/api/access/inputs";
+/// How `Plan::refuses` in src/access/inputs.rs ends for a person.
+const CHECK_INPUTS_ASKS: &str = "Confirm that it goes out again and again.";
+const CHECK_INPUTS_CAN_CHANGE: &str = "Add --can-change to send it.";
+
 /// How `Plan::refuses` in src/recheck.rs ends for a person.
 const RETEST_ASKS: &str = "Confirm that it goes out once more.";
 const RETEST_ONCE: &str = "Add --once to send it once.";
@@ -509,6 +539,9 @@ enum FindingsCommand {
     Report(FindingReportArgs),
     /// Send the requests of a finding again and say whether it is still there.
     Retest(FindingRetestArgs),
+    /// Send harmless signs in each value of one request, and list the values
+    /// that the server stumbles over. With --dry-run, count the requests.
+    CheckInputs(FindingCheckInputsArgs),
     /// Take a finding out of the list. A rescan does not bring it back.
     Hide(SessionItemIdArgs),
     /// Put a hidden finding back into the list.
@@ -5316,7 +5349,7 @@ macro_rules! impl_op_names {
 }
 
 impl_op_names! {
-    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Retest => "findings.retest", Hide => "findings.hide", Unhide => "findings.unhide" };
+    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Retest => "findings.retest", CheckInputs => "findings.check_inputs", Hide => "findings.hide", Unhide => "findings.unhide" };
     EventLogCommand => { List => "event_log.list" };
     ReplayCommand => {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
@@ -5394,6 +5427,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("findings.count", "findings count", "Count findings currently retained in one session, and in `hidden` those that were hidden, if there are any. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
         ("findings.report", "findings report <uuid>...", "Write findings up as a report in Markdown, ready to paste into a bug bounty program: severity, host and path, what the finding says, the raw request, the part of the response that shows it, and what the last retest said. Values that sign in are replaced with [hidden]. The command prints the Markdown; call returns it as a string. At most 100 findings. Omitted session_id pins the active session.", Read, false, &["ids"], vec![json!({"ids":["00000000-0000-0000-0000-000000000000"]})]);
         ("findings.retest", "findings retest --id <uuid>", "Send the requests of a finding again and say whether it is still there. For a finding the agent wrote with a control request: the attack goes out three times and the control once, and Sniper judges the answers by the condition the finding has. A request that can change something, such as a POST, goes out once and only with once. `says` is the result in words, `result` one of still_there, not_reproduced, gone, control_same and signed_out. Exits 0 whatever the result.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("findings.check_inputs", "findings check-inputs --request <id or number>", "Send harmless signs in the values of one request of HTTP, and tell which value the server stumbles over: a quote, a double quote and a backslash (each beside two of it), /0 and /1 behind a number, a comment, ../ in an id, a sum in the marks of a template, and signs that a page has to escape. The values are those of the query, of a form and of JSON, and the ids of the path; what signs in, passwords and tokens against forgery are left out. It writes a finding only where the answers differ in the same way each time, and in doubt none. `says` is the result in words. values has each one with came: `reacts` (`finding` is its id, for findings.get), `nothing` or `unclear`. At most 16 requests for a value and 3 more, for at most 10 values, one after the other; a 429 or 503 ends it. The host has to be in Scope. A request that can change data, such as a POST, goes out only with can_change. dry_run names the values and counts the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12})]);
         ("event_log.list", "event-log list", "List newest stored session event messages, which can contain sensitive metadata. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.browser.list", "capture browser list", "List the browsers Sniper knows on this platform: whether each is installed, how an agent drives it, what that driver offers, and what is missing. `default` marks the one that opens when none is named; `preferred` marks the one the user saved; `install_url` is where to download one that is missing.", Read, false, &[], vec![json!({})]);
         ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way. `color` and `color_name` say the colour the window wears, so the person can be told which window it is; `sign_ins_copied` says it started with sign-ins of Sniper's other browsers of the same kind.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
@@ -8218,6 +8252,16 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             ),
         );
     }
+    if operation == "findings.check_inputs" {
+        for (name, schema) in [
+            ("request", json!({"type":["string","integer"],"description":"The request, by its number in HTTP history or its ID."})),
+            ("can_change", json!({"type":"boolean","default":false,"description":"Send a request that can change data, such as a POST. It goes out as often as dry_run says."})),
+            ("dry_run", json!({"type":"boolean","default":false,"description":"Name the values and count the requests, and send nothing."})),
+            ("session_id", legacy_uuid_input_schema(true, "Work in this session without switching it; omitted or null pins the active session.")),
+        ] {
+            properties.insert(name.into(), schema);
+        }
+    }
     if operation == "findings.retest" {
         properties.insert("once".into(), json!({
             "type":"boolean",
@@ -8316,6 +8360,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "findings.count" => "session_id",
         "findings.report" => "ids session_id",
         "findings.retest" => "id session_id once",
+        "findings.check_inputs" => "request session_id can_change dry_run",
         "scanner.config.get" | "scanner.custom.list" => "session_id",
         "scanner.config.set_enabled" => "session_id enabled",
         "scanner.builtin.set_enabled" => "session_id id enabled",
@@ -8478,6 +8523,7 @@ fn command_input_preview(command: &Command) -> Value {
             FindingsCommand::Count(args) => json_preview(args),
             FindingsCommand::Report(args) => json_preview(args),
             FindingsCommand::Retest(args) => json_preview(args),
+            FindingsCommand::CheckInputs(args) => json_preview(args),
             FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => json_preview(args),
         },
         Command::EventLog {
@@ -9428,6 +9474,9 @@ fn findings_api_preview(command: &FindingsCommand) -> Value {
         FindingsCommand::Retest(args) => {
             return api_preview("POST", finding_retest_path(args, args.session_id), None)
         }
+        FindingsCommand::CheckInputs(args) => {
+            return api_preview("POST", CHECK_INPUTS, Some(args.body(args.session_id)))
+        }
         FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => {
             let hidden = matches!(command, FindingsCommand::Hide(_));
             let body = finding_hide_body(args.id, args.session_id, hidden);
@@ -9579,6 +9628,7 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
             | "sequence.run"
             | "tcp.replay"
             | "findings.retest"
+            | "findings.check_inputs"
     ) {
         notes.push("This operation may send traffic; failed sends should not be retried blindly.");
     }
@@ -10374,6 +10424,20 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 session_id: call_optional(operation, input, "session_id")?,
             }),
         },
+        "findings.check_inputs" => {
+            let request: Value = call_required(operation, input, "request")?;
+            Command::Findings {
+                command: FindingsCommand::CheckInputs(FindingCheckInputsArgs {
+                    request: match request.as_str() {
+                        Some(id) => id.to_string(),
+                        None => request.to_string(),
+                    },
+                    session_id: call_optional(operation, input, "session_id")?,
+                    can_change: call_bool(operation, input, "can_change")?,
+                    dry_run: call_bool(operation, input, "dry_run")?,
+                }),
+            }
+        }
         "findings.retest" => Command::Findings {
             command: FindingsCommand::Retest(FindingRetestArgs {
                 id: call_required(operation, input, "id")?,
@@ -11680,6 +11744,9 @@ async fn run(cli: Cli) -> Result<()> {
                 AccessCommand::Check(AccessCheckArgs { dry_run: asked, .. })
                 | AccessCommand::Change(AccessChangeArgs { dry_run: asked, .. })
                 | AccessCommand::Around(AccessAroundArgs { dry_run: asked, .. }),
+        }
+        | Command::Findings {
+            command: FindingsCommand::CheckInputs(FindingCheckInputsArgs { dry_run: asked, .. }),
         }
         | Command::Capture {
             command:
@@ -18047,6 +18114,19 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
             let checked: Checked = checked.map_err(|error| {
                 if error.to_string().ends_with(RETEST_ASKS) {
                     anyhow!("{error} {RETEST_ONCE}")
+                } else {
+                    error
+                }
+            })?;
+            print_session_read_json(&checked, session_id)
+        }
+        FindingsCommand::CheckInputs(args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let body = args.body(Some(session_id));
+            let checked = api.post_json_long(CHECK_INPUTS, &body).await;
+            let checked: Value = checked.map_err(|error| {
+                if error.to_string().ends_with(CHECK_INPUTS_ASKS) {
+                    anyhow!("{error} {CHECK_INPUTS_CAN_CHANGE}")
                 } else {
                     error
                 }
@@ -26771,6 +26851,37 @@ mod tests {
             assert_eq!(
                 plan["api"]["path"],
                 format!("/api/findings/{id}/retest{query}")
+            );
+            assert!(plan["notes"].to_string().contains("may send traffic"));
+        }
+    }
+
+    #[test]
+    fn a_check_of_inputs_says_whether_it_can_change_data() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        for (args, more, can_change) in [
+            (vec!["--request", "12"], json!({"request":12}), false),
+            (
+                vec!["--request", id, "--can-change"],
+                json!({"request":id,"can_change":true}),
+                true,
+            ),
+        ] {
+            let argv = ["sniper-cli", "findings", "check-inputs", "--session-id", id];
+            let direct = Cli::try_parse_from(argv.into_iter().chain(args.clone())).unwrap();
+            let mut input = more;
+            input["session_id"] = json!(id);
+            let call = command_from_operation_input("findings.check_inputs", &input).unwrap();
+            assert_eq!(
+                command_input_preview(&direct.command),
+                command_input_preview(&call)
+            );
+            assert!(call.requires_confirmation());
+            let plan = dry_run_command(&call).unwrap();
+            assert_eq!(plan["api"]["path"], "/api/access/inputs");
+            assert_eq!(
+                plan["api"]["body"],
+                json!({"session_id":id,"request":args[1],"can_change":can_change,"preview":false})
             );
             assert!(plan["notes"].to_string().contains("may send traffic"));
         }

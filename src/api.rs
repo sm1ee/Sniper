@@ -480,6 +480,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/at-once.js", script!("at-once.js"))
         .route("/check-change.js", script!("check-change.js"))
         .route("/around.js", script!("around.js"))
+        .route("/inputs.js", script!("inputs.js"))
         .route("/fuzzer-workflow.js", script!("fuzzer-workflow.js"))
         .route("/grpc-envelope.js", script!("grpc-envelope.js"))
         .route("/graphql-query.js", script!("graphql-query.js"))
@@ -553,6 +554,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         )
         .route("/api/access/change", post(crate::access::change::check))
         .route("/api/access/around", post(crate::access::around::check))
+        .route("/api/access/inputs", post(crate::access::inputs::check))
         .route("/api/access/checks/:id", get(crate::access::get))
         .route("/api/access/checks/:id/stop", post(crate::access::stop))
         .route("/api/templates/:id", get(crate::templates::library::get))
@@ -13670,6 +13672,82 @@ mod tests {
             (403, true),
             "{why}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_check_of_inputs_has_one_card_and_changes_nothing() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-inputs").await;
+        let session = it.state.session().await;
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::clone(&seen);
+        let shop = axum::Router::new().fallback(move || {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "Shoes" }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+        for (method, host) in [
+            ("GET", &*host),
+            ("POST", &host),
+            ("GET", "other.example.com"),
+        ] {
+            let mut record = test_replay_response_record("/search?q=shoe&sort=price", 200);
+            (record.id, record.method) = (Uuid::new_v4(), method.to_string());
+            (record.scheme, record.host) = ("http".to_string(), host.to_string());
+            record.request.headers.clear();
+            session.store.insert(record).await;
+        }
+        let path = "/api/access/inputs";
+        let asked = |request: &str| {
+            serde_json::json!({
+                "session_id": it.session, "request": request, "can_change": true,
+            })
+        };
+        let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);
+
+        // What it counts sends nothing, so it needs no card.
+        let mut counts = asked("1");
+        counts["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, counts).await;
+        assert_eq!(
+            (status, text.contains("\"planned\":35")),
+            (200, true),
+            "{text}"
+        );
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let card = it.asked("POST", path, asked("1"), super::Answer::Skip);
+            let (title, detail, status, _) = card.await;
+            assert_eq!(status, 403);
+            assert_eq!(title, format!("Check inputs at http://{host}?"));
+            let request = format!("GET http://{host}/search?q=shoe&sort=price");
+            let detail_is = format!("{request}\nq, sort\nAt most 35 requests, one after the other");
+            assert_eq!(detail, detail_is);
+        }
+        // The agent cannot say yes to that, whatever it is let to do.
+        for mode in [Mode::Ask, Mode::Never] {
+            it.state.agents.set_mode(it.session, mode);
+            let (status, why) = it.at_once("POST", path, asked("2")).await;
+            let is_told = why.contains("only the person checks its values");
+            assert_eq!((status, is_told, sent()), (403, true, 0), "{why}");
+        }
+        it.state.agents.set_mode(it.session, Mode::Ask);
+        let card = it.asked("POST", path, asked("1"), super::Answer::Send);
+        let (_, _, status, text) = card.await;
+        assert_eq!((status, sent()), (200, 3 + 2 * 7), "{text}");
+        assert!(text.contains("Nothing reacted."), "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("history"));
+
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        let (status, why) = it.at_once("POST", path, asked("3")).await;
+        let is_told = why.contains("outside Scope");
+        assert_eq!((status, is_told), (403, true), "{why}");
     }
 
     #[tokio::test]
