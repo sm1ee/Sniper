@@ -1704,6 +1704,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // Such rows were acknowledged, and nothing was waiting to be saved. The quit
+    // said that all was well, and they could be gone.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_shutdown_saves_the_rows_whose_sync_failed_or_says_that_it_cannot() {
+        use crate::store::{WatchedSyncs, FULL_DISKS, WATCHED_SYNCS};
+        let dir = scratch("shutdown-sync");
+        let state = state_in(&dir);
+        let id = inactive_session(&state, "agent").await;
+        let session = state.session_context_for_id(id).await.unwrap();
+        let journal = session.storage_dir().join("transactions.journal");
+        let history = session.storage_dir().join("transactions.ndjson");
+        let full_disks = || FULL_DISKS.lock().unwrap();
+        // A journal that takes nothing more is no loss while nothing is new.
+        full_disks().push(journal.clone());
+        state.persist_other_loaded_sessions().await.unwrap();
+        full_disks().retain(|full| *full != journal);
+
+        full_disks().push(history.clone());
+        WATCHED_SYNCS.lock().unwrap().push(WatchedSyncs {
+            journal,
+            fails: true,
+            ..Default::default()
+        });
+        let row = crate::model::TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            "/".into(),
+            Some(200),
+            1,
+            crate::model::MessageRecord::from_headers_and_body(&http::HeaderMap::new(), b"", 64),
+            None,
+            vec![],
+            None,
+            None,
+        );
+        let in_history = row.id.to_string();
+        let outcome = session.store.insert(row).await;
+        assert!(!outcome.immediate_snapshot_required());
+        let refused = state.persist_other_loaded_sessions().await.unwrap_err();
+        assert!(refused.to_string().contains(&id.to_string()), "{refused}");
+
+        full_disks().retain(|full| *full != history);
+        state.persist_other_loaded_sessions().await.unwrap();
+        assert!(std::fs::read_to_string(&history)
+            .unwrap()
+            .contains(&in_history));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A session that keeps a number while its port is closed.
     async fn session_keeping_a_number(state: &AppState) -> (Uuid, u16) {
         let session = inactive_session(state, "keeps a number").await;

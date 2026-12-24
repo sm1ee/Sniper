@@ -1500,7 +1500,8 @@ impl AppState {
     /// Saves the small components of each one a port fed until the shutdown
     /// stopped it, and tells the registry what every loaded one holds. Their
     /// traffic is in the journals already, and a full save of each would hold
-    /// the desktop's event loop for all of them.
+    /// the desktop's event loop for all of them. Only one whose journal could
+    /// not be synced gets it.
     pub async fn persist_other_loaded_sessions(&self) -> Result<()> {
         let mut failures = Vec::new();
         let fed = self.session_ports.suspended_sessions();
@@ -1516,6 +1517,16 @@ impl AppState {
         for (index, session) in sessions.into_iter().enumerate() {
             // The default session was saved in full just before.
             if session.id() == default || !self.sessions.contains_session(session.id()) {
+                continue;
+            }
+            // Rows whose sync failed after they were acknowledged are known to
+            // the store alone, and those of the last moment only once it is
+            // settled. A journal that cannot be written loses nothing by itself.
+            let _ = session.store.settle_journal().await;
+            if session.store.late_sync_failed() {
+                if let Err(error) = self.persist_session_context(&session).await {
+                    failures.push(format!("{}: {error:#}", session.id()));
+                }
                 continue;
             }
             // A port's work changes the small components with no save, and
