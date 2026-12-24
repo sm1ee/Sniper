@@ -11143,7 +11143,8 @@ button.utility-button.replay-tab-add {
 .service-map-line { width: 16px; border-top: 2px solid var(--point); }
 .service-map-kinds { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .service-map-kinds:empty { display: none; }
-.service-map-kind { font: inherit; color: var(--text-soft); background: none; border: 1px solid var(--line-strong); border-radius: 12px; padding: 1px 8px; cursor: pointer; }
+/* What can be pressed in the line under the map has one shape. */
+:is(.service-map-kind, .service-map-view-actions > button) { font: inherit; min-height: 0; color: var(--text-soft); background: none; border: 1px solid var(--line-strong); border-radius: 12px; padding: 1px 8px; cursor: pointer; }
 .service-map-kind:hover { border-color: var(--point-border); }
 .service-map-hidden-list { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .service-map-hidden-list > summary { cursor: pointer; color: var(--text-soft); }
