@@ -28,13 +28,17 @@ use crate::{
 };
 
 pub use requests::Described;
-use requests::Examples;
+use requests::{filled, Examples, MAX_ADDRESS};
 pub(crate) use scripts::request_for;
 pub use scripts::{first_to_get, NotLoaded};
 
 pub const MAX_ROWS: usize = 2_000;
+/// Of one description. The largest ones in public have about this many.
+pub(crate) const MAX_ENDPOINTS: usize = 10_000;
 /// Bodies read for one list, the newest first.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+/// What they may name together, about in bytes: one of 100 KB can name 100 MB.
+const MAX_NAMED: usize = if cfg!(test) { 1024 * 1024 } else { MAX_BYTES };
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,7 +92,7 @@ pub struct NotCalledList {
     /// How many are left of those that are being fetched now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getting: Option<usize>,
-    /// There are more than `MAX_ROWS`, or more to read than `MAX_BYTES`.
+    /// There are more than `MAX_ROWS`, or more to read than the limits let in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
 }
@@ -147,6 +151,12 @@ impl Named {
 
     pub(crate) fn path(&self) -> &str {
         &self.path
+    }
+
+    /// About, in bytes.
+    fn size(&self) -> usize {
+        let request = self.request.as_ref().map_or(0, Described::size);
+        std::mem::size_of::<Self>() + self.origin.len() + self.path.len() + request
     }
 
     /// The path in its parts, without the query. What follows a slash at the
@@ -254,8 +264,17 @@ pub(crate) fn described(
             let Some(operation) = item.get(method) else {
                 continue;
             };
+            if named.len() >= MAX_ENDPOINTS {
+                elsewhere += 1;
+                continue;
+            }
             let address = server(operation).or_else(|| server(item));
-            let Some(address) = place(address.as_deref().unwrap_or(&root)) else {
+            // It stands before each path, so a long one makes a text of many.
+            let address = Some(address.as_deref().unwrap_or(&root))
+                .filter(|it| it.len() <= MAX_ADDRESS)
+                .and_then(&place)
+                .filter(|it| it.as_str().len() <= MAX_ADDRESS);
+            let Some(address) = address else {
                 elsewhere += 1;
                 continue;
             };
@@ -268,17 +287,12 @@ pub(crate) fn described(
     Some((named, elsewhere))
 }
 
-/// The first server that a part of a description names.
+/// The first server that a part of a description names. The default of one
+/// variable names no other.
 fn server(of: &Value) -> Option<String> {
     let server = of.pointer("/servers/0")?;
-    let mut url = server.get("url")?.as_str()?.to_string();
-    let variables = server.get("variables").and_then(Value::as_object);
-    for (name, variable) in variables.into_iter().flatten() {
-        if let Some(default) = variable.get("default").and_then(Value::as_str) {
-            url = url.replace(&format!("{{{name}}}"), default);
-        }
-    }
-    Some(url)
+    let default = |name: &str| server.get("variables")?.get(name)?.get("default")?.as_str();
+    filled(server.get("url")?.as_str()?, default)
 }
 
 /// One of each that a file lists: a collection can have an endpoint many times.
@@ -555,10 +569,13 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let mut ids: Vec<_> = from.keys().copied().collect();
     ids.sort_by_key(|id| std::cmp::Reverse(from[id].0));
     let missing = scripts::Missing::new(loaded, include, exclude);
-    let read = (Vec::new(), Vec::new(), missing);
+    let read = (Vec::new(), Vec::new(), missing, 0);
     let named = session
         .store
-        .visit_these(ids, read, move |(named, written, missing), record| {
+        .visit_these(ids, read, move |(named, written, missing, size), record| {
+            if *size > MAX_NAMED {
+                return;
+            }
             let Some(response) = &record.response else {
                 return;
             };
@@ -571,6 +588,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             let (page, script) = &pages[&record.id];
             let body = &response.body_preview;
             let found = named_in(page, &content_type, body, known);
+            *size += found.iter().map(Named::size).sum::<usize>();
             named.extend(found.into_iter().map(|it| (it, By::Request(record.id))));
             if !content_type.contains("json") {
                 missing.read(record.id, script.as_ref(), page, body);
@@ -579,7 +597,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             }
         })
         .await;
-    let ((named, written, missing), unread) = named.unwrap_or_default();
+    let ((named, written, missing, size), unread) = named.unwrap_or_default();
+    partial |= size > MAX_NAMED;
     let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
     untold.retain(|(origin, path, _)| is_graphql(origin, path));
     let untold = untold.into_iter().map(|(.., id)| id).collect();
@@ -685,7 +704,11 @@ pub(crate) async fn read_aside(
 
 #[cfg(test)]
 mod tests {
+    use http::{header::CONTENT_TYPE, HeaderMap, HeaderValue};
+    use serde_json::json;
+
     use super::*;
+    use crate::model::MessageRecord;
 
     // Most strings in a bundle that start with a slash are no endpoint that
     // nobody called. One case for each reason to leave one out, and for each
@@ -850,5 +873,56 @@ mod tests {
                 .collect();
             assert_eq!(left.join(" "), expected, "{why}: {text}");
         }
+    }
+
+    /// The list of a session that has these answers of https://shop.example.com,
+    /// which GraphQL went to before.
+    async fn list_of(answers: Vec<(String, &str, String)>) -> NotCalledList {
+        let config = crate::config::AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: std::env::temp_dir().join(format!("sniper-not-called-{}", Uuid::new_v4())),
+        };
+        let state = crate::state::AppState::new(config.clone()).unwrap();
+        let session = state.session().await;
+        let asked = crate::store::tests::graphql_request("query Me { me }");
+        let answered = answers.into_iter().map(|(path, kind, text)| {
+            let mut row = crate::store::tests::graphql_request("");
+            (row.method, row.path) = ("GET".into(), path);
+            row.request = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+            let kind = HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_str(kind).unwrap())]);
+            let answer = MessageRecord::from_headers_and_body(&kind, text.as_bytes(), text.len());
+            row.response = Some(answer);
+            row
+        });
+        let rows = answered.chain([asked]).collect();
+        session.store.replace_all(rows).await;
+        let list = read(&session).await;
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
+        list
+    }
+
+    // Each of them is within the limits of one.
+    #[tokio::test]
+    async fn many_descriptions_together_stay_within_a_limit() {
+        let paths = (0..100).map(|at| (format!("/p{at}"), json!({ "get": {} })));
+        let paths = Value::Object(paths.collect());
+        let one = |at: usize| {
+            let address = format!("/{at}{}", "x".repeat(4_000));
+            let text =
+                json!({ "openapi": "3.0.0", "servers": [{ "url": address }], "paths": paths });
+            let path = format!("/{}/openapi.json", "abcdefghij".split_at(at).1);
+            (path, "application/json", text.to_string())
+        };
+        let list = list_of((0..10).map(one).collect()).await;
+        let size = serde_json::to_string(&list).unwrap().len();
+        assert!(size < 3 * MAX_NAMED, "{size}");
+        assert!(list.partial && !list.endpoints.is_empty());
+        let list = list_of((0..1).map(one).collect()).await;
+        assert!(!list.partial && list.endpoints.len() == 100);
     }
 }

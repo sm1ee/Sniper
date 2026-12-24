@@ -11,13 +11,11 @@ use uuid::Uuid;
 
 use super::{postman, File};
 use crate::{
-    not_called::{described, distinct, Named},
+    not_called::{described, distinct, Named, MAX_ENDPOINTS},
     session::SessionContext,
 };
 
 const FILE: &str = "definitions.json";
-/// Of one file. The largest ones in public have about this many.
-const MAX_ENDPOINTS: usize = 10_000;
 
 /// Read from the disk each time: the list of them is opened now and then.
 #[derive(Clone, Debug, Serialize, Deserialize)]

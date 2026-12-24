@@ -1,6 +1,8 @@
 //! A request for an endpoint of an API description, made of the values that
 //! the description has for it.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use url::form_urlencoded;
@@ -12,8 +14,11 @@ const MAX_DEPTH: usize = 8;
 /// What the values of one request may take, about in bytes, and those of a
 /// whole description: one long example can stand behind every endpoint.
 const MAX_REQUEST: usize = 64 * 1024;
-const MAX_DOCUMENT: usize = 8 * 1024 * 1024;
+const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
+/// Of a path or an operation, and how many types a body can have.
 const MAX_PARAMETERS: usize = 200;
+/// An address or a path with its values: a server takes none that is longer.
+pub(super) const MAX_ADDRESS: usize = 8 * 1024;
 /// No text of a form has it.
 const BOUNDARY: &str = "sniper-3f1c9d27";
 
@@ -29,6 +34,14 @@ pub struct Described {
 }
 
 impl Described {
+    /// About, in bytes.
+    pub(crate) fn size(&self) -> usize {
+        let headers = self.headers.iter();
+        let headers =
+            headers.map(|it| std::mem::size_of::<HeaderRecord>() + it.name.len() + it.value.len());
+        self.path.len() + self.body.len() + headers.sum::<usize>()
+    }
+
     /// Nothing that a file says can end the line.
     pub(crate) fn push_header(&mut self, name: &str, value: &str) {
         let is_name = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
@@ -66,6 +79,24 @@ impl Described {
         self.body = form.finish();
         self.push_header("Content-Type", "application/x-www-form-urlencoded");
     }
+}
+
+/// `text` with the value of each `{name}` that has one, or None where it gets
+/// too long: one value can stand in it a hundred thousand times.
+pub(super) fn filled<'a>(text: &str, value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+    let mut parts = text.split('{');
+    let mut whole = parts.next()?.to_string();
+    for part in parts {
+        let named = part.split_once('}');
+        match named.and_then(|(name, rest)| Some((value(name)?, rest))) {
+            Some((value, rest)) => whole.extend([value, rest]),
+            None => whole.extend(["{", part]),
+        }
+        if whole.len() > MAX_ADDRESS {
+            return None;
+        }
+    }
+    (whole.len() <= MAX_ADDRESS).then_some(whole)
 }
 
 /// Makes the requests of one description.
@@ -110,6 +141,10 @@ impl<'a> Examples<'a> {
             let of = of.get("parameters").and_then(Value::as_array);
             for parameter in of.into_iter().flatten().take(MAX_PARAMETERS) {
                 let parameter = self.whole(parameter);
+                // Its name is written again for each operation that has it.
+                if !self.spend(parameter["name"].as_str().map_or(0, str::len)) {
+                    return None;
+                }
                 // One of the operation takes the place of the path's.
                 let is_same =
                     |it: &&Value| ["name", "in"].iter().all(|key| it[key] == parameter[key]);
@@ -118,10 +153,8 @@ impl<'a> Examples<'a> {
             }
         }
         let mut request = Described::default();
-        let (mut filled, query) = match path.split_once('?') {
-            Some((path, query)) => (path.to_string(), query),
-            None => (path.to_string(), ""),
-        };
+        let (path, query) = path.split_once('?').unwrap_or((path, ""));
+        let mut in_path = HashMap::new();
         let mut query: Vec<_> = (!query.is_empty())
             .then(|| query.to_string())
             .into_iter()
@@ -144,13 +177,15 @@ impl<'a> Examples<'a> {
                 "path" => {
                     // A word that only says "string" says less than the name.
                     if let Some(value) = value.filter(|it| it != "string") {
-                        let value = crate::agent::hidden::encoded(&plain(&value));
-                        filled = filled.replace(&format!("{{{name}}}"), &value);
+                        in_path.insert(name, crate::agent::hidden::encoded(&plain(&value)));
                     }
                 }
                 "query" => {
                     let mut pairs = form_urlencoded::Serializer::new(String::new());
                     for value in each(value.unwrap_or_default()) {
+                        if !self.spend(name.len()) {
+                            return None;
+                        }
                         pairs.append_pair(name, &plain(&value));
                     }
                     query.push(pairs.finish());
@@ -170,6 +205,8 @@ impl<'a> Examples<'a> {
                 _ => {}
             }
         }
+        let filled = filled(path, |name| in_path.get(name).map(String::as_str))?;
+        self.spend(filled.len().saturating_sub(path.len()));
         query.retain(|it| !it.is_empty());
         let query = query.join("&");
         request.path = if query.is_empty() {
@@ -182,7 +219,10 @@ impl<'a> Examples<'a> {
         let kinds = described
             .and_then(|it| it.get("content"))
             .and_then(Value::as_object);
-        let best = kinds.and_then(|kinds| kinds.iter().min_by_key(|(kind, _)| rank(kind)));
+        let kinds = kinds.into_iter().flatten().take(MAX_PARAMETERS);
+        let best = kinds
+            .take_while(|(kind, _)| self.spend(kind.len()))
+            .min_by_key(|(kind, _)| rank(kind));
         if let Some((kind, media)) = best {
             let schema = media.get("schema").unwrap_or(&Value::Null);
             let value = self.given(media).or_else(|| self.sample(schema, 0));
@@ -197,6 +237,8 @@ impl<'a> Examples<'a> {
             let kinds = consumes.and_then(Value::as_array).into_iter().flatten();
             let kind = kinds
                 .filter_map(Value::as_str)
+                .take(MAX_PARAMETERS)
+                .take_while(|kind| self.spend(kind.len()))
                 .min_by_key(|kind| rank(kind));
             set_body(&mut request, kind.unwrap_or("application/json"), body);
         }
@@ -213,6 +255,7 @@ impl<'a> Examples<'a> {
             };
             let pointer = target
                 .strip_prefix('#')
+                .filter(|it| it.len() <= MAX_ADDRESS)
                 .map(|it| it.replace("%7B", "{").replace("%7D", "}"));
             let found = pointer.and_then(|it| self.document.pointer(&it));
             value = found.unwrap_or(&Value::Null);
@@ -268,7 +311,7 @@ impl<'a> Examples<'a> {
             .into_iter()
             .flatten()
         {
-            if self.whole(property)["readOnly"] == true || !self.spend(name.len()) {
+            if !self.spend(name.len()) || self.whole(property)["readOnly"] == true {
                 continue;
             }
             if let Some(value) = self.sample(property, depth + 1) {
@@ -548,5 +591,81 @@ mod tests {
             .iter()
             .filter_map(|it| Some(it.request.as_ref()?.body.len()));
         assert!(sizes.sum::<usize>() < 2 * MAX_DOCUMENT);
+    }
+
+    // What a description says once can stand in each of its endpoints, many
+    // times in one of them, and in what it says elsewhere.
+    #[test]
+    fn a_description_makes_no_more_text_than_its_limits() {
+        let named = |name: &str| json!({ "default": format!("{{{name}}}").repeat(10) });
+        let chain = json!({ "url": "https://example.com/{a}", "variables": {
+            "a": named("b"), "b": named("c"), "c": named("d"), "d": named("e"), "e": named("f"),
+            "f": { "default": "x".repeat(100) },
+        } });
+        let often = json!({
+            "url": format!("/{}", "{v}".repeat(1_000)),
+            "variables": { "v": { "default": "x".repeat(10_000) } },
+        });
+        let one = json!({ "/one": { "get": {} } });
+        let shared = |count: usize| {
+            let paths = (0..count).map(|at| (format!("/p{at}"), json!({ "$ref": "#/shared" })));
+            Value::Object(paths.collect())
+        };
+        let parameters = |place: &str, name: usize, example: Value| {
+            let all = (0..100).map(|at| {
+                let name = format!("{at}{}", "n".repeat(name));
+                json!({ "name": name, "in": place, "required": true, "example": example })
+            });
+            json!({ "get": { "parameters": all.collect::<Vec<_>>() } })
+        };
+        let long = "x".repeat(100_000);
+        let body = json!({ "content": { format!("text/{long}"): { "example": "a" } } });
+        let mut over = Vec::new();
+        for (why, document) in [
+            (
+                "variables that name each other",
+                json!({ "servers": [chain], "paths": one }),
+            ),
+            (
+                "a variable that is there a thousand times",
+                json!({ "servers": [often], "paths": one }),
+            ),
+            (
+                "a value that is in one path a thousand times",
+                json!({ "paths": { (format!("/{}", "{v}".repeat(1_000))): { "get": { "parameters": [
+                    { "name": "v", "in": "path", "example": "x".repeat(50_000) },
+                ] } } } }),
+            ),
+            (
+                "a long address before each path",
+                json!({ "servers": [{ "url": format!("/{long}") }], "paths": shared(1_000), "shared": { "get": {} } }),
+            ),
+            (
+                "long names of headers in each endpoint",
+                json!({ "paths": shared(1_000), "shared": parameters("header", 1_000, json!("a")) }),
+            ),
+            (
+                "a long name before each value of a list",
+                json!({ "paths": shared(5), "shared": parameters("query", 1_000, json!(vec!["a"; 50])) }),
+            ),
+            (
+                "a long type of a body in each endpoint",
+                json!({ "paths": shared(1_000), "shared": { "post": { "requestBody": body } } }),
+            ),
+            (
+                "more endpoints than a list has room for",
+                json!({ "paths": shared(100_000), "shared": { "get": {}, "put": {}, "post": {} } }),
+            ),
+        ] {
+            let mut document = document;
+            document["openapi"] = json!("3.0.0");
+            let base = url::Url::parse("https://example.com/").unwrap();
+            let (named, _) = described(&document, |address| base.join(address).ok()).unwrap();
+            let size = serde_json::to_string(&named).unwrap().len();
+            if size > 2 * 1024 * 1024 {
+                over.push((why, size));
+            }
+        }
+        assert!(over.is_empty(), "{over:?}");
     }
 }
