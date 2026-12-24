@@ -105,11 +105,16 @@ impl Bench {
         saved
     }
 
-    /// A Scope of `localhost`, blocking.
+    /// A Scope of `localhost`, blocking. A host outside does not get in where
+    /// Connect elsewhere leads it to a server that is inside.
     async fn blocking() -> Self {
         let bench = Self::new().await;
+        let led = json!([{ "host": "127.0.0.1", "server": "localhost" }]);
         bench
-            .settings(json!({"scope_patterns": ["localhost"], "block_out_of_scope": true}))
+            .settings(json!({
+                "scope_patterns": ["localhost"], "block_out_of_scope": true,
+                "connect_elsewhere": led,
+            }))
             .await;
         bench
     }
