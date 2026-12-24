@@ -191,12 +191,14 @@ do. It leaves the browser alone until you write to it again.
 
 ## What it may send
 
+Choose it at the left under the message box.
+
 | Setting | In Scope | No Scope set | Outside Scope |
 | --- | --- | --- | --- |
 | **Look only** | Never | Never | Never |
 | **Ask before sending** (default) | Asks | Asks | Never |
 | **Send in Scope** | Sends | Asks | Never |
-| **Ask before risky changes** | Sends | Sends | Never |
+| **Ask when risky** | Sends | Sends | Never |
 | **Never ask** | Sends | Sends | Never |
 
 A request that waits is a card with the address and the request. **Edit** opens
@@ -231,7 +233,7 @@ own to a server on this machine shows a card in every mode, and is refused in
 access, the Recon job, the sequence or the TCP replay that it started. **Look only**
 ends those too. What you started yourself goes on.
 
-**Ask before risky changes** shows no card for a send, a scan or most changes.
+**Ask when risky** shows no card for a send, a scan or most changes.
 With no Scope set, the agent can send to any host. A card still comes for what
 moves traffic to another place, and for what deletes or hides: a page the agent
 reads could try to talk it into that.

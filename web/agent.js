@@ -1,6 +1,6 @@
 (function (root) {
   "use strict";
-  const MODES = [["look", "Look only"], ["ask", "Ask before sending"], ["scope", "Send in Scope"], ["any", "Ask before risky changes"], ["never", "Never ask"]];
+  const MODES = [["look", "Look only"], ["ask", "Ask before sending"], ["scope", "Send in Scope"], ["any", "Ask when risky"], ["never", "Never ask"]];
   const EFFORTS = { xhigh: "Extra high" };
   // Offered after a turn that sent something.
   const NEXT = ["Write up as finding", "Check other endpoints"];
@@ -828,7 +828,8 @@
     function fit(follow = atEnd()) {
       if (!text.value) wrote.delete(session);
       text.style.height = "auto";
-      text.style.height = Math.min(text.scrollHeight, 160) + "px";
+      // It leaves out the part of a pixel, for which a scrollbar would come.
+      text.style.height = Math.min(text.scrollHeight + 1, 160) + "px";
       if (follow) toEnd();
       drawSend();
     }

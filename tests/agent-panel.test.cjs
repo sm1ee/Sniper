@@ -1133,7 +1133,7 @@ test("subagents are switched where the program has them", async () => {
     await settle();
     return f.menus.at(-1).map(({ label, rows }) => [label, ...rows.map((row) => (row.on ? "✓ " : "") + row.label)]);
   };
-  const may = ["Permission", "Look only", "✓ Ask before sending", "Send in Scope", "Ask before risky changes", "Never ask"];
+  const may = ["Permission", "Look only", "✓ Ask before sending", "Send in Scope", "Ask when risky", "Never ask"];
   assert.deepEqual(await menu(), [may, [undefined, "Subagents"]]);
   assert.ok(f.menus.at(-1)[1].rows[0].check, "said to be one that is on or off");
   f.menus.at(-1)[1].rows[0].pick();

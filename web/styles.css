@@ -1337,12 +1337,12 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 
 /* A choice that is seldom changed: its value, and a chevron. */
 .agent-quiet {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+  position: relative;
   min-width: 0;
   height: 24px;
-  padding: 0 8px;
+  padding: 0 20px 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -1353,13 +1353,21 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 
 .agent-quiet::after {
   content: "";
-  flex-shrink: 0;
+  position: absolute;
+  top: 9px;
+  right: 9px;
   width: 5px;
   height: 5px;
   border: solid currentColor;
   border-width: 0 1px 1px 0;
   opacity: 0.7;
   transform: translateY(-1px) rotate(45deg);
+}
+
+.agent-quiet[data-actor]::before {
+  display: inline-block;
+  margin-right: 6px;
+  vertical-align: -1px;
 }
 
 /* The program that answers, as the picker shows it. */
@@ -2058,13 +2066,19 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   align-items: center;
 }
 
+/* What it may do stands apart from who answers. */
+#agentMode {
+  margin-right: auto;
+}
+
 /* An arrow, and a square while it works. */
 .agent-send {
   display: grid;
   place-items: center;
   width: 24px;
   height: 24px;
-  margin-left: auto;
+  flex-shrink: 0;
+  margin-left: 4px;
   padding: 0;
   border: 1px solid var(--point-border);
   border-radius: 8px;
