@@ -522,29 +522,46 @@ async fn one_that_is_answered_early_is_still_sent_whole() {
         ..Origin::default()
     };
     let slow = slow.listen(Some(&["http/1.1"])).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let reads = (0..2).map(|_| async {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut came = Vec::new();
-            while !came.ends_with(b"amount=") {
-                assert!(stream.read_buf(&mut came).await.unwrap() > 0);
-            }
-            let answer = b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
-            stream.write_all(answer).await.unwrap();
-            stream.read_buf(&mut came).await.unwrap();
-            String::from_utf8(came).unwrap()
-        });
-        futures_util::future::join_all(reads).await
+    let fails = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = fails.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (_stream, _) = fails.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
     });
-    let upload = request("http", addr, "/", "amount=5");
-    let answer = bench
-        .at_once(json!([upload, upload, request("https", slow, "/", "")]), 1)
-        .await;
-    assert_eq!(answer["answered_early"], 2, "{answer}");
-    for came in server.await.unwrap() {
-        assert!(came.ends_with("amount=5"), "{came:?}");
+    let large = format!("{}amount=5", "a".repeat(8_000_000));
+    let third = |addr| Some(request("https", addr, "/", ""));
+    // The others are answered while the moment waits for the third. Where that
+    // one fails, or there is none, no answer is left to wait for.
+    for (body, answered_at, third) in [
+        ("amount=5", "amount=", third(slow)),
+        ("amount=5", "amount=", third(gone)),
+        (&*large, "\r\n\r\n", None),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let reads = (0..2).map(|_| async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut came = Vec::new();
+                while !String::from_utf8_lossy(&came).contains(answered_at) {
+                    assert!(stream.read_buf(&mut came).await.unwrap() > 0);
+                }
+                let answer = b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+                stream.write_all(answer).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                while !came.ends_with(b"amount=5") && stream.read_buf(&mut came).await.unwrap() > 0
+                {
+                }
+                came.len() - came.windows(4).position(|it| it == b"\r\n\r\n").unwrap() - 4
+            });
+            futures_util::future::join_all(reads).await
+        });
+        let upload = request("http", addr, "/", body);
+        let uploads = [upload.clone(), upload].into_iter();
+        let all: Vec<_> = uploads.chain(third).collect();
+        let answer = bench.at_once(json!(all), 1).await;
+        assert_eq!(answer["answered_early"], 2, "{answer}");
+        assert_eq!(server.await.unwrap(), [body.len(); 2]);
     }
 }
 

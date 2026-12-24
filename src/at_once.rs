@@ -46,6 +46,8 @@ pub const MOST: usize = 50;
 /// The end of a request waits this long for the others. A server gives up on a
 /// request that does not end.
 const READY: Duration = Duration::from_secs(10);
+/// What a server has not read by its answer has this long to go.
+const REST: Duration = Duration::from_secs(1);
 
 const DATA: u8 = 0;
 const HEADERS: u8 = 1;
@@ -90,6 +92,8 @@ struct Now {
     /// Nobody waits for the answers any more.
     over: bool,
     waits: Vec<Waker>,
+    /// How many connections still have something of a request to send.
+    sending: usize,
     lanes: Vec<Lane>,
     slots: Vec<Slot>,
 }
@@ -117,8 +121,11 @@ impl Drop for Over {
     fn drop(&mut self) {
         let mut now = self.0.now();
         now.over = true;
-        now.lanes.clear();
         Moment::wake(&mut now);
+        // A connection that goes with its client locks this too.
+        let lanes = std::mem::take(&mut now.lanes);
+        drop(now);
+        drop(lanes);
     }
 }
 
@@ -171,6 +178,7 @@ impl Place {
                 frame: Vec::new(),
                 ends: Vec::new(),
                 unsaid: 0,
+                sending: false,
                 first: Some(Vec::new()),
             })
         })
@@ -194,6 +202,14 @@ struct Holding {
     ends: Vec<([u8; 4], Vec<u8>)>,
     /// Ends whose beginnings are not on the wire yet.
     unsaid: usize,
+    /// Whether it is one of those that `Now::sending` counts.
+    sending: bool,
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.count(false);
+    }
 }
 
 impl Holds for Holding {
@@ -209,9 +225,13 @@ impl Holds for Holding {
         }
         if now.open {
             drop(now);
+            let before = out.len();
             self.ends.drain(..).for_each(|(_, end)| out.extend(end));
             out.append(&mut self.frame);
             out.extend_from_slice(written);
+            if let Some(left) = &mut self.left {
+                *left = left.saturating_sub(out.len() - before);
+            }
             return Ok(());
         }
         if !now.waits.iter().any(|waker| waker.will_wake(cx.waker())) {
@@ -231,10 +251,16 @@ impl Holds for Holding {
             }
             None => self.frames(written, out),
         }
+        if self.has_more() {
+            self.count(true);
+        }
         Ok(())
     }
 
     fn went(&mut self) {
+        if !self.has_more() {
+            self.count(false);
+        }
         let ends = std::mem::take(&mut self.unsaid);
         if ends == 0 {
             return;
@@ -284,6 +310,23 @@ fn frame_length(bytes: &[u8]) -> Option<usize> {
 }
 
 impl Holding {
+    fn has_more(&self) -> bool {
+        self.left.map_or(!self.ends.is_empty(), |left| left > 0)
+    }
+
+    fn count(&mut self, sending: bool) {
+        if std::mem::replace(&mut self.sending, sending) == sending {
+            return;
+        }
+        let mut now = self.moment.now();
+        match sending {
+            true => now.sending += 1,
+            false => now.sending -= 1,
+        }
+        drop(now);
+        self.moment.changed.notify_one();
+    }
+
     /// Lets frames through but for the end of each stream: the last byte of a
     /// body, or where there is none an empty DATA frame in place of the mark on
     /// the headers. The h2 crate never pads a frame.
@@ -537,6 +580,14 @@ pub(crate) async fn send(
     while let Some(end) = running.next().await {
         ended.push(end);
     }
+    // A server can answer and read on. What it has not got yet goes with the
+    // connections, and with the last answer there is nothing else to wait for.
+    let rest = async {
+        while moment.now().sending > 0 {
+            moment.changed.notified().await;
+        }
+    };
+    let _ = tokio::time::timeout(REST, rest).await;
     ended.sort_by_key(|(at, _)| *at);
     // A row has the host that its request went to.
     let row = ended.iter().find_map(|(_, end)| match end {
