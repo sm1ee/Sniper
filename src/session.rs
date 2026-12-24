@@ -292,31 +292,37 @@ pub struct TrafficOverview {
 
 impl TrafficOverview {
     /// CONNECT tunnels, records without a host and what the browser sent by
-    /// itself stay out of the hosts, as the site map leaves them out. A mark is a colour or the operator's note, not
-    /// a note Sniper adds itself.
-    pub fn from_records<'a>(records: impl IntoIterator<Item = &'a TransactionRecord>) -> Self {
+    /// itself stay out of the hosts, as the site map leaves them out. A mark is
+    /// a colour or the operator's note, not a note Sniper adds itself.
+    pub fn from_records<'a>(
+        records: impl IntoIterator<Item = &'a TransactionRecord>,
+        runtime: &RuntimeSettingsSnapshot,
+    ) -> Self {
         // The session list asks for this for every loaded session, and parsing
         // each record's host for its port was nearly all of that list's time.
         // A session has few distinct hosts: count them as captured, then drop
         // the default port once per host.
-        let mut captured: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut captured: HashMap<(&str, &str, bool), usize> = HashMap::new();
         let mut overview = Self::default();
         for record in records {
             overview.last_captured_at = overview.last_captured_at.max(Some(record.started_at));
             if record.color_tag.is_some() || record.user_note.is_some() {
                 overview.marked_requests += 1;
             }
-            if record.method != "CONNECT"
-                && !record.host.is_empty()
-                && !record.is_the_browsers_own()
-            {
+            if record.method != "CONNECT" && !record.host.is_empty() {
+                let (host, scheme) = (record.host.as_str(), record.scheme.as_str());
                 *captured
-                    .entry((record.host.as_str(), record.scheme.as_str()))
+                    .entry((host, scheme, record.is_a_browser_request()))
                     .or_default() += 1;
             }
         }
+        let (include, exclude) = (&runtime.scope_patterns, &runtime.excluded_scope_patterns);
         let mut hosts: HashMap<&str, usize> = HashMap::new();
-        for ((host, scheme), requests) in captured {
+        for ((host, scheme, browser_request), requests) in captured {
+            let in_scope = || crate::scope::is_host_in_scope(host, include, exclude);
+            if crate::scope::is_the_browsers_own(browser_request, include, in_scope) {
+                continue;
+            }
             *hosts
                 .entry(crate::store::host_without_default_port(host, scheme))
                 .or_default() += requests;
@@ -1847,7 +1853,7 @@ impl SessionContext {
             workspace: self.workspace.snapshot().await,
             ..StoredSessionSnapshot::default()
         };
-        SessionOverview::new(self.store.traffic_overview().await, &state)
+        SessionOverview::new(self.store.traffic_overview(&state.runtime).await, &state)
     }
 
     /// Lists a finding and returns its ID, or None when its issue is listed
@@ -2011,8 +2017,9 @@ impl SessionContext {
         metadata.event_count = snapshot.event_log.len();
         metadata.fuzzer_count = snapshot.fuzzer_attacks.len();
         metadata.rule_count = snapshot.match_replace_rules.len();
+        let records = transactions.iter().map(|(record, _)| record);
         metadata.overview = SessionOverview::new(
-            TrafficOverview::from_records(transactions.iter().map(|(record, _)| record)),
+            TrafficOverview::from_records(records, &snapshot.runtime),
             &snapshot,
         );
         // This save empties the journals.
@@ -3497,7 +3504,7 @@ fn update_metadata_counts_from_snapshot(
         .min(crate::match_replace::MAX_MATCH_REPLACE_RULES);
 
     let next_overview = SessionOverview::new(
-        TrafficOverview::from_records(&snapshot.transactions),
+        TrafficOverview::from_records(&snapshot.transactions, &snapshot.runtime),
         snapshot,
     );
 
@@ -16561,7 +16568,7 @@ mod tests {
         // No page asked for these.
         records.extend([(); 3].map(|_| crate::store::tests::browser_request("/")));
 
-        let overview = super::TrafficOverview::from_records(&records);
+        let overview = super::TrafficOverview::from_records(&records, &Default::default());
 
         let hosts: Vec<_> = overview
             .top_hosts
@@ -16583,6 +16590,22 @@ mod tests {
             DateTime::<Utc>::from_timestamp(1_800_000_009, 0)
         );
         assert_eq!(overview.marked_requests, 2);
+
+        // The Scope may name the host of the browser's own requests.
+        let mut runtime = super::RuntimeSettingsSnapshot {
+            scope_patterns: vec!["accounts.example.com".into()],
+            ..Default::default()
+        };
+        let first = |runtime: &_| {
+            let overview = super::TrafficOverview::from_records(&records, runtime);
+            (
+                overview.top_hosts[0].host.clone(),
+                overview.top_hosts[0].requests,
+            )
+        };
+        assert_eq!(first(&runtime), ("accounts.example.com".into(), 3));
+        runtime.scope_patterns = vec!["b.example.com".into()];
+        assert_eq!(first(&runtime), ("b.example.com".into(), 2));
     }
 
     // HTTPS captured through CONNECT keeps the tunnel's "host:443" while Replay
@@ -16599,7 +16622,7 @@ mod tests {
         ];
         records[5].scheme = "http".into();
 
-        let overview = super::TrafficOverview::from_records(&records);
+        let overview = super::TrafficOverview::from_records(&records, &Default::default());
 
         let hosts: Vec<_> = overview
             .top_hosts

@@ -768,6 +768,12 @@ struct ScopeMemo<'a> {
 }
 
 impl<'a> ScopeMemo<'a> {
+    /// For the filters that ask for the Scope of a row's host.
+    fn of(filters: &ListFilters) -> Option<Self> {
+        (filters.in_scope_only || filters.hide_browser_requests)
+            .then(|| Self::new(&filters.scope_patterns, &filters.excluded_scope_patterns))
+    }
+
     fn new(include: &[String], exclude: &[String]) -> Self {
         Self {
             scope: crate::scope::PreparedScope::new(include, exclude),
@@ -1879,9 +1885,7 @@ impl TransactionStore {
         let summaries = &inner.summaries;
         let total = summaries.len();
 
-        let mut scope_memo = filters
-            .in_scope_only
-            .then(|| ScopeMemo::new(&filters.scope_patterns, &filters.excluded_scope_patterns));
+        let mut scope_memo = ScopeMemo::of(filters);
 
         if can_stream_index_order(filters) {
             let descending = !matches!(filters.sort_direction.as_deref(), Some("asc"));
@@ -1919,7 +1923,7 @@ impl TransactionStore {
             for cached in iter {
                 if filters.hide_connect
                     && cached.summary.method == "CONNECT"
-                    && matches_filters_with_scope(
+                    && matches_filters(
                         cached,
                         query.as_deref(),
                         method.as_deref(),
@@ -1936,7 +1940,7 @@ impl TransactionStore {
                 {
                     hidden_connect_count += 1;
                 }
-                if !matches_filters_with_scope(
+                if !matches_filters(
                     cached,
                     query.as_deref(),
                     method.as_deref(),
@@ -1987,7 +1991,7 @@ impl TransactionStore {
             if filters.hide_connect
                 && before_sequence.is_none()
                 && cached.summary.method == "CONNECT"
-                && matches_filters_with_scope(
+                && matches_filters(
                     cached,
                     query.as_deref(),
                     method.as_deref(),
@@ -2004,7 +2008,7 @@ impl TransactionStore {
             {
                 hidden_connect_count += 1;
             }
-            if matches_filters_with_scope(
+            if matches_filters(
                 cached,
                 query.as_deref(),
                 method.as_deref(),
@@ -2273,6 +2277,7 @@ impl TransactionStore {
                 next = resume_below(&inner, &read).ok_or(ServiceMapStreamError::HistoryChanged)?;
                 structure = inner.service_map_structure_epoch;
             }
+            let mut scope_memo = ScopeMemo::of(filters);
             let from = next.saturating_sub(SERVICE_MAP_CHUNK);
             for index in (from..next).rev() {
                 let record = &inner.entries[index];
@@ -2289,6 +2294,7 @@ impl TransactionStore {
                         filters,
                         advanced_matcher,
                         false,
+                        scope_memo.as_mut(),
                     )
                 {
                     continue;
@@ -2410,6 +2416,7 @@ impl TransactionStore {
             }
             let mut caches = self.library_caches();
             caches.trim();
+            let mut scope_memo = ScopeMemo::of(filters);
             let from = next.saturating_sub(SERVICE_MAP_CHUNK);
             for index in (from..next).rev() {
                 let record = &inner.entries[index];
@@ -2446,6 +2453,7 @@ impl TransactionStore {
                     filters,
                     advanced_matcher.as_ref(),
                     false,
+                    scope_memo.as_mut(),
                 ) {
                     meta.filtered_rows += 1;
                     continue;
@@ -2636,6 +2644,7 @@ impl TransactionStore {
             rows: Vec::new(),
             favicons: Default::default(),
         };
+        let mut scope_memo = ScopeMemo::of(filters);
         let mut bytes = 0usize;
         for ((record, revision), cached) in inner
             .entries
@@ -2678,6 +2687,7 @@ impl TransactionStore {
                 filters,
                 advanced_matcher.as_ref(),
                 false,
+                scope_memo.as_mut(),
             ) {
                 snapshot.filtered_rows += 1;
                 continue;
@@ -3726,9 +3736,12 @@ impl TransactionStore {
     }
 
     /// What the records in memory say about the session, read in place.
-    pub async fn traffic_overview(&self) -> crate::session::TrafficOverview {
+    pub async fn traffic_overview(
+        &self,
+        runtime: &crate::runtime::RuntimeSettingsSnapshot,
+    ) -> crate::session::TrafficOverview {
         let inner = self.inner.read().await;
-        crate::session::TrafficOverview::from_records(inner.entries.iter())
+        crate::session::TrafficOverview::from_records(inner.entries.iter(), runtime)
     }
 
     /// The cookies and credentials in the headers of the records that are
@@ -3755,13 +3768,22 @@ impl TransactionStore {
         values
     }
 
-    pub async fn site_map_records(&self) -> Vec<SiteMapRecord> {
+    pub async fn site_map_records(
+        &self,
+        include: &[String],
+        exclude: &[String],
+    ) -> Vec<SiteMapRecord> {
+        let mut scope = ScopeMemo::new(include, exclude);
         let inner = self.inner.read().await;
         inner
             .entries
             .iter()
             .filter(|record| record.method != "CONNECT" && !record.host.is_empty())
-            .filter(|record| !record.is_the_browsers_own())
+            .filter(|record| {
+                !crate::scope::is_the_browsers_own(record.is_a_browser_request(), include, || {
+                    scope.contains(&record.host)
+                })
+            })
             .map(|record| SiteMapRecord {
                 started_at: record.started_at,
                 method: record.method.clone(),
@@ -3988,9 +4010,7 @@ impl TransactionStore {
                 .as_ref()
                 .map(|value| value.to_ascii_lowercase());
             let advanced_matcher = AdvancedSearchMatcher::new(filters);
-            let mut scope_memo = filters
-                .in_scope_only
-                .then(|| ScopeMemo::new(&filters.scope_patterns, &filters.excluded_scope_patterns));
+            let mut scope_memo = ScopeMemo::of(filters);
             inner
                 .summaries
                 .iter()
@@ -4001,7 +4021,7 @@ impl TransactionStore {
                         .is_none_or(|before| cached.summary.sequence < before)
                 })
                 .filter(|(_, cached)| {
-                    matches_filters_with_scope(
+                    matches_filters(
                         cached,
                         query.as_deref(),
                         method.as_deref(),
@@ -5689,36 +5709,7 @@ fn collect_record_matches(
     }
 }
 
-fn matches_filters(
-    cached: &CachedSummary,
-    query: Option<&str>,
-    method: Option<&str>,
-    host: Option<&str>,
-    status_pred: Option<&StatusPredicate>,
-    since: Option<&chrono::DateTime<chrono::Utc>>,
-    mime: Option<&str>,
-    before_sequence: Option<u64>,
-    filters: &ListFilters,
-    advanced_matcher: Option<&AdvancedSearchMatcher>,
-    hide_connect: bool,
-) -> bool {
-    matches_filters_with_scope(
-        cached,
-        query,
-        method,
-        host,
-        status_pred,
-        since,
-        mime,
-        before_sequence,
-        filters,
-        advanced_matcher,
-        hide_connect,
-        None,
-    )
-}
-
-fn matches_filters_with_scope<'a>(
+fn matches_filters<'a>(
     cached: &'a CachedSummary,
     query: Option<&str>,
     method: Option<&str>,
@@ -5730,7 +5721,7 @@ fn matches_filters_with_scope<'a>(
     filters: &ListFilters,
     advanced_matcher: Option<&AdvancedSearchMatcher>,
     hide_connect: bool,
-    scope_memo: Option<&mut ScopeMemo<'a>>,
+    mut scope_memo: Option<&mut ScopeMemo<'a>>,
 ) -> bool {
     let summary = &cached.summary;
 
@@ -5776,18 +5767,16 @@ fn matches_filters_with_scope<'a>(
         }
     }
 
-    if filters.in_scope_only {
-        let in_scope = match scope_memo {
-            Some(memo) => memo.contains(summary.host.as_str()),
-            None => crate::scope::is_host_in_scope(
-                &summary.host,
-                &filters.scope_patterns,
-                &filters.excluded_scope_patterns,
-            ),
-        };
-        if !in_scope {
-            return false;
-        }
+    let mut in_scope = || match &mut scope_memo {
+        Some(memo) => memo.contains(summary.host.as_str()),
+        None => crate::scope::is_host_in_scope(
+            &summary.host,
+            &filters.scope_patterns,
+            &filters.excluded_scope_patterns,
+        ),
+    };
+    if filters.in_scope_only && !in_scope() {
+        return false;
     }
 
     if hide_connect && summary.method == "CONNECT" {
@@ -5820,7 +5809,13 @@ fn matches_filters_with_scope<'a>(
         return false;
     }
 
-    if filters.hide_browser_requests && summary.browser_request {
+    if filters.hide_browser_requests
+        && crate::scope::is_the_browsers_own(
+            summary.browser_request,
+            &filters.scope_patterns,
+            in_scope,
+        )
+    {
         return false;
     }
 
@@ -6346,6 +6341,7 @@ pub(crate) mod tests {
                 &ListFilters::default(),
                 None,
                 false,
+                None,
             ));
         }
     }
@@ -6437,6 +6433,7 @@ pub(crate) mod tests {
                 &ListFilters::default(),
                 None,
                 false,
+                None,
             ));
         }
         let midnight = parse_history_since("2026-01-01").unwrap();
@@ -13525,7 +13522,7 @@ pub(crate) mod tests {
         record.user_note = Some("user note".to_string());
         let store = TransactionStore::from_records(vec![record]);
 
-        let site_map_records = store.site_map_records().await;
+        let site_map_records = store.site_map_records(&[], &[]).await;
 
         assert_eq!(site_map_records.len(), 1);
         assert_eq!(site_map_records[0].host, "site.example");
@@ -14516,6 +14513,50 @@ pub(crate) mod tests {
             "response": {"headers": []},
         }))
         .unwrap()
+    }
+
+    /// One of an Electron app, which sends the same three headers.
+    pub(crate) fn electron_request(path: &str) -> TransactionRecord {
+        let mut record = browser_request(path);
+        record.host = "app.example.com".into();
+        record.request.headers.push(HeaderRecord {
+            name: "User-Agent".into(),
+            value: "Mozilla/5.0 ExampleApp/1.0 Chrome/140.0.0.0 Electron/38.0.0".into(),
+        });
+        record
+    }
+
+    // The person said that it is the target, so it must not go unseen.
+    #[tokio::test]
+    async fn a_request_to_a_host_that_the_scope_names_is_not_hidden() {
+        let store = TransactionStore::new();
+        store.insert(browser_request("/api")).await;
+        store.insert(electron_request("/api")).await;
+        let (own, electron) = ("accounts.example.com", "app.example.com");
+        for (include, exclude, expected) in [
+            (vec![], vec![], vec![electron]),
+            // An empty Scope is about every host and names none.
+            (vec![], vec!["example.org"], vec![electron]),
+            (vec!["example.org"], vec![], vec![electron]),
+            (vec!["*.example.com"], vec![own], vec![electron]),
+            (vec!["*.example.com"], vec![], vec![electron, own]),
+        ] {
+            for sort_key in ["index", "host"] {
+                let strings = |list: &[&str]| list.iter().map(|it| it.to_string()).collect();
+                let shown = store
+                    .list(&ListFilters {
+                        sort_key: Some(sort_key.into()),
+                        sort_direction: Some("desc".into()),
+                        hide_browser_requests: true,
+                        scope_patterns: strings(&include),
+                        excluded_scope_patterns: strings(&exclude),
+                        ..Default::default()
+                    })
+                    .await;
+                let hosts: Vec<_> = shown.iter().map(|row| row.host.as_str()).collect();
+                assert_eq!(hosts, expected, "{include:?} but {exclude:?} by {sort_key}");
+            }
+        }
     }
 
     #[tokio::test]

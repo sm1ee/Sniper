@@ -7121,16 +7121,17 @@ fn scan_record_for_session(
     session: &Arc<SessionContext>,
     record: TransactionRecord,
 ) {
-    // It says nothing about the target.
-    if record.is_the_browsers_own() {
-        return;
-    }
     let scanner = session.scanner.clone();
     let scan_generation = scanner.clear_generation();
     let scan_session = Arc::clone(session);
     let templates = Arc::clone(&state.templates);
     let vulndata = Arc::clone(&state.vulndata);
     spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
+        let (include, exclude) = scan_session.runtime.scope_lists().await;
+        // It says nothing about the target.
+        if record.is_the_browsers_own(&include, &exclude) {
+            return;
+        }
         let config = scanner.get_config().await;
         let mut findings = crate::scanner::scan_transaction(&record, &config);
         if config.is_rule_enabled(crate::vulndata::findings::CATEGORY) {
@@ -7140,7 +7141,6 @@ fn scan_record_for_session(
             findings.extend(known_jwt_secret_findings(&scanner, &record).await);
         }
         if config.is_rule_enabled("auth") {
-            let (include, exclude) = scan_session.runtime.scope_lists().await;
             let sent = crate::scanner::sent_links::finding(&record, &include, &exclude);
             findings.extend(sent);
         }

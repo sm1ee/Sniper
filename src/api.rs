@@ -6535,9 +6535,15 @@ struct ServiceMapQuery {
 
 /// Builds the map's display filter as `transaction_list_filters` would, so a
 /// condition hides exactly the rows it hides in HTTP history. Rows that the
-/// browser sent by itself are hidden with no condition.
-fn service_map_row_filters(query: &ServiceMapQuery) -> ListFilters {
+/// browser sent by itself are hidden with no condition; the Scope says which.
+fn service_map_row_filters(
+    query: &ServiceMapQuery,
+    include: &[String],
+    exclude: &[String],
+) -> ListFilters {
     ListFilters {
+        scope_patterns: include.to_vec(),
+        excluded_scope_patterns: exclude.to_vec(),
         hide_without_responses: query.hide_without_responses,
         only_parameterized: query.only_parameterized,
         only_notes: query.only_notes,
@@ -6689,7 +6695,6 @@ async fn get_target_service_map_impl(
     }) {
         return (StatusCode::BAD_REQUEST, message).into_response();
     }
-    let row_filters = service_map_row_filters(&query);
     let (all_rows, fresh) = (query.all_rows, query.fresh);
     let cache_query = ServiceMapQuery {
         fresh: false,
@@ -6706,9 +6711,9 @@ async fn get_target_service_map_impl(
         )
             .into_response();
     }
-    let origin = match query.origin {
-        Some(origin) => match crate::service_map::canonical_origin(&origin) {
-            Some(canonical) if canonical == origin => Some(canonical),
+    let origin = match &query.origin {
+        Some(origin) => match crate::service_map::canonical_origin(origin) {
+            Some(canonical) if canonical == *origin => Some(canonical),
             _ => return (StatusCode::BAD_REQUEST, "origin must be a canonical HTTP(S) origin without credentials, path, query, or fragment").into_response(),
         },
         None => None,
@@ -6723,6 +6728,7 @@ async fn get_target_service_map_impl(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let (include, exclude) = session.runtime.scope_lists().await;
+    let row_filters = service_map_row_filters(&query, &include, &exclude);
     // New vulnerability data must not be answered from a map cached before it.
     let known = state.vulndata.index();
     let known_revision = known.as_ref().map(|index| index.revision.clone());
@@ -7193,7 +7199,7 @@ async fn get_target_service_map_flow(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let (include, exclude) = session.runtime.scope_lists().await;
-    let row_filters = service_map_row_filters(&query);
+    let row_filters = service_map_row_filters(&query, &include, &exclude);
     let in_scope_only = query.in_scope_only;
     let (worker_session, worker_include, worker_exclude) =
         (session.clone(), include.clone(), exclude.clone());
@@ -7553,8 +7559,9 @@ async fn get_target_site_map(
 ) -> Response {
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
+    let (include, exclude) = session.runtime.scope_lists().await;
     let hosts = target_site_map_hosts(
-        session.store.site_map_records().await,
+        session.store.site_map_records(&include, &exclude).await,
         session.recon.site_map_endpoints(),
     );
 
@@ -24670,32 +24677,77 @@ mod tests {
         for record in [
             crate::store::tests::browser_request("/ListAccounts"),
             same_host,
+            crate::store::tests::electron_request("/login"),
             test_replay_response_record("/orders", 200),
         ] {
             session.store.insert(record).await;
         }
-        let site_map: Vec<crate::target::TargetHostNode> = response_json(
-            get_target_site_map(
-                State(state.clone()),
-                HeaderMap::new(),
-                Query(super::TargetSiteMapQuery { session_id: None }),
+        let sorted = |mut list: Vec<String>| {
+            list.sort();
+            list
+        };
+        // The Scope map, the service map both ways and the session's hosts.
+        let read = || async {
+            let map: Vec<crate::target::TargetHostNode> = response_json(
+                get_target_site_map(
+                    State(state.clone()),
+                    HeaderMap::new(),
+                    Query(super::TargetSiteMapQuery { session_id: None }),
+                )
+                .await,
             )
-            .await,
-        )
-        .await;
-        assert_eq!(site_map.len(), 1, "{site_map:?}");
-        assert_eq!(site_map[0].request_count, 1);
+            .await;
+            let paths = |host: &crate::target::TargetHostNode| {
+                assert_eq!(host.request_count, host.paths.len(), "{host:?}");
+                let paths = host.paths.iter();
+                paths
+                    .map(|path| format!("{}{}", host.host, path.path))
+                    .collect::<Vec<_>>()
+            };
+            let mut maps = vec![sorted(map.iter().flat_map(paths).collect())];
+            for query in ["", "?all_rows=true"] {
+                let path = format!("/api/target/service-map{query}");
+                let (status, text) =
+                    api_route_response(state.clone(), reqwest::Method::GET, &path, None).await;
+                assert_eq!(status.as_u16(), 200, "{text}");
+                let map: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let mut found = Vec::new();
+                for origin in map["origins"].as_array().unwrap() {
+                    let host = origin["origin"].as_str().unwrap();
+                    let host = host.strip_prefix("https://").unwrap();
+                    let endpoints = origin["endpoints"].as_array().unwrap().iter();
+                    found.extend(
+                        endpoints.map(|it| format!("{host}{}", it["path"].as_str().unwrap())),
+                    );
+                }
+                maps.push(sorted(found));
+            }
+            let hosts = session.overview().await.top_hosts.into_iter();
+            (maps, sorted(hosts.map(|host| host.host).collect()))
+        };
+        let (maps, hosts) = read().await;
+        for map in maps {
+            assert_eq!(map, ["app.example.com/login", "example.test/orders"]);
+        }
+        assert_eq!(hosts, ["app.example.com", "example.test"]);
 
-        for query in ["", "?all_rows=true"] {
-            let path = format!("/api/target/service-map{query}");
+        // What the Scope names is the target, whoever sent it.
+        for (scope, own) in [
+            (vec!["accounts.example.com"], true),
+            (vec!["example.org"], false),
+        ] {
+            let scope = serde_json::json!({ "scope_patterns": scope });
             let (status, text) =
-                api_route_response(state.clone(), reqwest::Method::GET, &path, None).await;
+                api_route_json(state.clone(), reqwest::Method::POST, "/api/runtime", scope).await;
             assert_eq!(status.as_u16(), 200, "{text}");
-            let map: serde_json::Value = serde_json::from_str(&text).unwrap();
-            let origins = map["origins"].as_array().unwrap();
-            assert_eq!(origins.len(), 1, "{text}");
-            assert_eq!(origins[0]["endpoints"].as_array().unwrap().len(), 1);
-            assert_eq!(origins[0]["endpoints"][0]["path"], "/orders");
+            let (maps, hosts) = read().await;
+            for map in maps {
+                let listed = map
+                    .iter()
+                    .any(|it| it == "accounts.example.com/ListAccounts");
+                assert_eq!((listed, map.len()), (own, 2 + usize::from(own)), "{map:?}");
+            }
+            assert_eq!(hosts.len(), 2 + usize::from(own), "{hosts:?}");
         }
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -26339,34 +26391,56 @@ mod tests {
         fetched.id = Uuid::new_v4();
         fetched.host = "example.com".into();
         fetched.request.headers[0].value = "same-origin".into();
+        let mut electron = crate::store::tests::electron_request("/promos");
+        electron.response = Some(page.clone());
         let found = || async {
             let all = session.scanner.list(None).await.into_iter();
             all.map(|it| it.host).collect::<super::HashSet<_>>()
         };
-        for record in [&own, &fetched] {
-            crate::proxy::store_record_and_scan_unconditionally(&state, &session, record.clone())
-                .await;
-        }
-        let expected = super::HashSet::from(["example.com".to_string()]);
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !found().await.contains("example.com") {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let capture = |mut record: TransactionRecord| {
+            record.id = Uuid::new_v4();
+            crate::proxy::store_record_and_scan_unconditionally(&state, &session, record)
+        };
+        let post = |route: &'static str, body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                let (status, text) =
+                    api_route_json(state, reqwest::Method::POST, route, body).await;
+                assert_eq!(status.as_u16(), 200, "{text}");
             }
-        })
-        .await
-        .expect("the finding comes");
-        assert_eq!(found().await, expected, "as they come");
-        session.persist().await.unwrap();
-        session.scanner.clear().await;
-        let (status, text) = api_route_json(
-            state.clone(),
-            reqwest::Method::POST,
-            "/api/findings/rescan",
-            serde_json::json!({}),
-        )
-        .await;
-        assert_eq!(status.as_u16(), 200, "{text}");
-        assert_eq!(found().await, expected, "by a rescan");
+        };
+        let mut hosts = super::HashSet::new();
+        for (scope, record, host) in [
+            (vec![], own.clone(), None),
+            (vec![], fetched, Some("example.com")),
+            (vec![], electron, Some("app.example.com")),
+            // The person named it as the target.
+            (
+                vec!["accounts.example.com"],
+                own,
+                Some("accounts.example.com"),
+            ),
+        ] {
+            post(
+                "/api/runtime",
+                serde_json::json!({ "scope_patterns": scope }),
+            )
+            .await;
+            capture(record).await;
+            hosts.extend(host.map(str::to_string));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !hosts.is_subset(&found().await) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no finding for {host:?}"));
+            assert_eq!(found().await, hosts, "as they come");
+            session.persist().await.unwrap();
+            session.scanner.clear().await;
+            post("/api/findings/rescan", serde_json::json!({})).await;
+            assert_eq!(found().await, hosts, "by a rescan");
+        }
         let _ = std::fs::remove_dir_all(path);
     }
 
@@ -26586,6 +26660,17 @@ mod tests {
         (export.id, export.notes) = (Uuid::new_v4(), vec![]);
         session.store.insert(export).await;
         assert_eq!(read().await.endpoints.len(), 1);
+
+        // Nor does a browser by itself, but on a host that the Scope names.
+        let mut own = crate::store::tests::browser_request("/api/gifts/7");
+        own.host = "shop.example.com".into();
+        session.store.insert(own).await;
+        assert_eq!(read().await.endpoints.len(), 1);
+        let scope = serde_json::json!({ "scope_patterns": ["*.example.com"] });
+        let (status, text) =
+            api_route_json(state.clone(), reqwest::Method::POST, "/api/runtime", scope).await;
+        assert_eq!(status, 200, "{text}");
+        assert!(read().await.endpoints.is_empty());
 
         // Only what is in Scope is read.
         let scope = serde_json::json!({ "scope_patterns": ["shop.example.com"] });

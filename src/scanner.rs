@@ -886,7 +886,11 @@ impl Rescan {
 
     pub fn scan(&mut self, record: &TransactionRecord) {
         self.scanned.insert(record.id);
-        if record.is_the_browsers_own() {
+        let own = match &self.scope {
+            Some((include, exclude)) => record.is_the_browsers_own(include, exclude),
+            None => record.is_a_browser_request(),
+        };
+        if own {
             return;
         }
         // A rule that panics on one row must not end the rescan; that row just

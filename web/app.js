@@ -10760,7 +10760,9 @@ function summaryMatchesActiveHistoryFilters(item, options = {}) {
   if (filters.hideWithoutResponses && !item.has_response) return false;
   if (filters.onlyParameterized && !String(item.path || "").includes("?")) return false;
   if (filters.onlyNotes && !item.note_count && !item.has_user_note) return false;
-  if (filters.hideBrowserRequests && item.browser_request) return false;
+  // As is_the_browsers_own in src/scope.rs: the Scope may name its host.
+  if (filters.hideBrowserRequests && item.browser_request
+    && !(state.runtime?.scope_patterns?.length && isInScopeHost(item.host))) return false;
   if (!summaryMatchesStatusFilter(item, filters)) return false;
   if (!summaryMatchesMimeFilter(item, filters)) return false;
   if (inferMimeType(item) !== "websocket" && !summaryMatchesHiddenExtensions(item, filters)) return false;

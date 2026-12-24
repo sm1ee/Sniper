@@ -285,7 +285,8 @@ server has updated it. Use the persistent profile, which keeps the newer server.
   mostly on a new profile's first launch. Sniper starts it without most of that,
   and the HTTP list hides the rest: untick **Hide browser requests** under
   **Filter** to see it. Such a request says in its headers that no page made it.
-  Over plain HTTP a browser leaves those headers out, so a few still show.
+  Over plain HTTP a browser leaves those headers out, so a few still show. One to
+  a host that your Scope names always shows, and so does one of an Electron app.
 
 ## Sending traffic through another proxy
 

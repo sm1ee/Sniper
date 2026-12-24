@@ -40,6 +40,7 @@ function fixture(items = [row(1)]) {
     "retainFilteredHistoryNote", "releaseHistoryNoteEdit", "adjustHistoryPagingAfterLocalRemoval",
     "refreshHistoryPagingCursorFromItems", "updateHistoryPagingCursor", "canUseSequenceCursorForHistoryPaging",
     "isKnownCount", "jsonArray", "loadMoreTransactions", "loadNewerTransactions",
+    "isInScopeHost", "hostMatchesScopePattern", "normalizeHostForMatching", "asciiHost", "hostWithoutPort",
   ], {
     state, session: "session-a", query: "query-a", annotationSaveVersion: 1,
     _historyDetailGeneration: 0, _historyFullLoadInFlight: 0, _searchActiveUntil: 0,
@@ -143,6 +144,19 @@ test("a live request of the browser itself stays out of the list and is counted"
   assert.deepEqual(Array.from(f.state.items, (item) => item.sequence), [3, 1]);
   assert.equal(f.state.historyPaging.total, 3);
   assert.equal(f.state.historyPaging.filteredTotal, 2);
+});
+
+test("a live request to a host that the Scope names is listed, whoever sent it", () => {
+  const f = fixture();
+  Object.assign(f.c, { els: {} });
+  f.state.filterSettings = { hideBrowserRequests: true };
+  const own = (sequence) => row(sequence, { host: "api.example.com", browser_request: true });
+  // An empty Scope is about every host and names none.
+  f.state.runtime = { scope_patterns: [], excluded_scope_patterns: ["other.example.com"] };
+  f.deliver(own(2));
+  f.state.runtime = { scope_patterns: ["*.example.com"], excluded_scope_patterns: [] };
+  f.deliver(own(3));
+  assert.deepEqual(Array.from(f.state.items, (item) => item.sequence), [3, 1]);
 });
 
 test("an existing-row removal is reconciled, and a fresh row counted, while older rows are on screen", () => {

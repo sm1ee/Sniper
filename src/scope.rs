@@ -200,6 +200,17 @@ pub fn is_host_in_scope(host: &str, include: &[String], exclude: &[String]) -> b
     included && !host_matches_any(host, exclude)
 }
 
+/// Whether a row is left out as one that a browser sent by itself. One to a
+/// host that the Scope names never is: that is the target, whoever sent it. An
+/// empty Scope is about every host and names none.
+pub(crate) fn is_the_browsers_own(
+    browser_request: bool,
+    include: &[String],
+    in_scope: impl FnOnce() -> bool,
+) -> bool {
+    browser_request && (include.is_empty() || !in_scope())
+}
+
 /// `*` matches any run of characters, including dots. Anchored at both ends, so
 /// `log-*.example.com` does not match `x-log-y.example.com`.
 fn glob_matches(value: &str, pattern: &str) -> bool {

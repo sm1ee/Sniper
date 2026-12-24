@@ -235,12 +235,13 @@ struct Source {
 }
 
 impl Row {
-    fn of(record: &TransactionRecord, in_scope: impl Fn(&str) -> bool) -> Option<Self> {
+    fn of(record: &TransactionRecord, include: &[String], exclude: &[String]) -> Option<Self> {
         if !matches!(record.kind, TrafficKind::Http)
             || matches!(record.method.as_str(), "CONNECT" | "OPTIONS")
-            || !in_scope(&record.host)
+            || !is_host_in_scope(&record.host, include, exclude)
             // The list of what was called leaves these out too.
             || record.is_a_guess()
+            || record.is_the_browsers_own(include, exclude)
         {
             return None;
         }
@@ -289,11 +290,10 @@ impl Source {
 /// The endpoints that no request of the session went to, on the hosts in Scope.
 pub async fn read(session: &SessionContext) -> NotCalledList {
     let (include, exclude) = session.runtime.scope_lists().await;
-    let in_scope = |host: &str| is_host_in_scope(host, &include, &exclude);
     let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
     let rows = session
         .store
-        .read_without_bodies(&ids, |record| Row::of(record, in_scope))
+        .read_without_bodies(&ids, |record| Row::of(record, &include, &exclude))
         .await;
 
     let mut called = Called::new();

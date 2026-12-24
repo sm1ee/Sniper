@@ -2837,7 +2837,8 @@ struct HistoryListArgs {
     /// Filter by response MIME type (substring match), e.g. "json" or "text/html"
     #[arg(long)]
     mime: Option<String>,
-    /// Leave out what a browser sent by itself: updates, its own sign-in state
+    /// Leave out what a browser sent by itself (updates, its own sign-in state)
+    /// to a host that the Scope does not name
     #[arg(long)]
     hide_browser_requests: bool,
     /// Sort key for paged history output, e.g. index, host, method, path, status, length, mime, notes, tls, edited, started_at.
@@ -7743,7 +7744,7 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
         }));
         properties.insert("hide_browser_requests".into(), json!({
             "type":["boolean","null"],"default":false,
-            "description":"Leave out what a browser sent by itself, for an update or its own sign-in state. Null uses false."
+            "description":"Leave out what a browser sent by itself, for an update or its own sign-in state, to a host that the Scope does not name. Null uses false."
         }));
     }
     let held = match operation {

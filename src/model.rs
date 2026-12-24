@@ -653,27 +653,26 @@ pub const DECRYPTED_TCP_NOTE: &str =
 
 impl TransactionRecord {
     /// Whether a Fuzzer attack, a scan or Check access sent it: its path is a
-    /// guess, or one of another row, and no sign that the site has it. Nor is
-    /// one that the browser asked for by itself.
+    /// guess, or one of another row, and no sign that the site has it.
     pub(crate) fn is_a_guess(&self) -> bool {
-        self.is_the_browsers_own()
-            || self.notes.iter().any(|note| {
-                [
-                    FUZZER_NOTE,
-                    TEMPLATE_SCAN_NOTE,
-                    LEGACY_TEMPLATE_SCAN_NOTE,
-                    ACCESS_NOTE,
-                ]
-                .contains(&note.as_str())
-            })
+        self.notes.iter().any(|note| {
+            [
+                FUZZER_NOTE,
+                TEMPLATE_SCAN_NOTE,
+                LEGACY_TEMPLATE_SCAN_NOTE,
+                ACCESS_NOTE,
+            ]
+            .contains(&note.as_str())
+        })
     }
 
     /// Whether a browser sent it by itself: for an update, its own sign-in
     /// state or autofill. A page cannot send these three together, nor set one
     /// of them: its requests name a site, and an address that a person typed is
     /// a navigation. A browser leaves them out over plain HTTP, so there it is
-    /// not told. A copy that is sent from Sniper is somebody's.
-    pub(crate) fn is_the_browsers_own(&self) -> bool {
+    /// not told. A copy that is sent from Sniper is somebody's, and so is what
+    /// an Electron app sends: its own calls have the three as well.
+    pub(crate) fn is_a_browser_request(&self) -> bool {
         let sent = self.original_request.as_ref().unwrap_or(&self.request);
         [
             ("sec-fetch-dest", "empty"),
@@ -682,7 +681,15 @@ impl TransactionRecord {
         ]
         .iter()
         .all(|(name, value)| sent.header_value(name) == Some(value))
+            && !(sent.header_value("user-agent")).is_some_and(|it| it.contains("Electron/"))
             && !self.is_sent_by_sniper()
+    }
+
+    /// Whether it is left out as such a request, in a session with this Scope.
+    pub(crate) fn is_the_browsers_own(&self, include: &[String], exclude: &[String]) -> bool {
+        crate::scope::is_the_browsers_own(self.is_a_browser_request(), include, || {
+            crate::scope::is_host_in_scope(&self.host, include, exclude)
+        })
     }
 
     /// Why the response did not come whole, if it did not.
@@ -866,7 +873,7 @@ impl TransactionRecord {
             has_user_note: self.user_note.is_some(),
             note_preview: note_preview(self.user_note.as_ref(), &self.notes),
             annotation_revision: self.annotation_revision,
-            browser_request: self.is_the_browsers_own(),
+            browser_request: self.is_a_browser_request(),
             header_search_text: self.header_search_text(),
         }
     }
@@ -1406,15 +1413,13 @@ mod tests {
             ])
         };
         let own = of("none", "no-cors", "empty");
-        assert!(own.is_the_browsers_own() && own.summary().browser_request);
-        // No sign that the site has the path, as a guess is none.
-        assert!(own.is_a_guess() && !of("same-origin", "cors", "empty").is_a_guess());
+        assert!(own.is_a_browser_request() && own.summary().browser_request);
         assert!(row(&[
             ("Sec-Fetch-Site", "none"),
             ("SEC-FETCH-MODE", "no-cors"),
             ("Sec-Fetch-Dest", "empty"),
         ])
-        .is_the_browsers_own());
+        .is_a_browser_request());
         for (what, other) in [
             ("a fetch of a page", of("same-origin", "cors", "empty")),
             (
@@ -1429,8 +1434,20 @@ mod tests {
                 row(&[("sec-fetch-site", "none"), ("sec-fetch-mode", "no-cors")]),
             ),
             ("plain HTTP, and any other client", row(&[])),
+            (
+                "an Electron app, whose calls and downloads send the three too",
+                row(&[
+                    ("sec-fetch-site", "none"),
+                    ("sec-fetch-mode", "no-cors"),
+                    ("sec-fetch-dest", "empty"),
+                    (
+                        "User-Agent",
+                        "Mozilla/5.0 ExampleApp/1.0 Chrome/140.0.0.0 Electron/38.0.0",
+                    ),
+                ]),
+            ),
         ] {
-            assert!(!other.is_the_browsers_own(), "{what}");
+            assert!(!other.is_a_browser_request(), "{what}");
             assert!(serde_json::to_value(other.summary())
                 .unwrap()
                 .get("browser_request")
@@ -1440,15 +1457,15 @@ mod tests {
         // What the browser sent, not what a rule or Intercept made of it.
         let mut changed = row(&[]);
         changed.original_request = Some(own.request.clone());
-        assert!(changed.is_the_browsers_own());
+        assert!(changed.is_a_browser_request());
         // Somebody sent this copy, and looks for it in the list.
         let mut again = own.clone();
         again.notes = vec![REPLAY_NOTE.into()];
-        assert!(!again.is_the_browsers_own());
+        assert!(!again.is_a_browser_request());
         // An answer cannot hide its own row.
         let mut answered = row(&[]);
         answered.response = Some(own.request);
-        assert!(!answered.is_the_browsers_own());
+        assert!(!answered.is_a_browser_request());
     }
 
     #[test]
