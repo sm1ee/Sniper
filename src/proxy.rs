@@ -4219,7 +4219,7 @@ fn note_kept_from_the_server(notes: &mut Vec<String>, written: &HeaderMap, sent:
     let kept = kept.collect::<Vec<_>>().join(", ");
     if !kept.is_empty() {
         notes.push(format!(
-            "Not sent: {kept}. The client's Connection header names it, so it was for the proxy alone."
+            "Not sent: {kept}. The Connection header names it, so it was for the proxy alone."
         ));
     }
 }

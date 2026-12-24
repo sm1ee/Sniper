@@ -647,7 +647,7 @@ async fn the_row_says_which_headers_connection_kept_from_the_server() {
         assert_eq!(origin.request(path).await, wanted);
         let mut notes = record_for(&state, path).await.notes;
         notes.retain(|note| note.starts_with("Not sent"));
-        let wanted = "Not sent: X-Foo. The client's Connection header names it, so it was for the proxy alone.";
+        let wanted = "Not sent: X-Foo. The Connection header names it, so it was for the proxy alone.";
         assert_eq!(notes, vec![wanted; said.into()]);
     }
 }

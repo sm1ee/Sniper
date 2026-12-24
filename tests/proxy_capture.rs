@@ -1877,7 +1877,7 @@ async fn a_refused_upgrade_keeps_its_whole_body() {
         assert_eq!(
             row.notes,
             [
-                "Not sent: X-Hop. The client's Connection header names it, so it was for the proxy alone.",
+                "Not sent: X-Hop. The Connection header names it, so it was for the proxy alone.",
                 "Not sent: Sec-WebSocket-Extensions. Sniper reads frames that no extension changed.",
                 "Upstream WebSocket handshake returned HTTP 403 Forbidden",
             ],
