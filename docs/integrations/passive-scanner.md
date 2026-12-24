@@ -119,7 +119,7 @@ query or a template, such as `'` or `{{`: an article quotes these errors too.
 
 ## Keys and personal data
 
-The `disclosure` rule knows the keys of about sixty services by their form. An
+The `disclosure` rule knows the keys of more than fifty services by their form. An
 AWS key ID counts only with its secret beside it, and the temporary credentials
 that Cognito gives an app are **Low**. A Korean resident registration number is
 told by its date and its last digit; one is **Medium**, those of more people are
