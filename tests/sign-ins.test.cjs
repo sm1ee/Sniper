@@ -67,6 +67,12 @@ function fixture(answers = {}) {
   const receive = async (id, status = 401) => { tab.responseRecord = { id, status }; controller.sync(); await settle(); };
   return { app, calls, controller, failures, get, line, menus, names, page, receive, tab, told };
 }
+const nameSays = async (f, wanted) => {
+  for (let tries = 0; tries < 6_000 && f.get("replaySignInName").textContent !== wanted; tries += 1) await settle();
+  assert.equal(f.get("replaySignInName").textContent, wanted);
+};
+// The page asks for the name beside the title after each change.
+const lastPress = (f) => f.calls.findLast(([path]) => path !== "/api/sign-ins/for");
 const rows = (f) => f.get("replaySignInMenu").children.map((node) => node.textContent);
 
 test("saving asks for the name alone, with the one this session used last", async () => {
@@ -116,11 +122,11 @@ test("the menu has the names of this host, the way out, and how to change them",
   const text = f.tab.requestText;
   section[2].press();
   await settle();
-  assert.deepEqual(f.calls.at(-1), ["/api/sign-ins/put", { request: { host: "shop.example.com" }, target: null, name: "user B", text }]);
+  assert.deepEqual(lastPress(f), ["/api/sign-ins/put", { request: { host: "shop.example.com" }, target: null, name: "user B", text }]);
   assert.equal(f.tab.requestText, "GET / HTTP/1.1\nCookie: s=2\n\n");
   section[3].press();
   await settle();
-  assert.equal(f.calls.at(-1)[1].name, null);
+  assert.equal(lastPress(f)[1].name, null);
   assert.equal(f.tab.requestText, "GET / HTTP/1.1\n\n");
 });
 
@@ -154,10 +160,10 @@ test("a name is renamed and removed from the last entry", async () => {
   assert.equal(f.names[0].name, "user A");
   f.names[0].save("user Z");
   await settle();
-  assert.deepEqual(f.calls.at(-1), ["/api/sign-ins/rename", { from: "user A", to: "user Z" }]);
+  assert.deepEqual(lastPress(f), ["/api/sign-ins/rename", { from: "user A", to: "user Z" }]);
   f.menus[1][1][1](click);
   await settle();
-  assert.deepEqual(f.calls.at(-1), ["/api/sign-ins/remove", { name: "user A" }]);
+  assert.deepEqual(lastPress(f), ["/api/sign-ins/remove", { name: "user A" }]);
   assert.deepEqual(f.failures, []);
 });
 
@@ -330,4 +336,38 @@ test("the page has what the script draws in, and the server gives the script", (
   // What was captured is written as text.
   assert.doesNotMatch(read("../web/sign-ins.js"), /innerHTML|insertAdjacentHTML/);
   assert.match(app, /action === "save-sign-in"/);
+});
+
+test("the head of the request names the sign-in that it carries, and nothing for none", async () => {
+  let carries = "user A";
+  const f = fixture({
+    "/api/sign-ins/for": () => ({ host: SHOP, names: [], carries }),
+    "/api/sign-ins": [saved("user A")],
+    "/api/sign-ins/rename": (body) => { carries = body.to; return {}; },
+  });
+  f.controller.sync();
+  await nameSays(f, "user A");
+  // Typed: asked once, when the typing pauses.
+  carries = null;
+  const before = f.calls.length;
+  for (let letter = 0; letter < 5; letter += 1) f.controller.sync();
+  await nameSays(f, "");
+  assert.equal(f.calls.length, before + 1);
+
+  // Another tab does not keep the name of the one before.
+  carries = "user A";
+  f.controller.sync();
+  await nameSays(f, "user A");
+  f.app.active = null;
+  f.controller.sync();
+  assert.equal(f.get("replaySignInName").textContent, "");
+
+  f.app.active = f.tab;
+  await f.controller.drawMenu(f.tab, {});
+  f.get("replaySignInMenu").children.at(-1).press();
+  await settle();
+  f.menus[0][0][1]({ stopPropagation() {} });
+  f.menus[1][0][1]({ stopPropagation() {} });
+  f.names[0].save("user C");
+  await nameSays(f, "user C");
 });

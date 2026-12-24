@@ -15,12 +15,14 @@
   }
 
   function createController(app) {
-    const [menu, divider, line, text, button] = ["Menu", "Divider", "Line", "Text", "Update"]
+    const [menu, divider, line, text, button, title] = ["Menu", "Divider", "Line", "Text", "Update", "Name"]
       .map((part) => app.document.getElementById("replaySignIn" + part));
     // By tab: the response `of` which the line is, the `name` and `host` that
     // look signed out, and what it `said` instead, of the request's `text`.
     const lines = new WeakMap();
     let drawn = 0, updating = false;
+    // The tab whose sign-in is named beside the title, and the last question.
+    let named = null, asked = 0;
 
     async function call(path, body) {
       const response = await app.request(path, body && {
@@ -111,9 +113,9 @@
         app.menu(at, [
           [`Rename ${name}`, (again) => {
             again.stopPropagation();
-            app.askName(at, name, (to) => tell(call("/api/sign-ins/rename", { from: name, to })));
+            app.askName(at, name, (to) => tell(call("/api/sign-ins/rename", { from: name, to }).then(showName)));
           }],
-          [`Remove ${name}`, () => tell(call("/api/sign-ins/remove", { name }), `Removed ${name}`)],
+          [`Remove ${name}`, () => tell(call("/api/sign-ins/remove", { name }).then(showName), `Removed ${name}`)],
         ]);
       }]));
     }
@@ -128,9 +130,11 @@
       line.classList.toggle("hidden", !said);
     }
 
-    // For each time the response is drawn. A response is asked about once.
+    // For each time the response is drawn or the request changes. A response is
+    // asked about once.
     function sync() {
       const tab = app.tab(), response = tab?.responseRecord;
+      showName();
       const it = tab && lines.get(tab);
       if (response && it?.of !== response.id) {
         const now = { of: response.id };
@@ -174,6 +178,19 @@
 
     // The name that the request of a tab goes out as.
     const nameOf = async (tab) => (await call("/api/sign-ins/for", app.draft(tab))).carries;
+
+    // Typing asks once, when it pauses. Another tab is named at once.
+    function showName() {
+      const mine = ++asked, tab = app.tab(), isSame = tab === named;
+      if (!isSame) title.textContent = "";
+      named = tab;
+      if (tab) setTimeout(async () => {
+        if (mine !== asked) return;
+        // A request that has no host yet has none.
+        const name = await nameOf(tab).catch(() => null);
+        if (mine === asked) title.textContent = name || "";
+      }, isSame ? 300 : 0);
+    }
 
     return { drawMenu, nameOf, save, signIn, sync };
   }

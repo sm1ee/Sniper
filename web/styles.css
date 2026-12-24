@@ -8516,6 +8516,13 @@ button.utility-button.replay-tab-add {
   flex: 0 0 auto;
 }
 
+.replay-panel-toolbar h2 small {
+  margin-left: 6px;
+  color: var(--text-dim);
+  font-size: var(--font-sm);
+  font-weight: 400;
+}
+
 .replay-response-copy {
   margin: 0;
   max-width: min(320px, 100%);
