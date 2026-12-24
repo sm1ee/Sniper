@@ -1823,6 +1823,7 @@ pub async fn read_act(
                 ),
             };
             // Nobody would see that it went.
+            act.risky = hides;
             act.needs_person = hides.then_some("In Never ask only the person hides a finding.");
             act.detail(detail).on("findings")
         }

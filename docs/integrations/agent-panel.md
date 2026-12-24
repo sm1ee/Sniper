@@ -233,20 +233,21 @@ ends those too. What you started yourself goes on.
 
 **Ask before risky changes** shows no card for a send, a scan or most changes.
 With no Scope set, the agent can send to any host. A card still comes for what
-moves traffic to another place, and for what deletes: a page the agent reads could
-try to talk it into either.
+moves traffic to another place, and for what deletes or hides: a page the agent
+reads could try to talk it into that.
 
 - Scope, the upstream proxy, Replace rules, TCP listeners and the OAST server
 - Deleting requests, sessions, rules or sequences, and how many requests History
   keeps
 - Changing a saved sequence, or the note or color of a request, and closing a
   Replay tab
+- Hiding a finding
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
 
 **Never ask** shows no card for these either. The agent can change Scope then, and
-so what it may send. Use it with targets you trust. A match and replace rule that
-replaces anything is refused there.
+so what it may send. Use it with targets you trust. Hiding a finding is refused
+there, and so is a match and replace rule that replaces anything.
 
 ## From another agent
 

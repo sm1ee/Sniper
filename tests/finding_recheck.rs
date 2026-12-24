@@ -417,6 +417,15 @@ async fn the_agent_hides_a_finding_only_after_a_card() {
     let ((status, _), card) = tokio::join!(hide(vec![one], false), fixture.answer(Answer::Send));
     assert_eq!((status, card.0), (200, format!("Show “{title}” again?")));
 
+    // A page could talk the agent into hiding what is wrong with it.
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let ((status, _), card) = tokio::join!(hide(vec![one], true), fixture.answer(Answer::Skip));
+    assert_eq!((status, card.0), (403, format!("Hide “{title}”?")));
+    let (status, told) = hide(vec![two], false).await;
+    assert_eq!(status, 200, "to show one again hides nothing: {told}");
+    let ((status, _), _) = tokio::join!(hide(vec![two], true), fixture.answer(Answer::Send));
+    assert_eq!((status, session.scanner.hidden_count().await), (200, 1));
+
     // Nobody would see what went in Never ask.
     fixture.state.agents.set_mode(fixture.session, Mode::Never);
     let (status, told) = hide(vec![one], true).await;
