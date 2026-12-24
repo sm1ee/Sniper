@@ -13598,9 +13598,19 @@ mod tests {
     // A file with a row twice and no metadata kept Sniper from starting.
     #[tokio::test]
     async fn a_crash_while_a_save_or_a_load_adds_rows_loses_none() {
-        for by_a_load in [false, true] {
+        for (by_a_load, only_added) in [(false, true), (true, true), (false, false), (true, false)]
+        {
             let (data_dir, registry, session) = rows_since_a_save().await;
             let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            if !only_added {
+                let ids: Vec<_> = session.store.snapshot(None).await;
+                for (row, note) in [(1, "one"), (1, "two"), (2, "one"), (4, "one"), (4, "two")] {
+                    let note = Some(Some(note.to_string()));
+                    let noted = session.store.update_annotations(ids[row].id, None, note);
+                    noted.await.unwrap();
+                }
+                session.store.delete_ids(&[ids[5].id]).await.unwrap();
+            }
             let rows = whole_rows(&session).await;
             session.store.settle_journal().await.unwrap();
             let copies_dir = data_dir.join("crashes");
@@ -13621,14 +13631,12 @@ mod tests {
                 .map(|entry| entry.unwrap().file_name().into_string().unwrap())
                 .collect();
             crashes.sort();
-            let step = |file: &str| {
-                crashes
-                    .iter()
-                    .position(|name| name.ends_with(file))
-                    .unwrap()
-            };
-            assert!(step("-transactions.meta.next.ndjson") < step("-transactions.ndjson"));
-            assert!(step("-transactions.ndjson") < step("-transactions.meta.ndjson"));
+            if only_added {
+                let step = |file: &str| crashes.iter().position(|name| name.ends_with(file));
+                assert!(step("-transactions.meta.next.ndjson") < step("-transactions.ndjson"));
+                assert!(step("-transactions.ndjson") < step("-transactions.meta.ndjson"));
+                assert!(step("-transactions.meta.next.ndjson").is_some());
+            }
             for at in &crashes {
                 for without_metadata in [false, true] {
                     std::fs::remove_dir_all(&dir).unwrap();
@@ -13641,7 +13649,7 @@ mod tests {
                         for path in super::transactions_meta_paths(&dir) {
                             let _ = std::fs::remove_file(path);
                         }
-                    } else {
+                    } else if only_added {
                         assert!(super::read_transactions_meta(&dir).is_some(), "{at}");
                     }
                     for _ in 0..2 {

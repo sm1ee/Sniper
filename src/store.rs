@@ -5212,6 +5212,10 @@ async fn rotate_stopped_transaction_journal(
 
 fn rotate_transaction_journal_file(file: &mut fs::File, journal_path: &Path) -> io::Result<()> {
     file.flush()?;
+    #[cfg(not(windows))]
+    if make_journal_the_checkpoint(file, journal_path)? {
+        return Ok(());
+    }
     let active = match fs::read(journal_path) {
         Ok(active) => active,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -5224,6 +5228,49 @@ fn rotate_transaction_journal_file(file: &mut fs::File, journal_path: &Path) -> 
     }
 
     crate::platform::truncate_journal(file, journal_path)
+}
+
+/// Gives the journal the checkpoint's name and goes on in a new file, unless there
+/// is a checkpoint already. If it says that it did not, the journal is as it was:
+/// a writer that kept the file under its other name would add rows to what the
+/// save then deletes.
+#[cfg(not(windows))]
+fn make_journal_the_checkpoint(file: &mut fs::File, journal_path: &Path) -> io::Result<bool> {
+    let checkpoint_path = transaction_journal_checkpoint_path(journal_path);
+    if checkpoint_path.exists() || file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let new_path = temporary_checkpoint_path(&checkpoint_path);
+    let new_file = (file.sync_all()).and_then(|()| open_private_append_file(&new_path));
+    let result = new_file.and_then(|new| {
+        // Both names until the new file takes the first, so that there is a
+        // journal whenever Sniper ends. A replay takes a row only once.
+        fs::hard_link(journal_path, &checkpoint_path)?;
+        crate::platform::rename(&new_path, journal_path)
+            .inspect_err(|_| drop(fs::remove_file(&checkpoint_path)))?;
+        Ok(new)
+    });
+    match result {
+        Ok(new) => *file = new,
+        Err(error) => {
+            warn!(?error, path = %journal_path.display(), "copying the transaction journal instead of renaming it");
+            let _ = fs::remove_file(&new_path);
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = journal_path.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(true)
+}
+
+/// A name that the next start removes if a crash leaves it.
+fn temporary_checkpoint_path(checkpoint_path: &Path) -> PathBuf {
+    let file_name = checkpoint_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("transactions.journal.checkpoint");
+    checkpoint_path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::new_v4()))
 }
 
 fn merge_transaction_journal_checkpoint(checkpoint_path: &Path, active: &[u8]) -> io::Result<()> {
@@ -5241,11 +5288,7 @@ fn merge_transaction_journal_checkpoint(checkpoint_path: &Path, active: &[u8]) -
     }
     checkpoint.extend_from_slice(active);
 
-    let file_name = checkpoint_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("transactions.journal.checkpoint");
-    let tmp_path = checkpoint_path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
+    let tmp_path = temporary_checkpoint_path(checkpoint_path);
     let write_result = (|| -> io::Result<()> {
         let mut tmp = open_private_truncate_file(&tmp_path)?;
         tmp.write_all(&checkpoint)?;
@@ -10528,6 +10571,57 @@ pub(crate) mod tests {
         assert!(snapshot.journal_rotation_confirmed);
         assert_eq!(fs::read_to_string(&checkpoint).unwrap().lines().count(), 2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    // Each compaction copied the 64 MB of the journal, and captures waited for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rotation_makes_the_journal_the_checkpoint() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        for fails in ["nothing", "a new file", "the new journal"] {
+            let dir = std::env::temp_dir().join(format!("sniper-rotation-{}", Uuid::new_v4()));
+            let journal = dir.join("transactions.journal");
+            let checkpoint = transaction_journal_checkpoint_path(&journal);
+            let store = TransactionStore::from_records_with_journal(vec![], journal.clone(), None);
+            let mut ids = Vec::new();
+            let mut insert = async || {
+                let row = test_record("example.com");
+                ids.push(row.id.to_string());
+                let inserted = store.insert(row).await;
+                assert!(!inserted.immediate_snapshot_required());
+            };
+            let read = |path: &Path| fs::read_to_string(path).unwrap();
+            insert().await;
+            store.settle_journal().await.unwrap();
+            let (before, file) = (read(&journal), fs::metadata(&journal).unwrap().ino());
+            let full_disks = || FULL_DISKS.lock().unwrap();
+            let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            match fails {
+                "a new file" => mode(0o500),
+                "the new journal" => full_disks().push(journal.clone()),
+                _ => {}
+            }
+            let rotated = store.snapshot_for_persistence(None).await;
+            mode(0o700);
+            full_disks().retain(|full| *full != journal);
+            // What cannot be renamed is copied, as before.
+            assert!(rotated.unwrap().journal_rotation_confirmed);
+            let moved = fs::metadata(&checkpoint).unwrap().ino() == file;
+            assert_eq!(moved, fails == "nothing", "{fails}");
+            assert_eq!((read(&checkpoint), read(&journal)), (before, String::new()));
+
+            // The writer goes on in the journal, not in the file with its old name.
+            insert().await;
+            store.settle_journal().await.unwrap();
+            assert!(read(&journal).contains(ids.last().unwrap()), "{fails}");
+            store.snapshot_for_persistence(None).await.unwrap();
+            let kept = read(&checkpoint);
+            assert!(ids.iter().all(|id| kept.contains(id)), "{fails}");
+            assert_eq!((kept.lines().count(), read(&journal).len()), (2, 0));
+            let names = fs::read_dir(&dir).unwrap().count();
+            assert_eq!(names, 2, "{fails}");
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
