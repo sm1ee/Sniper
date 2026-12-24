@@ -6693,7 +6693,7 @@ async fn forward_websocket_request(
         asked.as_ref().map(|AskedName(name)| &**name),
     )
     .await;
-    if let Ok(_) | Err(UpstreamWebSocketConnectError::Http { .. }) = &connected {
+    if !matches!(connected, Err(UpstreamWebSocketConnectError::Other(_))) {
         let (scheme, host) = (&forwarded_request.scheme, &forwarded_request.host);
         request_notes.extend(led_tunnel_note(&session, scheme, host).await);
     }
@@ -10640,8 +10640,10 @@ pub(crate) enum UpstreamWebSocketConnectError {
         /// Why the body did not come in full.
         cut: Option<anyhow::Error>,
     },
-    /// The server wrote something else, which begins with this line.
+    /// The connection was there. The server wrote something else, which begins
+    /// with this line, or nothing.
     Unreadable(anyhow::Error, String),
+    /// There was no connection.
     Other(anyhow::Error),
 }
 
@@ -10652,7 +10654,7 @@ impl UpstreamWebSocketConnectError {
         match self {
             Self::Http { line, .. } if quoted => format!("the server answered {line}"),
             Self::Http { status, .. } => format!("the server answered {status}"),
-            Self::Unreadable(error, line) if quoted => {
+            Self::Unreadable(error, line) if quoted && !line.is_empty() => {
                 format!("{error:#}. The server answered {line:?}")
             }
             Self::Unreadable(error, _) | Self::Other(error) => {
@@ -10774,7 +10776,6 @@ pub(crate) async fn open_upstream_websocket(
     let line = first_line(&read);
     let (stream, response, head) = match answered {
         Ok(answered) => answered,
-        Err(error) if line.is_empty() => return Err(UpstreamWebSocketConnectError::Other(error)),
         Err(error) => return Err(UpstreamWebSocketConnectError::Unreadable(error, line)),
     };
     let read = read.split_off(head);
@@ -17590,7 +17591,7 @@ mod tests {
         let direct = Default::default();
         let mut handshake = request.headers.clone();
         as_written::settle_upgrade(&mut handshake, "");
-        let Err(UpstreamWebSocketConnectError::Other(refused)) =
+        let Err(UpstreamWebSocketConnectError::Unreadable(refused, _)) =
             connect_upstream_websocket(&request, &handshake, false, &direct, None).await
         else {
             panic!("the certificate is taken");

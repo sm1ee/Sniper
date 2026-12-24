@@ -999,3 +999,28 @@ async fn a_host_that_is_led_elsewhere_is_asked_there_by_its_own_name() {
         bench.post("/api/runtime", none).await;
     }
 }
+
+// Its row said only that the connection failed, under the host that was asked
+// for. The row of a page there names the server.
+#[tokio::test]
+async fn a_websocket_that_fails_elsewhere_names_that_server() {
+    let bench = Bench::start("led-elsewhere-cut").await;
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr();
+    let nobody = nobody.unwrap();
+    for over in [Over::Http, Over::Https] {
+        let site = Site::start(over).await;
+        site.cuts.store(1, Ordering::SeqCst);
+        for (server, connected) in [(site.addr, true), (nobody, false)] {
+            let elsewhere = json!({ "connect_elsewhere": [
+                { "host": "shop.example.com", "server": server.to_string() },
+            ]});
+            bench.post("/api/runtime", elsewhere).await;
+            let place = "shop.example.com:8443";
+            let status = bench.ask_in(over, place, place, AN_UPGRADE).await;
+            let notes = bench.row().await.notes;
+            assert_eq!(status, 502, "{over:?}: {notes:?}");
+            let note = format!("Connected to {server}");
+            assert_eq!(notes.contains(&note), connected, "{over:?}: {notes:?}");
+        }
+    }
+}
