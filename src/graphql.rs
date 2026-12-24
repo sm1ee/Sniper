@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::model::{BodyEncoding, TransactionRecord};
 
-const LONGEST_TEXT: usize = 1024 * 1024;
+pub(crate) const LONGEST_TEXT: usize = 1024 * 1024;
 const LONGEST_NAME: usize = 80;
 /// Letters of one operation in a script.
 const LONGEST_IN_SCRIPT: usize = 32 * 1024;
@@ -455,11 +455,13 @@ pub struct Written {
 
 /// The operations of scripts that no request asked for: the name of each, the
 /// body that asks for it, and where it was written. The body has the fragments
-/// that it uses, and no value for a variable.
+/// that it uses, and no value for a variable. Each is made when its turn comes,
+/// as a script can have ten thousand operations with the same long fragments,
+/// and there is none for one whose text would be longer than `LONGEST_TEXT`.
 pub fn not_called<S>(
     written: Vec<(Written, S)>,
     called: &HashSet<String>,
-) -> Vec<(String, String, S)> {
+) -> impl Iterator<Item = (String, Option<String>, S)> {
     let mut fragments: HashMap<String, Written> = HashMap::new();
     let mut operations = Vec::new();
     for (it, from) in written {
@@ -472,23 +474,26 @@ pub fn not_called<S>(
     }
     let mut seen = HashSet::new();
     operations.retain(|(name, ..)| !called.contains(name) && seen.insert(name.clone()));
-    let with_body = |(name, it, from): (String, Written, S)| {
-        let (mut text, mut uses) = (it.text, it.uses);
-        let mut at = 0;
-        while let Some(used) = uses.get(at) {
-            let fragment = fragments.get(used).filter(|_| !uses[..at].contains(used));
-            if let Some(fragment) = fragment {
-                text = format!("{text}\n{}", fragment.text);
-                uses.extend(fragment.uses.clone());
-            }
+    let with_body = move |(name, it, from): (String, Written, S)| {
+        let mut text = it.text;
+        let mut uses: Vec<&String> = it.uses.iter().collect();
+        let (mut has, mut at) = (HashSet::new(), 0);
+        while let Some(&used) = uses.get(at) {
             at += 1;
+            if let Some(fragment) = fragments.get(used).filter(|_| has.insert(used)) {
+                if text.len() + fragment.text.len() > LONGEST_TEXT {
+                    return (name, None, from);
+                }
+                text.extend(["\n", &fragment.text]);
+                uses.extend(&fragment.uses);
+            }
         }
         let variables = it.variables.into_iter().map(|name| (name, Value::Null));
         let variables = Value::Object(variables.collect());
         let body = json!({ "operationName": it.name, "query": text, "variables": variables });
-        (name, body.to_string(), from)
+        (name, Some(body.to_string()), from)
     };
-    operations.into_iter().map(with_body).collect()
+    operations.into_iter().map(with_body)
 }
 
 /// The text of a JavaScript string whose quotes are gone.
@@ -732,8 +737,8 @@ mod tests {
             `fragment Name on User { name ...Person }`, `fragment Other on User { id }`";
         let written = || in_script(script).into_iter().map(|it| (it, 7)).collect();
         let called = HashSet::from(["query Get".to_string()]);
-        let left = not_called(written(), &called);
-        let [(name, body, 7)] = &left[..] else {
+        let left: Vec<_> = not_called(written(), &called).collect();
+        let [(name, Some(body), 7)] = &left[..] else {
             panic!("{left:?}");
         };
         assert_eq!(name, "mutation Act");
@@ -750,7 +755,7 @@ mod tests {
             asked(text),
             Some(("mutation Act".to_string(), Kind::Mutation))
         );
-        assert_eq!(not_called(written(), &HashSet::new()).len(), 2);
+        assert_eq!(not_called(written(), &HashSet::new()).count(), 2);
     }
 
     #[test]

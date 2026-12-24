@@ -37,7 +37,8 @@ pub const MAX_ROWS: usize = 2_000;
 pub(crate) const MAX_ENDPOINTS: usize = 10_000;
 /// Bodies read for one list, the newest first.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-/// What they may name together, about in bytes: one of 100 KB can name 100 MB.
+/// What they may name together, about in bytes, and what the bodies of their
+/// GraphQL may take: one text of 100 KB can come to 100 MB.
 const MAX_NAMED: usize = if cfg!(test) { 1024 * 1024 } else { MAX_BYTES };
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
@@ -644,9 +645,17 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         }
     });
     let mut endpoints: Vec<_> = endpoints.collect();
-    // Nothing is said of an operation when it could have been called.
-    let left = told.map(|(asked, _)| graphql::not_called(written, &asked));
+    // Nothing is said of an operation when it could have been called, or when
+    // no request says where GraphQL goes.
+    let left = told.filter(|_| !asked_at.is_empty());
+    let left = left.map(|(asked, _)| graphql::not_called(written, &asked));
+    let (paths, mut size) = (endpoints.len(), 0);
     for (operation, body, id) in left.into_iter().flatten() {
+        size += body.as_ref().map_or(graphql::LONGEST_TEXT, String::len);
+        if size > MAX_NAMED || endpoints.len() - paths >= MAX_ROWS {
+            partial = true;
+            break;
+        }
         // The text says nothing of where it goes: to the GraphQL of its page.
         let page = from[&id].2.origin().ascii_serialization();
         let of_the_site = || {
@@ -658,6 +667,10 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         };
         let Some((origin, (path, like))) = asked_at.get_key_value(&page).or_else(of_the_site)
         else {
+            continue;
+        };
+        let Some(body) = body else {
+            partial = true;
             continue;
         };
         let mut request = Described {
@@ -898,8 +911,9 @@ mod tests {
             row.response = Some(answer);
             row
         });
-        let rows = answered.chain([asked]).collect();
-        session.store.replace_all(rows).await;
+        for row in answered.chain([asked]) {
+            session.store.insert(row).await;
+        }
         let list = read(&session).await;
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
@@ -924,5 +938,36 @@ mod tests {
         assert!(list.partial && !list.endpoints.is_empty());
         let list = list_of((0..1).map(one).collect()).await;
         assert!(!list.partial && list.endpoints.len() == 100);
+    }
+
+    // Each operation comes with the fragments that it uses, and many can use
+    // the same long ones.
+    #[tokio::test]
+    async fn the_bodies_of_graphql_operations_stay_within_a_limit() {
+        // Each fragment uses the next one.
+        let script = |fragments: usize, operations: usize| {
+            let long = "x".repeat(30_000);
+            let fragment = |at| {
+                format!(
+                    "`fragment F{at} on T {{ a(b: \"{long}\") ...F{} }}`",
+                    at + 1
+                )
+            };
+            let operation = |at| format!("`query Q{at} {{ ...F0 }}`");
+            let all = (0..fragments)
+                .map(fragment)
+                .chain((0..operations).map(operation));
+            all.collect::<Vec<_>>().join(";")
+        };
+        let list = |text| list_of(vec![("/app.js".into(), "text/javascript", text)]);
+        let many = list(script(16, 100)).await;
+        let size = |list: &NotCalledList| serde_json::to_string(list).unwrap().len();
+        assert!(size(&many) < 3 * MAX_NAMED, "{}", size(&many));
+        assert!(many.partial && !many.endpoints.is_empty());
+        // One that no request of its size is read of.
+        let long = list(script(40, 1)).await;
+        assert!(size(&long) < MAX_NAMED && long.partial);
+        let few = list(script(1, 20)).await;
+        assert!(!few.partial && few.endpoints.len() == 20);
     }
 }
