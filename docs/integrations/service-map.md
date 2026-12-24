@@ -8,7 +8,7 @@ the active session.
 
 ## The map
 
-The Map tool has two views, Service Map and APIs. Service Map shows one card per
+The Map tool has two views, Service map and APIs. Service map shows one card per
 origin, with origin search, an **In scope** toggle and an APIs/Details
 inspector. Each card leads with what its origin serves:
 
@@ -27,7 +27,7 @@ inspector. Each card leads with what its origin serves:
   [Sites and hidden origins](#sites-and-hidden-origins)).
 
 A card's icon is the origin's captured favicon, or else a declared product's
-logo. Snapshot counts, coverage and the row window are under **Details** below
+logo. Snapshot counts, coverage and the row window are under **Limits** below
 the map.
 
 The graph shows at most 24 cards and 40 arrows. Cards are ordered by
@@ -57,11 +57,12 @@ While Service Map or APIs is open and visible, the GUI reads the map again five
 seconds after each read finishes. The server reuses its last whole-history map
 while history is unchanged, or while that map is younger than four times its
 build time (at least 1.2 seconds). A poll can therefore show rows removed since.
-After a new capture the GUI sends `fresh=true` to skip that age rule. **Reload**
-reads at once and clears shown inspections.
+After a new capture the GUI sends `fresh=true` to skip that age rule. **Reload**,
+in the toolbar's **⋯** menu, reads at once and clears shown inspections. It is a
+button in the toolbar when a read failed or an opened request is gone.
 
 Automatic retention marks the map stale and triggers one follow-up read. The
-selection stays, but opened evidence, parameters, API docs and inspections are
+selection stays, but opened evidence, parameters, OpenAPI and inspections are
 cleared. If a read fails, polling stops until **Reload** or a real scope or
 session change.
 
@@ -189,7 +190,7 @@ origins.
 
 A card shows up to two products declared in its response headers, with `+N` for
 the rest. The inspector gives each one's literal version, header, time and
-evidence. The **Products / versions** toolbar filter narrows origins by exact
+evidence. The **Products** toolbar filter narrows origins by exact
 product and version string (`1`, `01` and `1.0` differ), by **Multiple reported
 versions**, or by an unknown-version state. It also narrows the API catalog's
 origins, makes no reads, and is cleared by a session change.
@@ -277,7 +278,7 @@ differ only in an ID share one row under a template, carried as `path_group`
 128 hex digits mixing digits and letters. Both lists filter the loaded snapshot
 by method and path substring, case-sensitive, without new reads.
 
-A request that the Fuzzer or Active Scan sent counts for its origin and for no
+A request that the Fuzzer or Active scan sent counts for its origin and for no
 endpoint, here and in the OpenAPI document: its path is a guess. A path is
 listed once another request has used it.
 
@@ -293,7 +294,7 @@ sniper-cli scope service-map parameters --session-id <active-session-uuid> --ori
 
 ## OpenAPI
 
-**API docs**, in the inspector of an API or sign-in origin, opens an OpenAPI 3.1
+**OpenAPI**, in the inspector of an API or sign-in origin, opens an OpenAPI 3.1
 description of its retained rows. It holds path templates, parameter and body
 field names with their types, and response statuses and media types. The
 credentials seen appear as alternative security schemes. No captured value is

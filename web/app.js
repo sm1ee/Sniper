@@ -20616,7 +20616,11 @@ function initializeTargetWorkspace() {
       panel,
       status: document.getElementById("serviceMapStatus"),
       filterSummary: document.getElementById("serviceMapFilterSummary"),
+      filterButton: document.getElementById("serviceMapFilterButton"),
       refresh: document.getElementById("serviceMapRefresh"),
+      more: document.getElementById("serviceMapMore"),
+      moreButton: document.getElementById("serviceMapMoreButton"),
+      moreReload: document.getElementById("serviceMapMoreReload"),
       search: document.getElementById("serviceMapSearch"),
       scope: document.getElementById("serviceMapScopeOnly"),
       mapControls: document.getElementById("serviceMapViewControls"),
@@ -20646,6 +20650,7 @@ function initializeTargetWorkspace() {
     },
     getSessionId: currentSessionId,
     formatTime: (at) => formatTimestamp(at),
+    methodTone: (method) => methodTone(method),
     getEventStreamReady: () => targetServiceMapEventStreamReady(),
     getFilterQuery: () => serviceMapFilterQuery(),
     getFilterSummary: () => serviceMapFilterSummary(),
@@ -20679,7 +20684,7 @@ function initializeTargetWorkspace() {
       return loadTransactionRecordById(id, sessionId)
         .then((record) => {
           if (!ownsAction()) return;
-          if (record?.id !== id) throw new Error("The row could not be loaded.");
+          if (record?.id !== id) throw new Error("The request could not be loaded.");
           openTransactionRecordInReplay(record);
         })
         .catch((error) => { if (ownsAction()) showToast(error?.message || "Failed to open Replay", "error"); });
@@ -31275,7 +31280,7 @@ function serviceMapFilterSummary() {
   const parts = describeHttpFilters(filters);
   const extensions = filters.hiddenExtensions.split(",").map((value) => value.trim()).filter(Boolean);
   const text = parts.length ? parts.join(" · ") : "showing every row";
-  return { text, detail: `Service Map filter: ${text}${extensions.length > 3 ? ` (extensions ${extensions.join(", ")})` : ""}` };
+  return { text, detail: `Service map filter: ${text}${extensions.length > 3 ? ` (extensions ${extensions.join(", ")})` : ""}` };
 }
 
 async function openCertificateFolder() {

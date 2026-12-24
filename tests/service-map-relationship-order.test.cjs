@@ -270,7 +270,7 @@ test('the Service Map filter rides on every read; changing it re-reads, re-ranks
   payload.snapshot.filtered_rows = 7;
   f.requests.at(-1).resolve(response(payload)); await reading;
   assert.deepEqual([...f.state.order.slice(0, 4)], [app, api, cdn, login], 'cards are ranked again for the rows that remain');
-  assert.match(f.els.status.textContent, /7 hidden by the Service Map filter/);
+  assert.match(f.els.status.textContent, /7 hidden by the filter/);
 });
 
 test("the selected card's own gold arrows flow toward their targets, and only when motion is allowed", async () => {
@@ -394,7 +394,7 @@ test('an arrow names its CORS rows, and selecting it marks its entry in the insp
   const cors = { ...kinded(app, { api: 3 }), cors_allowed_count: 2, cors_credentials_count: 1 };
   await f.load(snapshot([origin(app), origin(api, { header_links: [cors] }), origin(login, { header_links: [kinded(app, { frame: 2 })] })]));
   assert.equal(arrows(f.els.canvas.innerHTML), 1, 'frames, scripts and static files are hidden by default');
-  assert.match(f.els.canvas.innerHTML, /3 requests \(API calls 3\) · CORS allowed 2 of 3 rows, 1 with credentials<\/title>/);
+  assert.match(f.els.canvas.innerHTML, /3 requests \(API calls 3\) · CORS allowed 2 of 3 requests, 1 with credentials<\/title>/);
   const hits = [...f.els.canvas.innerHTML.matchAll(/<path class="service-map-hit" data-service-edge="(\d+)"[^>]*><title>([^<]*)<\/title>/g)];
   assert.equal(hits.length, 1, 'one pointer target per recorded arrow');
 
@@ -404,7 +404,7 @@ test('an arrow names its CORS rows, and selecting it marks its entry in the insp
   f.els.panel.dispatch('click', { target: { closest: selector => selector === '[data-service-edge]' ? { dataset: { serviceEdge: hits[0][1] } } : null } });
   assert.equal(f.state.selectedOrigin, api, 'the Referer link is recorded on the origin it was sent to');
   assert.match(f.els.canvas.innerHTML, /kind-api selected"[^>]*marker-end="url\(#service-map-arrow-selected\)"/, "the selected card's arrows end in gold heads");
-  assert.match(f.els.detail.innerHTML, /service-map-relation highlighted"[^]*?API calls 3 · CORS allowed 2 of 3 rows, 1 with credentials/);
+  assert.match(f.els.detail.innerHTML, /service-map-relation highlighted"[^]*?API calls 3 · CORS allowed 2 of 3 requests, 1 with credentials/);
   assert.equal((f.els.detail.innerHTML.match(/highlighted/g) || []).length, 1);
   f.controller.selectOrigin(app);
   assert.doesNotMatch(f.els.detail.innerHTML, /highlighted/, 'another selection clears the mark');
@@ -704,15 +704,15 @@ test('an authentication server is Auth, and an origin serving pages and API data
   assert.deepEqual(roles(idp), ['auth']);
 });
 
-test('only an error or the first load shows above the map; counts sit under Details', async () => {
+test('only an error or the first load shows above the map; counts sit under Limits', async () => {
   const f = fixture();
   const reading = f.controller.refresh();
   assert.equal(f.els.alert.textContent, 'Loading retained HTTP metadata…');
   f.requests.at(-1).resolve(response(snapshot(relatedOrigins()))); await reading;
   assert.equal(f.els.alert.textContent, '');
-  assert.match(f.els.status.textContent, /rows considered/, 'the full status stays under Details');
+  assert.match(f.els.status.textContent, /requests considered/, 'the full status stays under Limits');
   assert.match(f.els.canvas.innerHTML, /service-map-card-role role-front"[^]*?>Front</, 'each card names its role');
-  assert.equal(f.els.detailsSummary.textContent, 'Details · 24 / 28 origins shown');
+  assert.equal(f.els.detailsSummary.textContent, 'Limits · 24 / 28 origins shown');
   const failing = f.controller.refresh({ force: true });
   f.requests.at(-1).resolve({ ok: false, status: 500, json: async () => ({}) }); await failing;
   assert.notEqual(f.els.alert.textContent, '');
@@ -736,7 +736,7 @@ test('front-end technologies show on the card by what the site is built with, an
   assert.equal(f.state.snapshot.origins.find(item => item.origin === app).front_technologies.length, 4, 'unsafe entries are dropped');
   assert.match(f.els.canvas.innerHTML, /role-front"[^]*?service-map-mark[^>]*>N<[^]*?>Next\.js 14\.2\.3<[^]*?>React 18\.2\.0</, 'the meta-framework leads: its mark, then its chip, then the framework');
   f.controller.selectOrigin(app);
-  assert.match(f.els.detail.innerHTML, /<h4>Front-end<\/h4>[^]*?Next\.js<\/strong> · 14\.2\.3[^]*?2 retained rows from https:\/\/x-cdn\.example\.com/);
+  assert.match(f.els.detail.innerHTML, /<h4>Front-end<\/h4>[^]*?Next\.js<\/strong> · 14\.2\.3[^]*?2 retained requests from https:\/\/x-cdn\.example\.com/);
   assert.match(f.els.detail.innerHTML, /Google Tag Manager<\/strong><p/, 'no version, no version text');
   assert.match(f.els.detail.innerHTML, /data-service-relation-origin="https:\/\/x-cdn\.example\.com" data-service-relation-evidence="evidence-react"/);
 });
@@ -761,7 +761,7 @@ test('opening an endpoint shows its parameters: name, where sent, rows and value
   f.requests.at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', available: true, origin: app, method: 'GET', path: '/search', rows: 2, more_rows: false, omitted_parameters: 0,
     parameters: [{ name: 'q', location: 'query', rows: 2, examples: ['shoes', '<b>'] }, { name: 'x', location: 'cookie', rows: 1, examples: [] }] }));
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(f.els.detail.innerHTML, /<li><div><span class="service-map-parameter-name">q<\/span><span class="service-map-muted">query · 2 rows<\/span><\/div><div class="service-map-parameter-values"><code>shoes<\/code><code>&lt;b&gt;<\/code><\/div><\/li>/);
+  assert.match(f.els.detail.innerHTML, /<li><div><span class="service-map-parameter-name">q<\/span><span class="service-map-muted">query · 2 requests<\/span><\/div><div class="service-map-parameter-values"><code>shoes<\/code><code>&lt;b&gt;<\/code><\/div><\/li>/);
   assert.doesNotMatch(f.els.detail.innerHTML, /service-map-parameter-name">x</, 'an unknown location is dropped');
   assert.doesNotMatch(f.els.detail.innerHTML, /From the newest/, 'every row was read: nothing to note');
   assert.doesNotMatch(f.els.detail.innerHTML, /<table/, 'no table to squeeze a name beside long values');
@@ -804,7 +804,7 @@ test('clients lead the map in their own column and point at the cards where it s
   assert.equal(f.state.snapshot.clients.length, 4, 'unsafe clients are dropped');
   assert.deepEqual([...f.state.snapshot.clients[0].versions], [141, 140]);
   const html = f.els.canvas.innerHTML;
-  assert.match(html, /data-service-client="client:browser:Chrome:macOS"[^]*?>Chrome<[^]*?macOS · 5 rows/, 'one card per browser, whatever its versions');
+  assert.match(html, /data-service-client="client:browser:Chrome:macOS"[^]*?>Chrome<[^]*?macOS · 5 requests/, 'one card per browser, whatever its versions');
   assert.match(html, /data-service-client="client:app:OkHttp:"[^]*?>App</);
   assert.doesNotMatch(html, /data-service-client="client:tool:curl/, 'a client whose own requests are all of a hidden kind draws no card');
   assert.doesNotMatch(html, /data-service-client="client:unknown/, 'an unnamed User-Agent draws no card');
@@ -815,7 +815,7 @@ test('clients lead the map in their own column and point at the cards where it s
   const left = (markup, attribute, id) => Number(markup.split(`${attribute}="${id}"`)[1]?.match(/left:(\d+)px/)?.[1]);
   assert.ok(left(html, 'data-service-client', 'client:browser:Chrome:macOS') < left(html, 'data-service-origin', app));
   assert.ok(left(html, 'data-service-origin', app) < left(html, 'data-service-origin', api));
-  assert.equal(f.els.detailsSummary.textContent, 'Details', 'clients are not counted as origins');
+  assert.equal(f.els.detailsSummary.textContent, 'Limits', 'clients are not counted as origins');
 
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceClient: 'client:browser:Chrome:macOS' } }) } });
   assert.equal(f.state.selectedClient, 'client:browser:Chrome:macOS');
@@ -824,8 +824,8 @@ test('clients lead the map in their own column and point at the cards where it s
   assert.match(selected, /class="service-map-edge client-request kind-navigation[^"]*"[^>]*>[^]*?Chrome → https:\/\/x-app\.example\.com · Direct request/);
   for (const [attribute, id] of [['data-service-client', 'client:browser:Chrome:macOS'], ['data-service-origin', app], ['data-service-origin', api]])
     assert.equal(left(selected, attribute, id), left(html, attribute, id), 'selecting a client moves no card');
-  assert.match(f.els.detail.innerHTML, /<h3>Chrome<\/h3><p>Browser · macOS · Versions 141, 140<\/p>[^]*?https:\/\/x-api\.example\.com<br>3 rows[^]*?https:\/\/x-app\.example\.com<br>2 rows · 1 direct/);
-  assert.match(selected, />OkHttp<[^]*?2 rows</);
+  assert.match(f.els.detail.innerHTML, /<h3>Chrome<\/h3><p>Browser · macOS · Versions 141, 140<\/p>[^]*?https:\/\/x-api\.example\.com<br>3 requests[^]*?https:\/\/x-app\.example\.com<br>2 requests · 1 direct/);
+  assert.match(selected, />OkHttp<[^]*?2 requests</);
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceClient: 'client:app:OkHttp:' } }) } });
   assert.match(f.els.canvas.innerHTML, /OkHttp → https:\/\/x-api\.example\.com · Direct request/, 'selected, a client points at every card it called');
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceOrigin: api } }) } });
@@ -843,7 +843,7 @@ test('the inspector folds away what no rule names, each with its source', async 
   f.controller.selectOrigin(api);
   const detail = f.els.detail.innerHTML;
   assert.match(detail, /<details class="service-map-technologies service-map-unnamed"><summary[^>]*>Unnamed signals · 2<\/summary>/, 'a control character drops one');
-  assert.match(detail, /data-service-relation-evidence="evidence-heray"[^>]*><span><code>server: HeRay<\/code> · 2 rows/);
+  assert.match(detail, /data-service-relation-evidence="evidence-heray"[^>]*><span><code>server: HeRay<\/code> · 2 requests/);
   assert.match(detail, /<code>&lt;b&gt;x-cdn-pop&lt;\/b&gt;<\/code>/, 'escaped');
 });
 
@@ -854,8 +854,8 @@ test('a client card names the address it connected from, and the inspector every
   await f.load({ ...snapshot([origin(api)]), clients: [client('OkHttp', ['192.168.0.12', '<b>']), client('Alamofire', ['10.0.0.2', '10.0.0.3'])] });
   assert.deepEqual([...f.state.snapshot.clients[0].addresses], ['192.168.0.12'], 'only IP addresses are kept');
   const html = f.els.canvas.innerHTML;
-  assert.match(html, />OkHttp<[^]*?192\.168\.0\.12 · 2 rows/);
-  assert.match(html, />Alamofire<[^]*?2 addresses · 2 rows/);
+  assert.match(html, />OkHttp<[^]*?192\.168\.0\.12 · 2 requests/);
+  assert.match(html, />Alamofire<[^]*?2 addresses · 2 requests/);
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceClient: 'client:app:Alamofire:' } }) } });
   assert.match(f.els.detail.innerHTML, /<h4>Connected from<\/h4><p><code>10\.0\.0\.2<\/code> <code>10\.0\.0\.3<\/code><\/p>/);
 });
@@ -913,8 +913,9 @@ test('a card, the inspector and each endpoint name how requests authenticate', a
   f.controller.selectOrigin(api);
   const detail = f.els.detail.innerHTML;
   assert.ok(detail.indexOf('<h4>Authentication</h4>') < detail.indexOf('service-map-api-list'), 'it leads the APIs tab');
-  assert.match(detail, /<strong>Session cookie<\/strong> · <code>JSESSIONID<\/code><div class="service-map-evidence-list">[^]*?data-service-relation-evidence="evidence-session_cookie"[^]*?<span>2 rows<\/span><span>View source ›<\/span>/);
-  assert.match(detail, /\/v1\/me<\/span><\/span><span class="service-map-api-auth" title="Bearer JWT, Session cookie"><svg[^]*?<\/svg>JWT · Cookie<\/span>/);
+  // The line itself opens a request that carried it.
+  assert.match(detail, /<button class="service-map-auth-method"[^>]*data-service-relation-evidence="evidence-session_cookie"[^>]*><span><strong>Session cookie<\/strong> · <code>JSESSIONID<\/code><\/span><span>2 requests ›<\/span>/);
+  assert.match(detail, /\/v1\/me<\/span><\/span><span class="service-map-api-auth" title="Bearer JWT, Session cookie"><svg[^]*?<\/svg><span>JWT · Cookie<\/span><\/span>/);
   assert.doesNotMatch(detail.split('/v1/public')[1].split('</button>')[0], /service-map-api-auth/, 'an endpoint whose rows named none has no tag');
 });
 
@@ -969,7 +970,7 @@ test('server technologies show on the card after the backend, exposures first, a
   assert.match(card, /service-map-mark[^>]*>S</, "the backend's mark replaces the role icon");
   f.controller.selectOrigin(api);
   const detail = f.els.detail.innerHTML;
-  assert.match(detail, /<h4>Exposures<\/h4>[^]*?Java stack trace[^]*?<h4>Server<\/h4>[^]*?Cloudflare<\/strong> <span class="service-map-muted">Edge<\/span><p class="service-map-muted">1 row · header/);
+  assert.match(detail, /<h4>Exposures<\/h4>[^]*?Java stack trace[^]*?<h4>Server<\/h4>[^]*?Cloudflare<\/strong> <span class="service-map-muted">Edge<\/span><p class="service-map-muted">1 request · header/);
   assert.match(detail, /data-service-relation-origin="https:\/\/x-api\.example\.com" data-service-relation-evidence="evidence-spring_boot"/);
   assert.ok(map.reportedProducts(f.state.snapshot.origins[0]).every(product => product.id !== 'java_stack_trace'), 'an exposure is not a product');
 });

@@ -1143,7 +1143,7 @@ summary::-webkit-details-marker {
   display: none;
 }
 
-details:not(.more-menu, .service-map-api-op) > summary::before {
+details:not(.more-menu, .service-map-api-op, .service-map-product-filters) > summary::before {
   content: "";
   display: inline-block;
   flex: none;
@@ -1157,7 +1157,7 @@ details:not(.more-menu, .service-map-api-op) > summary::before {
   transition: transform var(--motion);
 }
 
-details[open]:not(.more-menu, .service-map-api-op) > summary::before {
+details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters) > summary::before {
   transform: rotate(90deg);
 }
 
@@ -10927,7 +10927,7 @@ button.utility-button.replay-tab-add {
 /* Every control in the row has the app's compact toolbar box, as in HTTP
    history. The shared .secondary-action alone is a 40px dialog button, so the
    zoom and Filter buttons stood a third taller than their neighbours. */
-.service-map-toolbar :is(.secondary-action, .scope-pill, .service-map-mode, .service-map-search, .service-map-product-filters > summary) { min-height: var(--control-h); padding: 4px 14px; font-size: var(--font-xs); border-radius: 6px; }
+.service-map-toolbar :is(.secondary-action, .scope-pill, .service-map-mode, .service-map-search, .service-map-product-filters > summary) { min-height: var(--control-h); padding: 4px 14px; font-size: var(--font-xs); border-radius: var(--radius-md); }
 .service-map-reload { flex: 0 0 auto; white-space: nowrap; }
 .service-map-reload.service-map-background-refresh:disabled { opacity: 1; cursor: default; }
 .service-map-product-filters { min-width: 0; }
@@ -10992,7 +10992,8 @@ button.utility-button.replay-tab-add {
 .service-map-known > .service-map-advisories, .service-map-known > .service-map-kev { flex: none; margin-left: 0; line-height: 1.2; }
 .service-map-known > .service-map-advisories { border: 0; padding: 0 2px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
 .service-map-known > .service-map-kev { padding: 0 4px; font-weight: 600; }
-.service-map-api-auth { flex: 0 0 auto; margin-left: 6px; color: var(--token-url-color); font-size: var(--font-xs); white-space: nowrap; }
+.service-map-api-auth { flex: 0 1 auto; min-width: 1.2em; overflow: hidden; text-overflow: ellipsis; color: var(--token-url-color); font-size: var(--font-xs); white-space: nowrap; }
+@container service-map-detail (max-width: 360px) { .service-map-api-auth > span { display: none; } }
 .service-map-product-icon { width: 1em; height: 1em; margin-right: 2px; vertical-align: -0.12em; }
 .service-map-mark svg { width: 16px; height: 16px; }
 .service-map-exposures h4 { color: var(--danger); }
@@ -11110,7 +11111,7 @@ button.utility-button.replay-tab-add {
 .service-map-card.pinned .service-map-card-symbol { box-shadow: 0 0 0 2px var(--point-soft); color: var(--point); }
 .service-map-favicon { display: block; width: 16px; height: 16px; object-fit: contain; }
 .service-map-mark { display: grid; place-items: center; width: 100%; height: 100%; border-radius: 50%; font: 600 11px/1 var(--sans); letter-spacing: 0; }
-.service-map-origin-actions { padding: 2px 16px 8px; }
+.service-map-origin-actions { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 16px 8px; }
 .service-map-parameters { list-style: none; margin: 6px 0; padding: 0; font-size: var(--font-xs); }
 .service-map-parameters li { padding: 6px 0; border-bottom: 1px solid var(--line); }
 .service-map-parameters li > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
@@ -11151,7 +11152,7 @@ button.utility-button.replay-tab-add {
 .service-map-bounds-details summary { color: var(--text-soft); cursor: pointer; }
 .service-map-bounds-details summary:focus-visible { outline: 2px solid var(--point); outline-offset: 3px; }
 .service-map-bounds-details p { margin: 8px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
-.service-map-detail { display: flex; flex-direction: column; overflow: hidden; }
+.service-map-detail { display: flex; flex-direction: column; overflow: hidden; container: service-map-detail / inline-size; }
 .service-map-detail-header { display: flex; align-items: flex-start; gap: 8px; justify-content: space-between; padding: 14px 16px 8px; }
 .service-map-detail-header > div { min-width: 0; }
 .service-map-detail h3 { font-size: var(--font-xl); margin: 0; overflow-wrap: anywhere; }
@@ -11174,13 +11175,15 @@ button.utility-button.replay-tab-add {
 .service-map-filter-notice { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--point-border); border-radius: 6px; color: var(--text-soft); font-size: var(--font-xs); line-height: 1.5; overflow-wrap: anywhere; }
 .service-map-endpoint-counts { font-variant-numeric: tabular-nums; }
 .service-map-api-list { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-.service-map-api-row { display: flex; align-items: center; gap: 12px; border: 0; border-bottom: 1px solid var(--line); width: 100%; padding: 12px 10px; color: var(--text); background: transparent; text-align: left; cursor: pointer; }
+.service-map-api-row { display: flex; align-items: center; gap: 10px; border: 0; border-bottom: 1px solid var(--line); width: 100%; padding: 6px 10px; color: var(--text); background: transparent; text-align: left; cursor: pointer; }
 .service-map-api-row:last-child { border-bottom: 0; }
 .service-map-api-row:hover, .service-map-api-row.selected { background: var(--point-soft); }
-/* Text, as in the history: only a method other than GET takes a colour. */
-.service-map-method { display: inline-block; color: var(--text-soft); min-width: 48px; font-size: var(--font-xs); font-weight: 600; flex: 0 0 auto; }
-.service-map-method.post { color: var(--token-method-color); }
-.service-map-api-copy { display: grid; gap: 4px; min-width: 0; flex: 1; font-family: var(--mono); overflow-wrap: anywhere; font-size: var(--font-xs); }
+/* Its colour is the one that HTTP gives the method. */
+.service-map-method { display: inline-block; min-width: 48px; font-size: var(--font-xs); flex: 0 0 auto; }
+/* An origin in the APIs tab, above its rows. */
+.service-map-api-origin { margin: 0; padding: 0 10px; border-bottom: 1px solid var(--line); color: var(--text-dim); font-size: var(--font-xs); font-weight: 500; line-height: 24px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The path is what the list is read for: the tag beside it gives way first. */
+.service-map-api-copy { display: grid; gap: 2px; min-width: 12ch; flex: 1; font-family: var(--mono); overflow-wrap: anywhere; font-size: var(--font-xs); }
 .service-map-api-copy small { color: var(--text-dim); font-family: var(--sans); }
 /* An ID template's placeholders, and the paths it stands for once opened. */
 .service-map-path-id { color: var(--token-url-color); }
@@ -11205,14 +11208,17 @@ button.utility-button.replay-tab-add {
 .service-map-evidence-summary { display: grid; gap: 8px; margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--line); }
 .service-map-detail h4 { font-size: var(--font-md); margin: 14px 0 6px; }
 .service-map-evidence-summary p { margin: 0; color: var(--text-dim); font-size: var(--font-xs); line-height: 1.5; }
-.service-map-evidence-summary > button { width: 100%; color: var(--point); border-color: var(--point-border); }
+/* A way to sign in: its name, and how many requests carried it. */
+.service-map-auth-method { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; min-height: 28px; padding: 0; border: 0; background: none; color: var(--text-soft); font: inherit; font-size: var(--font-xs); text-align: left; }
+.service-map-auth-method > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.service-map-auth-method > :last-child { flex: none; color: var(--text-dim); }
+button.service-map-auth-method { cursor: pointer; }
+button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .service-map-empty { display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; min-height: 250px; padding: 30px; gap: 8px; color: var(--text-dim); }
-.service-map-empty h3 { margin: 0; color: var(--text-soft); font-size: var(--font-lg); }
+.service-map-empty h3 { margin: 0; font-size: var(--font-sm); font-weight: 500; }
 .service-map-empty p { max-width: 300px; line-height: 1.6; margin: 0; }
-.service-map-empty-symbol { font-size: 40px; color: var(--point); }
-/* While the first map loads its two rings spread from the middle, in the
-   point colour of the empty state's symbol, so a slow build reads as work
-   in progress rather than as an empty map. */
+/* While the first map loads its two rings spread from the middle, so a slow
+   build reads as work in progress rather than as an empty map. */
 .service-map-loading { position: relative; display: inline-block; width: 44px; height: 44px; }
 .service-map-loading::before { content: ""; position: absolute; inset: 16px; border-radius: 50%; background: var(--point); }
 .service-map-loading span { position: absolute; inset: 0; border: 2px solid var(--point); border-radius: 50%; opacity: 0; animation: service-map-ripple 1.6s cubic-bezier(0.2, 0.6, 0.4, 1) infinite; }
@@ -11247,6 +11253,11 @@ button.utility-button.replay-tab-add {
 .service-map-workspace button:focus-visible { outline: 2px solid var(--point); outline-offset: 3px; }
 .target-tab:focus-visible { outline: 2px solid var(--point); outline-offset: -2px; }
 @container workspace (max-width: 800px) {
+  /* One row: the search field gives way first. */
+  .service-map-toolbar { flex-wrap: nowrap; gap: 6px; padding-inline: 10px; }
+  .service-map-toolbar > :not(.service-map-search, .service-map-filter-summary) { flex: none; }
+  .service-map-toolbar :is(.secondary-action, .scope-pill, .service-map-mode, .service-map-search, .service-map-product-filters > summary) { padding-inline: 8px; }
+  .service-map-search { min-width: 40px; }
   .service-map-content { grid-template-columns: minmax(min(280px, 50%), 1fr) 1px clamp(min(260px, 46%), var(--service-map-detail-width, max(260px, 38%)), calc(100% - 292px)); }
   .service-map-detail-header { flex-wrap: wrap; }
 }
@@ -11257,7 +11268,8 @@ button.utility-button.replay-tab-add {
   .service-map-resizer { display: none; }
   .service-map-detail { max-height: 560px; }
   .service-map-search { margin-left: 0; max-width: none; }
-  .service-map-toolbar { gap: 10px; }
+  /* Beside the map's own controls there is no room for it: Filter's title has it. */
+  .service-map-zoom-controls:not(.hidden) ~ .service-map-filter-summary { display: none; }
   .service-map-api-catalog { max-height: 650px; }
 }
 .service-map-edge.header-declaration { stroke-dasharray: 6 5; }
@@ -11271,7 +11283,7 @@ button.utility-button.replay-tab-add {
    text remains in the DOM and titles; selecting a path shows it in the body. */
 .service-map-detail-header > div { flex: 1; }
 .service-map-detail-header h3 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; line-height: 1.3; max-height: 2.6em; }
-.service-map-detail-header p, .service-map-api-copy > small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.service-map-detail-header p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .service-map-api-row .service-map-method, .service-map-endpoint-summary .service-map-method { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
 .service-map-api-row .service-map-method { max-width: min(8em, 32%); }
 .service-map-endpoint-summary .service-map-method { max-width: 100%; }

@@ -54,7 +54,7 @@ test('Map strip omits the duplicate title and keeps accessible navigation labels
   assert.doesNotMatch(header, /<h[1-6]\b[^>]*>\s*(?:Scope|Map)\s*<\/h[1-6]>/);
   assert.match(header, /role="tablist" aria-label="Map views"/);
   assert.deepEqual([...header.matchAll(/data-target-view="([^"]+)"[^>]*>([^<]+)</g)].map(match => [match[1], match[2]]),
-    [['service-map', 'Service Map'], ['apis', 'APIs']]);
+    [['service-map', 'Service map'], ['apis', 'APIs']]);
   assert.match(html, /<section class="map-shell hidden" id="mapShell">\s*<header class="target-workspace-header">/);
   assert.match(html, /id="targetServiceMapPanel" role="tabpanel" aria-labelledby="targetServiceMapTab"/);
 });

@@ -157,7 +157,7 @@ test('peer group renders a distinct endpoint and undirected spokes within shared
 });
 test('outside-default-map origin is captured in this inspection, with only matched totals and separately allowlisted evidence', async () => {
   const f = fixture(); await f.show(); f.controller.selectOrigin(MATCH);
-  assert.match(f.els.detail.innerHTML, /Captured in this peer inspection/); assert.match(f.els.detail.innerHTML, /1 other matching rows/); assert.doesNotMatch(f.els.detail.innerHTML, /Referenced only|no captured rows|\b0 requests/);
+  assert.match(f.els.detail.innerHTML, /Captured in this peer inspection/); assert.match(f.els.detail.innerHTML, /1 other matching requests/); assert.doesNotMatch(f.els.detail.innerHTML, /Referenced only|no captured requests|\b0 requests/);
   assert.match(f.els.detail.innerHTML, new RegExp(SAMPLE.replaceAll('.', '\\.')));
   let count = f.requests.length; assert.equal(await f.controller.loadEvidence(SAMPLE), false); assert.equal(f.requests.length, count);
   assert.equal(await f.controller.loadPeerEvidence(SAMPLE.replace(REVISION, ROW), MATCH), false); assert.equal(await f.controller.loadPeerEvidence(SAMPLE, OTHER), false); assert.equal(f.requests.length, count);
@@ -403,7 +403,7 @@ for (const kind of ['before Show', 'same shown source', 'unrelated shown source'
   assert.equal(await f.inspect(value), true);
   assert.equal(f.requests.length, count + 1); assert.equal(f.state.evidence, source); assert.equal(f.state.socketPeer, peer); assert.equal(f.state.bodyReferenceOverlay, overlay); assert.equal(f.els.canvas.innerHTML, canvas);
   assert.equal(f.state.peerMatches.status, 'unavailable'); assert.equal(f.controller.showPeerMatchesOnMap(), false); assert.equal(f.requests.length, count + 1);
-  assert.match(f.els.detail.innerHTML, /Scope matching reached the inspection work limit\. Narrow the scope rules or use a smaller latest-row window in the CLI\./);
+  assert.match(f.els.detail.innerHTML, /Scope matching reached the inspection work limit\. Narrow the scope rules or use a smaller window in the CLI\./);
   assert.match(f.els.detail.innerHTML, /Capture info/); assert.match(f.els.detail.innerHTML, /Recorded peer/); assert.equal(f.state.socketPeer.status, 'observed'); assert.ok(f.els.detail.innerHTML.includes(f.state.socketPeer.ip));
   assert.equal(f.state.evidenceError, ''); assert.ok(f.requests.every(request => request.options.redirect === 'error' && !request.options.method));
 });

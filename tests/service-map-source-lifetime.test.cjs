@@ -295,7 +295,7 @@ for (const first of KINDS) for (const sibling of KINDS.filter(kind => kind !== f
     noSupplements(f); assert.equal(f.state.bodyReferenceOverlay, null);
     assert.equal(!!f.state.evidence, reason === 'inactive_session');
     clickDetailTab(f, 'evidence');
-    assert.match(f.els.detail.innerHTML, reason === 'inactive_session' ? /No traffic reaches this session/ : /The source row changed/);
+    assert.match(f.els.detail.innerHTML, reason === 'inactive_session' ? /No traffic reaches this session/ : /The source request changed/);
     if (reason !== 'inactive_session') assert.doesNotMatch(f.els.detail.innerHTML, /Capture info/);
   });
 }
@@ -425,7 +425,7 @@ for (const kind of KINDS) for (const reason of [...AUTHORITATIVE, 'inactive_sess
   } else {
     const messages = { invalid_evidence_id: /Source verification unavailable for this evidence token; verify again\./,
       session_mismatch: /Source session does not match; verify again\./, stale_generation: /Retained history changed; verify again\./,
-      record_missing: /The source row is no longer retained\./, record_changed: /The source row changed\./,
+      record_missing: /The source request is no longer retained\./, record_changed: /The source request changed\./,
       session_source_changed: /Session context changed; verify again\./ };
     assert.match(f.els.detail.innerHTML, messages[reason]); assert.doesNotMatch(f.els.detail.innerHTML, /Capture info/);
   }

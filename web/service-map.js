@@ -17,10 +17,10 @@
     origin_limit: "Origin output limit reached", offset_limit: "Offset output limit reached",
     inactive_session: "Bodies are read only in the session the proxy records into", invalid_evidence_id: "Evidence token is invalid",
     session_mismatch: "The source session changed", stale_generation: "Retained history changed",
-    record_missing: "The source row is no longer retained", record_changed: "The source row changed",
+    record_missing: "The source request is no longer retained", record_changed: "The source request changed",
     body_identity_unverifiable: "The retained body identity could not be verified",
     body_storage_unavailable: "Retained body storage is unavailable", body_read_failed: "The retained body could not be read",
-    serialized_row_limit: "The retained row exceeds the read limit", malformed_retained_row: "The retained row could not be verified",
+    serialized_row_limit: "The retained request exceeds the read limit", malformed_retained_row: "The retained request could not be verified",
     response_unavailable: "No retained response is available", retained_preview_unavailable: "No retained response preview is available",
     unsupported_metadata: "Source metadata is unsupported", metadata_limit: "Source metadata exceeds its limit",
     unsupported_content_type: "Only retained HTML and JavaScript text previews are supported",
@@ -32,8 +32,8 @@
     invalid_evidence_id: "Source verification unavailable for this evidence token; verify again.",
     session_mismatch: "Source session does not match; verify again.",
     stale_generation: "Retained history changed; verify again.",
-    record_missing: "The source row is no longer retained. Reload the map to select current evidence.",
-    record_changed: "The source row changed. Reload the map to select current evidence.",
+    record_missing: "The source request is no longer retained. Reload the map to select current evidence.",
+    record_changed: "The source request changed. Reload the map to select current evidence.",
     session_source_changed: "Session context changed; verify again.",
   });
   const INACTIVE_SESSION_NOTICE = "No traffic reaches this session, so supplementary inspection is off. Record the proxy here or open a port for it, then inspect again.";
@@ -57,7 +57,7 @@
   };
   // Rows whose response let the source origin read it, of all the link's rows.
   const linkCors = (link) => [count(link.cors_allowed_count), count(link.cors_credentials_count), Math.max(1, count(link.request_count), count(link.cors_allowed_count))];
-  const corsText = ([allowed, credentials, rows]) => allowed ? `CORS allowed ${allowed} of ${rows} row${rows === 1 ? "" : "s"}${credentials ? `, ${credentials} with credentials` : ""}` : "";
+  const corsText = ([allowed, credentials, rows]) => allowed ? `CORS allowed ${allowed} of ${rows} request${rows === 1 ? "" : "s"}${credentials ? `, ${credentials} with credentials` : ""}` : "";
   // Sites group origins by registrable domain, as Caido's sitemap groups
   // subdomains under their root domain. ponytail: a short list of two-level
   // public suffixes stands in for the Public Suffix List, so a host under an
@@ -668,7 +668,7 @@
   const clientId = (client) => `client:${client.kind}:${client.name}:${client.os ?? ""}`;
   const clientName = (client) => client?.name || "";
   const directRows = (item) => Object.values(item.entry_kinds).reduce((sum, rows) => sum + rows, 0);
-  const rowCount = (rows) => `${rows.toLocaleString()} row${rows === 1 ? "" : "s"}`;
+  const rowCount = (rows) => `${rows.toLocaleString()} request${rows === 1 ? "" : "s"}`;
   // Front-end categories in the order a card presents them. Header-declared
   // front-end products take the category their bodies would give them.
   const FRONT_CATEGORIES = ["meta_framework", "cms", "framework", "ui", "library", "analytics"];
@@ -735,9 +735,9 @@
     // would shrink to a letter.
     const shown = Math.min(2 - (warning ? 1 : 0) - (lock ? 1 : 0), products[0]?.known.length ? 1 : 2);
     const full = (product) => [product.observations.length ? "Header-reported declarations; versions unverified." : "",
-      ...product.observations.map((item) => `${productText(item)} · ${item.header_name} header · ${item.row_count} retained row${item.row_count === 1 ? "" : "s"} · First: ${formatTime(item.first_seen)} · Last: ${formatTime(item.last_seen)}`),
-      ...product.declared.map((item) => `${item.name}${item.version ? ` ${item.version}` : ""} · ${item.row_count} retained row${item.row_count === 1 ? "" : "s"} from ${item.source_origin}`),
-      ...product.seen.map((item) => `${item.name}${item.version ? ` ${item.version}` : ""} · ${item.row_count} retained row${item.row_count === 1 ? "" : "s"} · ${item.signals.join(", ")}`)].filter(Boolean).join("\n");
+      ...product.observations.map((item) => `${productText(item)} · ${item.header_name} header · ${item.row_count} retained request${item.row_count === 1 ? "" : "s"} · First: ${formatTime(item.first_seen)} · Last: ${formatTime(item.last_seen)}`),
+      ...product.declared.map((item) => `${item.name}${item.version ? ` ${item.version}` : ""} · ${item.row_count} retained request${item.row_count === 1 ? "" : "s"} from ${item.source_origin}`),
+      ...product.seen.map((item) => `${item.name}${item.version ? ` ${item.version}` : ""} · ${item.row_count} retained request${item.row_count === 1 ? "" : "s"} · ${item.signals.join(", ")}`)].filter(Boolean).join("\n");
     const label = (product) => `${product.name}${product.versions.size > 1 ? ` · ${product.versions.size} versions` : product.versions.size ? ` ${[...product.versions][0]}` : ""}`;
     return `<span class="service-map-clues service-map-products" title="${escape(products.map(full).join("\n"))}">${warning}${lock}${products.slice(0, shown).map((product) => product.known.length
       ? `<span class="service-map-known" title="${escape(full(product))}"><span class="service-map-known-name">${productIcon(product.id)}${escape(label(product))}</span>${advisoryBadges(product.known, true)}</span>`
@@ -920,14 +920,14 @@
   const PEER_MATCH_LIMITS = Object.freeze({ max_records: 10000, origin_groups: 100, samples_per_origin: 3, projection_bytes: 262144, host_bytes: 512, scheme_bytes: 8, scope_pattern_entries: 500, scope_pattern_bytes: 512, scope_work_units: 8388608 });
   const PEER_MATCH_REASONS = Object.freeze({
     invalid_evidence_id: "The exact evidence token is invalid", session_mismatch: "The source session changed", stale_generation: "Retained history changed",
-    record_missing: "The source row is no longer retained", record_changed: "The source row changed", inactive_session: "Bodies are read only in the session the proxy records into",
-    session_source_changed: "The active source changed", unsupported_source_context: "This source is not an ordinary captured HTTP row",
+    record_missing: "The source request is no longer retained", record_changed: "The source request changed", inactive_session: "Bodies are read only in the session the proxy records into",
+    session_source_changed: "The active source changed", unsupported_source_context: "This source is not an ordinary captured HTTP request",
     observation_not_recorded: "No peer was recorded for this source", observation_unavailable: "The recorded source address is unavailable",
     non_direct_observation: "Proxy and unknown routes are diagnostics only", invalid_observation: "The recorded source address is not eligible for matching",
     metadata_unavailable: "The captured source origin could not be verified", source_out_of_scope: "The source is excluded by In scope only",
-    scope_work_limit: "Scope matching reached the inspection work limit. Narrow the scope rules or use a smaller latest-row window in the CLI.",
-    peer_inspection_failed: "The retained peer inspection is unavailable", max_records: "Newest-row window limit reached",
-    source_outside_window: "The source is outside the considered candidate window", invalid_metadata: "Some matching rows have unusable origin metadata",
+    scope_work_limit: "Scope matching reached the inspection work limit. Narrow the scope rules or use a smaller window in the CLI.",
+    peer_inspection_failed: "The retained peer inspection is unavailable", max_records: "Newest-request window limit reached",
+    source_outside_window: "The source is outside the considered candidate window", invalid_metadata: "Some matching requests have unusable origin metadata",
     origin_group_limit: "Origin-group result limit reached", projection_byte_limit: "Result byte limit reached", sample_limit: "Exact source samples were omitted",
   });
   const PEER_PARTIAL_REASONS = new Set(["max_records", "source_outside_window", "invalid_metadata", "origin_group_limit", "projection_byte_limit", "sample_limit"]);
@@ -1572,7 +1572,7 @@
   // The Flow view: the selected origin's requests and those of the origins it
   // links to, in time order, a band per page load, the client on the left.
   const FLOW = Object.freeze({ gutter: 64, clientX: 136, laneWidth: 220, laneBox: 180, top: 12, header: 46, kicker: 30, step: 42, padding: 20 });
-  const FLOW_STOPS = Object.freeze({ max_records: "older rows left out", metadata_bytes: "metadata read limit reached", lanes_limit: "more origins link here; the five with the most rows are shown", steps_limit: "older steps left out",
+  const FLOW_STOPS = Object.freeze({ max_records: "older requests left out", metadata_bytes: "metadata read limit reached", lanes_limit: "more origins link here; the five with the most requests are shown", steps_limit: "older steps left out",
     request_header_scan_limit: "request-header read limit reached", request_header_value_limit: "oversized request headers left links unproven",
     ambiguous_origin_header: "ambiguous Origin headers", ambiguous_referer_header: "ambiguous Referer headers",
     header_scan_limit: "response-header read limit reached", header_value_limit: "oversized response headers left redirects unproven",
@@ -1933,7 +1933,7 @@
     }
   }
   const referenceOrigin = (id) => ({ origin: id, captured: false, in_scope: false, endpoints: [], technology_clues: [], technology_observations: [], technology_observations_present: false, redirects: [], header_links: [], references: [], referencesOmitted: 0 });
-  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, sendToReplay = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, document: doc = root.document }) {
+  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, document: doc = root.document }) {
     // Request kinds whose links are not drawn. The app keeps them in UI
     // settings; without it they live for this controller only.
     let localHiddenLinkKinds = [...DEFAULT_HIDDEN_LINK_KINDS];
@@ -2075,7 +2075,10 @@
     }
     function updateZoomControls() {
       const available = zoomAvailable();
-      els.zoomControls?.classList.toggle("hidden", state.view === "apis");
+      // Nothing to zoom and no line to name on a map without an origin.
+      const empty = !!state.snapshot && !state.snapshot.origins.length;
+      els.zoomControls?.classList.toggle("hidden", empty || state.view === "apis");
+      els.linkKinds?.parentElement?.classList?.toggle("hidden", empty);
       if (els.zoomOut) els.zoomOut.disabled = !available || state.zoomScale <= ZOOM_LIMITS.min;
       if (els.zoomIn) els.zoomIn.disabled = !available || state.zoomScale >= ZOOM_LIMITS.max;
       if (els.zoomReset) {
@@ -2285,7 +2288,7 @@
       replace(productFilterContainer, `<div class="service-map-product-filter-controls"><label>Product<select data-service-product-filter="product" data-service-focus="products:product" aria-describedby="serviceMapProductHelp"><option value="">All products</option>${[...products].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([id, name]) => `<option value="${escape(id)}" ${state.productId === id ? "selected" : ""}>${escape(name)}${unavailableProduct && state.productId === id ? " (unavailable)" : ""}</option>`).join("")}</select></label><label>Version<select data-service-product-filter="version" data-service-focus="products:version" title="${escape(options.get(state.productVersion))}" aria-describedby="serviceMapProductHelp">${[...options].map(([id, name]) => `<option value="${escape(id)}" ${state.productVersion === id ? "selected" : ""}>${escape(name)}</option>`).join("")}</select></label><button class="secondary-action" type="button" data-service-product-filter-clear="true" data-service-focus="products:clear" ${!state.productId && !state.productVersion ? "disabled" : ""}>Clear</button></div><p id="serviceMapProductHelp" class="service-map-muted">Matches exact reported product and version from loaded headers.</p>${unavailableProduct || unavailableVersion ? '<p class="service-map-filter-notice" role="status">Selected product/version is unavailable in the loaded snapshot. Filters retained; zero matching origins.</p>' : ""}`);
       productFilterContainer.parentElement?.classList.toggle("has-filter", !!state.productId || !!state.productVersion);
       const summary = productFilterContainer.parentElement?.querySelector("summary");
-      if (summary) summary.textContent = state.productId || state.productVersion ? "Products / versions · active" : "Products / versions";
+      if (summary) summary.textContent = state.productId || state.productVersion ? "Products · active" : "Products";
     }
     function findOrigin(id) {
       if (!id) return null;
@@ -2612,14 +2615,14 @@
       const layout = flow && flowLayout(flow, hiddenLinkKinds());
       const shown = layout ? layout.arrows.filter((arrow) => !arrow.redirect).length : 0;
       const steps = flow ? flow.phases.reduce((sum, phase) => sum + phase.steps.length, 0) : 0;
-      const coverage = flow ? [`${flow.flowRows} of the newest ${flow.consideredRows} rows`,
+      const coverage = flow ? [`${flow.flowRows} of the newest ${flow.consideredRows} requests`,
         ...flow.stoppedBy.map((reason) => FLOW_STOPS[reason] || `stopped by ${reason}`)].join(" · ") : "";
       if (!shown) {
         currentLayout = null;
         const message = !flow ? state.flowError || "Reading the flow…" : steps
           ? "No requests of the kinds shown. Turn more kinds on under Requests."
-          : "No matching requests in this row window.";
-        replace(els.canvas, `<div class="service-map-empty"><span class="service-map-empty-symbol" aria-hidden="true">◎</span><h3>${escape(message)}</h3></div>`);
+          : "No matching requests in this window.";
+        replace(els.canvas, `<div class="service-map-empty"><h3>${escape(message)}</h3></div>`);
         els.graphBounds.textContent = coverage;
         if (els.graphDiagnostics) els.graphDiagnostics.textContent = "";
         updateZoomControls();
@@ -2783,14 +2786,14 @@
     function peerCountsMarkup(scan) {
       if (!scan?.available) return "";
       const counts = scan.counts;
-      return `<p>${scan.complete ? "Complete considered-window equality inspection" : "Partial retained-history inspection"} · ${scan.snapshot.considered_rows.toLocaleString()} rows considered / ${scan.snapshot.retained_rows.toLocaleString()} retained · ${counts.matching_rows.toLocaleString()} other matching rows</p><p>${scan.origins.length} returned origin groups · ${counts.returned_matching_rows.toLocaleString()} represented matching rows · ${counts.omitted_matching_rows.toLocaleString()} matching rows omitted by result caps · ${counts.sample_rows} exact samples · ${counts.omitted_sample_rows} samples omitted within returned groups.</p><p>Candidate sequences ${escape(scan.snapshot.oldest_considered_sequence)}–${escape(scan.snapshot.latest_considered_sequence)}. Source ${scan.source.in_window ? "is inside" : "is outside"} this window and is counted separately.</p>${scan.reasons.length ? `<p>${scan.reasons.map((reason) => escape(PEER_MATCH_REASONS[reason])).join(" · ")}</p>` : ""}`;
+      return `<p>${scan.complete ? "Complete considered-window equality inspection" : "Partial retained-history inspection"} · ${scan.snapshot.considered_rows.toLocaleString()} requests considered / ${scan.snapshot.retained_rows.toLocaleString()} retained · ${counts.matching_rows.toLocaleString()} other matching requests</p><p>${scan.origins.length} returned origin groups · ${counts.returned_matching_rows.toLocaleString()} represented matching requests · ${counts.omitted_matching_rows.toLocaleString()} matching requests omitted by result caps · ${counts.sample_rows} exact samples · ${counts.omitted_sample_rows} samples omitted within returned groups.</p><p>Candidate sequences ${escape(scan.snapshot.oldest_considered_sequence)}–${escape(scan.snapshot.latest_considered_sequence)}. Source ${scan.source.in_window ? "is inside" : "is outside"} this window and is counted separately.</p>${scan.reasons.length ? `<p>${scan.reasons.map((reason) => escape(PEER_MATCH_REASONS[reason])).join(" · ")}</p>` : ""}`;
     }
     function peerMatchesMarkup() {
       const scan = state.peerMatches, source = state.peerMatchesSource;
       const ready = usableSocketPeer(state.socketPeer);
       const disabled = activeInspectionsBlocked() || !ready || !visible || !getEventStreamReady() || !!state.error || state.stale || state.evidenceLoading || state.peerMatchesLoading;
       const showDisabled = !scan?.available || !peerSourceIsCurrent(source) || source.evidenceId !== state.evidenceId || disabled;
-      return `<section class="service-map-body-references service-map-peer-matches" aria-label="Matching recorded socket peers" aria-busy="${state.peerMatchesLoading}"><h4>Matching recorded socket peers</h4>${state.peerMatchesError ? `<p class="service-map-error" role="status">${escape(state.peerMatchesError)}</p>` : ""}${scan ? `<div class="service-map-body-reference-result" role="status">${scan.available ? `<p>${scan.status === "no_matches" ? "No other rows came from this address." : `${scan.counts.matching_rows.toLocaleString()} other rows came from this address.`}</p>` : `<p>Inspection unavailable. ${scan.reasons.map((reason) => escape(PEER_MATCH_REASONS[reason])).join(" · ")}</p>`}</div>` : ""}${scan?.available && scan.origins.length ? `<ul class="service-map-body-reference-list">${scan.origins.map((group) => `<li><span class="service-map-body-reference-origin">${escape(group.origin)}</span><span>${group.matching_rows} matching rows · ${group.samples.length} exact samples</span><span>Recorded first: ${escape(formatTime(group.first_observed_at))} · last: ${escape(formatTime(group.last_observed_at))}</span></li>`).join("")}</ul>` : ""}${showDisabled ? "" : `<button class="secondary-action" type="button" data-service-show-peer-matches="show" data-service-focus="peer:show" ${showDisabled ? "disabled" : ""}>Show recorded address group</button>`}${scan?.available ? `<details class="service-map-body-reference-limits"><summary data-service-focus="peer:limits">Coverage and omissions</summary>${peerCountsMarkup(scan)}<p>${PEER_PRIVACY}</p><p>Other considered rows: ${scan.counts.non_http_rows} non-HTTP · ${scan.counts.not_recorded_rows} not recorded · ${scan.counts.unavailable_observation_rows} unavailable · ${scan.counts.non_direct_rows} non-direct · ${scan.counts.invalid_observation_rows} unusable observations · ${scan.counts.different_peer_rows} different peer · ${scan.counts.invalid_metadata_rows} invalid origin metadata · ${scan.counts.scope_excluded_rows} scope excluded.</p><p>Limits: ${PEER_MATCH_LIMITS.max_records.toLocaleString()} newest retained rows · 100 origin groups · 3 samples per origin · 256 KiB result. Unreturned distinct origins are not counted. Exact samples can change after this point-in-time inspection and are verified again when opened.</p></details>` : ""}</section>`;
+      return `<section class="service-map-body-references service-map-peer-matches" aria-label="Matching recorded socket peers" aria-busy="${state.peerMatchesLoading}"><h4>Matching recorded socket peers</h4>${state.peerMatchesError ? `<p class="service-map-error" role="status">${escape(state.peerMatchesError)}</p>` : ""}${scan ? `<div class="service-map-body-reference-result" role="status">${scan.available ? `<p>${scan.status === "no_matches" ? "No other requests came from this address." : `${scan.counts.matching_rows.toLocaleString()} other requests came from this address.`}</p>` : `<p>Inspection unavailable. ${scan.reasons.map((reason) => escape(PEER_MATCH_REASONS[reason])).join(" · ")}</p>`}</div>` : ""}${scan?.available && scan.origins.length ? `<ul class="service-map-body-reference-list">${scan.origins.map((group) => `<li><span class="service-map-body-reference-origin">${escape(group.origin)}</span><span>${group.matching_rows} matching requests · ${group.samples.length} exact samples</span><span>Recorded first: ${escape(formatTime(group.first_observed_at))} · last: ${escape(formatTime(group.last_observed_at))}</span></li>`).join("")}</ul>` : ""}${showDisabled ? "" : `<button class="secondary-action" type="button" data-service-show-peer-matches="show" data-service-focus="peer:show" ${showDisabled ? "disabled" : ""}>Show recorded address group</button>`}${scan?.available ? `<details class="service-map-body-reference-limits"><summary data-service-focus="peer:limits">Coverage and omissions</summary>${peerCountsMarkup(scan)}<p>${PEER_PRIVACY}</p><p>Other considered requests: ${scan.counts.non_http_rows} non-HTTP · ${scan.counts.not_recorded_rows} not recorded · ${scan.counts.unavailable_observation_rows} unavailable · ${scan.counts.non_direct_rows} non-direct · ${scan.counts.invalid_observation_rows} unusable observations · ${scan.counts.different_peer_rows} different peer · ${scan.counts.invalid_metadata_rows} invalid origin metadata · ${scan.counts.scope_excluded_rows} scope excluded.</p><p>Limits: ${PEER_MATCH_LIMITS.max_records.toLocaleString()} newest retained requests · 100 origin groups · 3 samples per origin · 256 KiB result. Unreturned distinct origins are not counted. Exact samples can change after this point-in-time inspection and are verified again when opened.</p></details>` : ""}</section>`;
     }
     function peerOriginMarkup(origin) {
       return state.relationLayers.filter((layer) => layer.kind === "peer").map((overlay) => {
@@ -2800,7 +2803,7 @@
     }
     function peerLayerOriginMarkup(origin, overlay) {
       const samples = [...(origin.peerSource ? [overlay.scan.source] : []), ...(origin.peerGroup?.samples || [])];
-      return `<section class="service-map-peer-origin"><h4>${origin.peerInspectionOnly ? "Captured in this peer inspection" : "Recorded address observations"}</h4><p class="service-map-muted">${escape(peerAddressNode(overlay).address)} · ${origin.peerGroup?.matching_rows || 0} other matching rows</p>${origin.peerGroup ? `<p class="service-map-muted">First recorded: ${escape(formatTime(origin.peerGroup.first_observed_at))} · Last recorded: ${escape(formatTime(origin.peerGroup.last_observed_at))}</p>` : ""}<div class="service-map-evidence-list">${samples.map((sample) => `<button class="service-map-evidence-button" type="button" data-service-peer-origin="${escape(origin.origin)}" data-service-peer-evidence="${escape(sample.evidence_id)}" data-service-focus="peer-sample:${escape(sample.evidence_id)}" ${state.peerUnavailableTokens?.has(sample.evidence_id) ? "disabled" : ""}><span>${sample.evidence_id === overlay.scan.evidence_id ? "Inspected source" : "Matched sample"} · sequence ${escape(sample.sequence)}<br>Recorded ${escape(formatTime(sample.observed_at))}</span><span>${state.peerUnavailableTokens?.has(sample.evidence_id) ? "Unavailable" : "Verify source ›"}</span></button>`).join("") || '<p class="service-map-muted">No sample returned.</p>'}</div></section>`;
+      return `<section class="service-map-peer-origin"><h4>${origin.peerInspectionOnly ? "Captured in this peer inspection" : "Recorded address observations"}</h4><p class="service-map-muted">${escape(peerAddressNode(overlay).address)} · ${origin.peerGroup?.matching_rows || 0} other matching requests</p>${origin.peerGroup ? `<p class="service-map-muted">First recorded: ${escape(formatTime(origin.peerGroup.first_observed_at))} · Last recorded: ${escape(formatTime(origin.peerGroup.last_observed_at))}</p>` : ""}<div class="service-map-evidence-list">${samples.map((sample) => `<button class="service-map-evidence-button" type="button" data-service-peer-origin="${escape(origin.origin)}" data-service-peer-evidence="${escape(sample.evidence_id)}" data-service-focus="peer-sample:${escape(sample.evidence_id)}" ${state.peerUnavailableTokens?.has(sample.evidence_id) ? "disabled" : ""}><span>${sample.evidence_id === overlay.scan.evidence_id ? "Inspected source" : "Matched sample"} · sequence ${escape(sample.sequence)}<br>Recorded ${escape(formatTime(sample.observed_at))}</span><span>${state.peerUnavailableTokens?.has(sample.evidence_id) ? "Unavailable" : "Verify source ›"}</span></button>`).join("") || '<p class="service-map-muted">No sample returned.</p>'}</div></section>`;
     }
     function cancelBodyReferences() {
       state.bodyReferencesRequestId += 1;
@@ -3010,14 +3013,14 @@
       renderApiDocs(opening);
       try {
         const response = await request(`/api/target/service-map/openapi?${new URLSearchParams({ session_id: sessionId, origin: originId })}`);
-        if (!response.ok) throw new Error(response.status === 409 ? "API docs are read only in the session the proxy records into." : "API docs unavailable.");
+        if (!response.ok) throw new Error(response.status === 409 ? "OpenAPI is read only in the session the proxy records into." : "OpenAPI unavailable.");
         const document = await response.json();
         if (requestId !== state.apiDocsRequestId || sessionId !== getSessionId()) return;
-        if (document?.openapi !== "3.1.0" || document.servers?.[0]?.url !== originId || typeof document.paths !== "object" || !document.paths) throw new Error("API docs unavailable.");
+        if (document?.openapi !== "3.1.0" || document.servers?.[0]?.url !== originId || typeof document.paths !== "object" || !document.paths) throw new Error("OpenAPI unavailable.");
         state.apiDocs = { origin: originId, sessionId, document, error: "" };
       } catch (error) {
         if (requestId !== state.apiDocsRequestId || sessionId !== getSessionId()) return;
-        state.apiDocs = { origin: originId, sessionId, document: null, error: error.message || "API docs unavailable." };
+        state.apiDocs = { origin: originId, sessionId, document: null, error: error.message || "OpenAPI unavailable." };
       }
       renderApiDocs();
     }
@@ -3069,8 +3072,8 @@
     }
     function apiDocsMarkup({ origin, document, error }) {
       const body = error ? `<p class="service-map-filter-notice" role="status">${escape(error)}</p>`
-        : document ? apiDocsBodyMarkup(document) : '<p class="service-map-muted" role="status">Reading retained rows…</p>';
-      return `<div class="modal-card modal-card-wide service-map-api-docs" role="dialog" aria-modal="true" aria-label="API docs for ${escape(origin)}"><header class="modal-header"><h2 id="serviceMapApiDocsTitle" title="${escape(origin)}">${escape(origin)}</h2></header><div class="modal-body">${body}</div><footer class="modal-footer"><button class="secondary-action" type="button" data-api-docs-copy ${document ? "" : "disabled"}>Copy OpenAPI JSON</button><button class="secondary-action" type="button" data-api-docs-editor title="Copies the document and opens editor.swagger.io, where you paste it" ${document ? "" : "disabled"}>Open in Swagger Editor</button><button class="secondary-action" type="button" data-api-docs-close>Close</button></footer></div>`;
+        : document ? apiDocsBodyMarkup(document) : '<p class="service-map-muted" role="status">Reading retained requests…</p>';
+      return `<div class="modal-card modal-card-wide service-map-api-docs" role="dialog" aria-modal="true" aria-label="OpenAPI for ${escape(origin)}"><header class="modal-header"><h2 id="serviceMapApiDocsTitle" title="${escape(origin)}">${escape(origin)}</h2></header><div class="modal-body">${body}</div><footer class="modal-footer"><button class="secondary-action" type="button" data-api-docs-copy ${document ? "" : "disabled"}>Copy OpenAPI JSON</button><button class="secondary-action" type="button" data-api-docs-editor title="Copies the document and opens editor.swagger.io, where you paste it" ${document ? "" : "disabled"}>Open in Swagger Editor</button><button class="secondary-action" type="button" data-api-docs-close>Close</button></footer></div>`;
     }
     function apiDocsBodyMarkup(document) {
       const schemes = document.components?.securitySchemes || {};
@@ -3106,9 +3109,9 @@
         const bodies = Object.entries(operation.requestBody?.content || {});
         const security = array(operation.security).flatMap((requirement) => Object.keys(requirement || {}));
         const row = TRANSACTION_ID.test(operation["x-sniper-newest-transaction"] || "") ? operation["x-sniper-newest-transaction"] : null;
-        return `<details class="service-map-api-op"><summary><span class="service-map-method ${methodTone(method)}">${escape(method.toUpperCase())}</span><code title="${escape(path)}">${escape(path)}</code>${security.length ? `<span class="service-map-api-auth" title="${escape(security.join(", "))}">${LOCK_ICON}</span>` : ""}<span class="service-map-muted">${rowCount(count(operation["x-sniper-requests"]))}</span></summary><div class="service-map-api-op-body">${parameters.length ? `<h5>Parameters</h5>${table(["Name", "In", "Type"], parameters.map((parameter) => [`<code>${escape(parameter.name)}</code>${parameter.required ? ' <span class="service-map-muted">required</span>' : ""}`, escape(parameter.in), escape(typeOf(parameter.schema))]))}` : ""}${bodies.length ? `<h5>Request body</h5>${bodies.map(([media, value]) => `<p><code>${escape(media)}</code></p>${table(["Field", "Type"], Object.entries(value?.schema?.properties || {}).map(([name, schema]) => [`<code>${escape(name)}</code>`, escape(typeOf(schema))]))}`).join("")}` : ""}<h5>Responses</h5>${table(["Status", "Description", "Media type"], Object.entries(operation.responses || {}).map(([status, response]) => [escape(status), escape(response?.description || ""), Object.keys(response?.content || {}).map((media) => `<code>${escape(media)}</code>`).join(" ")]))}${security.length ? `<h5>Credentials sent</h5><p>${security.map((key) => `<code>${escape(key)}</code>`).join(" · ")}</p>` : ""}${row ? `<button class="secondary-action" type="button" data-api-docs-replay="${escape(row)}">Send newest row to Replay</button>` : ""}</div></details>`;
+        return `<details class="service-map-api-op"><summary><span class="service-map-method method-pill ${methodTone(method.toUpperCase())}">${escape(method.toUpperCase())}</span><code title="${escape(path)}">${escape(path)}</code>${security.length ? `<span class="service-map-api-auth" title="${escape(security.join(", "))}">${LOCK_ICON}</span>` : ""}<span class="service-map-muted">${rowCount(count(operation["x-sniper-requests"]))}</span></summary><div class="service-map-api-op-body">${parameters.length ? `<h5>Parameters</h5>${table(["Name", "In", "Type"], parameters.map((parameter) => [`<code>${escape(parameter.name)}</code>${parameter.required ? ' <span class="service-map-muted">required</span>' : ""}`, escape(parameter.in), escape(typeOf(parameter.schema))]))}` : ""}${bodies.length ? `<h5>Request body</h5>${bodies.map(([media, value]) => `<p><code>${escape(media)}</code></p>${table(["Field", "Type"], Object.entries(value?.schema?.properties || {}).map(([name, schema]) => [`<code>${escape(name)}</code>`, escape(typeOf(schema))]))}`).join("")}` : ""}<h5>Responses</h5>${table(["Status", "Description", "Media type"], Object.entries(operation.responses || {}).map(([status, response]) => [escape(status), escape(response?.description || ""), Object.keys(response?.content || {}).map((media) => `<code>${escape(media)}</code>`).join(" ")]))}${security.length ? `<h5>Credentials sent</h5><p>${security.map((key) => `<code>${escape(key)}</code>`).join(" · ")}</p>` : ""}${row ? `<button class="secondary-action" type="button" data-api-docs-replay="${escape(row)}">Send newest request to Replay</button>` : ""}</div></details>`;
       };
-      return `<p class="service-map-muted">${escape(document.info?.description || "")}</p>${Object.keys(schemes).length ? `<h4>Credentials</h4>${table(["Scheme", "Sent as"], Object.entries(schemes).map(([key, scheme]) => [`<code>${escape(key)}</code>`, escape(schemeText(scheme))]))}` : ""}<h4>Operations · ${operations.length.toLocaleString()}</h4>${operations.map(operationMarkup).join("") || "<p class=\"empty-copy\">No API operations in this origin's retained rows.</p>"}`;
+      return `<p class="service-map-muted">${escape(document.info?.description || "")}</p>${Object.keys(schemes).length ? `<h4>Credentials</h4>${table(["Scheme", "Sent as"], Object.entries(schemes).map(([key, scheme]) => [`<code>${escape(key)}</code>`, escape(schemeText(scheme))]))}` : ""}<h4>Operations · ${operations.length.toLocaleString()}</h4>${operations.map(operationMarkup).join("") || "<p class=\"empty-copy\">No API operations in this origin's retained requests.</p>"}`;
     }
     // An endpoint's parameters are read as soon as it is opened, not behind a
     // button: each name, where it was sent and a few values, from its newest rows.
@@ -3410,7 +3413,7 @@
         state.evidenceCatalogVersion = state.evidence ? catalogVersion : null;
         state.evidenceLegacyCatalog = !!state.evidence && catalogVersion !== TECHNOLOGY_CATALOG_VERSION;
         state.socketPeer = state.evidence ? normalizedPeer : null;
-        state.evidenceError = state.evidence ? "" : "Source unavailable. The retained row may have changed or been removed. Reload the map to select current evidence.";
+        state.evidenceError = state.evidence ? "" : "Source unavailable. The retained request may have changed or been removed. Reload the map to select current evidence.";
         state.evidenceLoading = false;
         if (!state.evidence && peerBinding) {
           handlePeerSampleUnavailable(peerBinding);
@@ -3430,7 +3433,7 @@
         cancelBodyReferences();
         cancelHtmlGenerators();
         state.evidenceLoading = false;
-        state.evidenceError = "Source unavailable. The exact retained row could not be verified. Reload the map and try again.";
+        state.evidenceError = "Source unavailable. The exact retained request could not be verified. Reload the map and try again.";
         if (peerBinding) {
           handlePeerSampleUnavailable(peerBinding);
           render();
@@ -3611,16 +3614,17 @@
         const summary = getFilterSummary();
         els.filterSummary.textContent = summary?.text || "";
         els.filterSummary.title = summary?.detail || "";
+        if (els.filterButton) els.filterButton.title = summary?.detail || "";
       }
       if (!els.status) return;
       const snapshot = state.snapshot?.snapshot;
       let status = "Open a session to view its retained history.";
       if (state.loading && !snapshot) status = "Loading retained HTTP metadata…";
       if (snapshot) {
-        status = `${count(snapshot.considered_rows).toLocaleString()} rows considered / ${count(snapshot.retained_rows).toLocaleString()} retained · ${state.snapshot.origins.length.toLocaleString()} origins`;
+        status = `${count(snapshot.considered_rows).toLocaleString()} requests considered / ${count(snapshot.retained_rows).toLocaleString()} retained · ${state.snapshot.origins.length.toLocaleString()} origins`;
         status += snapshot.complete === true ? " · Complete retained snapshot" : ` · Incomplete: ${array(snapshot.stopped_by).join(", ") || "projection bounds reached"}`;
         status += ` · ${count(snapshot.included_rows)} included / ${count(snapshot.excluded_rows)} excluded / ${count(snapshot.omitted_rows)} omitted among analyzed`;
-        if (count(snapshot.filtered_rows)) status += ` · ${count(snapshot.filtered_rows).toLocaleString()} hidden by the Service Map filter`;
+        if (count(snapshot.filtered_rows)) status += ` · ${count(snapshot.filtered_rows).toLocaleString()} hidden by the filter`;
         status += ` · Newest capture-sequence window: ${[snapshot.oldest_considered_at, snapshot.latest_considered_at].map((at) => at ? formatTime(at) : "unknown").join(" to ")}`;
         if (array(snapshot.stopped_by).includes("technology_token_scan_limit")) status += " · Header technology scan partial: token candidate limit reached";
         if (state.snapshot.legacyCatalog) status += ` · ${LEGACY_CATALOG_NOTICE}`;
@@ -3651,8 +3655,15 @@
       // An initial or manual load turns the shared progress ring in place of
       // the label, as other buttons do; it always reads a fresh map, so the
       // ring would rarely just flash.
-      els.refresh.classList.toggle("is-working", state.loading && !state.backgroundLoading);
-      els.refresh.classList.toggle("is-working-shown", state.loading && !state.backgroundLoading);
+      for (const button of [els.refresh, els.moreButton]) {
+        button?.classList.toggle("is-working", state.loading && !state.backgroundLoading);
+        button?.classList.toggle("is-working-shown", state.loading && !state.backgroundLoading);
+      }
+      // The map reads itself again. Reload is a button only where a message
+      // asks for it: after a failed read, or a source that is gone.
+      const asked = !!(state.error || state.evidenceError || (state.stale && state.refreshPaused));
+      els.refresh.classList.toggle("hidden", !asked);
+      els.more?.classList.toggle("hidden", asked);
       els.panel.setAttribute("aria-busy", String(state.loading && !state.backgroundLoading));
     }
     // One toggle per request kind seen in the loaded links, with how many links
@@ -3787,7 +3798,7 @@
       // Status counts origins, not cards: a site card shows all of its own.
       const shownOrigins = layout.nodes.reduce((sum, node) => sum + (node.client ? 0 : node.members?.length || 1), 0);
       // The one count worth seeing without opening Details: cards left out.
-      if (els.detailsSummary) els.detailsSummary.textContent = origins.length > shownOrigins ? `Details · ${shownOrigins} / ${origins.length} origins shown` : "Details";
+      if (els.detailsSummary) els.detailsSummary.textContent = origins.length > shownOrigins ? `Limits · ${shownOrigins} / ${origins.length} origins shown` : "Limits";
       renderLinkKinds();
       renderSiteControls();
       state.layoutSlots = layout.slots;
@@ -3815,12 +3826,13 @@
         ? "Selected site has no grouped card in this view; inspector retained." : originSelectionNotice;
       if (!origins.length) {
         if (direct && !anchorShown) {
-          replace(els.canvas, '<div class="service-map-empty"><span class="service-map-empty-symbol" aria-hidden="true">◎</span><h3>No visible origins</h3><p>Show hidden origins or change the neighbor filters to see this direct neighborhood.</p></div>');
+          replace(els.canvas, '<div class="service-map-empty"><h3>No visible origins</h3><p>Show hidden origins or change the neighbor filters to see this direct neighborhood.</p></div>');
           els.graphBounds.textContent = [`0 / ${direct.neighbors.length} known direct neighbors shown`, "Pinned anchor is hidden from the map; direct mode retained.", selectionNotice].filter(Boolean).join(" · ");
           if (els.graphDiagnostics) els.graphDiagnostics.textContent = "";
           return;
         }
-        replace(els.canvas, `<div class="service-map-empty">${state.loading && !state.snapshot ? '<span class="service-map-loading" aria-hidden="true"><span></span><span></span></span>' : '<span class="service-map-empty-symbol" aria-hidden="true">◎</span>'}<h3>${state.loading && !state.snapshot ? "Loading service origins…" : state.error && !state.snapshot ? "Service map unavailable" : state.query || state.scopeOnly || state.productId || state.productVersion ? "No matching origins" : "No retained HTTP origins"}</h3><p>${state.query || state.scopeOnly || state.productId || state.productVersion ? "Change the origin search, product/version filters or In scope only." : "This view uses only HTTP history already retained in this session."}</p></div>`);
+        const loading = state.loading && !state.snapshot, filtered = count(state.snapshot?.snapshot.filtered_rows) || state.query || state.scopeOnly || state.productId || state.productVersion;
+        replace(els.canvas, `<div class="service-map-empty">${loading ? '<span class="service-map-loading" aria-hidden="true"><span></span><span></span></span>' : ""}<h3>${loading ? "Loading service origins…" : state.error && !state.snapshot ? "Service map unavailable" : filtered ? "No matching origins" : "No requests yet"}</h3>${filtered && !loading ? "<p>Change the origin search, the filters or In scope.</p>" : ""}</div>`);
         els.graphBounds.textContent = ["0 matching origins", untyped ? `${untyped} with no typed response hidden` : "", stages.queryHidden ? `${stages.queryHidden} hidden by query` : "", stages.productHidden ? `${stages.productHidden} hidden by products/versions` : "", state.anchorOrigin ? "Direct relations will resume after a fresh snapshot verifies the pinned origin." : state.modeNotice, selectionNotice].filter(Boolean).join(" · ");
         return;
       }
@@ -3838,7 +3850,7 @@
       const edges = layout.edges.map((edge) => `<path class="service-map-edge ${line(edge)}${edge.kind ? ` kind-${edge.kind}` : ""} ${[edge.source, edge.target].includes(selectedCard) ? "selected" : ""}" data-relationship="${edge.relationship}"${weight(edge.count) ? ` style="--edge-weight:${weight(edge.count)}px"` : ""} d="${edge.path}" ${edge.undirected ? "" : `marker-end="url(#service-map-arrow${[edge.source, edge.target].includes(selectedCard) ? "-selected" : edge.kind === "api" ? "-api" : ""})"`}><title>${title(edge)}</title></path>`).join("")
         // Arrows are thin, so a wide transparent stroke over each recorded one
         // takes the pointer: its tooltip, and a click that opens its entry.
-        + layout.edges.map((edge, index) => edge.kind ? `<path class="service-map-hit" data-service-edge="${index}" d="${edge.path}"><title>${title(edge)} · Select to list its rows and open a source</title></path>` : "").join("");
+        + layout.edges.map((edge, index) => edge.kind ? `<path class="service-map-hit" data-service-edge="${index}" d="${edge.path}"><title>${title(edge)} · Select to list its requests and open a source</title></path>` : "").join("");
       const cards = layout.nodes.map((origin) => {
         if (origin.endpointNode) return `<div class="service-map-card service-map-peer-address" role="group" aria-label="Recorded address match, direct route, ${escape(origin.address)}" style="left:${origin.x}px;top:${origin.y}px"><span class="service-map-card-symbol" aria-hidden="true">◇</span><span class="service-map-card-copy"><strong title="${escape(origin.address)}">${escape(origin.address)}</strong><span class="service-map-card-scheme">Recorded address · direct · ${origin.family.toUpperCase()}</span><span class="service-map-card-meta">Undirected observations only; no shared ownership inferred</span></span></div>`;
         if (origin.client) {
@@ -3930,7 +3942,7 @@
           layout.edgeCount > MAX_EDGES ? `${layout.edgeCount - MAX_EDGES} arrows omitted by ${MAX_EDGES}-arrow cap` : "",
           anchorShown && outsideQuery ? "Pinned anchor is outside the search query and remains visible." : "",
           anchorShown && !productMatches(direct.anchor, state.productId, state.productVersion) ? "Pinned anchor remains visible outside product/version filters (context only)." : "",
-          !direct.anchor.captured ? "Reference-only anchor; no captured rows shown." : "",
+          !direct.anchor.captured ? "Reference-only anchor; no captured requests shown." : "",
           !direct.neighbors.length ? "No direct neighbors appear in loaded metadata; others may exist." : "",
           incomplete ? "Known neighborhood is incomplete; see snapshot bounds above." : "",
           selectionNotice,
@@ -4031,18 +4043,17 @@
         ...hidden.map(([rows, by]) => rows ? `${rows.toLocaleString()} hidden by ${by}` : ""),
       ].filter(Boolean).join(" · ")}</p>`;
     }
-    const methodTone = (method) => method.toUpperCase() === "GET" ? "get" : method.toUpperCase() === "POST" ? "post" : "other";
-    const apiAuthTag = (kinds) => kinds.length ? `<span class="service-map-api-auth" title="${escape(kinds.map((kind) => AUTH_LABELS[kind][1]).join(", "))}">${LOCK_ICON}${escape(kinds.map((kind) => AUTH_LABELS[kind][0]).join(" · "))}</span>` : "";
-    function endpointButton(endpoint, origin, index, catalog = false) {
+    const apiAuthTag = (kinds) => kinds.length ? `<span class="service-map-api-auth" title="${escape(kinds.map((kind) => AUTH_LABELS[kind][1]).join(", "))}">${LOCK_ICON}<span>${escape(kinds.map((kind) => AUTH_LABELS[kind][0]).join(" · "))}</span></span>` : "";
+    function endpointButton(endpoint, origin, index) {
       const method = endpoint.method;
-      return `<button class="service-map-api-row ${state.selectedOrigin === origin.origin && state.endpointIndex === index ? "selected" : ""}" type="button" data-service-endpoint="${index}" data-service-origin="${escape(origin.origin)}" data-service-focus="api:${escape(JSON.stringify([origin.origin, endpoint.method, endpoint.path]))}"><span class="service-map-method ${methodTone(method)}" title="${escape(method)}">${escape(method)}</span><span class="service-map-api-copy">${catalog ? `<small title="${escape(origin.origin)}">${escape(origin.origin)}</small>` : ""}<span title="${escape(endpoint.path)}">${escape(endpoint.path)}</span></span>${apiAuthTag(endpoint.auth || [])}<span class="service-map-api-count">${endpoint.request_count.toLocaleString()}<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
+      return `<button class="service-map-api-row ${state.selectedOrigin === origin.origin && state.endpointIndex === index ? "selected" : ""}" type="button" data-service-endpoint="${index}" data-service-origin="${escape(origin.origin)}" data-service-focus="api:${escape(JSON.stringify([origin.origin, endpoint.method, endpoint.path]))}"><span class="service-map-method method-pill ${methodTone(method)}" title="${escape(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(endpoint.path)}">${escape(endpoint.path)}</span></span>${apiAuthTag(endpoint.auth || [])}<span class="service-map-api-count">${endpoint.request_count.toLocaleString()}<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
     }
     // A template's row: its ID segments marked, how many paths and rows it
     // stands for; open, it lists them. The selected path keeps it open.
-    function endpointUnitMarkup(unit, catalog = false) {
+    function endpointUnitMarkup(unit) {
       if (unit.members.length === 1) {
         const [{ endpoint, origin, index }] = unit.members;
-        return endpointButton(endpoint, origin, index, catalog);
+        return endpointButton(endpoint, origin, index);
       }
       const { origin, endpoint } = unit.members[0];
       const selected = unit.members.some((entry) => state.selectedOrigin === entry.origin.origin && state.endpointIndex === entry.index);
@@ -4050,7 +4061,7 @@
       const rows = unit.members.reduce((sum, entry) => sum + entry.endpoint.request_count, 0);
       const kinds = AUTH_KINDS.filter((kind) => unit.members.some((entry) => entry.endpoint.auth?.includes(kind)));
       const template = escape(unit.template).replace(/\{(number|uuid|hex)\}/g, '<span class="service-map-path-id">{$1}</span>');
-      return `<button class="service-map-api-row service-map-api-group${selected ? " selected" : ""}" type="button" aria-expanded="${open}" data-service-endpoint-group="${escape(unit.key)}" data-service-focus="api-group:${escape(unit.key)}"><span class="service-map-method ${methodTone(endpoint.method)}" title="${escape(endpoint.method)}">${escape(endpoint.method)}</span><span class="service-map-api-copy">${catalog ? `<small title="${escape(origin.origin)}">${escape(origin.origin)}</small>` : ""}<span title="${escape(unit.template)}">${template}</span><small>${unit.members.length.toLocaleString()} paths</small></span>${apiAuthTag(kinds)}<span class="service-map-api-count">${rows.toLocaleString()}<span class="service-map-chevron" aria-hidden="true">${open ? "⌄" : "›"}</span></span></button>${open ? `<div class="service-map-api-members">${unit.members.map((entry) => endpointButton(entry.endpoint, entry.origin, entry.index)).join("")}</div>` : ""}`;
+      return `<button class="service-map-api-row service-map-api-group${selected ? " selected" : ""}" type="button" aria-expanded="${open}" data-service-endpoint-group="${escape(unit.key)}" data-service-focus="api-group:${escape(unit.key)}"><span class="service-map-method method-pill ${methodTone(endpoint.method)}" title="${escape(endpoint.method)}">${escape(endpoint.method)}</span><span class="service-map-api-copy"><span title="${escape(unit.template)}">${template}</span><small>${unit.members.length.toLocaleString()} paths</small></span>${apiAuthTag(kinds)}<span class="service-map-api-count">${rows.toLocaleString()}<span class="service-map-chevron" aria-hidden="true">${open ? "⌄" : "›"}</span></span></button>${open ? `<div class="service-map-api-members">${unit.members.map((entry) => endpointButton(entry.endpoint, entry.origin, entry.index)).join("")}</div>` : ""}`;
     }
     function relationshipMarkup(origin) {
       const group = state.relationsByOrigin?.get(origin.origin);
@@ -4083,7 +4094,7 @@
         summary = `<div class="service-map-body-reference-result" role="status"><p>${escape(message)}</p>${result.reasons.length ? `<p class="service-map-muted">${result.reasons.map((reason) => escape(BODY_REFERENCE_REASONS[reason] || reason.replace(/_/g, " "))).join(" · ")}</p>` : ""}</div>
           ${result.references.length ? `<ul class="service-map-body-reference-list" aria-label="Literal URL reference origins">${result.references.map((item) => `<li><span class="service-map-body-reference-origin">${escape(item.target_origin)}</span><span>${item.occurrences.toLocaleString()} occurrence${item.occurrences === 1 ? "" : "s"}</span></li>`).join("")}</ul>` : ""}`;
       }
-      return `<div aria-busy="${state.bodyReferencesLoading}">${state.bodyReferencesLoading ? '<p class="service-map-muted" role="status">Inspecting one retained preview locally…</p>' : ""}${state.bodyReferencesError ? `<p class="service-map-error" role="status">${escape(state.bodyReferencesError)}</p>` : ""}${summary}${showDisabled ? "" : `<button class="secondary-action" type="button" data-service-show-body-references="show" data-service-focus="body-references:show" aria-pressed="${showing}"${showHint ? ' aria-describedby="serviceMapBodyShowHint"' : ""} ${showDisabled ? "disabled" : ""}>${showing ? "Update this shown inspection" : "Show references on map"}</button>`}${showHint ? `<p class="service-map-muted" id="serviceMapBodyShowHint">${showHint}</p>` : ""}<details class="service-map-body-reference-limits"><summary data-service-focus="body-references:limits">Coverage</summary>${state.bodyReferencesSource && scanned ? relationshipSourceMarkup(state.bodyReferencesSource, result, "body") : ""}${scanned ? `<p>${result.complete ? "Complete retained-preview scan" : "Partial retained-preview scan"} · ${result.scanned_bytes.toLocaleString()} / ${result.retained_preview_bytes.toLocaleString()} UTF-8 preview bytes inspected${result.omitted_reference_occurrences ? ` · ${result.omitted_reference_occurrences.toLocaleString()} reference occurrence${result.omitted_reference_occurrences === 1 ? "" : "s"} omitted` : ""}</p>` : ""}<p>Literal absolute HTTP(S) URLs only. Origins are text, never fetched. No script execution or relative URL resolution. Only Show references on map adds session-local relationships. Offsets are zero-based bytes relative to the retained UTF-8 preview, not the original response.</p><p>Scan: ${BODY_REFERENCE_LIMITS.scan_bytes.toLocaleString()} bytes · Serialized row read: ${BODY_REFERENCE_LIMITS.serialized_row_bytes.toLocaleString()} bytes · Origins: ${BODY_REFERENCE_LIMITS.origins} · URL candidates: ${BODY_REFERENCE_LIMITS.candidates.toLocaleString()} · Candidate: ${BODY_REFERENCE_LIMITS.candidate_bytes.toLocaleString()} bytes · Offsets per origin: ${BODY_REFERENCE_LIMITS.offsets_per_origin}.</p>${result ? `<p>${result.candidates_scanned.toLocaleString()} candidates inspected · Capture preview truncated: ${result.capture_preview_truncated ? "yes" : "no"} · Scan prefix truncated: ${result.scan_prefix_truncated ? "yes" : "no"}.</p>` : ""}</details></div>`;
+      return `<div aria-busy="${state.bodyReferencesLoading}">${state.bodyReferencesLoading ? '<p class="service-map-muted" role="status">Inspecting one retained preview locally…</p>' : ""}${state.bodyReferencesError ? `<p class="service-map-error" role="status">${escape(state.bodyReferencesError)}</p>` : ""}${summary}${showDisabled ? "" : `<button class="secondary-action" type="button" data-service-show-body-references="show" data-service-focus="body-references:show" aria-pressed="${showing}"${showHint ? ' aria-describedby="serviceMapBodyShowHint"' : ""} ${showDisabled ? "disabled" : ""}>${showing ? "Update this shown inspection" : "Show references on map"}</button>`}${showHint ? `<p class="service-map-muted" id="serviceMapBodyShowHint">${showHint}</p>` : ""}<details class="service-map-body-reference-limits"><summary data-service-focus="body-references:limits">Coverage</summary>${state.bodyReferencesSource && scanned ? relationshipSourceMarkup(state.bodyReferencesSource, result, "body") : ""}${scanned ? `<p>${result.complete ? "Complete retained-preview scan" : "Partial retained-preview scan"} · ${result.scanned_bytes.toLocaleString()} / ${result.retained_preview_bytes.toLocaleString()} UTF-8 preview bytes inspected${result.omitted_reference_occurrences ? ` · ${result.omitted_reference_occurrences.toLocaleString()} reference occurrence${result.omitted_reference_occurrences === 1 ? "" : "s"} omitted` : ""}</p>` : ""}<p>Literal absolute HTTP(S) URLs only. Origins are text, never fetched. No script execution or relative URL resolution. Only Show references on map adds session-local relationships. Offsets are zero-based bytes relative to the retained UTF-8 preview, not the original response.</p><p>Scan: ${BODY_REFERENCE_LIMITS.scan_bytes.toLocaleString()} bytes · Serialized request read: ${BODY_REFERENCE_LIMITS.serialized_row_bytes.toLocaleString()} bytes · Origins: ${BODY_REFERENCE_LIMITS.origins} · URL candidates: ${BODY_REFERENCE_LIMITS.candidates.toLocaleString()} · Candidate: ${BODY_REFERENCE_LIMITS.candidate_bytes.toLocaleString()} bytes · Offsets per origin: ${BODY_REFERENCE_LIMITS.offsets_per_origin}.</p>${result ? `<p>${result.candidates_scanned.toLocaleString()} candidates inspected · Capture preview truncated: ${result.capture_preview_truncated ? "yes" : "no"} · Scan prefix truncated: ${result.scan_prefix_truncated ? "yes" : "no"}.</p>` : ""}</details></div>`;
     }
     function relationshipSourceMarkup(source, result, kind) {
       return `<p class="service-map-overlay-source">${escape(source.method)} ${escape(source.origin)}${escape(source.path)}</p><p class="service-map-muted">Sequence ${escape(source.sequence)} · Captured ${escape(formatTime(source.startedAt))} · ${kind === "link" ? "Response Link headers" : "Body URL references"} · ${result.complete ? "Complete" : "Partial"} inspection</p>`;
@@ -4121,12 +4132,12 @@
         summary = `<div class="service-map-html-generator-result" role="status"><p>${escape(message)}</p>${result.reasons.length ? `<p class="service-map-muted">${result.reasons.map((reason) => escape(HTML_GENERATOR_REASONS[reason])).join(" · ")}</p>` : ""}</div>`;
       }
       const observations = result?.observations.length ? `<ul class="service-map-references service-map-html-generator-list" aria-label="Reported HTML generator declarations">${result.observations.map((item) => `<li><strong>${escape(productText(item))}</strong> <span class="service-map-muted">meta generator</span></li>`).join("")}</ul>` : "";
-      return `<section class="service-map-body-references service-map-html-generators" aria-label="Retained HTML generators" aria-busy="${state.htmlGeneratorsLoading}"><h4>Retained HTML generators</h4>${state.htmlGeneratorsLoading ? '<p class="service-map-muted" role="status">Inspecting one retained HTML preview locally…</p>' : ""}${state.htmlGeneratorsError ? `<p class="service-map-error" role="status">${escape(state.htmlGeneratorsError)}</p>` : ""}${summary}${observations}<details class="service-map-html-generator-limits"><summary data-service-focus="html-generators:limits">Generator coverage and limits</summary>${scanned ? `<p>${result.complete ? "Complete supported-head inspection" : "Partial retained-preview coverage"} · Supported explicit head closed: ${result.head_closed ? "yes" : "no"}. ${result.scan_prefix_bytes.toLocaleString()} / ${result.retained_preview_bytes.toLocaleString()} retained UTF-8 preview bytes offered to the parser. Capture preview truncated: ${result.capture_preview_truncated ? "yes" : "no"} · Scan prefix truncated: ${result.scan_prefix_truncated ? "yes" : "no"}.</p>` : ""}<p>Literal WordPress and Drupal declarations in a supported explicit HTML head only. Numeric or dotted reported versions only. No HTML recovery, entity decoding, script execution, fetching or map aggregation. A closed head can coexist with a truncated, unparsed body; overall coverage remains partial.</p><p>Prefix: ${HTML_GENERATOR_LIMITS.scan_bytes.toLocaleString()} bytes · Serialized row read: ${HTML_GENERATOR_LIMITS.serialized_row_bytes.toLocaleString()} bytes · Tag candidates: ${HTML_GENERATOR_LIMITS.tag_candidates.toLocaleString()} · Tag: ${HTML_GENERATOR_LIMITS.tag_bytes.toLocaleString()} bytes · Attributes per tag: ${HTML_GENERATOR_LIMITS.attributes} · Declarations: ${HTML_GENERATOR_LIMITS.observations} · Version and separator: ${HTML_GENERATOR_LIMITS.version_bytes} bytes each.</p>${scanned ? `<p>${result.tag_candidates_inspected.toLocaleString()} tag candidates inspected · Additional tag candidate encountered: ${result.additional_tag_candidate_encountered ? "yes" : "no"} · Additional supported declaration encountered: ${result.additional_observation_encountered ? "yes" : "no"} · Unrecognized product declarations among inspected candidates: ${result.unknown_product_declarations.toLocaleString()}. Uninspected declarations are not counted.</p>${result.parser_stop ? `<p>Parser stop: ${escape(HTML_GENERATOR_STOP_REASONS[result.parser_stop.reason])} · Raw preview byte cursor: ${result.parser_stop.byte_cursor.toLocaleString()} (not a text-slicing boundary).</p>` : ""}` : ""}</details></section>`;
+      return `<section class="service-map-body-references service-map-html-generators" aria-label="Retained HTML generators" aria-busy="${state.htmlGeneratorsLoading}"><h4>Retained HTML generators</h4>${state.htmlGeneratorsLoading ? '<p class="service-map-muted" role="status">Inspecting one retained HTML preview locally…</p>' : ""}${state.htmlGeneratorsError ? `<p class="service-map-error" role="status">${escape(state.htmlGeneratorsError)}</p>` : ""}${summary}${observations}<details class="service-map-html-generator-limits"><summary data-service-focus="html-generators:limits">Generator coverage and limits</summary>${scanned ? `<p>${result.complete ? "Complete supported-head inspection" : "Partial retained-preview coverage"} · Supported explicit head closed: ${result.head_closed ? "yes" : "no"}. ${result.scan_prefix_bytes.toLocaleString()} / ${result.retained_preview_bytes.toLocaleString()} retained UTF-8 preview bytes offered to the parser. Capture preview truncated: ${result.capture_preview_truncated ? "yes" : "no"} · Scan prefix truncated: ${result.scan_prefix_truncated ? "yes" : "no"}.</p>` : ""}<p>Literal WordPress and Drupal declarations in a supported explicit HTML head only. Numeric or dotted reported versions only. No HTML recovery, entity decoding, script execution, fetching or map aggregation. A closed head can coexist with a truncated, unparsed body; overall coverage remains partial.</p><p>Prefix: ${HTML_GENERATOR_LIMITS.scan_bytes.toLocaleString()} bytes · Serialized request read: ${HTML_GENERATOR_LIMITS.serialized_row_bytes.toLocaleString()} bytes · Tag candidates: ${HTML_GENERATOR_LIMITS.tag_candidates.toLocaleString()} · Tag: ${HTML_GENERATOR_LIMITS.tag_bytes.toLocaleString()} bytes · Attributes per tag: ${HTML_GENERATOR_LIMITS.attributes} · Declarations: ${HTML_GENERATOR_LIMITS.observations} · Version and separator: ${HTML_GENERATOR_LIMITS.version_bytes} bytes each.</p>${scanned ? `<p>${result.tag_candidates_inspected.toLocaleString()} tag candidates inspected · Additional tag candidate encountered: ${result.additional_tag_candidate_encountered ? "yes" : "no"} · Additional supported declaration encountered: ${result.additional_observation_encountered ? "yes" : "no"} · Unrecognized product declarations among inspected candidates: ${result.unknown_product_declarations.toLocaleString()}. Uninspected declarations are not counted.</p>${result.parser_stop ? `<p>Parser stop: ${escape(HTML_GENERATOR_STOP_REASONS[result.parser_stop.reason])} · Raw preview byte cursor: ${result.parser_stop.byte_cursor.toLocaleString()} (not a text-slicing boundary).</p>` : ""}` : ""}</details></section>`;
     }
     function overlayProvenanceMarkup(overlay) {
       if (!overlay) return "";
       const { source, scan } = overlay;
-      if (overlay.kind === "peer") return `<p class="service-map-overlay-source" title="${escape(overlay.scan.source.origin)} · Source sequence ${escape(overlay.scan.source.sequence)}">${escape(overlay.scan.source.origin)} · Source sequence ${escape(overlay.scan.source.sequence)}</p><p>${escape(peerAddressNode(overlay).address)} · Recorded ${escape(formatTime(scan.source.observed_at))} · Inspected ${escape(formatTime(scan.snapshot.captured_at))}</p><p>${overlay.scan.complete ? "Complete considered window" : "Partial inspection"} · ${overlay.scan.snapshot.considered_rows} / ${overlay.scan.snapshot.retained_rows} retained rows considered · ${overlay.scan.counts.matching_rows} other matching rows</p><details class="service-map-peer-coverage"><summary data-service-focus="peer:coverage">Inspection coverage and privacy</summary>${peerCountsMarkup(overlay.scan)}<p>${PEER_PRIVACY}</p><p>Recorded timestamps do not imply connection counts or continuous endpoint occupancy.</p></details>`;
+      if (overlay.kind === "peer") return `<p class="service-map-overlay-source" title="${escape(overlay.scan.source.origin)} · Source sequence ${escape(overlay.scan.source.sequence)}">${escape(overlay.scan.source.origin)} · Source sequence ${escape(overlay.scan.source.sequence)}</p><p>${escape(peerAddressNode(overlay).address)} · Recorded ${escape(formatTime(scan.source.observed_at))} · Inspected ${escape(formatTime(scan.snapshot.captured_at))}</p><p>${overlay.scan.complete ? "Complete considered window" : "Partial inspection"} · ${overlay.scan.snapshot.considered_rows} / ${overlay.scan.snapshot.retained_rows} retained requests considered · ${overlay.scan.counts.matching_rows} other matching requests</p><details class="service-map-peer-coverage"><summary data-service-focus="peer:coverage">Inspection coverage and privacy</summary>${peerCountsMarkup(overlay.scan)}<p>${PEER_PRIVACY}</p><p>Recorded timestamps do not imply connection counts or continuous endpoint occupancy.</p></details>`;
       if (overlay.kind === "link") return `${relationshipSourceMarkup(source, scan, "link")}${scan.reasons.length ? `<p class="service-map-muted">${scan.reasons.map((reason) => escape(LINK_REASONS[reason])).join(" · ")}</p>` : ""}`;
       return `<p class="service-map-overlay-source" title="${escape(`${source.method} ${source.origin}${source.path}`)}">${escape(source.method)} ${escape(source.origin)}${escape(source.path)}</p><p>Sequence ${escape(source.sequence)} · ${escape(formatTime(source.startedAt))} · ${scan.complete ? "Complete" : "Partial"} retained-preview scan</p>${!scan.complete ? `<p class="service-map-muted">${scan.reasons.map((reason) => escape(BODY_REFERENCE_REASONS[reason] || reason.replace(/_/g, " "))).join(" · ")}${scan.omitted_reference_occurrences ? ` · ${scan.omitted_reference_occurrences} reference occurrence${scan.omitted_reference_occurrences === 1 ? "" : "s"} omitted` : ""}</p>` : ""}`;
     }
@@ -4149,10 +4160,10 @@
     function parametersMarkup(origin, endpoint) {
       const current = state.parametersKey === endpointParametersKey(origin.origin, endpoint);
       const result = current ? state.parameters : null;
-      const rows = (n) => `${n} row${n === 1 ? "" : "s"}`;
+      const rows = (n) => `${n} request${n === 1 ? "" : "s"}`;
       // A narrow inspector stacks each parameter: its name and where it was
       // sent, then its values, so long values never squeeze the name.
-      const notes = result ? [result.moreRows && `From the newest ${rows(result.rows)}; older rows not read`,
+      const notes = result ? [result.moreRows && `From the newest ${rows(result.rows)}; older requests not read`,
         result.unreadBodies && `${result.unreadBodies} bodies not read (size limit)`, result.omitted && `${result.omitted} more parameters`].filter(Boolean) : [];
       const body = !current && !state.loading ? '<p class="service-map-muted">Reopen this endpoint or reload the map to read current parameters.</p>'
         : !current || state.parametersLoading ? '<p class="service-map-muted">Reading parameters…</p>'
@@ -4169,7 +4180,12 @@
     // open. It leads the APIs tab: it is the first thing a test needs.
     function authMarkup(origin) {
       if (!origin.auth?.length) return "";
-      return `<section class="service-map-technologies service-map-auth-methods" aria-label="Authentication"><h4>Authentication</h4><ul class="service-map-references">${origin.auth.map((item) => `<li><strong>${escape(authName(item))}</strong>${item.name && item.kind !== "scheme" ? ` · <code>${escape(item.name)}</code>` : ""}${item.evidence.length ? `<div class="service-map-evidence-list"><button class="service-map-evidence-button" type="button" data-service-relation-origin="${escape(origin.origin)}" data-service-relation-evidence="${escape(item.evidence[0])}" data-service-focus="auth:${escape(JSON.stringify([item.kind, item.name || "", item.evidence[0]]))}"><span>${rowCount(item.row_count)}</span><span>View source ›</span></button></div>` : `<p class="service-map-muted">${rowCount(item.row_count)}</p>`}</li>`).join("")}</ul></section>`;
+      return `<section class="service-map-technologies service-map-auth-methods" aria-label="Authentication"><h4>Authentication</h4>${origin.auth.map((item) => {
+        const line = `<span><strong>${escape(authName(item))}</strong>${item.name && item.kind !== "scheme" ? ` · <code>${escape(item.name)}</code>` : ""}</span><span>${rowCount(item.row_count)}${item.evidence.length ? " ›" : ""}</span>`;
+        return item.evidence.length
+          ? `<button class="service-map-auth-method" type="button" title="View a request that carried it" data-service-relation-origin="${escape(origin.origin)}" data-service-relation-evidence="${escape(item.evidence[0])}" data-service-focus="auth:${escape(JSON.stringify([item.kind, item.name || "", item.evidence[0]]))}">${line}</button>`
+          : `<div class="service-map-auth-method">${line}</div>`;
+      }).join("")}</section>`;
     }
     function serverTechnologiesMarkup(origin) {
       const items = origin.server_technologies || [];
@@ -4218,7 +4234,7 @@
     }
     function frontTechnologiesMarkup(origin) {
       if (!origin.front_technologies?.length) return "";
-      return `<section class="service-map-technologies" aria-label="Front-end"><h4>Front-end</h4><ul class="service-map-references">${origin.front_technologies.map((item) => { const known = (origin.known_vulnerabilities || []).filter((entry) => entry.product_id === item.product_id && entry.version === item.version); return `<li><strong>${escape(item.name)}</strong>${item.version ? ` · ${escape(item.version)}` : ""}${advisoryBadges(known)}<p class="service-map-muted">${item.row_count} retained row${item.row_count === 1 ? "" : "s"} from ${escape(item.source_origin)}</p>${known.map((entry) => `<p class="service-map-muted">${escape(advisorySentence(entry))}</p>${advisoryListFor(entry)}`).join("")}<div class="service-map-evidence-list">${item.evidence.map((id, index) => `<button class="service-map-evidence-button" type="button" data-service-relation-origin="${escape(item.source_origin)}" data-service-relation-evidence="${escape(id)}" data-service-focus="library:${escape(JSON.stringify([item.product_id, item.version, id]))}"><span>${escape(item.name)}${item.version ? ` ${escape(item.version)}` : ""}</span><span>View source${item.evidence.length > 1 ? ` ${index + 1}` : ""} ›</span></button>`).join("")}</div></li>`; }).join("")}</ul></section>`;
+      return `<section class="service-map-technologies" aria-label="Front-end"><h4>Front-end</h4><ul class="service-map-references">${origin.front_technologies.map((item) => { const known = (origin.known_vulnerabilities || []).filter((entry) => entry.product_id === item.product_id && entry.version === item.version); return `<li><strong>${escape(item.name)}</strong>${item.version ? ` · ${escape(item.version)}` : ""}${advisoryBadges(known)}<p class="service-map-muted">${item.row_count} retained request${item.row_count === 1 ? "" : "s"} from ${escape(item.source_origin)}</p>${known.map((entry) => `<p class="service-map-muted">${escape(advisorySentence(entry))}</p>${advisoryListFor(entry)}`).join("")}<div class="service-map-evidence-list">${item.evidence.map((id, index) => `<button class="service-map-evidence-button" type="button" data-service-relation-origin="${escape(item.source_origin)}" data-service-relation-evidence="${escape(id)}" data-service-focus="library:${escape(JSON.stringify([item.product_id, item.version, id]))}"><span>${escape(item.name)}${item.version ? ` ${escape(item.version)}` : ""}</span><span>View source${item.evidence.length > 1 ? ` ${index + 1}` : ""} ›</span></button>`).join("")}</div></li>`; }).join("")}</ul></section>`;
     }
     function evidenceMarkup(origin) {
       const items = evidenceItems(origin), row = state.evidence, endpoint = state.endpointIndex === null ? null : origin.endpoints[state.endpointIndex];
@@ -4288,6 +4304,8 @@
       const inScope = site.members.filter((member) => member.in_scope).length;
       return `<header class="service-map-detail-header"><div><h3 title="${escape(site.site)}">*.${escape(site.site)}</h3><p>${site.members.length} loaded origin${site.members.length === 1 ? "" : "s"} in this site</p></div><span class="detail-chip ${inScope ? "ok" : "none"}">${inScope === site.members.length ? "In scope" : inScope ? "Partly in scope" : "Out of scope"}</span></header><div class="service-map-detail-body"><div class="service-map-overlay-actions"><button class="secondary-action" type="button" data-service-site-expand="${escape(site.site)}" data-service-focus="site:expand">Show origins separately</button><button class="secondary-action" type="button" data-service-hide="${escape(site.site)}" data-service-focus="site:hide">Hide site from map</button></div><h4>Origins</h4><div class="service-map-evidence-list">${site.members.map((member) => `<button class="service-map-evidence-button" type="button" data-service-origin="${escape(member.origin)}" data-service-focus="site-member:${escape(member.origin)}"><span>${escape(member.origin)}<br>${member.captured === false ? "Referenced only in this snapshot" : `${amount(member.endpoints.length, "API path")} · ${amount(count(member.request_count), "request")}`}</span><span>Inspect ›</span></button>`).join("")}</div></div>`;
     }
+    // With its scheme: http and https of one host are two origins here.
+    const originTitleMarkup = (origin) => `<div><h3 title="${escape(origin.origin)}">${escape(origin.origin)}</h3></div>`;
     // Hide or show an origin, and group its site again once shown separately.
     function originActionsMarkup(origin) {
       const display = siteDisplay();
@@ -4295,7 +4313,7 @@
       const hiddenAs = display.hidden.includes(origin.origin) ? origin.origin : site && display.hidden.includes(site) ? site : null;
       const regroup = site && display.groupSites && display.expandedSites.includes(site);
       const openApi = origin.captured && originRoles(origin).some((role) => role === "api" || role === "auth")
-        ? `<button class="secondary-action" type="button" data-service-api-docs="${escape(origin.origin)}" data-service-focus="origin:api-docs" title="This origin's API as OpenAPI 3.1, from its retained rows and without their values">API docs</button>` : "";
+        ? `<button class="secondary-action" type="button" data-service-api-docs="${escape(origin.origin)}" data-service-focus="origin:api-docs" title="This origin's API as OpenAPI 3.1, from its retained requests and without their values">OpenAPI</button>` : "";
       return `<div class="service-map-overlay-actions service-map-origin-actions">${openApi}${hiddenAs ? `<button class="secondary-action" type="button" data-service-unhide="${escape(hiddenAs)}" data-service-focus="origin:unhide">${hiddenAs === origin.origin ? "Show on map" : `Show *.${escape(site)} on map`}</button>` : `<button class="secondary-action" type="button" data-service-hide="${escape(origin.origin)}" data-service-focus="origin:hide">Hide from map</button>`}${regroup ? `<button class="secondary-action" type="button" data-service-site-collapse="${escape(site)}" data-service-focus="origin:regroup">Group *.${escape(site)} again</button>` : ""}</div>`;
     }
     function renderDetail() {
@@ -4309,13 +4327,13 @@
       // snapshot can establish that the selected site's members disappeared.
       if (state.snapshot) state.selectedSite = null;
       const origin = selectedOrigin();
-      if (!origin) { replaceDetail('<div class="service-map-empty"><h3>Select an origin</h3><p>Pick a card to inspect its APIs and packets.</p></div>'); return; }
+      if (!origin) { replaceDetail(state.snapshot?.origins.length ? '<div class="service-map-empty"><h3>Select an origin</h3></div>' : ""); return; }
       if (origin.peerInspectionOnly) {
-        replaceDetail(`<header class="service-map-detail-header"><div><h3 title="${escape(origin.origin)}">${escape(new URL(origin.origin).host)}</h3><p>${escape(origin.origin)}</p></div><span class="detail-chip ${origin.in_scope ? "ok" : "none"}">${origin.in_scope ? "In scope" : "Out of scope"}</span></header><div class="service-map-detail-body">${endpointSelectionNotice(origin)}${evidenceMarkup(origin)}</div>`);
+        replaceDetail(`<header class="service-map-detail-header">${originTitleMarkup(origin)}<span class="detail-chip ${origin.in_scope ? "ok" : "none"}">${origin.in_scope ? "In scope" : "Out of scope"}</span></header><div class="service-map-detail-body">${endpointSelectionNotice(origin)}${evidenceMarkup(origin)}</div>`);
         return;
       }
       if (!origin.captured) {
-        replaceDetail(`<header class="service-map-detail-header"><div><h3 title="${escape(new URL(origin.origin).host)}">${escape(new URL(origin.origin).host)}</h3><p title="${escape(origin.origin)}">${escape(origin.origin)}</p></div></header>${originActionsMarkup(origin)}<div class="service-map-detail-body">${endpointSelectionNotice(origin)}<h4>Referenced only in this snapshot</h4><p class="service-map-muted">No captured rows are shown here. Scope and projection bounds may omit captured history; no service role or request count is established.</p>${relationshipMarkup(origin)}<h4>Captured origins</h4><div class="service-map-evidence-list">${origin.references.map((ref) => `<button class="service-map-evidence-button" type="button" data-service-origin="${escape(ref.origin)}" data-service-focus="reference:${escape(ref.origin)}"><span>${escape(ref.label)} ${escape(ref.origin)}</span><span>Inspect source ›</span></button>`).join("")}</div>${origin.referencesOmitted ? `<p class="service-map-muted">${origin.referencesOmitted} more references omitted.</p>` : ""}</div>`);
+        replaceDetail(`<header class="service-map-detail-header">${originTitleMarkup(origin)}</header>${originActionsMarkup(origin)}<div class="service-map-detail-body">${endpointSelectionNotice(origin)}<h4>Referenced only in this snapshot</h4><p class="service-map-muted">No captured requests are shown here. Scope and projection bounds may omit captured history; no service role or request count is established.</p>${relationshipMarkup(origin)}<h4>Captured origins</h4><div class="service-map-evidence-list">${origin.references.map((ref) => `<button class="service-map-evidence-button" type="button" data-service-origin="${escape(ref.origin)}" data-service-focus="reference:${escape(ref.origin)}"><span>${escape(ref.label)} ${escape(ref.origin)}</span><span>Inspect source ›</span></button>`).join("")}</div>${origin.referencesOmitted ? `<p class="service-map-muted">${origin.referencesOmitted} more references omitted.</p>` : ""}</div>`);
         return;
       }
       const entries = loadedEndpointEntries([origin]);
@@ -4324,9 +4342,9 @@
       state.detailPage = Math.min(state.detailPage, pageCount - 1);
       const start = state.detailPage * API_PAGE_SIZE;
       if (!state.detailPageAnchor && units[start]) state.detailPageAnchor = endpointIdentity(units[start].members[0]);
-      replaceDetail(`<header class="service-map-detail-header"><div><h3 title="${escape(new URL(origin.origin).host)}">${escape(new URL(origin.origin).host)}</h3><p title="${escape(origin.origin)}">${escape(origin.origin)}</p></div><span class="detail-chip ${origin.in_scope ? "ok" : "none"}">${origin.in_scope ? "In scope" : "Out of scope"}</span></header>${originActionsMarkup(origin)}
+      replaceDetail(`<header class="service-map-detail-header">${originTitleMarkup(origin)}<span class="detail-chip ${origin.in_scope ? "ok" : "none"}">${origin.in_scope ? "In scope" : "Out of scope"}</span></header>${originActionsMarkup(origin)}
         <div class="service-map-detail-tabs" role="tablist" aria-label="Origin details"><button type="button" role="tab" id="serviceMapDetailApisTab" aria-controls="serviceMapDetailBody" aria-selected="${state.detailTab === "apis"}" tabindex="${state.detailTab === "apis" ? 0 : -1}" data-service-detail-tab="apis" data-service-focus="detail:apis">APIs</button><button type="button" role="tab" id="serviceMapDetailEvidenceTab" aria-controls="serviceMapDetailBody" aria-selected="${state.detailTab === "evidence"}" tabindex="${state.detailTab === "evidence" ? 0 : -1}" data-service-detail-tab="evidence" data-service-focus="detail:evidence">Details</button></div>
-        <div class="service-map-detail-body${state.detailTab === "apis" ? "" : " packet-details"}" id="serviceMapDetailBody" role="tabpanel" aria-labelledby="${state.detailTab === "apis" ? "serviceMapDetailApisTab" : "serviceMapDetailEvidenceTab"}">${endpointSelectionNotice(origin)}${state.detailTab === "evidence" ? evidenceMarkup(origin) : `${authMarkup(origin)}${state.endpointIndex === null ? "" : parametersMarkup(origin, origin.endpoints[state.endpointIndex])}${endpointFiltersMarkup("serviceMapDetail")}${endpointCoverageMarkup(units.length, origin.endpoints.length, start, 0, 0, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit)).join("") || '<p class="empty-copy">No loaded endpoints match these filters.</p>'}</div>${pageCount > 1 ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage - 1}" ${state.detailPage === 0 ? "disabled" : ""}>Previous</button><span>${state.detailPage + 1} / ${pageCount}</span><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage + 1}" ${state.detailPage + 1 >= pageCount ? "disabled" : ""}>Next</button></div>` : ""}${peerOriginMarkup(origin)}${technologyMarkup(origin.technology_observations, origin)}${serverTechnologiesMarkup(origin)}${frontTechnologiesMarkup(origin)}${unnamedMarkup(origin)}${relationshipMarkup(origin)}<div class="service-map-evidence-summary"><p>${amount(origin.request_count, "request")} · ${amount(origin.redirects.length, "redirect")}</p><button class="secondary-action" type="button" data-service-detail-tab="evidence" data-service-focus="view:evidence">${state.endpointSelection ? "View endpoint details" : "View details"}</button></div>`}</div>`);
+        <div class="service-map-detail-body${state.detailTab === "apis" ? "" : " packet-details"}" id="serviceMapDetailBody" role="tabpanel" aria-labelledby="${state.detailTab === "apis" ? "serviceMapDetailApisTab" : "serviceMapDetailEvidenceTab"}">${endpointSelectionNotice(origin)}${state.detailTab === "evidence" ? evidenceMarkup(origin) : `${authMarkup(origin)}${state.endpointIndex === null ? "" : parametersMarkup(origin, origin.endpoints[state.endpointIndex])}${endpointFiltersMarkup("serviceMapDetail")}${endpointCoverageMarkup(units.length, origin.endpoints.length, start, 0, 0, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit)).join("") || '<p class="empty-copy">No loaded endpoints match these filters.</p>'}</div>${pageCount > 1 ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage - 1}" ${state.detailPage === 0 ? "disabled" : ""}>Previous</button><span>${state.detailPage + 1} / ${pageCount}</span><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage + 1}" ${state.detailPage + 1 >= pageCount ? "disabled" : ""}>Next</button></div>` : ""}${peerOriginMarkup(origin)}${technologyMarkup(origin.technology_observations, origin)}${serverTechnologiesMarkup(origin)}${frontTechnologiesMarkup(origin)}${unnamedMarkup(origin)}${relationshipMarkup(origin)}<div class="service-map-evidence-summary"><p>${amount(origin.request_count, "request")} · ${amount(origin.redirects.length, "redirect")}</p></div>`}</div>`);
     }
     function renderCatalog() {
       const loaded = loadedEndpointEntries((state.snapshot?.origins || []).filter((origin) => !state.scopeOnly || origin.in_scope), false);
@@ -4341,7 +4359,11 @@
       if (state.snapshot) state.page = Math.min(state.page, pages - 1);
       const start = state.page * API_PAGE_SIZE;
       if (!state.pageAnchor && units[start]) state.pageAnchor = endpointIdentity(units[start].members[0]);
-      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog")}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit, true)).join("") || `<p class="empty-copy">${state.loading && !state.snapshot ? "Loading API paths…" : "No loaded endpoints match current filters."}</p>`}</div>${pages > 1 || state.page ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-page="${state.page - 1}" ${!state.snapshot || state.page === 0 ? "disabled" : ""}>Previous</button><span>${units.length ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, units.length)} / ${units.length}</span><button class="secondary-action" type="button" data-service-page="${state.page + 1}" ${state.page + 1 >= pages ? "disabled" : ""}>Next</button></div>` : ""}`);
+      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog")}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit, at, shown) => {
+        // An origin once, above its rows, and again at the top of a page.
+        const { origin } = unit.members[0].origin;
+        return `${origin === shown[at - 1]?.members[0].origin.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(origin)}">${escape(origin)}</h4>`}${endpointUnitMarkup(unit)}`;
+      }).join("") || `<p class="empty-copy">${state.loading && !state.snapshot ? "Loading API paths…" : "No loaded endpoints match current filters."}</p>`}</div>${pages > 1 || state.page ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-page="${state.page - 1}" ${!state.snapshot || state.page === 0 ? "disabled" : ""}>Previous</button><span>${units.length ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, units.length)} / ${units.length}</span><button class="secondary-action" type="button" data-service-page="${state.page + 1}" ${state.page + 1 >= pages ? "disabled" : ""}>Next</button></div>` : ""}`);
     }
     function render() {
       if (destroyed) return;
@@ -4608,7 +4630,8 @@
       }
       renderGraph();
     });
-    listen(els.refresh, "click", () => {
+    const reload = () => {
+      if (els.more) els.more.open = false;
       // Polling keeps cards where they are; an explicit Reload may move them so
       // relationships captured since the map opened come within the card cap.
       if (state.snapshot) {
@@ -4616,7 +4639,9 @@
         state.layoutSlots = new Map();
       }
       return refresh({ force: true, retry: true });
-    });
+    };
+    listen(els.refresh, "click", reload);
+    if (els.moreReload) listen(els.moreReload, "click", reload);
     listen(els.allOrigins, "click", () => setMapMode(false));
     listen(els.directRelations, "click", () => setMapMode(!state.anchorOrigin));
     listen(els.flow, "click", () => setFlowMode(state.selectedOrigin));
@@ -4656,7 +4681,7 @@
       filterChanged() {
         cancelFlow();
         state.refreshPaused = false;
-        clearOverlay("Temporary body references cleared because the Service Map filter changed.");
+        clearOverlay("Temporary body references cleared because the filter changed.");
         state.requestId += 1;
         abort?.abort();
         state.loading = false;

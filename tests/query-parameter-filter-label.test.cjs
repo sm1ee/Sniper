@@ -22,7 +22,7 @@ test('Map toolbar summary names query parameters without changing the saved flag
     sanitizeHttpFilterSettings: value => ({ hiddenExtensions: '', mime: {}, status: {}, ...value }),
   });
   assert.equal(context.serviceMapFilterSummary().text, 'query string only');
-  assert.equal(context.serviceMapFilterSummary().detail, 'Service Map filter: query string only');
+  assert.equal(context.serviceMapFilterSummary().detail, 'Service map filter: query string only');
   assert.equal(state.serviceMapFilterSettings.onlyParameterized, true);
 });
 

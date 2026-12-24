@@ -1134,7 +1134,7 @@ impl Tools {
         let runtime: RuntimeSettingsSnapshot = self
             .get(&session_query_path("/api/runtime", Some(self.session)))
             .await?;
-        self.step("Read the Service Map", None, None).await;
+        self.step("Read the service map", None, None).await;
         Ok(map_text(&map, &runtime, read.origin.is_some()))
     }
 
