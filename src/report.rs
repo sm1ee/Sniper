@@ -91,6 +91,11 @@ async fn markdown(
         finding.severity,
         code(&cut_line(&path, 0)),
     );
+    if !finding.also_at.is_empty() {
+        let also = hide(finding.also_at.join("\n"), 0).await;
+        let also: Vec<_> = also.lines().map(|at| code(&cut_line(at, 0))).collect();
+        head += &format!("\nAlso at: {}\n", also.join(", "));
+    }
     let [summary, impact, fix] = parts(&hide(finding.detail.clone(), 0).await);
     head += &section("Summary", &summary);
 
@@ -398,6 +403,7 @@ mod tests {
             path: record.path.clone(),
             location: None,
             check: None,
+            also_at: Vec::new(),
             hidden: false,
         };
         finding(&mut found);
@@ -440,6 +446,10 @@ mod tests {
         let response = message(&[("content-type", "text/html")], page.join("\n").as_bytes());
         let id = found(&session, (request, Some(response)), |finding| {
             finding.title = "An order of <b>another</b> user\ncomes back".into();
+            finding.also_at = vec![
+                "m.example.com".into(),
+                format!("api.example.com/a?token={TOKEN}"),
+            ];
             finding.detail = "Any id is served, in <pre> and `<b>`.
 ```
 <b>
@@ -480,6 +490,8 @@ Check the owner."
             "# An order of \\<b>another\\</b> user comes back
 
 Severity: High · Host: shop.example.com · Path: `/orders/1042?access_token=[hidden]`
+
+Also at: `m.example.com`, `api.example.com/a?token=[hidden]`
 
 ## Summary
 
