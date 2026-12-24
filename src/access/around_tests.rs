@@ -373,6 +373,26 @@ async fn what_is_no_way_around() {
     }
 }
 
+// Sniper's own row of a request that got no answer says 502, and each of the 23
+// went out.
+#[tokio::test]
+async fn it_ends_where_the_server_hangs_up() {
+    let (app, seen) = serve(|path, _, _| match path {
+        PATH => forbidden(),
+        // Its connection ends with it.
+        _ => panic!("the server hangs up"),
+    })
+    .await;
+    let id = refused(&app, PATH, 403, &[("cookie", BOB)]).await;
+    let answer = run(&app, id, false).await.unwrap();
+    let says = "Stopped after 3 of 23 ways: the server gives no answer any more. 3 unclear.";
+    assert_eq!(answer["says"], says, "{answer}");
+    assert_eq!(
+        (&answer["sent"], seen.lock().unwrap().len()),
+        (&json!(4), 4)
+    );
+}
+
 #[tokio::test]
 async fn only_a_refused_get_in_scope_goes_out() {
     let (app, seen) = serve(|path, _, _| app_at(path)).await;

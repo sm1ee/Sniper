@@ -620,7 +620,8 @@ impl Run {
         for Pair { way, asks, nowhere } in pairs {
             match self.ask(&asks, &nowhere, &refusal, &gave).await {
                 Ok(((came, why, same_as), answer)) => {
-                    let is_silent = answer.status.is_none();
+                    // Its row has a status all the same: the 502 of Sniper.
+                    let is_silent = answer.why.is_some();
                     silent = if is_silent { silent + 1 } else { 0 };
                     answers.push(Tried {
                         way,
