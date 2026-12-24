@@ -533,6 +533,30 @@ async fn nothing_goes_out_before_it_is_asked_for() {
     assert!(app.sent().await.is_empty() && app.session.access.list().is_empty());
 }
 
+// A check of a host leaves out what Sniper guessed. Whoever points at one of
+// them asks for it.
+#[tokio::test]
+async fn a_guess_that_is_chosen_by_itself_goes_out() {
+    let app = App::new().await;
+    let seen = app.walk("/orders/1001", &[("cookie", ADA)]).await;
+    let mut guess = app.session.store.get(seen).await.unwrap();
+    (guess.id, guess.path, guess.status) = (Uuid::new_v4(), "/admin/users".into(), Some(403));
+    guess.notes = vec![crate::model::ACCESS_NOTE.to_string()];
+    let id = guess.id;
+    app.session.store.insert(guess).await;
+    let guessed = BTreeMap::from([(LeftOut::Guess, 1)]);
+    for (requests, path, left_out) in [
+        (vec![seen, id], "/orders/1001", guessed),
+        (vec![id], "/admin/users", BTreeMap::new()),
+    ] {
+        let asked = json!({ "requests": requests, "signed_out": true });
+        let check = app.check(asked).await;
+        assert_eq!(check.summary.left_out, left_out);
+        let paths: Vec<_> = check.rows.iter().map(|row| &*row.path).collect();
+        assert_eq!(paths, [path]);
+    }
+}
+
 #[tokio::test]
 async fn nothing_goes_out_where_nobody_else_is_asked() {
     let app = App::new().await;

@@ -44,7 +44,8 @@ pub enum LeftOut {
     /// The URL has a key, or a code that works once.
     KeyInUrl,
     OutOfScope,
-    /// The Fuzzer, a scan or a check made it up, and it got nothing.
+    /// The Fuzzer, a scan or a check made it up, it got nothing, and it was not
+    /// chosen by itself.
     Guess,
     /// None of the chosen accounts can be asked there but its own.
     NoOtherAccount,
@@ -115,7 +116,10 @@ impl Plan {
         let ids: Vec<_> = ids.into_iter().map(|id| Some(*id)).collect();
         let (include, exclude) = session.runtime.scope_lists().await;
         let in_scope = |host: &str| is_host_in_scope(host, &include, &exclude);
-        let read = |record: &TransactionRecord| Some(Candidate::of(record, &in_scope));
+        // Somebody pointed at the only one there is. Nothing else tells that from
+        // the rows of a host.
+        let is_chosen = ids.len() == 1;
+        let read = |record: &TransactionRecord| Some(Candidate::of(record, &in_scope, is_chosen));
         let read = session.store.read_without_bodies(&ids, read).await;
         let mut plan = Self {
             chosen: ids.len(),
@@ -260,7 +264,11 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn of(record: &TransactionRecord, in_scope: impl Fn(&str) -> bool) -> Result<Self, LeftOut> {
+    fn of(
+        record: &TransactionRecord,
+        in_scope: impl Fn(&str) -> bool,
+        is_chosen: bool,
+    ) -> Result<Self, LeftOut> {
         let upgrades = |status: Option<u16>| status == Some(101);
         let scheme = record.scheme.to_ascii_lowercase();
         if !matches!(record.kind, TrafficKind::Http)
@@ -326,7 +334,7 @@ impl Candidate {
         names.dedup();
         let group = path_group(path).unwrap_or_else(|| path.to_string());
         let good = matches!(record.status, Some(200..=299 | 304));
-        if record.is_a_guess() && !good {
+        if record.is_a_guess() && !good && !is_chosen {
             return Err(LeftOut::Guess);
         }
         Ok(Self {
@@ -437,7 +445,7 @@ mod tests {
     }
 
     fn why(record: &TransactionRecord) -> Option<LeftOut> {
-        Candidate::of(record, |host| host != "other.example.com").err()
+        Candidate::of(record, |host| host != "other.example.com", false).err()
     }
 
     #[test]
@@ -546,7 +554,7 @@ mod tests {
     #[test]
     fn one_request_stands_for_an_endpoint() {
         let of = |path: &str| {
-            Candidate::of(&row("GET", path, &[SESSION], &[]), |_| true)
+            Candidate::of(&row("GET", path, &[SESSION], &[]), |_| true, false)
                 .ok()
                 .unwrap()
         };
@@ -590,7 +598,7 @@ mod tests {
         }
         let best = rows
             .iter()
-            .filter_map(|row| Candidate::of(row, |_| true).ok());
+            .filter_map(|row| Candidate::of(row, |_| true, false).ok());
         let best = best.max_by_key(|it| it.rank).unwrap();
         assert_eq!(best.endpoint.number, 2);
     }
@@ -680,7 +688,7 @@ mod tests {
     fn an_operation_is_one_endpoint_whatever_its_variables() {
         let of = |query: &str, id: u32| {
             let asks = serde_json::json!({ "query": query, "variables": { "id": id } });
-            let candidate = Candidate::of(&graphql(asks), |_| true).ok().unwrap();
+            let candidate = Candidate::of(&graphql(asks), |_| true, false).ok().unwrap();
             (candidate.key, candidate.endpoint.operation)
         };
         let order = "query GetOrder($id: ID!) { order(id: $id) { id } }";
