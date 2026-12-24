@@ -193,7 +193,7 @@ several files under the session's storage directory:
 | `transactions.ndjson` | Captured transactions, one JSON object per line. After a blank line come those that later saves added; the last line with an ID and a number counts |
 | `transactions.meta.ndjson` | The same records without bodies — the load path. `transactions.meta.next.ndjson` is that of a file about to be put in place; a load takes the one that fits |
 | `transactions.journal`, `websockets.journal` | Append-only, compacted on size |
-| `agent.json` | What was said in the Agent panel (`src/agent/kept.rs`) |
+| `agent.json` | What was said in the Agent panel (`src/agent/kept.rs`). A line of a new kind makes the whole file unreadable for an older version, so a new line is a `Step` with one more field. One that cannot be read is kept as `agent.unread.json` |
 | `agent-pictures/` | The pictures the person put beside a message, a file for each (`src/agent/pictures.rs`). `agent.json` names them, and one it no longer names is deleted with its next save |
 | `agent-files/` | The files of the conversation, in the same way (`src/agent/files.rs`) |
 | `sign-ins.json` | The sign-ins saved from the session, values included (`src/sign_ins.rs`) |

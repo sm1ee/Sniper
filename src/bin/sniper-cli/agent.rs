@@ -356,8 +356,7 @@ async fn follow(
     // One that stays is a word to the person, such as that it was stopped.
     let is_step = |item: &&Value| item["kind"] == "step" && item["stays"].is_null();
     let steps = items.clone().filter(is_step).count();
-    let made = items.filter(|item| item["kind"] == "file");
-    let files: Vec<_> = made.map(|item| item["file"].clone()).collect();
+    let files: Vec<_> = items.filter_map(|item| item.get("file").cloned()).collect();
     let hint = {
         // By its name, also where it was read as the last one.
         let after = turn["after"].as_str();

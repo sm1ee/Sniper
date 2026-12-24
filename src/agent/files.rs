@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{pictures, Agents, What, RUN_ENDED};
+use super::{pictures, Agents, Step, What, RUN_ENDED};
 
 /// Beside `agent.json`, whose lines name the files in it.
 pub(super) const FOLDER: &str = "agent-files";
@@ -48,12 +48,22 @@ impl File {
         } = self;
         format!("“{name}” ({lines} lines, {size} bytes)")
     }
+
+    /// The line of one that the agent made.
+    pub(super) fn made(self) -> What {
+        What::Step(Step {
+            text: format!("Made {}", self.name),
+            stays: true,
+            file: Some(self),
+            ..Step::default()
+        })
+    }
 }
 
 /// The files that a line of the conversation names.
 pub(super) fn of(line: &What) -> &[File] {
     match line {
-        What::File { file } => std::slice::from_ref(file),
+        What::Step(step) => step.file.as_slice(),
         What::You { files, .. } => files,
         _ => &[],
     }
@@ -138,7 +148,8 @@ impl Agents {
         // Held until the conversation names it, as for the pictures of a message.
         let _saving = self.saving.lock().await;
         let is_full = self.sessions().get(&session).is_some_and(|it| {
-            let made = |item: &&super::Item| matches!(item.what, What::File { .. });
+            let made =
+                |item: &&super::Item| matches!(&item.what, What::Step(it) if it.file.is_some());
             it.items.iter().filter(made).count() >= MOST
         });
         if is_full {
@@ -151,7 +162,7 @@ impl Agents {
         pictures::keep(folder, files)
             .await
             .map_err(|error| format!("The file was not kept: {error}"))?;
-        let line = What::File { file: file.clone() };
+        let line = file.clone().made();
         self.change_run(token, |conversation, revision| {
             conversation.push(line, revision)
         })

@@ -1717,10 +1717,11 @@ test("the images of a message are small in the conversation and large with a cli
 });
 
 const file = (name, more = {}) => ({ id: "f-" + name, name, size: 12, lines: 2, ...more });
+const made = (id, name) => ({ id, kind: "step", text: "Made " + name, stays: true, file: file(name) });
 // What a click on a file shows of it, where the file has `text`.
 async function shownOf(name, text) {
   const f = fixture();
-  f.say([{ id: 1, kind: "file", file: file(name) }]);
+  f.say([made(1, name)]);
   f.app.request = async (url) => { f.calls.push(url); return { ok: true, text: async () => text }; };
   f.press(name + "12 B");
   await settle();
@@ -1733,7 +1734,7 @@ async function shownOf(name, text) {
 
 test("a file of the agent is a line of its own, which opens it and saves it", async () => {
   const f = fixture();
-  f.say([you(1), step(2), step(3), { id: 4, kind: "file", file: file("report.md") }, step(5), step(6), answer(7, 9)], { working: false });
+  f.say([you(1), step(2), step(3), made(4, "report.md"), step(5), step(6), answer(7, 9)], { working: false });
   // It is never one of the steps that fold.
   assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "report.md12 BSave", "2 stepsStep 5Step 6", "Answer 7Worked for 9s"]);
   const [save] = f.get("agentLog").all((node) => node.tag === "a");

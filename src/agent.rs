@@ -283,6 +283,8 @@ pub enum What {
         #[serde(skip_serializing_if = "Option::is_none")]
         took: Option<u64>,
     },
+    // The line of a file had this name before it was in a release.
+    #[serde(alias = "file")]
     Step(Step),
     /// A request that waits for the person, or did.
     Ask {
@@ -307,14 +309,8 @@ pub enum What {
         again: Option<String>,
         state: AskState,
     },
-    /// A file that the agent made.
-    File {
-        file: File,
-    },
     /// Why a run ended, in the agent's words.
-    Error {
-        text: String,
-    },
+    Error { text: String },
 }
 
 /// What the agent did, and where a click on it leads.
@@ -338,6 +334,10 @@ pub struct Step {
     /// view when it folds a turn.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub stays: bool,
+    /// A file that the agent made. It has no kind of its own: an older version
+    /// reads no conversation with one that it does not know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<File>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

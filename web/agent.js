@@ -650,7 +650,7 @@
     function draw(entry) {
       const { item, node } = entry;
       if (["ask", "allow"].includes(item.kind)) return drawCard(entry);
-      node.className = "agent-" + item.kind;
+      node.className = "agent-" + (item.file ? "file" : item.kind);
       // Its line can be cut.
       if (item.kind === "step") node.title = item.text;
       if (item.kind === "agent") {
@@ -659,10 +659,10 @@
           : [make("div", "agent-done", [copyButton(() => item.text), make("span", "", "Worked for " + duration(item.took))])];
         entry.kept ||= { images: new Map(), blocks: [] };
         place(node, [...prose(item.text, make, answers(entry.kept)), ...done]);
+      } else if (item.file) {
+        node.replaceChildren(...fileParts(item.file));
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
-      } else if (item.kind === "file") {
-        node.replaceChildren(...fileParts(item.file));
       } else {
         node.replaceChildren(...written(item));
       }

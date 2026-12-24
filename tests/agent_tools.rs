@@ -620,9 +620,9 @@ async fn a_file_of_the_agent_stands_in_the_conversation_and_is_saved_as_it_wrote
     assert_eq!(
         shown,
         [
-            json!(["file", "csrf 데모.html", 75, 1]),
-            json!(["file", "report.md", 7, 1]),
-            json!(["file", "report.md", 11, 3]),
+            json!(["step", "csrf 데모.html", 75, 1]),
+            json!(["step", "report.md", 7, 1]),
+            json!(["step", "report.md", 11, 3]),
         ]
     );
 

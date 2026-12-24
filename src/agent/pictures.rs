@@ -109,6 +109,10 @@ pub(super) struct Picture {
 /// Removes the pictures and the files that none of the conversations of a
 /// session names.
 pub(super) fn sweep<'a>(session: &Path, kept: impl Iterator<Item = &'a Said>) {
+    // What that conversation names is not known.
+    if session.join(super::kept::UNREAD).exists() {
+        return;
+    }
     let mut named = HashSet::new();
     for line in kept.flat_map(|said| &said.items) {
         if let What::You { pictures, .. } = line {

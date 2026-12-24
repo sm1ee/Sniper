@@ -2082,7 +2082,6 @@ impl Conversation {
                 }
                 What::Agent { text, .. } => format!("You: {text}"),
                 What::Step(step) => format!("({})", step.text),
-                What::File { file } => format!("(You made the file {}.)", file.name),
                 What::Ask {
                     state, method, url, ..
                 } if *state != AskState::Sent => {
@@ -3258,12 +3257,11 @@ mod tests {
         // After a restart, and in the conversation before this one.
         it.start_again().await;
         it.agents.open(it.session).await;
-        assert_eq!(
-            it.now().1,
-            [What::File {
-                file: first.clone()
-            }]
-        );
+        // As 0.5.0 reads it too: it knows a step, and leaves out the file.
+        let line = json!({
+            "kind": "step", "text": "Made report.md", "stays": true, "file": first,
+        });
+        assert_eq!(json!(it.now().1), json!([line]));
         let read = it.agents.file(it.session, "report.md").await;
         assert_eq!(read, Some((first.clone(), b"# One".to_vec())));
         it.agents.new_conversation(it.session);
@@ -3288,7 +3286,46 @@ mod tests {
         it.write(Kind::Codex, "Go on");
         it.answer().await;
         let told = given(&it.log()).remove(0).0;
-        assert!(told.contains("(You made the file page.html.)"), "{told}");
+        assert!(told.contains("(Made page.html)"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn a_conversation_that_cannot_be_read_is_not_written_over() {
+        let it = Fixture::new();
+        let folder = it.dir.join(it.session.to_string());
+        let id = Uuid::new_v4();
+        let picture = folder.join("agent-pictures").join(id.to_string());
+        std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        std::fs::write(&picture, "a picture").unwrap();
+        let file = json!({ "id": id, "name": "report.md", "size": 1, "lines": 1 });
+        let kept = |line: Value| {
+            let items = json!([{ "kind": "you", "text": "Look", "pictures": [id] }, line]);
+            let kept = json!({ "conversation": Uuid::new_v4(), "items": items });
+            std::fs::write(folder.join("agent.json"), kept.to_string()).unwrap();
+            kept.to_string()
+        };
+
+        // Of a later version, whose lines this one does not know.
+        let text = kept(json!({ "kind": "hologram" }));
+        it.agents.open(it.session).await;
+        assert!(it.agents.changes_since(it.session, 0).is_none());
+        it.write(Kind::Codex, "Hello");
+        it.answer().await;
+        it.agents.save().await;
+        let aside = std::fs::read_to_string(folder.join("agent.unread.json"));
+        assert_eq!(aside.unwrap(), text);
+        assert!(picture.exists(), "it names this one");
+        let now = std::fs::read_to_string(folder.join("agent.json")).unwrap();
+        assert!(now.contains("Hello"), "{now}");
+
+        // The line of a file was another one for some days.
+        kept(json!({ "kind": "file", "file": file }));
+        let again = Fixture::agents(&it.dir, IDLE);
+        again.open(it.session).await;
+        let (_, now) = again.changes_since(it.session, 0).unwrap();
+        let line = json!(now.items[1].what);
+        let made = json!({ "kind": "step", "text": "Made report.md", "stays": true, "file": file });
+        assert_eq!(line, made);
     }
 
     #[tokio::test]
