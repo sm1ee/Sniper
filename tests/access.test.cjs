@@ -63,6 +63,10 @@ const ROWS = [
   row(3, "/me", { accounts: { bob: answer("different", 203) }, signed_out: answer("refused", 204, 401) }),
 ];
 
+// One that is on screen looks for new checks all the time.
+const controllers = [];
+test.afterEach(() => controllers.splice(0).forEach((controller) => controller.setVisible(false)));
+
 function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
   const nodes = new Map(), sent = [], drawn = [], menus = [], painted = [];
   const get = (id) => nodes.get(id) || nodes.set(id, Object.assign(new Node(), { id })).get(id);
@@ -104,6 +108,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
     paint: (changes) => painted.push(changes.of),
   };
   const controller = createController(app);
+  controllers.push(controller);
   const table = () => get("accessRows").children.map((line) => line.children.map((cell) => cell.textContent));
   return { app, controller, document, drawn, get, menus, painted, sent, table };
 }
@@ -248,6 +253,48 @@ test("the reason that is met most often is told", () => {
   assert.equal(nothingLine({ rows: [{ not_judged: "Nothing is sent." }], ended: [] }), "Nothing stands out. 1 of 1 endpoint was not judged: Nothing is sent.");
   assert.equal(nothingLine({ rows, running: true }), "Checking…");
   assert.equal(nothingLine({ rows: [], ended: [] }), "");
+});
+
+test("a check that sniper-cli or the agent starts comes on screen, and one a person chose stays", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const turn = async () => { for (let at = 0; at < 20; at++) await null; };
+  const checks = [], f = fixture({ checks });
+  const start = (id) => checks.push({ ...summary({ id, running: true, stand_out: 0 }), rows: [] });
+  const stop = () => f.get("accessStop").classList.contains("hidden");
+  const chosen = () => f.get("accessChecks").children.find((option) => option.selected)?.value;
+  f.controller.setVisible(true);
+  await turn();
+  assert.equal(f.get("accessEmpty").textContent, "No checks yet. Start one from a request in HTTP history.");
+  start("c1");
+  t.mock.timers.tick(10_000);
+  await turn();
+  assert.equal(stop(), false);
+  Object.assign(checks[0], { running: false, rows: ROWS, stand_out: 1 });
+  t.mock.timers.tick(1_000);
+  await turn();
+  assert.equal(f.table().length, 1);
+  // Nothing is new: what is under the pointer is not drawn again.
+  const [line] = f.get("accessRows").children;
+  t.mock.timers.tick(10_000);
+  await turn();
+  assert.equal(f.get("accessRows").children[0], line);
+
+  start("c2");
+  t.mock.timers.tick(10_000);
+  await turn();
+  assert.equal(chosen(), "c2");
+  f.get("accessChecks").value = "c1";
+  f.get("accessChecks").send("change");
+  await turn();
+  t.mock.timers.tick(10_000);
+  await turn();
+  assert.equal(chosen(), "c1");
+  // The agent has begun one, and says so.
+  start("c3");
+  f.controller.refresh();
+  await turn();
+  assert.equal(chosen(), "c3");
+  f.controller.setVisible(false);
 });
 
 test("an event of a check and a step of the agent lead to that check", async () => {

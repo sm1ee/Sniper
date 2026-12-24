@@ -4,6 +4,8 @@
 (function (root) {
   "use strict";
   const POLL_MS = 1_000;
+  // sniper-cli or the agent can start one at any time.
+  const IDLE_MS = 10_000;
   const VERDICTS = { same: "Same", different: "Different", refused: "Refused", unclear: "Unclear" };
   // As LeftOut::words says them.
   const LEFT_OUT = {
@@ -87,7 +89,7 @@
     const els = Object.fromEntries(["Checks", "ChecksBox", "Counts", "Detail", "DetailCount", "Empty", "Form", "Head", "LeftOut", "Meta", "Modal",
       "OtherTitle", "OwnerTitle", "Panes", "Rows", "Start", "Stop", "Views", "Which", "Whom"].map((part) => [part, at(`access${part}`)]));
     let session = null, visible = false, timer = 0, loads = 0;
-    let checks = null, open = null, all = null, sort = { key: "", direction: "asc" }, columns = [];
+    let checks = null, seen = "", open = null, all = null, sort = { key: "", direction: "asc" }, columns = [];
     let selected = null, shown = "";
     // What the dialog was opened for, and what the server counted.
     let asked = null;
@@ -352,30 +354,37 @@
 
     // --- Reading ---
 
-    // The check with this id, or the newest one.
-    async function load(id = open?.id) {
+    // The check with this id. With none, the one that is open, or one that has
+    // begun since the last look.
+    async function load(asked) {
       clearTimeout(timer);
       const mine = ++loads, its = session;
       try {
         const query = `session_id=${encodeURIComponent(its)}`;
         const list = (await call(`/api/access/checks?${query}`)).checks;
-        const wanted = list.find((check) => check.id === id) || list[0];
+        // Nothing is new, so nothing is drawn anew under the pointer.
+        const now = JSON.stringify(list);
+        const same = now === seen && !open?.running && (!asked || asked === open?.id);
+        const begun = !asked && list[0]?.running && checks && !checks.some((check) => check.id === list[0].id);
+        const id = begun ? list[0].id : asked || open?.id;
+        const wanted = !same && (list.find((check) => check.id === id) || list[0]);
         const next = wanted && await call(`/api/access/checks/${wanted.id}?${query}`);
         if (mine !== loads || its !== session) return;
-        if (next?.id !== open?.id) {
+        if (!same && next?.id !== open?.id) {
           selected = null;
           // With nobody else asked nothing can stand out.
           all = next ? !next.accounts.length : null;
           sort = { key: "", direction: "asc" };
         }
-        checks = list;
-        open = next || null;
-        draw();
-        compare();
+        if (!same) {
+          [checks, seen, open] = [list, now, next || null];
+          draw();
+          compare();
+        }
       } catch (error) {
-        if (mine === loads) els.Meta.textContent = error.message;
+        if (mine === loads) [els.Meta.textContent, seen] = [error.message, ""];
       }
-      if (mine === loads && open?.running && visible) timer = setTimeout(load, POLL_MS);
+      if (mine === loads && visible) timer = setTimeout(load, open?.running ? POLL_MS : IDLE_MS);
     }
 
     async function openCheck(id) {
@@ -436,7 +445,7 @@
       if (asked) close();
       ++loads;
       clearTimeout(timer);
-      [checks, open, selected] = [null, null, null];
+      [checks, seen, open, selected] = [null, "", null, null];
       draw();
       compare();
       if (visible) load();
