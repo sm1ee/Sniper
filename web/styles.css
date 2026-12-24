@@ -2912,6 +2912,11 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   padding: 4px 18px 14px;
 }
 
+/* Four numbers stand in one row or two by two, not three and one. */
+@container workspace (max-width: 775px) {
+  .dashboard-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 .dashboard-tile {
   min-width: 0;
 }
@@ -4226,6 +4231,11 @@ input.switch-input:focus-visible {
    first row would be. */
 .empty-row td {
   color: var(--text-dim);
+}
+
+.empty-row [data-scan-on] {
+  min-height: var(--control-h);
+  margin-left: 8px;
 }
 
 .empty-row:has(.empty-row-action) td {
@@ -5849,13 +5859,15 @@ body.pane-resizing-y {
   margin-top: 14px;
 }
 
-/* Why the switch is off, on its own line: nothing moves when it goes. */
+/* Why the switch is off: beside its name, or under it where there is no room. */
 .target-scope-field > .capture-settings-label {
-  display: block;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
 }
 
 .target-scope-field > .capture-settings-label small {
-  margin-left: 8px;
   color: var(--text-dim);
   font-size: var(--font-xs);
 }
@@ -5892,11 +5904,8 @@ body.pane-resizing-y {
   align-self: start;
 }
 
-.target-host-card {
-  display: grid;
-  overflow: visible;
-}
-
+/* Not a grid: WebKit keeps the height of its row when the pane gets narrower,
+   and the lines of one host then lie over the next. */
 .target-host-card {
   border-bottom: 1px solid var(--line);
 }
