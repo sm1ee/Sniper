@@ -89,6 +89,12 @@ test('chunks typed in the editor end in CRLF, and those that came in keep their 
   // In disguise, or with more behind them, they are chunks all the same.
   assert.equal(parseBody('Transfer-Encoding: xchunked', '5;a=b\nhello\n0\n\n'), '5;a=b\r\nhello\r\n0\r\n\r\n');
   assert.equal(parseBody('Transfer-Encoding: chunked', '0\n\nGET /x HTTP/1.1\n\n'), '0\r\n\r\nGET /x HTTP/1.1\r\n\r\n');
+  // A position of the Fuzzer or a variable of Sequence can be the size.
+  for (const size of ['§5§', '§§', '§0x5§', '$payload$', '{{size}}', '§5§;a=b']) {
+    assert.equal(parseBody('Transfer-Encoding: chunked', `${size}\nhello\n0\n\n`), `${size}\r\nhello\r\n0\r\n\r\n`, size);
+  }
+  assert.equal(parseBody('Transfer-Encoding: chunked', '§5\nhello\n0§\n\n'), '§5\r\nhello\r\n0§\r\n\r\n');
+  assert.equal(parseBody('Transfer-Encoding: chunked', '{"a": "§1§"}\nb'), '{"a": "§1§"}\nb');
   // What is none keeps its breaks, whatever the header says.
   for (const value of ['xchunked', 'identity', 'chunked']) {
     assert.equal(parseBody(`Transfer-Encoding: ${value}`, '{"a":1}\n{"b":2}\n'), '{"a":1}\n{"b":2}\n', value);

@@ -32658,9 +32658,11 @@ function namesARequestHost(host) {
   try { return Boolean(new URL(`http://${host}`).host); } catch (_error) { return false; }
 }
 
-// Whether a body is chunks as they are on the wire: a size line comes first.
+// Whether a body is chunks as they are on the wire: a size line comes first. A
+// position of the Fuzzer or a variable of Sequence in it stands for a digit.
 function beginsWithAChunk(body) {
-  return /^[0-9a-f]+[ \t]*(?:;[^\n]*)?\r?\n/i.test(body);
+  const size = (/^[^\n]*\n/.exec(body)?.[0] || "").replace(/§[^§\n]*§|\$payload\$|\{\{[^}\n]*\}\}/g, "0");
+  return /^[0-9a-f§]+[ \t]*(?:;[^\n]*)?\r?\n$/i.test(size);
 }
 
 // Update only Content-Length value(s) in the raw head slice so duplicate
