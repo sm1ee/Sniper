@@ -1692,7 +1692,7 @@
       const [from, to, back] = redirect ? [x, FLOW.clientX, 1] : [FLOW.clientX, x, -1];
       const head = `M${to + back * 9},${y - 5} L${to},${y} L${to + back * 9},${y + 5} Z`;
       return `<g class="service-map-flow-step kind-${step.kind}${redirect ? " redirect" : ""}" data-service-flow-record="${escape(step.recordId)}" role="button" tabindex="0">`
-        + `<title>${escape(`${label} · ${step.origin}${step.path} · open in HTTP history`)}</title>`
+        + `<title>${escape(`${label} · ${step.origin}${step.path} · open in HTTP`)}</title>`
         + `<rect class="service-map-flow-row" x="14" y="${top + 2}" width="${layout.width - 28}" height="${FLOW.step - 4}" rx="6"></rect>`
         + (at == null ? "" : `<text class="service-map-flow-time" x="${FLOW.gutter}" y="${y}" text-anchor="end" dominant-baseline="central">${flowTime(at)}</text>`)
         + `${parts.join("")}<line x1="${from}" y1="${y}" x2="${to + back * 8}" y2="${y}"></line><path class="service-map-flow-head" d="${head}"></path></g>`;
@@ -3665,7 +3665,7 @@
         if (array(snapshot.stopped_by).includes("technology_token_scan_limit")) status += " · Header technology scan partial: token candidate limit reached";
         if (state.snapshot.legacyCatalog) status += ` · ${LEGACY_CATALOG_NOTICE}`;
         if (state.scopeOnly) status += " · In scope only";
-        if (state.stale) status += state.refreshPaused ? " · Stale snapshot: counts have not been revalidated" : " · History changed: counts are from the previous snapshot";
+        if (state.stale) status += state.refreshPaused ? " · Stale snapshot: counts have not been revalidated" : " · HTTP changed: counts are from the previous snapshot";
         if (state.snapshot.warningCount) status += ` · ${state.snapshot.warningCount} metadata notice${state.snapshot.warningCount === 1 ? "" : "s"}`;
       }
       // A deletion/gap can clear the retained snapshot while refresh is paused.

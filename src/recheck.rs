@@ -129,7 +129,7 @@ impl FindingCheck {
             return Err("Say in one to three ways what shows the bug.".into());
         }
         let control = session.store.get(control_id).await;
-        let control = control.ok_or("History does not have the control request.")?;
+        let control = control.ok_or("HTTP does not have the control request.")?;
         // It goes out by the button of the person, so it must not lead to a
         // place that the finding does not name.
         let is_there = sign_ins::place_of(&control)? == sign_ins::place_of(attack)?;
@@ -238,7 +238,7 @@ impl Going {
         saved: Option<&String>,
     ) -> Result<Self, String> {
         let record = session.store.get(id).await;
-        let record = record.ok_or("A request of this finding is no longer in History.")?;
+        let record = record.ok_or("A request of this finding is no longer in HTTP.")?;
         let mut request = record.editable_request();
         let place = sign_ins::place_of(&record)?;
         // Its values tell it first: it can have another name since, and another
@@ -524,7 +524,7 @@ async fn retested(
         Ok(checked)
     });
     checked.await.unwrap_or_else(|_| {
-        let why = "The check broke off. Look at History before it is sent again.";
+        let why = "The check broke off. Look at HTTP before it is sent again.";
         Err((StatusCode::INTERNAL_SERVER_ERROR, why).into_response())
     })
 }

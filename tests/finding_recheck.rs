@@ -352,7 +352,7 @@ async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
         (
             json!([bob]),
             Uuid::new_v4(),
-            "History does not have the control request.",
+            "HTTP does not have the control request.",
         ),
     ] {
         let told = fixture

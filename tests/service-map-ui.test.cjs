@@ -269,7 +269,7 @@ test('refresh progress change preserves initial loading, stale summary and failu
   assert.equal(f.els.status.textContent, 'Loading retained HTTP metadata…');
   f.requests.at(-1).resolve(response(snapshot())); await initial;
   f.controller.markDirty(); const stale = f.els.status.textContent;
-  assert.match(stale, /History changed: counts are from the previous snapshot/);
+  assert.match(stale, /HTTP changed: counts are from the previous snapshot/);
   const pending = f.controller.refresh(); assert.equal(f.els.status.textContent, stale);
   f.requests.at(-1).reject(new Error('Synthetic refresh failure')); await pending;
   assert.match(f.els.status.textContent, /Reload failed.*previous snapshot/);

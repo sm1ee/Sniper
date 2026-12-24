@@ -64,7 +64,7 @@ function fixture(log = []) {
   ], {
     state, els, Date: At, EVENT_LOG_PAGE: 200, _eventLogFacts: new WeakMap(),
     EVENT_LOG_PLACES: { proxy: "Proxy", replay: "Replay", intercept: "Intercept", match_replace: "Replace", config: "Settings", settings: "Settings" },
-    EVENT_LOG_LEADS: { history: "History", intercept: "Intercept", fuzzer: "Fuzzer", sequence: "Sequence", "capture-settings": "Settings" },
+    EVENT_LOG_LEADS: { history: "HTTP", intercept: "Intercept", fuzzer: "Fuzzer", sequence: "Sequence", "capture-settings": "Settings" },
     HISTORY_TIME_FORMATTER: new Intl.DateTimeFormat("en-US", { month: "short", day: "2-digit" }),
     document: { createElement: tag => new Node(tag) }, trackMoves: () => () => {}, renderEventLogNews() {},
     currentSessionId: () => "s", transactionPath: id => id,
@@ -182,13 +182,13 @@ test("a row leads to what it is about, and one without looks as if it did not", 
   f.state.responseIntercepts = [{ id: "h3" }];
   f.context.drawEventLog();
   assert.deepEqual(f.rows().map(node => text(node, "event-log-lead")),
-    ["Open in History", "Open in History", "Open in Fuzzer", "Open in Settings", "Open in Intercept", undefined, "Open in Intercept", undefined, undefined]);
+    ["Open in HTTP", "Open in HTTP", "Open in Fuzzer", "Open in Settings", "Open in Intercept", undefined, "Open in Intercept", undefined, undefined]);
   for (const node of f.rows()) await f.context.openEventLogEntry(node._row.entry);
   assert.deepEqual(f.went, [
     ["history", "r1"], ["fuzzer", "a1"], ["capture-settings", undefined],
     ["intercept", undefined], ["request queue"], ["request", "h1"], ["intercept", undefined], ["response queue"], ["response", "h3"],
   ]);
-  assert.deepEqual(f.toasts, ["This request is no longer in History."]);
+  assert.deepEqual(f.toasts, ["This request is no longer in HTTP."]);
 });
 
 test("the arrow keys go through the rows as they are drawn", () => {

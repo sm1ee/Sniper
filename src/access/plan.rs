@@ -59,7 +59,7 @@ impl LeftOut {
             Self::KeyInUrl => "with a key in the URL",
             Self::OutOfScope => "outside Scope",
             Self::NoOtherAccount => "without another account",
-            Self::Gone => "no longer in History",
+            Self::Gone => "no longer in HTTP",
         }
     }
 }

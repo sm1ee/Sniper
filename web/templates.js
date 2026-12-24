@@ -1044,7 +1044,7 @@
         entry.matched ? "matched" : ""].filter(Boolean).join(" · ")));
       if (!entry.record_id) {
         els.Detail.append(element("p", "recon-empty", entry.error
-          || "Not in HTTP history: this scan kept only the matched exchanges."));
+          || "Not in HTTP: this scan kept only the matched exchanges."));
         return;
       }
       if (exchange?.key !== openResult || exchange.loading) {
@@ -1055,7 +1055,7 @@
         els.Detail.append(element("p", "recon-warning", exchange.error));
         return;
       }
-      const history = element("button", "secondary-action", "Open in HTTP history");
+      const history = element("button", "secondary-action", "Open in HTTP");
       history.type = "button";
       history.dataset.recordId = entry.record_id;
       const raw = rawExchange(exchange.record);
@@ -1075,7 +1075,7 @@
       field(fields, "Allowed risks", job.allow_risks);
       field(fields, "Pace", paceLine(job));
       if (job.apply_match_replace) field(fields, "Replace", "Applied");
-      field(fields, "History", job.history === "all" ? "Every request" : "Matched requests");
+      field(fields, "Saved in HTTP", job.history === "all" ? "Every request" : "Matched requests");
       els.Detail.append(fields);
       for (const warning of job.warnings || []) els.Detail.append(element("p", "recon-warning", warning));
       els.Detail.append(element("p", "recon-empty", "Select a request."));

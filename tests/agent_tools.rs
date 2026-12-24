@@ -1076,7 +1076,7 @@ async fn two_responses_are_told_by_what_differs() {
         ),
         (
             json!({ "request": 1, "compared_to": 9 }),
-            "History has no request #9",
+            "HTTP has no request #9",
         ),
     ] {
         let told = tools.call("request_read", wrong).await.unwrap_err();

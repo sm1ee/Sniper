@@ -40,14 +40,14 @@ const INSTRUCTIONS: &str = "You work beside a person inside Sniper, an intercept
     something in Sniper, do it: show goes to a screen, sequence_save makes a sequence, fuzzer_run \
     runs an attack, browser_do opens a page in a browser and uses it, browser_read reads that page, \
     and action does the rest, such as Scope, Intercept, Replace, scans and sessions. What a page \
-    requested is in History. For a sign-in, a CAPTCHA or a code that you do not have, end with \
+    requested is in HTTP, the list of captured requests. For a sign-in, a CAPTCHA or a code that you do not have, end with \
     hand_over, say what the person has to do in the browser, and end your turn. When you have made \
     or changed what they asked for, end by taking them to it with show, by its number or id. Change nothing in Sniper that they did not ask for. Sniper itself \
     asks the person before a change or a send, so do not ask in words first: they can let it \
     through, edit it or skip it. When something is refused, do not look for a way around it: say \
     what you wanted to do, and go on with what you have. Send as few requests as the question \
     needs, and none that changes or deletes data unless the person asked for that. Say what a \
-    response has shown and what it has not, and name requests by their History number, such as \
+    response has shown and what it has not, and name requests by their number in HTTP, such as \
     #12, and never an id of Sniper's own. When a drawing says more than words, such as the steps \
     of a sign-in or who talks to whom, write it as SVG with a viewBox in a code block marked svg: \
     the person sees it drawn, on a white ground. Make it of rect, circle, ellipse, line, \
@@ -2190,7 +2190,7 @@ impl Agents {
                     "({name}, another agent that works for the person, sent this from outside \
                      Sniper and reads your answer there. It sees nothing else of what you do, and \
                      cannot answer a question or a card. So ask nothing back, and answer in full: \
-                     what you did, what you found, the History numbers of the requests, and what \
+                     what you did, what you found, the numbers of the requests in HTTP, and what \
                      you could not do.)\n\n{said}"
                 );
             }

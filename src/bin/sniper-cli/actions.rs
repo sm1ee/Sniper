@@ -288,12 +288,12 @@ pub(super) fn tool_list() -> Vec<Value> {
         tool(
             "show",
             true,
-            "Goes to a screen, a request in History, a Replay tab, a sequence or the results of an \
+            "Goes to a screen, a request in HTTP, a Replay tab, a sequence or the results of an \
              attack in the person's window. Use it when they ask to see or open something, and when you have made what \
              they asked for.",
             json!({
                 "screen": { "type": "string", "enum": screens },
-                "request": number("Select this request in History."),
+                "request": number("Select this request in HTTP."),
                 "tab": number("Open this Replay tab."),
                 "sequence": text("Open the sequence with this id."),
                 "attack": text("Open the results of the Fuzzer attack with this id."),
@@ -392,7 +392,7 @@ pub(super) fn tool_list() -> Vec<Value> {
 fn action_text() -> String {
     let mut text = "Uses the rest of Sniper as the person could. Sniper asks the person before a \
          change, so do not ask in the chat first: call it when they want it done. It always works \
-         on this session. Where an id of a captured request goes, its number in History can stand, \
+         on this session. Where an id of a captured request goes, its number in HTTP can stand, \
          and a Replay tab goes by its number too. The operations, with their fields:\n"
         .to_string();
     for spec in manifest_operations() {

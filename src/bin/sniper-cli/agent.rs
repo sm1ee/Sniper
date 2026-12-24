@@ -24,7 +24,7 @@ pub(super) enum AgentCommand {
 pub(super) struct AgentSendArgs {
     /// The message, or - to read it from stdin.
     text: String,
-    /// A request it is about, by its number in History.
+    /// A request it is about, by its number in HTTP.
     #[arg(long)]
     request: Option<u64>,
     /// Start a new conversation first. Refused while the agent works.
@@ -155,7 +155,7 @@ pub(super) fn input_schema(operation: &str, required: &[&str]) -> Option<Value> 
                 json!({"type":"string","minLength":1,"description":"The message, or - to read it from stdin."})
             }
             "request" => {
-                json!({"type":["integer","null"],"minimum":1,"description":"The request it is about, by its number in History."})
+                json!({"type":["integer","null"],"minimum":1,"description":"The request it is about, by its number in HTTP."})
             }
             "new" => {
                 json!({"type":["boolean","null"],"default":false,"description":"Start a new conversation first. Refused while the agent works."})

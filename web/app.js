@@ -6790,7 +6790,7 @@ async function recordMainListenerInto(id, { force = false } = {}) {
     if (response.status === 409 && !force && message.includes("proxy activity is still running")) {
       if (activationIntent !== sessionActivationIntent) return;
       showConfirmDialog(
-        `${message}.\n\nMove the proxy anyway? Anything still in flight is cut, and History may not have its answer.`,
+        `${message}.\n\nMove the proxy anyway? Anything still in flight is cut, and HTTP may not have its answer.`,
         () => {
           if (activationIntent !== sessionActivationIntent) {
             showToast("Canceled because a newer session action was started. Try again from the session's menu.", "error");
@@ -11420,7 +11420,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       ? `<p class="dashboard-dim">Out of scope: ${escapeHtml(overview.excluded_scope.join(", "))}${more(overview.excluded_scope.length, overview.excluded_scope_count)}</p>`
       : "";
     const kept = [
-      overview.marked_requests ? `${Number(overview.marked_requests).toLocaleString()} marked in HTTP history` : "",
+      overview.marked_requests ? `${Number(overview.marked_requests).toLocaleString()} marked in HTTP` : "",
       overview.pinned_replay_count ? `Pinned in Replay: ${escapeHtml(overview.pinned_replays.join(", "))}${more(overview.pinned_replays.length, overview.pinned_replay_count)}` : "",
       overview.replace_rule_count ? `Replace: ${escapeHtml(overview.replace_rules.join(", "))}${more(overview.replace_rules.length, overview.replace_rule_count)}` : "",
     ].filter(Boolean);
@@ -12898,7 +12898,7 @@ async function openRequestNumber(number) {
   if (!response.ok) throw new Error(`Request #${number} could not be read.`);
   const [row] = (await response.json()).items;
   if (sessionId !== currentSessionId()) return;
-  if (row?.sequence !== number) throw new Error(`History has no request #${number}.`);
+  if (row?.sequence !== number) throw new Error(`HTTP has no request #${number}.`);
   jumpToTransaction(row.id);
 }
 
@@ -14379,7 +14379,7 @@ async function compareFindingCheck() {
     const ids = [check.last?.control_id || check.control_id, check.last?.attack_id || captured];
     const [control, attack] = await Promise.all(ids.map(async (id) => {
       const response = await fetch(transactionPath(id, sessionId));
-      await requireOkResponse(response, "The response is no longer in History.");
+      await requireOkResponse(response, "The response is no longer in HTTP.");
       return response.json();
     }));
     const { changes, note } = await compareResponses(control, attack);
@@ -16572,7 +16572,7 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
     if (onlyTunnels) {
       return "This session has only CONNECT tunnels, which the list hides. To read HTTPS here, the client must trust the Sniper Root CA.";
     }
-    return "No HTTP traffic matches the current filter settings. CONNECT tunnels are hidden from HTTP history.";
+    return "No HTTP traffic matches the current filter settings. CONNECT tunnels are hidden from HTTP.";
   }
   const hidden = hiddenExtensionOfSearch();
   if (hidden) return `The filter hides ${hidden}.`;
@@ -20838,7 +20838,7 @@ async function openEventLogEntry(entry) {
       || (await fetch(transactionPath(id, sessionId), { method: "HEAD" })).status !== 404;
     if (sessionId !== currentSessionId()) return;
     if (isListed) jumpToTransaction(id);
-    else showToast("This request is no longer in History.", "info");
+    else showToast("This request is no longer in HTTP.", "info");
     return;
   }
   openAgentScreen(screen, ["access", "fuzzer", "sequence"].includes(screen) ? id : undefined);
@@ -27239,7 +27239,7 @@ async function sendReplay() {
       renderReplayViewTabs();
     } else if (!draftUnchanged && state.activeReplayTabId === sendingTabId) {
       syncReplayToolbar(tab);
-      showToast("Saved to History. The request changed while it was sent.", "info", 4000);
+      showToast("Saved to HTTP. The request changed while it was sent.", "info", 4000);
     }
     scheduleRefresh();
   } finally {
@@ -27685,7 +27685,7 @@ async function followRedirect() {
       renderReplayViewTabs();
     } else if (!draftUnchanged && state.activeReplayTabId === followingTabId) {
       syncReplayToolbar(tab);
-      showToast("Saved to History. The request changed while the redirect was followed.", "info", 4000);
+      showToast("Saved to HTTP. The request changed while the redirect was followed.", "info", 4000);
     }
     scheduleRefresh();
   } finally {
@@ -37674,7 +37674,7 @@ const SHORTCUT_KEY_NAMES = {
 // row is selected) that do not read back as a sentence. Add the chord here when
 // you add one there.
 const SHORTCUT_REFERENCE = [
-  ["HTTP history", [
+  ["HTTP", [
     ["mod+r", "Send to Replay"],
     ["mod+i", "Send to Fuzzer"],
     ["mod+1", "Color-tag the selected row (1-6)"],

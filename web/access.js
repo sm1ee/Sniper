@@ -11,7 +11,7 @@
   const LEFT_OUT = {
     duplicate: "duplicates", method: "not GET or HEAD", web_socket: "WebSocket or CONNECT", static_file: "static files",
     signs_out: "signing out", mutation: "GraphQL mutations", no_sign_in: "without a sign-in", key_in_url: "with a key in the URL",
-    out_of_scope: "outside Scope", no_other_account: "without another account", gone: "no longer in History",
+    out_of_scope: "outside Scope", no_other_account: "without another account", gone: "no longer in HTTP",
   };
   // The columns that every check has; an account's is `as:` and its name.
   const OWNER = "owner", NOBODY = "signed_out";

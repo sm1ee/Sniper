@@ -1731,9 +1731,9 @@ pub async fn read_act(
         ("DELETE", ["transactions", "selected"]) => {
             let ids = body["ids"].as_array().map_or(0, Vec::len);
             let title = match ids {
-                0 => "Delete these requests from History?".to_string(),
-                1 => "Delete 1 request from History?".to_string(),
-                ids => format!("Delete {ids} requests from History?"),
+                0 => "Delete these requests from HTTP?".to_string(),
+                1 => "Delete 1 request from HTTP?".to_string(),
+                ids => format!("Delete {ids} requests from HTTP?"),
             };
             let mut filter = body.clone();
             if let Some(fields) = filter.as_object_mut() {
@@ -1744,7 +1744,7 @@ pub async fn read_act(
                 1 => "It cannot be brought back.",
                 _ => "They cannot be brought back.",
             };
-            Act::asks(title, "Delete", "Deleted requests from History")
+            Act::asks(title, "Delete", "Deleted requests from HTTP")
                 .detail(fields(&filter) + gone)
                 .on("history")
         }
@@ -1756,9 +1756,9 @@ pub async fn read_act(
         .detail("They cannot be brought back.")
         .on("history"),
         ("POST", ["transactions", "retention"]) => plain(
-            "Change how many requests History keeps?",
+            "Change how many requests HTTP keeps?",
             "Apply",
-            "Changed how many requests History keeps",
+            "Changed how many requests HTTP keeps",
         )
         .detail(match &body["policy"]["max_entries"] {
             Value::Null => "All".to_string(),

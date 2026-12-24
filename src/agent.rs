@@ -111,7 +111,7 @@ pub struct About {
 impl About {
     fn what(&self) -> String {
         match (self.request, self.tab) {
-            (Some(number), _) => format!("Request {number} in History"),
+            (Some(number), _) => format!("Request {number} in HTTP"),
             (_, Some(number)) => format!("Replay tab {number}"),
             _ => self.label.clone(),
         }

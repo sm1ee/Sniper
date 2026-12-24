@@ -195,7 +195,7 @@ fn tool_list() -> Vec<Value> {
              A long body comes in parts. A response that is a picture comes with the picture. \
              The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
             json!({
-                "request": number("Its number in History."),
+                "request": number("Its number in HTTP."),
                 "compared_to": number("The number of another request: gives only what differs between the response of that one and of this one."),
                 "id": text("Its id, where another tool gave that instead."),
                 "tab": number("A Replay tab, instead of a captured request."),
@@ -728,7 +728,7 @@ impl Tools {
         }
         let step = match &search.contains {
             Some(value) => format!("Searched for “{value}”"),
-            None => "Searched History".to_string(),
+            None => "Searched HTTP".to_string(),
         };
         self.step(&step, None, None).await;
         Ok(text + &self.tunnels_text(&search).await?)
@@ -822,7 +822,7 @@ impl Tools {
         let path = history_list_path(Some(self.session), &args)?;
         let rows = page_rows(self.get(&(path + without_tunnels)).await?);
         if rows.is_empty() {
-            return Ok(("Nothing in History matches.\n".to_string(), false));
+            return Ok(("Nothing in HTTP matches.\n".to_string(), false));
         }
         let mut text: String = rows.iter().map(row_text).collect();
         if rows.len() == limit {
@@ -876,7 +876,7 @@ impl Tools {
     async fn number(&self, sent: &TransactionRecord) -> String {
         match self.by_id(sent.id).await {
             Ok(record) => format!("#{}", record.sequence),
-            Err(_) => "a request that is no longer in History".to_string(),
+            Err(_) => "a request that is no longer in HTTP".to_string(),
         }
     }
 
@@ -890,7 +890,7 @@ impl Tools {
         };
         let rows = self.rows(&args).await?;
         let row = rows.iter().find(|row| row.sequence == number);
-        let row = row.with_context(|| format!("History has no request #{number}"))?;
+        let row = row.with_context(|| format!("HTTP has no request #{number}"))?;
         self.by_id(row.id).await
     }
 
@@ -1296,7 +1296,7 @@ impl Tools {
         let record = self.by_id(finding.record_id).await;
         let request = match &record {
             Ok(record) => format!("request #{}", record.sequence),
-            Err(_) => "its request is no longer in History".to_string(),
+            Err(_) => "its request is no longer in HTTP".to_string(),
         };
         // The check of a cookie's flags quotes its whole header.
         let evidence = match finding.rule_id.is_empty() && finding.category == "cookie" {
@@ -2137,7 +2137,7 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
         }
         if origin.endpoints.len() > endpoints {
             text += &format!(
-                "  and {} more endpoints: read this origin alone, or search History\n",
+                "  and {} more endpoints: read this origin alone, or search HTTP\n",
                 origin.endpoints.len() - endpoints
             );
         }

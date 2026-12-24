@@ -14299,13 +14299,13 @@ mod tests {
             (
                 "/api/transactions/retention",
                 serde_json::json!({ "policy": { "mode": "keep_newest", "max_entries": 10000 } }),
-                "Change how many requests History keeps?",
+                "Change how many requests HTTP keeps?",
                 "The newest 10000",
             ),
             (
                 "/api/transactions/retention",
                 serde_json::json!({ "policy": { "mode": "off" } }),
-                "Change how many requests History keeps?",
+                "Change how many requests HTTP keeps?",
                 "All",
             ),
             (
