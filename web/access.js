@@ -292,7 +292,7 @@
       }
       els.Views.classList.toggle("hidden", !open);
       els.Meta.textContent = !open ? "" : open.running
-        ? `${done.toLocaleString()} of ${count(open.endpoints, "endpoint")}, ${count(open.sent, "request")} sent`
+        ? `${done.toLocaleString()} of ${count(open.endpoints, "endpoint")}, ${count(open.sent, "request")} sent${open.failed ? `, ${open.failed.toLocaleString()} failed` : ""}`
         : open.stopped ? `Stopped at ${done.toLocaleString()} of ${count(open.endpoints, "endpoint")}` : "";
       const left = leftOutLine(open?.left_out);
       els.LeftOut.textContent = left && `Left out: ${left}`;

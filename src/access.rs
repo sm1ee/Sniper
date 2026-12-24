@@ -26,7 +26,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
-    event_log::{count_of, EventLevel},
+    event_log::{count_of, requests_sent, EventLevel},
     fuzzer::FuzzerDelay,
     model::{EditableRequest, HeaderRecord, TransactionRecord},
     proxy::{try_send_replay_request_for_session, SentFrom},
@@ -70,9 +70,12 @@ pub struct AccessSummary {
     pub chosen: usize,
     pub left_out: BTreeMap<LeftOut, usize>,
     pub endpoints: usize,
-    /// The most requests it sends, and those it has sent.
+    /// The most requests it sends, those it has sent, and those that got no
+    /// answer. An older check counts these as sent.
     pub planned: usize,
     pub sent: usize,
+    #[serde(default)]
+    pub failed: usize,
     pub stand_out: usize,
     /// The accounts that looked signed out, and were given no more than that.
     pub ended: Vec<String>,
@@ -409,6 +412,7 @@ pub async fn start(
         left_out: plan.left_out,
         endpoints: plan.endpoints.len(),
         sent: 0,
+        failed: 0,
         stand_out: 0,
         ended: Vec::new(),
     };
@@ -585,8 +589,9 @@ impl Run {
                 false => "Access check stopped",
             };
             let mut message = format!(
-                "{} sent, {} of {} stand out",
-                count_of(summary.sent, "request"),
+                "{}, {} of {} stand out",
+                // What was planned is the most it can take, not what it took.
+                requests_sent(summary.sent, summary.failed, 0),
                 summary.stand_out,
                 count_of(summary.endpoints, "endpoint"),
             );
@@ -729,9 +734,12 @@ impl Run {
         let access = &self.session.access;
         access.update(self.id, |check| check.summary.sent += 1);
         let sent = sent.await;
-        if sent.as_ref().is_err_and(|error| error.record().is_none()) {
-            // It never left.
-            access.update(self.id, |check| check.summary.sent -= 1);
+        if let Err(error) = &sent {
+            access.update(self.id, |check| {
+                check.summary.sent -= 1;
+                // Without a row it never left.
+                check.summary.failed += usize::from(error.record().is_some());
+            });
         }
         let id = match &sent {
             Ok(record) => Some(record.id),

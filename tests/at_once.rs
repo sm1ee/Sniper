@@ -491,7 +491,7 @@ async fn each_of_several_requests_goes_once() {
     let log = bench.state.session().await.event_log.list(None).await;
     let line = &log.iter().find(|it| it.source == "replay").unwrap().message;
     let said =
-        format!("3 of 4 at the same moment, POST {first}/a and 3 others: 3 × 200, 1 × no answer");
+        format!("3 of 4 requests sent at the same moment, POST {first}/a and 3 others: 3 × 200, 1 × no answer");
     assert_eq!(*line, said);
 }
 
@@ -508,7 +508,7 @@ async fn the_log_names_where_they_went() {
     bench.at_once(json!([tab]), 3).await;
     let log = bench.state.session().await.event_log.list(None).await;
     let line = &log.iter().find(|it| it.source == "replay").unwrap().message;
-    let said = format!("3 of 3 at the same moment, POST {addr}/redeem: 3 × 200");
+    let said = format!("3 of 3 requests sent at the same moment, POST {addr}/redeem: 3 × 200");
     assert_eq!(*line, said);
 
     // The same request to two targets is not one address.
@@ -517,7 +517,8 @@ async fn the_log_names_where_they_went() {
     there["target"]["port"] = json!(other.port().to_string());
     bench.at_once(json!([tab, there]), 1).await;
     let log = bench.state.session().await.event_log.list(None).await;
-    let said = format!("2 of 2 at the same moment, POST {addr}/redeem and 1 other: 2 × 200");
+    let said =
+        format!("2 of 2 requests sent at the same moment, POST {addr}/redeem and 1 other: 2 × 200");
     let lines: Vec<_> = log.iter().map(|it| &it.message).collect();
     assert!(lines.contains(&&said), "{lines:?}");
 }

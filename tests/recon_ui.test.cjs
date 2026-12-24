@@ -636,14 +636,14 @@ test("a job gives one line to a source and one to its cause", async () => {
   const partial = "Collection is partial; more evidence may exist.";
   const job = { id: "j", status: "failed", target_url: "https://example.com/", started_at: "2026-12-24T05:38:00Z", finished_at: "2026-12-24T05:39:12Z",
     error: "One or more sources failed; retained results may be incomplete.", sources: [
-      { source: "crawler", status: "failed", requests: 1, discovered: 0, truncated: true, warnings: [
+      { source: "crawler", status: "failed", requests: 3, failed: 3, discovered: 0, truncated: true, warnings: [
         "An out-of-scope host was not requested: the session blocks those.", "A scoped crawl request failed (network/TLS/timeout).", said,
         "No crawl response was received; check target connectivity and TLS.", partial] },
       { source: "wayback", status: "completed", requests: 2, discovered: 40, warnings: [] }] };
   f.snapshots.a.jobs = [job];
   await f.controller.refresh();
   const lines = () => descendants(f.node("Jobs")).filter(node => node.tagName === "P").map(node => node.textContent);
-  assert.deepEqual(lines(), ["05:38 · 1 min 12 s", "Crawler · 1 request · 0 endpoints · partial",
+  assert.deepEqual(lines(), ["05:38 · 1 min 12 s", "Crawler · 0 of 3 requests sent, 3 failed · 0 endpoints · partial",
     "No answer from the target. Check the address and TLS.", "An out-of-scope host was not requested: the session blocks those.",
     "Wayback history · completed · 2 requests · 40 endpoints"]);
   // A quick one says when it started, and a crawl that went well nothing more.

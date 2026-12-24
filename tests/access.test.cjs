@@ -146,6 +146,19 @@ test("a cell says the verdict, and why nothing is said", () => {
   assert.equal(columnOf(unread, ["owner", "as:bob", "signed_out"]), "owner");
 });
 
+test("a check at work says what it sent, and what failed apart from it", async () => {
+  const line = async (more) => {
+    const f = fixture({ checks: [{ ...summary({ running: true, sent: 1, ...more }), rows: [] }] });
+    f.app.showScreen();
+    await settle();
+    return f.get("accessMeta").textContent;
+  };
+  assert.equal(await line({ failed: 2 }), "0 of 2 endpoints, 1 request sent, 2 failed");
+  assert.equal(await line({ failed: 0 }), "0 of 2 endpoints, 1 request sent");
+  // One of an older Sniper.
+  assert.equal(await line({}), "0 of 2 endpoints, 1 request sent");
+});
+
 test("the rows keep the server's order until a head is pressed", () => {
   const paths = (sort) => sortRows(ROWS, sort).map((it) => it.path);
   assert.deepEqual(paths({ key: "" }), ["/invoices/7", "/me"]);

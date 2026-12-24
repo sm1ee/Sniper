@@ -41,7 +41,7 @@ use super::{
     model::RISK_TAGS,
 };
 use crate::{
-    event_log::{count_of, EventLevel},
+    event_log::{count_of, requests_sent, EventLevel},
     fuzzer::FuzzerDelay,
     model::{BodyEncoding, EditableRequest, HeaderRecord, TransactionRecord},
     oast::OastCallback,
@@ -160,6 +160,7 @@ pub struct ScanJob {
     pub templates: usize,
     /// Requests the templates send before any redirect.
     pub planned: usize,
+    /// Requests that were answered. An older job counts the failed ones too.
     pub sent: usize,
     /// Requests that got no response.
     pub failed: usize,
@@ -1787,9 +1788,10 @@ impl Run {
         };
         tokio::join!(requests, listener);
         let cancelled = *cancel.borrow();
-        let mut counts = (0, 0, 0);
+        let mut counts = String::new();
         self.update(|job| {
-            counts = (job.sent, job.matched, job.failed);
+            let sent = requests_sent(job.sent, job.failed, job.planned);
+            counts = format!("{sent}, {} matched", job.matched);
             if job.status == "running" {
                 job.status = if cancelled { "cancelled" } else { "completed" }.into();
                 job.finished_at = Some(Utc::now());
@@ -1807,12 +1809,7 @@ impl Run {
                     (false, true) => "Manual scan stopped",
                     (false, false) => "Manual scan finished",
                 },
-                format!(
-                    "{} sent, {} matched, {} failed",
-                    count_of(counts.0, "request"),
-                    counts.1,
-                    counts.2
-                ),
+                counts,
                 "scan",
             )
             .await;
@@ -2063,7 +2060,6 @@ impl Run {
                     let give_up = failures >= MAX_CONSECUTIVE_FAILURES
                         && !self.skipped[target_index].swap(true, Ordering::Relaxed);
                     self.update(|job| {
-                        job.sent += 1;
                         job.failed += 1;
                         job.log(ScanLogEntry {
                             // The address is at its end, and Windows needs
@@ -4018,7 +4014,7 @@ mod tests {
         );
         // Every answer is in history once, the callback's noted on the one it
         // matched, though the answer was stored before the callback came.
-        assert_eq!(session.store.len().await, job.sent - job.failed);
+        assert_eq!(session.store.len().await, job.sent);
         let hit = job
             .results
             .iter()
@@ -4362,7 +4358,9 @@ mod tests {
             .0;
             let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
             let job = finished(&state, id).await;
-            assert_eq!((job.sent, job.failed, job.matched), (2, 2, 0), "{job:?}");
+            assert_eq!((job.sent, job.failed, job.matched), (0, 2, 0), "{job:?}");
+            let log = session.event_log.list(Some(1)).await;
+            assert_eq!(log[0].message, "0 of 2 requests sent, 2 failed, 0 matched");
             let keeps_all = history == "all";
             assert_eq!(
                 session.store.len().await,

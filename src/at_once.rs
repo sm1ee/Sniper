@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::{
     agent::Step,
     api,
-    event_log::{count_of, EventLevel},
+    event_log::{count_of, requests_sent, EventLevel},
     model::{EditableRequest, RequestTargetOverride},
     proxy::{self, SentFrom},
     session::SessionContext,
@@ -671,12 +671,11 @@ async fn log(session: &SessionContext, what: &str, sent: &SentAtOnce) {
         })
         .collect();
     let message = format!(
-        "{} of {} at the same moment, {what}: {}",
-        sent.together,
-        sent.asked,
+        "{} at the same moment, {what}: {}",
+        requests_sent(sent.together, 0, sent.asked),
         answers.join(", ")
     );
-    let title = "Requests sent at once";
+    let title = "Send at once";
     let log = &session.event_log;
     match sent.row() {
         Some(row) => {
@@ -710,9 +709,9 @@ pub async fn start(
     let sent = send(&state, &session, sends, by_agent).await;
     if let Some(token) = api::agent_token(&headers) {
         let to = crate::agent::acts::origins(&asked.requests);
-        let (went, all) = (sent.together, sent.asked);
+        let went = requests_sent(sent.together, 0, sent.asked);
         let step = Step {
-            text: format!("{went} of {all} requests sent at the same moment to {to}"),
+            text: format!("{went} at the same moment to {to}"),
             record_id: sent.row(),
             screen: Some("replay".to_string()),
             ..Step::default()

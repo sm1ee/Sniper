@@ -6814,7 +6814,7 @@ fn recon_output_schema(operation: &str) -> Option<Value> {
     let strings = json!({"type":"array","items":string});
     let count = json!({"type":"integer","minimum":0});
     let source = service_map_object(json!({
-        "source":string,"status":string,"requests":count,"discovered":count,
+        "source":string,"status":string,"requests":count,"failed":count,"discovered":count,
         "truncated":{"type":"boolean"},"warnings":strings
     }));
     let job = service_map_object(json!({

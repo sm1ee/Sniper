@@ -36,6 +36,8 @@ pub struct Discovery {
 #[derive(Default, Debug)]
 pub struct SourceReport {
     pub requests: usize,
+    /// Those of them that got no answer.
+    pub failed: usize,
     pub truncated: bool,
     pub warnings: Vec<String>,
     pub error: Option<String>,
@@ -122,7 +124,10 @@ async fn fetch_text_with_progress(
         on_progress(report);
         let mut response = tokio::select! {
             _ = cancelled(cancel) => return Err(FetchError::Cancelled),
-            result = current.timeout(REQUEST_TIMEOUT).send() => result.map_err(|_| FetchError::Transport)?,
+            result = current.timeout(REQUEST_TIMEOUT).send() => result.map_err(|_| {
+                report.failed += 1;
+                FetchError::Transport
+            })?,
         };
         let status = response.status();
         if status.as_u16() == 429 && retry_rate_limit && attempt < 2 {

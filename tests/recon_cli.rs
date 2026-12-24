@@ -35,7 +35,7 @@ fn job(status: &str) -> Value {
         "id":JOB,"target_url":"https://example.com/","status":status,
         "started_at":"2026-10-20T00:00:00Z","finished_at":null,"error":null,
         "sources":[{
-            "source":"crawler","status":"running","requests":1,
+            "source":"crawler","status":"running","requests":1,"failed":1,
             "discovered":1,"truncated":false,"warnings":[]
         }]
     })

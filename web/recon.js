@@ -432,7 +432,8 @@
         for (const source of sources) {
           card.append(element("p", "recon-help", [SOURCE_NAMES[source.source] || source.source,
             source.status === job.status ? "" : source.status || "unknown",
-            plural(source.requests, "request"), plural(source.discovered, "endpoint"),
+            source.failed ? `${number(source.requests - source.failed)} of ${plural(source.requests, "request")} sent, ${number(source.failed)} failed`
+              : plural(source.requests, "request"), plural(source.discovered, "endpoint"),
             source.truncated ? "partial" : ""].filter(Boolean).join(" · ")));
           for (const warning of sourceWarnings(source)) card.append(element("p", "recon-warning", warning));
         }

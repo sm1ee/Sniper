@@ -51,7 +51,7 @@ mod odd;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
-    event_log::{count_of, EventLevel},
+    event_log::{count_of, requests_sent, EventLevel},
     model::{percent_encode, BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
     sequence::{value_taken, ExtractionRule},
@@ -824,13 +824,8 @@ impl FuzzerAttackRecord {
     /// "8 of 11 requests sent, 3 failed": a request that failed has a result
     /// too, so the number of results alone does not say what was sent.
     pub fn requests_sent(&self) -> String {
-        let (results, failed) = (self.results.len(), self.failed_count());
-        let planned = count_of(self.planned.max(results), "request");
-        let sent = format!("{} of {planned} sent", results - failed);
-        match failed {
-            0 => sent,
-            failed => format!("{sent}, {failed} failed"),
-        }
+        let failed = self.failed_count();
+        requests_sent(self.results.len() - failed, failed, self.planned)
     }
 
     /// Where it goes. The `Host` in the template can name another place.

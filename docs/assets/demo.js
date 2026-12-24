@@ -1253,7 +1253,7 @@
       toolsJsonInput: '{"cart_id":"cart_8f2c41","quantity":2,"coupon":"WELCOME10","total":116.98}',
       // Logger
       events: [
-        { time: "11:52:16", source: "Scan", what: "Manual scan finished", detail: "128 requests sent, 3 matched" },
+        { time: "11:52:16", source: "Scan", what: "Manual scan finished", detail: "128 of 128 requests sent, 3 matched" },
         { time: "11:52:09", source: "Scan", what: "Manual scan started", detail: "https://admin.example.com" },
         { time: "11:49:41", source: "Intercept", what: "Request queued", detail: "POST api.example.com/v1/cart" },
         { time: "11:44:58", source: "Sniper", what: "Started", detail: "Proxy at 127.0.0.1:18958" },
@@ -1685,7 +1685,7 @@
         if (idx >= steps.length) {
           state.scanRunning = false;
           state.selectedScanId = "s2";
-          pushEvent("Scan", "Manual scan finished", "128 requests sent, 3 matched");
+          pushEvent("Scan", "Manual scan finished", "128 of 128 requests sent, 3 matched");
           render();
           showToast(t.toasts.scanDone);
           return;
