@@ -12,7 +12,7 @@ function deferred() {
 }
 const response = payload => ({ ok: true, json: async () => payload });
 const entry = id => ({ id, captured_at: "2026-01-01", level: "info", source: "fixture", title: id, message: "Saved event" });
-const fallback = "Failed to clear event log.";
+const fallback = "Could not clear the event log.";
 
 function fixture() {
   const requests = [], questions = [], reads = [], actions = [], renders = [], toasts = [], errors = [], timers = new Map();

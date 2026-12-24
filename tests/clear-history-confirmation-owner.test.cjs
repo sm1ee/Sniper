@@ -194,7 +194,7 @@ test("Enter on the explicit Clear control confirms its current target", async ()
 
 test("current failure without a message preserves fallback feedback and cleanup", async () => {
   const f = fixture(), pending = f.confirm(f.open()); f.requests[0].reject(new Error("")); await pending;
-  assert.deepEqual(f.toasts, [["Failed to clear the history.", "error"]]); assertIdle(f);
+  assert.deepEqual(f.toasts, [["Could not clear the history.", "error"]]); assertIdle(f);
 });
 
 for (const removed of [1, 2]) test(`current confirmation targets A once, reports ${removed} removed, and releases progress`, async () => {
@@ -241,7 +241,7 @@ for (const kind of ["network", "HTTP", "HTTP body", "JSON", "success response", 
     const f = fixture(), pending = f.confirm(f.open()), finish = await settleLater(f.requests[0], kind);
     finish(); await pending;
     assert.equal(f.state.selectedId, "row-a"); assert.equal(f.state.selectedRecord.id, "row-a");
-    const message = kind === "HTTP body" ? "Failed to clear the history." : `Synthetic ${kind} failure`;
+    const message = kind === "HTTP body" ? "Could not clear the history." : `Synthetic ${kind} failure`;
     assert.deepEqual(f.toasts, [[message, "error"]]); assert.deepEqual(f.paints, []); assertIdle(f);
   });
 }

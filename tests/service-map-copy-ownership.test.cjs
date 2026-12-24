@@ -154,7 +154,7 @@ for (const modern of [false, true]) for (const fallbackResult of [false, true]) 
     if (modern) f.writes[0].reject(new Error('Synthetic clipboard denial'));
     await tick();
     assert.equal(f.fallback.length, 1); assert.match(f.fallback[0], /old-flow/);
-    assert.deepEqual(f.toasts, [fallbackResult ? [flowLabel] : ['Failed to copy', 'error']]);
+    assert.deepEqual(f.toasts, [fallbackResult ? [flowLabel] : ['Could not copy.', 'error']]);
     assert.equal(f.attached.size, 0); f.controller.destroy();
   });
 }
@@ -191,7 +191,7 @@ for (const newerType of ['Flow', 'OpenAPI']) for (const newerOutcome of ['modern
     }
     await tick();
     const fallback = [...f.fallback], toasts = [...f.toasts], clipboard = f.clipboard;
-    assert.deepEqual(toasts, [newerOutcome === 'fallback failure' ? ['Failed to copy', 'error'] : [newerType === 'Flow' ? flowLabel : 'Copied OpenAPI']]);
+    assert.deepEqual(toasts, [newerOutcome === 'fallback failure' ? ['Could not copy.', 'error'] : [newerType === 'Flow' ? flowLabel : 'Copied OpenAPI']]);
     if (olderOutcome === 'success') f.resolveWrite(0);
     else f.writes[0].reject(new Error('Synthetic older write denial'));
     await tick();

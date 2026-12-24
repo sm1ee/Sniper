@@ -401,7 +401,7 @@ test('boundary arrows preserve the pending read of a single filtered result and 
   f.key('ArrowUp'); f.key('ArrowDown');
   assert.equal(f.requests.length, 1);
   pending.resolve(response(null, 404)); await tick();
-  assert.equal(f.panes.get('fuzzerDetailReq'), 'Failed to load the request: 404');
+  assert.equal(f.panes.get('fuzzerDetailReq'), 'Could not load the request: 404');
   f.select(0).resolve(response({ id: 'tx-1' })); await tick();
   assert.equal(f.requests.length, 2);
   assert.equal(f.state._fuzzerDetailRecord.id, 'tx-1');

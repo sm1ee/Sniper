@@ -45,7 +45,7 @@ for (const failure of ["network", "body"]) {
     if (failure === "network") f.requests[0].reject(new Error("Fixture network failure"));
     else f.requests[0].resolve({ ok: true, json: async () => { throw new Error("Fixture body failure"); } });
     await settled;
-    assert.equal(f.els.websocketRequestView.textContent, "Failed to load the WebSocket connection.");
+    assert.equal(f.els.websocketRequestView.textContent, "Could not load the WebSocket connection.");
     assert.match(f.els.websocketFramesBody.innerHTML, /Select the connection again/);
     assert.doesNotMatch(f.els.websocketFramesBody.innerHTML, /Loading captured frames/);
     assert.equal(f.c._websocketDetailLoadingTimer, null);
@@ -94,6 +94,6 @@ test("deduplicated WebSocket reads share one handled failure and clear their pen
   assert.equal(f.requests.length, 1);
   f.requests[0].reject(new Error("Shared fixture failure"));
   assert.deepEqual((await settled).map(result => result.status), ["fulfilled", "fulfilled"]);
-  assert.equal(f.renders.filter(value => value === "Failed to load the WebSocket connection.").length, 1);
+  assert.equal(f.renders.filter(value => value === "Could not load the WebSocket connection.").length, 1);
   assert.equal(f.c._websocketDetailPendingPromise, null);
 });

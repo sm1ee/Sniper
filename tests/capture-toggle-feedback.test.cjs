@@ -292,7 +292,7 @@ for (const capturing of [true, false]) {
         assertIdle(f, capturing, { unconfirmed: ["network", "JSON"].includes(failure) && !stale });
         const feedback = ["network", "JSON"].includes(failure)
           ? ["Capture may have changed, but its current state could not be confirmed.", "error", 7000]
-          : [failure === "HTTP body" ? "Failed to change capture." : `Fixture ${failure} failure`, "error"];
+          : [failure === "HTTP body" ? "Could not change capture." : `Fixture ${failure} failure`, "error"];
         assert.deepEqual(f.toasts, stale ? [] : [feedback]);
       });
     }

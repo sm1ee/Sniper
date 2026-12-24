@@ -239,7 +239,7 @@ for (const outcome of ["plain error", "empty error", "error-body rejection"]) {
     else body.resolve(outcome === "plain error" ? "Synthetic disabled scan" : "");
     await pending;
     assert.equal(f.snapshot(), before); assert.equal(f.errors.length, 1);
-    assert.deepEqual(f.toasts, [[outcome === "plain error" ? "Synthetic disabled scan" : "Failed to rescan findings.", "error"]]);
+    assert.deepEqual(f.toasts, [[outcome === "plain error" ? "Synthetic disabled scan" : "Could not rescan the findings.", "error"]]);
     assert.equal(f.els.findingsRescanButton.disabled, false); assert.equal(f.timers.size, 0);
   });
 }

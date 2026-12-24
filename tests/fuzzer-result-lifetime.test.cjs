@@ -179,7 +179,7 @@ test('switching tools keeps a selected saved result without revealing the hidden
 });
 test('current read errors stay visible and a later selection clears their pending state', async () => {
   const f = fixture(); f.click(0).resolve(response(null, 404)); await tick();
-  assert.equal(f.panes.get('fuzzerDetailReq'), 'Failed to load the request: 404');
+  assert.equal(f.panes.get('fuzzerDetailReq'), 'Could not load the request: 404');
   assert.equal(f.panes.get('fuzzerDetailRes'), '');
   f.click(0).resolve(response(record())); await tick(); assertCurrent(f);
 });

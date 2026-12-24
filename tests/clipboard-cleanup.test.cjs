@@ -177,7 +177,7 @@ test("OAST copy handles pending modern refusal and failed fallback without any s
   const f = oastCopyFixture({ modern: () => pending.promise, copied: false });
   assert.equal(f.click(), undefined); assert.deepEqual(f.toasts, []); assert.equal(f.button.disabled, false);
   pending.reject(new Error("synthetic clipboard refusal")); await finishCopyTurn();
-  assert.deepEqual(f.toasts, [["Failed to copy OAST payload", "error"]]);
+  assert.deepEqual(f.toasts, [["Could not copy the OAST payload.", "error"]]);
   assert.deepEqual(f.calls, ["select", "copy", "remove"]); assert.equal(f.attached.size, 0);
 });
 
@@ -187,7 +187,7 @@ for (const failure of ["false", "select", "copy"]) test(`OAST copy handles ${fai
   const f = oastCopyFixture(options);
   assert.equal(f.click(), undefined); assert.deepEqual(f.toasts, []);
   await finishCopyTurn();
-  assert.deepEqual(f.toasts, [["Failed to copy OAST payload", "error"]]);
+  assert.deepEqual(f.toasts, [["Could not copy the OAST payload.", "error"]]);
   assert.equal(f.attached.size, 0);
   assert.deepEqual(f.calls, failure === "select" ? ["select", "remove"] : ["select", "copy", "remove"]);
 });
@@ -262,7 +262,7 @@ for (const action of ["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fet
       const success = outcome.endsWith("success");
       assert.deepEqual(f.toasts, [success
         ? [action === "copy-url" ? "Copied URL" : `Copied as ${action.replace("copy-as-", "")}`]
-        : ["Failed to copy", "error"]]);
+        : ["Could not copy.", "error"]]);
       assert.equal(f.attached.size, 0);
       assert.equal(f.closes(), 1);
       assert.equal(f.tab.requestText, original);
@@ -281,7 +281,7 @@ for (const action of ["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fet
     f.click(); await finishCopyTurn();
     f.click(); await finishCopyTurn();
     assert.deepEqual(f.toasts, [
-      ["Failed to copy", "error"],
+      ["Could not copy.", "error"],
       [action === "copy-url" ? "Copied URL" : `Copied as ${action.replace("copy-as-", "")}`],
     ]);
     assert.equal(f.closes(), 2); assert.equal(f.attached.size, 0);

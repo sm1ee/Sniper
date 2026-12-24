@@ -177,7 +177,7 @@ test("a refused write says so and keeps the row", async () => {
   await f.c.loadUnreadHosts();
   f.c.showUnreadHosts(f.button);
   const pressed = await f.press("pay.example.com");
-  assert.deepEqual(f.toasts, [["Failed to pass the host through.", "error"]]);
+  assert.deepEqual(f.toasts, [["Could not pass the host through.", "error"]]);
   assert.equal(pressed.disabled, false);
   assert.match(f.menu.innerHTML, /pay\.example\.com/);
 });

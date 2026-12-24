@@ -1360,7 +1360,7 @@ function setActiveProxyTab(tab, options = {}) {
 function copyReconEndpointUrl(text, label, isCurrent) {
   return copyTextToClipboard(text, { isCurrent })
     .then(() => { if (isCurrent()) showToast(label); })
-    .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); });
+    .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); });
 }
 
 function bindEvents() {
@@ -1440,7 +1440,7 @@ function bindEvents() {
       if (state.activeTool === "map") targetServiceMapController?.refresh({ force: true });
       if (state.activeTool === "target") loadTargetSiteMap(true).catch((error) => console.error(error));
       if (state.activeTool === "logger") {
-        loadEventLog().catch((error) => showToast(error?.message || "Failed to load event log.", "error"));
+        loadEventLog().catch((error) => showToast(error?.message || "Could not load the event log.", "error"));
       }
       if (state.activeTool === "proxy" && state.activeProxyTab === "http-history") {
         if (state.historyDirty) loadTransactions(true, consumeHistoryLoadOptions()).catch((error) => console.error(error));
@@ -1750,7 +1750,7 @@ function bindEvents() {
     try {
       const response = await postRuntimeSettings(sessionWritePath("/api/runtime", sessionId), { http_capture_enabled: next });
       receivedCaptureResponse = true;
-      await requireOkResponse(response, "Failed to change capture.");
+      await requireOkResponse(response, "Could not change capture.");
       acceptedReadVersion = state._runtimeReadAcceptedVersion || 0;
       readingCaptureResponse = true;
       const runtime = await response.json();
@@ -1776,7 +1776,7 @@ function bindEvents() {
         showToast("Capture may have changed, but its current state could not be confirmed.", "error", 7000);
         return;
       }
-      showToast(error?.message || "Failed to change capture.", "error");
+      showToast(error?.message || "Could not change capture.", "error");
     }
   });
 
@@ -1810,7 +1810,7 @@ function bindEvents() {
             const response = await fetch(sessionWritePath("/api/transactions", sessionId), {
               method: "DELETE",
             });
-            await requireOkResponse(response, "Failed to clear the history.");
+            await requireOkResponse(response, "Could not clear the history.");
             const result = await response.json();
             if (!ownsWorkspace()) return;
             targetServiceMapController?.invalidate();
@@ -1823,7 +1823,7 @@ function bindEvents() {
           } catch (error) {
             if (!ownsWorkspace()) return;
             console.error(error);
-            showToast(error?.message || "Failed to clear the history.", "error");
+            showToast(error?.message || "Could not clear the history.", "error");
           }
         });
       },
@@ -1845,7 +1845,7 @@ function bindEvents() {
         expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
         intercept_scope_only: nextScopeOnly,
       });
-      await requireOkResponse(response, "Failed to update intercept scope.");
+      await requireOkResponse(response, "Could not update the intercept scope.");
       const runtime = await response.json();
       if (sessionId !== currentSessionId()) {
         return;
@@ -1861,7 +1861,7 @@ function bindEvents() {
         return;
       }
       console.error("Failed to update intercept scope:", err);
-      showToast(err?.message || "Failed to update intercept scope.", "error");
+      showToast(err?.message || "Could not update the intercept scope.", "error");
       state.interceptInScopeOnly = previousScopeOnly;
       toggle.classList.toggle("active", previousScopeOnly);
       await applyInterceptScopeFilterLocally();
@@ -2009,7 +2009,7 @@ function bindEvents() {
     if (!sessionId) return undefined;
     return revealSessionFolder(sessionId).catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to open session folder.", "error");
+      showToast(error?.message || "Could not open the session folder.", "error");
     });
   });
   els.sessionSidebarToggle.addEventListener("click", toggleSessionSidebar);
@@ -2081,7 +2081,7 @@ function bindEvents() {
     if (event.target.closest?.("[data-show-extension]")) showHiddenExtension();
     if (event.target.closest?.("[data-resume-capture]")) document.getElementById("httpCaptureToggle").click();
     const proxy = event.target.closest?.("[data-copy-proxy]");
-    if (proxy) copyTextToClipboard(proxy.dataset.copyProxy).then(() => showToast("Proxy address copied"), () => showToast("Failed to copy", "error"));
+    if (proxy) copyTextToClipboard(proxy.dataset.copyProxy).then(() => showToast("Proxy address copied"), () => showToast("Could not copy.", "error"));
     const button = event.target.closest?.("[data-feed-action]");
     if (!button) return;
     withButtonProgress(button, () => runSessionFeedAction(button.dataset.feedAction, currentSessionId()))
@@ -2176,7 +2176,7 @@ function bindEvents() {
         }
         return withButtonProgress(els.clearEventLogButton, () => clearEventLog().catch((error) => {
           console.error(error);
-          showToast(error?.message || "Failed to clear event log.", "error");
+          showToast(error?.message || "Could not clear the event log.", "error");
         }));
       },
       { title: "Clear event log", confirmLabel: "Clear" },
@@ -2250,25 +2250,25 @@ function bindEvents() {
   els.forwardInterceptButton.addEventListener("click", () => {
     forwardSelectedIntercept().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to forward request.", "error");
+      showToast(error?.message || "Could not forward the request.", "error");
     });
   });
   els.dropInterceptButton.addEventListener("click", () => {
     dropSelectedIntercept().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to drop request.", "error");
+      showToast(error?.message || "Could not drop the request.", "error");
     });
   });
   els.forwardResponseInterceptButton.addEventListener("click", () => {
     forwardSelectedResponseIntercept().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to forward response.", "error");
+      showToast(error?.message || "Could not forward the response.", "error");
     });
   });
   els.dropResponseInterceptButton.addEventListener("click", () => {
     dropSelectedResponseIntercept().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to drop response.", "error");
+      showToast(error?.message || "Could not drop the response.", "error");
     });
   });
   els.interceptDetailRetryButton?.addEventListener("click", () => {
@@ -2313,7 +2313,7 @@ function bindEvents() {
       })
       .catch((error) => {
         console.error(error);
-        showToast(error?.message || "Failed to save proxy settings", "error");
+        showToast(error?.message || "Could not save the proxy settings.", "error");
       })
       .finally(() => {
         proxySettingsSaveInFlight = false;
@@ -2557,7 +2557,7 @@ function bindEvents() {
     syncMatchReplaceEditor();
     return saveMatchReplaceRules()
       .then((saved) => { if (saved !== false) showToast("Rule saved"); })
-      .catch((error) => { console.error(error); showToast(error?.message || "Failed to save rule", "error"); });
+      .catch((error) => { console.error(error); showToast(error?.message || "Could not save the rule.", "error"); });
   }, updateMatchReplaceSaveState);
   els.addMatchReplaceRuleButton.addEventListener("click", () => {
     syncMatchReplaceEditor();
@@ -2569,7 +2569,7 @@ function bindEvents() {
   els.deleteMatchReplaceRuleButton.addEventListener("click", () => {
     deleteSelectedMatchReplaceRule().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to delete rule", "error");
+      showToast(error?.message || "Could not delete the rule.", "error");
       loadMatchReplaceRules().catch(console.error);
     });
   });
@@ -2596,7 +2596,7 @@ function bindEvents() {
   onClickWithProgress(els.saveTargetScopeButton, () =>
     saveTargetScope()
       .then((saved) => { if (saved !== false) showToast("Scope saved"); })
-      .catch((error) => { console.error(error); showToast(error?.message || "Failed to save scope", "error"); }));
+      .catch((error) => { console.error(error); showToast(error?.message || "Could not save the scope.", "error"); }));
   els.targetScopeEditor.addEventListener("input", () => {
     if (state.targetScopeDraft !== els.targetScopeEditor.value) {
       state.targetScopeDraftVersion = (state.targetScopeDraftVersion || 0) + 1;
@@ -2920,7 +2920,7 @@ function bindEvents() {
       if (text) {
         copyTextToClipboard(text)
           .then(() => showToast("Copied OAST payload"))
-          .catch(() => showToast("Failed to copy OAST payload", "error"));
+          .catch(() => showToast("Could not copy the OAST payload.", "error"));
       }
     });
   }
@@ -3176,12 +3176,12 @@ function bindEvents() {
         if (event.shiftKey) {
           dropSelectedResponseIntercept().catch((error) => {
             console.error(error);
-            showToast(error?.message || "Failed to drop intercepted response.", "error");
+            showToast(error?.message || "Could not drop the intercepted response.", "error");
           });
         } else {
           forwardSelectedResponseIntercept().catch((error) => {
             console.error(error);
-            showToast(error?.message || "Failed to forward intercepted response.", "error");
+            showToast(error?.message || "Could not forward the intercepted response.", "error");
           });
         }
         return;
@@ -3191,12 +3191,12 @@ function bindEvents() {
         if (event.shiftKey) {
           dropSelectedIntercept().catch((error) => {
             console.error(error);
-            showToast(error?.message || "Failed to drop intercepted request.", "error");
+            showToast(error?.message || "Could not drop the intercepted request.", "error");
           });
         } else {
           forwardSelectedIntercept().catch((error) => {
             console.error(error);
-            showToast(error?.message || "Failed to forward intercepted request.", "error");
+            showToast(error?.message || "Could not forward the intercepted request.", "error");
           });
         }
         return;
@@ -3962,7 +3962,7 @@ async function performSelfUpdate() {
       throw error;
     });
     const response = await fetch("/api/self-update", { method: "POST" });
-    await requireOkResponse(response, "Failed to start update.");
+    await requireOkResponse(response, "Could not start the update.");
     if (!response.body) {
       markRestarting();
       return;
@@ -4015,7 +4015,7 @@ async function loadSessions({ preserveWorkspaceOwner = false, isCurrent = () => 
   let sessions;
   try {
     const response = await fetch("/api/sessions");
-    await requireOkResponse(response, "Failed to load sessions.");
+    await requireOkResponse(response, "Could not load the sessions.");
     sessions = await response.json();
     if (!Array.isArray(sessions) || sessions.some((session) =>
       !session || typeof session.id !== "string" || !session.id
@@ -6752,7 +6752,7 @@ async function viewSessionById(id) {
     // loading a large one takes seconds, in which editing here goes on.
     const response = await fetch(sessionQueryPath("/api/settings", id));
     if (!response.ok) {
-      throw new Error((await response.text()) || "Failed to open the session.");
+      throw new Error((await response.text()) || "Could not open the session.");
     }
   } catch (error) {
     // Nothing changed. The list is read again in case the session is gone,
@@ -6802,7 +6802,7 @@ async function recordMainListenerInto(id, { force = false } = {}) {
       );
       return;
     }
-    throw new Error(message || "Failed to move the proxy.");
+    throw new Error(message || "Could not move the proxy.");
   }
   await refreshSessionFeeds();
 }
@@ -6853,7 +6853,7 @@ async function loadRuntimeSettings() {
     && workspaceGeneration === workspaceStateGeneration && writes === (state._runtimeWrites || 0);
   try {
     const response = await fetch(sessionQueryPath("/api/runtime", sessionId));
-    await requireOkResponse(response, "Failed to load runtime settings.");
+    await requireOkResponse(response, "Could not load the runtime settings.");
     const runtime = await response.json();
     // Both runtime readers share this watermark. A newer pending/failed read
     // does not invalidate useful data; only a newer accepted result does.
@@ -6985,7 +6985,7 @@ async function searchHistoryBodies() {
   let outcome;
   try {
     const response = await fetch(`/api/transactions-search?${params}`);
-    await requireOkResponse(response, "Failed to search the bodies.");
+    await requireOkResponse(response, "Could not search the bodies.");
     outcome = await response.json();
   } catch (error) {
     if (state.historyBodySearch === search) state.historyBodySearch = null;
@@ -7266,7 +7266,7 @@ async function loadTransactions(preserveSelection = true, options = {}) {
         state.historyPaging.loading = false;
         state.historyPaging.hasMore = false;
         state.historyPaging.fullyLoaded = true;
-        state.historyListError = error?.message || "Failed to load the requests.";
+        state.historyListError = error?.message || "Could not load the requests.";
         if (typeof document !== "undefined" && document.querySelectorAll?.("input.note-inline-input").length) {
           renderHistory({ preserveNoteEditor: true });
         } else {
@@ -7603,7 +7603,7 @@ function copyMenuTargetUrl(target) {
   }
   copyTextToClipboard(url, { isCurrent })
     .then(() => { if (isCurrent()) showToast("Copied URL"); })
-    .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); });
+    .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); });
 }
 
 function reconcileInterceptQueueTab() {
@@ -7678,7 +7678,7 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
     if (!response.ok && workspaceGeneration === workspaceStateGeneration) {
       handleInterceptDraftReadFailure(q.kind, response.status, { owners: draftOwners });
     }
-    await requireOkResponse(response, `Failed to load intercepted ${q.plural}.`);
+    await requireOkResponse(response, `Could not load the intercepted ${q.plural}.`);
     items = jsonArray(await response.json());
   } catch (error) {
     if (isCurrent()) throw error;
@@ -7832,7 +7832,7 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     takeHeldMessageOffScreen(kind, id);
   }
 
-  const errorMessage = `Failed to ${action} intercepted ${q.noun}.`;
+  const errorMessage = `Could not ${action} the intercepted ${q.noun}.`;
   try {
     const fetchOpts = bodyPayload !== undefined
       ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(bodyPayload) }
@@ -7871,7 +7871,7 @@ async function loadInterceptRules() {
   const sessionId = currentSessionId();
   const workspaceGeneration = typeof workspaceStateGeneration !== "undefined" ? workspaceStateGeneration : null;
   const response = await fetch(sessionQueryPath("/api/intercept-rules", sessionId));
-  await requireOkResponse(response, "Failed to load intercept rules.");
+  await requireOkResponse(response, "Could not load the intercept rules.");
   const rules = jsonArray(await response.json());
   if (sessionId !== currentSessionId()
     || (workspaceGeneration !== null && workspaceGeneration !== workspaceStateGeneration)) {
@@ -7995,7 +7995,7 @@ async function patchInterceptRule(ruleId, changes, sessionId) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(changes),
   });
-  await requireOkResponse(response, "Failed to update intercept rule.");
+  await requireOkResponse(response, "Could not update the intercept rule.");
 }
 
 async function postInterceptRule(rule, sessionId) {
@@ -8004,7 +8004,7 @@ async function postInterceptRule(rule, sessionId) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(rule),
   });
-  await requireOkResponse(response, "Failed to save intercept rule.");
+  await requireOkResponse(response, "Could not save the intercept rule.");
 }
 
 async function saveInterceptRuleFromRow(ruleId) {
@@ -8035,7 +8035,7 @@ async function deleteInterceptRule(ruleId) {
   const sessionId = currentSessionId();
   const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
   const response = await fetch(sessionWritePath(`/api/intercept-rules/${ruleId}`, sessionId), { method: "DELETE" });
-  await requireOkResponse(response, "Failed to delete intercept rule.");
+  await requireOkResponse(response, "Could not delete the intercept rule.");
   // It comes back as the last one: their order changes nothing in what is held.
   if (rule) showActionToast("Rule deleted", "Undo", async () => {
     await postInterceptRule(rule, sessionId);
@@ -8142,7 +8142,7 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
       }),
       sessionId,
     ));
-    await requireOkResponse(response, "Failed to load WebSocket history.");
+    await requireOkResponse(response, "Could not load the WebSocket history.");
     const page = websocketPagePayload(await response.json());
     if (
       generation !== _websocketLoadGeneration
@@ -8234,7 +8234,7 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
         hasMore: false,
         loading: false,
       };
-      state.websocketListError = error?.message || "Failed to load WebSocket history.";
+      state.websocketListError = error?.message || "Could not load the WebSocket history.";
       if (!append) {
         clearWebsocketLoadedSessionsForPendingQuery();
       } else {
@@ -8795,7 +8795,7 @@ async function loadWebsocketDetail(id, options = {}) {
         return;
       }
       state.selectedWebsocketRecord = null;
-      state.selectedWebsocketDetailError = "Failed to load the WebSocket connection.";
+      state.selectedWebsocketDetailError = "Could not load the WebSocket connection.";
       cancelWebsocketDetailLoading();
       renderWebsocketSessions();
       return;
@@ -8872,7 +8872,7 @@ async function loadWebsocketDetail(id, options = {}) {
       || state.selectedWebsocketId !== id
     ) return;
     state.selectedWebsocketRecord = null;
-    state.selectedWebsocketDetailError = "Failed to load the WebSocket connection.";
+    state.selectedWebsocketDetailError = "Could not load the WebSocket connection.";
     cancelWebsocketDetailLoading();
     renderWebsocketSessions();
   });
@@ -9116,12 +9116,12 @@ async function loadOlderWebsocketFrames() {
     }));
     if (!isCurrent()) return;
     if (!response.ok) {
-      throw new Error(await response.text().catch(() => "Failed to load older WebSocket frames."));
+      throw new Error(await response.text().catch(() => "Could not load the older WebSocket frames."));
     }
     const detail = await response.json();
     if (!isCurrent()) return;
     if (!detail || typeof detail !== "object" || Array.isArray(detail) || detail.id !== id) {
-      throw new Error("Failed to load older WebSocket frames.");
+      throw new Error("Could not load the older WebSocket frames.");
     }
     const incomingFrames = normalizeWebsocketFrames(detail.frames)
       .filter((frame) => frame.index < firstLoadedFrameIndex);
@@ -9164,7 +9164,7 @@ async function loadOlderWebsocketFrames() {
       renderWebsocketFrameTable();
     }
     console.error("Failed to load older WebSocket frames:", error);
-    showToast(error?.message || "Failed to load older WebSocket frames.", "error");
+    showToast(error?.message || "Could not load the older WebSocket frames.", "error");
   } finally {
     // Summary-only clones keep this token; a newer detail/page owns a different
     // loading state. A failed superseding detail read must still allow retries.
@@ -9301,7 +9301,7 @@ async function loadEventLog() {
   try {
     const response = await fetch(sessionQueryPath(`/api/event-log?limit=${limit}`, sessionId));
     if (!isCurrent()) return;
-    await requireOkResponse(response, "Failed to load event log.");
+    await requireOkResponse(response, "Could not load the event log.");
     const entries = jsonArray(await response.json());
     if (!isCurrent()) return;
     // What came while this was read is at the top of what is held.
@@ -9397,7 +9397,7 @@ async function clearEventLog() {
     && workspaceGeneration === workspaceStateGeneration;
   try {
     const response = await fetch(sessionWritePath("/api/event-log", sessionId), { method: "DELETE" });
-    await requireOkResponse(response, "Failed to clear event log.");
+    await requireOkResponse(response, "Could not clear the event log.");
     if (!ownsWorkspace()) return;
     _eventLogMutationGeneration += 1;
     _eventLogClearGeneration += 1;
@@ -9430,7 +9430,7 @@ async function loadMatchReplaceRules() {
     return;
   }
   const response = await fetch(sessionQueryPath("/api/match-replace", sessionId));
-  await requireOkResponse(response, "Failed to load Replace rules.");
+  await requireOkResponse(response, "Could not load the Replace rules.");
   const rules = readMatchReplaceRules(await response.json());
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration
     || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken
@@ -9516,7 +9516,7 @@ async function saveMatchReplaceRules(options = {}) {
       body: JSON.stringify({ session_id: sessionId, rules: payload, expected_rules: write.expected }),
     });
     if (sessionId === currentSessionId() && await adoptNewerMatchReplaceRules(response, write)) return false;
-    await requireOkResponse(response, "Failed to save Replace rules.");
+    await requireOkResponse(response, "Could not save the Replace rules.");
     const rules = readMatchReplaceRules(await response.json());
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
@@ -9548,7 +9548,7 @@ async function flushMatchReplaceDraft(options = {}) {
     return (await saveMatchReplaceRules(options)) !== false;
   } catch (error) {
     console.error(error);
-    showToast(error?.message || "Failed to save the Replace rule", "error");
+    showToast(error?.message || "Could not save the Replace rule.", "error");
     return false;
   }
 }
@@ -9593,7 +9593,7 @@ async function flushTargetScopeDraft(options = {}) {
     })) !== false;
   } catch (error) {
     console.error(error);
-    showToast(error?.message || "Failed to save scope", "error");
+    showToast(error?.message || "Could not save the scope.", "error");
     return false;
   }
 }
@@ -9636,9 +9636,9 @@ async function loadTargetSiteMap(forceScopeSync = false, saveContext = null) {
       loadPaths ? fetch(sessionQueryPath("/api/target/site-map", sessionId),
         held ? { cache: "no-store", headers: { "if-none-match": held.tag } } : undefined) : null,
     ]);
-    await requireOkResponse(runtimeResponse, "Failed to load runtime settings.");
+    await requireOkResponse(runtimeResponse, "Could not load the runtime settings.");
     const unchanged = held && siteMapResponse?.status === 304;
-    if (siteMapResponse && !unchanged) await requireOkResponse(siteMapResponse, "Failed to load target site map.");
+    if (siteMapResponse && !unchanged) await requireOkResponse(siteMapResponse, "Could not load the target site map.");
     const runtime = await runtimeResponse.json();
     const siteMap = unchanged ? held.map : siteMapResponse ? jsonArray(await siteMapResponse.json()) : null;
     if (!ownsRead()) return false;
@@ -11292,7 +11292,7 @@ function loadScriptOnce(source) {
 
     return new Promise((resolve, reject) => {
       existing.addEventListener("load", () => resolve(), { once: true });
-      existing.addEventListener("error", () => reject(new Error(`Failed to load ${source}`)), { once: true });
+      existing.addEventListener("error", () => reject(new Error(`Could not load ${source}.`)), { once: true });
     });
   }
 
@@ -11310,7 +11310,7 @@ function loadScriptOnce(source) {
       },
       { once: true },
     );
-    script.addEventListener("error", () => reject(new Error(`Failed to load ${source}`)), { once: true });
+    script.addEventListener("error", () => reject(new Error(`Could not load ${source}.`)), { once: true });
     document.head.appendChild(script);
   });
 }
@@ -12080,7 +12080,7 @@ async function renameSessionGroup(from, to) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ from, to: to || null }),
     });
-    await requireOkResponse(response, to ? "Failed to rename the group." : "Failed to ungroup the sessions.");
+    await requireOkResponse(response, to ? "Could not rename the group." : "Could not ungroup the sessions.");
   }
   // What was saved for the old name goes to the new one.
   const renamed = (names) => [...new Set((names || []).flatMap((name) => (name !== from ? [name] : to ? [to] : [])))];
@@ -12232,7 +12232,7 @@ async function moveSessionToGroup(sessionId, group) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ group: group || null }),
   });
-  await requireOkResponse(response, "Failed to move the session.");
+  await requireOkResponse(response, "Could not move the session.");
   unfoldSessionGroup(group);
   await loadSessions({ preserveWorkspaceOwner: true });
 }
@@ -12478,10 +12478,10 @@ async function commitSessionRename({ refocus = false } = {}) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name }),
     });
-    await requireOkResponse(response, "Failed to rename session.");
+    await requireOkResponse(response, "Could not rename the session.");
   } catch (error) {
     edit.pending = false;
-    showToast(error?.message || "Failed to rename session.", "error");
+    showToast(error?.message || "Could not rename the session.", "error");
     if (state.sessionRename === edit && sessionRenameInput) {
       sessionRenameInput.readOnly = false;
     }
@@ -12590,7 +12590,7 @@ function showSessionContextMenu(event, sessionId, place = "dashboard") {
     } else if (action === "folder") {
       revealSessionFolder(sessionId).catch((error) => {
         console.error(error);
-        showToast(error?.message || "Failed to open session folder.", "error");
+        showToast(error?.message || "Could not open the session folder.", "error");
       });
     } else if (action === "delete") {
       deleteSessionById(sessionId);
@@ -12611,7 +12611,7 @@ async function revealSessionFolder(sessionId) {
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/reveal`, {
     method: "POST",
   });
-  await requireOkResponse(response, "Failed to open session folder.");
+  await requireOkResponse(response, "Could not open the session folder.");
   const result = await response.json().catch(() => null);
   if (!result || typeof result !== "object" || Array.isArray(result)
     || result.ok !== true || typeof result.path !== "string" || !result.path.trim()) {
@@ -13203,7 +13203,7 @@ async function deleteSessionById(id) {
     } catch (error) {
       await reconcileSessionsAfterActionError(actionSessionId, actionWorkspaceGeneration);
       console.error("Failed to delete session:", error);
-      showToast(error?.message || "Failed to delete session.", "error");
+      showToast(error?.message || "Could not delete the session.", "error");
       return;
     }
     // Outside the delete's own error handling: the session is gone whatever
@@ -14434,7 +14434,7 @@ async function sendFindingAgain({ id, title }, sessionId, once = "") {
     const path = `/api/findings/${encodeURIComponent(id)}/retest${once}`;
     const response = await fetch(sessionWritePath(path, sessionId), { method: "POST" })
       .finally(() => sending.delete(id));
-    await requireOkResponse(response, "Failed to send the request again.");
+    await requireOkResponse(response, "Could not send the request again.");
     const last = await response.json();
     if (isOpen()) takeFindingCheck({ ...state._findingCheck.finding.check, last });
   } catch (error) {
@@ -14807,7 +14807,7 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
   } catch (error) {
     if (!ownsReveal()) return null;
     console.error("Failed to reveal history transaction:", error);
-    showToast(error?.message || "Failed to show the request in HTTP.", "error", 5000);
+    showToast(error?.message || "Could not show the request in HTTP.", "error", 5000);
     return false;
   } finally {
     // Release our slot after selection changes without repainting the newer UI.
@@ -14866,7 +14866,7 @@ async function sendFindingToReplay(recordId) {
   return runFindingAction("replay", recordId, async (sessionId, isCurrent) => {
     const response = await fetch(transactionPath(recordId, sessionId));
     if (!isCurrent()) return false;
-    await requireOkResponse(response, "Failed to load the finding's request.");
+    await requireOkResponse(response, "Could not load the finding's request.");
     if (!isCurrent()) return false;
     const record = await response.json();
     if (!isCurrent()) return false;
@@ -14926,7 +14926,7 @@ async function sendFindingToFuzzer(recordId) {
     openFuzzerFromRecordLoader(async () => {
       const response = await fetch(transactionPath(recordId, sessionId));
       if (!isCurrent()) return null;
-      await requireOkResponse(response, "Failed to load the finding's request.");
+      await requireOkResponse(response, "Could not load the finding's request.");
       if (!isCurrent()) return null;
       return response.json();
     }, isCurrent));
@@ -14988,7 +14988,7 @@ async function loadScannerConfig(sessionId = currentSessionId()) {
   try {
     const res = await fetch(sessionQueryPath("/api/scanner-config", sessionId));
     if (!scannerConfigContextIsCurrent(sessionId, stateGeneration)) return null;
-    await requireOkResponse(res, "Failed to load scanner settings.");
+    await requireOkResponse(res, "Could not load the scanner settings.");
     const payload = await res.json();
     if (!scannerConfigContextIsCurrent(sessionId, stateGeneration)) return null;
     const config = scannerConfigSnapshot(payload, sessionId);
@@ -15030,7 +15030,7 @@ async function saveScannerConfig(config, sessionId, expectedConfigToken) {
     if (res.status === 428) {
       throw new Error("Scanner settings version is missing. Reopen settings before saving.");
     }
-    await requireOkResponse(res, "Failed to save scanner settings.");
+    await requireOkResponse(res, "Could not save the scanner settings.");
     const payload = await res.json();
     if (!scannerConfigContextIsCurrent(sessionId, stateGeneration)) return null;
     const saved = scannerConfigSnapshot(payload, sessionId);
@@ -15086,7 +15086,7 @@ async function openScannerSettings() {
   } catch (error) {
     if (!isCurrent()) return;
     console.error(error);
-    showToast(error?.message || "Failed to load scanner settings.", "error");
+    showToast(error?.message || "Could not load the scanner settings.", "error");
   }
 }
 
@@ -15212,7 +15212,7 @@ async function saveScannerSettingsFromModal() {
   } catch (error) {
     if (!isCurrent()) return;
     console.error(error);
-    showToast(`${error?.message || "Failed to save scanner settings."} Your draft is still here.`, "error");
+    showToast(`${error?.message || "Could not save the scanner settings."} Your draft is still here.`, "error");
   } finally {
     if (scannerSettingsSavePending === pending) scannerSettingsSavePending = null;
   }
@@ -15234,7 +15234,7 @@ async function refreshScannerQuickToggle() {
     if (!scannerConfigContextIsCurrent(sessionId, stateGeneration)
       || loadGeneration !== scannerConfigLoadGeneration || scannerQuickTogglePending) return;
     console.error(error);
-    showToast(error?.message || "Failed to load scanner settings.", "error");
+    showToast(error?.message || "Could not load the scanner settings.", "error");
   }
 }
 
@@ -15266,7 +15266,7 @@ async function saveScannerQuickToggle() {
   } catch (error) {
     if (!isCurrent()) return;
     console.error(error);
-    showToast(error?.message || "Failed to save scanner settings.", "error");
+    showToast(error?.message || "Could not save the scanner settings.", "error");
     syncQuickToggle(previousEnabled);
   } finally {
     if (scannerQuickTogglePending === pending) {
@@ -15369,7 +15369,7 @@ async function loadOastCallbacks() {
     fetch(sessionQueryPath("/api/oast/callbacks", sessionId)),
     fetch(sessionQueryPath("/api/oast/status", sessionId)),
   ]);
-  await requireOkResponse(cbRes, "Failed to load OAST callbacks.");
+  await requireOkResponse(cbRes, "Could not load the OAST callbacks.");
   const callbacks = jsonArray(await cbRes.json());
   if (sessionId !== currentSessionId()
     || state._oastLoadGeneration !== generation
@@ -15385,7 +15385,7 @@ async function loadOastCallbacks() {
   updateOastBadge();
   // Update registration status display
   try {
-    await requireOkResponse(statusRes, "Failed to load OAST status.");
+    await requireOkResponse(statusRes, "Could not load the OAST status.");
     const status = await statusRes.json() || {};
     if (sessionId !== currentSessionId()
       || state._oastLoadGeneration !== generation
@@ -15672,7 +15672,7 @@ async function requestOastPayload() {
 async function clearOastCallbacks() {
   const sessionId = currentSessionId();
   const response = await fetch(sessionWritePath("/api/oast/callbacks/clear", sessionId), { method: "POST" });
-  await requireOkResponse(response, "Failed to clear OAST callbacks.");
+  await requireOkResponse(response, "Could not clear the OAST callbacks.");
   if (sessionId !== currentSessionId()) {
     return;
   }
@@ -15695,7 +15695,7 @@ async function rescanFindings() {
   try {
     const response = await fetch(sessionWritePath("/api/findings/rescan", sessionId), { method: "POST" });
     if (!isCurrent()) return;
-    await requireOkResponse(response, "Failed to rescan findings.");
+    await requireOkResponse(response, "Could not rescan the findings.");
     if (!isCurrent()) return;
     resetFindingsUiState();
     const refreshGeneration = findingsStateGeneration;
@@ -15711,7 +15711,7 @@ async function rescanFindings() {
   } catch (error) {
     if (!isCurrent()) return;
     console.error(error);
-    showToast(error?.message || "Failed to rescan findings.", "error");
+    showToast(error?.message || "Could not rescan the findings.", "error");
   }
 }
 
@@ -15821,12 +15821,12 @@ function bindFindingsEvents() {
           return withButtonProgress(els.findingsMoreButton, async () => {
             try {
               const response = await fetch(sessionWritePath("/api/findings/clear", sessionId), { method: "POST" });
-              await requireOkResponse(response, "Failed to clear findings.");
+              await requireOkResponse(response, "Could not clear the findings.");
               if (sessionId !== currentSessionId()) return;
               resetFindingsUiState();
             } catch (error) {
               console.error(error);
-              showToast(error?.message || "Failed to clear findings.", "error");
+              showToast(error?.message || "Could not clear the findings.", "error");
             }
           });
         },
@@ -16207,7 +16207,7 @@ async function runSessionFeedAction(action, sessionId) {
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/proxy-port`, {
     method: opening ? "POST" : "DELETE",
   });
-  await requireOkResponse(response, opening ? "Failed to open a port." : "Failed to close the port.");
+  await requireOkResponse(response, opening ? "Could not open a port." : "Could not close the port.");
   await refreshSessionFeeds();
 }
 
@@ -16277,7 +16277,7 @@ async function loadUnreadHosts() {
   if (!sessionId) return;
   try {
     const response = await fetch(sessionQueryPath("/api/transactions/unread-hosts", sessionId));
-    await requireOkResponse(response, "Failed to load the hosts that were not read.");
+    await requireOkResponse(response, "Could not load the hosts that were not read.");
     const unread = await response.json();
     if (read !== state._unreadHostsRead || sessionId !== currentSessionId()) return;
     state.unreadHosts = { sessionId, hosts: unread.hosts, cause: unread.likely_cause };
@@ -16341,7 +16341,7 @@ function showUnreadHosts(anchor) {
       }
     } catch (error) {
       console.error(error);
-      showToast(error?.message || "Failed to pass the host through.", "error");
+      showToast(error?.message || "Could not pass the host through.", "error");
       button.disabled = false;
     }
   });
@@ -16358,14 +16358,14 @@ async function passHostThrough(sessionId, host) {
   // The write replaces the list, and sniper-cli may have added to it since this
   // window read it.
   const response = await fetch(sessionQueryPath("/api/runtime", sessionId));
-  await requireOkResponse(response, "Failed to load runtime settings.");
+  await requireOkResponse(response, "Could not load the runtime settings.");
   const { passthrough_hosts: passed } = await response.json();
   const saved = await postRuntimeSettings("/api/runtime", {
     session_id: sessionId,
     expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
     passthrough_hosts: [...(passed || []), host],
   });
-  await requireOkResponse(saved, "Failed to pass the host through.");
+  await requireOkResponse(saved, "Could not pass the host through.");
   const runtime = await saved.json();
   if (sessionId !== currentSessionId()) return;
   state.runtime = runtime;
@@ -19090,7 +19090,7 @@ async function loadUpstreamPeerSettings() {
       settings.writeConflict = true;
       settings.refused = true;
     }
-    await requireOkResponse(response, "Failed to check the upstream socket peer setting.");
+    await requireOkResponse(response, "Could not check the upstream socket peer setting.");
     const snapshot = validateUpstreamPeerSnapshot(await response.json(), settings.sessionId);
     if (!ownsRead()) return false;
     settings.readFailed = false;
@@ -19116,7 +19116,7 @@ async function loadUpstreamPeerSettings() {
   } catch (error) {
     if (ownsRead()) {
       settings.readFailed = true;
-      settings.error = error?.message || "Failed to check the upstream socket peer setting.";
+      settings.error = error?.message || "Could not check the upstream socket peer setting.";
     }
     return false;
   } finally {
@@ -19177,7 +19177,7 @@ async function saveUpstreamPeerSettings() {
       }
       if (response.status >= 500) throw new Error("The save outcome is unknown. Check status before saving again.");
       rejected = true;
-      await requireOkResponse(response, "Failed to save the upstream socket peer setting.");
+      await requireOkResponse(response, "Could not save the upstream socket peer setting.");
     }
     const snapshot = validateUpstreamPeerAcknowledgement(
       validateUpstreamPeerSnapshot(await response.json(), settings.sessionId), baseline, enabled,
@@ -19323,7 +19323,7 @@ async function loadHistoryRetentionSettings() {
   renderHistoryRetentionSettings();
   try {
     const response = await fetch(sessionQueryPath("/api/transactions/retention", settings.sessionId));
-    await requireOkResponse(response, "Failed to load automatic cleanup settings.");
+    await requireOkResponse(response, "Could not load the automatic cleanup settings.");
     const snapshot = validateHistoryRetentionSnapshot(await response.json(), settings.sessionId);
     if (!ownsRead()) return false;
     const uncertain = settings.uncertain;
@@ -19345,7 +19345,7 @@ async function loadHistoryRetentionSettings() {
       : "";
     return true;
   } catch (error) {
-    if (ownsRead()) settings.error = error?.message || "Failed to load automatic cleanup settings.";
+    if (ownsRead()) settings.error = error?.message || "Could not load the automatic cleanup settings.";
     return false;
   } finally {
     if (ownsRead()) {
@@ -19421,7 +19421,7 @@ async function saveHistoryRetentionSettings() {
       }
       if (response.status >= 500) throw new Error("The save outcome is unknown. Checking saved status; it will not be retried automatically.");
       rejected = true;
-      await requireOkResponse(response, "Failed to save automatic cleanup settings.");
+      await requireOkResponse(response, "Could not save the automatic cleanup settings.");
     }
     const snapshot = validateHistoryRetentionAcknowledgement(
       validateHistoryRetentionSnapshot(await response.json(), settings.sessionId), submittedBaseline, policy,
@@ -20158,7 +20158,7 @@ async function compareResponses(...records) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ before, after }),
   });
-  await requireOkResponse(answer, "Failed to compare the responses.");
+  await requireOkResponse(answer, "Could not compare the responses.");
   return answer.json();
 }
 
@@ -20240,7 +20240,7 @@ function replayChangesHost() {
         view.dispatch({ effects: CM.EditorView.scrollIntoView(first, { y: "nearest", yMargin: 40 }) });
       }
     },
-    fail: (error) => showToast(error?.message || "Failed to compare the responses.", "error"),
+    fail: (error) => showToast(error?.message || "Could not compare the responses.", "error"),
   };
 }
 
@@ -21026,7 +21026,7 @@ function eventLogCopyText(row) {
 
 function bindEventLog() {
   const list = els.eventLogList;
-  const goTo = (entry) => openEventLogEntry(entry).catch((error) => showToast(error?.message || "Failed to open it.", "error"));
+  const goTo = (entry) => openEventLogEntry(entry).catch((error) => showToast(error?.message || "Could not open it.", "error"));
   const narrow = (change) => {
     Object.assign(eventLogView, change, { drawn: EVENT_LOG_PAGE });
     drawEventLog();
@@ -21161,7 +21161,7 @@ function renderMatchReplaceRules() {
         saveMatchReplaceSwitch(rule.id, toggle.checked).catch((error) => {
           if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration) return;
           console.error(error);
-          showToast(error?.message || "Failed to save rule", "error");
+          showToast(error?.message || "Could not save the rule.", "error");
         });
       }
     });
@@ -21261,7 +21261,7 @@ function initializeTargetWorkspace() {
     restoreFocus: (previous) => restoreModalFocus(previous, document.querySelector("[data-target-view].active")),
     copyText: (text, label, isCurrent = () => true) => copyTextToClipboard(text, { isCurrent })
       .then(() => { if (isCurrent()) showToast(label); })
-      .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); }),
+      .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); }),
     sendToReplay: (id, isCurrent = () => true, change = null) => {
       const sessionId = currentSessionId(), generation = workspaceStateGeneration;
       // Dialog openers already invalidate pending Compare reveals. Share that
@@ -21277,7 +21277,7 @@ function initializeTargetWorkspace() {
           if (change) openLikeRequestInReplay(record, change, ownsAction);
           else openTransactionRecordInReplay(record);
         })
-        .catch((error) => { if (ownsAction()) showToast(error?.message || "Failed to open Replay", "error"); });
+        .catch((error) => { if (ownsAction()) showToast(error?.message || "Could not open Replay.", "error"); });
     },
     openInHistory: (id) => jumpToTransaction(id),
     // The desktop app hands an external page to the default browser.
@@ -22170,7 +22170,7 @@ async function compareSelectedFuzzerResult() {
     await pending;
   } catch (error) {
     if (ownsOrigin() && generation === compareLoadGeneration) {
-      showToast(error?.message || "Failed to load comparison.", "error", 4000);
+      showToast(error?.message || "Could not load the comparison.", "error", 4000);
     }
   } finally {
     if (workflow.compareGeneration === generation) workflow.compareGeneration = null;
@@ -22204,7 +22204,7 @@ async function refreshFuzzerSavedRuns() {
   try {
     const response = await fetch(sessionQueryPath("/api/fuzzer/attacks", workflow.sessionId));
     if (!ownsRead()) return;
-    await requireOkResponse(response, "Failed to list saved fuzzer runs.");
+    await requireOkResponse(response, "Could not list the saved Fuzzer runs.");
     const runs = await response.json();
     if (!ownsRead()) return;
     workflow.runs = jsonArray(runs).filter((run) => typeof run?.id === "string" && run.id);
@@ -22221,7 +22221,7 @@ async function refreshFuzzerSavedRuns() {
         : "No saved runs yet.";
     }
   } catch (error) {
-    if (ownsRead() && !preserveReadNotice) workflow.notice = error?.message || "Failed to list saved fuzzer runs.";
+    if (ownsRead() && !preserveReadNotice) workflow.notice = error?.message || "Could not list the saved Fuzzer runs.";
   } finally {
     if (workflow === state.fuzzerResultsWorkflow && workflow.listGeneration === generation) {
       workflow.listBusy = false;
@@ -22283,7 +22283,7 @@ async function readFuzzerSavedRun(action) {
       workflow.notice = "This saved run is no longer available.";
       return;
     }
-    await requireOkResponse(response, "Failed to load saved fuzzer run.");
+    await requireOkResponse(response, "Could not load the saved Fuzzer run.");
     const savedRecord = await response.json();
     const record = normalizeFuzzerAttackRecord(savedRecord);
     if (!ownsSelection()) return;
@@ -22360,7 +22360,7 @@ async function readFuzzerSavedRun(action) {
       );
     }
   } catch (error) {
-    if (ownsSelection()) workflow.notice = error?.message || "Failed to load saved fuzzer run.";
+    if (ownsSelection()) workflow.notice = error?.message || "Could not load the saved Fuzzer run.";
   } finally {
     if (workflow === state.fuzzerResultsWorkflow && workflow.readGeneration === generation) {
       workflow.readBusy = false;
@@ -22663,7 +22663,7 @@ async function hydrateFuzzerAttackRecordById(recordId, sessionId) {
       renderFuzzer();
       return;
     }
-    await requireOkResponse(response, "Failed to load saved fuzzer run.");
+    await requireOkResponse(response, "Could not load the saved Fuzzer run.");
     const detail = await response.json();
     if (!ownsLoad()) {
       return;
@@ -22686,7 +22686,7 @@ async function hydrateFuzzerAttackRecordById(recordId, sessionId) {
     }
     console.error(error);
     if (!state.fuzzerNotice || state.fuzzerNotice === "Loading saved fuzzer run…") {
-      state.fuzzerNotice = error?.message || "Failed to load saved fuzzer run.";
+      state.fuzzerNotice = error?.message || "Could not load the saved Fuzzer run.";
     }
     renderFuzzer();
   }
@@ -22741,7 +22741,7 @@ async function showFuzzerResultDetail(transactionId, selectionKey = `tx:${transa
     const resp = await fetch(transactionPath(transactionId, sessionId));
     if (!ownsSelection()) return;
     if (!resp.ok) {
-      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, `Failed to load the request: ${resp.status}`, { mode: "http" });
+      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, `Could not load the request: ${resp.status}`, { mode: "http" });
       clearFuzzerResponsePane();
       if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
       return;
@@ -23128,7 +23128,7 @@ async function saveMatchReplaceSwitch(ruleId, enabled) {
       body: JSON.stringify({ session_id: owner.sessionId, rules: payload, expected_rules: write.expected }),
     });
     if (await adoptNewerMatchReplaceRules(response, write)) return false;
-    await requireOkResponse(response, "Failed to save Replace rules.");
+    await requireOkResponse(response, "Could not save the Replace rules.");
     const rules = readMatchReplaceRules(await response.json());
     if (!matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
@@ -23259,13 +23259,13 @@ async function saveTargetScopeBlock() {
       expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
       block_out_of_scope: next,
     });
-    await requireOkResponse(response, "Failed to save scope.");
+    await requireOkResponse(response, "Could not save the scope.");
     const runtime = await response.json();
     if (sessionId === currentSessionId()) state.runtime = runtime;
   } catch (error) {
     console.error(error);
     if (sessionId === currentSessionId()) state.runtime = previous;
-    showToast(error?.message || "Failed to save scope.", "error");
+    showToast(error?.message || "Could not save the scope.", "error");
   }
   renderTargetScopeBlock();
 }
@@ -23339,7 +23339,7 @@ async function saveTargetScope(options = {}) {
     if (ownsWorkspace()) showChangedElsewhere(refused, () => ownsWorkspace() && reloadScopeUnderDraft());
     return false;
   }
-  await requireOkResponse(response, "Failed to save scope.");
+  await requireOkResponse(response, "Could not save the scope.");
   const runtime = await response.json();
   state.targetScopeBegan = savedOver(state.targetScopeBegan, lists, scopeLists(runtime));
   // Even a save superseded by a newer editor changed server-side scope. Fence
@@ -23532,8 +23532,8 @@ function fuzzerSetupNode(id) {
 
 function fuzzerSetupError(error) {
   const notice = fuzzerSetupNode("fuzzerPreflightNotice");
-  if (notice) notice.textContent = error?.message || String(error || "Unable to update Fuzzer setup.");
-  showToast(error?.message || "Unable to update Fuzzer setup.", "error", 4000);
+  if (notice) notice.textContent = error?.message || String(error || "Could not update the Fuzzer setup.");
+  showToast(error?.message || "Could not update the Fuzzer setup.", "error", 4000);
 }
 
 function fuzzerPayloadCount(text) {
@@ -24338,12 +24338,12 @@ async function sendRecordToSequence(record, isCurrent = null) {
 
 function handleSendActionError(error) {
   console.error(error);
-  showToast(error?.message || "Failed to send selected item.", "error");
+  showToast(error?.message || "Could not send the selected item.", "error");
 }
 
 function handleClipboardActionError(error) {
   console.error(error);
-  showToast(error?.message || "Failed to copy selected item.", "error");
+  showToast(error?.message || "Could not copy the selected item.", "error");
 }
 
 function handleReplayActionError(error) {
@@ -24713,7 +24713,7 @@ async function runFuzzerAttack() {
       template = parseFuzzerRequestTemplate(fuzzerReqText, fallback);
     } catch (parseErr) {
       clearFuzzerAttackRecord();
-      state.fuzzerNotice = parseErr.message || "Failed to parse the request template.";
+      state.fuzzerNotice = parseErr.message || "Could not parse the request template.";
       scheduleWorkspaceStateSave();
       renderFuzzer();
       return;
@@ -25006,8 +25006,8 @@ async function loadSequences({ sessionId = currentSequenceSessionId() } = {}) {
     fetch(sequenceSessionPath("/api/sequences", sessionId)),
     fetch(sequenceSessionPath("/api/sequence-runs?limit=200", sessionId)),
   ]);
-  await requireOkResponse(defsResp, "Failed to load sequences.");
-  await requireOkResponse(runsResp, "Failed to load sequence runs.");
+  await requireOkResponse(defsResp, "Could not load the sequences.");
+  await requireOkResponse(runsResp, "Could not load the sequence runs.");
   const definitions = jsonArray(await defsResp.json());
   const pastRuns = jsonArray(await runsResp.json());
   if (!isCurrentSequenceSession(sessionId)
@@ -25074,7 +25074,7 @@ async function createNewSequence() {
   if (!isCurrentSequenceSession(sessionId)) {
     return false;
   }
-  await requireOkResponse(response, "Failed to create sequence.");
+  await requireOkResponse(response, "Could not create the sequence.");
   if (!isCurrentSequenceSession(sessionId)) {
     return false;
   }
@@ -25524,7 +25524,7 @@ async function saveCurrentSequence({
   if (!skipPostSaveStateSync && !isCurrentSequenceSession(sessionId)) {
     return false;
   }
-  await requireOkResponse(response, "Failed to save sequence.");
+  await requireOkResponse(response, "Could not save the sequence.");
   if (!skipPostSaveStateSync && !isCurrentSequenceSession(sessionId)) {
     return false;
   }
@@ -25599,7 +25599,7 @@ async function deleteSequence(id) {
   if (!isCurrentSequenceSession(sessionId)) {
     return;
   }
-  await requireOkResponse(response, "Failed to delete sequence.");
+  await requireOkResponse(response, "Could not delete the sequence.");
   if (!isCurrentSequenceSession(sessionId)) {
     return;
   }
@@ -25994,7 +25994,7 @@ async function showPastSequenceRun(id) {
   const selectionGeneration = state.sequenceSelectionGeneration;
   const shownId = state.sequenceRunResult?.id;
   const response = await fetch(sequenceSessionPath(`/api/sequence-runs/${encodeURIComponent(id)}`, sessionId));
-  await requireOkResponse(response, "Failed to load the run.");
+  await requireOkResponse(response, "Could not load the run.");
   const run = normalizeSequenceRunResult(await response.json());
   // A newer click, another sequence or a run that ended meanwhile owns the pane.
   if (state.sequencePastRunRequest !== request || !isCurrentSequenceSession(sessionId)
@@ -26054,7 +26054,7 @@ async function toggleIntercept() {
       expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
       intercept_enabled: desiredInterceptEnabled,
     });
-    await requireOkResponse(runtimeResponse, "Failed to update intercept mode.");
+    await requireOkResponse(runtimeResponse, "Could not update the intercept mode.");
     const runtime = await runtimeResponse.json();
     if (requestSeq !== _interceptToggleRequestSeq || sessionId !== currentSessionId()) {
       return;
@@ -26075,7 +26075,7 @@ async function toggleIntercept() {
       return;
     }
     console.error(error);
-    showToast(error?.message || "Failed to update intercept mode.", "error");
+    showToast(error?.message || "Could not update the intercept mode.", "error");
     if (state.runtime) {
       state.runtime.intercept_enabled = previousInterceptEnabled;
       renderInterceptStatus();
@@ -27093,7 +27093,7 @@ async function sendReplay() {
     target = getRepeaterTargetConfig(tab, request);
   } catch (e) {
     tab.responseRecord = null;
-    tab.notice = e.message || "Failed to parse request.";
+    tab.notice = e.message || "Could not parse the request.";
     els.replayFollowRedirectButton?.classList.add("hidden");
     els.replayResponseMeta.textContent = "Error";
     renderReplayResponseView(tab.notice);
@@ -27166,7 +27166,7 @@ async function sendReplay() {
       if (e.name === "AbortError") return; // cancelled
       tab = await replayTabOfSend(send);
       if (!tab) return;
-      const notice = e?.message || "Failed to send replay.";
+      const notice = e?.message || "Could not send the request.";
       const draftUnchanged = replaySentDraftUnchanged(tab, requestText, target);
       if (draftUnchanged) {
         tab.responseRecord = null;
@@ -27396,7 +27396,7 @@ async function followRedirect() {
     currentRequest = parseEditableRawRequest(replayReqText, fallback);
     httpVersion = replayEffectiveHttpVersion(currentRequest, replayReqText, tab.httpVersionMode);
   } catch (e) {
-    const message = e?.message || "Failed to parse request.";
+    const message = e?.message || "Could not parse the request.";
     els.replayResponseMeta.textContent = "Error";
     showToast(message, "error");
     return;
@@ -27631,7 +27631,7 @@ async function followRedirect() {
       if (e.name === "AbortError") return;
       tab = await replayTabOfSend(send);
       if (!tab) return;
-      const notice = e?.message || "Failed to follow redirect.";
+      const notice = e?.message || "Could not follow the redirect.";
       const draftUnchanged = replaySentDraftUnchanged(tab, requestText, target);
       if (draftUnchanged) {
         tab.responseRecord = null;
@@ -32366,10 +32366,10 @@ function serviceMapFilterSummary() {
 async function openCertificateFolder() {
   try {
     const response = await fetch("/api/certificates/reveal", { method: "POST" });
-    await requireOkResponse(response, "Failed to open certificate folder.");
+    await requireOkResponse(response, "Could not open the certificate folder.");
   } catch (error) {
     console.error("Failed to open certificate folder:", error);
-    showToast(error?.message || "Failed to open certificate folder.", "error");
+    showToast(error?.message || "Could not open the certificate folder.", "error");
   }
 }
 
@@ -37825,7 +37825,7 @@ function interceptRecordAsTransactionShape(intercept) {
 async function loadInterceptForMenu(interceptId) {
   const sessionId = currentSessionId();
   const response = await fetch(sessionQueryPath(`/api/intercepts/${interceptId}`, sessionId));
-  await requireOkResponse(response, "Failed to load the intercepted request.");
+  await requireOkResponse(response, "Could not load the intercepted request.");
   return response.json();
 }
 
@@ -37971,18 +37971,18 @@ async function beginNoteEdit(cell, transactionId) {
   cell.dataset.noteLoading = "true";
   try {
     const response = await fetch(transactionPath(transactionId, sessionId));
-    await requireOkResponse(response, "Failed to load note.");
+    await requireOkResponse(response, "Could not load the note.");
     const record = await response.json();
     if (!record || typeof record !== "object" || Array.isArray(record)
       || (record.user_note != null && typeof record.user_note !== "string")) {
-      throw new Error("Failed to load note: invalid response.");
+      throw new Error("Could not load the note: invalid response.");
     }
     current = record.user_note || "";
     mayOpen = isCurrent();
   } catch (error) {
     // A failed read is not an empty note: editing it could overwrite saved text.
     if (isCurrent()) {
-      showToast(error?.message || "Failed to load note.", "error");
+      showToast(error?.message || "Could not load the note.", "error");
     }
     return;
   } finally {
@@ -38353,8 +38353,8 @@ async function flushPendingAnnotations(transactionId, options = {}) {
       return false;
     }
     if (!response.ok) {
-      failureMessage = await response.text().catch(() => "Failed to save annotation");
-      throw new Error(failureMessage || "Failed to save annotation");
+      failureMessage = await response.text().catch(() => "Could not save the annotation.");
+      throw new Error(failureMessage || "Could not save the annotation.");
     }
     const summary = await response.json();
     if (entry.retentionDeleted) return false;
@@ -38446,7 +38446,7 @@ async function flushPendingAnnotations(transactionId, options = {}) {
     if (entry.retentionDeleted) return false;
     console.error("Failed to update annotations:", error);
     if (currentSessionId() === sessionId) {
-      showToast(failureMessage || error.message || "Failed to save annotation", "error");
+      showToast(failureMessage || error.message || "Could not save the annotation.", "error");
       loadTransactions(true).catch((reloadError) => console.error(reloadError));
     }
     if (options.throwOnError) {
@@ -39370,7 +39370,7 @@ function copyMessageContentForRecord(record, format, { isCurrent = () => true } 
         : `Copied raw ${side}`;
   return copyTextToClipboard(text, { isCurrent })
     .then(() => { if (isCurrent()) showToast(label); })
-    .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); });
+    .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); });
 }
 
 function recordToFormat(record, format) {
@@ -39418,7 +39418,7 @@ function copyReplayUrl(tab = getActiveReplayTab()) {
   const port = target.port || "";
   const path = String(deriveRepeaterRequest(tab).path || "/").replace(/ /g, "%20");
   const url = buildUrlFromTarget(scheme, host, port, path);
-  copyTextToClipboard(url).then(() => showToast("Copied URL")).catch(() => showToast("Failed to copy", "error"));
+  copyTextToClipboard(url).then(() => showToast("Copied URL")).catch(() => showToast("Could not copy.", "error"));
 }
 
 function parseCurlCommand(text) {
@@ -40132,7 +40132,7 @@ function initReplayContextMenu() {
         const format = action.replace("copy-as-", "");
         const text = replayRequestToFormat(format, tab);
         if (text) {
-          copyTextToClipboard(text).then(() => showToast(`Copied as ${format}`)).catch(() => showToast("Failed to copy", "error"));
+          copyTextToClipboard(text).then(() => showToast(`Copied as ${format}`)).catch(() => showToast("Could not copy.", "error"));
         }
       } else if (action === "import-curl") {
         openCurlImportModal();
@@ -41685,5 +41685,5 @@ function getCMView(key) {
 
 init().catch((error) => {
   console.error(error);
-  els.historyMeta.textContent = "Failed to load Sniper.";
+  els.historyMeta.textContent = "Could not load Sniper.";
 });

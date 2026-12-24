@@ -94,6 +94,6 @@ for (const outcome of ['success', 'http-error', 'network-error']) test(`Fuzzer l
   await job; f.assertNames();
   assert.deepEqual(loadingNames, Object.values(labels));
   assert.equal(f.detailView('Req').getContent(), outcome === 'success' ? 'request-synthetic'
-    : outcome === 'http-error' ? 'Failed to load the request: 503' : 'Error: synthetic offline');
+    : outcome === 'http-error' ? 'Could not load the request: 503' : 'Error: synthetic offline');
   assert.equal(f.detailView('Res').getContent(), outcome === 'success' ? 'response-synthetic' : '');
 });

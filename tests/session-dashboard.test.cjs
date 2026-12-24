@@ -16,7 +16,7 @@ function fixture() {
     // No workspace is loaded, as at start-up, unless a test says otherwise.
     workspaceLoaded: false,
     fetch: async () => response([]),
-    requireOkResponse: async res => { if (!res.ok) throw new Error("Failed to load sessions."); },
+    requireOkResponse: async res => { if (!res.ok) throw new Error("Could not load the sessions."); },
     renderDashboard: () => rendered.push([...state.sessions]),
     handleWorkspaceActionError: error => errors.push(error),
     console: { error() {} },

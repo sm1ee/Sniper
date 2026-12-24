@@ -155,7 +155,7 @@ for (const [controller, run] of Object.entries(controllers)) {
     });
   }
 
-  for (const notice of ["", "Cancelled.", "Failed to parse request.", "Response removed by retention."]) {
+  for (const notice of ["", "Cancelled.", "Could not parse the request.", "Response removed by retention."]) {
     test(`${controller}: an empty response keeps the ${JSON.stringify(notice)} notice as text`, () => {
       const f = fixture();
       f.tab.responseRecord = null;

@@ -121,7 +121,7 @@ for (const [label, payload] of [["null", null], ["empty object", {}], ["array", 
   test(`${label} detail cannot masquerade as the selected saved connection and supports retry`, async () => {
     const f = fixture(); f.click("fixture-a"); f.succeed(0, payload); await tick();
     assert.equal(f.state.selectedWebsocketRecord, null);
-    assert.match(f.els.websocketHandshakeCM.textContent, /Failed to load the WebSocket connection/);
+    assert.match(f.els.websocketHandshakeCM.textContent, /Could not load the WebSocket connection/);
     assert.match(f.els.websocketFramesBody.innerHTML, /Select the connection again/);
     assert.equal(f.c._websocketDetailPendingPromise, null);
     f.click("fixture-a"); f.succeed(1, record("fixture-a")); await tick();
@@ -142,7 +142,7 @@ for (const failure of ["network", "JSON", "HTTP"]) {
     assert.equal(f.state.selectedWebsocketRecord, null);
     assert.equal(f.state.selectedFrameIdx, null, "an unavailable record cannot keep a selected frame");
     assert.equal(f.els.frameDetailPanel.classList.contains("hidden"), true);
-    assert.match(f.els.websocketHandshakeCM.textContent, /Failed to load the WebSocket connection/);
+    assert.match(f.els.websocketHandshakeCM.textContent, /Could not load the WebSocket connection/);
     f.click("fixture-a"); f.succeed(2, record("fixture-a")); await tick(); f.clickFrame(0);
     assert.equal(f.state.selectedFrameIdx, 0); assert.equal(f.els.frameDetailPanel.classList.contains("hidden"), false);
   });
@@ -214,7 +214,7 @@ test("empty frames render a completed empty state instead of a loading or failur
 for (const trigger of ["row click", "keyboard selection", "scheduled refresh"]) {
   test(`${trigger} retry replaces the previous failure with a loading state immediately`, async () => {
     const f = fixture(); f.click("fixture-a"); f.requests[0].reject(new Error("Synthetic failure")); await tick();
-    assert.match(f.els.websocketHandshakeCM.textContent, /Failed to load/);
+    assert.match(f.els.websocketHandshakeCM.textContent, /Could not load/);
     let loading;
     if (trigger === "row click") f.click("fixture-a");
     if (trigger === "keyboard selection") loading = f.c.selectWebsocketSession("fixture-a");

@@ -135,7 +135,7 @@ for (const priorDetail of [false, true]) {
       assert.equal(f.state.selectedRecord.id, "fixture-a");
       assert.match(f.els.requestView.textContent, /x-fixture-request: fixture-a/);
       assert.match(f.els.responseView.textContent, /x-fixture-response: fixture-a/);
-      assert.doesNotMatch(f.view(), /Failed to load/);
+      assert.doesNotMatch(f.view(), /Could not load/);
     });
   }
 }
