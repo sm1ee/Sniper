@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::{
     api,
-    event_log::EventLevel,
+    event_log::{count_of, EventLevel},
     model::{EditableRequest, RequestTargetOverride},
     proxy::{self, SentFrom},
     session::SessionContext,
@@ -406,7 +406,6 @@ pub(crate) async fn send(
     by_agent: bool,
 ) -> SentAtOnce {
     let asked = sends.len();
-    let first = sends[0].request.clone();
     let mut lanes: Vec<(AtOnceRequest, VecDeque<usize>)> = Vec::new();
     let mut slots = Vec::new();
     for (at, sent) in sends.iter().enumerate() {
@@ -530,6 +529,19 @@ pub(crate) async fn send(
         ended.push(end);
     }
     ended.sort_by_key(|(at, _)| *at);
+    // A row has the host that its request went to.
+    let row = ended.iter().find_map(|(_, end)| match end {
+        Ok(record) => Some(record),
+        Err(error) => error.record(),
+    });
+    let first = &sends[0].request;
+    let mut what = match row {
+        Some(row) => proxy::request_for_the_log(&row.method, &row.host, &row.path),
+        None => proxy::request_for_the_log(&first.method, &first.host, &first.path),
+    };
+    if sends.iter().any(|sent| sent.request != *first) {
+        what += &format!(" and {}", count_of(asked - 1, "other"));
+    }
     let answers = kinds(ended);
     let sent = SentAtOnce {
         session_id: session.id(),
@@ -540,7 +552,7 @@ pub(crate) async fn send(
         server_takes,
         answers,
     };
-    log(session, &first, &sent).await;
+    log(session, &what, &sent).await;
     sent
 }
 
@@ -588,7 +600,7 @@ fn kinds(ended: Vec<Ended>) -> Vec<AnswerKind> {
 }
 
 /// One line for them all.
-async fn log(session: &SessionContext, first: &EditableRequest, sent: &SentAtOnce) {
+async fn log(session: &SessionContext, what: &str, sent: &SentAtOnce) {
     let answers: Vec<_> = sent
         .answers
         .iter()
@@ -598,10 +610,9 @@ async fn log(session: &SessionContext, first: &EditableRequest, sent: &SentAtOnc
         })
         .collect();
     let message = format!(
-        "{} of {} at the same moment, {}: {}",
+        "{} of {} at the same moment, {what}: {}",
         sent.together,
         sent.asked,
-        proxy::request_for_the_log(&first.method, &first.host, &first.path),
         answers.join(", ")
     );
     let row = sent.answers.iter().flat_map(|kind| &kind.transaction_ids);

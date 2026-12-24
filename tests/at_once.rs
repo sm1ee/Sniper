@@ -488,6 +488,28 @@ async fn each_of_several_requests_goes_once() {
         "{answer}"
     );
     assert!(failed["error"].is_string());
+    let log = bench.state.session().await.event_log.list(None).await;
+    let line = &log.iter().find(|it| it.source == "replay").unwrap().message;
+    let said =
+        format!("3 of 4 at the same moment, POST {first}/a and 3 others: 3 × 200, 1 × no answer");
+    assert_eq!(*line, said);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_names_where_they_went() {
+    let bench = Bench::new().await;
+    let origin = Origin::default();
+    let addr = origin.clone().listen(None).await;
+    let mut tab = request("http", addr, "/redeem", "a=1");
+    tab["request"]["host"] = json!("shop.example.com");
+    tab["request"]["headers"][0]["value"] = json!("shop.example.com");
+    let port = addr.port().to_string();
+    tab["target"] = json!({ "scheme": "http", "host": "127.0.0.1", "port": port });
+    bench.at_once(json!([tab]), 3).await;
+    let log = bench.state.session().await.event_log.list(None).await;
+    let line = &log.iter().find(|it| it.source == "replay").unwrap().message;
+    let said = format!("3 of 3 at the same moment, POST {addr}/redeem: 3 × 200");
+    assert_eq!(*line, said);
 }
 
 // It would go out as the last of what is sent, and the server answers and goes
