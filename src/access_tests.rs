@@ -52,6 +52,9 @@ async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
                 "orders": 412,
             }))
         }
+        // Wants a second sign-in of whoever is not at home in it.
+        ("/vault/7", Some("bob")) => refused(StatusCode::UNAUTHORIZED),
+        ("/vault/7", _) => given(order),
         ("/me", Some(who)) => given(json!({ "name": who })),
         // An error, with 200.
         ("/notes/7", Some("ada")) => given(json!({ "text": "buy milk" })),
@@ -360,14 +363,39 @@ async fn an_account_that_is_signed_out_is_named() {
     let ids = [
         app.walk("/invoices/7", &[("cookie", ADA)]).await,
         app.walk("/me", &[("cookie", ADA)]).await,
+        // Whoever asks is given this one.
+        app.walk("/news", &[("cookie", ADA)]).await,
+        app.walk("/soft/7", &[("cookie", ADA)]).await,
     ];
-    let check = app.check(json!({ "requests": ids, "as": ["bob"] })).await;
-    assert_eq!(check.summary.ended, ["bob"]);
-    assert_eq!(
-        check.rows[0].accounts["bob"].verdict,
-        Some(Verdict::Refused)
-    );
-    assert!(check.rows[0].signed_out.is_none());
+    for signed_out in [false, true] {
+        let asked = match signed_out {
+            true => &ids[..],
+            false => &ids[..3],
+        };
+        let check =
+            app.check(json!({ "requests": asked, "as": ["bob"], "signed_out": signed_out }));
+        let check = check.await;
+        assert_eq!(check.summary.ended, ["bob"], "{signed_out}");
+        let row = check.rows.iter().find(|row| row.path == "/invoices/7");
+        let row = row.unwrap();
+        assert_eq!(row.accounts["bob"].verdict, Some(Verdict::Refused));
+        assert_eq!(row.signed_out.is_some(), signed_out);
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_one_page_turns_away_is_not_signed_out() {
+    let app = App::new().await;
+    app.save("bob", BOB).await;
+    let ids = [
+        app.walk("/vault/7", &[("cookie", ADA)]).await,
+        app.walk("/news", &[("cookie", ADA)]).await,
+        app.walk("/me", &[("cookie", ADA)]).await,
+    ];
+    for signed_out in [false, true] {
+        let check = app.check(json!({ "requests": ids, "as": ["bob"], "signed_out": signed_out }));
+        assert!(check.await.summary.ended.is_empty(), "{signed_out}");
+    }
 }
 
 #[tokio::test]

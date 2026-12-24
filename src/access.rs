@@ -69,7 +69,7 @@ pub struct AccessSummary {
     pub planned: usize,
     pub sent: usize,
     pub stand_out: usize,
-    /// The accounts that looked signed out wherever they asked.
+    /// The accounts that looked signed out, and were given no more than that.
     pub ended: Vec<String>,
 }
 
@@ -138,10 +138,25 @@ impl AccessCheck {
         summary.stand_out += usize::from(row.stands_out);
         rows.push(row);
         rows.sort_by_key(|row| (!row.stands_out, row.number, row.request));
+        // An account that has gone still gets the public pages. What shows that
+        // it is there is an answer that signed out did not get.
+        let as_nobody = |it: &AccessAnswer, row: &AccessRow| {
+            let Some(nobody) = row.signed_out.as_ref().filter(|_| it.status.is_some()) else {
+                return true;
+            };
+            let same = Some(Verdict::Same);
+            it.status == nobody.status && (it.verdict != same || nobody.verdict == same)
+        };
         let ended = |name: &&String| {
-            let answers = rows.iter().filter_map(|row| row.accounts.get(*name));
-            let mut answers = answers.peekable();
-            answers.peek().is_some() && answers.all(|it| it.why.as_deref() == Some(SIGNED_OUT))
+            let answers = rows
+                .iter()
+                .filter_map(|row| Some((row.accounts.get(*name)?, row)));
+            let (gone, rest): (Vec<_>, Vec<_>) =
+                answers.partition(|(it, _)| it.why.as_deref() == Some(SIGNED_OUT));
+            match summary.signed_out {
+                true => !gone.is_empty() && rest.iter().all(|(it, row)| as_nobody(it, row)),
+                false => gone.len() > rest.len(),
+            }
         };
         summary.ended = summary.accounts.iter().filter(ended).cloned().collect();
     }
