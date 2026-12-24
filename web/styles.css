@@ -4038,12 +4038,12 @@ input.switch-input:focus-visible {
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 
-.history-row.selected {
-  outline: 1px solid var(--point-border);
-  outline-offset: -1px;
-}
-
-.history-row.selected > td {
+/* The selected row of every list. Findings has its own. */
+.history-row.selected > td,
+.session-table .history-row.selected > td,
+.fuzzer-result-selected > td,
+.recon-table tbody tr.recon-selected > td,
+.websocket-frames-column tr.frame-selected > td {
   background: var(--point-soft);
 }
 
@@ -5415,11 +5415,6 @@ body.pane-resizing-y {
   white-space: nowrap;
 }
 
-/* Selected fuzzer result row */
-.fuzzer-result-selected {
-  background: var(--point-soft) !important;
-}
-
 .fuzzer-shell .panel-toolbar h2 {
   font-size: var(--font-md);
   line-height: 1.22;
@@ -6164,24 +6159,11 @@ button.target-path-item:focus-visible {
   word-break: break-all;
 }
 
-.websocket-frames-column tr.frame-selected {
-  outline: 1px solid var(--point-border);
-  outline-offset: -1px;
-}
-.websocket-frames-column tr.frame-selected td {
-  background: var(--point-soft);
-}
 .websocket-frames-column .ws-frame-window-row td {
   color: var(--text-dim);
   font-size: var(--font-xs);
   text-align: center;
   background: rgba(255, 255, 255, 0.025);
-}
-.websocket-frames-column .mini-table tr.frame-selected td:first-child {
-  box-shadow: inset 1px 0 0 var(--point-border);
-}
-.websocket-frames-column .mini-table tr.frame-selected td:last-child {
-  box-shadow: inset -1px 0 0 var(--point-border);
 }
 
 .websocket-workbench .dual-code-panel,
@@ -7036,11 +7018,6 @@ button.utility-button.replay-tab-add {
   padding: 6px 12px;
 }
 
-.mini-table .history-row.selected > td {
-  background: var(--point-soft);
-  border-bottom-color: var(--point-soft);
-}
-
 /* The Logger. A row is one line: when, where in the app, and what. */
 .event-log {
   position: relative;
@@ -7258,15 +7235,6 @@ button.utility-button.replay-tab-add {
 
 .session-table .history-row:hover td {
   background: color-mix(in srgb, var(--text) 4%, transparent);
-}
-
-.session-table .history-row.selected td {
-  background: var(--point-soft);
-  border-bottom-color: var(--point-soft);
-}
-
-.session-table .history-row.selected td:first-child {
-  box-shadow: inset 2px 0 0 var(--point);
 }
 
 .session-table .detail-chip,
@@ -7791,7 +7759,8 @@ button.utility-button.replay-tab-add {
 .findings-table .history-row { cursor: pointer; }
 .findings-table .history-row:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .findings-table .history-row.selected {
-  outline-color: var(--findings-selected-border);
+  outline: 1px solid var(--findings-selected-border);
+  outline-offset: -1px;
 }
 .findings-table .history-row.selected td {
   background: var(--findings-selected-bg);
@@ -8196,14 +8165,6 @@ button.utility-button.replay-tab-add {
 .session-context-menu .context-menu-field {
   width: 180px;
   margin: 2px 6px;
-}
-
-.mini-table .history-row.selected > td:first-child {
-  box-shadow: inset 1px 0 0 var(--point-border);
-}
-
-.mini-table .history-row.selected > td:last-child {
-  box-shadow: inset -1px 0 0 var(--point-border);
 }
 
 .editor-panel {
@@ -8965,11 +8926,6 @@ button.utility-button.replay-tab-add {
 .danger-action:active,
 .accent-action:active,
 .utility-button:active,
-/* The marks stay in sight when the text is cut. */
-.match-replace-find { display: flex; gap: 8px; }
-.match-replace-find > :first-child { overflow: hidden; text-overflow: ellipsis; }
-.match-replace-mark { flex: none; color: var(--text-soft); }
-
 .modal-close:active,
 .sub-tab:active,
 .view-tab:active,
@@ -8995,6 +8951,11 @@ button.utility-button.replay-tab-add {
 #matchReplacePanel .mini-table thead th {
   text-transform: none;
 }
+
+/* The marks stay in sight when the text is cut. */
+.match-replace-find { display: flex; gap: 8px; }
+.match-replace-find > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.match-replace-mark { flex: none; color: var(--text-soft); }
 
 .match-replace-search-group {
   display: grid;
@@ -9643,11 +9604,6 @@ button.utility-button.replay-tab-add {
   }
 
   .summary-list,
-/* Alone with the status, the menu still stands at the end. */
-#oastPanel .filter-actions {
-  margin-left: auto;
-}
-
   .header-row,
   .modal-list {
     grid-template-columns: 1fr;
@@ -9672,6 +9628,11 @@ button.utility-button.replay-tab-add {
 
 #oastPanel .search-box {
   max-width: none;
+}
+
+/* Alone with the status, the menu still stands at the end. */
+#oastPanel .filter-actions {
+  margin-left: auto;
 }
 
 #oastStatusText.registered {
@@ -11471,7 +11432,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
    handle that crossed the edge; this one stays inside its cell. */
 .mini-table .table-col-resize { right: 0; width: 10px; }
 .mini-table .table-col-resize::after { left: auto; right: 0; transform: none; }
-.recon-table .recon-selected { background: var(--selection); }
 .recon-method, .recon-url-cell { font-family: var(--mono); }
 #reconEndpoints tr[data-endpoint-key] td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .recon-empty { padding: 14px; margin: 0; color: var(--text-dim); }
