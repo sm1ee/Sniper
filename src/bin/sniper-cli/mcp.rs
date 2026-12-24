@@ -1971,12 +1971,11 @@ struct Outgoing {
 
 fn outgoing(tab: &ReplayTabState) -> Result<Outgoing> {
     ensure_http_replay_tab(tab, &tab.sequence.to_string())?;
-    let parsed =
-        parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+    let (request, target, http_version) = replay_tab_request(tab)?;
     Ok(Outgoing {
-        http_version: replay_send_http_version(tab, &parsed),
-        target: replay_send_target_for_tab(tab, &parsed.request)?,
-        request: parsed.request,
+        request,
+        target,
+        http_version,
     })
 }
 

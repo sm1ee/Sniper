@@ -4362,6 +4362,32 @@ async fn the_agent_takes_the_person_to_a_screen() {
     }
 }
 
+/// The person writes a request in a new tab, whose server is in the fields
+/// beside it. Replay sends that without a `Host`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_a_tab_whose_request_names_no_host() {
+    let fixture = Fixture::start().await;
+    let (host, port) = fixture.shop.split_once(':').unwrap();
+    let tab = json!({
+        "id": "typed", "type": "http", "sequence": 1,
+        "base_request": {
+            "scheme": "https", "host": "", "method": "GET", "path": "/", "headers": [],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        },
+        "request_text": "GET /orders/1002 HTTP/1.1\n\n",
+        "target_scheme": "http", "target_host": host, "target_port": port,
+    });
+    fixture
+        .save_as_the_window(|workspace| workspace["replay"]["tabs"] = json!([tab]))
+        .await;
+    let (tools, _messages) = fixture.agent();
+    let copy = tools.call("replay_open", json!({ "from_tab": 1 })).await;
+    let copy = copy.unwrap();
+    let to = format!("It goes to http://{}.", fixture.shop);
+    assert!(copy.contains(&to), "{copy}");
+    assert!(copy.contains("GET /orders/1002 HTTP/1.1\n"), "{copy}");
+}
+
 /// Stop ends a run and not the conversation, which goes on with a new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_tabs_of_an_agent_that_was_stopped_stay_its_own() {

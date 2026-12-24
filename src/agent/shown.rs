@@ -8,7 +8,7 @@
 use crate::{
     api::{authorities_equivalent_for_origin, names_a_server, normalize_replay_http_version},
     model::{BodyEncoding, EditableRequest, HeaderRecord, RequestTargetOverride},
-    proxy::goes_to,
+    proxy::{goes_to, server_authority},
     workspace::ReplayTabState,
 };
 
@@ -23,10 +23,6 @@ pub struct Written {
 
 impl Written {
     pub fn of(tab: &ReplayTabState) -> Self {
-        let mut base = tab.base_request.clone();
-        if let Some(base) = &mut base {
-            base.body.clear();
-        }
         // The port of its `Host` is none of the target's.
         let port = match (&*tab.target_scheme, &*tab.target_port) {
             (scheme, "") if !tab.target_host.is_empty() => match scheme {
@@ -35,6 +31,17 @@ impl Written {
             },
             (_, port) => port,
         };
+        let mut base = tab.base_request.clone();
+        if let Some(base) = &mut base {
+            base.body.clear();
+            let (scheme, host) = (tab.target_scheme.trim(), tab.target_host.trim());
+            let is_given = !scheme.is_empty() && !host.is_empty();
+            // `read_replay_tab` of `sniper-cli`: a text without a server goes to
+            // the one beside it.
+            if let (true, Ok(port)) = (is_given && !names_a_server(&base.host), port.parse()) {
+                base.host = server_authority(scheme, host, port);
+            }
+        }
         Self {
             text: tab.request_text.clone(),
             base,

@@ -1657,7 +1657,7 @@ pub(crate) fn goes_to(
 }
 
 /// A server as a URL names it: its port only where that is not the scheme's own.
-fn server_authority(scheme: &str, host: &str, port: u16) -> String {
+pub(crate) fn server_authority(scheme: &str, host: &str, port: u16) -> String {
     let host = build_authority_without_port(host);
     if default_port_for_scheme(scheme).ok() == Some(port) {
         return host;
