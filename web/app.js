@@ -27037,6 +27037,21 @@ function showFailedReplaySend(tab, tabId, draftUnchanged, notice) {
   if (!drawn || state.activeTool !== "replay") showToast(notice, "error");
 }
 
+// The fields are those of the open tab, which takes a target from them only
+// when it is a valid one.
+function replayTargetFieldsAreValid() {
+  const targetValidation = validateManualRepeaterTargetInput(
+    els.replayHostInput.value,
+    els.replayPortInput.value,
+  );
+  setReplayTargetInputValidity(targetValidation);
+  if (!targetValidation.valid) {
+    els.replayHostInput.reportValidity();
+    els.replayPortInput.reportValidity();
+  }
+  return targetValidation.valid;
+}
+
 async function sendReplay() {
   let tab = getActiveReplayTab();
   if (!tab || tab.type === "websocket") {
@@ -27046,16 +27061,7 @@ async function sendReplay() {
     return;
   }
 
-  const targetValidation = validateManualRepeaterTargetInput(
-    els.replayHostInput.value,
-    els.replayPortInput.value,
-  );
-  setReplayTargetInputValidity(targetValidation);
-  if (!targetValidation.valid) {
-    els.replayHostInput.reportValidity();
-    els.replayPortInput.reportValidity();
-    return;
-  }
+  if (!replayTargetFieldsAreValid()) return;
 
   let request, requestText, target;
   try {
@@ -28159,6 +28165,7 @@ function showReplaySendMenu(event) {
 
 // Each of `tabs` once, or a single one many times.
 function sendReplayTabsAtOnce(tabs, summary) {
+  if (tabs.includes(getActiveReplayTab()) && !replayTargetFieldsAreValid()) return;
   let requests;
   try {
     if (tabs.length > SniperAtOnce.MOST) throw new Error(`No more than ${SniperAtOnce.MOST} requests go out at once.`);

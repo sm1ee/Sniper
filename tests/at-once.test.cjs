@@ -106,14 +106,17 @@ test("what the server refuses is said, and can be sent again", async () => {
 });
 
 test("Replay gives the requests of its tabs, each with its target and version", () => {
-  const opened = [], toasts = [];
-  const { sendReplayTabsAtOnce } = loadFunctions(["sendReplayTabsAtOnce"], {
+  const opened = [], toasts = [], reported = [];
+  const field = (value) => ({ value, reportValidity() { reported.push(this.value); } });
+  const { sendReplayTabsAtOnce, els } = loadFunctions(["sendReplayTabsAtOnce"], {
     SniperAtOnce: { MOST: 50, open: (app, what) => opened.push(what) }, document: {}, currentSessionId() {}, jumpToTransaction() {},
     createDefaultEditableRequest: () => ({}),
     parseEditableRawRequest: (text) => ({ scheme: "https", host: "shop.example.com", method: "GET", path: text, preview_truncated: text === "/cut" }),
     getRepeaterTargetConfig: (tab) => tab.target, replayTargetOverridePayload: (_tab, _request, target) => target || null,
     replayEffectiveHttpVersion: (_request, _text, mode) => mode, joinAuthority: (host, port) => `${host}:${port}`,
     showToast: (text) => toasts.push(text),
+    getActiveReplayTab: () => tabs[1], els: { replayHostInput: field("127.0.0.1"), replayPortInput: field("8080") },
+    validateManualRepeaterTargetInput: (host) => ({ valid: !host.includes("/") }), setReplayTargetInputValidity() {},
   });
   const target = { scheme: "http", host: "127.0.0.1", port: "8080" };
   const tabs = [{ requestText: "/a", sourceTransactionId: "r1", httpVersionMode: "HTTP/2" }, { requestText: "/b", target }];
@@ -129,6 +132,15 @@ test("Replay gives the requests of its tabs, each with its target and version", 
   assert.equal(opened.length, 3);
   assert.match(toasts[0], /preview-truncated/);
   assert.equal(toasts[1], "No more than 50 requests go out at once.");
+
+  // A target that Replay marks as wrong is not the open tab's yet, which still
+  // has the one before it.
+  els.replayHostInput.value = "https://staging.example.com/api";
+  sendReplayTabsAtOnce([tabs[1]]);
+  sendReplayTabsAtOnce(tabs, "The 2 tabs");
+  assert.deepEqual([opened.length, reported.length], [3, 4]);
+  sendReplayTabsAtOnce([tabs[0]]);
+  assert.equal(opened.length, 4, "the fields are the open tab's");
 });
 
 test("the page has the script and the button, and what was captured is written as text", () => {

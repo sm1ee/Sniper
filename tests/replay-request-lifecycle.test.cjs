@@ -49,7 +49,7 @@ function setup() {
   f.signOut = request => ({ ok: true, json: async () => ({ request }) });
   f.els.replayResponseMeta = { textContent: "" };
   for (const name of [
-    "sendReplay", "followRedirect", "isReplayTabStillCurrent", "setReplaySending", "cancelReplaySend", "clearReplaySendInFlight",
+    "sendReplay", "replayTargetFieldsAreValid", "followRedirect", "isReplayTabStillCurrent", "setReplaySending", "cancelReplaySend", "clearReplaySendInFlight",
     "takeBackReplaySends", "replayTabOfSend", "showFailedReplaySend",
     "parseEditableRawRequest", "splitRawHttpMessage", "parseReplayHttpVersionToken", "headerValue",
     "editableRequestBodyLength", "validateRawHttpBodyFraming", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",

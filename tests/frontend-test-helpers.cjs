@@ -109,6 +109,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["saveTargetScope", "renderTarget"].includes(name))) {
     names = [...new Set([...names, ...["scopeLists", "scopePatternLines", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
   }
+  // What sends a tab of Replay looks at the fields of its target first.
+  if (names.some(name => ["sendReplay", "sendReplayTabsAtOnce"].includes(name)) && !("replayTargetFieldsAreValid" in globals)) {
+    names = [...new Set([...names, "replayTargetFieldsAreValid"])];
+  }
   // A refused save of the Replace rules reads them again.
   if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
     names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
