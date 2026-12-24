@@ -7322,6 +7322,8 @@ async fn store_record_and_scan(
     session: &Arc<SessionContext>,
     record: TransactionRecord,
 ) {
+    // This is its row, also when the client leaves while it is written.
+    if_cut(|cut| cut.note = None);
     let (state, session) = (state.clone(), session.clone());
     in_a_task_of_its_own(session.id(), async move {
         if !session.runtime.http_capture_enabled().await {
@@ -12807,6 +12809,48 @@ mod tests {
         let left = stream_upstream_response_body(response, Bytes::new(), context).now_or_never();
         assert!(left.is_none(), "it was written before the client left");
         rows(2).await;
+        drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// What hyper hands over, without the connection that it came by.
+    fn read_request(
+        state: &Arc<AppState>,
+        session: &Arc<SessionContext>,
+        request: axum::http::request::Builder,
+        scheme: &'static str,
+        tunnel: Option<&str>,
+    ) -> ReadRequest {
+        let cut = IfCut {
+            note: Some(CLIENT_LEFT_AT_ONCE_NOTE),
+            session: Some(session.clone()),
+            body: Bytes::new(),
+        };
+        ReadRequest {
+            state: state.clone(),
+            client: request.body(()).unwrap().into_parts().0,
+            scheme,
+            tunnel: tunnel.map(str::to_string),
+            started: (Utc::now(), Instant::now()),
+            cut: Arc::new(Mutex::new(cut)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_while_its_row_is_written_has_no_second_one() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-left-one-row");
+        let session = state.session().await;
+        let request = Request::get("http://sniper/").header(HOST, "sniper");
+        let read = read_request(&state, &session, request, "http", None);
+        let stored = store_record_and_scan(&state, &session, captured_transaction("sniper"));
+        let left = read.until_answered(stored).now_or_never();
+        assert!(left.is_none(), "it was written before the client left");
+        // The second one took some milliseconds.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rows = session.store.snapshot(None).await;
+        let notes: Vec<_> = rows.iter().map(|row| row.notes.clone()).collect();
+        assert_eq!(notes, [Vec::<String>::new()]);
         drain_proxy_connections(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(data_dir);
     }
