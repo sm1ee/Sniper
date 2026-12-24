@@ -1524,10 +1524,18 @@ impl Tools {
             let is_header = fields.len() == 2;
             let place = fields.get("location").and_then(Value::as_str);
             let typed = place.is_some_and(|place| matches!(place, "query" | "form"));
+            // A field that answers had has its value once more, as JSON.
+            let its_json = fields.get("value").map(Value::to_string);
+            let is_twice =
+                its_json.is_some() && fields.get("text") == its_json.map(Value::from).as_ref();
             for field in ["value", "examples"] {
                 if let Some(value) = fields.get_mut(field) {
                     self.mask_named(&name, value, is_header, typed);
                 }
+            }
+            if is_twice {
+                let shown = fields["value"].to_string();
+                fields.insert("text".to_string(), json!(shown));
             }
         }
         leave_out_taken(fields);
