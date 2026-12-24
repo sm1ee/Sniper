@@ -346,20 +346,31 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
         let next = paths.range::<Vec<_>, _>(&name..).next();
         next.is_some_and(|path| path.starts_with(&name))
     };
+    // `/user/login` was called and is named: that call is none of `/user/{name}`.
+    let mut taken: HashMap<String, HashMap<Vec<String>, BTreeSet<Option<String>>>> = HashMap::new();
     for (it, from) in fixed {
         let at = (it.origin.clone(), it.parts());
-        let was_called = if it.whole {
+        let is_one = if it.whole {
             let method = it.method.as_ref();
             let methods = called.get(&at);
             methods.is_some_and(|all| method.is_none_or(|method| all.contains(method)))
         } else {
-            starts_one(&from_the_start, at.1.iter().collect())
-                || starts_one(&from_behind, at.1.iter().rev().collect())
+            starts_one(&from_behind, at.1.iter().rev().collect())
         };
-        if !was_called {
+        if is_one {
+            let paths = taken.entry(at.0).or_default();
+            paths.entry(at.1).or_default().insert(it.method);
+        } else if it.whole || !starts_one(&from_the_start, at.1.iter().collect()) {
             left.entry(key(&it, &at.1)).or_insert((it, from));
         }
     }
+    let is_taken = |origin: &str, path: &[String], method: &String| {
+        let methods = taken.get(origin).and_then(|paths| paths.get(path));
+        methods.is_some_and(|all| {
+            let mut all = all.iter();
+            all.any(|it| it.as_ref().is_none_or(|it| it == method))
+        })
+    };
 
     let mut by_size: BTreeMap<(usize, &str), Vec<_>> = BTreeMap::new();
     for ((origin, path), methods) in called {
@@ -387,18 +398,22 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
             false => ((size, ""), Unbounded),
         };
         let mut paths = by_size.range((Included(paths.0), paths.1));
-        let was_called = paths.any(|(_, paths)| {
+        let was_called = paths.any(|((_, origin), paths)| {
             paths.iter().any(|(path, methods)| {
-                if it.whole {
-                    let method = it.method.as_ref();
-                    return method.is_none_or(|method| methods.contains(method))
-                        && fits(&parts, path);
-                }
                 let before = path.len() - size;
+                let is_at = |at: usize| {
+                    let mut methods = methods.iter();
+                    fits(&parts, &path[at..])
+                        && (at < before
+                            || methods.any(|method| {
+                                it.method.as_ref().is_none_or(|it| it == method)
+                                    && !is_taken(&it.origin, &path[at..], method)
+                                    && !is_taken(origin, path, method)
+                            }))
+                };
                 // With a slash at its end it is a part from anywhere in a path.
-                let within =
-                    it.path.ends_with('/') && (0..before).any(|at| fits(&parts, &path[at..]));
-                within || fits(&parts, &path[before..]) || fits(&parts, path)
+                let within = it.path.ends_with('/') && (0..before).any(is_at);
+                within || is_at(before) || is_at(0)
             })
         });
         if budget.get() == 0 {
@@ -814,6 +829,8 @@ mod tests {
             "GET /api/v2/orders/1042",
             "PATCH /api/v2/me",
             "GET /api/v2/orders/1042/items",
+            "GET /user/login",
+            "GET /api/v2/team/all",
         ];
         for (why, kind, text, expected) in [
             // What must stay.
@@ -891,7 +908,33 @@ mod tests {
                 r#"<form method="post" action="/api/v2/gift"></form><script>"/api/v2/gift"</script>"#,
                 "POST /api/v2/gift",
             ),
+            (
+                "a value beside a fixed path that was called",
+                JSON,
+                r#"{"openapi":"3.0.0","paths":{
+                    "/user/{name}":{"get":{},"delete":{}},"/user/login":{"get":{}}}}"#,
+                "DELETE /user/{name} GET /user/{name}",
+            ),
+            (
+                "the same in a script",
+                JS,
+                r#"get("/user/login") + get(`/user/${name}`)"#,
+                "/user/{name}",
+            ),
+            (
+                "the same with an address in front",
+                JS,
+                r#"get("/team/all") + get(`/team/${name}`)"#,
+                "/team/{name}",
+            ),
             // What was called.
+            (
+                "a fixed path of another method",
+                JSON,
+                r#"{"openapi":"3.0.0","paths":{
+                    "/user/{name}":{"get":{}},"/user/login":{"post":{}}}}"#,
+                "POST /user/login",
+            ),
             ("called", JS, r#""/api/v2/me""#, ""),
             (
                 "the end of a called path",
