@@ -574,6 +574,55 @@ async fn a_restart_keeps_the_checks_and_sends_nothing() {
     assert_eq!(json!(store.get(list[1].id)), json!(Some(check)));
 }
 
+// Each save writes the rows of every check of the session again.
+#[tokio::test]
+async fn rows_that_come_fast_do_not_each_ask_for_a_save() {
+    let app = App::new().await;
+    let mut ids = Vec::new();
+    for at in 0..30 {
+        ids.push(app.walk(&format!("/{at}x"), &[("cookie", ADA)]).await);
+    }
+    let delay = json!({ "min_ms": 100, "max_ms": 100 });
+    let body = json!({ "requests": ids, "signed_out": true, "delay": delay });
+    app.ask(body).await.unwrap();
+    let kept = app.session.storage_dir().join("state.json");
+    let read = || {
+        let state: Value = serde_json::from_slice(&std::fs::read(&kept).ok()?).ok()?;
+        Some(state["access_checks"][0]["rows"].as_array()?.len())
+    };
+    let mut saved = Vec::new();
+    while app.session.access.is_running() {
+        saved.extend(read().filter(|rows| *rows > 0));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    saved.dedup();
+    assert!(saved.len() <= 1, "{saved:?}");
+    while app.session.state_persist_pending() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(read(), Some(30));
+}
+
+#[tokio::test]
+async fn old_checks_go_when_the_rows_are_too_many() {
+    let app = App::new().await;
+    let id = app.walk("/news", &[("cookie", ADA)]).await;
+    let body = json!({ "requests": [id], "signed_out": true });
+    let one = app.check(body.clone()).await;
+    let with = |rows: usize| {
+        let mut check = one.clone();
+        check.summary.id = Uuid::new_v4();
+        check.rows = vec![check.rows[0].clone(); rows];
+        check
+    };
+    let old = vec![with(10), with(MOST_ROWS - 100), with(99)];
+    let ids: Vec<_> = old.iter().map(|it| it.summary.id).collect();
+    *app.session.access.checks.lock().unwrap() = old;
+    let new = app.check(body).await.summary.id;
+    let list: Vec<_> = app.session.access.list().iter().map(|it| it.id).collect();
+    assert_eq!(list, [new, ids[2], ids[1]]);
+}
+
 #[tokio::test]
 async fn scope_holds_for_what_is_sent() {
     let app = App::new().await;

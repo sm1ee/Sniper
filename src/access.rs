@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    sync::{watch, Mutex as AsyncMutex},
+    sync::{watch, Mutex as AsyncMutex, Notify},
     task::AbortHandle,
     time::Instant,
 };
@@ -42,11 +42,16 @@ use plan::{told, Endpoint, LeftOut, Plan};
 use verdict::{judge, Verdict, CUT_OFF, SIGNED_OUT};
 
 const MOST_CHECKS: usize = 20;
+/// Rows of all checks of a session. Every save of its state writes them again.
+const MOST_ROWS: usize = 5_000;
 const MOST_ENDPOINTS: usize = 2_000;
 /// Endpoints that are asked at one time. The requests to one of them go out one
 /// after the other.
 const AT_ONCE: usize = 4;
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// The least time between two saves of the rows that come in: each writes those
+/// of every check again. The end of a check is saved at once.
+const ROWS_SAVE_INTERVAL: Duration = Duration::from_secs(10);
 
 /// A check without its rows, as the list has it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -416,6 +421,7 @@ pub async fn start(
         signed_out: asked.signed_out,
         delay: asked.delay,
         next_start: AsyncMutex::new(Instant::now()),
+        unsaved: Notify::new(),
         by_agent,
     });
     let ends = Ends {
@@ -425,8 +431,12 @@ pub async fn start(
     };
     {
         let mut checks = session.access.checks.lock().unwrap();
-        let over = (checks.len() + 1).saturating_sub(MOST_CHECKS);
-        checks.drain(..over);
+        let rows = |it: &[AccessCheck]| it.iter().map(|it| it.rows.len()).sum::<usize>();
+        while !checks.is_empty()
+            && (checks.len() >= MOST_CHECKS || rows(&checks) + summary.endpoints > MOST_ROWS)
+        {
+            checks.remove(0);
+        }
         checks.push(AccessCheck {
             summary: summary.clone(),
             rows: Vec::new(),
@@ -480,6 +490,8 @@ struct Run {
     delay: Option<FuzzerDelay>,
     /// When the next request may go out, under `delay`.
     next_start: AsyncMutex<Instant>,
+    /// A row came that no save was asked for yet.
+    unsaved: Notify,
     by_agent: bool,
 }
 
@@ -554,8 +566,16 @@ impl Run {
     ) {
         let asking = futures_util::stream::iter(endpoints)
             .for_each_concurrent(AT_ONCE, |endpoint| self.ask_and_keep(endpoint));
+        let saving = async {
+            loop {
+                self.unsaved.notified().await;
+                self.session.schedule_state_persist();
+                tokio::time::sleep(ROWS_SAVE_INTERVAL).await;
+            }
+        };
         tokio::select! {
             () = asking => ends.finished = true,
+            () = saving => {}
             _ = cancelled.wait_for(|stop| *stop) => {}
         }
         let check = self.session.access.get(self.id);
@@ -591,7 +611,7 @@ impl Run {
     async fn ask_and_keep(&self, endpoint: Endpoint) {
         let row = self.ask(endpoint).await;
         self.session.access.update(self.id, |check| check.add(row));
-        self.session.schedule_state_persist();
+        self.unsaved.notify_one();
     }
 
     /// Asks one endpoint as everybody. The owner is asked first and last: what

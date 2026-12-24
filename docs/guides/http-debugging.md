@@ -579,7 +579,8 @@ endpoint. Left out are static files, WebSockets, paths that sign out, GraphQL
 mutations, URLs with a key or a one-time code, hosts outside Scope, requests without a
 sign-in and, with **Signed out** off, hosts that none of the accounts is saved for.
 When the owner looks signed out or gets no 2xx, the row says so and nobody else is
-asked. Each session keeps its last 20 checks, and the requests are in HTTP history.
+asked. Each session keeps its last 20 checks, or fewer when they have more than 5,000
+endpoints in all. The requests are in HTTP history.
 
 ```bash
 sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run
