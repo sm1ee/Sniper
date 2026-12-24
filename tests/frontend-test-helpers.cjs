@@ -67,7 +67,7 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "followFuzzerRequestEdit", "bindFuzzerTarget", "fuzzerRequestAuthorityFromText",
       "urlTargetOfEdit", "requestUrlTarget", "splitRawHttpMessage"])];
   }
-  if (["activeFuzzerTargetForRequest", "readFuzzerWorkspace", "snapshotFuzzerWorkspace", "setFuzzerTransport", "updateFuzzerRequestText", "runFuzzerAttack"].some(name => names.includes(name))) {
+  if (["activeFuzzerTargetForRequest", "openFuzzerFromReplay", "readFuzzerWorkspace", "snapshotFuzzerWorkspace", "setFuzzerTransport", "updateFuzzerRequestText", "runFuzzerAttack"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["fuzzerAuthoritiesMatch", "bindFuzzerTarget", "fuzzerRequestAuthorityFromText",
       "fuzzerAuthorityFromSavedValue", "normalizeFuzzerTargetAuthority", "defaultHttpPortForScheme", "targetStatesEquivalent", "joinAuthority", "httpRequestAuthoritiesEquivalent",
       "normalizeHttpRequestAuthority", "authorityToTargetState", "normalizeFuzzerTargetOverride"].filter(name => !(name in globals))])];

@@ -32,3 +32,9 @@ test('correcting a rejected port imports the corrected target on the next attemp
  f.els.replayPortInput.value='9443';await f.c.applyReplayTargetFields();await f.c.openFuzzerFromReplay();
  assert.equal(f.state.fuzzerTarget.host,'new.example.com');assert.equal(f.state.fuzzerTarget.port,'9443');assert.equal(f.state.activeTool,'fuzzer');
 });
+test('a tab with a marked Host is imported so that the server takes the draft',async()=>{
+ const f=fixture('9443');f.tab.requestText=raw.replace('example.com','§www§.example.com');await f.c.applyReplayTargetFields();await f.c.openFuzzerFromReplay();
+ // The server takes the two only when they agree.
+ assert.equal(f.state.fuzzerBaseRequest.host,'www.example.com');assert.equal(f.state.fuzzerTargetRequestText,'https://www.example.com');
+ assert.equal(f.state.fuzzerTarget.host,'new.example.com');assert.match(f.state.fuzzerRequestText,/§www§/);
+});

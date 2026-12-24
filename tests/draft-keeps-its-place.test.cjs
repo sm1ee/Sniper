@@ -13,7 +13,8 @@ const names = ["parseFuzzerRequestTemplate", "parseEditableRawRequest", "splitRa
   "normalizeFuzzerTargetOverride", "fuzzerRequestAuthorityFromText", "fuzzerAuthorityFromSavedValue",
   "activeFuzzerTargetForRequest", "fuzzerTargetAuthorityFromRequestText", "fuzzerTargetAuthorityFromEditableRequest",
   "normalizeFuzzerTargetAuthority", "readFuzzerWorkspace", "snapshotFuzzerWorkspace", "cloneEditableRequest",
-  "markFuzzerDraftChanged", "clearFuzzerTarget", "updateFuzzerRequestText", "syncSequenceStepFromDom"];
+  "markFuzzerDraftChanged", "clearFuzzerTarget", "updateFuzzerRequestText", "syncSequenceStepFromDom",
+  "fuzzerRunControls"];
 const raw = (host, url = "/") => `GET ${url} HTTP/1.1\nHost: ${host}\n\n`;
 const request = (host) => ({ scheme: "https", host, method: "GET", path: "/", headers: [{ name: "Host", value: host }], body: "" });
 const elsewhere = { scheme: "https", host: "192.0.2.10", port: "443" };
@@ -72,7 +73,7 @@ function draft(saved = {}, extra = []) {
     // What the server is given, by its own rule, and what comes back from it.
     reload() {
       const kept = c.snapshotFuzzerWorkspace(state);
-      if (kept.target_request_authority) assert.equal(kept.target_request_authority, `${kept.base_request.scheme}://${kept.base_request.host}`);
+      if (kept.target_request_authority) assert.equal(new URL(kept.target_request_authority).href, new URL(`${kept.base_request.scheme}://${kept.base_request.host}`).href);
       open(kept);
       return this.goes();
     },
@@ -116,6 +117,41 @@ test("a Host that is a position alone is tried on the same server", () => {
   assert.equal(d.reload(), SHOP);
   assert.equal(d.type(raw("not a host")), SHOP, "and so is a Host that is none");
   assert.equal(d.type(raw("other.example.com")), SHOP);
+});
+
+test("a draft of the CLI with a marked Host goes to its target", () => {
+  const cli = (host, beside) => draft({
+    base_request: { ...request("shop.example.com"), host: beside }, source_transaction_id: null, request_text: raw(host),
+    target: elsewhere, target_request_authority: `https://${beside}`,
+  });
+  for (const [host, beside] of [["§h§", "h"], ["§1§:19310", "1:19310"], ["§b\u{fc}cher§.example.com", "b\u{fc}cher.example.com"], ["§§", "192.0.2.10:443"], ["§§:80", "192.0.2.10:443"]]) {
+    // An older CLI saved the marks of the Host too, and `beside` is what this one saves.
+    for (const saved of [host, beside]) {
+      const d = cli(host, saved);
+      assert.equal(d.goes(), ELSEWHERE, `${host} beside ${saved}`);
+      assert.equal(d.reload(), ELSEWHERE, `${host} beside ${saved}, saved again`);
+      assert.doesNotMatch(d.state.fuzzerBaseRequest.host, /§/);
+    }
+  }
+  const none = cli("§h§", "§h§");
+  assert.equal(none.type(raw("§other§.example.com")), ELSEWHERE);
+});
+
+test("a marked Host that an older CLI took as the target names the servers", () => {
+  const d = draft({ base_request: { ...request("h"), host: "§h§" }, source_transaction_id: null, request_text: raw("§h§"),
+    target: { scheme: "https", host: "§h§", port: "443" }, target_request_authority: "https://§h§" });
+  assert.equal(d.goes(), null);
+  assert.equal(d.c.fuzzerRunControls().error, undefined);
+});
+
+test("a target that cannot be read back stops the attack until it is let go", () => {
+  for (const saved of [{ target_request_authority: "not a url" }, { target_request_authority: "https://shop.example.com", request_text: raw("§other§.example.com") }]) {
+    const d = draft({ ...chosen, ...saved }, transport);
+    assert.equal(d.goes(), null);
+    assert.match(d.c.fuzzerRunControls().error, /target/);
+    d.c.clearFuzzerTarget();
+    assert.equal(d.c.fuzzerRunControls().error, undefined);
+  }
 });
 
 test("a Fuzzer draft that is written by hand goes to its Host", () => {
