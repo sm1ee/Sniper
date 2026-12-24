@@ -11932,12 +11932,12 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .fuzzer-payloads-card > .panel-toolbar .secondary-action { padding-right: 8px; }
 
 /* Keep single-line rule controls compact without fixing their height. */
-/* Reserve categorical text and its padding; only long content shares the remainder. */
+/* Reserve categorical text, with "Unsaved" beside it, and its padding; only long content shares the remainder. */
 #matchReplacePanel .match-replace-rules-table {
-  min-width: calc(128px + 42ch);
+  min-width: calc(128px + 44ch);
 }
 #matchReplacePanel .match-replace-col-on { width: 56px; }
-#matchReplacePanel .match-replace-col-place { width: calc(21ch + 24px); }
+#matchReplacePanel .match-replace-col-place { width: calc(23ch + 24px); }
 
 /* Fields is an inspection overlay; hiding the editor preserves its draft/history. */
 .replay-fields-tab { background: transparent; border: 0; color: var(--text-soft); padding: 6px 10px; cursor: pointer; }

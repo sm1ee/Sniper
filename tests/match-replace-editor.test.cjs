@@ -328,8 +328,8 @@ test("Replace categorical columns scale with text while long-content columns sha
   assert.deepEqual(columns, ["match-replace-col-on", "match-replace-col-place", "auto", "auto"]);
   assert.doesNotMatch(table, /<th style=/);
   assert.deepEqual([...table.matchAll(/<th(?: title="[^"]+")?>([^<]+)<\/th>/g)].map(match => match[1]), ["On", "Applies to", "Find", "Replace with"]);
-  assert.match(css, /#matchReplacePanel \.match-replace-rules-table \{\s*min-width: calc\(128px \+ 42ch\);\s*\}/);
-  for (const [name, width] of [["on", "56px"], ["place", "calc(21ch + 24px)"]]) {
+  assert.match(css, /#matchReplacePanel \.match-replace-rules-table \{\s*min-width: calc\(128px \+ 44ch\);\s*\}/);
+  for (const [name, width] of [["on", "56px"], ["place", "calc(23ch + 24px)"]]) {
     assert.ok(css.includes(`#matchReplacePanel .match-replace-col-${name} { width: ${width}; }`));
   }
   // Two automatic columns each retain at least 10ch + 24px at the table minimum.
