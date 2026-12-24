@@ -337,13 +337,14 @@ write them, in a script or in a page. It guesses none, so an app that names its 
 another way has no line.
 
 The endpoints of an API definition that you brought in with **Capture ▸ HTTP ▸ ⋯ ▸
-Import…** are in the list too, on any host, until a request went to them. They open
-in Replay with the example values, headers and body that the file has. What stands in
-another file (a remote `$ref`) and a Postman collection's **Authorization** tab are left
-out, and a `{{variable}}` that the collection has no value for stays as it is. Each file
-is named beside **Filter paths**; × there takes it away again. Each GraphQL operation of a
-collection has a row, until a request to that origin asked for it. Of other requests to one
-method and path the first has the row, and the message of the import counts the rest.
+Import…** are in the list too, on any host, until a request went to them. They open in
+Replay with the example values, headers and body that the file has. What stands in
+another file (a remote `$ref`), HEAD, OPTIONS and TRACE operations and a Postman
+collection's **Authorization** tab are left out, and a `{{variable}}` that the
+collection has no value for stays as it is. Each file is named beside **Filter paths**;
+× there takes it away again. Each GraphQL operation of a collection has a row, until a
+request to that origin asked for it. Of other requests to one method and path the first
+has the row, and the message of the import counts the rest.
 
 ```bash
 sniper-cli capture http import openapi.yaml --base https://example.com/api --yes

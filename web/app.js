@@ -28125,7 +28125,16 @@ function openLikeRequestInReplay(record, { method, path, fields, origin, request
     const request = requestWithFields(like, fields);
     return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: record.id }, isCurrent, "opening a request");
   }
-  const headers = normalizedHeaders(described?.headers || []);
+  let headers = normalizedHeaders(described?.headers || []);
+  const isCookie = (header) => headerNameEquals(header, "cookie");
+  if (headers.some(isCookie)) {
+    // The example of a cookie goes beside those that sign the session in.
+    const cookiesOf = (list) => list.filter(isCookie).flatMap(({ value }) => value.split(/;\s*/)).filter(Boolean);
+    const nameOf = (cookie) => cookie.split("=")[0];
+    const own = cookiesOf(like.headers), names = new Set(own.map(nameOf));
+    const more = cookiesOf(headers).filter((cookie) => !names.has(nameOf(cookie)));
+    headers = headers.filter((header) => !isCookie(header)).concat({ name: "Cookie", value: [...own, ...more].join("; ") });
+  }
   const its = new Set(headers.map(({ name }) => name.toLowerCase()));
   const request = {
     ...like, method, path: described?.path || path, body: described?.body || "", body_encoding: "utf8", preview_truncated: false,

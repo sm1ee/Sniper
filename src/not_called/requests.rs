@@ -1,7 +1,7 @@
 //! A request for an endpoint of an API description, made of the values that
 //! the description has for it.
 
-use std::collections::HashMap;
+use std::{borrow::Cow, collections::HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -83,13 +83,16 @@ impl Described {
 
 /// `text` with the value of each `{name}` that has one, or None where it gets
 /// too long: one value can stand in it a hundred thousand times.
-pub(super) fn filled<'a>(text: &str, value: impl Fn(&str) -> Option<&'a str>) -> Option<String> {
+pub(super) fn filled<'a>(
+    text: &str,
+    value: impl Fn(&str) -> Option<Cow<'a, str>>,
+) -> Option<String> {
     let mut parts = text.split('{');
     let mut whole = parts.next()?.to_string();
     for part in parts {
         let named = part.split_once('}');
         match named.and_then(|(name, rest)| Some((value(name)?, rest))) {
-            Some((value, rest)) => whole.extend([value, rest]),
+            Some((value, rest)) => whole.extend([&*value, rest]),
             None => whole.extend(["{", part]),
         }
         if whole.len() > MAX_ADDRESS {
@@ -159,7 +162,7 @@ impl<'a> Examples<'a> {
             .then(|| query.to_string())
             .into_iter()
             .collect();
-        let mut form = Vec::new();
+        let (mut cookies, mut form) = (Vec::new(), Vec::new());
         let mut body = None;
         for parameter in parameters {
             let name = parameter["name"].as_str().unwrap_or_default();
@@ -197,6 +200,9 @@ impl<'a> Examples<'a> {
                         request.push_header(name, &plain(&value.unwrap_or_default()));
                     }
                 }
+                "cookie" => {
+                    cookies.push(format!("{name}={}", plain(&value.unwrap_or_default())));
+                }
                 "formData" => {
                     let value = (!is_file).then(|| plain(&value.unwrap_or_default()));
                     form.push((name.to_string(), value));
@@ -205,8 +211,11 @@ impl<'a> Examples<'a> {
                 _ => {}
             }
         }
-        let filled = filled(path, |name| in_path.get(name).map(String::as_str))?;
+        let filled = filled(path, |name| in_path.get(name).map(|it| it.as_str().into()))?;
         self.spend(filled.len().saturating_sub(path.len()));
+        if !cookies.is_empty() {
+            request.push_header("Cookie", &cookies.join("; "));
+        }
         query.retain(|it| !it.is_empty());
         let query = query.join("&");
         request.path = if query.is_empty() {
@@ -537,6 +546,38 @@ mod tests {
                 "GET https://eu.example.com/v2/users/{name}/files/{id} -> /v2/users/{name}/files/a%2Fb ",
             ]
         );
+    }
+
+    // YAML makes a number of a port without quotes. The import then said that
+    // the file names no host.
+    #[test]
+    fn a_cookie_and_a_port_that_is_a_number_are_read() {
+        let cookie = |name: &str, more: Value| {
+            let mut it = json!({ "name": name, "in": "cookie", "schema": { "type": "string" } });
+            it.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            it
+        };
+        let document = json!({
+            "openapi": "3.0.0",
+            "servers": [{ "url": "https://api.example.com:{port}/v1", "variables": { "port": { "default": 8443 } } }],
+            "paths": { "/orders": {
+                "get": { "parameters": [
+                    cookie("tenant", json!({ "required": true, "example": "acme" })),
+                    cookie("debug", json!({})),
+                    cookie("lang", json!({ "example": "en" })),
+                ] },
+                "head": {}, "options": {},
+            } },
+        });
+        assert_eq!(
+            shown(document.clone()),
+            ["GET https://api.example.com:8443/v1/orders -> /v1/orders Cookie=tenant=acme; lang=en "]
+        );
+        let place = |address: &str| url::Url::parse(address).ok();
+        let (_, unread) = described(&document, place, &Cell::default()).unwrap();
+        assert_eq!(unread, 2);
     }
 
     // A schema can have itself in it, and one long example can stand behind

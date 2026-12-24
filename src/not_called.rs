@@ -278,6 +278,8 @@ pub(crate) fn described(
     for (path, item) in paths.into_iter().flatten() {
         let item = examples.whole(item);
         elsewhere += usize::from(item.is_null());
+        let others = ["head", "options", "trace"].iter();
+        elsewhere += others.filter(|it| item.get(it).is_some()).count();
         for method in METHODS {
             let Some(operation) = item.get(method) else {
                 continue;
@@ -308,10 +310,14 @@ pub(crate) fn described(
 }
 
 /// The first server that a part of a description names. The default of one
-/// variable names no other.
+/// variable names no other. YAML makes a number of a port.
 fn server(of: &Value) -> Option<String> {
     let server = of.pointer("/servers/0")?;
-    let default = |name: &str| server.get("variables")?.get(name)?.get("default")?.as_str();
+    let default = |name: &str| match server.get("variables")?.get(name)?.get("default")? {
+        Value::String(text) => Some(text.into()),
+        Value::Number(number) => Some(number.to_string().into()),
+        _ => None,
+    };
     filled(server.get("url")?.as_str()?, default)
 }
 
