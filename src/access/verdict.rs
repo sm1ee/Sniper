@@ -27,6 +27,7 @@ pub enum Verdict {
 
 pub(super) const SIGNED_OUT: &str = "Looks signed out";
 pub(super) const CUT_OFF: &str = "The answer did not come whole";
+const OWN_DIFFER: &str = "The owner's own answers differ";
 
 /// What `other` was given, by what the owner was given before it and after it:
 /// what differs between those two changes by itself. The owner's answers are
@@ -60,7 +61,7 @@ pub(super) fn judge(
     }
     let by_itself: Option<Vec<_>> = in_body(&own).map(|change| change.range.clone()).collect();
     let Some(by_itself) = by_itself else {
-        return (Unclear, Some("The owner's own answers differ"));
+        return (Unclear, Some(OWN_DIFFER));
     };
     let body = text(owner.response.as_ref());
     let units: Vec<u16> = body.iter().flat_map(|body| body.encode_utf16()).collect();
@@ -91,13 +92,16 @@ pub(super) fn judge(
     if other.status != owner.status {
         return (Unclear, None);
     }
-    let says = match &body {
-        Some(body) => says_something(body, &units, &by_itself),
-        None => true,
+    let told = match &body {
+        Some(body) => values_told(body, &units, &by_itself),
+        None => usize::MAX,
     };
-    match says {
-        true => (Same, None),
-        false => (Unclear, Some("The answer says nothing")),
+    // A feed of other things each time is alike for all in its form alone.
+    let own = in_body(&own).filter(|change| !change.noise).count();
+    match told {
+        0 => (Unclear, Some("The answer says nothing")),
+        _ if own > told => (Unclear, Some(OWN_DIFFER)),
+        _ => (Same, None),
     }
 }
 
@@ -171,9 +175,10 @@ fn blanked(body: &str, shapes: &[Regex]) -> String {
     rest
 }
 
-/// Whether anything is told once what changes by itself is taken away. Everybody
-/// gets `{"items":[]}`, a clock, and the empty page an app starts in.
-fn says_something(body: &str, units: &[u16], by_itself: &[Range<usize>]) -> bool {
+/// How many values are told once what changes by itself is taken away. Everybody
+/// gets `{"items":[]}`, a clock, and the empty page an app starts in. In a text
+/// they are not told apart, so one that says anything says enough.
+fn values_told(body: &str, units: &[u16], by_itself: &[Range<usize>]) -> usize {
     let without = |put: &str| {
         let (mut rest, mut at) = (String::new(), 0);
         for own in by_itself {
@@ -187,25 +192,29 @@ fn says_something(body: &str, units: &[u16], by_itself: &[Range<usize>]) -> bool
         // A value becomes `null`; a part of a text or a member is cut out.
         let mut read = ["null", ""].into_iter().map(without);
         if let Some(value) = read.find_map(|rest| serde_json::from_str::<Value>(&rest).ok()) {
-            return has_value(&value);
+            return values_in(&value);
         }
     }
-    blanked(&without(" "), &HIDDEN).contains(char::is_alphanumeric)
+    match blanked(&without(" "), &HIDDEN).contains(char::is_alphanumeric) {
+        true => usize::MAX,
+        false => 0,
+    }
 }
 
-fn has_value(value: &Value) -> bool {
+fn values_in(value: &Value) -> usize {
     match value {
-        Value::Null | Value::Bool(_) => false,
-        Value::Number(number) => number.as_f64() != Some(0.0),
-        Value::String(text) => text.contains(char::is_alphanumeric),
-        Value::Array(items) => items.iter().any(has_value),
+        Value::Null | Value::Bool(_) => 0,
+        Value::Number(number) => usize::from(number.as_f64() != Some(0.0)),
+        Value::String(text) => usize::from(text.contains(char::is_alphanumeric)),
+        Value::Array(items) => items.iter().map(values_in).sum(),
         Value::Object(fields) => {
             let alone = fields.len() == 1;
-            let told = |(name, value): (&String, &Value)| {
+            let told = |(name, value): &(&String, &Value)| {
                 let is_envelope = !alone && is_of_the_envelope(name);
-                has_value(value) && (value.is_object() || value.is_array() || !is_envelope)
+                value.is_object() || value.is_array() || !is_envelope
             };
-            fields.iter().any(told)
+            let told = fields.iter().filter(told);
+            told.map(|(_, value)| values_in(value)).sum()
         }
     }
 }
@@ -313,11 +322,17 @@ mod tests {
                  name=csrf_token value=\"{token}\"></form><p>Orders of {name}</p></body></html>"
             )
         };
+        let feed = |items: [(u32, &str); 2]| {
+            let items = items
+                .map(|(id, title)| format!(r#"{{"id":{id},"title":"{title}","type":"product"}}"#));
+            format!(r#"{{"code":"0000","items":[{}]}}"#, items.join(","))
+        };
         let (token, other_token) = ("k3Jd82hfKs91LqPz7XcV0bNm", "Zp07Wq5rTy3Ua9Sd1Fg6HjKl");
         let shell = "<!doctype html><html><head><title>Shop</title></head><body>\
                      <noscript>You need JavaScript.</noscript><div id=root></div>\
                      <script src=/app.js></script></body></html>";
-        let table: Vec<(&str, [TransactionRecord; 3], Verdict)> = vec![
+        let table: Vec<(&str, [TransactionRecord; 3], Verdict)> =
+            vec![
             (
                 "the same data",
                 [json(200, order), json(200, order), json(200, order)],
@@ -458,6 +473,22 @@ mod tests {
             (
                 "nothing but a message",
                 [r#"{"message":"Paid on the 4th"}"#; 3].map(|it| json(200, it)),
+                Same,
+            ),
+            (
+                "other things each time",
+                [
+                    json(200, &feed([(91, "Lamp"), (44, "Desk")])),
+                    json(200, &feed([(12, "Rope"), (30, "Tent")])),
+                    json(200, &feed([(77, "Sofa"), (78, "Bowl")])),
+                ],
+                Unclear,
+            ),
+            (
+                "a counter beside the data",
+                [3, 4, 5].map(|seen| {
+                    json(200, &format!(r#"{{"seen":{seen},"id":1001,"owner":"ada"}}"#))
+                }),
                 Same,
             ),
             (
