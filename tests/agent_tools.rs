@@ -4717,6 +4717,15 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
             .unwrap_err();
         assert!(error.contains(why), "{error}");
     }
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let sent = fixture.seen.lock().unwrap().len();
+    let hidden = format!("sid={HIDDEN} 1]");
+    let lists = json!({ "request": 1, "positions": ["/§1002§"], "payload_lists": [[hidden]] });
+    for run in [run("/§1002§", &["1", &hidden]), lists] {
+        let told = tools.call("fuzzer_run", run).await.unwrap_err();
+        assert!(told.contains("would go out as this text"), "{told}");
+    }
+    assert_eq!(fixture.seen.lock().unwrap().len(), sent);
 }
 
 // A search shows three places of a request with a few words around each, and the

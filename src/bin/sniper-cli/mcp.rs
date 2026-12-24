@@ -425,6 +425,8 @@ impl Secrets {
         let (named, parts): (Vec<_>, Vec<_>) = named.into_iter().partition(whole);
         values.extend(named.iter().map(|at| text[at.clone()].to_string()));
         values.extend(self.known());
+        // What stands for one is no value, though a site can send it back.
+        values.retain(|value| !value.contains(HIDDEN));
         let mut found = Text::new(text)?.find_all(&values);
         found.extend(named.into_iter().map(|at| (at.clone(), &text[at])));
         found.extend(parts.into_iter().map(|at| (at, "")));
@@ -2833,6 +2835,10 @@ mod tests {
             .hide("a 0123456789abcdef b", HashSet::new(), "")
             .unwrap();
         assert_eq!(shown, format!("a {HIDDEN}: value 3] b"));
+        // What stands for one went out as text, and a site set it as a cookie.
+        let text = format!("Cookie: sid={HIDDEN}: value 3]; a=b");
+        let echoed = HashSet::from([format!("sid={HIDDEN}: value 3]")]);
+        assert_eq!(secrets.hide(&text, echoed, "").unwrap(), text);
     }
 
     #[test]

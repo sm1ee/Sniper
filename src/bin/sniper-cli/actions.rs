@@ -916,6 +916,10 @@ impl Tools {
         if run.positions.iter().any(|text| text.contains(HIDDEN)) {
             bail!("a hidden value cannot be a position");
         }
+        let mut payloads = run.payload_lists.iter().flatten().chain(&run.payloads);
+        if let Some(text) = payloads.find(|text| text.contains(HIDDEN)) {
+            bail!("{text} would go out as this text: take a payload that you know");
+        }
         let _alone = self.sending.lock().await;
         let (going, source) = self.start(run.request, run.tab).await?;
         let version = going.http_version.as_deref();
