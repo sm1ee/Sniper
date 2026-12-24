@@ -87,7 +87,6 @@ const PICTURES_WITHIN: Duration = Duration::from_secs(20);
 const LEVELS_WITHIN: Duration = Duration::from_secs(5);
 /// How long a program may take to forget a conversation.
 const FORGETS_WITHIN: Duration = Duration::from_secs(5);
-const SHELL_WITHIN: Duration = Duration::from_secs(10);
 /// How old a list of models may be when the panel asks for it.
 const LIST_KEPT: Duration = Duration::from_secs(30 * 60);
 /// How much of what was said before a new process is told, from the end.
@@ -298,6 +297,7 @@ async fn login_environment() -> Option<HashMap<OsString, OsString>> {
     use std::os::unix::ffi::OsStringExt;
 
     const MARK: &str = "SNIPER-ENVIRONMENT";
+    const SHELL_WITHIN: Duration = Duration::from_secs(10);
     let shell = std::env::var_os("SHELL").filter(|shell| !shell.is_empty())?;
     let output = Command::new(shell)
         .arg("-ilc")

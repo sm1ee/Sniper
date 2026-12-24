@@ -2864,7 +2864,6 @@ pub fn recover_driver_ports(data_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Child;
 
     // A browser that starts itself again keeps `--remote-debugging-port=0`, and
     // the system picks it another port.
@@ -3761,7 +3760,7 @@ mod tests {
     #[cfg(unix)]
     mod relaunch {
         use super::*;
-        use std::os::unix::fs::symlink;
+        use std::{os::unix::fs::symlink, process::Child};
 
         // bash and not sh: on macOS /bin/sh turns into /bin/bash a moment after it
         // starts, and the executable is what a holder is checked against.

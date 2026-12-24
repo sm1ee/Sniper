@@ -10703,6 +10703,7 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(not(windows))]
     fn watch_syncs(journal: &Path) {
         WATCHED_SYNCS.lock().unwrap().push(WatchedSyncs {
             journal: journal.to_path_buf(),
@@ -10710,6 +10711,7 @@ pub(crate) mod tests {
         });
     }
 
+    #[cfg(not(windows))]
     fn watched_syncs(journal: &Path) -> WatchedSyncs {
         let all = WATCHED_SYNCS.lock().unwrap();
         all.iter()
@@ -10718,12 +10720,14 @@ pub(crate) mod tests {
             .unwrap()
     }
 
+    #[cfg(not(windows))]
     fn fail_syncs(journal: &Path, fails: bool) {
         let mut all = WATCHED_SYNCS.lock().unwrap();
         let watched = all.iter_mut().find(|watched| watched.journal == journal);
         watched.unwrap().fails = fails;
     }
 
+    #[cfg(not(windows))]
     async fn publish(store: &Arc<TransactionStore>, snapshot: TransactionPersistenceSnapshot) {
         let store = Arc::clone(store);
         let locator = crate::session::BodyLocator { offset: 0, len: 1 };
@@ -10736,6 +10740,7 @@ pub(crate) mod tests {
         .unwrap();
     }
 
+    #[cfg(not(windows))]
     async fn until(what: &str, ready: impl Fn() -> bool) {
         let limit = Instant::now() + std::time::Duration::from_secs(30);
         while !ready() {

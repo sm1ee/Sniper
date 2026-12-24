@@ -4365,7 +4365,7 @@ fn proxy_url_targets_loopback(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        browser_sends_to, ensure_release_is_newer, failed_update_reason, find_update_app_bundle,
+        browser_sends_to, ensure_release_is_newer, find_update_app_bundle,
         find_update_app_bundle_in_mounts, native_release_asset_arch,
         open_self_update_installer_log, parse_codesign_team_identifier,
         parse_hdiutil_attach_output, proxy_url_targets_loopback,
@@ -8544,7 +8544,7 @@ mod tests {
                 1,
                 "{case}: {log}"
             );
-            assert!(failed_update_reason(&log).is_some(), "{case}: {log}");
+            assert!(super::failed_update_reason(&log).is_some(), "{case}: {log}");
             let _ = std::fs::remove_dir_all(folder);
         }
     }
