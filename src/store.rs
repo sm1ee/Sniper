@@ -5175,8 +5175,13 @@ fn start_transaction_journal_writer(
                         let result = cut_torn_line(&journal_path, &mut whole_len).and_then(|()| {
                             rotate_transaction_journal_file(&mut file, &journal_path)
                         });
-                        if let Err(error) = &result {
-                            warn!(?error, path = %journal_path.display(), "failed to rotate transaction journal");
+                        match &result {
+                            // Whoever asked for this has every row before it, and
+                            // `LateSyncs` tells whether they reached the disk.
+                            Ok(()) => failed_sync = None,
+                            Err(error) => {
+                                warn!(?error, path = %journal_path.display(), "failed to rotate transaction journal");
+                            }
                         }
                         #[cfg(windows)]
                         drop(file);
@@ -10778,6 +10783,32 @@ pub(crate) mod tests {
         until("the failed sync was not told", || store.late_sync_failed()).await;
         publish(&store, snapshot).await;
         assert!(store.has_unsaved().await);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The save after it had the rows of that sync, and a later row was told of it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_failed_sync_that_a_full_save_made_good_is_told_to_no_later_row() {
+        let dir = std::env::temp_dir().join(format!("sniper-old-sync-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        watch_syncs(&journal);
+        fail_syncs(&journal, true);
+        store.insert(test_record("example.com")).await;
+        until("the failed sync was not told", || store.late_sync_failed()).await;
+        fail_syncs(&journal, false);
+        let snapshot = store.snapshot_for_persistence(None).await.unwrap();
+        publish(&store, snapshot).await;
+        assert!(!store.late_sync_failed());
+
+        let outcome = store.insert(test_record("example.com")).await;
+        assert!(!outcome.immediate_snapshot_required());
+        assert!(!store.has_unsaved().await);
         let _ = fs::remove_dir_all(dir);
     }
 
