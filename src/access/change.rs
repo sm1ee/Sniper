@@ -23,7 +23,7 @@ use super::{
         graphql_error, holds, in_body, is_of_a_form, is_time_spent, may_be_the_token, plain,
         OWNERS_TOKEN, OWN_DIFFER,
     },
-    wait_for, Sender, Sent,
+    wait_for, with_why, Sender, Sent,
 };
 use crate::{
     at_once::AtOnceRequest,
@@ -640,7 +640,7 @@ impl Run {
         let is_as = |sent: &AtOnceRequest, record: &TransactionRecord| {
             credentials(&record.request.headers) == credentials(&sent.request.headers)
         };
-        let not_sent = |why: String| Judged::new(Outcome::NotSent, format!("Not sent: {why}."));
+        let not_sent = |why: String| Judged::new(Outcome::NotSent, with_why("Not sent", &why));
 
         let (mut rows, mut looks) = (Vec::new(), Vec::new());
         for _ in 0..2 {

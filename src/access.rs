@@ -636,6 +636,11 @@ fn is_kept(it: &AccessAnswer) -> bool {
     is_turned_away || matches!(it.verdict, Some(Verdict::Refused | Verdict::Different))
 }
 
+/// "Not sent: …." of a check, or "Stopped: ….". A refusal is a sentence already.
+fn with_why(what: &str, why: &str) -> String {
+    format!("{what}: {}.", why.trim_end_matches('.'))
+}
+
 /// Without these the server would say that nothing has changed, and no more.
 pub(crate) fn is_conditional(header: &HeaderRecord) -> bool {
     let name = header.name.to_ascii_lowercase();

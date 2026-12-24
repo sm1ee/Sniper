@@ -817,3 +817,16 @@ async fn scope_holds_for_what_is_sent() {
         .unwrap_err();
     assert_eq!(why, "There is nothing to check: left out 1 outside Scope.");
 }
+
+#[test]
+fn a_refusal_in_a_sentence_ends_once() {
+    let refusal = "a.example.com is out of scope. Sniper blocked the request.";
+    assert_eq!(
+        with_why("Not sent", refusal),
+        format!("Not sent: {refusal}")
+    );
+    assert_eq!(
+        with_why("Stopped", "it timed out"),
+        "Stopped: it timed out."
+    );
+}

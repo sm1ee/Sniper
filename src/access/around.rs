@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::{
     credentials, is_conditional, named, random_name, session_load_error,
     verdict::{graphql_error, in_body, is_time_spent, judge, visible, Verdict, SIGNED_OUT},
-    wait_for, AccessAnswer, Sender, Sent,
+    wait_for, with_why, AccessAnswer, Sender, Sent,
 };
 use crate::{
     at_once::AtOnceRequest,
@@ -602,7 +602,7 @@ impl Run {
         };
         let first = match self.send(&refused).await {
             Ok(first) => first,
-            Err(why) if self.sent == 0 => return Err(format!("Not sent: {why}.")),
+            Err(why) if self.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => return Ok(ended(&self, format!("Stopped: {why}"))),
         };
         if let Some(why) = self.plan.not_refused(&first, self.plan.status) {

@@ -27,7 +27,7 @@ use super::{
     around::RULE,
     is_conditional, named, number_of, random_name, session_load_error,
     verdict::{in_body, is_time_spent, SIGNED_OUT},
-    wait_for, Sender,
+    wait_for, with_why, Sender,
 };
 use crate::{
     api::agent_token,
@@ -558,10 +558,10 @@ impl Run {
     async fn go(mut self) -> Result<Outcome, String> {
         let base = match self.first().await {
             Ok(base) => base,
-            Err(why) if self.sent == 0 => return Err(format!("Not sent: {why}.")),
+            Err(why) if self.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
-                    says: format!("Stopped: {why}."),
+                    says: with_why("Stopped", &why),
                     checked: 0,
                     sent: self.sent,
                     values: Vec::new(),
