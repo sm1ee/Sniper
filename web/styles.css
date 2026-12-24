@@ -7948,6 +7948,7 @@ button.utility-button.replay-tab-add {
   .findings-send-to { display: none; }
 }
 
+.findings-detail-desc:empty { display: none; }
 .findings-detail-desc {
   padding: 6px 12px;
   font-size: var(--font-xs);

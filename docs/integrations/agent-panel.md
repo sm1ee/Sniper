@@ -103,6 +103,7 @@ ask again**, which covers that kind of change until you start a new conversation
 What sends nothing and can be put back needs no card: a new sequence, a color or a
 note on a request that has none, a Replay tab, a finding. **Look only** lets the
 agent do that too. It sends nothing and changes nothing that waits on a card.
+To hide a finding always waits on one, and **Never ask** leaves that to you.
 
 The agent cannot read or write files, delete Findings, install templates, or work in
 another session. For those it tells you that you can, in the app.

@@ -31,7 +31,7 @@ function fixture(cached = false, surface = 'requestView') {
   f.els.fuzzerResultsBody=element();f.els.findingsBody=element();f.els.sequenceRunResultsBody=element();
   const oldGetElement=f.document.getElementById;f.document.getElementById=id=>id==='paneContextMenu'?pane:id==='sequenceRunResultsBody'?f.els.sequenceRunResultsBody:oldGetElement(id);
   f.document.addEventListener=doc.addEventListener;
-  Object.assign(c,{URLSearchParams,window:{...c.window,innerWidth:1000,innerHeight:800},
+  Object.assign(c,{URLSearchParams,window:{...c.window,innerWidth:1000,innerHeight:800},findingsOfRow:id=>[id],
     clearReplaySendInFlight(){},retireFindingActionProgress(){},
     cleanupWsReplayTab(){assert.fail('No WebSocket path permitted');},
     createReplayTab(options){created.push({options,session:f.state.activeSession.id});return{id:'created-'+created.length,...options};},

@@ -107,8 +107,8 @@ test("synthetic oversized custom categories are bounded before subsequent filter
 
 const ids = [
   "findingsFilterSearch", "findingsFilterSeverity", "findingsFilterCategory",
-  "findingsInScopeOnly", "scannerQuickToggle", "findingsMore", "findingsMoreButton",
-  "findingsHistoryToggle", "findingsSettingsButton", "findingsRescanButton", "findingsClearButton",
+  "findingsInScopeOnly", "findingsHiddenPill", "scannerQuickToggle", "findingsMore", "findingsMoreButton",
+  "findingsHistoryToggle", "findingsSettingsButton", "findingsRescanButton", "findingsHiddenButton", "findingsClearButton",
 ];
 
 test("the wrapping toolbar retains one ordered copy of every existing control", () => {
@@ -128,7 +128,8 @@ test("the wrapping toolbar retains one ordered copy of every existing control", 
   assert.deepEqual([...menu.matchAll(/<button class="context-menu-item" [^>]*>([^<]*)</g)].map(match => match[1]),
     ["Mark in HTTP", "Detection rules…", "Rescan", "Clear findings…"]);
   assert.match(menu, /id="findingsHistoryToggle" type="button" role="menuitemcheckbox" aria-checked="true"/);
-  for (const [control] of markup.matchAll(/<(?:button|input|select)\b[^>]*>/g)) {
+  // But the two for hidden findings, which come with the first of those.
+  for (const [control] of markup.matchAll(/<(?:button|input|select)\b(?![^>]*id="findingsHidden)[^>]*>/g)) {
     assert.doesNotMatch(control, /\bhidden\b|\bdisabled\b|\btabindex=/);
   }
 });

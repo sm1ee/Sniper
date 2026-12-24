@@ -993,6 +993,7 @@ for (const id of `
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
   findingsDetailPanel findingsDetailContent findingsDetailTitle
   findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
+  findingsDetailHide findingsHiddenButton findingsHiddenPill
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
   findingsClearButton findingsRescanButton findingsSettingsButton findingsMoreButton findingsFilterSeverity
@@ -2366,6 +2367,9 @@ function bindEvents() {
       paneContextMenuTarget = target;
       offerMenuEdits(paneCtx, event.target);
       paneCtx.querySelector?.("#paneCompareItems")?.classList.toggle("hidden", !target.compares);
+      paneCtx.querySelector?.("#paneFindingItems")?.classList.toggle("hidden", !target.findings);
+      const hideFinding = paneCtx.querySelector?.('[data-pane-action="hide-finding"]');
+      if (hideFinding) hideFinding.textContent = state._hiddenFindings ? "Show again" : "Hide";
       const compareWithBase = paneCtx.querySelector?.('[data-pane-action="compare-with-base"]');
       if (compareWithBase) {
         const label = target.compares ? fuzzerCompareLabel(target.id) : "";
@@ -2440,7 +2444,10 @@ function bindEvents() {
         if (!recordId) return;
         e.preventDefault();
         if (rows !== sequenceSteps) row.click();
-        paneMenuOpen(e, { ...createTransactionRecordMenuTarget(recordId, currentSessionId()), compares: rows === els.fuzzerResultsBody });
+        paneMenuOpen(e, {
+          ...createTransactionRecordMenuTarget(recordId, currentSessionId()), compares: rows === els.fuzzerResultsBody,
+          findings: rows === els.findingsBody && findingsOfRow(row.dataset.findingId),
+        });
       });
     }
     document.addEventListener("click", () => {
@@ -2465,6 +2472,7 @@ function bindEvents() {
       if (action === "copy-url") copyMenuTargetUrl(target);
       else if (action === "compare-set-base") useFuzzerComparisonBase(target.id);
       else if (action === "compare-with-base") compareSelectedFuzzerResult();
+      else if (action === "hide-finding") hideFindings(target.findings, !state._hiddenFindings);
       else if (action === "send-to-replay") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;
@@ -13273,7 +13281,7 @@ const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
 
 // The word for a finding's category in the row, the detail and the filter. One
 // from a rule of the person is as it was written.
-const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", nuclei: "Nuclei" }));
+const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", nuclei: "Nuclei", you: "You" }));
 
 function findingCategoryName(category) {
   return FINDING_CATEGORY_NAMES.get(category) || category;
@@ -13282,6 +13290,7 @@ function findingCategoryName(category) {
 let selectedFindingId = null;
 let findingsDetailGeneration = 0;
 let findingActionPending = null;
+let findingsHiding = false;
 
 async function loadFindings() {
   const sessionId = currentSessionId();
@@ -13301,10 +13310,14 @@ async function loadFindings() {
   loadPromise = (async () => {
     try {
       const countPromise = fetchFindingsCount(sessionId).catch(() => null);
+      const hiddenPromise = state._hiddenFindings
+        && fetch(sessionQueryPath(`/api/findings?hidden=true&limit=${FINDINGS_LIST_LIMIT}`, sessionId))
+          .then(async (answer) => (answer.ok ? jsonArray(await answer.json()) : null)).catch(() => null);
       const response = await fetch(sessionQueryPath(`/api/findings?limit=${FINDINGS_LIST_LIMIT}`, sessionId));
       if (!response.ok) return false;
       const findings = jsonArray(await response.json());
       const counts = await countPromise;
+      const hidden = await hiddenPromise;
       if (
         sessionId !== currentSessionId()
         || stateGeneration !== findingsStateGeneration
@@ -13313,13 +13326,15 @@ async function loadFindings() {
         return;
       }
       findingsData = findings;
+      // With none left the list shows the others again.
+      if (state._hiddenFindings && hidden) state._hiddenFindings = hidden.length ? hidden : null;
       refreshHistoryFindings();
       const badgeAccepted = commitFindingsBadgeCount(
-        { count: Math.max(counts?.count ?? 0, findings.length), severe: counts ? counts.severe : findings.some(isSevereFinding) },
+        { count: Math.max(counts?.count ?? 0, findings.length), severe: counts ? counts.severe : findings.some(isSevereFinding), hidden: counts?.hidden },
         countRead,
       );
       // Nothing to look for, so nothing to look with.
-      els.findingsFilterSearch?.parentElement?.classList.toggle("hidden", !findings.length);
+      els.findingsFilterSearch?.parentElement?.classList.toggle("hidden", !(state._hiddenFindings || findings).length);
       renderFindings();
       if (badgeAccepted) updateFindingsBadge();
       void refreshFindingCheck().catch(() => {});
@@ -13389,6 +13404,7 @@ function commitFindingsBadgeCount(counts, read) {
   findingsCountAcceptedGeneration = read.generation;
   findingsBadgeCount = counts.count;
   findingsBadgeSevere = counts.severe;
+  state._findingsHiddenCount = counts.hidden || 0;
   return true;
 }
 
@@ -13401,7 +13417,7 @@ async function fetchFindingsCount(sessionId) {
   if (!response.ok) return null;
   const payload = await response.json();
   const count = Number(payload?.count);
-  return { count: Number.isFinite(count) && count >= 0 ? count : 0, severe: payload?.severe > 0 };
+  return { count: Number.isFinite(count) && count >= 0 ? count : 0, severe: payload?.severe > 0, hidden: payload?.hidden };
 }
 
 // Bounded non-HTTP stores evict past their cap. For those stores, "N+"
@@ -13429,6 +13445,9 @@ function updateFindingsBadge() {
     : "";
   els.findingsBadge.classList.toggle("hidden", count === 0);
   els.findingsBadge.classList.toggle("severe", findingsBadgeSevere);
+  const hidden = state._findingsHiddenCount;
+  els.findingsHiddenButton?.classList.toggle("hidden", !hidden || Boolean(state._hiddenFindings));
+  if (hidden) els.findingsHiddenButton.textContent = `Hidden (${hidden.toLocaleString()})…`;
   updateFindingsLimitNote();
 }
 
@@ -13438,7 +13457,7 @@ function updateFindingsLimitNote() {
   const bar = els.findingsFilterSearch?.parentElement;
   if (!bar) return;
   let note = bar.querySelector(".findings-limit-note");
-  if (findingsData.length < FINDINGS_LIST_LIMIT || findingsBadgeCount <= findingsData.length) {
+  if (state._hiddenFindings || findingsData.length < FINDINGS_LIST_LIMIT || findingsBadgeCount <= findingsData.length) {
     note?.remove();
     return;
   }
@@ -13583,6 +13602,8 @@ function resetFindingsUiState() {
     findingsListRefreshTimer = 0;
   }
   state._findingsEntries = [];
+  state._hiddenFindings = null;
+  state._findingsHiddenCount = 0;
   state._findingsOpenGroups?.clear();
   clearFindingDetail();
   renderFindings();
@@ -13736,7 +13757,7 @@ function severityLabel(severity) {
 
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
 
-function getFilteredFindings() {
+function getFilteredFindings(listed = findingsData) {
   const sevFilter = els.findingsFilterSeverity ? els.findingsFilterSeverity.value : "";
   const catFilter = els.findingsFilterCategory ? els.findingsFilterCategory.value : "";
   const searchTerm = els.findingsFilterSearch ? els.findingsFilterSearch.value.toLowerCase().trim() : "";
@@ -13744,9 +13765,9 @@ function getFilteredFindings() {
   const sevThreshold = sevFilter ? (SEVERITY_ORDER[sevFilter] ?? 5) : 5;
   const scopeCache = inScopeOnly ? new Map() : null;
 
-  const filtered = findingsData.slice(0, 0);
-  for (let i = 0; i < findingsData.length; i += 1) {
-    const f = findingsData[i];
+  const filtered = listed.slice(0, 0);
+  for (let i = 0; i < listed.length; i += 1) {
+    const f = listed[i];
     if (inScopeOnly) {
       const hostKey = f.host || "";
       let allowed = scopeCache.get(hostKey);
@@ -13860,6 +13881,109 @@ function toggleFindingsGroup(id, open) {
   return true;
 }
 
+// The findings a row stands for: all of a closed one's, or its own.
+function findingsOfRow(id) {
+  const group = state._findingsGroups?.get(id);
+  const closed = group?.findings.length > 1 && !state._findingsOpenGroups.has(group.key);
+  return closed ? group.findings.map((finding) => finding.id) : [id];
+}
+
+// Puts findings away, or back. The row that takes the place of the one that was
+// read is read next: a person goes down the list like this.
+async function hideFindings(ids, hidden = true, sessionId = currentSessionId()) {
+  if (findingsHiding) return;
+  findingsHiding = true;
+  try {
+    const response = await fetch(sessionWritePath("/api/findings/hide", sessionId), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, ids, hidden }),
+    });
+    await requireOkResponse(response, hidden ? "Could not hide the finding." : "Could not show the finding again.");
+    const changed = jsonArray((await response.json()).ids);
+    if (hidden) {
+      showActionToast(changed.length === 1 ? "Finding hidden" : `${changed.length.toLocaleString()} findings hidden`,
+        "Undo", () => hideFindings(changed, false, sessionId), "toast-success", 10000);
+    }
+    if (sessionId !== currentSessionId()) return;
+    const gone = new Set(changed), rows = state._findingsEntries || [];
+    const at = rows.findIndex((finding) => gone.has(finding.id));
+    const next = gone.has(selectedFindingId)
+      && [...(state._findingsGroups?.get(selectedFindingId)?.findings || []), ...rows.slice(at), ...rows.slice(0, Math.max(at, 0)).reverse()]
+        .find((finding) => !gone.has(finding.id));
+    if (next) selectedFindingId = next.id;
+    // One that is under way was perhaps read before.
+    findingsLoadGeneration += 1;
+    findingsLoadPromise = null;
+    await loadFindings();
+    if (next && next.id === selectedFindingId) {
+      updateFindingsSelection(next.id);
+      loadFindingDetail(next.id);
+    }
+  } catch (error) {
+    handleFindingActionError(error);
+  } finally {
+    findingsHiding = false;
+  }
+}
+
+// The list shows the hidden ones in place of the others.
+function showHiddenFindings(on) {
+  state._hiddenFindings = on ? [] : null;
+  clearFindingDetail();
+  findingsLoadGeneration += 1;
+  findingsLoadPromise = null;
+  return loadFindings();
+}
+
+// Asks for a finding of the person's own, about one request.
+function askForFinding(recordId) {
+  const sessionId = currentSessionId();
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="Add finding">
+      <header class="modal-header"><h2>Add finding</h2></header>
+      <div class="modal-body">
+        <label class="settings-field"><span>Title</span><input name="title" type="text" autocomplete="off" /></label>
+        <label class="settings-field"><span>Severity</span><select name="severity">
+          ${Object.keys(SEVERITY_ORDER).map((name) => `<option value="${name}"${name === "medium" ? " selected" : ""}>${severityLabel(name)}</option>`).join("")}
+        </select></label>
+        <label class="settings-field"><span>Note</span><textarea name="note" rows="4"></textarea></label>
+      </div>
+      <footer class="modal-footer">
+        <button class="secondary-action" data-close type="button">Cancel</button>
+        <button class="primary-action" type="submit">Add</button>
+      </footer>
+    </form>
+  `;
+  const form = backdrop.querySelector("form");
+  const { title, severity, note } = form.elements;
+  const save = async () => {
+    if (!title.value.trim()) return title.focus();
+    return withButtonProgress(form.querySelector('[type="submit"]'), async () => {
+      try {
+        const response = await fetch("/api/findings", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            session_id: sessionId, record_id: recordId, title: title.value.trim(), severity: severity.value, detail: note.value.trim(),
+          }),
+        });
+        await requireOkResponse(response, "Could not add the finding.");
+        close();
+        showToast("Finding added");
+      } catch (error) {
+        handleFindingActionError(error);
+      }
+    });
+  };
+  const close = openOneUseDialog(backdrop, save);
+  form.addEventListener("submit", (event) => { event.preventDefault(); return save(); });
+  backdrop.querySelector("[data-close]").addEventListener("click", close);
+  title.focus();
+}
+
 function toggleFindingsSort(key) {
   if (findingsSortKey === key) {
     findingsSortDir = findingsSortDir === "asc" ? "desc" : "asc";
@@ -13883,7 +14007,7 @@ function updateFindingsSortHeaders() {
   });
 }
 
-function updateCategoryFilter() {
+function updateCategoryFilter(listed = findingsData) {
   if (!els.findingsFilterCategory) return;
   const current = els.findingsFilterCategory.value;
   const extraCats = new Set();
@@ -13901,7 +14025,7 @@ function updateCategoryFilter() {
     }
   });
 
-  for (const f of findingsData) {
+  for (const f of listed) {
     const category = String(f.category || "").trim();
     if (!category) continue;
     if (BUILTIN_FINDING_CATEGORIES.has(category)) {
@@ -13937,14 +14061,18 @@ function ensureFindingsCategoryOption(category, options = {}) {
 
 function renderFindings() {
   if (!els.findingsBody) return;
-  updateCategoryFilter();
-  state._findingsEntries = groupFindings(getFilteredFindings());
+  const hidden = Boolean(state._hiddenFindings);
+  const listed = state._hiddenFindings || findingsData;
+  els.findingsHiddenPill?.classList.toggle("hidden", !hidden);
+  if (els.findingsDetailHide) els.findingsDetailHide.textContent = hidden ? "Show again" : "Hide";
+  updateCategoryFilter(listed);
+  state._findingsEntries = groupFindings(getFilteredFindings(listed));
   if (selectedFindingId && !state._findingsEntries.some((finding) => finding.id === selectedFindingId)) {
     clearFindingDetail();
   }
 
   if (!state._findingsEntries.length) {
-    const message = findingsData.length ? "No findings match your filters."
+    const message = listed.length ? "No findings match your filters."
       : els.scannerQuickToggle && !els.scannerQuickToggle.classList.contains("active")
         ? 'Passive scan is off <button class="secondary-action" type="button" data-scan-on>Turn on</button>'
         : "No findings yet";
@@ -14346,7 +14474,8 @@ function renderFindingDescription(finding, fallbackLocation = null) {
   const text = lineBreak < 0
     ? `<span class="findings-desc-text">${escapeHtml(detail)}</span>`
     : `<details class="findings-desc-more"><summary class="findings-desc-summary">${escapeHtml(detail.slice(0, lineBreak))}</summary><div class="findings-desc-rest">${escapeHtml(detail.slice(lineBreak + 1))}</div></details>`;
-  els.findingsDetailDesc.innerHTML = `${locationHtml}${text}`;
+  // A person may add a finding without a note.
+  els.findingsDetailDesc.innerHTML = detail ? `${locationHtml}${text}` : locationHtml;
 }
 
 function normalizeFindingLocation(location) {
@@ -15648,9 +15777,11 @@ function bindFindingsEvents() {
         .then((response) => (response.ok ? response.json() : null)).catch(() => null);
       if (!ownsWorkspace()) return;
       const lost = counts?.beyond_rescan;
-      const consequence = lost == null ? "This cannot be undone."
+      const hidden = counts?.hidden;
+      const consequence = (lost == null ? "This cannot be undone."
         : !lost ? "Rescan can find them again."
-          : `Rescan does not bring ${lost < counts.count ? `back ${lost.toLocaleString()} of them` : "them back"}.`;
+          : `Rescan does not bring ${lost < counts.count ? `back ${lost.toLocaleString()} of them` : "them back"}.`)
+        + (hidden ? ` Sniper also forgets the ${hidden === 1 ? "one" : hidden.toLocaleString()} you hid.` : "");
       showConfirmDialog(
         consequence,
         () => {
@@ -15702,10 +15833,15 @@ function bindFindingsEvents() {
   document.addEventListener("keydown", (e) => {
     // Only handle when findings tab is active and owns unmodified arrow keys
     if (state.activeTool !== "proxy" || state.activeProxyTab !== "findings") return;
-    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
+    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Delete", "Backspace"].includes(e.key)) return;
     if (e.defaultPrevented || getActiveModalAction()) return;
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
     if (isEditableTarget(e.target)) return;
+    if (e.key === "Delete" || e.key === "Backspace") {
+      if (!selectedFindingId || state._hiddenFindings) return;
+      e.preventDefault();
+      hideFindings(findingsOfRow(selectedFindingId));
+    }
     if (e.key === "ArrowDown") { e.preventDefault(); findingsArrowNav(1); }
     if (e.key === "ArrowUp") { e.preventDefault(); findingsArrowNav(-1); }
     if (e.key === "ArrowRight" && toggleFindingsGroup(selectedFindingId, true)) e.preventDefault();
@@ -15807,6 +15943,9 @@ function bindFindingsEvents() {
   applyFindingsColumnWidths();
   bindFindingsColumnResizers();
   onClickWithProgress(els.findingsDetailRetest, retestFinding);
+  els.findingsDetailHide?.addEventListener("click", () => hideFindings([selectedFindingId], !state._hiddenFindings));
+  els.findingsHiddenButton?.addEventListener("click", () => showHiddenFindings(true));
+  els.findingsHiddenPill?.addEventListener("click", () => showHiddenFindings(false));
   els.findingsDetailCheck?.querySelector("button").addEventListener("click", compareFindingCheck);
 }
 
@@ -37154,6 +37293,7 @@ const SHORTCUT_KEY_NAMES = {
   down: "\u2193",
   plus: "+",
   minus: "\u2212",
+  delete: IS_APPLE_PLATFORM ? "\u232B" : "Delete",
 };
 
 // The reference shown in Settings. It is written out by hand rather than derived
@@ -37196,6 +37336,9 @@ const SHORTCUT_REFERENCE = [
     ["down", "Next result"],
     ["enter", "Open the selected result again"],
     ["shift+f10", "Open the menu of the selected result"],
+  ]],
+  ["Findings", [
+    ["delete", "Hide the selected finding"],
   ]],
   ["Findings and Map details", [
     ["mod+r", "Send to Replay"],
@@ -38176,6 +38319,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       agentController?.ask();
     } else if (action === "check-access") {
       accessController?.ask(targetId);
+    } else if (action === "add-finding") {
+      askForFinding(targetId);
     } else if (action === "save-sign-in") {
       const at = { clientX: contextMenuAnchor.x, clientY: contextMenuAnchor.y };
       globalThis.SniperSignIns?.controller?.save(at, targetId, targetSessionId);
@@ -38359,6 +38504,8 @@ function showReplayContextMenu(event) {
   });
 
   const menu = getReplayContextMenu();
+  // A finding is about a request that went out.
+  menu.querySelector('[data-replay-action="add-finding"]')?.classList.toggle("hidden", !tab.responseRecord?.id);
   const { clientX, clientY } = event;
   const place = () => {
     menu.style.left = `${Math.max(8, Math.min(clientX, window.innerWidth - menu.offsetWidth - 8))}px`;
@@ -39649,6 +39796,8 @@ function initReplayContextMenu() {
         }
       } else if (action === "import-curl") {
         openCurlImportModal();
+      } else if (action === "add-finding") {
+        askForFinding(tab.responseRecord.id);
       }
 
       closeReplayContextMenu();

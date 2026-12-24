@@ -26,6 +26,9 @@ const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
 pub const AGENT_RULE_PREFIX: &str = "agent:";
 pub const AGENT_CATEGORY: &str = "agent";
+/// Who wrote a finding of the person, in its rule and as its category. An older
+/// version takes the rule for an agent's, and so keeps it over a rescan.
+pub const YOU: &str = "you";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
@@ -284,6 +287,10 @@ pub struct ScannerFinding {
     /// How it is looked at again. The agent gives it, and a rule has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<FindingCheck>,
+    /// The person has put it away. It stays in the store, so that the next scan
+    /// does not list its issue again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -470,7 +477,8 @@ impl ScannerStore {
         let index = entries.iter().position(|listed| {
             listed.record_id == gone && finding_dedup_key(listed) == dedup_key
         })?;
-        finding.id = entries.remove(index)?.id;
+        let listed = entries.remove(index)?;
+        (finding.id, finding.hidden) = (listed.id, listed.hidden);
         let id = finding.id;
         seen.insert(dedup_key, finding.record_id);
         entries.push_front(finding);
@@ -479,12 +487,37 @@ impl ScannerStore {
     }
 
     pub async fn list(&self, limit: Option<usize>) -> Vec<FindingSummary> {
+        self.summaries(limit, false).await
+    }
+
+    /// What the person has put away.
+    pub async fn list_hidden(&self, limit: Option<usize>) -> Vec<FindingSummary> {
+        self.summaries(limit, true).await
+    }
+
+    async fn summaries(&self, limit: Option<usize>, hidden: bool) -> Vec<FindingSummary> {
         let entries = self.entries.read().await;
         entries
             .iter()
+            .filter(|finding| finding.hidden == hidden)
             .take(limit.unwrap_or(self.max_entries).min(self.max_entries))
             .map(ScannerFinding::summary)
             .collect()
+    }
+
+    /// Hides findings or shows them again, and returns those that changed.
+    pub async fn set_hidden(&self, ids: &[Uuid], hidden: bool) -> Vec<Uuid> {
+        let mut entries = self.entries.write().await;
+        let changed: Vec<Uuid> = entries
+            .iter_mut()
+            .filter(|finding| finding.hidden != hidden && ids.contains(&finding.id))
+            .map(|finding| {
+                finding.hidden = hidden;
+                finding.id
+            })
+            .collect();
+        self.revision.store(next_revision(), Ordering::Relaxed);
+        changed
     }
 
     pub async fn get(&self, id: Uuid) -> Option<ScannerFinding> {
@@ -522,7 +555,7 @@ impl ScannerStore {
     pub async fn worst_severity_by_record(&self) -> HashMap<Uuid, Severity> {
         let entries = self.entries.read().await;
         let mut worst: HashMap<Uuid, Severity> = HashMap::new();
-        for finding in entries.iter() {
+        for finding in entries.iter().filter(|finding| !finding.hidden) {
             worst
                 .entry(finding.record_id)
                 .and_modify(|severity| {
@@ -560,20 +593,28 @@ impl ScannerStore {
     }
 
     pub async fn count(&self) -> usize {
-        self.entries.read().await.len()
+        self.count_and_revision().await.0
+    }
+
+    pub async fn hidden_count(&self) -> usize {
+        let entries = self.entries.read().await;
+        entries.iter().filter(|finding| finding.hidden).count()
     }
 
     /// The count, and a number that changes whenever the list does.
     pub async fn count_and_revision(&self) -> (usize, u64) {
         let entries = self.entries.read().await;
-        (entries.len(), self.revision.load(Ordering::Relaxed))
+        let count = entries.iter().filter(|finding| !finding.hidden).count();
+        (count, self.revision.load(Ordering::Relaxed))
     }
 
     pub async fn severe_count(&self) -> usize {
         let entries = self.entries.read().await;
         entries
             .iter()
-            .filter(|finding| matches!(finding.severity, Severity::Critical | Severity::High))
+            .filter(|finding| {
+                !finding.hidden && matches!(finding.severity, Severity::Critical | Severity::High)
+            })
             .count()
     }
 
@@ -582,7 +623,7 @@ impl ScannerStore {
         let entries = self.entries.read().await;
         entries
             .iter()
-            .filter(|finding| !finding.outlives_rescan())
+            .filter(|finding| !finding.hidden && !finding.outlives_rescan())
             .map(|finding| finding.record_id)
             .collect()
     }
@@ -1199,6 +1240,7 @@ fn make_finding(
         path: record.path.clone(),
         location: None,
         check: None,
+        hidden: false,
     }
 }
 
@@ -6895,6 +6937,7 @@ mod tests {
             path: "/".to_string(),
             location: None,
             check: None,
+            hidden: false,
         }
     }
 

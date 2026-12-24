@@ -193,6 +193,7 @@ fn finding(
         path: record.path.clone(),
         location: None,
         check: None,
+        hidden: false,
     };
     finding.location = crate::scanner::infer_finding_location(record, &finding);
     finding

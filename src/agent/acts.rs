@@ -33,6 +33,7 @@ use crate::{
     recheck::Plan,
     recon::StartRecon,
     runtime::RuntimeSettingsSnapshot,
+    scanner::ScannerFinding,
     sequence::{SequenceDefinition, SequenceStep},
     session::SessionContext,
     sign_ins::{self, SignIns},
@@ -1779,6 +1780,35 @@ pub async fn read_act(
                 format!("Deleted the sequence “{name}”"),
             )
             .on("sequence")
+        }
+        ("POST", ["findings", "hide"]) => {
+            let mut found: Vec<ScannerFinding> = Vec::new();
+            for id in read::<Vec<Uuid>>(&body["ids"])? {
+                found.extend(session.scanner.get(id).await);
+            }
+            let hides = body["hidden"] == true;
+            let place = |it: &ScannerFinding| format!("{}{}", it.host, it.path);
+            let (what, detail) = match &found[..] {
+                [] => return Err("There is no such finding.".to_string()),
+                [one] => (format!("“{}”", cut(&one.title, 120)), place(one)),
+                all => {
+                    let line =
+                        |it: &ScannerFinding| format!("{}, {}", cut(&it.title, 120), place(it));
+                    let lines: Vec<_> = all.iter().map(line).collect();
+                    (format!("{} findings", all.len()), lines.join("\n"))
+                }
+            };
+            let mut act = match hides {
+                true => Act::asks(format!("Hide {what}?"), "Hide", format!("Hid {what}")),
+                false => Act::asks(
+                    format!("Show {what} again?"),
+                    "Show",
+                    format!("Showed {what} again"),
+                ),
+            };
+            // Nobody would see that it went.
+            act.needs_person = hides.then_some("In Never ask only the person hides a finding.");
+            act.detail(detail).on("findings")
         }
         ("POST", ["findings", id, "retest"]) => {
             let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a finding.")?;

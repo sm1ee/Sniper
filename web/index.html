@@ -749,6 +749,7 @@
               </div>
               <div class="findings-toolbar-actions">
                 <button class="scope-pill" id="findingsInScopeOnly" type="button" aria-pressed="false" title="Show only in-scope findings">In scope</button>
+                <button class="scope-pill active hidden" id="findingsHiddenPill" type="button" aria-pressed="true" title="Back to the other findings">Hidden</button>
                 <button class="scope-pill scope-pill-run active" id="scannerQuickToggle" type="button" aria-pressed="true" title="Scanning new traffic. Click to stop; existing findings stay.">Passive scan</button>
                 <details class="more-menu" id="findingsMore">
                   <summary class="secondary-action" id="findingsMoreButton" aria-label="More">⋯</summary>
@@ -756,6 +757,7 @@
                     <button class="context-menu-item" id="findingsHistoryToggle" type="button" role="menuitemcheckbox" aria-checked="true" title="Mark findings in the list">Mark in HTTP</button>
                     <button class="context-menu-item" id="findingsSettingsButton" type="button" role="menuitem">Detection rules…</button>
                     <button class="context-menu-item" id="findingsRescanButton" type="button" role="menuitem" title="Scan all captured traffic again">Rescan</button>
+                    <button class="context-menu-item hidden" id="findingsHiddenButton" type="button" role="menuitem"></button>
                     <div class="context-menu-divider"></div>
                     <button class="context-menu-item" id="findingsClearButton" type="button" role="menuitem">Clear findings…</button>
                   </div>
@@ -791,6 +793,7 @@
                     <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Show in HTTP</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="⌘R" aria-label="Send to Replay"><span class="findings-send-to">Send to&nbsp;</span>Replay</button>
                     <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" aria-label="Send to Fuzzer"><span class="findings-send-to">Send to&nbsp;</span>Fuzzer</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailHide" type="button">Hide</button>
                     <button class="frame-detail-close" id="findingsDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close finding detail">&times;</button>
                   </div>
                 </div>
@@ -2412,6 +2415,7 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-replay-action="import-curl" type="button">Import cURL</button>
+        <button class="context-menu-item" data-replay-action="add-finding" type="button">Add finding…</button>
       </div>
       <div class="context-menu-divider" id="replaySignInDivider"></div>
       <div class="context-menu-section replay-sign-in-menu" id="replaySignInMenu"></div>
@@ -2425,6 +2429,7 @@
         <button class="context-menu-item hidden" id="askAgentButton" data-action="ask-agent" type="button">Ask agent</button>
         <button class="context-menu-item" data-action="save-sign-in" type="button">Save sign-in…</button>
         <button class="context-menu-item" data-action="check-access" type="button">Check access…</button>
+        <button class="context-menu-item" data-action="add-finding" type="button">Add finding…</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2506,6 +2511,12 @@
         <div class="context-menu-section">
           <button class="context-menu-item" data-pane-action="compare-set-base">Set as compare base</button>
           <button class="context-menu-item" data-pane-action="compare-with-base">Compare with base</button>
+        </div>
+      </div>
+      <div class="hidden" id="paneFindingItems">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-pane-action="hide-finding">Hide</button>
         </div>
       </div>
       <div class="context-menu-divider"></div>

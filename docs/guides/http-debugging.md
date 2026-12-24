@@ -406,7 +406,15 @@ set takes precedence.
 In the Findings list, one issue on one host is one row, however many paths it was
 found on: `×42` says how many. Press the count, or `→` on the selected row, to
 open them below it, and `←` to close it. The most severe one stands for the row,
-of those the newest. What the agent added is never put together.
+of those the newest. What the agent or you added is never put together.
+
+**Hide**, or `Delete`, takes a finding that means nothing here out of the list, the
+count and the marks in HTTP; on a closed row, all of them. **Rescan** does not bring
+it back. **⋯ ▸ Hidden** lists the hidden ones, with **Show again**. **Clear
+findings** forgets them.
+
+**Add finding…**, in the menu of a request in HTTP or in Replay, writes down one of
+your own.
 
 ## Trusting the CA, and what that means
 

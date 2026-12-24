@@ -381,6 +381,53 @@ async fn a_condition_that_does_not_tell_the_two_apart_is_refused() {
     }
 }
 
+// What the person does not see any more, they cannot judge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_hides_a_finding_only_after_a_card() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let one = fixture.add_the_bug(&token).await;
+    let two = fixture.add_the_bug(&token).await;
+    let hide = |ids: Vec<Uuid>, hidden: bool| {
+        let body = json!({ "session_id": fixture.session, "ids": ids, "hidden": hidden });
+        fixture.call(Some(&token), "/api/findings/hide", body)
+    };
+    let session = fixture.state.session().await;
+    let title = session.scanner.get(one).await.unwrap().title;
+    let shop = &fixture.shop;
+
+    let ((status, told), card) = tokio::join!(hide(vec![one], true), fixture.answer(Answer::Skip));
+    assert_eq!(
+        (card.0, card.1),
+        (format!("Hide “{title}”?"), format!("{shop}/orders/1002"))
+    );
+    assert_eq!((status, told.contains("skipped")), (403, true), "{told}");
+    assert_eq!(session.scanner.hidden_count().await, 0);
+
+    let ((status, _), card) =
+        tokio::join!(hide(vec![one, two], true), fixture.answer(Answer::Send));
+    assert_eq!((status, card.0.as_str()), (200, "Hide 2 findings?"));
+    assert!(
+        card.1.contains(&format!("{title}, {shop}/orders/1002")),
+        "{}",
+        card.1
+    );
+    assert_eq!(session.scanner.hidden_count().await, 2);
+
+    let ((status, _), card) = tokio::join!(hide(vec![one], false), fixture.answer(Answer::Send));
+    assert_eq!((status, card.0), (200, format!("Show “{title}” again?")));
+
+    // Nobody would see what went in Never ask.
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let (status, told) = hide(vec![one], true).await;
+    assert_eq!(
+        (status, told.contains("only the person hides")),
+        (403, true),
+        "{told}"
+    );
+    assert_eq!(session.scanner.hidden_count().await, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_card_lets_the_agent_send_the_attack_three_times_and_the_control_once() {
     let fixture = Fixture::start().await;

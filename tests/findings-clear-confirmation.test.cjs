@@ -45,6 +45,7 @@ test("Clear deletes nothing until the question is answered", async () => {
 for (const [name, count, which, line] of [
   ["all of them", { count: 2803, beyond_rescan: 2803 }, "Clear 2,803 findings?", "Rescan does not bring them back."],
   ["none of them", { count: 3, beyond_rescan: 0 }, "Clear 3 findings?", "Rescan can find them again."],
+  ["the hidden ones too", { count: 3, beyond_rescan: 0, hidden: 2 }, "Clear 3 findings?", "Rescan can find them again. Sniper also forgets the 2 you hid."],
   ["a single one", { count: 1, beyond_rescan: 0 }, "Clear 1 finding?", "Rescan can find them again."],
   ["a number that could not be read", null, "Clear every finding?", "This cannot be undone."],
 ]) {

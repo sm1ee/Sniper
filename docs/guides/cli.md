@@ -34,6 +34,7 @@ sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
 sniper-cli findings retest --id <finding-uuid> --yes
+sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
 sniper-cli --output compact tcp list --contains PING
 ```
@@ -159,10 +160,9 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findings and the event log
 
-The `findings` and `event-log` commands but `findings retest` are reads and need no
-`--yes`. They read
-the active session, or another one with `--session-id <uuid>` without switching
-to it; `call` returns the ID it used in `meta.session_id`. Lists return the
+The `findings` and `event-log` commands but `findings retest`, `hide` and `unhide`
+are reads and need no `--yes`. They read the active session, or another one with
+`--session-id <uuid>` without switching to it; `call` returns the ID it used in `meta.session_id`. Lists return the
 newest 100 entries by default, `--limit` must be positive, and there is no
 paging. `findings get` returns evidence as captured, unredacted, so review it
 before you give it to an agent or save it.
@@ -172,6 +172,9 @@ before you give it to an agent or save it.
 and `says` the same in words. It works for a finding the agent wrote with a
 [control](../integrations/agent-panel.md#checking-a-finding). One whose request can
 change something, such as a POST, needs `--once` and is sent once.
+
+`findings hide` takes a finding out of the list and the count, and no rescan brings
+it back. `findings list --hidden` lists those, and `findings unhide` puts one back.
 
 ## Agent skills
 
