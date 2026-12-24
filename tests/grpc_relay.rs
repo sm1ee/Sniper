@@ -820,7 +820,8 @@ async fn chain_to(origin: SocketAddr) -> (SocketAddr, mpsc::UnboundedReceiver<St
                     while !head.ends_with(b"\r\n\r\n") {
                         head.push(socket.read_u8().await.unwrap());
                     }
-                    let nothing = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    let nothing =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let is_tunnel = head.starts_with(b"CONNECT ");
                     let done: &[u8] = match is_tunnel {
                         true => b"HTTP/1.1 200 OK\r\n\r\n",
@@ -829,6 +830,10 @@ async fn chain_to(origin: SocketAddr) -> (SocketAddr, mpsc::UnboundedReceiver<St
                     told.send(String::from_utf8(head).unwrap()).unwrap();
                     socket.write_all(done).await.unwrap();
                     if !is_tunnel {
+                        // Windows forgets what came before a reset, which is
+                        // what a close with the body unread is.
+                        let _ = socket.shutdown().await;
+                        let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
                         return;
                     }
                 }

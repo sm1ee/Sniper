@@ -568,9 +568,11 @@ async fn one_that_is_answered_early_is_still_sent_whole() {
         });
         let upload = request("http", addr, "/", body);
         let uploads = [upload.clone(), upload].into_iter();
+        // Windows takes a send of any size at once, so all of it can be gone by then.
+        let can_be_gone = cfg!(windows) && third.is_none();
         let all: Vec<_> = uploads.chain(third).collect();
         let answer = bench.at_once(json!(all), 1).await;
-        assert_eq!(answer["answered_early"], 2, "{answer}");
+        assert!(answer["answered_early"] == 2 || can_be_gone, "{answer}");
         assert_eq!(server.await.unwrap(), [body.len(); 2]);
     }
 }

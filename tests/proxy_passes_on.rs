@@ -331,7 +331,12 @@ async fn a_server_that_wants_a_client_certificate_is_said_to() {
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_that_wants_a_client_certificate()));
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
-            let _ = acceptor.accept(socket).await;
+            // Windows forgets what came before a reset, which is what a close
+            // with something unread is.
+            if let Err((_, mut socket)) = acceptor.accept(socket).into_fallible().await {
+                let _ = socket.shutdown().await;
+                let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+            }
         }
     });
     let mut sites = vec![(after, "The server wants a client certificate")];

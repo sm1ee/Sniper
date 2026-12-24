@@ -751,7 +751,9 @@ async fn a_large_body_is_sent_whole_when_its_answer_comes_first() {
     let sent = replay(&state, &request, None);
     let cancelled = tokio::time::timeout(Duration::from_millis(100), sent).await;
     assert!(cancelled.is_err());
-    assert!(server.await.unwrap() < length);
+    let came = server.await.unwrap();
+    // Windows takes a send of any size at once.
+    assert!(came < length || cfg!(windows), "{came}");
 }
 
 #[tokio::test]
