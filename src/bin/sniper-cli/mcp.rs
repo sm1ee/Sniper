@@ -1864,7 +1864,8 @@ impl Tools {
 
         // What goes out is the tab as it is once the person has pressed Send:
         // they may have edited it while it waited.
-        let mut tries = 0;
+        // The rule of `send_out_of_workspace`, whose future is no `Send`.
+        let (mut tries, mut tried) = (1, None);
         let (tab, going, sent) = loop {
             let (workspace, tab) = self.own_tab(send.tab).await?;
             let going = outgoing(&tab)?;
@@ -1878,8 +1879,22 @@ impl Tools {
                 http_version: going.http_version.clone(),
                 unspaced: unspaced_headers(&tab.request_text),
             };
+            let revision = payload.expected_workspace_revision;
+            let is_another = |tried| {
+                let tried = ReplaySendPayload {
+                    expected_workspace_revision: revision,
+                    ..tried
+                };
+                tried != payload
+            };
+            if tried.is_some_and(is_another) {
+                bail!("the person changed this tab just now, so nothing was sent: send it again");
+            }
             match self.api.send_replay(&payload, Some(&grant)).await {
-                Err(error) if tries < 5 && is_workspace_conflict(&error) => tries += 1,
+                Err(error) if tries < WORKSPACE_TRIES && is_workspace_conflict(&error) => {
+                    (tries, tried) = (tries + 1, Some(payload));
+                    pause_after_conflict().await;
+                }
                 sent => break (tab, going, sent?),
             }
         };

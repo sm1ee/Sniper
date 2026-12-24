@@ -118,7 +118,24 @@ struct Fixture {
     seen: Seen,
     state: Arc<AppState>,
     session: Uuid,
+    /// What the window saves just before a request of the agent arrives to be
+    /// sent, one for each.
+    before_a_send: Arc<Mutex<Vec<fn(&mut Value)>>>,
     servers: [JoinHandle<()>; 2],
+}
+
+/// Saves one change of the workspace as the window does.
+async fn save_as_the_window(api: &str, session: Uuid, change: impl FnOnce(&mut Value)) {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{api}/api/workspace-state");
+    let read = client.get(format!("{url}?session_id={session}")).send();
+    let mut workspace: Value = read.await.unwrap().json().await.unwrap();
+    change(&mut workspace);
+    workspace["client_id"] = json!("synthetic-ui");
+    workspace["client_version"] = json!(Uuid::new_v4().as_u128() as u32);
+    let saved = client.post(url).json(&workspace).send().await.unwrap();
+    let status = saved.status();
+    assert!(status.is_success(), "{}", saved.text().await.unwrap());
 }
 
 async fn serve(app: axum::Router) -> (String, JoinHandle<()>) {
@@ -144,10 +161,28 @@ impl Fixture {
             })
             .unwrap(),
         );
-        let (api, api_server) = serve(sniper::api::router(state.clone())).await;
+        let session = state.session().await.id();
+        let before_a_send = Arc::new(Mutex::new(Vec::<fn(&mut Value)>::new()));
+        let saves = before_a_send.clone();
+        let window = axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let sends = request.uri().path() == "/api/replay/send"
+                    && request.headers().contains_key("x-sniper-agent");
+                let change = sends.then(|| saves.lock().unwrap().pop()).flatten();
+                async move {
+                    if let Some(change) = change {
+                        let host = request.headers()["host"].to_str().unwrap();
+                        save_as_the_window(&format!("http://{host}"), session, change).await;
+                    }
+                    next.run(request).await
+                }
+            },
+        );
+        let (api, api_server) = serve(sniper::api::router(state.clone()).layer(window)).await;
         state.set_active_ui_addr(api.parse().unwrap()).await;
         Self {
-            session: state.session().await.id(),
+            session,
+            before_a_send,
             dir,
             api: format!("http://{api}"),
             shop,
@@ -268,16 +303,7 @@ impl Fixture {
 
     /// Saves one change of the workspace as the window does.
     async fn save_as_the_window(&self, change: impl FnOnce(&mut Value)) {
-        let mut workspace = self.get("/api/workspace-state").await;
-        change(&mut workspace);
-        workspace["client_id"] = json!("synthetic-ui");
-        workspace["client_version"] = json!(Uuid::new_v4().as_u128() as u32);
-        let saved = self.post("/api/workspace-state", &workspace).await;
-        assert!(
-            saved.status().is_success(),
-            "{}",
-            saved.text().await.unwrap()
-        );
+        save_as_the_window(&self.api, self.session, change).await;
     }
 
     fn agent(&self) -> (Tools, mpsc::UnboundedReceiver<Turn>) {
@@ -3794,6 +3820,38 @@ async fn the_agent_sets_no_oast_server_that_is_sniper() {
     assert!(done.status().is_success());
     let other = set(format!("http://{}", fixture.shop));
     tools.call("action", other).await.unwrap();
+}
+
+// A busy window or another agent saves often, and rarely this tab.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_sends_its_tab_though_others_keep_saving_the_workspace() {
+    let fixture = Fixture::start().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let open = json!({ "url": format!("http://{}/orders/1", fixture.shop) });
+    tools.call("replay_open", open).await.unwrap();
+    let before = |saves: Vec<fn(&mut Value)>| *fixture.before_a_send.lock().unwrap() = saves;
+    let send = || tools.call("replay_send", json!({ "tab": 1 }));
+
+    before(vec![
+        |workspace| workspace["replay"]["folded_groups"] =
+            json!(["Later"]);
+        8
+    ]);
+    let sent = send().await.unwrap();
+    assert!(sent.contains("order 1"), "{sent}");
+    assert!(fixture.before_a_send.lock().unwrap().is_empty());
+    let seen = fixture.seen.lock().unwrap().len();
+
+    before(vec![|workspace| {
+        let tab = &mut workspace["replay"]["tabs"][0];
+        let text = tab["request_text"].as_str().unwrap();
+        tab["request_text"] = json!(text.replace("/orders/1", "/orders/2"));
+    }]);
+    let refused = send().await.unwrap_err();
+    let says = "changed this tab just now, so nothing was sent";
+    assert!(refused.contains(says), "{refused}");
+    assert_eq!(fixture.seen.lock().unwrap().len(), seen);
 }
 
 // What the person reads on a card is what goes out, whatever else the run
