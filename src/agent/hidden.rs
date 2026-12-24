@@ -3,7 +3,7 @@
 use std::{cell::RefCell, collections::HashSet, fmt, ops::Range, sync::LazyLock};
 
 use aho_corasick::AhoCorasick;
-use regex::Regex;
+use regex::{Match, Regex};
 
 use crate::{
     model::percent_encode,
@@ -222,12 +222,24 @@ static FIELD: LazyLock<Regex> = LazyLock::new(|| {
     let field = format!(r"(?i)([a-z][a-z0-9_.$-]*)(?:\]|%5D)?(?:{sign}|%((?:25)*)3D)");
     Regex::new(&field).expect("a valid pattern")
 });
-/// A header up to its value: `Cookie: `, `"Cookie": "`, or the two fields of a
-/// HAR file, `"name":"Cookie","value":"`.
+/// What stands between the parts of a list, in JSON that is in a text too.
+const GAP: &str = r"(?:\s|\\+[nrt])*";
+/// A header up to its value: `Cookie: `, `"Cookie": "`, `"Cookie": ["`, or the
+/// two fields of a HAR file, `"name":"Cookie","value":"`.
 static HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    let value = r#"(?:\s*,\s*\\*"value\\*")?\s*:[ \t]*(\\*["'])?"#;
+    let value = r#"(?:\s*,\s*\\*"value\\*")?\s*:[ \t]*"#;
+    let value = format!(r#"{value}(\[{GAP})?(\\*["'])?"#);
     let header = format!(r#"(?i)([a-z][a-z0-9_-]*)(?:\\*["'])?{value}"#);
     Regex::new(&header).expect("a valid pattern")
+});
+/// A field of JSON with a list of texts, up to the first of them.
+static LIST: LazyLock<Regex> = LazyLock::new(|| {
+    let list = format!(r#"(?i)([a-z][a-z0-9_.$-]*)\\*["'][ \t]*:[ \t]*\[{GAP}(\\*["'])"#);
+    Regex::new(&list).expect("a valid pattern")
+});
+/// From the end of a text in a list to the next one.
+static NEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r#"^\\*["']{GAP},{GAP}(\\*["'])"#)).expect("a valid pattern")
 });
 /// What the name of each header has that `mask` hides the value of.
 static SIGNS_IN: LazyLock<Regex> = LazyLock::new(|| {
@@ -254,6 +266,8 @@ static AWS_KEY: LazyLock<Regex> = LazyLock::new(|| {
 static BASE64_RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("[A-Za-z0-9/+]{40,}").expect("a valid pattern"));
 
+/// No server takes a longer header, and a file can be a single line.
+const LONGEST: usize = 64 * 1024;
 /// How far beside it an AWS secret key has its id or its name.
 const BESIDE: usize = 200;
 
@@ -420,12 +434,7 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             }
             value.len()
         };
-        let mut value = all.end()..all.end() + end;
-        if let Some((scheme, credentials)) = text[value.clone()].split_once(' ') {
-            if is_scheme(scheme) {
-                value.start = value.end - credentials.len();
-            }
-        }
+        let value = without_scheme(text, all.end()..all.end() + end);
         let mut meant = text[value.clone()].to_string();
         for _ in 0..field.get(7).map_or(1, |depth| depth.len() / 2 + 1) {
             meant = percent_decode(&meant);
@@ -448,6 +457,18 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         if meant.len() >= shortest && counts && !nothing {
             found.push(value);
         }
+    }
+    // What a server writes of the fields that it got: each can be there twice.
+    for list in LIST.captures_iter(text) {
+        let Some(shortest) = shortest(&list[1], false, false) else {
+            continue;
+        };
+        let password = shortest < SHORTEST_PART;
+        let values = in_quotes(text, list.get(2).expect("a quote"), true).into_iter();
+        let values = values.map(|at| without_scheme(text, at));
+        found.extend(
+            values.filter(|at| at.len() >= shortest && !says_nothing(&text[at.clone()], password)),
+        );
     }
     for part in PART.captures_iter(text) {
         let from = part.get(0).expect("whole").end();
@@ -501,8 +522,6 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
 /// Where a file has the value of a header that signs in. The head of a request
 /// has one on each line; a log, a command or a HAR file has them anywhere.
 pub fn in_headers(text: &str) -> Vec<Range<usize>> {
-    // No server takes a longer one, and a file can be a single line.
-    const LONGEST: usize = 64 * 1024;
     let found = RefCell::new(Vec::new());
     let mut done = 0;
     for header in HEADER.captures_iter(text) {
@@ -515,41 +534,72 @@ pub fn in_headers(text: &str) -> Vec<Range<usize>> {
         if !is_one || all.start() < done {
             continue;
         }
-        let rest = &text[all.end()..text.floor_char_boundary(all.end() + LONGEST)];
-        let line = &rest[..rest.find(['\r', '\n']).unwrap_or(rest.len())];
-        let end = match header.get(2) {
-            Some(opened) => quoted(line, opened.as_str()),
+        let in_list = header.get(2).is_some();
+        let values = match header.get(3) {
+            Some(opened) => in_quotes(text, opened, in_list),
             // It can stand in the quotes of an argument, or of a whole line.
             None => {
+                let rest = &text[all.end()..text.floor_char_boundary(all.end() + LONGEST)];
+                let line = &rest[..rest.find(['\r', '\n']).unwrap_or(rest.len())];
                 let from = text.ceil_char_boundary(name.start.saturating_sub(LONGEST));
                 let before = &text[from..name.start];
                 let before = before.rsplit('\n').next().unwrap_or_default();
                 let is_open = |quote: &char| before.matches(*quote).count() % 2 == 1;
                 let open = ['"', '\''].into_iter().filter(is_open);
-                open.filter_map(|quote| line.find(quote)).min()
+                // Go prints a list without quotes.
+                let ends = open.chain(in_list.then_some(']'));
+                let end = ends.filter_map(|end| line.find(end)).min();
+                vec![all.end()..all.end() + end.unwrap_or(line.len())]
             }
         };
-        let value = &line[..end.unwrap_or(line.len())];
-        // A line that is in a text of JSON ends so.
-        let ends = ["\\r", "\\n"].map(|end| value.find(end));
-        let value = &value[..ends.into_iter().flatten().min().unwrap_or(value.len())];
-        done = all.end() + value.len();
-        mask(&text[name], value, &|part| {
-            let word = part.split_whitespace().next().unwrap_or_default();
-            // A log goes on behind a value, and a sentence has none.
-            let part = match part.contains(char::is_whitespace) {
-                true if looks_random(word) => word,
-                true if !part.contains('=') => "",
-                _ => part,
-            };
-            if !part.is_empty() {
-                let start = part.as_ptr() as usize - text.as_ptr() as usize;
-                found.borrow_mut().push(start..start + part.len());
-            }
-            String::new()
-        });
+        for value in values {
+            // A line that is in a text of JSON ends so.
+            let ends = ["\\r", "\\n"].map(|end| text[value.clone()].find(end));
+            let length = ends.into_iter().flatten().min().unwrap_or(value.len());
+            done = value.start + length;
+            mask(&text[name.clone()], &text[value.start..done], &|part| {
+                let word = part.split_whitespace().next().unwrap_or_default();
+                // A log goes on behind a value, and a sentence has none.
+                let part = match part.contains(char::is_whitespace) {
+                    true if looks_random(word) => word,
+                    true if !part.contains('=') => "",
+                    _ => part,
+                };
+                if !part.is_empty() {
+                    let start = part.as_ptr() as usize - text.as_ptr() as usize;
+                    found.borrow_mut().push(start..start + part.len());
+                }
+                String::new()
+            });
+        }
     }
     found.into_inner()
+}
+
+/// Where the text is that a quote opens, and in a list those after it.
+fn in_quotes(text: &str, opened: Match, in_list: bool) -> Vec<Range<usize>> {
+    let (mut from, mut quote, mut found) = (opened.end(), opened.as_str(), Vec::new());
+    loop {
+        let rest = &text[from..text.floor_char_boundary(from + LONGEST)];
+        let end = quoted(rest, quote).or_else(|| rest.find('\n'));
+        let end = from + end.unwrap_or(rest.len());
+        found.push(from..end);
+        let next = in_list.then(|| NEXT.captures(&text[end..])).flatten();
+        let Some(next) = next.and_then(|next| next.get(1)) else {
+            return found;
+        };
+        (from, quote) = (end + next.end(), next.as_str());
+    }
+}
+
+/// The credential behind its scheme.
+fn without_scheme(text: &str, value: Range<usize>) -> Range<usize> {
+    match text[value.clone()].split_once(' ') {
+        Some((scheme, credentials)) if is_scheme(scheme) => {
+            value.end - credentials.len()..value.end
+        }
+        _ => value,
+    }
 }
 
 /// A name without the end of an escape before it: `%3Fcode`, `\u0026code`,
@@ -628,6 +678,27 @@ mod tests {
                 vec!["1"],
             ),
             (r#"{"msg":"sent Cookie: a=1","status":500}"#, vec!["1"]),
+            // In a list: Go and Caddy write one, and Node for `Set-Cookie`.
+            (
+                r#"{"Authorization":["Bearer x.y"],"Accept":["a"],"Cookie":["a=1; b=2","c=3"]}"#,
+                vec!["x.y", "1", "2", "3"],
+            ),
+            (
+                "\"Cookie\": [\n    \"a=1\",\n    \"b=2\"\n  ],\n  \"Age\": [\n    \"5\"\n  ]",
+                vec!["1", "2"],
+            ),
+            (
+                r#""{\n  \"Set-Cookie\": [\n    \"a=1; Path=/\",\n    \"b=2\"\n  ]\n}""#,
+                vec!["1", "2"],
+            ),
+            (
+                "{ 'set-cookie': [ 'a=1; Path=/', 'b=2' ], date: 'x' }",
+                vec!["1", "2"],
+            ),
+            (
+                "map[Accept:[*/*] Authorization:[Bearer x.y] Cookie:[a=1; b=2]]",
+                vec!["x.y", "1", "2"],
+            ),
             (
                 "http://a/ Authorization: Bearer 5f2c9a71d0e84b63aa status=500",
                 vec!["5f2c9a71d0e84b63aa"],
@@ -757,6 +828,8 @@ mod tests {
             r#"{"refresh_token": "<>", "expires_in": 3600}"#,
             r#"{"body":"{\"clientSecret\":\"<>\",\"id\":1}"}"#,
             r#"{"api_key":"<>"}"#,
+            r#"{"query":{"access_token":["<>"],"page":["2"]}}"#,
+            r#"{"headers":{"Authorization": ["Bearer <>"], "Age": ["1"]}}"#,
             r#"{"authorization":"Bearer <>"}"#,
             "var apiKey = '<>';",
             "id: 1\nDB_PASSWORD=<>\nport: 2",
@@ -779,6 +852,7 @@ mod tests {
             (r#"{"password":"a\"b&c d9"}"#, ""),
             (r#"{"password":"a\"b&c9","x":1}"#, r#"a\"b&c9"#),
             (r#"{"password":12345678}"#, "12345678"),
+            (r#"{"password":["hunter2","hunter3"]}"#, "hunter2|hunter3"),
             ("a=1&newPassword=p%26ss1&b=2", "p%26ss1"),
         ] {
             assert_eq!(told(text).join("|"), value, "{text}");
@@ -842,6 +916,7 @@ mod tests {
             r#"{"password":"password","access_token":"string","secret":"true"}"#,
             r#"{"password":"login.form.password","api_key":"header"}"#,
             r#"{"type":"password","autocomplete":"new-password"}"#,
+            r#"{"password":["This field is required."],"token":["Required"]}"#,
             // Empty, and a place to fill in.
             r#"{"access_token":"","password":null,"token":[],"secret":{}}"#,
             r#"{"access_token":"{{token}}","password":"<password>","token":"${token}"}"#,
