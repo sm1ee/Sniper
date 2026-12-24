@@ -89,6 +89,28 @@
     }).filter(Boolean);
   }
 
+  // Steps that stand together in one line. Only the words that Sniper itself
+  // begins a step with tell what it was, and never what was captured.
+  function whatWasDone(steps) {
+    const of = (test) => {
+      const found = steps.filter(test);
+      return [found.length, new Set(found.map((step) => step.record_id)).size];
+    };
+    const [reads, read] = of(({ text, record_id: id }) => id && text.startsWith("Read ") && !text.startsWith("Read the finding "));
+    const [searches] = of(({ text }) => text.startsWith("Searched "));
+    const [sends, sent] = of(({ record_id: id, tab_id: tab }) => id && tab);
+    const more = steps.length - reads - searches - sends;
+    const count = (number, word) => `${number} ${word}${number === 1 ? "" : "s"}`;
+    if (more === steps.length) return count(more, "step");
+    const says = [
+      read && "read " + count(read, "request"),
+      searches && "searched " + count(searches, "time"),
+      sent && "sent " + count(sent, "request"),
+      more && count(more, "more step"),
+    ].filter(Boolean).join(", ");
+    return says[0].toUpperCase() + says.slice(1);
+  }
+
   // `number`, `picture` and `code` make the nodes of a request's number, of the
   // picture it got, and of a block of code, where these do something. `code`
   // also gets the word after the fence, and whether the block is whole.
@@ -355,6 +377,7 @@
           ended: change ? "Not done: " + change : "Not sent: " + what,
         }[item.state];
         entry.node.className = line ? "agent-step" : "hidden";
+        entry.node.title = line || "";
         entry.node.replaceChildren(...(line ? [make("span", "", line)] : []));
         return;
       }
@@ -521,9 +544,12 @@
       const { item, node } = entry;
       if (["ask", "allow"].includes(item.kind)) return drawCard(entry);
       node.className = "agent-" + item.kind;
+      // Its line can be cut.
+      if (item.kind === "step") node.title = item.text;
       if (item.kind === "agent") {
         // The answer a turn ended with can be copied as the agent wrote it.
-        const done = item.took === undefined ? [] : [make("div", "agent-done", [copyButton(() => item.text)])];
+        const done = item.took === undefined ? []
+          : [make("div", "agent-done", [copyButton(() => item.text), make("span", "", "Worked for " + duration(item.took))])];
         entry.kept ||= { images: new Map(), blocks: [] };
         place(node, [...prose(item.text, make, answers(entry.kept)), ...done]);
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
@@ -533,31 +559,57 @@
       }
     }
 
-    // The steps of a turn that is over go into one line, where the first one
-    // was, which opens on them.
-    function foldTurn(turn) {
-      const steps = turn.filter(({ item }) => item.kind === "step" && !item.stays);
-      const took = turn.find(({ item }) => item.took !== undefined)?.item.took;
-      // Without a time one line would only take the place of another.
-      if (steps.length < (took === undefined ? 2 : 1)) return;
+    // Steps that stand together go into one line where they stood, which opens on
+    // them, once something else was said, asked or written after them. What
+    // calls the result has moved the rest by then: that slides from where it was.
+    function foldSteps(slides) {
+      const over = [];
+      let steps = [];
+      const end = () => {
+        // One alone would only change places with the line. The keyboard can be
+        // on a step, and would lose its place.
+        const more = steps.length > 1 && steps.length >= (steps[0].fold?.children.length || 0);
+        if (more && !steps.some(({ node }) => node.querySelector?.(":focus-visible"))) over.push(steps);
+        steps = [];
+      };
+      for (const entry of items.values()) {
+        if (entry.item.kind === "step" && !entry.item.stays) steps.push(entry);
+        else end();
+      }
+      if (!busy) end();
+      if (!over.length || isChosen()) return () => {};
+      const settle = slides ? app.trackMoves(log, ":scope > *", (node) => node) : () => {};
+      for (const steps of over) foldInto(steps);
+      return settle;
+    }
+    function foldInto(steps) {
       const [first] = steps;
       if (!first.fold) {
-        first.fold = make("details", "agent-fold");
-        first.fold.addEventListener("toggle", drawEnd);
-        log.insertBefore(first.fold, first.node);
+        const fold = first.fold = make("details", "agent-fold", [make("summary")]);
+        fold.open = app.keepsSteps();
+        // As the person puts it, it stays.
+        fold.children[0].addEventListener("click", () => { first.byHand = true; });
+        fold.addEventListener("toggle", drawEnd);
+        log.insertBefore(fold, first.node);
       }
-      if (first.fold.children.length > steps.length) return;
-      const says = took === undefined ? steps.length + " steps" : "Worked for " + duration(took);
-      first.fold.replaceChildren(make("summary", "", says), ...steps.map(({ node }) => node));
+      const [summary] = first.fold.children, says = whatWasDone(steps.map(({ item }) => item));
+      summary.replaceChildren(make("span", "", says));
+      summary.title = says;
+      first.fold.append(...steps.slice(first.fold.children.length - 1).map(({ node }) => node));
     }
-    function foldTurns() {
-      let turn = [];
-      for (const entry of items.values()) {
-        if (entry.item.kind !== "you") { turn.push(entry); continue; }
-        foldTurn(turn);
-        turn = [];
-      }
-      if (!busy) foldTurn(turn);
+    // Whether some of the log is selected, which a line that folds would take away.
+    function isChosen() {
+      const chosen = document.getSelection?.();
+      return !!chosen && !chosen.isCollapsed && log.contains(chosen.anchorNode);
+    }
+    // What is read stays where it is on screen.
+    function openSteps() {
+      const follow = atEnd(), top = log.getBoundingClientRect().top;
+      const read = [...log.children].find((node) => node.getBoundingClientRect().bottom > top);
+      const was = read?.getBoundingClientRect().top;
+      for (const { fold, byHand } of items.values()) if (fold && !byHand) fold.open = app.keepsSteps();
+      if (follow) toEnd();
+      else if (read) log.scrollTop += read.getBoundingClientRect().top - was;
     }
 
     function drawUnread(now = []) {
@@ -681,10 +733,10 @@
         draw(entry);
       }
       // Not under who has scrolled up to read them.
-      if (follow) foldTurns();
+      const settle = follow && foldSteps(live);
       drawUnread(changes.unread);
       render();
-      if (follow) toEnd();
+      if (follow) { toEnd(); settle(); }
       else drawEnd();
       // Only what it does now: what it did before moves nothing.
       for (const step of done) {
@@ -997,7 +1049,9 @@
     const moreMenu = () => [{ rows: [
       ...(items.size ? [{ label: "New conversation", pick: () => tell("new") }] : []),
       ...(previous ? [{ label: "Previous conversation", pick: () => tell("previous") }] : []),
-    ] }, { rows: [{ label: "Add image", pick: () => $("agentImageFile").click() }] }].filter(({ rows }) => rows.length);
+    ] }, { rows: [{ label: "Add image", pick: () => $("agentImageFile").click() }] }, { rows: [{
+      label: "Keep steps open", on: app.keepsSteps(), check: true, pick: () => { app.keepSteps(!app.keepsSteps()); openSteps(); },
+    }] }].filter(({ rows }) => rows.length);
     for (const [id, sections] of [["agentMode", modeMenu], ["agentMore", moreMenu], ["agentEffort", effortMenu]]) {
       $(id).addEventListener("click", (event) => {
         // The document closes a menu on any click that reaches it.
@@ -1054,9 +1108,9 @@
     }
     log.addEventListener("scroll", drawEnd);
     end.addEventListener("click", () => {
-      const card = waitingCard();
-      foldTurns();
+      const card = waitingCard(), settle = foldSteps(true);
       if (card) toCard(card); else toEnd();
+      settle();
       // It goes out of sight, and the keys that answer the card are the field's.
       text.focus({ preventScroll: true });
     });
@@ -1098,6 +1152,7 @@
       start: () => read().catch(() => {}),
       toggle: () => open(!isOpen()),
       isWorking: () => busy,
+      openSteps,
       isThere: () => agents.length > 0,
       // Opens beside what is on screen, to be asked about it.
       ask() {

@@ -43,10 +43,11 @@ You can write while the agent works. It reads that at its next step, and the
 message is dim until then. OMP and OpenCode cannot take a message in between, so
 they stop what they are at and go on with yours. A card that waits is skipped.
 Esc in the field, or the square button, stops the agent. Under a finished answer
-is a button that copies it.
+is a button that copies it, and how long it took.
 
-When the agent is done, the lines of what it did are one line, **Worked for 2m 10s**.
-Click it to see them.
+What the agent does is a line each. Once it says something, asks or is done, those
+lines become one, such as **Read 4 requests, searched 2 times**. Click it to see them.
+**Keep steps open** in the panel's ⋯ menu leaves them all in view.
 
 Under an error, **Try again** sends your last message once more, about the same
 request. What the agent sent before the error it can send again.

@@ -45,6 +45,7 @@ class Node {
     return given;
   }
   focus() { Node.focused = this; }
+  contains(node) { return node === this || this.children.some((child) => child.contains(node)); }
   // Where a test puts it, as far down as the log is scrolled.
   getBoundingClientRect() { const top = (this.at || 0) - (this.parent?.scrollTop || 0); return { top, bottom: top + this.clientHeight }; }
   all(test) { return this.children.flatMap((child) => [...(test(child) ? [child] : []), ...child.all(test)]); }
@@ -124,6 +125,10 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     openImage: async () => ({ width: 10, height: 10 }),
     showImage: (source, name, ...drawing) => calls.push(["show", name, source, ...drawing].join(" ")),
     slideIn() {},
+    trackMoves: () => () => {},
+    stepsOpen: false,
+    keepsSteps: () => app.stepsOpen,
+    keepSteps: (open) => { app.stepsOpen = open; },
     menu: (anchor, sections) => menus.push(sections),
     pick: (anchor, programs, reread) => { picks.push(programs); app.reread = reread; },
     pointed: () => app.pointedAt,
@@ -1150,44 +1155,117 @@ test("Fast is offered where the model has it, and is on only when the person cho
   assert.equal(label(own), "Medium · Fast");
 });
 
-test("the steps of a turn that is over are one line that says how long it took, and opens on them", async () => {
-  const you = (id) => ({ id, kind: "you", text: "Look " + id });
-  const step = (id, more) => ({ id, kind: "step", text: "Step " + id, record_id: "r" + id, ...more });
-  const answer = (id, took) => ({ id, kind: "agent", text: "Answer " + id, took });
-  for (const [took, label] of [[0, "<1s"], [49, "49s"], [130, "2m 10s"], [3870, "1h 4m"]]) {
-    const f = fixture();
-    f.say([you(1), step(2), answer(3), step(4)]);
-    assert.deepEqual(f.shown().slice(0, 4), ["Look 1", "Step 2", "Answer 3", "Step 4"], "as they come while it works");
-    f.say([card("skipped", { id: 5 }), answer(6, took)], { working: false });
-    assert.deepEqual(f.shown(), ["Look 1", `Worked for ${label}Step 2Step 4`, "Answer 3", "Skipped GET http://example.com/a", "Answer 6"]);
-    const fold = f.get("agentLog").children[1];
-    assert.deepEqual([fold.tag, fold.children[0].tag, !!fold.open], ["details", "summary", false]);
-    f.press("Step 4");
-    assert.deepEqual(f.calls, ["record r4"]);
-    // The next turn is another, and one that ran on after its answer is not lost.
-    f.say([step(7), you(8), step(9)]);
-    assert.deepEqual(f.shown().slice(1), [`Worked for ${label}Step 2Step 4Step 7`, "Answer 3", "Skipped GET http://example.com/a", "Answer 6", "Look 8", "Step 9", ""]);
-    f.say([you(1), step(2), answer(3), step(4)]);
-    assert.equal(f.get("agentLog").children[1], fold, "also when the stream starts again");
-    f.say([], { conversation: "c2", working: false });
-    assert.deepEqual(f.shown(), []);
-  }
+const you = (id) => ({ id, kind: "you", text: "Look " + id });
+const step = (id, text = "Step " + id, more) => ({ id, kind: "step", text, ...more });
+const answer = (id, took) => ({ id, kind: "agent", text: "Answer " + id, took });
+const folds = (f) => f.get("agentLog").all((node) => node.tag === "details");
 
-  // One that has no time: it was stopped, or something else was written.
+test("steps are one line where they stood as soon as something follows them, also while it works", () => {
   const f = fixture();
-  f.say([you(1), step(2), step(3), you(4), step(5), step(6), step(7, { text: "Stopped", record_id: undefined, stays: true }), you(8), step(9), { id: 10, kind: "error", text: "Not logged in" }], { working: false });
-  assert.deepEqual(f.shown().slice(0, 8), ["Look 1", "2 stepsStep 2Step 3", "Look 4", "2 stepsStep 5Step 6", "Stopped", "Look 8", "Step 9", "Not logged in"]);
+  f.say([you(1), step(2), step(3), step(4)]);
+  assert.deepEqual(f.shown().slice(0, 4), ["Look 1", "Step 2", "Step 3", "Step 4"], "while they are what it does");
+  f.say([answer(5)]);
+  assert.deepEqual(f.shown().slice(0, 3), ["Look 1", "3 stepsStep 2Step 3Step 4", "Answer 5"]);
+  // The next ones are another line, and one alone is none.
+  f.say([step(6)]);
+  f.say([step(7, "Step 7", { record_id: "r7" })]);
+  assert.deepEqual(f.shown().slice(2, 5), ["Answer 5", "Step 6", "Step 7"]);
+  f.say([answer(8), step(9), answer(10, 130)], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "3 stepsStep 2Step 3Step 4", "Answer 5", "2 stepsStep 6Step 7", "Answer 8", "Step 9", "Answer 10Worked for 2m 10s"]);
+  const [first, second] = folds(f);
+  assert.deepEqual([first.children[0].tag, first.open, second.open], ["summary", false, false]);
+  assert.equal(second.children[2].title, "Step 7", "a line that is cut says all of it");
+  f.press("Step 7");
+  assert.deepEqual(f.calls, ["record r7"]);
+  // One that ran on after its answer is not lost, nor when the stream starts again.
+  f.say([step(11), step(12), you(13)]);
+  assert.deepEqual(f.shown().slice(6, 9), ["Answer 10Worked for 2m 10s", "2 stepsStep 11Step 12", "Look 13"]);
+  f.say([you(1), step(2), step(3), step(4), answer(5)]);
+  assert.equal(folds(f)[0], first);
+  f.say([], { conversation: "c2", working: false });
+  assert.deepEqual(f.shown(), []);
 });
 
-test("steps are not folded under who is reading them", () => {
+test("a card cuts a stretch of steps, and what was not sent stays in view", () => {
+  const f = fixture();
+  f.say([you(1), step(2), step(3), card("waiting", { id: 4 })]);
+  assert.equal(f.shown()[1], "2 stepsStep 2Step 3");
+  f.say([card("skipped", { id: 4 }), step(5), step(6), step(7, "Stopped", { stays: true })], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "Skipped GET http://example.com/a", "2 stepsStep 5Step 6", "Stopped"]);
+  assert.equal(f.get("agentLog").children[2].title, "Skipped GET http://example.com/a");
+  // Nothing follows an end without an answer, and an error does.
+  f.say([you(8), step(9), step(10)], { working: false });
+  f.say([you(11), step(12), step(13), { id: 14, kind: "error", text: "Not logged in" }], { working: false });
+  assert.deepEqual(f.shown().slice(5, 10), ["Look 8", "2 stepsStep 9Step 10", "Look 11", "2 stepsStep 12Step 13", "Not logged in"]);
+});
+
+test("the line says what was done, by the words of Sniper alone", () => {
+  const read = (id, record = "r" + id, text = "Read GET /a") => step(id, text, { record_id: record });
+  for (const [steps, says] of [
+    [[read(2), read(3), step(4, "Searched HTTP"), step(5, "Searched for “a”")], "Read 2 requests, searched 2 times"],
+    // Two parts of one request.
+    [[read(2, "r"), read(3, "r")], "Read 1 request"],
+    [[step(2, "Searched #1 for “b”", { record_id: "r1" }), read(3), step(4, "Sent GET /a 200", { record_id: "r4", tab_id: "t" })], "Read 1 request, searched 1 time, sent 1 request"],
+    [[read(2), step(3, "Read Findings"), step(4, "Read Replay tab “a”", { tab_id: "t" })], "Read 1 request, 2 more steps"],
+    [[step(2, "Changed Scope"), read(3, "r3", "Read the finding “Read GET /a”")], "2 steps"],
+  ]) {
+    const f = fixture();
+    f.say([you(1), ...steps, answer(9)]);
+    assert.equal(folds(f)[0].children[0].textContent, says);
+  }
+});
+
+test("Keep steps open changes what is on screen, and not what the person folded by hand", async () => {
+  const f = fixture();
+  f.say([you(1), step(2), step(3), answer(4), step(5), step(6), answer(7)]);
+  const option = async () => {
+    f.get("agentMore").fire("click");
+    await settle();
+    return f.menus.at(-1).flatMap(({ rows }) => rows).find(({ label }) => label === "Keep steps open");
+  };
+  const { on, check, pick } = await option();
+  assert.deepEqual([on, check], [false, true]);
+  const [first, second] = folds(f);
+  first.children[0].fire("click");
+  pick();
+  assert.deepEqual([first.open, second.open, f.app.stepsOpen], [false, true, true]);
+  f.say([step(8), step(9), answer(10)]);
+  assert.equal(folds(f)[2].open, true);
+  (await option()).pick();
+  assert.deepEqual([(await option()).on, ...folds(f).map(({ open }) => open)], [false, false, false, false]);
+
+  // As the settings are read after a start, before what was said and after it.
+  const again = fixture();
+  again.say([you(1), step(2), step(3), answer(4)]);
+  again.app.stepsOpen = true;
+  again.controller.openSteps();
+  again.say([step(5), step(6), answer(7)]);
+  assert.deepEqual(folds(again).map(({ open }) => open), [true, true]);
+});
+
+test("a conversation of an older version folds as well", () => {
+  const f = fixture();
+  f.say([you(1), step(2, "Read GET /a"), step(3, "Read GET /b", { record_id: "r3" }), answer(4), step(5), { id: 6, kind: "agent", text: "Done" }], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "Read 1 request, 1 more stepRead GET /aRead GET /b", "Answer 4", "Step 5", "Done"]);
+});
+
+test("steps are not folded under who is reading them, or has selected some", () => {
   const f = fixture(), log = f.get("agentLog");
-  const steps = [2, 3].map((id) => ({ id, kind: "step", text: "Step " + id }));
-  f.say([{ id: 1, kind: "you", text: "Look" }, ...steps]);
+  f.say([you(1), step(2), step(3)]);
   Object.assign(log, { scrollHeight: 1000, scrollTop: 100 });
-  f.say([{ id: 4, kind: "agent", text: "Done", took: 12 }], { working: false });
-  assert.deepEqual(f.shown(), ["Look", "Step 2", "Step 3", "Done"]);
+  f.say([answer(4, 12)], { working: false });
+  assert.deepEqual(f.shown(), ["Look 1", "Step 2", "Step 3", "Answer 4Worked for 12s"]);
   f.get("agentEnd").fire("click");
-  assert.deepEqual(f.shown(), ["Look", "Worked for 12sStep 2Step 3", "Done"]);
+  assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "Answer 4Worked for 12s"]);
+
+  const chosen = { isCollapsed: false, anchorNode: log };
+  f.app.document.getSelection = () => chosen;
+  log.scrollTop = 600;
+  f.say([you(5), step(6), step(7), answer(8)]);
+  assert.equal(folds(f).length, 1);
+  chosen.isCollapsed = true;
+  f.say([step(9)]);
+  assert.equal(folds(f).length, 2);
 });
 
 test("the answer that ends a turn can be copied", async () => {
@@ -1196,7 +1274,7 @@ test("the answer that ends a turn can be copied", async () => {
   f.say([{ id: 1, kind: "you", text: "Look" }, { id: 2, kind: "agent", text: "Looking" }, { id: 3, kind: "agent", text: "It is **open**" }]);
   assert.equal(done().length, 0, "not while it works");
   f.say([{ id: 3, kind: "agent", text: "It is **open**", took: 49 }], { working: false });
-  assert.deepEqual(done().map((node) => node.textContent), [""]);
+  assert.deepEqual(done().map((node) => node.textContent), ["Worked for 49s"]);
   const [copy] = done()[0].children;
   assert.equal(copy.attributes["aria-label"], "Copy");
   copy.fire("click");
@@ -1343,22 +1421,22 @@ test("the conversation before this one can be gone back to", async () => {
   const menu = async () => { more.fire("click"); await settle(); return f.menus.at(-1).flatMap(({ rows }) => rows); };
   const said = [{ id: 1, kind: "you", text: "Hello" }];
   f.say(said, { working: false });
-  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Add image"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Add image", "Keep steps open"]);
   f.say([], { conversation: "c2", working: false, previous: true });
   const rows = await menu();
-  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation", "Add image"], "an empty one has a way back too");
+  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation", "Add image", "Keep steps open"], "an empty one has a way back too");
   rows[0].pick();
   await settle();
   assert.deepEqual(f.posts(), [["/api/agent/previous", { session_id: "s1" }]]);
 
   f.say([{ id: 1, kind: "you", text: "Other" }], { conversation: "c2", working: false, previous: true });
-  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation", "Add image"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation", "Add image", "Keep steps open"]);
   // It opens at its end, wherever the other was scrolled to.
   Object.assign(log, { scrollHeight: 1000, scrollTop: 100 });
   f.say(said, { working: false, previous: true });
   assert.deepEqual([f.shown(), log.scrollTop], [["Hello"], 1000]);
   f.controller.show("s2");
-  assert.deepEqual((await menu()).map((row) => row.label), ["Add image"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["Add image", "Keep steps open"]);
 });
 
 // The clipboard as a browser gives it: an item for each file, and the same

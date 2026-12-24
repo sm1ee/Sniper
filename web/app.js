@@ -730,6 +730,8 @@ const state = {
   sessionSort: "manual",
   // What a row says under its session's name; see `sessionRowDetailChoices`.
   sessionRowDetails: ["domains"],
+  // Whether the Agent panel leaves the steps that are over open.
+  agentStepsOpen: false,
   // What each session is doing, from /api/sessions/activity.
   sessionActivity: new Map(),
   // Sessions whose jobs ended while another session was open: id → job kinds.
@@ -12836,6 +12838,12 @@ function bindAgentPanel() {
     },
     fail: handleWorkspaceActionError,
     slideIn,
+    trackMoves,
+    keepsSteps: () => state.agentStepsOpen,
+    keepSteps(open) {
+      state.agentStepsOpen = open;
+      scheduleUiSettingsSave();
+    },
     copy: copyTextToClipboard,
     openImage,
     showImage,
@@ -31705,6 +31713,8 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.sessionPinned = strings(snapshot?.session_pinned);
   state.sessionSort = typeof snapshot?.session_sort === "string" ? snapshot.session_sort : "manual";
   state.sessionRowDetails = Array.isArray(snapshot?.session_row_details) ? strings(snapshot.session_row_details) : ["domains"];
+  state.agentStepsOpen = snapshot?.agent_steps_open === true;
+  agentController?.openSteps();
   els.replayTabStrip?.classList?.toggle("wrap", state.replayTabsWrap);
   if (els.replayTabsWrapInput) els.replayTabsWrapInput.checked = state.replayTabsWrap;
   state.autoContentLength = snapshot?.auto_content_length !== false;
@@ -31805,6 +31815,7 @@ function snapshotUiSettings() {
     session_pinned: state.sessionPinned,
     session_sort: state.sessionSort,
     session_row_details: state.sessionRowDetails,
+    agent_steps_open: Boolean(state.agentStepsOpen),
     websocket_stack_height: state.websocketStackHeight > 0 ? state.websocketStackHeight : null,
     ws_replay_left_width: state.wsReplayLeftWidth > 0 ? state.wsReplayLeftWidth : null,
     ws_replay_frame_detail_height: state.wsReplayFrameDetailHeight > 0 ? state.wsReplayFrameDetailHeight : null,
@@ -31848,7 +31859,7 @@ function mergeWindowPreferences(saved) {
   if (els.searchInput) state.query = els.searchInput.value.trim();
   const local = snapshotUiSettings();
   const preferences = Object.keys(local).filter((key) => key.startsWith("session_"));
-  preferences.push("active_tool", "active_proxy_tab", "auto_content_length");
+  preferences.push("agent_steps_open", "active_tool", "active_proxy_tab", "auto_content_length");
   // Leave network access to the saved setting.
   const display = ["theme", "size_px", "ui_font", "mono_font", "findings_color"];
   // A partial acknowledgement cannot distinguish an edit from a missing default.

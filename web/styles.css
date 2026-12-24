@@ -1672,9 +1672,19 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 }
 
 /* What it did reads as one list, whatever number of lines it is. */
-.agent-log > :is(.agent-step, .agent-fold) + .agent-step,
-.agent-log > .agent-step + .hidden + .agent-step {
+.agent-log > :is(.agent-step, .agent-fold) + :is(.agent-step, .agent-fold),
+.agent-log > :is(.agent-step, .agent-fold) + .hidden + :is(.agent-step, .agent-fold) {
   margin-top: -12px;
+}
+
+/* One line each: a long address is on hover, and is copied whole. */
+.agent-step > *,
+.agent-fold > summary > span {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .agent-link {
@@ -1693,14 +1703,26 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   text-underline-offset: 3px;
 }
 
-/* The steps of a turn that is over. */
+/* Steps that are over. The mark stands behind the words. */
 .agent-fold {
   color: var(--text-dim);
 }
 
 .agent-fold > summary {
+  display: flex;
+  align-items: center;
   width: fit-content;
+  max-width: 100%;
   border-radius: 4px;
+}
+
+.agent-fold > summary::before {
+  order: 1;
+  margin: 0 0 0 6px;
+}
+
+.agent-fold > summary > span {
+  min-width: 0;
 }
 
 .agent-fold > summary:hover {
@@ -1868,6 +1890,9 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 }
 
 .agent-done {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   color: var(--text-dim);
 }
 
