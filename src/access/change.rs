@@ -358,6 +358,11 @@ fn judge(
     if may_be_the_token(has_others_token, answer) {
         return Judged::unclear(OWNERS_TOKEN);
     }
+    // Before the refusal: some say 404 and do it, and then this look has the
+    // values because of an earlier run.
+    if stood_there(&sent, before) {
+        return Judged::unclear("Every value sent stood there before. Type another value.");
+    }
     let error = graphql_error(answer);
     let is_refused = matches!(answer.status, Some(401 | 403 | 404 | 405))
         || looks_signed_out(answer)
@@ -365,9 +370,6 @@ fn judge(
         || error.is_some();
     if is_refused {
         return Judged::new(Outcome::Refused, error);
-    }
-    if stood_there(&sent, before) {
-        return Judged::unclear("Every value sent stood there before. Type another value.");
     }
     match answer.status {
         Some(200..=299) => Judged::new(Outcome::Unchanged, None),

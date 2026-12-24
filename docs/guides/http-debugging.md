@@ -752,7 +752,7 @@ whole 2xx, or looks signed out, the write does not go out.
 | **Changed** | The owner is given something else now, such as `status: "open" → "cancelled"`, or a 404 or 410. What the write answered does not count |
 | **Unchanged** | The write got a 2xx, and the owner is given the same |
 | **Refused** | The write got 401, 403, 404, 405, a sign-in page or a GraphQL error, and the owner is given the same |
-| **Unclear** | Nothing can be said, with the reason: only times differ, a list has another order, the last look failed, or every value sent stood there before |
+| **Unclear** | Nothing can be said, with the reason: only times differ, a list has another order, the last look failed, or every value sent stood there before, also when the write was refused |
 
 What differs between the first two looks, such as a view counter, is not counted.
 Changed names the old value, but Sniper does not put it back. **Add finding…** starts a

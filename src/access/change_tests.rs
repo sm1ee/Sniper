@@ -148,6 +148,7 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
         ("PATCH", "asks", "cancelled", "refused", None, json!([])),
         ("PUT", "says", "cancelled", "unchanged", None, json!([])),
         ("PUT", "says", "open", "unclear", Some(stood), json!([])),
+        ("PATCH", "asks", "open", "unclear", Some(stood), json!([])),
         (
             "PATCH",
             "ends",
