@@ -143,6 +143,7 @@ fn endpoint(
     }
     let body = &request["body"];
     let mode = body["mode"].as_str().unwrap_or_default();
+    let mut asks = None;
     let has_kind = sent
         .headers
         .iter()
@@ -155,10 +156,14 @@ fn endpoint(
             }
         }
         "graphql" => {
+            // A value that the file does not have makes them no JSON, and stays
+            // to be seen, as in a raw body.
             let variables = fill(&body["graphql"]["variables"])?;
-            let variables: Value = serde_json::from_str(&variables).unwrap_or(json!({}));
-            let body = json!({ "query": fill(&body["graphql"]["query"])?, "variables": variables });
-            sent.body = body.to_string();
+            let variables = Some(variables.trim()).filter(|it| !it.is_empty());
+            let query = json!(fill(&body["graphql"]["query"])?);
+            asks = Some(json!({ "query": query }).to_string());
+            let variables = variables.unwrap_or("{}");
+            sent.body = format!("{{\"query\":{query},\"variables\":{variables}}}");
             if !has_kind {
                 sent.push_header("Content-Type", "application/json");
             }
@@ -178,8 +183,8 @@ fn endpoint(
         }
         _ => {}
     }
-    let asks = graphql::of(&sent.path, &sent.body);
-    named.operation = asks.and_then(|it| it.names.into_iter().next());
+    let operations = graphql::of(&sent.path, asks.as_ref().unwrap_or(&sent.body));
+    named.operation = operations.and_then(|it| it.names.into_iter().next());
     named.request = Some(sent);
     Some(named)
 }
@@ -302,6 +307,36 @@ mod tests {
         ));
         assert!(!shown[3].contains("passwd") && shown[3].contains("filename=\"file\""));
         assert_eq!(shown[4], "GET http://localhost:3000/plain -> /plain ");
+    }
+
+    // The value can be in an environment, which is another file. What was made
+    // of such variables was `{}`, with no sign that there was one.
+    #[test]
+    fn the_variables_of_graphql_stay_as_the_person_wrote_them() {
+        let query = "query Get($id: ID!) { order(id: $id) { id } }";
+        for (variables, expected) in [
+            (json!("{\"id\": {{orderId}}}"), "{\"id\": {{orderId}}}"),
+            (
+                json!("{\"host\": \"{{host}}\"}"),
+                "{\"host\": \"api.example.com\"}",
+            ),
+            (json!({ "id": 7 }), "{\"id\":7}"),
+            (json!(" "), "{}"),
+            (json!(null), "{}"),
+        ] {
+            let body = json!({ "mode": "graphql",
+                "graphql": { "query": query, "variables": variables } });
+            let url = "https://example.com/graphql";
+            let one = json!([{ "request": { "method": "POST", "url": url, "body": body } }]);
+            let (named, _) = read(&collection(one), |_| None);
+            let sent = &named[0].request.as_ref().unwrap().body;
+            let query = json!(query);
+            assert_eq!(
+                *sent,
+                format!("{{\"query\":{query},\"variables\":{expected}}}")
+            );
+            assert_eq!(named[0].operation.as_deref(), Some("query Get"));
+        }
     }
 
     // Those that sign in have the address to go back to in their query.
