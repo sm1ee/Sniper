@@ -7541,6 +7541,7 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
             "severity":{"type":"string","enum":["info","low","medium","high","critical"]},
             "category":{"type":"string"}, "title":{"type":"string"},
             "scheme":{"type":"string"}, "host":{"type":"string"}, "path":{"type":"string"},
+            "also_at":{"type":"array","items":{"type":"string"},"description":"Other hosts of the site, with the path of a document, where the same document, key or token was seen. At most 20."},
             "location":{
                 "type":"object","required":["side"],
                 "properties":{

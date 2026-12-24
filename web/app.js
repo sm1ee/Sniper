@@ -13808,12 +13808,11 @@ function getFilteredFindings(listed = findingsData) {
   for (let i = 0; i < listed.length; i += 1) {
     const f = listed[i];
     if (inScopeOnly) {
-      const hostKey = f.host || "";
-      let allowed = scopeCache.get(hostKey);
-      if (allowed === undefined) {
-        allowed = isInScopeHost(f.host);
-        scopeCache.set(hostKey, allowed);
-      }
+      // One that a site's hosts share is listed at the host that was seen first.
+      const allowed = [f.host || "", ...(f.also_at || []).map((address) => address.split("/")[0])].some((host) => {
+        if (!scopeCache.has(host)) scopeCache.set(host, isInScopeHost(host));
+        return scopeCache.get(host);
+      });
       if (!allowed) continue;
     }
     if (sevFilter) {
@@ -13822,7 +13821,7 @@ function getFilteredFindings(listed = findingsData) {
     }
     if (catFilter && f.category !== catFilter) continue;
     if (searchTerm) {
-      const haystack = `${f.title} ${f.host} ${f.path} ${f.category} ${findingCategoryName(f.category)}`.toLowerCase();
+      const haystack = `${f.title} ${f.host} ${f.path} ${(f.also_at || []).join(" ")} ${f.category} ${findingCategoryName(f.category)}`.toLowerCase();
       if (!haystack.includes(searchTerm)) continue;
     }
     filtered.push(f);
@@ -14521,7 +14520,9 @@ function renderFindingDescription(finding, fallbackLocation = null) {
   // A known-vulnerability finding lists its advisories, and a template its
   // references, below a first line: they open from it instead of hiding past
   // the two-line clamp.
-  const detail = String(finding.detail || "");
+  let detail = String(finding.detail || "");
+  const others = finding.also_at || [];
+  if (others.length) detail += ` Also at ${others.length === 1 ? "1 other address" : `${others.length} other addresses`}.\n${others.join("\n")}`;
   const lineBreak = detail.indexOf("\n");
   const text = lineBreak < 0
     ? `<span class="findings-desc-text">${escapeHtml(detail)}</span>`

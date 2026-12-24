@@ -1860,9 +1860,16 @@ impl SessionContext {
     /// already. The listed one takes the new request when its own is gone, by
     /// Clear history or by retention: it could not be opened any more, and no
     /// row in History would show the issue.
-    pub async fn list_finding(&self, finding: ScannerFinding, generation: u64) -> Option<Uuid> {
+    pub async fn list_finding(
+        self: &Arc<Self>,
+        finding: ScannerFinding,
+        generation: u64,
+    ) -> Option<Uuid> {
         if let Some(listed) = self.scanner.listed_request(&finding).await {
             if self.store.contains(listed).await {
+                if self.scanner.add_address(&finding, generation).await {
+                    self.schedule_state_persist();
+                }
                 return None;
             }
             return self
@@ -12228,6 +12235,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         };
 
         let recovered_record_ids = HashSet::from([restored_record.id]);
@@ -16619,6 +16627,7 @@ mod tests {
             location: None,
             check: None,
             hidden: false,
+            also_at: Vec::new(),
         }
     }
 

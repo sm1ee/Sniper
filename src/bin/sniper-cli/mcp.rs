@@ -1329,8 +1329,12 @@ impl Tools {
                 Err(_) => String::new(),
             };
         }
+        let also_at = match finding.also_at.is_empty() {
+            true => String::new(),
+            false => format!("\nAlso at: {}", finding.also_at.join(", ")),
+        };
         Ok(format!(
-            "{}{request}{check}\n\n{}\n\nEvidence:\n{evidence}",
+            "{}{request}{also_at}{check}\n\n{}\n\nEvidence:\n{evidence}",
             finding_text(&finding.summary()),
             finding.detail,
         ))

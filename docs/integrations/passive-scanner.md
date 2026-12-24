@@ -60,12 +60,23 @@ and `delete` match the exact ID, and `create` rejects a duplicate ID. Writes
 keep custom rule order and unrelated settings. Stored patterns and text can hold
 sensitive values, so review `list` and `get` output before you share it.
 
+## One finding for one cause
+
+A host has one finding of a kind, such as a missing header, whatever the number
+of its pages. A key, a JWT or an API description that several hosts of a site
+give out is one finding too. Its description ends with **Also at**, which lists
+up to 20 of the other addresses, and **In scope only** keeps it while one of
+them is in Scope.
+
+A severity says what the captured traffic shows. What is only a hint, such as a
+missing header, an internal address or a JWT without `exp`, is **Info**.
+
 ## JWTs signed with a known secret
 
 The `jwt` rule also tries a list of secrets on the HS256, HS384 and HS512 tokens
 it sees: the empty secret, the examples of jwt.io and of common libraries and
 frameworks, defaults that servers ship with, and plain words. Each is tried as
-text and as Base64. Nothing is sent. A match is one **High** finding for each host
+text and as Base64. Nothing is sent. A match is one **High** finding for each site
 and secret, with the secret in it. To use one, paste the token into **Tools ▸
 JWT**, edit it, and enter the secret as the **Signing key**: **Sign** gives the
 token with a new signature.

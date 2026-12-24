@@ -209,3 +209,24 @@ test("existing filter controls keep their selection and debounce through repeate
   }
   assert.equal(c.findingsData, saved);
 });
+
+test("a finding that hosts of a site share is found by each of them", () => {
+  const els = { findingsFilterSearch: { value: "" }, findingsFilterSeverity: { value: "" },
+    findingsFilterCategory: { value: "" }, findingsInScopeOnly: { classList: { contains: () => inScope } } };
+  let inScope = true;
+  const c = loadFunctions(["getFilteredFindings"], {
+    els, findingsSortKey: "title", findingsSortDir: "asc",
+    findingsData: [
+      { id: "shared", severity: "high", category: "jwt", title: "A", host: "cdn.example.net", path: "/",
+        also_at: ["api.example.com/v1/docs"] },
+      { id: "outside", severity: "high", category: "jwt", title: "B", host: "cdn.example.net", path: "/" },
+    ],
+    SEVERITY_ORDER: { high: 1 }, BUILTIN_RULE_LABELS: {}, ensureFindingsCategoryOption() {},
+    isInScopeHost: host => host === "api.example.com",
+  });
+  const ids = () => Array.from(c.getFilteredFindings(), row => row.id);
+  assert.deepEqual(ids(), ["shared"]);
+  inScope = false;
+  els.findingsFilterSearch.value = "api.example.com";
+  assert.deepEqual(ids(), ["shared"]);
+});

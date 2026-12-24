@@ -5,13 +5,13 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
-function render(detail) {
+function render(detail, also_at) {
   const desc = { innerHTML: "" };
   const c = loadFunctions(
     ["renderFindingDescription", "normalizeFindingLocation", "formatFindingLocationLabel", "escapeHtml"],
     { els: { findingsDetailDesc: desc } },
   );
-  c.renderFindingDescription({ detail });
+  c.renderFindingDescription({ detail, also_at });
   return desc.innerHTML;
 }
 
@@ -27,4 +27,12 @@ test("a longer detail opens from its first line, line breaks kept and text escap
   assert.match(html, /<div class="findings-desc-rest">\nCVE-2020-11023 · medium · KEV\n&lt;img src=x onerror=alert\(1\)&gt;<\/div><\/details>/);
   const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
   assert.match(css, /\.findings-desc-rest \{[^}]*white-space: pre-line;/);
+});
+
+test("the other addresses of a finding open behind its line", () => {
+  const html = render("The token has no exp claim.", ["api.example.com", "www.example.com"]);
+  assert.match(html, /<summary class="findings-desc-summary">The token has no exp claim\. Also at 2 other addresses\.<\/summary>/);
+  assert.match(html, /<div class="findings-desc-rest">api\.example\.com\nwww\.example\.com<\/div>/);
+  assert.match(render("One.", ["api.example.com/v3/api-docs"]), /One\. Also at 1 other address\./);
+  assert.doesNotMatch(render("One.", []), /Also at/);
 });
