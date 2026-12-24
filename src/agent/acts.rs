@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{hidden, Outgoing};
+use super::Outgoing;
 use crate::{
     access::{
         around::TryAround,
@@ -1501,14 +1501,9 @@ pub async fn in_the_browser(
     let page = drive.page.as_ref();
     let names = steps.iter().filter_map(|step| page?.marked(step.target()?));
     let names = names.map(|marked| marked.name).collect::<Vec<_>>();
-    let names = names.join("\n");
-    let text = hidden::Text::new(&names).map_err(|error| error.to_string())?;
-    let is_there = |value: &str| !text.find(value).is_empty();
-    let values = state.unseen(session, is_there).await.0;
+    let unseen = state.unseen_in(session, &names.join("\n")).await;
     // A name can be cut in the middle of a value.
-    let has = |name: hidden::Text| values.iter().any(|value| !name.find(value).is_empty());
-    let secret =
-        |name: &str| !hidden::named(name).is_empty() || hidden::Text::new(name).map_or(true, has);
+    let secret = |name: &str| unseen.blank(name, 0) != name;
     Ok((round(steps, page, opens, secret)?, found))
 }
 

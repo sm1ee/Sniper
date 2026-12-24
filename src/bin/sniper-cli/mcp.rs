@@ -428,7 +428,7 @@ impl Secrets {
         values.extend(self.known());
         // What stands for one is no value, though a site can send it back.
         values.retain(|value| !value.contains(HIDDEN));
-        let mut found = Text::new(text)?.find_all(&values);
+        let mut found = Text::new(text).find_all(&values);
         found.extend(named.into_iter().map(|at| (at.clone(), &text[at])));
         found.extend(parts.into_iter().map(|at| (at, "")));
         // A value can be the beginning of another: the longer one goes. One that
@@ -2852,8 +2852,12 @@ mod tests {
             ("0123456789abcdefghij…", "<: value 2]>…"),
             ("id=0123456789abc… b", "id=<]>… b"),
             ("…0123456789abcdefghij b", "…<: value 2]> b"),
-            // Two that lie over each other, and one that no name tells.
-            ("…56789abcdef:0123456789abcdefghij", "…<]>:<: value 2]>"),
+            // Which of the two the part is of is not said: what is behind it goes
+            // as far as the longer one would.
+            (
+                "…56789abcdef, and 0123456789abcdefghij",
+                "…<]>d <: value 2]>",
+            ),
             ("…3f9a8b7c6d5e4f3a2b1c b", "…<]> b"),
             ("a … b", "a … b"),
         ] {

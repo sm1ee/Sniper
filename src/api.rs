@@ -38,7 +38,7 @@ use crate::{
     agent::{
         self,
         acts::{in_the_browser, is_as_allowed, read_act, Act, Allowed, Destination, CHANGED},
-        hidden::{touches, Text, Unseen},
+        hidden::{touches, Unseen},
         is_from_agent, pictures, About, Agents, Answer, Changes, Choice, Installed, Job, Mode,
         Outgoing, Place, Step, RUN_HEADER,
     },
@@ -10336,13 +10336,7 @@ async fn agent_hidden(
     };
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, Some(session_id)).await);
-    match Text::new(&payload.text) {
-        Ok(text) => {
-            let is_there = |value: &str| !text.find(value).is_empty();
-            Json(state.unseen(&session, is_there).await.0).into_response()
-        }
-        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
-    }
+    Json(state.unseen_in(&session, &payload.text).await.0).into_response()
 }
 
 /// Answers whether a window shows the session.

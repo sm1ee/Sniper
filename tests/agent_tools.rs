@@ -5339,6 +5339,52 @@ async fn a_guess_at_a_hidden_value_is_answered_as_a_wrong_one() {
     }
 }
 
+/// The agent can write the mark of a cut too. Beside one a part of a value is
+/// hidden, and the line with the right next letter was the one that was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_letter_beside_a_cut_tells_nothing_of_a_hidden_value() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let (first, last) = (&SESSION[..8], &SESSION[24..]);
+    let ways: [fn(&str, &str, char) -> String; 6] = [
+        |first, _, guess| format!("{first}{guess}…"),
+        |first, _, guess| format!("…{first}{guess}…"),
+        |first, _, guess| format!("…{}{guess}…", &first[1..]),
+        |first, _, guess| format!("a {first}{guess} b…"),
+        |_, last, guess| format!("…{guess}{last}"),
+        |_, last, guess| format!("…{guess}{last}…"),
+    ];
+    for (way, write) in ways.iter().enumerate() {
+        let guesses: Vec<_> = "0123456789abcdef"
+            .chars()
+            .map(|guess| write(first, last, guess))
+            .collect();
+        let lines: String = guesses.iter().map(|guess| format!("| {guess}\n")).collect();
+        let help = json!({ "operation": lines });
+        let mut answers = vec![tools.call("action_help", help).await.unwrap_err()];
+        let open = json!({ "from": 1, "body": lines });
+        answers.push(tools.call("replay_open", open).await.unwrap());
+        let file = json!({ "name": format!("{way}.txt"), "text": lines });
+        tools.call("file_write", file).await.unwrap();
+        let read = json!({ "file": format!("{way}.txt") });
+        answers.push(tools.call("file_read", read).await.unwrap());
+        for answer in answers {
+            let shown: Vec<_> = answer.lines().filter(|line| line.contains("| ")).collect();
+            assert_eq!(shown.len(), guesses.len(), "{answer}");
+            let as_written = shown
+                .iter()
+                .zip(&guesses)
+                .filter(|(line, it)| line.contains(*it));
+            let as_written = as_written.count();
+            assert!(
+                [0, guesses.len()].contains(&as_written),
+                "way {way}: {answer}"
+            );
+        }
+    }
+}
+
 /// An answer without the ids, the numbers and the times of what was sent for it.
 fn without_what_changes(answer: &str) -> String {
     let words = answer

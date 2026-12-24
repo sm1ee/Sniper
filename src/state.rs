@@ -818,11 +818,7 @@ impl AppState {
     /// Those that a text has.
     pub async fn unseen_in(&self, session: &SessionContext, text: &str) -> Unseen {
         let text = Text::new(text);
-        let is_there = |value: &str| {
-            let text = text.as_ref();
-            text.is_ok_and(|text| !text.find(value).is_empty())
-        };
-        self.unseen(session, is_there).await
+        self.unseen(session, |value| text.may_have(value)).await
     }
 
     pub async fn session(&self) -> Arc<SessionContext> {
