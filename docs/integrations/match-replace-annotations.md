@@ -9,7 +9,7 @@ note `flag 탐지` and yellow.
 - A rule that only annotates never changes the bytes sent or received, and does
   not mark the capture as modified.
 - Rule notes are system notes, kept apart from your own note on a capture, which
-  rules never overwrite. Colors work with the History color filter and the
+  rules never overwrite. Colors work with the HTTP color filter and the
   marked-request count.
 - Rules apply to new traffic. Editing a rule does not revisit old captures.
 

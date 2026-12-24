@@ -1,8 +1,8 @@
 # HTTP history retention
 
-Each session has one saved retention policy, shared by Capture → Settings →
-HTTP History and the CLI: keep the newest N rows, or Off. It stays **Off** until
-you set it, including in older sessions.
+Each session has one saved retention policy, shared by **Delete old HTTP
+history** in Capture ▸ Settings and the CLI: keep the newest N rows, or Off. It
+stays **Off** until you set it, including in older sessions.
 
 ```bash
 sniper-cli capture http retention get --session-id <session-uuid>

@@ -1,7 +1,7 @@
 # Agent panel
 
 The panel runs a coding agent that is on your computer beside a session. You ask
-about the traffic or say what to do, and it reads History, sends the requests you
+about the traffic or say what to do, and it reads HTTP, sends the requests you
 allow and uses the rest of Sniper for you.
 
 Install one of these and sign in to it first:
@@ -24,7 +24,7 @@ The request on screen goes with your message; **×** leaves it out. **Ask agent*
 the menu of a request or a Replay tab opens the panel beside it. Enter sends,
 Shift+Enter starts a new line. In an empty field, ↑ brings back what you wrote
 before. A line such as *Sent GET /orders/1002 200* opens
-that request in History, as does its number in an answer, such as **#12**, and
+that request in HTTP, as does its number in an answer, such as **#12**, and
 *Changed Scope* opens Scope.
 
 Paste an image or drop one on the panel to send it, with words or without. **Add
@@ -36,7 +36,7 @@ there copies it. If the model takes no images, as Codex and OMP tell Sniper, the
 panel says so and the message stays in the field.
 
 The agent can show images too: a drawing it makes, such as the steps of a sign-in,
-and the picture that a response in History is. A drawing is made of plain shapes,
+and the picture that a response in HTTP is. A drawing is made of plain shapes,
 lines and text. One that is made of more, or is very long, stays code.
 
 You can write while the agent works. It reads that at its next step, and the
@@ -86,9 +86,9 @@ session. The other programs have no such switch.
 | You say | It does |
 | --- | --- |
 | Put shop.example.com in Scope | Shows a card with the new line, and changes Scope when you press **Apply** |
-| Show me the login request | Goes to it in History. It can go to every screen |
+| Show me the login request | Goes to it in HTTP. It can go to every screen |
 | Where does this cart ID come from? | Finds the requests that have it, and the first of them |
-| Where does the page listen for messages from other windows? | Searches the JavaScript in History, and reads what stands around each place |
+| Where does the page listen for messages from other windows? | Searches the JavaScript in HTTP, and reads what stands around each place |
 | What differs between the answers to #12 and #15? | Reads only what changed, not both responses |
 | Open shop.example.com and put a shirt in the cart | Opens a browser, reads the page, and clicks and types in it, after a card for each round |
 | Make a sequence of the login and the order | Saves both requests, with the token taken from the first response |
@@ -148,7 +148,7 @@ agent cannot send any other again. **Retest** can, once, without the control, af
 it has asked you.
 
 A finding of a rule has no such line and no **Retest**, and neither has one that the
-agent wrote without a control. The requests of a checked finding stay in History
+agent wrote without a control. The requests of a checked finding stay in HTTP
 when its limit takes older ones. **Clear history** takes them too.
 
 ## Using a browser
@@ -157,7 +157,7 @@ The agent can use a browser that Sniper opens: go to an address, click, type,
 choose, press keys, scroll and change tabs. It takes your default browser if that
 is ego lite, Chrome, Edge, Brave or Chromium. Aside and BrowserOS neo cannot be used
 this way, so it takes another one that is installed and says so. What the pages
-request is in History, as always.
+request is in HTTP, as always.
 
 It sees a page as text: headings, links, buttons, and fields with what is in them.
 Of a password field it sees only how long the text is.
@@ -237,7 +237,7 @@ moves traffic to another place, and for what deletes or hides: a page the agent
 reads could try to talk it into that.
 
 - Scope, the upstream proxy, Replace rules, TCP listeners and the OAST server
-- Deleting requests, sessions, rules or sequences, and how many requests History
+- Deleting requests, sessions, rules or sequences, and how many requests HTTP
   keeps
 - Changing a saved sequence, or the note or color of a request, and closing a
   Replay tab
@@ -263,7 +263,7 @@ sniper-cli agent stop --yes
 `send` prints JSON: the `status`, the `answer`, and `after`, the id to read on with.
 With `--wait` it comes back when the agent is done. After 100 seconds it comes back
 too, with the status `working`, and `read` goes on from there. `--request 12` says
-which request in History it is about, `--new` starts a new conversation, and
+which request in HTTP it is about, `--new` starts a new conversation, and
 `--session-id` asks the agent of another session.
 
 You see the message in the panel, after the glyph of Claude, Codex, OMP or OpenCode
@@ -299,7 +299,7 @@ UTF-16. What you send yourself is not checked.
 What a sequence or a scanner rule of its own takes out of a header is not shown to
 it either, because a part of a cookie does not look like one.
 
-Nor can it guess a hidden value letter by letter: a search of History, WebSocket
+Nor can it guess a hidden value letter by letter: a search of HTTP, WebSocket
 connections or relayed data, a place it names for the Fuzzer and the text an attack
 stops at are looked for in what it is shown. A sequence it runs takes a hidden value
 whole or not at all. A pattern it puts in a sequence step or in a scanner, intercept or

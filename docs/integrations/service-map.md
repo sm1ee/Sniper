@@ -87,11 +87,11 @@ read fails with `scope_work_limit`; narrow the rules or lower the row window.
 ## Service Map filter
 
 **Filter** on the map toolbar opens the HTTP history filter dialog. The map
-keeps its own settings, saved apart from History's: MIME type, status class,
+keeps its own settings, saved apart from HTTP's: MIME type, status class,
 hidden extensions, responses only, URL query only, notes only, port and advanced
 search. The default hides `png,ico,css,woff,woff2,ttf,svg,jpg,jpeg,gif`, so a
 page's image and style CDN drops out. Each condition hides the same rows as in
-History. Anything seen only in hidden rows disappears with them, and
+HTTP. Anything seen only in hidden rows disappears with them, and
 `snapshot.filtered_rows` counts those rows. The CLI takes the same conditions as
 flags but hides nothing unless asked.
 

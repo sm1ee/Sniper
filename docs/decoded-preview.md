@@ -27,11 +27,11 @@ not cut.
 
 ## Where it works
 
-- HTTP History request and response, including Raw, Pretty and Modified
+- HTTP request and response, including Raw, Pretty and Modified
 - HTTP Replay and HTTP Intercept request and response
 - Findings request and response detail
 - Fuzzer request and result detail
-- WebSocket History handshake text
+- WebSocket handshake text
 
 Hex, diff and rendered views, WebSocket frames, the WebSocket Replay header
 field, plain-text fallbacks, Map/Recon views and Decoder inputs have no preview.

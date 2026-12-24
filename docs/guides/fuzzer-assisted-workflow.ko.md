@@ -24,7 +24,7 @@
 
 `Start`가 비활성화되어 있으면 아래 안내를 확인한다.
 
-- 요청 칸이 비어 있음: 아직 요청이 없다. 위 형식으로 붙여 넣거나 History / Replay에서 가져온다.
+- 요청 칸이 비어 있음: 아직 요청이 없다. 위 형식으로 붙여 넣거나 HTTP / Replay에서 가져온다.
 - `Invalid request line in editor`: URL만 넣지 않았는지 확인한다. 메서드와 경로가 있는 요청 줄이 필요하다.
 - `Request is missing a Host header`: 직접 작성한 요청에 `Host: example.com`처럼 대상 호스트를 넣는다.
 - `Select a value to replace.`: 바꿀 값을 선택하고 `Add §`를 누른다.
@@ -34,7 +34,7 @@
 
 ## 사용 순서
 
-1. 요청을 직접 입력하거나, HTTP History나 HTTP Replay에서 요청을 골라 `Send to Fuzzer`를 누른다. 다른 요청을 가져와도 payload 목록은 남는다.
+1. 요청을 직접 입력하거나, HTTP나 Replay에서 요청을 골라 `Send to Fuzzer`를 누른다. 다른 요청을 가져와도 payload 목록은 남는다.
 2. 요청에서 값을 선택하고 `Add §`를 누른다. query/form 값이 있으면 요청 위에 `Choose a value`가 나타난다. 펼쳐서 `Value`에서 값을 고르고 `Mark value`를 눌러도 된다. 표시한 값은 `§값§`이 되고 원래 값은 표시 안에 남는다. `§값§`이나 `$payload$`(원래 값 없음)를 직접 써도 된다. 이름이 같은 파라미터는 따로 표시되고 인코딩은 바뀌지 않는다. 커서가 표시 안에 있으면 같은 버튼이 `Remove §`가 된다. 위치가 둘 이상이면 `Clear §`로 모두 지운다. 표시한 것은 `⌘Z`로 되돌린다.
 3. Payload를 한 줄에 하나씩 붙여 넣는다. `Import file`로 UTF-8 텍스트 파일을 가져오거나, Payloads의 `Generate payloads`를 펼쳐 경계값(`Edge cases`)이나 정수 범위를 쓸 수 있다. 목록에 payload가 있으면 더할지(`Add`) 바꿀지(`Replace`) 묻는다.
 4. `Run` 옆에서 방식을 고른다. Sniper(기본)는 위치를 하나씩 골라 payload를 넣고 나머지 위치에는 원래 값을 둔다. 요청 수는 payload 수 × 위치 수다. Battering ram은 모든 위치에 같은 payload를 넣는다. Pitchfork는 위치가 둘 이상일 때 나타난다. Payloads에 위치마다 탭이 생기고, 요청 N은 각 목록의 N번째 줄을 쓴다. 가장 짧은 목록에서 끝나며, 어느 목록이 먼저 끝나는지 요청 수 옆에 나온다. 사용자와 비밀번호처럼 짝이 있는 값에 쓴다. URL(경로와 쿼리)과 폼 본문(`application/x-www-form-urlencoded`)의 payload는 기본으로 URL 인코딩한다. 이미 인코딩한 `%27` 같은 값은 그대로 둔다. `Options`의 `URL-encode in the URL and forms`를 끄면 그대로 넣는다. JSON 같은 다른 본문과 헤더에는 그대로 넣는다. `Options`의 `Concurrent requests`는 동시 요청 수다(1–16). `Delay (ms)`는 요청 사이에 기다리는 시간이다. `500`처럼 고정값을, `200-800`처럼 범위를 쓰면 매번 그 안에서 무작위로 기다린다. `Stop when the response contains`에 글자를 넣으면 응답 헤더나 본문에 그 글자가 처음 나올 때 공격을 멈춘다. 대소문자는 가리지 않는다. `Regex`를 켜면 정규식으로 찾는다. 요청 위에서 연결 대상, HTTP 버전, 위치 수를, `Run` 줄에서 보낼 요청 수를 확인한다.

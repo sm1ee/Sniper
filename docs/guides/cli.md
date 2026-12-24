@@ -54,7 +54,7 @@ relay. Hosts listed under **Out of scope** count too. Scope is by host, so a pat
 path covers the whole host.
 
 - A blocked request is answered with 403 and the reason. The first one to a
-  host is listed in History.
+  host is listed in HTTP.
 - A blocked tunnel, which has no request to list, is in the Logger.
 - Intercept and Replace rules come first, so a rule that sends a request
   to a host in Scope still works.
