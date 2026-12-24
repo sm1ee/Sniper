@@ -1,7 +1,8 @@
 # Passive scanner configuration
 
 The `scanner` commands manage the passive checks on captured response body
-previews and on request and response headers. They send no traffic. A change
+previews and on request and response headers. They send no traffic, and pass
+over what a browser sent by itself, such as a request for an update. A change
 applies to traffic processed afterwards and keeps existing findings. **Rescan**
 in Findings applies the current rules to retained history and replaces the
 session's findings.

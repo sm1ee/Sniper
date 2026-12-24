@@ -7121,6 +7121,10 @@ fn scan_record_for_session(
     session: &Arc<SessionContext>,
     record: TransactionRecord,
 ) {
+    // It says nothing about the target.
+    if record.is_the_browsers_own() {
+        return;
+    }
     let scanner = session.scanner.clone();
     let scan_generation = scanner.clear_generation();
     let scan_session = Arc::clone(session);

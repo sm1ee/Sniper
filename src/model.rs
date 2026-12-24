@@ -653,17 +653,19 @@ pub const DECRYPTED_TCP_NOTE: &str =
 
 impl TransactionRecord {
     /// Whether a Fuzzer attack, a scan or Check access sent it: its path is a
-    /// guess, or one of another row, and no sign that the site has it.
+    /// guess, or one of another row, and no sign that the site has it. Nor is
+    /// one that the browser asked for by itself.
     pub(crate) fn is_a_guess(&self) -> bool {
-        self.notes.iter().any(|note| {
-            [
-                FUZZER_NOTE,
-                TEMPLATE_SCAN_NOTE,
-                LEGACY_TEMPLATE_SCAN_NOTE,
-                ACCESS_NOTE,
-            ]
-            .contains(&note.as_str())
-        })
+        self.is_the_browsers_own()
+            || self.notes.iter().any(|note| {
+                [
+                    FUZZER_NOTE,
+                    TEMPLATE_SCAN_NOTE,
+                    LEGACY_TEMPLATE_SCAN_NOTE,
+                    ACCESS_NOTE,
+                ]
+                .contains(&note.as_str())
+            })
     }
 
     /// Whether a browser sent it by itself: for an update, its own sign-in
@@ -1405,6 +1407,8 @@ mod tests {
         };
         let own = of("none", "no-cors", "empty");
         assert!(own.is_the_browsers_own() && own.summary().browser_request);
+        // No sign that the site has the path, as a guess is none.
+        assert!(own.is_a_guess() && !of("same-origin", "cors", "empty").is_a_guess());
         assert!(row(&[
             ("Sec-Fetch-Site", "none"),
             ("SEC-FETCH-MODE", "no-cors"),

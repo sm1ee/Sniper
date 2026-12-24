@@ -95,6 +95,10 @@ History. Anything seen only in hidden rows disappears with them, and
 `snapshot.filtered_rows` counts those rows. The CLI takes the same conditions as
 flags but hides nothing unless asked.
 
+The map always leaves out what a browser sent by itself, such as a request for
+an update, and counts it in `snapshot.filtered_rows`. To see those rows, untick
+**Hide browser requests** in the HTTP history filter.
+
 **Show only requests with a query string** (`only_parameterized`) matches a
 `?` in the captured URL, including an empty query.
 JSON, form and multipart body fields do not match.

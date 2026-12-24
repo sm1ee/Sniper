@@ -291,8 +291,8 @@ pub struct TrafficOverview {
 }
 
 impl TrafficOverview {
-    /// CONNECT tunnels and records without a host stay out of the hosts, as the
-    /// site map leaves them out. A mark is a colour or the operator's note, not
+    /// CONNECT tunnels, records without a host and what the browser sent by
+    /// itself stay out of the hosts, as the site map leaves them out. A mark is a colour or the operator's note, not
     /// a note Sniper adds itself.
     pub fn from_records<'a>(records: impl IntoIterator<Item = &'a TransactionRecord>) -> Self {
         // The session list asks for this for every loaded session, and parsing
@@ -306,7 +306,10 @@ impl TrafficOverview {
             if record.color_tag.is_some() || record.user_note.is_some() {
                 overview.marked_requests += 1;
             }
-            if record.method != "CONNECT" && !record.host.is_empty() {
+            if record.method != "CONNECT"
+                && !record.host.is_empty()
+                && !record.is_the_browsers_own()
+            {
                 *captured
                     .entry((record.host.as_str(), record.scheme.as_str()))
                     .or_default() += 1;
@@ -16555,6 +16558,8 @@ mod tests {
         records[1].user_note = Some("token reuse".into());
         // A note Sniper adds itself is not the operator's mark.
         records[2].notes.push("Sent by Active Scan.".into());
+        // No page asked for these.
+        records.extend([(); 3].map(|_| crate::store::tests::browser_request("/")));
 
         let overview = super::TrafficOverview::from_records(&records);
 

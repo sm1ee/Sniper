@@ -3761,6 +3761,7 @@ impl TransactionStore {
             .entries
             .iter()
             .filter(|record| record.method != "CONNECT" && !record.host.is_empty())
+            .filter(|record| !record.is_the_browsers_own())
             .map(|record| SiteMapRecord {
                 started_at: record.started_at,
                 method: record.method.clone(),

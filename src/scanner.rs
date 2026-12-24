@@ -886,6 +886,9 @@ impl Rescan {
 
     pub fn scan(&mut self, record: &TransactionRecord) {
         self.scanned.insert(record.id);
+        if record.is_the_browsers_own() {
+            return;
+        }
         // A rule that panics on one row must not end the rescan; that row just
         // gets no findings.
         let Ok(mut found) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

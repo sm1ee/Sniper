@@ -6534,7 +6534,8 @@ struct ServiceMapQuery {
 }
 
 /// Builds the map's display filter as `transaction_list_filters` would, so a
-/// condition hides exactly the rows it hides in HTTP history.
+/// condition hides exactly the rows it hides in HTTP history. Rows that the
+/// browser sent by itself are hidden with no condition.
 fn service_map_row_filters(query: &ServiceMapQuery) -> ListFilters {
     ListFilters {
         hide_without_responses: query.hide_without_responses,
@@ -6549,6 +6550,8 @@ fn service_map_row_filters(query: &ServiceMapQuery) -> ListFilters {
         advanced_regex: query.advanced_regex,
         advanced_case_sensitive: query.advanced_case_sensitive,
         advanced_negative: query.advanced_negative,
+        // A site that only the browser itself asked is no part of the target.
+        hide_browser_requests: true,
         // History's search always reads headers; a term only a header holds
         // hid the row on the map while History listed it.
         search_headers: true,
@@ -24657,6 +24660,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // A site named only by the browser itself is no part of the target.
+    #[tokio::test]
+    async fn what_the_browser_sent_by_itself_is_on_neither_map() {
+        let (state, data_dir) = test_state("sniper-maps-browser-requests");
+        let session = state.session().await;
+        let mut same_host = crate::store::tests::browser_request("/promos");
+        same_host.host = "example.test".into();
+        for record in [
+            crate::store::tests::browser_request("/ListAccounts"),
+            same_host,
+            test_replay_response_record("/orders", 200),
+        ] {
+            session.store.insert(record).await;
+        }
+        let site_map: Vec<crate::target::TargetHostNode> = response_json(
+            get_target_site_map(
+                State(state.clone()),
+                HeaderMap::new(),
+                Query(super::TargetSiteMapQuery { session_id: None }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(site_map.len(), 1, "{site_map:?}");
+        assert_eq!(site_map[0].request_count, 1);
+
+        for query in ["", "?all_rows=true"] {
+            let path = format!("/api/target/service-map{query}");
+            let (status, text) =
+                api_route_response(state.clone(), reqwest::Method::GET, &path, None).await;
+            assert_eq!(status.as_u16(), 200, "{text}");
+            let map: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let origins = map["origins"].as_array().unwrap();
+            assert_eq!(origins.len(), 1, "{text}");
+            assert_eq!(origins[0]["endpoints"].as_array().unwrap().len(), 1);
+            assert_eq!(origins[0]["endpoints"][0]["path"], "/orders");
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // The Scope screen asks every 1.2 seconds. With 20,000 paths each answer was
     // 3.6 MB, and nearly every one was the answer it already had.
     #[tokio::test]
@@ -26274,6 +26317,56 @@ mod tests {
         .await;
         assert_eq!(status.as_u16(), 200, "{text}");
         assert_eq!(found().await, expected);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn a_request_of_the_browser_itself_has_no_findings() {
+        let (state, path) = test_state("findings-browser-requests");
+        let session = state.session().await;
+        let page = MessageRecord::from_headers_and_body(
+            &[("content-type", "text/html")]
+                .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+                .into_iter()
+                .collect(),
+            b"<b>Menu</b><!-- SELECT * FROM users -->",
+            4096,
+        );
+        let mut own = crate::store::tests::browser_request("/promos");
+        own.response = Some(page.clone());
+        // The same from a page, on another host.
+        let mut fetched = own.clone();
+        fetched.id = Uuid::new_v4();
+        fetched.host = "example.com".into();
+        fetched.request.headers[0].value = "same-origin".into();
+        let found = || async {
+            let all = session.scanner.list(None).await.into_iter();
+            all.map(|it| it.host).collect::<super::HashSet<_>>()
+        };
+        for record in [&own, &fetched] {
+            crate::proxy::store_record_and_scan_unconditionally(&state, &session, record.clone())
+                .await;
+        }
+        let expected = super::HashSet::from(["example.com".to_string()]);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !found().await.contains("example.com") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the finding comes");
+        assert_eq!(found().await, expected, "as they come");
+        session.persist().await.unwrap();
+        session.scanner.clear().await;
+        let (status, text) = api_route_json(
+            state.clone(),
+            reqwest::Method::POST,
+            "/api/findings/rescan",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{text}");
+        assert_eq!(found().await, expected, "by a rescan");
         let _ = std::fs::remove_dir_all(path);
     }
 
