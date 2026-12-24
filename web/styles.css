@@ -11536,7 +11536,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
   background: var(--shell);
 }
 .templates-side .panel-card { flex: 0 0 auto; background: none; overflow: visible; }
-.templates-side .panel-card + .panel-card { border-top: 1px solid var(--line); }
+.templates-side .panel-card:not(.hidden) ~ .panel-card { border-top: 1px solid var(--line); }
 .templates-side .panel-toolbar { min-height: calc(var(--control-h) + 10px); padding: 10px 14px 0; border-bottom: 0; background: none; }
 .templates-side .panel-toolbar h2 { font-size: var(--font-md); }
 /* Its header actions stay quiet until pointed at. */
@@ -11619,11 +11619,19 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .templates-job { cursor: pointer; }
 .templates-job:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
 .templates-job.recon-selected { background: var(--point-soft); }
-.templates-exchange {
-  margin: 0 0 4px; padding: 10px; border: 1px solid var(--line); border-radius: 5px;
-  background: var(--panel-code); color: var(--token-plain-color); font-family: var(--mono); font-size: var(--font-sm); line-height: 1.5;
-  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 360px; overflow: auto; user-select: text; -webkit-user-select: text;
+/* The two parts of an exchange, edge to edge; the pane scrolls as one. */
+.recon-detail > .templates-exchange-head {
+  display: flex; align-items: center; min-height: calc(var(--control-h) + 19px);
+  margin: 8px -12px 0; padding: 0 12px; border: solid var(--line); border-width: 1px 0;
+  color: var(--text); font-size: var(--font-sm);
 }
+.templates-exchange {
+  margin: 0 -12px; padding: 10px 12px;
+  background: var(--panel-code); color: var(--token-plain-color); font-family: var(--mono); font-size: var(--font-sm); line-height: 1.5;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text;
+}
+.templates-exchange + .templates-exchange-head { margin-top: 0; }
+.templates-exchange:last-child { margin-bottom: -12px; }
 .templates-exchange::first-line { color: var(--text); font-weight: 600; }
 .recon-detail > .secondary-action { margin: 2px 6px 6px 0; }
 .templates-progress {

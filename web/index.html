@@ -1825,7 +1825,7 @@
 
         <section class="templates-shell hidden" id="templatesShell" aria-label="Active scan">
           <div class="templates-side">
-          <section class="panel-card templates-scan" aria-labelledby="templatesScanTitle">
+          <section class="panel-card templates-scan" id="templatesScan" aria-labelledby="templatesScanTitle">
             <header class="panel-toolbar">
               <h2 id="templatesScanTitle">Manual scan</h2>
             </header>
@@ -1849,8 +1849,7 @@
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="bruteforce" /><span>bruteforce</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="token-spray" /><span>token-spray</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="credential-stuffing" /><span>credential-stuffing</span></label>
-                  <label class="templates-chip-toggle"><input type="checkbox" data-risk="fuzz" /><span>fuzz</span></label>
-                  <label class="templates-chip-toggle"><input type="checkbox" data-risk="fuzzing" /><span>fuzzing</span></label>
+                  <label class="templates-chip-toggle"><input type="checkbox" data-risk="fuzz fuzzing" /><span>fuzzing</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="dast" /><span>dast</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="osint" /><span>osint</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="method:put" /><span>method:put</span></label>
@@ -1871,6 +1870,26 @@
               <p class="recon-notice hidden" id="templatesScanNotice" role="status" aria-live="polite"></p>
             </div>
             <div class="recon-jobs" id="templatesScanJobs"></div>
+          </section>
+          <section class="panel-card templates-auto" id="templatesAuto" aria-labelledby="templatesAutoTitle">
+            <header class="panel-toolbar">
+              <h2 id="templatesAutoTitle" title="Sends the Scan templates turned on in the list once to each new host in Scope or listed here">Auto scan</h2>
+              <div class="toolbar-actions"><button class="switch" id="templatesAutoToggle" type="button" role="switch" aria-checked="false" aria-label="Auto scan" disabled></button></div>
+            </header>
+            <div class="recon-form">
+              <p class="recon-help" id="templatesAutoSummary">Loading…</p>
+              <details class="recon-limits templates-options" id="templatesAutoOptions">
+                <summary>Options</summary>
+                <div class="templates-auto-fields">
+                  <label class="recon-field" for="templatesAutoHosts">Extra hosts
+                    <textarea id="templatesAutoHosts" rows="1" placeholder="*.example.com" autocomplete="off" spellcheck="false"></textarea>
+                    <small class="recon-help" data-port-note hidden>Every port of the host is covered.</small>
+                  </label>
+                  <label class="recon-field" for="templatesAutoRate">Requests/s<input id="templatesAutoRate" type="number" min="1" max="50" value="10" /></label>
+                </div>
+              </details>
+              <p class="recon-notice hidden" id="templatesAutoNotice" role="status" aria-live="polite"></p>
+            </div>
           </section>
           <section class="panel-card templates-library" aria-labelledby="templatesTitle">
             <header class="panel-toolbar">
@@ -1903,26 +1922,6 @@
               </div>
               <p class="recon-notice recon-warning hidden" id="templatesScopeNote">Scope empty · Passive checks inactive</p>
               <p class="recon-notice hidden" id="templatesNotice" role="status"></p>
-            </div>
-          </section>
-          <section class="panel-card templates-auto" aria-labelledby="templatesAutoTitle">
-            <header class="panel-toolbar">
-              <h2 id="templatesAutoTitle" title="Sends the Scan templates turned on in the list once to each new host in Scope or listed here">Auto scan</h2>
-              <div class="toolbar-actions"><button class="switch" id="templatesAutoToggle" type="button" role="switch" aria-checked="false" aria-label="Auto scan" disabled></button></div>
-            </header>
-            <div class="recon-form">
-              <p class="recon-help" id="templatesAutoSummary">Loading…</p>
-              <details class="recon-limits templates-options" id="templatesAutoOptions">
-                <summary>Options</summary>
-                <div class="templates-auto-fields">
-                  <label class="recon-field" for="templatesAutoHosts">Extra hosts
-                    <textarea id="templatesAutoHosts" rows="1" placeholder="*.example.com" autocomplete="off" spellcheck="false"></textarea>
-                    <small class="recon-help" data-port-note hidden>Every port of the host is covered.</small>
-                  </label>
-                  <label class="recon-field" for="templatesAutoRate">Requests/s<input id="templatesAutoRate" type="number" min="1" max="50" value="10" /></label>
-                </div>
-              </details>
-              <p class="recon-notice hidden" id="templatesAutoNotice" role="status" aria-live="polite"></p>
             </div>
           </section>
           </div>
@@ -1969,7 +1968,7 @@
                   <tbody id="templatesRows"></tbody>
                 </table>
                 <table class="mini-table recon-table templates-results-table hidden" id="templatesResultsTable">
-                  <thead id="templatesResultsHead"><tr><th class="table-sortable" data-result-sort="status" aria-sort="none">Status <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="method" aria-sort="none">Method <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="path" aria-sort="none">Request <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="template" aria-sort="none">Template <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="ms" aria-sort="none">Time <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="matched" aria-sort="none" title="Matched">✓ <span class="table-sort-indicator" aria-hidden="true">↕</span></th></tr></thead>
+                  <thead id="templatesResultsHead"><tr><th class="table-sortable" data-result-sort="matched" aria-sort="none" title="Matched">✓ <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="status" aria-sort="none">Status <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="method" aria-sort="none">Method <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="path" aria-sort="none">Request <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="template" aria-sort="none">Template <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="ms" aria-sort="none">Time <span class="table-sort-indicator" aria-hidden="true">↕</span></th></tr></thead>
                   <tbody id="templatesResultsRows"></tbody>
                 </table>
               </div>

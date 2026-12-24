@@ -333,7 +333,7 @@
   // The card's badge says whether it is on.
   function autoLine(auto) {
     if (!auto) return "Loading…";
-    const templates = plural(auto.templates, "template");
+    const templates = auto.templates ? plural(auto.templates, "template") : "No templates on";
     if (!auto.enabled) return templates;
     return `${templates} · ${plural(auto.scanned, "host")} scanned · ${count(auto.queued)} waiting`;
   }
@@ -398,7 +398,7 @@
       "ResultsMatched", "ResultsStop", "Pagination",
       "PageMeta", "Previous", "Next", "ScanTargets", "ScanSelection", "ScanRisks", "ScanRate", "ScanDelay", "ScanConcurrency",
       "ScanMaxRequests", "ScanMatchReplace", "ScanKeepAll", "ScanPlan", "ScanStart",
-      "ScanNotice", "ScanJobs", "AutoSummary", "AutoHosts", "AutoRate", "AutoToggle", "AutoNotice"];
+      "ScanNotice", "ScanJobs", "Scan", "Auto", "AutoSummary", "AutoHosts", "AutoRate", "AutoToggle", "AutoNotice"];
     const els = Object.fromEntries(ids.map((id) => [id, shell.querySelector(`#templates${id}`)]));
     const listeners = [];
     let visible = false;
@@ -716,6 +716,8 @@
         if (visible) timer = schedule(refreshStatus, 1000);
         return;
       }
+      // What is on may have changed, and with it what the form would send.
+      if (els.ScanPlan.textContent) void plan();
       await loadList();
     }
 
@@ -792,6 +794,8 @@
     let scanTimer = null;
     let planTimer = null;
     let planRequest = 0;
+    // The server's last count found no template to send.
+    let planEmpty = false;
 
     function scanNotice(message, error = false, source = "action") {
       if (source === "read" && scanNoticeSource === "action" && els.ScanNotice.textContent) return;
@@ -804,7 +808,7 @@
       return {
         targets: els.ScanTargets.value,
         selection: els.ScanSelection.value,
-        risks: Array.from(els.ScanRisks.querySelectorAll("input[data-risk]")).filter((box) => box.checked).map((box) => box.dataset.risk),
+        risks: Array.from(els.ScanRisks.querySelectorAll("input[data-risk]")).filter((box) => box.checked).flatMap((box) => box.dataset.risk.split(" ")),
         rate: els.ScanRate.value,
         delay: els.ScanDelay.value,
         concurrency: els.ScanConcurrency.value,
@@ -838,6 +842,8 @@
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
         }), "Could not count the scan");
         if (!current()) return;
+        planEmpty = !preview.templates;
+        els.ScanStart.disabled = !canStartScan();
         if (preview.templates) showPlan(previewLine(preview));
         else if (preview.oast_unavailable) showPlan("These templates need an Interactsh server: Capture ▸ OAST.", true);
         else showPlan(els.ScanSelection.value === "on" ? "No template is turned on. Tick On in the list." : "No template that can be sent matches.", true);
@@ -849,6 +855,8 @@
       // The form changed, so the last refusal no longer applies.
       scanNotice("");
       ++planRequest;
+      planEmpty = false;
+      els.ScanStart.disabled = !canStartScan();
       showPlan("");
       if (planTimer !== null) unschedule(planTimer);
       planTimer = schedule(() => { planTimer = null; void plan(); }, 400);
@@ -859,7 +867,8 @@
       return scanJobs.some((job) => job.status === "running" && job.auto !== true);
     }
     function canStartScan() {
-      return scansLoaded && !scanBusy && !!status?.library && !runningManualScan();
+      return scansLoaded && !scanBusy && !!status?.library && !runningManualScan()
+        && !!els.ScanTargets.value.trim() && !planEmpty;
     }
     function validScanSummary(job) {
       return !!job && typeof job.id === "string" && job.id.trim().length > 0
@@ -872,6 +881,8 @@
       // The server pauses an auto job for a manual scan; only another
       // manual job prevents this explicit Start.
       const running = runningManualScan();
+      // Without a library there is one thing to do, and it is not here.
+      for (const part of [els.Scan, els.Auto]) part.classList.toggle("hidden", !!status && !status.library && !scanJobs.length);
       // The click is the consent; the plan above it says what it sends.
       els.ScanStart.disabled = !canStartScan();
       els.ScanStart.textContent = running ? "A scan is running" : "Start scan";
@@ -920,15 +931,14 @@
       let rows = (openJob?.recent || []).slice().reverse();
       if (matchedOnly) rows = rows.filter((entry) => entry.matched);
       const order = RESULT_ORDER[resultSort.key];
-      if (order) {
-        const sign = resultSort.direction === "desc" ? -1 : 1;
-        rows = rows.map((entry, index) => ({ entry, index })).sort((a, b) => {
-          const left = order(a.entry);
-          const right = order(b.entry);
-          return (left < right ? -1 : left > right ? 1 : a.index - b.index) * sign;
-        }).map(({ entry }) => entry);
-      }
-      return rows;
+      // Until a head is clicked: the matches, which among many 404s nobody finds.
+      if (!order) return [...rows.filter((entry) => entry.matched), ...rows.filter((entry) => !entry.matched)];
+      const sign = resultSort.direction === "desc" ? -1 : 1;
+      return rows.map((entry, index) => ({ entry, index })).sort((a, b) => {
+        const left = order(a.entry);
+        const right = order(b.entry);
+        return (left < right ? -1 : left > right ? 1 : a.index - b.index) * sign;
+      }).map(({ entry }) => entry);
     }
     function currentResult() {
       return (openJob?.recent || []).find((entry) => resultKey(entry) === openResult) || null;
@@ -958,12 +968,12 @@
         row.dataset.resultKey = key;
         row.title = `${entry.method} ${entry.url}`;
         row.append(
+          element("td", "templates-match-mark", entry.matched ? "✓" : ""),
           element("td", entry.error ? "templates-request-error" : "", entry.error ? "error" : String(entry.status ?? "—")),
           element("td", "", entry.method),
           element("td", "templates-request-url", shortUrl(entry.url, origin)),
           element("td", "", entry.template_id),
           element("td", "", `${count(entry.ms)} ms`),
-          element("td", "templates-match-mark", entry.matched ? "✓" : ""),
         );
         rows.push(row);
       }
@@ -1049,8 +1059,8 @@
       history.type = "button";
       history.dataset.recordId = entry.record_id;
       const raw = rawExchange(exchange.record);
-      els.Detail.append(history, element("h4", "", "Request"), element("pre", "templates-exchange", raw.request),
-        element("h4", "", "Response"), element("pre", "templates-exchange", raw.response));
+      els.Detail.append(history, element("h4", "templates-exchange-head", "Request"), element("pre", "templates-exchange", raw.request),
+        element("h4", "templates-exchange-head", "Response"), element("pre", "templates-exchange", raw.response));
     }
 
     function renderJobDetail() {
@@ -1111,6 +1121,7 @@
         scanNotice("");
         autoNotice("");
         showPlan("");
+        planEmpty = false;
         renderScan();
         renderDetail();
         renderAuto();
