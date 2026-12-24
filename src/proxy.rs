@@ -8388,6 +8388,15 @@ async fn execute_streaming_http_exchange(
     }
 }
 
+/// How many frames of a body are held for a client that has yet to take them.
+const BODY_FRAMES_AHEAD: usize = 8;
+
+/// A longer body is not looked for before its row is made.
+const SHORT_ANSWER_BYTES: u64 = 64 * 1024;
+
+/// How long the next frame of a short body may take. The head waits for it.
+const SHORT_ANSWER_WAIT: Duration = Duration::from_millis(1);
+
 /// Comes back once the response has its row. The row is made in the task that
 /// reads the body, which goes on when the client leaves meanwhile. `ahead` is
 /// what `read_ahead` took of the body.
@@ -8404,6 +8413,8 @@ async fn stream_upstream_response_body(
     // behind them hides their end, so the next frame is asked for too.
     let has_status = response.headers().contains_key("grpc-status");
     let lacks_its_status = lacks_its_status(&response);
+    let may_be_here = length.is_none_or(|length| length <= SHORT_ANSWER_BYTES)
+        && !is_event_stream(response.headers());
     let mut rest = reqwest::Body::from(response);
     let mut ended = ahead.is_none() && rest.is_end_stream();
     if has_status && ahead.is_none() && !ended {
@@ -8417,21 +8428,41 @@ async fn stream_upstream_response_body(
         context.store(Vec::new(), 0).await;
         return Body::empty();
     }
-    let (tx, mut rx) =
-        tokio::sync::mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(8);
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<
+        std::result::Result<Frame<Bytes>, std::io::Error>,
+    >(BODY_FRAMES_AHEAD);
     let pump_id = Uuid::new_v4();
     let session_id = context.session.id();
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     remember_streamed_response_pump(pump_id, session_id, shutdown_tx);
     let (listed, has_row) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        let mut upstream = futures_util::stream::iter(ahead).chain(BodyStream::new(rest));
+        let mut upstream = futures_util::stream::iter(ahead)
+            .chain(BodyStream::new(rest))
+            .fuse();
+        // A short answer is here with its head, and gets one row. One for the
+        // head and an update for the body wrote and read each of them twice.
+        let mut here = Vec::new();
+        let mut whole = false;
+        while may_be_here && here.len() < BODY_FRAMES_AHEAD {
+            match tokio::time::timeout(SHORT_ANSWER_WAIT, upstream.next()).await {
+                Ok(Some(frame)) => here.push(frame),
+                Ok(None) => {
+                    whole = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let mut upstream = futures_util::stream::iter(here).chain(upstream);
         let mut preview = Vec::new();
         let mut body_size = 0usize;
         let mut complete = false;
         let mut context = context;
-        context.insert_provisional_record().await;
-        drop(listed);
+        if !whole {
+            context.insert_provisional_record().await;
+            drop(listed);
+        }
         let mut notes = std::mem::take(&mut context.notes);
 
         loop {
@@ -13055,6 +13086,64 @@ mod tests {
         let record = session.store.get(rows[0].id).await.unwrap();
         assert!(record.observed_socket_peer.is_none());
         drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Every answer had a row for its head and an update for its body, and each was
+    // written to the journal, synced and encoded on its own.
+    #[tokio::test]
+    async fn an_answer_that_is_here_at_once_is_written_once() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-one-row");
+        let session = state.session().await;
+        let peer_capture = SocketPeerCapture::Disabled.freeze(&session).await;
+        let written = || {
+            let journal = session.storage_dir().join("transactions.journal");
+            let journal = std::fs::read_to_string(journal).unwrap();
+            let kind = |line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["type"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            };
+            journal.lines().map(kind).collect::<Vec<_>>()
+        };
+        let listed = || async {
+            let rows = session.store.snapshot(None).await;
+            let row = rows[0].clone();
+            let body = row.response.unwrap().body_preview;
+            let open = row
+                .notes
+                .iter()
+                .any(|it| it == crate::session::STREAMING_NOTE);
+            (rows.len(), body, open)
+        };
+        let answer = |response: reqwest::Response| {
+            let context =
+                synthetic_stream_context(state.clone(), session.clone(), &response, &peer_capture);
+            stream_upstream_response_body(response, Bytes::new(), context)
+        };
+
+        let body = answer(synthetic_peer_response(200, reqwest::Body::from("short"))).await;
+        assert_eq!(listed().await, (1, "short".to_string(), false));
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "short");
+        assert_eq!(written(), ["insert"]);
+
+        // One that takes its time has a row from its head on.
+        let (send, frames) = tokio::sync::mpsc::unbounded_channel::<std::io::Result<Bytes>>();
+        let frames = futures_util::stream::unfold(frames, |mut frames| async {
+            Some((frames.recv().await?, frames))
+        });
+        let slow = synthetic_peer_response(200, reqwest::Body::wrap_stream(frames));
+        send.send(Ok("first ".into())).unwrap();
+        let body = answer(slow).await;
+        assert_eq!(listed().await, (2, String::new(), true));
+        send.send(Ok("last".into())).unwrap();
+        drop(send);
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "first last");
+        drain_proxy_connections(Duration::from_secs(30)).await;
+        assert_eq!(listed().await, (2, "first last".to_string(), false));
+        assert_eq!(written(), ["insert", "insert", "update"]);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
