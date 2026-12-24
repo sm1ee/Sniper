@@ -6218,6 +6218,22 @@ button.target-path-item:focus-visible {
   flex: 1;
 }
 
+.oast-sent-in {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  max-height: 40%;
+  padding: 8px 10px;
+  overflow: auto;
+  border-bottom: 1px solid var(--line);
+}
+
+.oast-sent-in:empty {
+  display: none;
+}
+
 .stack-panel > .websocket-workbench {
   flex: 1 1 75%;
   min-height: 220px;

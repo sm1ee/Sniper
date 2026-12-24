@@ -1000,7 +1000,7 @@ for (const id of `
   scannerSettingsCancel scannerSettingsSave scannerEnabledToggle scannerBuiltinRules
   scannerCustomRules scannerAddCustomRule scannerQuickToggle findingsInScopeOnly oastPanel
   oastTableBody oastBadge oastGenerateButton oastClearButton oastMore oastPayloadBox oastPayloadText
-  oastCopyPayloadButton oastDetail oastDetailTitle oastDetailView oastDetailClose proxySettingsPanel upstreamPeerSection
+  oastCopyPayloadButton oastDetail oastDetailTitle oastSentIn oastDetailView oastDetailClose proxySettingsPanel upstreamPeerSection
   upstreamPeerEnabled upstreamPeerError upstreamPeerStatus upstreamPeerSave upstreamPeerCancel
   upstreamPeerRefresh historyRetentionSection historyRecoveredNotes historyRecoveredNotesSummary
   historyRecoveredNotesList historyRetentionEnabled historyRetentionPresetField
@@ -15364,6 +15364,7 @@ function showOastDetail(title, text, time = "") {
   if (!els.oastDetailView) return;
   els.oastDetailTitle.textContent = title;
   els.oastDetailTitle.title = time;
+  els.oastSentIn.replaceChildren();
   els.oastDetailView.textContent = text;
   els.oastDetail.hidden = !title;
 }
@@ -15418,9 +15419,62 @@ async function loadOastDetail(id) {
   }
   showOastDetail(`${cb.protocol.toUpperCase()} from ${cb.remote_addr} · ${formatTimestamp(cb.received_at)}`,
     cb.raw_data || "No data.", cb.received_at);
+  await showOastSentIn(cb, () => sessionId === currentSessionId()
+    && state.selectedOastId === id && state._oastDetailGeneration === generation);
+}
+
+// The requests that carried the payload which called back. Replay and the
+// Fuzzer record what they send in History too; a Replay tab still has its last
+// request when History has let go of it.
+async function showOastSentIn(cb, isCurrent) {
+  const id = cb.correlation_id;
+  // A server of one's own may count its calls, and a short number is anywhere.
+  if (!(id?.length >= 8)) return;
+  const params = new URLSearchParams({
+    session_id: currentSessionId(), value: id, sides: "url,headers,request-body", context: "0",
+    hide_connect: "true", max_matches: "1000", byte_budget: String(1024 ** 3),
+  });
+  const response = await fetch(`/api/transactions-search?${params}`);
+  if (!response.ok || !isCurrent()) return;
+  const { transactions } = await response.json();
+  if (!isCurrent()) return;
+  const sent = transactions.filter((hit) => hit.matches.some((match) => match.side !== "response-headers"))
+    .map((hit) => [`#${hit.sequence} ${hit.method} ${hit.path}`, hit.host + hit.path, () => jumpToTransaction(hit.id)]);
+  if (!sent.length) {
+    for (const tab of state.replayTabs) {
+      const { request, method, host, path } = tab.responseRecord || {};
+      if (!request || !JSON.stringify([host, path, request]).toLowerCase().includes(id.toLowerCase())) continue;
+      sent.push([`Replay ${method} ${path}`, host + path, () => openReplayTab(tab.id)]);
+    }
+  }
+  els.oastSentIn.replaceChildren(...sent.map(([name, title, open]) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "tcp-listener-link";
+    button.textContent = `Sent in ${name}`;
+    button.title = title;
+    button.addEventListener("click", open);
+    return button;
+  }));
 }
 
 async function generateOastPayload() {
+  const payload = await requestOastPayload();
+  if (!payload) return;
+  const field = els.oastPayloadText;
+  field.value = payload;
+  renderOastBar();
+  try {
+    await copyTextToClipboard(payload);
+    showToast("Copied OAST payload");
+  } catch (_error) {
+    field.focus();
+    field.select();
+    showToast("Payload ready");
+  }
+}
+
+async function requestOastPayload() {
   const serverUrl = (state.runtime.oast_server_url || "").trim();
   if (!state.runtime.oast_enabled) {
     showToast("Enable OAST in Settings before generating a payload", "error");
@@ -15437,20 +15491,7 @@ async function generateOastPayload() {
     return;
   }
   const data = await response.json();
-  if (sessionId !== currentSessionId()) {
-    return;
-  }
-  const field = els.oastPayloadText;
-  field.value = data.payload;
-  renderOastBar();
-  try {
-    await copyTextToClipboard(data.payload);
-    showToast("Copied OAST payload");
-  } catch (_error) {
-    field.focus();
-    field.select();
-    showToast("Payload ready");
-  }
+  return sessionId === currentSessionId() ? data.payload : undefined;
 }
 
 async function clearOastCallbacks() {
@@ -16856,6 +16897,7 @@ function offerMenuEdits(menu, target) {
     cut: editable && !!text, copy: !!text, paste: editable && !!navigator.clipboard?.readText,
     // A shorter text is everywhere, a longer one is no value.
     find: sought.length >= 4 && sought.length <= 200 && !/[\r\n]/.test(sought),
+    oast: editable && !!state.runtime?.oast_enabled,
   };
   menuEdit = { key, text };
   let any = false;
@@ -16865,13 +16907,33 @@ function offerMenuEdits(menu, target) {
     any ||= offered[button.dataset.editAction];
   }
   menu.querySelector?.(".context-menu-edits")?.classList.toggle("hidden", !any);
+  return any;
 }
+
+// The Fuzzer's request has no menu but this one, so what is left out of it
+// leaves the system's.
+function showFuzzerContextMenu(event) {
+  const menu = document.getElementById("fuzzerContextMenu");
+  if (!offerMenuEdits(menu, event.target)) return;
+  event.preventDefault();
+  menu.classList.remove("hidden");
+  menu.style.left = `${Math.max(8, Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8))}px`;
+}
+document.getElementById("fuzzerRequestCM")?.addEventListener("contextmenu", showFuzzerContextMenu);
+document.addEventListener("click", () => document.getElementById("fuzzerContextMenu")?.classList.add("hidden"));
 
 async function runMenuEdit(action) {
   const { key, text } = menuEdit || {};
   if (action === "find") return findInHistory(text.trim()).catch(handleWorkspaceActionError);
   const view = getCMView(key)?.view;
   if (!view) return;
+  if (action === "oast") {
+    const payload = await requestOastPayload().catch(handleOastActionError);
+    if (payload && getCMView(key)?.view === view) view.dispatch({ ...view.state.replaceSelection(payload), userEvent: "input.paste" });
+    view.focus();
+    return;
+  }
   try {
     if (action !== "paste") await copyTextToClipboard(text);
     if (action === "cut") view.dispatch({ ...view.state.replaceSelection(""), userEvent: "delete.cut" });
@@ -38023,6 +38085,7 @@ document.addEventListener("keydown", (event) => {
     if (paneCtx && !paneCtx.classList.contains("hidden")) {
       paneCtx.classList.add("hidden");
     }
+    document.getElementById?.("fuzzerContextMenu")?.classList.add("hidden");
     const replayCtx = document.getElementById?.("replayContextMenu");
     if (replayCtx && !replayCtx.classList.contains("hidden")) {
       closeReplayContextMenu();

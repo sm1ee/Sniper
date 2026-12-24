@@ -895,6 +895,7 @@
                   <strong id="oastDetailTitle"></strong>
                   <button class="frame-detail-close" id="oastDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close callback detail">&times;</button>
                 </header>
+                <div class="oast-sent-in" id="oastSentIn"></div>
                 <div class="editor-panel">
                   <pre class="simple-code-view" id="oastDetailView" tabindex="0"></pre>
                 </div>
@@ -2377,6 +2378,7 @@
           <button class="context-menu-item" data-edit-action="cut" data-shortcut="mod+x" type="button">Cut</button>
           <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
           <button class="context-menu-item" data-edit-action="paste" data-shortcut="mod+v" type="button">Paste</button>
+          <button class="context-menu-item" data-edit-action="oast" type="button">Insert OAST payload</button>
           <button class="context-menu-item" data-edit-action="find" type="button">Find</button>
         </div>
         <div class="context-menu-divider"></div>
@@ -2473,6 +2475,18 @@
 
     <div class="context-menu hidden" id="wsFrameContextMenu">
       <button class="context-menu-item" id="wsFrameToReplayBtn" data-shortcut="mod+r" type="button">Send to Replay</button>
+    </div>
+
+    <div class="context-menu hidden" id="fuzzerContextMenu">
+      <div class="context-menu-edits hidden">
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-edit-action="cut" data-shortcut="mod+x" type="button">Cut</button>
+          <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
+          <button class="context-menu-item" data-edit-action="paste" data-shortcut="mod+v" type="button">Paste</button>
+          <button class="context-menu-item" data-edit-action="oast" type="button">Insert OAST payload</button>
+          <button class="context-menu-item" data-edit-action="find" type="button">Find</button>
+        </div>
+      </div>
     </div>
 
     <div class="context-menu hidden" id="paneContextMenu">

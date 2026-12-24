@@ -597,6 +597,16 @@ sniper-cli access show --id <check-id>
 
 Here `--dry-run` asks Sniper for the counts, the hosts and the accounts that fit.
 
+### Finding the request that caused a callback
+
+While OAST is on (**Capture ▸ Settings ▸ OAST**), right-click the request in Replay
+or the Fuzzer and choose **Insert OAST payload**: a new one goes in at the caret, or
+in place of the selection. When a callback comes, select it in **Capture ▸ OAST**.
+Above its data stands the request that carried the payload, `Sent in #123 POST
+/api/import`; press it to open that request. A payload that was sent more than once
+has a line for each. BOAST gives a session one ID, so there every request with one
+of its payloads is listed.
+
 ## Where sessions live on disk
 
 A session holds its own captured traffic, scope, replay tabs and settings.
