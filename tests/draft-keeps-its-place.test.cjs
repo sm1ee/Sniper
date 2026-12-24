@@ -13,8 +13,7 @@ const names = ["parseFuzzerRequestTemplate", "parseEditableRawRequest", "splitRa
   "normalizeFuzzerTargetOverride", "fuzzerRequestAuthorityFromText", "fuzzerAuthorityFromSavedValue",
   "activeFuzzerTargetForRequest", "fuzzerTargetAuthorityFromRequestText", "fuzzerTargetAuthorityFromEditableRequest",
   "normalizeFuzzerTargetAuthority", "readFuzzerWorkspace", "snapshotFuzzerWorkspace", "cloneEditableRequest",
-  "markFuzzerDraftChanged", "clearFuzzerTarget", "updateFuzzerRequestText", "syncSequenceStepFromDom",
-  "fuzzerRunControls"];
+  "markFuzzerDraftChanged", "clearFuzzerTarget", "updateFuzzerRequestText", "syncSequenceStepFromDom"];
 const raw = (host, url = "/") => `GET ${url} HTTP/1.1\nHost: ${host}\n\n`;
 const request = (host) => ({ scheme: "https", host, method: "GET", path: "/", headers: [{ name: "Host", value: host }], body: "" });
 const elsewhere = { scheme: "https", host: "192.0.2.10", port: "443" };
@@ -141,17 +140,12 @@ test("a marked Host that an older CLI took as the target names the servers", () 
   const d = draft({ base_request: { ...request("h"), host: "§h§" }, source_transaction_id: null, request_text: raw("§h§"),
     target: { scheme: "https", host: "§h§", port: "443" }, target_request_authority: "https://§h§" });
   assert.equal(d.goes(), null);
-  assert.equal(d.c.fuzzerRunControls().error, undefined);
 });
 
-test("a target that cannot be read back stops the attack until it is let go", () => {
-  for (const saved of [{ target_request_authority: "not a url" }, { target_request_authority: "https://shop.example.com", request_text: raw("§other§.example.com") }]) {
-    const d = draft({ ...chosen, ...saved }, transport);
-    assert.equal(d.goes(), null);
-    assert.match(d.c.fuzzerRunControls().error, /target/);
-    d.c.clearFuzzerTarget();
-    assert.equal(d.c.fuzzerRunControls().error, undefined);
-  }
+test("a target is used when what it was saved beside cannot be read", () => {
+  const d = draft({ ...chosen, target_request_authority: "not a url" });
+  assert.equal(d.goes(), ELSEWHERE);
+  assert.equal(d.reload(), ELSEWHERE);
 });
 
 test("a Fuzzer draft that is written by hand goes to its Host", () => {
@@ -160,10 +154,27 @@ test("a Fuzzer draft that is written by hand goes to its Host", () => {
   assert.equal(d.type(raw("§other§.example.com")), null);
 });
 
-test("a saved target that does not fit the saved text is let go", () => {
-  const d = draft({ ...chosen, request_text: raw("other.example.com") });
-  assert.equal(d.goes(), null);
-  assert.equal(d.type(raw("shop.example.com")), null, "an edit does not bring it back");
+test("a draft that an older version saved after another Host was typed goes to its server", () => {
+  for (const host of ["other.example.com", "§other§.example.com"]) {
+    // A target of its own, and none beside a captured request.
+    for (const [saved, place] of [[chosen, ELSEWHERE], [{}, SHOP]]) {
+      const d = draft({ ...saved, request_text: raw(host) });
+      assert.equal(d.goes(), place, host);
+      assert.equal(d.reload(), place);
+      assert.equal(d.type(raw("third.example.com")), place);
+    }
+  }
+});
+
+test("a whole URL that an older version left beside a target is where the draft goes", () => {
+  const url = raw("other.example.com", "https://other.example.com/§1§");
+  for (const saved of [chosen, {}]) {
+    const d = draft({ ...saved, request_text: url });
+    assert.equal(d.goes(), null);
+    assert.equal(d.reload(), null);
+  }
+  const before = draft({ ...chosen, request_text: raw("shop.example.com", "https://shop.example.com/§1§") });
+  assert.equal(before.goes(), ELSEWHERE, "it was there when the target was chosen");
 });
 
 test("a whole URL that is typed is where a Fuzzer draft goes", () => {
@@ -171,6 +182,10 @@ test("a whole URL that is typed is where a Fuzzer draft goes", () => {
   assert.equal(d.type(raw("shop.example.com", "/§1§")), ELSEWHERE);
   assert.equal(d.type(raw("shop.example.com", "https://shop.example.com/§1§")), null);
   assert.equal(d.type(raw("other.example.com", "https://other.example.com/§1§")), null);
+  const row = draft();
+  assert.equal(row.type(raw("other.example.com", "https://other.example.com/§1§")), null);
+  assert.equal(row.type(raw("other.example.com", "/§1§")), null, "the server before the URL does not come back");
+  assert.equal(row.reload(), null);
 });
 
 test("another transport keeps the server, on its own port", () => {

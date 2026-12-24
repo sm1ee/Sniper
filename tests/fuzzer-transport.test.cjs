@@ -108,22 +108,14 @@ test('materialized default override port is preserved; a scheme-only override ke
   assert.equal(f.model().effectiveTarget, 'http://example.com:80');
 });
 
-test('changing a draft scheme does not reactivate an old inactive target override', () => {
-  const f = fixture();
-  f.state.fuzzerTarget = { scheme: 'https', host: '127.0.0.1', port: '9443' };
-  f.state.fuzzerTargetRequestText = 'http://example.com:8080';
-  assert.equal(f.c.activeFuzzerTargetForRequest(f.state.fuzzerRequestText), null);
-  f.c.setFuzzerTransport('http');
-  assert.equal(f.state.fuzzerTarget, null); assert.equal(f.state.fuzzerTargetRequestText, null);
-  assert.equal(f.model().effectiveTarget, 'http://example.com:8080');
-});
-
-test('an override for an old host is also retired rather than carried into a new transport choice', () => {
-  const f = fixture(); f.override();
-  f.state.fuzzerRequestText = f.state.fuzzerRequestText.replace('Host: example.com', 'Host: other.example.com');
-  f.c.setFuzzerTransport('http');
-  assert.equal(f.state.fuzzerTarget, null); assert.equal(f.state.fuzzerTargetRequestText, null);
-  assert.equal(f.model().effectiveTarget, 'http://other.example.com:8080');
+test('an override that was chosen beside another scheme or Host is used, and takes a new transport', () => {
+  for (const beside of ['http://example.com:8080', 'https://other.example.com:8080']) {
+    const f = fixture(); f.override();
+    f.state.fuzzerTargetRequestText = beside;
+    assert.equal(f.model().effectiveTarget, 'https://127.0.0.1:8443');
+    f.c.setFuzzerTransport('http');
+    assert.equal(f.model().effectiveTarget, 'http://127.0.0.1:8443');
+  }
 });
 
 test('an override stays, and is shown with its ×, when another Host is typed', () => {
@@ -150,10 +142,9 @@ test('marking the Host value keeps the connection target chosen in Replay', () =
   assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(marked)), chosen);
   // What a run saves beside the target is the host itself, marks or not.
   assert.equal(f.c.fuzzerTargetAuthorityFromRequestText(marked), f.c.fuzzerTargetAuthorityFromRequestText(f.state.fuzzerRequestText));
-  // Another Host that is typed is asked of the same server. One that comes with
-  // a loaded draft is still another host.
+  // Another Host is asked of the same server.
   const other = marked.replace('example.com', 'other.example.com');
-  assert.equal(f.c.activeFuzzerTargetForRequest(other), null);
+  assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(other)), chosen);
   f.c.updateFuzzerRequestText(other, { userEdit: true });
   assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(other)), chosen);
 });

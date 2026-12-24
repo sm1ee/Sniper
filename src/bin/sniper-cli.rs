@@ -18774,37 +18774,39 @@ fn target_authority(target: &NormalizedTarget) -> String {
     format_request_authority(&target.host, port)
 }
 
+/// The server a draft goes to when its `Host` does not name it. Another `Host`,
+/// with marks or without, does not let go of it.
 fn fuzzer_active_target_for_request(
     fuzzer: &FuzzerWorkspaceState,
     request: &EditableRequest,
 ) -> Result<Option<RequestTargetOverride>> {
     // An older draft can have a marked `Host` as its target: that is none.
-    let target = fuzzer.target.as_ref();
-    let Some(target) = target.filter(|target| !target.host.contains('§')) else {
-        return Ok(None);
+    let target = fuzzer.target.clone();
+    let (target, beside) = match target.filter(|target| !target.host.contains('§')) {
+        Some(target) => (target, fuzzer.target_request_authority.clone()),
+        None => {
+            let Some(went) = fuzzer_draft_server(fuzzer) else {
+                return Ok(None);
+            };
+            let beside = fuzzer_target_request_authority_for_request(&went);
+            let NormalizedTarget { scheme, host, port } =
+                normalize_target_inputs(None, None, None, Some(&went))?;
+            (RequestTargetOverride { scheme, host, port }, Some(beside))
+        }
     };
-    // Marks in `Host` try names on one server: they do not let go of it.
     let marked = request.host.contains('§');
     let request = &EditableRequest {
         host: request.host.replace('§', ""),
         ..request.clone()
     };
-    if let Some(saved) = fuzzer.target_request_authority.as_deref() {
-        // Both are read as URLs, which have their own way to write some names.
-        // An older draft was saved with the marks.
-        let saved = parse_saved_fuzzer_target_authority(&saved.replace('§', ""));
-        let own = fuzzer_target_request_authority_for_request(request);
-        match parse_saved_fuzzer_target_authority(&own) {
-            // A position alone names no other server.
-            None if marked => {}
-            own if own.is_some() && own == saved => {}
-            _ if saved.is_some() && !marked => return Ok(None),
-            // The payloads would name the servers.
-            _ => bail!(
-                "the target of this draft cannot be read back, so nothing was sent: \
-                 set the template again with --host"
-            ),
-        }
+    // A whole URL that is typed is where a draft goes. An older window left the
+    // target beside it. Both are read as URLs, which have their own way to write
+    // some names.
+    let beside = beside.and_then(|saved| parse_saved_fuzzer_target_authority(&saved));
+    let own = fuzzer_target_request_authority_for_request(request);
+    let moved = beside.is_some() && beside != parse_saved_fuzzer_target_authority(&own);
+    if moved && !marked && is_at_its_whole_url(request) {
+        return Ok(None);
     }
     let target_normalized = normalize_target_inputs(
         Some(target.scheme.clone()),
@@ -18816,7 +18818,7 @@ fn fuzzer_active_target_for_request(
     if !marked && own.is_ok_and(|own| normalized_targets_equivalent(&target_normalized, &own)) {
         return Ok(None);
     }
-    Ok(Some(target.clone()))
+    Ok(Some(target))
 }
 
 fn fuzzer_target_request_authority_for_request(request: &EditableRequest) -> String {
@@ -18910,9 +18912,11 @@ fn fuzzer_draft_server(fuzzer: &FuzzerWorkspaceState) -> Option<EditableRequest>
     if let Some(it) = target.filter(|target| !target.host.contains('§')) {
         return target_as_request(&it.scheme, &it.host, &it.port);
     }
-    fuzzer
+    let captured = fuzzer
         .source_transaction_id
-        .and(fuzzer.base_request.clone())
+        .and(fuzzer.base_request.clone());
+    // An authority without a target says that the target was let go.
+    captured.filter(|it| fuzzer.target_request_authority.is_none() && !it.host.contains('§'))
 }
 
 /// The target of a Fuzzer draft: what the options name, or where the captured
@@ -23040,8 +23044,9 @@ mod tests {
             .contains("Transfer-Encoding: chunked"));
     }
 
+    /// A draft of an older window can have a target beside another `Host`.
     #[test]
-    fn fuzzer_target_is_cleared_when_saved_authority_is_stale() {
+    fn fuzzer_target_survives_another_host() {
         let request = EditableRequest {
             scheme: "https".to_string(),
             host: "current.example".to_string(),
@@ -23062,9 +23067,55 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(fuzzer_active_target_for_request(&fuzzer, &request)
-            .unwrap()
-            .is_none());
+        let goes = |request: &EditableRequest| {
+            let target = fuzzer_active_target_for_request(&fuzzer, request).unwrap();
+            target.map(|it| it.host)
+        };
+        assert_eq!(goes(&request).as_deref(), Some("override.example"));
+        // A whole URL that was typed is where it goes.
+        let typed = EditableRequest {
+            path: "https://current.example/a".to_string(),
+            ..request
+        };
+        assert_eq!(goes(&typed), None);
+        // One that was there when the target was chosen is not.
+        let before = EditableRequest {
+            host: "old.example".to_string(),
+            path: "https://old.example/a".to_string(),
+            ..typed
+        };
+        assert_eq!(goes(&before).as_deref(), Some("override.example"));
+    }
+
+    /// As a window before 0.5 saved one, and `capture http fuzzer` still does.
+    #[test]
+    fn a_draft_of_a_captured_request_goes_where_that_went_under_another_host() {
+        let request = |host: &str, path: &str| {
+            let text = format!("GET {path} HTTP/1.1\nHost: {host}\n\n");
+            parse_editable_raw_request(&text, None).unwrap()
+        };
+        let mut draft = FuzzerWorkspaceState {
+            base_request: Some(request("shop.example.com:8443", "/")),
+            source_transaction_id: Some(Uuid::new_v4()),
+            ..Default::default()
+        };
+        let goes = |draft: &FuzzerWorkspaceState, host: &str, path: &str| {
+            let target = fuzzer_active_target_for_request(draft, &request(host, path)).unwrap();
+            target.map(|it| format!("{}://{}:{}", it.scheme, it.host, it.port))
+        };
+        let shop = Some("https://shop.example.com:8443".to_string());
+        assert_eq!(goes(&draft, "shop.example.com:8443", "/"), None);
+        assert_eq!(goes(&draft, "other.example.com", "/"), shop);
+        assert_eq!(goes(&draft, "§other§.example.com", "/"), shop);
+        let url = "https://other.example.com/a";
+        assert_eq!(goes(&draft, "other.example.com", url), None);
+        // The x beside the target says so with the authority alone.
+        draft.target_request_authority = Some("https://shop.example.com:8443".to_string());
+        assert_eq!(goes(&draft, "other.example.com", "/"), None);
+        // One of no captured request has its `Host` alone.
+        draft.target_request_authority = None;
+        draft.source_transaction_id = None;
+        assert_eq!(goes(&draft, "other.example.com", "/"), None);
     }
 
     #[test]
@@ -23139,9 +23190,9 @@ mod tests {
         assert!(fuzzer_active_target_for_request(&own, &plain)
             .unwrap()
             .is_none());
-        // The payloads of another marked one would name the servers.
         let other = request("§other§.example.com");
-        assert!(fuzzer_active_target_for_request(&fuzzer, &other).is_err());
+        let target = fuzzer_active_target_for_request(&fuzzer, &other).unwrap();
+        assert_eq!(target.unwrap().host, "192.0.2.10");
     }
 
     /// As `fuzzer set-template` saves it, and as `fuzzer run` reads it.
@@ -23263,7 +23314,7 @@ mod tests {
     }
 
     #[test]
-    fn fuzzer_target_is_refused_when_saved_authority_is_invalid() {
+    fn fuzzer_target_survives_a_saved_authority_that_cannot_be_read() {
         let request = EditableRequest {
             scheme: "https".to_string(),
             host: "current.example".to_string(),
@@ -23284,7 +23335,8 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(fuzzer_active_target_for_request(&fuzzer, &request).is_err());
+        let target = fuzzer_active_target_for_request(&fuzzer, &request).unwrap();
+        assert_eq!(target.unwrap().host, "override.example");
     }
 
     #[test]

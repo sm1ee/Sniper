@@ -573,6 +573,31 @@ async fn a_changed_host_is_asked_of_the_same_server() {
     run().await;
     assert_eq!(arrived(), [&own, "fourth.example.com"]);
 
+    // A draft as an older window saved it, with another Host typed since: with a
+    // target of its own, and as one of a captured request.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let workspace = format!("{}/api/workspace-state", fixture.api);
+    let went = json!({ "scheme": "http", "host": "127.0.0.1", "port": port });
+    for (target, beside) in [(went, json!("http://shop.example.com")), Default::default()] {
+        set(&own, &given).await;
+        let answer = http.get(&workspace).send().await.unwrap();
+        let mut saved: Value = answer.json().await.unwrap();
+        let fuzzer = &mut saved["fuzzer"];
+        if beside.is_null() {
+            fuzzer["source_transaction_id"] = json!(id);
+        } else {
+            fuzzer["base_request"]["host"] = json!("shop.example.com");
+        }
+        fuzzer["target"] = target;
+        fuzzer["target_request_authority"] = beside;
+        fuzzer["request_text"] = json!("GET /§a§ HTTP/1.1\nHost: older.example.com\n\n");
+        saved["client_id"] = json!("synthetic-ui");
+        let answer = http.post(&workspace).json(&saved).send().await.unwrap();
+        assert!(answer.status().is_success(), "{answer:?}");
+        run().await;
+        assert_eq!(arrived(), ["older.example.com"]);
+    }
+
     // One written by hand goes where its Host says, with a scheme or without.
     set("a.example.com", &["--host", "a.example.com"]).await;
     let whole = fixture.dir.join("whole.txt");

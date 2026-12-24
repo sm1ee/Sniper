@@ -4256,22 +4256,21 @@ function readFuzzerWorkspace(fuzzerWS) {
   }
   // Without a target, it says that the target was let go.
   let targetRequestText = normalizeFuzzerTargetAuthority(savedTargetAuthority);
-  if (target && !targetRequestText && !String(savedTargetAuthority || "").trim()) {
+  if (target && !targetRequestText) {
     targetRequestText = fuzzerTargetAuthorityFromRequestText(fuzzerWS.request_text || "", baseRequest)
       || fuzzerTargetAuthorityFromEditableRequest(baseRequest);
   }
-  const named = (target || fuzzerWS.source_transaction_id)
-    && fuzzerRequestAuthorityFromText(fuzzerWS.request_text || "", baseRequest);
-  if (target && targetRequestText && named?.host && !fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(targetRequestText), named)) {
-    // Saved beside another Host: an edit must not bring it back. Where the
-    // payloads would name the servers, fuzzerRunControls asks first.
-    if (!named.marked) target = null;
-    targetRequestText = null;
-  } else if (!target && !targetRequestText && fuzzerWS.source_transaction_id && !named?.marked && fuzzerAuthoritiesMatch(baseRequest, named)) {
-    // The CLI and the agent save a captured request without the server that its
-    // Host names.
+  if (!target && !targetRequestText && fuzzerWS.source_transaction_id && baseRequest && !baseRequest.host.includes("§")) {
+    // The CLI, the agent and older windows save a captured request without the
+    // server that its Host named.
     target = normalizeFuzzerTargetOverride(authorityToTargetState(baseRequest.host, baseRequest.scheme));
     targetRequestText = fuzzerTargetAuthorityFromEditableRequest(baseRequest);
+  }
+  // A whole URL that is typed is where a draft goes. An older window left the
+  // target beside it.
+  const typed = target && targetRequestText && requestUrlTarget(baseRequest, fuzzerWS.request_text);
+  if (typed && !fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(targetRequestText), fuzzerRequestAuthorityFromText(fuzzerWS.request_text, baseRequest))) {
+    target = null;
   }
   const legacyAttackRecord = normalizeFuzzerAttackRecord(fuzzerWS.attack_record);
   return {
@@ -23778,9 +23777,6 @@ function fuzzerRunControls() {
   if (delayText && (!range || min > max || max > 60000)) {
     return { error: "Delay is milliseconds up to 60000: 500, or a range such as 200-800." };
   }
-  if (state.fuzzerTarget && !state.fuzzerTargetRequestText) {
-    return { error: "The target of this draft cannot be read back. Send the request to Fuzzer again, or connect to the host instead." };
-  }
   const text = String(state.fuzzerStopMatchText || "").trim();
   return {
     delay: max ? { min_ms: min, max_ms: max } : null,
@@ -23814,7 +23810,7 @@ function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = un
   const transport = fuzzerTransportState(raw, template);
   select.value = transport.scheme;
   select.disabled = transport.disabled;
-  fuzzerSetupNode("fuzzerClearTargetButton")?.classList.toggle("hidden", !transport.target && !(state.fuzzerTarget && !state.fuzzerTargetRequestText));
+  fuzzerSetupNode("fuzzerClearTargetButton")?.classList.toggle("hidden", !transport.target);
   const help = fuzzerSetupNode("fuzzerTransportHelp");
   if (help) {
     const message = workspaceLoaded && !raw.trim() ? "" : transport.help;
@@ -23846,13 +23842,12 @@ function setFuzzerTransport(scheme) {
   } else {
     const raw = fuzzerRequestTextForAction();
     const current = fuzzerRequestAuthorityFromText(raw);
-    const letGo = !state.fuzzerTarget && state.fuzzerTargetRequestText;
-    const same = state.fuzzerTarget && fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(state.fuzzerTargetRequestText), current);
+    const bound = state.fuzzerTarget || state.fuzzerTargetRequestText;
     keepFuzzerBase({ ...(state.fuzzerBaseRequest || createDefaultEditableRequest()), scheme });
-    // A previously inactive override must not revive when the scheme matches again.
-    state.fuzzerTarget = same ? normalizeFuzzerTargetOverride(authorityToTargetState(current.host, scheme)) : null;
+    // It is the server that the Host names.
+    if (state.fuzzerTarget) state.fuzzerTarget = normalizeFuzzerTargetOverride(authorityToTargetState(current.host, scheme));
     state.fuzzerTargetRequestText = null;
-    if (same || letGo) bindFuzzerTarget(raw);
+    if (bound) bindFuzzerTarget(raw);
   }
   // Like typing in the request, this changes the next draft, not the active run.
   // The draft version fences a pending Start and preserves edits on completion.
@@ -24706,8 +24701,8 @@ function resetFuzzer() {
 function followFuzzerRequestEdit(text) {
   const named = (request) => /^host[ \t]*:(.*)$/im.exec(splitRawHttpMessage(request || "").head)?.[1];
   if (urlTargetOfEdit(state.fuzzerBaseRequest, text, state.fuzzerRequestText)) {
+    // What it was chosen beside stays, as in clearFuzzerTarget.
     state.fuzzerTarget = null;
-    state.fuzzerTargetRequestText = null;
   } else if (state.fuzzerTarget && named(text) !== named(state.fuzzerRequestText)) {
     bindFuzzerTarget(text);
   }
@@ -24817,13 +24812,12 @@ function fuzzerAuthoritiesMatch(left, right) {
     && httpRequestAuthoritiesEquivalent(host(left), host(right), right.scheme);
 }
 
-// The server a draft was opened with is kept, and is no target of its own while
-// the Host says the same.
+// The server a draft was opened with is kept under any Host, and is no target
+// of its own while the Host says the same.
 function activeFuzzerTargetForRequest(requestText) {
   if (!state.fuzzerTarget) return null;
-  if (!state.fuzzerTargetRequestText) return null;
   const current = fuzzerRequestAuthorityFromText(requestText);
-  if (!current || (current.host && !fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(state.fuzzerTargetRequestText), current))) return null;
+  if (!current) return null;
   const target = normalizeFuzzerTargetOverride(state.fuzzerTarget);
   return !current.marked && targetStatesEquivalent(target, authorityToTargetState(current.host, current.scheme)) ? null : target;
 }

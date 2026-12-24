@@ -3395,6 +3395,30 @@ async fn a_card_names_the_place_and_the_host_it_is_asked_for_there() {
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
 }
 
+/// Another `Host` in a tab is asked of the tab's server, and so it is by the
+/// draft that the agent leaves in the Fuzzer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_fuzzes_the_server_of_a_tab_under_another_host() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1").await;
+    let (tools, _messages) = fixture.agent();
+    let open = json!({ "from": 1, "headers": { "Host": "other.example.com" } });
+    tools.call("replay_open", open).await.unwrap();
+    let run = json!({ "tab": 1, "positions": ["/orders/§1§"], "payloads": ["2"] });
+    let (_, told) = fixture.asked(&tools, "fuzzer_run", run, Answer::Send).await;
+    let told = told.unwrap();
+    assert!(told.contains("completed, 1 of 1"), "{told}");
+    let seen: Vec<_> = fixture.seen.lock().unwrap().clone();
+    assert_eq!(seen.last().unwrap().0, "/orders/2");
+
+    let draft = fixture.get("/api/workspace-state").await["fuzzer"].clone();
+    let text = draft["request_text"].as_str().unwrap();
+    assert!(text.contains("Host: other.example.com"), "{text}");
+    let target = &draft["target"];
+    let place = format!("{}:{}", target["host"], target["port"]).replace('"', "");
+    assert_eq!(place, fixture.shop);
+}
+
 /// An edit that leaves `Host` alone goes where the held request went, which
 /// `Host` does not say: the card does, and Scope looks at it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
