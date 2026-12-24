@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1321,6 +1322,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     };
 
     let mut findings = Vec::new();
+    let json = OnceCell::new();
 
     if config.is_rule_enabled("jwt") {
         check_jwt(record, &mut findings);
@@ -1348,7 +1350,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         check_cross_domain_policy(record, &mut findings);
     }
     if config.is_rule_enabled("info") {
-        check_info_disclosure(record, &mut findings);
+        check_info_disclosure(record, &json, &mut findings);
         check_source_code_disclosure(record, &mut findings);
         check_exposed_data_files(record, &mut findings);
         check_exposures(record, &mut findings);
@@ -1357,7 +1359,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     }
     if config.is_rule_enabled("auth") {
         check_auth_issues(record, &mut findings);
-        served::check_who_gets_it(record, &mut findings);
+        served::check_who_gets_it(record, &json, &mut findings);
         findings.extend(sign_in_flow::finding(record));
     }
 
@@ -1375,6 +1377,25 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
     }
 
     findings
+}
+
+/// The body of an answer as JSON, once a rule asked for it. Reading it is most of
+/// what a scan of an API's answer costs, so no rule reads it again.
+type AnswerAsJson = OnceCell<Option<serde_json::Value>>;
+
+fn answer_as_json<'a>(json: &'a AnswerAsJson, body: &str) -> Option<&'a serde_json::Value> {
+    json.get_or_init(|| {
+        #[cfg(test)]
+        ANSWERS_READ.with(|read| read.set(read.get() + 1));
+        serde_json::from_str(body.trim_start()).ok()
+    })
+    .as_ref()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many answers were read as JSON.
+    static ANSWERS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A custom rule's pattern, compiled the first time a record meets it. Rules
@@ -5607,7 +5628,11 @@ fn is_directory_listing(body: &str) -> bool {
         || WHOLE.is_match(body)
 }
 
-fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+fn check_info_disclosure(
+    record: &TransactionRecord,
+    json: &AnswerAsJson,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let response = match &record.response {
         Some(r) => r,
         None => return,
@@ -5694,15 +5719,11 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     let maybe_openapi = looks_json
         && (has_unicode_escape || body.contains("\"openapi\"") || body.contains("\"swagger\""));
     let parsed_json = (maybe_graphql || maybe_email || maybe_git || maybe_openapi)
-        .then(|| serde_json::from_str::<serde_json::Value>(body).ok())
+        .then(|| answer_as_json(json, body))
         .flatten();
 
     // GraphQL Introspection enabled
-    if maybe_graphql
-        && parsed_json
-            .as_ref()
-            .is_some_and(graphql_introspection_value_detected)
-    {
+    if maybe_graphql && parsed_json.is_some_and(graphql_introspection_value_detected) {
         findings.push(make_finding(
             record,
             Severity::Medium,
@@ -5733,10 +5754,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     }
 
     if maybe_email {
-        let people = parsed_json
-            .as_ref()
-            .map(addresses_of_people)
-            .unwrap_or_default();
+        let people = parsed_json.map(addresses_of_people).unwrap_or_default();
         // One is most often the reader's own.
         if let [first, _, ..] = people.as_slice() {
             findings.push(make_finding(
@@ -5754,11 +5772,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     }
 
     // Version control metadata exposure
-    if maybe_git
-        && parsed_json
-            .as_ref()
-            .is_some_and(git_commit_metadata_value_detected)
-    {
+    if maybe_git && parsed_json.is_some_and(git_commit_metadata_value_detected) {
         findings.push(make_finding(
             record,
             Severity::Low,
@@ -5766,7 +5780,6 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
             "Git commit metadata exposed",
             "Response contains git commit metadata (sha, author). This may reveal internal development details.",
             parsed_json
-                .as_ref()
                 .and_then(|json| {
                     let sha = json.get("sha").or_else(|| json.pointer("/0/sha"))?;
                     sha.as_str()
@@ -5776,7 +5789,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     }
 
     // Swagger/OpenAPI exposure
-    let described = match parsed_json.as_ref().filter(|_| maybe_openapi) {
+    let described = match parsed_json.filter(|_| maybe_openapi) {
         Some(json) => api_described(json),
         None => api_described_in_yaml(body),
     };

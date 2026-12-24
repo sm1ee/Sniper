@@ -9,9 +9,9 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::{
-    is_binary_body, is_html_page_response, json_key_has_email_context, make_finding,
-    next_char_boundary, request_has_auth_cookie, response_sets_auth_cookie,
-    should_ignore_structured_email, truncate_evidence, ScannerFinding, Severity,
+    answer_as_json, is_binary_body, is_html_page_response, json_key_has_email_context,
+    make_finding, next_char_boundary, request_has_auth_cookie, response_sets_auth_cookie,
+    should_ignore_structured_email, truncate_evidence, AnswerAsJson, ScannerFinding, Severity,
 };
 use crate::{
     model::{MessageRecord, TransactionRecord},
@@ -392,6 +392,15 @@ fn from_a_shared_cache(response: &MessageRecord) -> Option<String> {
     ))
 }
 
+/// Whether an answer can have what `personal` looks for: most have no address
+/// and none of its names, and then need not be read. An escape can hide either.
+fn may_be_personal(body: &str) -> bool {
+    static SIGNS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)@|\\u|mobile|phone|birth|d[^a-z0-9]?o[^a-z0-9]?b").expect("valid")
+    });
+    SIGNS.is_match(body)
+}
+
 /// What an answer in JSON says of a person, beyond a name.
 fn personal(json: &Value) -> Option<&'static str> {
     let mut rest = vec![(None, json)];
@@ -445,7 +454,11 @@ fn number_in(path: &str) -> Option<&str> {
 
 /// An answer about one person, where another could get it: a cache kept it, or
 /// its address has a number that can be counted up.
-pub(super) fn check_who_gets_it(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+pub(super) fn check_who_gets_it(
+    record: &TransactionRecord,
+    json: &AnswerAsJson,
+    findings: &mut Vec<ScannerFinding>,
+) {
     let Some(response) = &record.response else {
         return;
     };
@@ -463,10 +476,11 @@ pub(super) fn check_who_gets_it(record: &TransactionRecord, findings: &mut Vec<S
         || body.len() > MAX_JSON_BYTES
         || !body.starts_with(['{', '['])
         || is_binary_body(response)
+        || !may_be_personal(body)
     {
         None
     } else {
-        serde_json::from_str(body).ok().as_ref().and_then(personal)
+        answer_as_json(json, body).and_then(personal)
     };
     if let Some((evidence, has)) = cached.zip(if sets_session {
         Some("the cookie of a session")
@@ -974,6 +988,35 @@ mod tests {
                 },
                 expected,
             );
+        }
+    }
+
+    // Each such answer was read as JSON once for this rule alone, which took a
+    // third of what its capture cost.
+    #[test]
+    fn an_answer_is_read_as_json_once_and_only_if_it_may_be_personal() {
+        for (body, read, found) in [
+            (r#"{"items":[{"id":1,"name":"a"}]}"#, 0, false),
+            (r#"{"user":{"email":"alice@corp.test"}}"#, 1, true),
+            (r#"{"user":{"e\u006dail":"alice\u0040corp.test"}}"#, 1, true),
+            (r#"{"Mobile_No":"010-0000-0000"}"#, 1, true),
+            (r#"{"cellPhone":"010-0000-0000"}"#, 1, true),
+            (r#"{"DATE-OF-BIRTH":"1990-01-01"}"#, 1, true),
+            (r#"{"d.o.b":"1990-01-01"}"#, 1, true),
+        ] {
+            let before = crate::scanner::ANSWERS_READ.get();
+            check(
+                Asked {
+                    path: "/api/users/42",
+                    request: &[("cookie", "session=Ab19Cd28Ef37Gh46")],
+                    response: &[("content-type", "application/json")],
+                    body: body.as_bytes(),
+                    ..ASKED
+                },
+                found.then_some((COUNTED, Severity::Info)),
+            );
+            let now = crate::scanner::ANSWERS_READ.get();
+            assert_eq!(now - before, read, "{body}");
         }
     }
 }
