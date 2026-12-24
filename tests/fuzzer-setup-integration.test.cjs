@@ -122,16 +122,23 @@ test('workspace text budget includes delimiters and a rejected load leaves the d
   assert.equal(f.state.fuzzerPayloadsText, 'x');
   assert.throws(() => f.c.fuzzerPayloadTextWithinLimits('\n'.repeat(5001)), /5000/);
 });
-test('UTF-8 file preserves BOM, bare CR GUI delimiters, empty entries and literal whitespace', async () => {
-  const f = fixture(), text = '\ufeffa\r\n \r\r$&\n';
+test('UTF-8 file loses the BOM it begins with, and keeps bare CR GUI delimiters, empty entries and literal whitespace', async () => {
+  const f = fixture(), text = '\ufeff\ufeffa\r\n \r\r$&\n\ufeffb\n';
   await f.c.importFuzzerPayloadFile({ size: Buffer.byteLength(text), arrayBuffer: async () => new TextEncoder().encode(text) }, 'replace');
-  assert.deepEqual(Array.from(f.c.splitFuzzerPayloadLines(f.state.fuzzerPayloadsText)), ['\ufeffa', ' ', '', '$&']);
+  assert.deepEqual(Array.from(f.c.splitFuzzerPayloadLines(f.state.fuzzerPayloadsText)), ['\ufeffa', ' ', '', '$&', '\ufeffb']);
+  // One that a person typed is theirs.
+  f.c.updateFuzzerPayloadsText('\ufeffc');
+  assert.equal(f.state.fuzzerPayloadsText, '\ufeffc');
 });
 test('invalid UTF-8 and oversized files are rejected without altering the draft', async () => {
   const f = fixture(); let read = false;
   await assert.rejects(f.c.importFuzzerPayloadFile({ size: 4194305, arrayBuffer: async () => { read = true; } }), /4 MiB/);
   assert.equal(read, false);
-  await assert.rejects(f.c.importFuzzerPayloadFile({ size: 2, arrayBuffer: async () => new Uint8Array([255, 255]) }), /UTF-8/);
+  for (const [text, line] of [['\xff\xff', 1], ['caf\xe9\nplain\n', 1], ['a\r\nb\rc\n\ncaf\xe9', 5], ['\xef\xbb\xbfa\n\xc3', 2]]) {
+    const bytes = new Uint8Array(Buffer.from(text, 'latin1'));
+    await assert.rejects(f.c.importFuzzerPayloadFile({ size: bytes.length, arrayBuffer: async () => bytes.buffer }),
+      new RegExp(`UTF-8.*Line ${line} is not`));
+  }
   assert.equal(f.state.fuzzerPayloadsText, 'x');
 });
 for (const boundary of ['draft', 'session', 'run-token', 'new-import']) for (const outcome of ['success', 'error']) {

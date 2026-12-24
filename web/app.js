@@ -24180,12 +24180,18 @@ async function importFuzzerPayloadFile(file, mode = "append") {
     if (!ownsImport()) return false;
     if (bytes.byteLength > 4 * 1024 * 1024) throw new Error("Payload files cannot exceed 4 MiB.");
     // Fatal UTF-8 decoding rejects binary/invalid input rather than silently
-    // changing bytes. A BOM is preserved as a literal payload character.
+    // changing bytes. It takes off a BOM that the file begins with: Windows
+    // programs write one, and nobody sees it in the list.
     let text;
     try {
-      text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+      text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     } catch (_error) {
-      throw new Error("Use a valid UTF-8 text file; invalid bytes were not imported.");
+      // What is written back differs from the first byte that could not be read.
+      const back = new TextEncoder().encode(new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes));
+      const read = new Uint8Array(bytes);
+      const good = read.subarray(0, back.findIndex((byte, at) => byte !== read[at]));
+      const line = new TextDecoder().decode(good).split(/\r\n|\r|\n/).length;
+      throw new Error(`Use a valid UTF-8 text file. Line ${line} is not, so nothing was imported.`);
     }
     const payloads = fuzzerPayloadTextWithinLimits(text);
     if (!payloads.length) throw new Error("The selected file contains no payloads.");

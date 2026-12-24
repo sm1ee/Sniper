@@ -18967,13 +18967,20 @@ fn read_payloads_input(payloads: Vec<String>, files: Vec<PathBuf>, stdin: bool) 
         return Ok(payload_text(&payloads));
     }
 
+    // Windows programs begin a text file with a mark that is no part of it, and
+    // that nobody sees in the list.
+    let read = |file, stdin| {
+        let text = read_text_input(file, stdin)?;
+        Ok(text
+            .strip_prefix('\u{feff}')
+            .map(str::to_owned)
+            .unwrap_or(text))
+    };
     if stdin {
-        return read_text_input(None, stdin);
+        return read(None, stdin);
     }
     if !files.is_empty() {
-        let read = files
-            .into_iter()
-            .map(|file| read_text_input(Some(file), false));
+        let read = files.into_iter().map(|file| read(Some(file), false));
         return Ok(join_payload_lists(&read.collect::<Result<Vec<_>>>()?));
     }
 
@@ -19017,8 +19024,14 @@ fn read_scope_patterns(
 }
 
 fn read_text_input(file: Option<PathBuf>, stdin: bool) -> Result<String> {
+    let name = file.as_ref().map(|file| file.display().to_string());
     let bytes = read_bytes_input(file, stdin)?;
-    String::from_utf8(bytes).context("input is not valid UTF-8")
+    String::from_utf8(bytes).map_err(|error| {
+        let read = &error.as_bytes()[..error.utf8_error().valid_up_to()];
+        let line = read.iter().filter(|byte| **byte == b'\n').count() + 1;
+        let name = name.as_deref().unwrap_or("input");
+        anyhow!("{name} is not valid UTF-8 at line {line}")
+    })
 }
 
 fn read_secret_stdin(label: &str) -> Result<String> {
@@ -28175,6 +28188,41 @@ mod tests {
             split_payload_lines(&text),
             vec!["value".to_string(), "".to_string()]
         );
+    }
+
+    #[test]
+    fn a_payload_file_loses_the_byte_order_mark_it_begins_with() {
+        let dir = std::env::temp_dir().join(format!("sniper-cli-payloads-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let mark = "\u{feff}";
+        let one = file("one", format!("{mark}a\n{mark}b\n").as_bytes());
+        let two = file("two", format!("{mark}{mark}c\n").as_bytes());
+        let read = |files| read_payloads_input(Vec::new(), files, false);
+        let text = read(vec![one.clone(), two]).unwrap();
+        let lists: Vec<_> = sniper::fuzzer::payload_lists(&text)
+            .map(split_payload_lines)
+            .collect();
+        assert_eq!(
+            lists,
+            [
+                vec!["a".to_string(), format!("{mark}b")],
+                vec![format!("{mark}c")]
+            ]
+        );
+        // One that was typed stays.
+        let typed = read_payloads_input(vec![format!("{mark}a")], Vec::new(), false);
+        assert_eq!(typed.unwrap(), format!("{mark}a"));
+
+        let latin = file("latin", b"plain\r\n\ncaf\xe9\n\xff\n");
+        let refused = read(vec![one, latin.clone()]).unwrap_err().to_string();
+        let why = format!("{} is not valid UTF-8 at line 3", latin.display());
+        assert_eq!(refused, why);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
