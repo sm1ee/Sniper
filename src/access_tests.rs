@@ -537,6 +537,7 @@ async fn a_rule_that_changes_the_host_sends_no_sign_in_there() {
     let check = check.await;
     let why = check.rows[0].not_judged.as_deref().unwrap_or_default();
     assert!(why.contains("somewhere else"), "{why:?}");
+    assert_eq!(check.summary.sent, 0);
     assert!(app.sent().await.is_empty());
 }
 
@@ -565,6 +566,13 @@ async fn a_stop_leaves_what_is_done() {
     assert!(stopped.summary.stopped && !stopped.summary.running);
     assert_eq!(stopped.rows.len(), 1, "{:?}", stopped.rows);
     assert!(!app.session.access.is_running() && !app.session.access.stop(None).await);
+    // The one that was out then has a row in History too.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app.sent().await.iter().any(|(it, _)| it.path == "/slow") {
+        assert!(Instant::now() < deadline, "no row for /slow");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(stopped.summary.sent, app.sent().await.len());
     let log = app.session.event_log.list(Some(1)).await;
     assert_eq!(
         (&*log[0].source, &*log[0].title),

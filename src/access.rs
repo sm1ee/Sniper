@@ -725,9 +725,14 @@ impl Run {
             None,
             SentFrom::Access { by_agent },
         );
+        // Counted before the answer: a stop leaves a row of what is out then.
+        let access = &self.session.access;
+        access.update(self.id, |check| check.summary.sent += 1);
         let sent = sent.await;
-        let count = |check: &mut AccessCheck| check.summary.sent += 1;
-        self.session.access.update(self.id, count);
+        if sent.as_ref().is_err_and(|error| error.record().is_none()) {
+            // It never left.
+            access.update(self.id, |check| check.summary.sent -= 1);
+        }
         let id = match &sent {
             Ok(record) => Some(record.id),
             Err(error) => error.record().map(|record| record.id),
