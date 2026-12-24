@@ -165,13 +165,13 @@ test("HTTP inspector renders zero duration and a missing response without invali
   assert.match(els.summaryList.innerHTML, />Duration<[^]*?>0 ms</);
   assert.match(els.summaryList.innerHTML, />Request size<[^]*?>0 B</);
   assert.match(els.summaryList.innerHTML, />Response size<[^]*?>0 B</);
-  assert.match(els.summaryList.innerHTML, />MIME type<[^]*?>n\/a</);
-  assert.match(els.summaryList.innerHTML, />Host<[^]*?>https:\/\/example\.com</);
-  assert.match(els.summaryList.innerHTML, />Protocol<[^]*?>HTTP\/1\.1</);
+  assert.match(els.summaryList.innerHTML, />MIME type<[^]*?>n\/<wbr>a</);
+  assert.match(els.summaryList.innerHTML, />Host<[^]*?>https:\/<wbr>\/<wbr>example\.com<\/dd>/);
+  assert.match(els.summaryList.innerHTML, />Protocol<[^]*?>HTTP\/<wbr>1\.1</);
   assert.doesNotMatch(els.summaryList.innerHTML, />(Notes|User note)</);
   assert.equal(notesHidden, true, "a request without a note has no Notes section");
   c.renderDetail({ ...record, host: "example.com:8443", user_note: "retry <as admin>", notes: ["Sent from Replay."] });
-  assert.match(els.summaryList.innerHTML, />https:\/\/example\.com:8443</);
+  assert.match(els.summaryList.innerHTML, />https:\/<wbr>\/<wbr>example\.com:8443<\/dd>/);
   assert.equal(notesHidden, false);
   assert.equal(els.notesCard.innerHTML, "<p>retry &lt;as admin&gt;</p><p>Sent from Replay.</p>");
   assert.doesNotMatch(els.summaryList.innerHTML, /undefined|NaN|Infinity|Invalid Date/);

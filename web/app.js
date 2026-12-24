@@ -35191,7 +35191,7 @@ function renderSummaryRows(rows) {
       const isHtml = !Array.isArray(row) && row.html === true;
       return `
         <dt>${escapeHtml(String(label))}</dt>
-        <dd>${isHtml ? value : escapeHtml(String(value))}</dd>
+        <dd>${isHtml ? value : escapeHtml(String(value)).replaceAll("/", "/<wbr>")}</dd>
       `;
     })
     .join("");

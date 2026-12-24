@@ -4736,7 +4736,7 @@ body.pane-resizing-y {
 
 .summary-list {
   display: grid;
-  /* As wide as the names, so that a host keeps its line. */
+  /* As wide as the names: the rest is for the values. */
   grid-template-columns: max-content minmax(0, 1fr);
   gap: 10px 12px;
   margin: 0;
