@@ -37,14 +37,14 @@ use crate::{
         RequestTargetOverride,
     },
     proxy::{check_agent_ask, goes_to, leads_to_this_machine},
-    recheck::Plan,
+    recheck::{Going, Plan},
     recon::StartRecon,
     report::printable,
     runtime::RuntimeSettingsSnapshot,
     scanner::ScannerFinding,
     sequence::{SequenceDefinition, SequenceStep},
     session::SessionContext,
-    sign_ins::{self, SignIns},
+    sign_ins::{self, says_who, SignIns},
     state::AppState,
     tcp_capture::{Direction, Protocol, TcpListenerInput},
     templates::scan::StartScan,
@@ -88,6 +88,8 @@ pub struct Act {
     /// The saved sign-ins that Sniper itself puts on its requests. One that has
     /// a value more by now is not known by what they carry.
     pub signed_in: BTreeSet<String>,
+    /// Its detail says of each request as whom it goes, so no line above does.
+    pub says_whom: bool,
     /// Asks in "Send in Scope" too: a scan sends thousands of requests, Recon
     /// can tell others the name of the target, and a relay sends what comes
     /// to it later without a card.
@@ -257,7 +259,7 @@ impl Act {
         };
         let mut names = self.signed_in.clone();
         names.extend(self.sends.iter().filter_map(whom));
-        if !names.is_empty() {
+        if !names.is_empty() && !self.says_whom {
             let names: Vec<_> = names.into_iter().collect();
             self.detail = format!("As {}\n{}", names.join(", "), self.detail);
         }
@@ -971,15 +973,22 @@ fn recheck(plan: &Plan) -> Result<Act, String> {
     if let Some(why) = plan.refuses(true) {
         return Err(why);
     }
-    let attack = (&plan.attack.request, plan.times, "");
-    let control = plan
-        .control
-        .iter()
-        .map(|it| (&it.request, 1, ", the control"));
+    // Often the two are one request, and only who sends it is different.
+    let whom = |it: &Going| match &it.sign_in {
+        Some(name) => format!(", as {name}"),
+        None if says_who(&it.request.headers) => ", with an unsaved sign-in".to_string(),
+        None => ", signed out".to_string(),
+    };
+    let control = plan.control.as_ref();
+    let says_whom = control.is_some_and(|control| whom(control) != whom(&plan.attack));
+    let attack = (&plan.attack, plan.times, "");
+    let control = control.map(|it| (it, 1, ", the control"));
     let (mut detail, mut sends) = (String::new(), Vec::new());
-    for (request, times, what) in std::iter::once(attack).chain(control) {
+    for (going, times, what) in std::iter::once(attack).chain(control) {
+        let request = &going.request;
         let line = cut(&line(request, None), LINE);
-        detail += &format!("{times} × {line}{what}\n");
+        let whom = says_whom.then(|| whom(going)).unwrap_or_default();
+        detail += &format!("{times} × {line}{what}{whom}\n");
         if !request.body.is_empty() {
             detail += &format!("{}\n", cut(&request.body, VALUE));
         }
@@ -996,6 +1005,7 @@ fn recheck(plan: &Plan) -> Result<Act, String> {
     .reading(plan.reads())
     .sending(sends);
     act.record_id = Some(plan.finding.record_id);
+    act.says_whom = says_whom;
     let going = std::iter::once(&plan.attack).chain(&plan.control);
     act.signed_in = going.filter_map(|it| it.sign_in.clone()).collect();
     Ok(act)

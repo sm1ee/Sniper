@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 const ALICE: &str = "session=a11ce0a7d2b8e6053112233445566778";
 const ALICE_AGAIN: &str = "session=a11ce1b8c3d4e5f60718293a4b5c6d7e";
+const BOB: &str = "session=b0b5e55107d2b8e60531122334455667";
 
 /// How the shop answers for an order of somebody else.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -490,6 +491,51 @@ async fn one_card_lets_the_agent_send_the_attack_three_times_and_the_control_onc
     fixture.shop_is(Shop::Open);
     assert!(fixture.retest(Some(&token), id, "").await.is_err());
     assert_eq!(fixture.seen().len(), 0);
+}
+
+// The attack and the control are often the same request, and only who sends them
+// is different.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_says_of_each_request_as_whom_it_goes() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let attack = fixture.capture("GET", 1002, ALICE).await;
+    let same = fixture.capture("GET", 1001, ALICE).await;
+    let nobody = fixture.capture("GET", 1002, "").await;
+    let bobs = fixture.capture("GET", 1002, BOB).await;
+    let old = fixture.capture("GET", 1002, ALICE_AGAIN).await;
+    fixture.save_sign_in(attack, "alice").await;
+    fixture.save_sign_in(bobs, "bob").await;
+    let shop = &fixture.shop;
+    let line = |order: u64| format!("GET http://{shop}/orders/{order}");
+    let (one, other) = (line(1002), line(1001));
+    for (control, card) in [
+        (
+            same,
+            format!("As alice\n3 × {one}\n1 × {other}, the control"),
+        ),
+        (
+            nobody,
+            format!("3 × {one}, as alice\n1 × {one}, the control, signed out"),
+        ),
+        (
+            bobs,
+            format!("3 × {one}, as alice\n1 × {one}, the control, as bob"),
+        ),
+        (
+            old,
+            format!("3 × {one}, as alice\n1 × {one}, the control, with an unsaved sign-in"),
+        ),
+    ] {
+        let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+        let finding = fixture.finding(attack, control, shows);
+        let id = fixture.add(&token, finding).await.unwrap();
+        let (_, asked) = tokio::join!(
+            fixture.retest(Some(&token), id, ""),
+            fixture.answer(Answer::Skip)
+        );
+        assert_eq!(asked.1, card);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1074,7 +1120,6 @@ async fn gone_is_said_only_of_what_was_reproduced() {
 // Another account can have the name since: the values say who it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_name_that_went_to_another_account_is_not_taken() {
-    const BOB: &str = "session=b0b5e55107d2b8e60531122334455667";
     let fixture = Fixture::start().await;
     let token = fixture.agent();
     let mine = fixture.capture("GET", 1001, ALICE).await;
