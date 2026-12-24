@@ -1165,6 +1165,10 @@ async fn passthrough_connect_returns_bad_gateway_when_upstream_dial_fails() {
         .notes
         .iter()
         .any(|note| note.contains("failed to connect to upstream")));
+    // The row has the answer that the client read, and both say why.
+    let answer = record.response.as_ref().expect("the answer is kept");
+    assert!(answer.body_preview.contains("os error"), "{answer:?}");
+    assert!(response.ends_with(&answer.body_preview), "{response}");
 
     proxy_handle.abort();
 }

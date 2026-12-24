@@ -934,13 +934,13 @@ impl Tools {
         }
         let record = as_text(record);
         let number = record.sequence;
+        let request = record.editable_request();
         self.step(
-            &format!("Read {} {}", record.method, record.path),
+            &format!("Read {} {}", request.method, request.path),
             Some(record.id),
             None,
         )
         .await;
-        let request = record.editable_request();
         let whole = self.request_text(&request, 0).await?;
         let response = self.response_text(&record, 0).await?;
         let whole_response = from_request.is_none() && from_response.unwrap_or(0) == 0;

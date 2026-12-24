@@ -1927,6 +1927,21 @@ async fn a_search_leaves_out_the_tunnels_and_says_how_many() {
     assert!(found.contains("#1 GET") && !found.contains("left out"));
 }
 
+// It read "CONNECT  HTTP/1.1" and "No response.", beside a 200 in the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tunnel_reads_as_what_was_asked_and_answered() {
+    let fixture = Fixture::start().await;
+    fixture.row("", "example.com:443", "").await;
+    let (tools, _messages) = fixture.agent();
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = read.unwrap();
+    assert!(
+        read.contains("\nCONNECT example.com:443 HTTP/1.1\n"),
+        "{read}"
+    );
+    assert!(read.contains("\nResponse 200\n"), "{read}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_address_finds_its_requests_however_it_is_written() {
     let fixture = Fixture::start().await;

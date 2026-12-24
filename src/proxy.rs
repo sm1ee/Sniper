@@ -2713,17 +2713,20 @@ async fn handle_connect(
                     target = %target,
                     "passthrough tunnel upstream connect failed before CONNECT response"
                 );
+                let message =
+                    format!("Passthrough tunnel failed to connect to upstream: {error:#}");
+                let status = StatusCode::BAD_GATEWAY;
+                let (response, answer) = synthetic_error_response(status, &message, &state);
                 let record = with_record_http_versions(
                     TransactionRecord::tunnel(
                         started_at,
                         target.clone(),
-                        Some(StatusCode::BAD_GATEWAY.as_u16()),
+                        Some(status.as_u16()),
                         started.elapsed().as_millis() as u64,
                         request_capture,
-                        vec![format!(
-                            "Passthrough tunnel failed to connect to upstream: {error}"
-                        )],
-                    ),
+                        vec![message],
+                    )
+                    .with_response(answer),
                     Some(request_http_version),
                     Some(Version::HTTP_11),
                 );
@@ -2734,10 +2737,7 @@ async fn handle_connect(
                     "passthrough tunnel connect failure",
                 )
                 .await;
-                return text_response(
-                    StatusCode::BAD_GATEWAY,
-                    "passthrough tunnel upstream connect failed",
-                );
+                return response;
             }
         };
         let state = state.clone();

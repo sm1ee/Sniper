@@ -8447,7 +8447,7 @@ async fn get_transaction(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.store.get(id).await {
-        Some(record) => Json(record).into_response(),
+        Some(record) => Json(record.with_answered_connect()).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }

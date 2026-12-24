@@ -901,13 +901,28 @@ impl TransactionRecord {
     }
 
     pub fn editable_request(&self) -> EditableRequest {
+        // The line of a CONNECT names its host, and the row has no path.
+        let path = match self.kind {
+            TrafficKind::Tunnel => &self.host,
+            TrafficKind::Http => &self.path,
+        };
         EditableRequest::from_message_record(
             self.scheme.clone(),
             self.host.clone(),
             self.method.clone(),
-            self.path.clone(),
+            path.clone(),
             &self.request,
         )
+    }
+
+    /// The row with the answer to its CONNECT, which was a status and nothing
+    /// else where none is kept.
+    pub(crate) fn with_answered_connect(mut self) -> Self {
+        if matches!(self.kind, TrafficKind::Tunnel) && self.status.is_some() {
+            let nothing = || MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+            self.response.get_or_insert_with(nothing);
+        }
+        self
     }
 
     pub fn is_websocket(&self) -> bool {
