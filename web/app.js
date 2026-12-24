@@ -5521,6 +5521,14 @@ async function flushWorkspaceStateForReplayAction() {
   return state.workspaceRevision || 0;
 }
 
+// For a send of Replay, whose request has all that it needs. It does not wait
+// for the save: that takes as long as the disk and the person who types on,
+// and looked like a slow server. A conflict that is open already refuses it.
+function saveWorkspaceBesideReplay() {
+  if (workspaceSaveConflictPending) throw new WorkspaceStateConflictError(workspaceSaveConflictLatest);
+  flushWorkspaceState().catch((error) => console.error(error));
+}
+
 async function flushProxySettingsSaveBeforeClose() {
   const pendingSave = proxySettingsSavePromise;
   if (!pendingSave) {
@@ -27247,18 +27255,13 @@ async function sendReplay() {
   // Keep ownership until the body is decoded and applied, not just until
   // fetch resolves headers. Cancel/close may retire it at any await.
   try {
-    let expectedWorkspaceRevision;
     try {
-      expectedWorkspaceRevision = await flushWorkspaceStateForReplayAction();
+      saveWorkspaceBesideReplay();
     } catch (error) {
-      if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) return;
-      if (error instanceof WorkspaceStateConflictError && !error.commitUncertain) {
-        restoreReplayTabConflictState(tab, conflictSnapshot);
-      }
+      if (!error.commitUncertain) restoreReplayTabConflictState(tab, conflictSnapshot);
       handleWorkspaceActionError(error);
       return;
     }
-    if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) return;
 
     // Enter sending state after validation so only a valid send clears the response pane.
     tab.responseRecord = null;
@@ -27281,7 +27284,6 @@ async function sendReplay() {
         body: JSON.stringify({
           session_id: sendingSessionId,
           expected_active_session_id: expectedActiveSessionIdForWrite(sendingSessionId),
-          expected_workspace_revision: expectedWorkspaceRevision,
           request,
           target: targetPayload,
           source_transaction_id: tab.sourceTransactionId,
@@ -27721,19 +27723,13 @@ async function followRedirect() {
   // Keep ownership until the body is decoded and applied, not just until
   // fetch resolves headers. Cancel/close may retire it at any await.
   try {
-    let expectedWorkspaceRevision;
     try {
-      expectedWorkspaceRevision = await flushWorkspaceStateForReplayAction();
+      saveWorkspaceBesideReplay();
     } catch (error) {
-      if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
-      if (error instanceof WorkspaceStateConflictError && !error.commitUncertain) {
-        restoreReplayTabConflictState(tab, conflictSnapshot);
-      }
+      if (!error.commitUncertain) restoreReplayTabConflictState(tab, conflictSnapshot);
       handleWorkspaceActionError(error);
       return;
     }
-
-    if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
 
     // Send the follow request
     const target = { scheme: newScheme, host: newHost, port: newPort };
@@ -27746,7 +27742,6 @@ async function followRedirect() {
         body: JSON.stringify({
           session_id: followingSessionId,
           expected_active_session_id: expectedActiveSessionIdForWrite(followingSessionId),
-          expected_workspace_revision: expectedWorkspaceRevision,
           request: newRequest,
           target: replayTargetOverridePayload(tab, newRequest, target),
           source_transaction_id: null,

@@ -19,7 +19,7 @@ function setup({ legacy = false } = {}) {
   Object.assign(f.context, {
     AbortController, REPEATER_HISTORY_LIMIT: 100,
     loadSelectedTransactionRecord: () => f.pendingRecord.promise,
-    flushWorkspaceStateForReplayAction: async () => 10,
+    saveWorkspaceBesideReplay() {},
     handleWorkspaceActionError: error => { throw error; },
     renderReplayResponseOnly() {}, scheduleRefresh() {},
     fetch: async (url, options) => {

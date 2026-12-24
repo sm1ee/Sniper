@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     io::Write,
     net::{IpAddr, SocketAddr},
@@ -16,7 +16,7 @@ use anyhow::Result;
 use reqwest::StatusCode;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::{
@@ -142,6 +142,23 @@ enum SessionActivationOutcome {
     },
 }
 
+/// See `AppState::workspace_update_guard`. The session is taken off the list
+/// before the lock goes, so whoever is on it has the lock.
+pub(crate) struct WorkspaceUpdateGuard {
+    updates: Arc<std::sync::Mutex<HashSet<uuid::Uuid>>>,
+    id: uuid::Uuid,
+    _lock: OwnedMutexGuard<()>,
+}
+
+impl Drop for WorkspaceUpdateGuard {
+    fn drop(&mut self) {
+        self.updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&self.id);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
@@ -184,6 +201,8 @@ pub struct AppState {
     pub startup_settings_lock: Arc<AsyncMutex<()>>,
     /// Serializes session operations so inactive writes and deletion cannot race each other.
     session_operation_locks: Arc<AsyncMutex<HashMap<uuid::Uuid, Arc<AsyncMutex<()>>>>>,
+    /// The sessions whose operation lock a save of the workspace has.
+    workspace_updates: Arc<std::sync::Mutex<HashSet<uuid::Uuid>>>,
     /// One load of a session's files at a time, held by the load and not by
     /// its caller; see `load_session_files`.
     session_load_locks: Arc<std::sync::Mutex<HashMap<uuid::Uuid, Arc<AsyncMutex<()>>>>>,
@@ -371,6 +390,7 @@ impl AppState {
             proxy_rebind_lock: Arc::new(AsyncMutex::new(())),
             startup_settings_lock: Arc::new(AsyncMutex::new(())),
             session_operation_locks: Arc::new(AsyncMutex::new(HashMap::new())),
+            workspace_updates: Arc::default(),
             session_load_locks: Arc::default(),
             session_activation_lock: Arc::new(AsyncMutex::new(())),
             session_contexts: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -907,8 +927,28 @@ impl AppState {
             .clone()
     }
 
-    pub async fn workspace_update_lock(&self, id: uuid::Uuid) -> Arc<AsyncMutex<()>> {
-        self.session_operation_lock(id).await
+    /// The session's operation lock for a save of its workspace, which can take
+    /// as long as the disk is busy.
+    pub(crate) async fn workspace_update_guard(&self, id: uuid::Uuid) -> WorkspaceUpdateGuard {
+        let lock = self.session_operation_lock(id).await.lock_owned().await;
+        self.workspace_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id);
+        WorkspaceUpdateGuard {
+            updates: self.workspace_updates.clone(),
+            id,
+            _lock: lock,
+        }
+    }
+
+    /// Whether a save of the session's workspace has its operation lock. Then
+    /// no delete and no switch has it, and the next one looks for work first.
+    pub(crate) fn workspace_is_updated(&self, id: uuid::Uuid) -> bool {
+        self.workspace_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&id)
     }
 
     #[cfg(test)]

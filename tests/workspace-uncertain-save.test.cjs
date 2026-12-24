@@ -307,9 +307,12 @@ function setupPreflight(action) {
     normalizeWsMessageType: kind => kind || "text",
     snapshotWsReplaySelectedFrameIndex: () => -1,
     snapshotWsReplayFrameWindowStart: () => null,
+    renderReplayResponseView() {},
   });
-  for (const name of [action, "replayTargetFieldsAreValid", "flushWorkspaceStateForReplayAction", "isWsReplayTabAlive", "isReplayTabStillCurrent",
+  f.els.replayResponseMeta = { textContent: "" };
+  for (const name of [action, "replayTargetFieldsAreValid", "flushWorkspaceStateForReplayAction", "saveWorkspaceBesideReplay", "isWsReplayTabAlive", "isReplayTabStillCurrent",
     "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme", "isRedirectRequestBodyHeader",
+    "replayTargetOverridePayload", "targetStatesEquivalent", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
     "parseWsHandshakeHeaders", "wsReplayHostHeaderValue", "defaultWsPortForScheme"]) {
     vm.runInContext(appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"))[0], f.context);
   }
@@ -327,16 +330,23 @@ function setupPreflight(action) {
     });
   }
   // Fail the fixture immediately if a preflight error ever reaches dispatch.
-  // The one allowed request is the synthetic metadata save being tested.
+  // The one allowed request is the synthetic metadata save being tested, and
+  // the replay that leaves beside it.
   const fetch = f.context.fetch;
+  f.replays = [];
   f.context.fetch = (url, options) => {
+    if (action !== "wsConnect" && url === "/api/replay/send") {
+      f.replays.push(options);
+      return new Promise((_resolve, reject) => options.signal.addEventListener("abort",
+        () => reject(Object.assign(new Error("cancelled"), { name: "AbortError" }))));
+    }
     assert.equal(url, "/api/workspace-state", "no replay or WebSocket request may be emitted");
     return fetch(url, options);
   };
   return f;
 }
 
-for (const action of ["sendReplay", "followRedirect", "wsConnect"]) {
+for (const action of ["wsConnect"]) { // a WebSocket still waits for the save
   for (const typed of [true, false]) {
     test(`${action} preflight ${typed ? "uncertainty preserves newer drafts" : "409 keeps existing restoration"} without dispatch`, async () => {
       const f = setupPreflight(action);
@@ -363,6 +373,30 @@ for (const action of ["sendReplay", "followRedirect", "wsConnect"]) {
       assert.equal(f.context.workspaceSaveDirty, true);
       assert.equal(f.context._replaySendControllers.size, 0);
       assert.equal(f.timers.size, 0);
+    });
+  }
+}
+
+for (const action of ["sendReplay", "followRedirect"]) {
+  for (const typed of [true, false]) {
+    test(`${action} leaves beside a save that ends in ${typed ? "uncertainty" : "a 409"}, and the next one is refused`, async () => {
+      const f = setupPreflight(action);
+      f.context.scheduleWorkspaceStateSave();
+      const running = f.context[action]();
+      assert.equal(f.requests.length, 1); assert.equal(f.replays.length, 1);
+      f.a.requestText = "GET /newer-draft HTTP/1.1";
+      f.fail(0, typed ? uncertain : { revision: 11 }, typed ? 500 : 409);
+      await settled();
+      assert.equal(f.restores.length, 0, "what was typed since stays");
+      assert.equal(f.a.requestText, "GET /newer-draft HTTP/1.1");
+      assert.equal(f.context.workspaceSaveConflictPending, true);
+      assert.equal(f.notices.length, 1);
+      f.context._replaySendControllers.get(f.a.id).abort(); await running;
+      if (action === "followRedirect") f.a.responseRecord = { status: 302, response: { headers: [{ name: "location", value: "/redirect" }] } };
+      await f.context[action]();
+      assert.equal(f.replays.length, 1); assert.equal(f.requests.length, 1);
+      assert.equal(f.restores.length, typed ? 0 : 1);
+      assert.equal(f.context._replaySendControllers.size, 0);
     });
   }
 }

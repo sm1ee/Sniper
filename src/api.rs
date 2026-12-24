@@ -62,7 +62,7 @@ use crate::{
     sequence::{self, SequenceDefinition},
     session::{SessionContext, SessionListing},
     sign_ins,
-    state::AppState,
+    state::{AppState, WorkspaceUpdateGuard},
     store::{BodySearchRequest, BodySearchSides, ListFilters, TransactionListPage},
     target::{TargetHostNode, TargetPathNode},
     ui_settings::AppUiSettingsSnapshot,
@@ -4205,7 +4205,7 @@ async fn acquire_workspace_update_session(
     state: &Arc<AppState>,
     target_session_id: Uuid,
     expected_active_session_id: Option<Uuid>,
-) -> ApiResult<(Arc<SessionContext>, OwnedMutexGuard<()>)> {
+) -> ApiResult<(Arc<SessionContext>, WorkspaceUpdateGuard)> {
     check_expected_active_session(state, expected_active_session_id, Some(target_session_id))?;
     let active_session = state.session().await;
     // A save for a session that is gone gets no workspace back. The active
@@ -4217,8 +4217,7 @@ async fn acquire_workspace_update_session(
     {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
-    let workspace_update_lock = state.workspace_update_lock(target_session_id).await;
-    let workspace_update_guard = workspace_update_lock.lock_owned().await;
+    let workspace_update_guard = state.workspace_update_guard(target_session_id).await;
     check_expected_active_session(state, expected_active_session_id, Some(target_session_id))?;
     let active_session = state.session().await;
     let session = if target_session_id == active_session.id() {
@@ -4880,8 +4879,20 @@ pub(crate) async fn begin_session_proxy_operation(
     expected_active_session_id: Option<Uuid>,
     expected_workspace_revision: Option<u64>,
 ) -> std::result::Result<proxy::ActiveProxySessionGuard, Response> {
+    let owner =
+        || proxy::remember_active_proxy_session_owner(session.id(), proxy::PROXY_WORK_REPLAY);
+    // A request does not wait for a save of the workspace, which has the lock
+    // for seconds on a busy disk. If the save still has it after the work is
+    // announced, a delete or a switch that comes next finds the work.
+    let saved = || state.workspace_is_updated(session.id());
+    let beside_a_save = (expected_workspace_revision.is_none() && saved())
+        .then(owner)
+        .filter(|_| saved());
     let operation_lock = state.session_operation_lock(session.id()).await;
-    let _operation_guard = operation_lock.lock().await;
+    let _operation_guard = match &beside_a_save {
+        Some(_) => None,
+        None => Some(operation_lock.lock().await),
+    };
     if !state.sessions.contains_session(session.id()) {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
@@ -4897,10 +4908,7 @@ pub(crate) async fn begin_session_proxy_operation(
     {
         return Err(response);
     }
-    Ok(proxy::remember_active_proxy_session_owner(
-        session.id(),
-        proxy::PROXY_WORK_REPLAY,
-    ))
+    Ok(beside_a_save.unwrap_or_else(owner))
 }
 
 async fn resolve_session_for_required_id(
@@ -12103,6 +12111,55 @@ mod tests {
         body: serde_json::Value,
     ) -> (reqwest::StatusCode, String) {
         api_route_response(state, method, path, Some(body)).await
+    }
+
+    // On a busy disk a save of the workspace takes seconds. It held each send of
+    // the session back, and a slow server looks the same.
+    #[tokio::test]
+    async fn a_replay_leaves_while_the_workspace_is_saved() {
+        let (state, data_dir) = test_state("send-beside-a-save");
+        let session = state.session().await;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = site.local_addr().unwrap().to_string();
+        // All that a save holds until the file is written.
+        let saving = super::acquire_workspace_update_session(&state, session.id(), None)
+            .await
+            .ok()
+            .unwrap();
+        let _mutation = session.owned_mutation_guard().await;
+        let _persist = session.owned_persist_guard().await;
+        let body = serde_json::json!({
+            "session_id": session.id(),
+            "request": {
+                "scheme": "http", "host": host, "method": "GET", "path": "/", "body": "",
+                "headers": [{ "name": "Host", "value": host }],
+            },
+        });
+        let send = api_route_json(
+            state.clone(),
+            reqwest::Method::POST,
+            "/api/replay/send",
+            body,
+        );
+        let send = tokio::spawn(send);
+        tokio::time::timeout(Duration::from_secs(30), site.accept())
+            .await
+            .expect("the request leaves while the workspace is saved")
+            .unwrap();
+        // A delete or a switch that waits for the save finds the send there.
+        assert!(crate::proxy::session_has_active_proxy_work(session.id()));
+        send.abort();
+        drop(saving);
+
+        // Whoever else has the lock may be about to delete the session.
+        let _other = super::guard_session_write_operation(&state, &session, false)
+            .await
+            .ok()
+            .unwrap();
+        let waits = super::begin_session_proxy_operation(&state, &session, None, None);
+        let waits = tokio::time::timeout(Duration::from_millis(100), waits).await;
+        assert!(waits.is_err());
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
