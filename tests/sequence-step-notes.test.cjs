@@ -31,7 +31,7 @@ function card(text) {
 function fixture(steps, texts) {
   const cards = texts.map(card);
   const state = { editingSequence: { id: "s", steps } };
-  const context = loadFunctions(["syncSequenceStepFromDom"], {
+  const context = loadFunctions(["syncSequenceStepFromDom", "keepSequencePaste", "fuzzerRawOffsetForEditorOffset"], {
     state, URL, document: { getElementById: () => ({ querySelectorAll: () => cards }) },
     replayHttpVersionFromText: () => "", buildEditableRawRequest: (request) => request.raw,
     parseEditableRawRequest: (text, request) => ({ ...request, body: text.slice(text.indexOf("\n\n") + 2) }),
@@ -46,6 +46,27 @@ test("a captured multipart body is saved with the line endings it came with", ()
   f.context.syncSequenceStepFromDom();
   assert.equal(f.state.editingSequence.steps[0].request_text, raw);
   assert.equal(f.state.editingSequence.steps[0].request.body, "--x\r\n\r\nv\r\n--x--\r\n");
+});
+
+test("what is pasted into a step keeps its CRLFs", () => {
+  const raw = "POST / HTTP/1.1\nHost: example.com\n\nold";
+  const body = "--x\r\n\r\nv\r\n--x--\r\n";
+  const f = fixture([{ id: "1", label: "", request: { raw }, extractions: [] }], [raw]), [step] = f.state.editingSequence.steps;
+  const area = Object.assign(f.cards[0].parts[".step-request-text"],
+    { classList: { contains: (name) => name === "step-request-text" }, closest: () => ({ dataset: { stepIdx: "0" } }) });
+  // As a text field does: the event, then the text with "\n" alone, then `input`.
+  const paste = (text, from, to = from) => {
+    Object.assign(area, { selectionStart: from, selectionEnd: to });
+    f.context.keepSequencePaste({ target: area, clipboardData: { getData: () => text } });
+    area.value = area.value.slice(0, from) + text.replace(/\r\n?/g, "\n") + area.value.slice(to);
+    f.context.syncSequenceStepFromDom();
+    return step.request_text;
+  };
+  const start = raw.indexOf("old"), head = raw.slice(0, start);
+  assert.equal(paste(body, start, raw.length), head + body);
+  assert.equal(paste("1\r\n2", area.value.indexOf("v"), area.value.indexOf("v") + 1), head + body.replace("v", "1\r\n2"));
+  assert.equal(paste("X-A: 1\n", raw.indexOf("Host")), head.replace("Host", "X-A: 1\nHost") + body.replace("v", "1\r\n2"));
+  assert.equal(step.request.body, body.replace("v", "1\r\n2"));
 });
 
 test("a step says where it connects when that is not its host", () => {

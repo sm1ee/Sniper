@@ -60,6 +60,7 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => attackCallers.includes(name))) names = [...new Set([...names, "fuzzerFailedText", "fuzzerFailedCount"])];
   if (names.includes("visibleFuzzerResults")) names = [...new Set([...names, "fuzzerResultStatus"])];
   if (names.includes("readFuzzerWorkspace") || names.includes("resetSessionScopedUiState")) names = [...new Set([...names, "fuzzerDraftOptions"])];
+  if (names.includes("renderSequencePanel") && !names.includes("keepSequencePaste")) names = [...names, "keepSequencePaste"];
   if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
     names = [...new Set([...names, "sequenceShownText", "sequenceStoredText", "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
       "followSequenceStepEdit", "urlTargetOfEdit", "requestUrlTarget"])];

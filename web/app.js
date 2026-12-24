@@ -25723,6 +25723,18 @@ function sequenceStoredText(step, before, shown) {
   return charset ? rawRequestWithBase64Body(shown, charset) : shown;
 }
 
+// A text field makes every break "\n". This is the text with those of what is
+// pasted, for the sync of the input that follows.
+function keepSequencePaste(event) {
+  const area = event.target, pasted = event.clipboardData?.getData("text/plain");
+  if (!pasted?.includes("\r") || !area.classList.contains("step-request-text")) return;
+  const step = state.editingSequence.steps[Number(area.closest(".sequence-step-card").dataset.stepIdx)];
+  const source = sequenceShownText(step, step.request_text ?? buildEditableRawRequest(step.request));
+  const shown = withLineEndingsOf(source, area.value);
+  const [from, to] = [area.selectionStart, area.selectionEnd].map((at) => fuzzerRawOffsetForEditorOffset(shown, at));
+  area._pastedText = shown.slice(0, from) + pasted + shown.slice(to);
+}
+
 function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
   if (!state.editingSequence) return;
   const container = document.getElementById("sequenceStepsContainer");
@@ -25737,8 +25749,10 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
       const previousText = step.request_text ?? buildEditableRawRequest(step.request);
+      const shown = reqTextarea._pastedText ?? sequenceShownText(step, previousText);
+      delete reqTextarea._pastedText;
       const text = step.binary_body_blocked ? reqTextarea.value
-        : sequenceStoredText(step, previousText, withLineEndingsOf(sequenceShownText(step, previousText), reqTextarea.value));
+        : sequenceStoredText(step, previousText, withLineEndingsOf(shown, reqTextarea.value));
       if (!step.binary_body_blocked) step.request_text = text;
       const httpVersion = replayHttpVersionFromText(text);
       step.http_version = httpVersion || null;
@@ -26257,6 +26271,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         syncSequenceStepFromDom({ allowInvalidRequests: true });
         markSequenceDraftDirty();
       };
+      stepsContainer.addEventListener("paste", keepSequencePaste);
       stepsContainer.addEventListener("input", markSequenceDirty);
       stepsContainer.addEventListener("change", markSequenceDirty);
     }
