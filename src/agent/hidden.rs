@@ -1,8 +1,14 @@
 //! Finds what signs a session in inside a text that an agent is about to read.
 
-use std::{cell::RefCell, collections::HashSet, fmt, ops::Range, sync::LazyLock};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fmt,
+    ops::Range,
+    sync::LazyLock,
+};
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickKind, BuildError};
 use regex::{Match, Regex};
 
 use crate::{
@@ -27,13 +33,13 @@ pub struct Text<'a> {
     /// What lies between the cuts.
     pieces: Vec<Range<usize>>,
     /// The first and the last eight bytes of each piece that a cut touches, by
-    /// `ends`: the piece, and whether it is its beginning.
+    /// `ends`: the pieces that have them, and whether it is their beginning.
     edges: AhoCorasick,
-    ends: Vec<(usize, bool)>,
+    ends: Vec<Vec<(usize, bool)>>,
 }
 
 impl<'a> Text<'a> {
-    pub fn new(text: &'a str) -> Result<Self, aho_corasick::BuildError> {
+    pub fn new(text: &'a str) -> Result<Self, BuildError> {
         let bytes = text.as_bytes();
         let runs = bytes.windows(SHORTEST_PART);
         let mut pieces = Vec::new();
@@ -43,20 +49,21 @@ impl<'a> Text<'a> {
             from = at + cut.len();
         }
         pieces.push(from..text.len());
-        let (mut ends, mut edges) = (Vec::new(), Vec::new());
+        let mut edges = BTreeMap::<_, Vec<_>>::new();
         for (index, piece) in pieces.iter().enumerate() {
             if piece.len() < SHORTEST_PART {
                 continue;
             }
             if index > 0 {
-                ends.push((index, true));
-                edges.push(&bytes[piece.start..piece.start + SHORTEST_PART]);
+                let edge = &bytes[piece.start..piece.start + SHORTEST_PART];
+                edges.entry(edge).or_default().push((index, true));
             }
             if index + 1 < pieces.len() {
-                ends.push((index, false));
-                edges.push(&bytes[piece.end - SHORTEST_PART..piece.end]);
+                let edge = &bytes[piece.end - SHORTEST_PART..piece.end];
+                edges.entry(edge).or_default().push((index, false));
             }
         }
+        let (edges, ends): (Vec<_>, _) = edges.into_iter().unzip();
         Ok(Self {
             text,
             runs: runs.map(|run| run.try_into().expect("eight")).collect(),
@@ -68,21 +75,114 @@ impl<'a> Text<'a> {
 
     /// Where a value is, whole or as far as a cut left it.
     pub fn find(&self, value: &str) -> Vec<Range<usize>> {
-        let mut found = Vec::new();
-        if value.len() < SHORTEST {
-            return found;
-        }
-        let bytes = value.as_bytes();
-        let has = |run: &[u8]| self.runs.contains(run);
-        if has(&bytes[..SHORTEST_PART]) && has(&bytes[value.len() - SHORTEST_PART..]) {
+        let mut found = self.parts(value);
+        if self.may_have(value) {
             let whole = self.text.match_indices(value);
             found.extend(whole.map(|(at, value)| at..at + value.len()));
         }
-        if self.ends.is_empty() {
+        found
+    }
+
+    /// The same for many values, and which one it is; a part of one has none. A
+    /// list of tokens has one on each line, and for each of them alone the whole
+    /// text is read.
+    pub fn find_all<'v>(
+        &self,
+        values: &'v HashSet<String>,
+    ) -> Result<Vec<(Range<usize>, &'v str)>, BuildError> {
+        let long = values.iter().map(String::as_str);
+        let long: Vec<_> = long.filter(|value| value.len() >= SHORTEST).collect();
+        let mut found = self.all_parts(&long)?;
+        let whole = long.into_iter().filter(|value| self.may_have(value));
+        let whole: Vec<_> = whole.collect();
+        // One that lies over the last of the same value is none, as in `find`.
+        let mut ends = vec![0; whole.len()];
+        for at in any_of(&whole)?.find_overlapping_iter(self.text) {
+            let index = at.pattern().as_usize();
+            if at.start() >= ends[index] {
+                ends[index] = at.end();
+                found.push((at.range(), whole[index]));
+            }
+        }
+        Ok(found)
+    }
+
+    /// The most that the cuts left of any of these values in each piece.
+    fn all_parts<'v>(
+        &self,
+        values: &[&'v str],
+    ) -> Result<Vec<(Range<usize>, &'v str)>, BuildError> {
+        let mut found = Vec::new();
+        if self.ends.is_empty() || values.is_empty() {
+            return Ok(found);
+        }
+        let bytes = self.text.as_bytes();
+        // A piece between two cuts can be the middle of a value.
+        let last = self.pieces.len() - 1;
+        let inner = self.pieces[1..last].iter().map(|it| &bytes[it.clone()]);
+        let inner: BTreeSet<_> = inner.filter(|it| it.len() >= SHORTEST_PART).collect();
+        let inner: Vec<_> = inner.into_iter().collect();
+        let (each, mut in_one) = (any_of(&inner)?, HashSet::new());
+        for value in values {
+            let within = each.find_overlapping_iter(value.as_bytes());
+            in_one.extend(within.map(|it| inner[it.pattern().as_usize()]));
+        }
+        // How much of the end of a text is the beginning of a value. Turned
+        // round, how much of its beginning is the end of one.
+        let turned = |it: &[u8]| it.iter().rev().copied().collect::<Vec<_>>();
+        let mut begin: Vec<_> = values.iter().map(|it| it.as_bytes().to_vec()).collect();
+        let mut end: Vec<_> = begin.iter().map(|it| turned(it)).collect();
+        let longest = begin.iter().map(Vec::len).max().unwrap_or_default();
+        begin.sort_unstable();
+        end.sort_unstable();
+        let part = |shown: &[u8], values: &[Vec<u8>]| {
+            let from = shown.len().saturating_sub(longest);
+            let begins_one = |at: &usize| {
+                let next = values.partition_point(|it| **it < shown[*at..]);
+                values
+                    .get(next)
+                    .is_some_and(|it| it.starts_with(&shown[*at..]))
+            };
+            let at = (from..(shown.len() + 1).saturating_sub(SHORTEST_PART)).find(begins_one);
+            at.map_or(0, |at| shown.len() - at)
+        };
+        for (index, piece) in self.pieces.iter().enumerate() {
+            let shown = &bytes[piece.clone()];
+            if index > 0 && index < last && in_one.contains(shown) {
+                found.push((piece.clone(), ""));
+                continue;
+            }
+            if index < last {
+                found.push((piece.end - part(shown, &begin)..piece.end, ""));
+            }
+            if index > 0 {
+                found.push((piece.start..piece.start + part(&turned(shown), &end), ""));
+            }
+        }
+        found.retain(|(at, _)| !at.is_empty());
+        Ok(found)
+    }
+
+    /// Whether a value can be here whole, by its two ends.
+    fn may_have(&self, value: &str) -> bool {
+        let (bytes, has) = (value.as_bytes(), |run: &[u8]| self.runs.contains(run));
+        bytes.len() >= SHORTEST
+            && has(&bytes[..SHORTEST_PART])
+            && has(&bytes[bytes.len() - SHORTEST_PART..])
+    }
+
+    /// Where a cut left a part of a value.
+    fn parts(&self, value: &str) -> Vec<Range<usize>> {
+        let (mut found, bytes) = (Vec::new(), value.as_bytes());
+        if bytes.len() < SHORTEST || self.ends.is_empty() {
             return found;
         }
-        for edge in self.edges.find_overlapping_iter(bytes) {
-            let (index, begins) = self.ends[edge.pattern().as_usize()];
+        let edges = self.edges.find_overlapping_iter(bytes);
+        let edges = edges.flat_map(|edge| {
+            let pieces = self.ends[edge.pattern().as_usize()].iter();
+            pieces.map(move |(index, begins)| (edge, *index, *begins))
+        });
+        for (edge, index, begins) in edges {
             let piece = self.pieces[index].clone();
             let shown = &self.text.as_bytes()[piece.clone()];
             // The value goes on to the left of a cut at the beginning of the
@@ -108,6 +208,12 @@ impl<'a> Text<'a> {
         }
         found
     }
+}
+
+/// The kind that takes no memory by the length of what is looked for.
+fn any_of(texts: &[impl AsRef<[u8]>]) -> Result<AhoCorasick, BuildError> {
+    let kind = Some(AhoCorasickKind::ContiguousNFA);
+    AhoCorasick::builder().kind(kind).build(texts)
 }
 
 /// A value as Sniper writes it in a URL or a form.
@@ -144,8 +250,8 @@ impl Unseen {
             });
         }
         let mut places = places.into_inner();
-        match Text::new(text) {
-            Ok(within) => places.extend(self.0.iter().flat_map(|value| within.find(value))),
+        match Text::new(text).and_then(|within| within.find_all(&self.0)) {
+            Ok(found) => places.extend(found.into_iter().map(|(at, _)| at)),
             Err(_) => places.push(0..text.len()),
         }
         let mut bytes = text.as_bytes().to_vec();

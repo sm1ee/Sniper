@@ -425,18 +425,9 @@ impl Secrets {
         let (named, parts): (Vec<_>, Vec<_>) = named.into_iter().partition(whole);
         values.extend(named.iter().map(|at| text[at.clone()].to_string()));
         values.extend(self.known());
-        let within = Text::new(text)?;
-        let mut found: Vec<_> = values
-            .iter()
-            .flat_map(|value| {
-                within
-                    .find(value)
-                    .into_iter()
-                    .map(move |at| (at, value.as_str()))
-            })
-            .chain(named.into_iter().map(|at| (at.clone(), &text[at])))
-            .chain(parts.into_iter().map(|at| (at, "")))
-            .collect();
+        let mut found = Text::new(text)?.find_all(&values)?;
+        found.extend(named.into_iter().map(|at| (at.clone(), &text[at])));
+        found.extend(parts.into_iter().map(|at| (at, "")));
         // A value can be the beginning of another: the longer one goes. One that
         // is known is told by its number.
         found.sort_by_key(|(at, value)| {
@@ -2761,6 +2752,37 @@ mod tests {
             .hide("a 0123456789abcdef b", HashSet::new(), "")
             .unwrap();
         assert_eq!(shown, format!("a {HIDDEN}: value 3] b"));
+    }
+
+    #[test]
+    fn a_text_with_very_many_values_is_read_in_a_moment() {
+        // A list of tokens, each of them another one.
+        let many = 2 * 1024 * 1024 / 23;
+        let line = |value: &str| format!("token={value}&");
+        let text: String = (0..many)
+            .map(|at| line(&format!("{at:08x}3f9a8b7c")))
+            .collect();
+        let begun = std::time::Instant::now();
+        let mut secrets = Secrets::default();
+        let shown = secrets.hide(&text, HashSet::new(), "").unwrap();
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+        let hidden: String = (1..=many)
+            .map(|number| line(&format!("{HIDDEN}: value {number}]")))
+            .collect();
+        assert!(shown == hidden, "{}", &shown[..200]);
+
+        // A page full of cuts, each beside what every token begins with.
+        let (many, begins) = (4_000, "a".repeat(16));
+        let text: String = (0..many)
+            .map(|at| line(&format!("{begins}{at:08x}")))
+            .chain((0..many).map(|_| format!("{}…", &begins[8..])))
+            .collect();
+        let shown = Secrets::default().hide(&text, HashSet::new(), "");
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+        let parts = format!("{HIDDEN}]…").repeat(many);
+        assert!(shown
+            .unwrap()
+            .ends_with(&format!(": value {many}]&{parts}")));
     }
 
     fn header(name: &str, value: &str) -> HeaderRecord {
