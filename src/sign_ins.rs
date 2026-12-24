@@ -26,6 +26,7 @@ use crate::{
     service_map::request_kind,
     service_map_auth::{credentials, mask, names_a_session, signs_in},
     session::SessionContext,
+    state::AppState,
     store::TransactionStore,
 };
 
@@ -570,6 +571,93 @@ pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
         });
         header.value = cookies.collect::<Vec<_>>().join(";");
     }
+}
+
+/// The words that a token against forgery has in its name.
+const AGAINST_FORGERY: [&str; 4] = ["csrf", "xsrf", "authenticity_token", "verificationtoken"];
+
+fn is_against_forgery(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    AGAINST_FORGERY.iter().any(|word| name.contains(word))
+}
+
+/// Signs a request in as an account, or out without a name, and gives it the
+/// account's own header against forgery: a session has one of its own, and a
+/// saved sign-in has none. The header comes with all that signs in beside it,
+/// since a cookie often has to say the same. True when the request still has
+/// such a token of whoever sent it before, which a server can refuse it for:
+/// none asks for one before it gives something to read.
+pub(crate) async fn put_as(
+    state: &AppState,
+    session: &SessionContext,
+    request: &mut EditableRequest,
+    name: Option<&str>,
+    place: &str,
+) -> Answer<bool> {
+    let mut sign_in = match name {
+        Some(name) => state.sign_ins.headers(name, place)?,
+        None => Vec::new(),
+    };
+    // `X-CSRF: 1` is the same for everybody.
+    let tokens = request.headers.iter();
+    let tokens = tokens.filter(|it| is_against_forgery(&it.name) && it.value.trim().len() >= 8);
+    let tokens: Vec<String> = tokens.map(|it| it.name.trim().to_string()).collect();
+    let mut is_left = !tokens.is_empty();
+    if let Some(name) = name.filter(|_| is_left) {
+        if let Some(own) = newest_with(state, session, name, place, &tokens).await {
+            (sign_in, is_left) = (own, false);
+        }
+    }
+    put(&mut request.headers, &sign_in);
+    if matches!(&*request.method.to_ascii_uppercase(), "GET" | "HEAD") {
+        return Ok(false);
+    }
+    let body = request.body_bytes();
+    let rest = [&*request.path, &*String::from_utf8_lossy(&body)];
+    Ok(is_left || rest.into_iter().any(is_against_forgery))
+}
+
+/// What signs an account in, and its headers with these names, as its client
+/// sent them last: in this session, or in the one that it was saved from.
+async fn newest_with(
+    state: &AppState,
+    session: &SessionContext,
+    name: &str,
+    place: &str,
+    tokens: &[String],
+) -> Option<Vec<HeaderRecord>> {
+    let has = |headers: &[HeaderRecord], token: &String| {
+        let mut named = headers.iter();
+        named.any(|it| it.name.trim().eq_ignore_ascii_case(token) && !it.value.trim().is_empty())
+    };
+    // What Sniper sent as the account can have the token of another one.
+    let is_its_own = |record: &TransactionRecord| {
+        let headers = &by_client(record).headers;
+        tokens.iter().all(|token| has(headers, token))
+            && !record.is_sent_by_sniper()
+            && !looks_signed_out(record)
+            && place_of(record).is_ok_and(|it| it == place)
+            && state.sign_ins.carried(headers, place).as_deref() == Some(name)
+    };
+    let mut newest = session.store.newest(is_its_own).await;
+    let home = state.sign_ins.session_of(name).ok()?;
+    if home != session.id() {
+        if let Ok(home) = state.read_session_context_for_id(home).await {
+            let there = home.store.newest(is_its_own).await;
+            newest = newest
+                .into_iter()
+                .chain(there)
+                .max_by_key(|it| it.started_at);
+        }
+    }
+    let sent = &by_client(newest.as_ref()?).headers;
+    let mut own = of(sent);
+    let named = |it: &&HeaderRecord| {
+        let mut tokens = tokens.iter();
+        tokens.any(|token| it.name.trim().eq_ignore_ascii_case(token))
+    };
+    own.extend(sent.iter().filter(named).cloned());
+    Some(own)
 }
 
 /// Whether a request says who sent it. Nearly every one of a browser has a

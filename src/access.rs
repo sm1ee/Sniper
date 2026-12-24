@@ -31,7 +31,7 @@ use crate::{
     model::{EditableRequest, HeaderRecord, TransactionRecord},
     proxy::{try_send_replay_request_for_session, SentFrom},
     session::SessionContext,
-    sign_ins::{looks_signed_out, of, put},
+    sign_ins::{looks_signed_out, of, put_as},
     state::AppState,
 };
 
@@ -39,7 +39,7 @@ pub(crate) mod plan;
 pub mod verdict;
 
 use plan::{told, Endpoint, LeftOut, Plan};
-use verdict::{judge, Verdict, CUT_OFF, SIGNED_OUT};
+use verdict::{judge, may_be_the_token, Verdict, CUT_OFF, OWNERS_TOKEN, SIGNED_OUT};
 
 const MOST_CHECKS: usize = 20;
 /// Rows of all checks of a session. Every save of its state writes them again.
@@ -659,19 +659,14 @@ impl Run {
         let whom = endpoint.others.iter().map(Some).chain(nobody);
         let mut others = Vec::new();
         for who in whom {
-            let sign_in = match who {
-                Some(name) => self.state.sign_ins.headers(name, place),
-                None => Ok(Vec::new()),
+            let (state, mut request) = (&self.state, request.clone());
+            let name = who.map(String::as_str);
+            let (sent, token) = match put_as(state, &self.session, &mut request, name, place).await
+            {
+                Ok(token) => (self.send(&request, record.id).await, token),
+                Err(why) => (Sent::nothing(why), false),
             };
-            let sent = match sign_in {
-                Ok(sign_in) => {
-                    let mut request = request.clone();
-                    put(&mut request.headers, &sign_in);
-                    self.send(&request, record.id).await
-                }
-                Err(why) => Sent::nothing(why),
-            };
-            others.push((who.cloned(), sent));
+            others.push((who.cloned(), sent, token));
         }
         let again = self.send(&request, record.id).await;
         row.not_judged = again.no_measure();
@@ -679,8 +674,11 @@ impl Run {
         // A long body takes a while to compare.
         let judging = tokio::task::spawn_blocking(move || {
             if let (true, Some(owner), Some(again)) = (is_judged, &owner.record, &again.record) {
-                for (who, Sent { answer, record }) in &mut others {
+                for (who, Sent { answer, record }, token) in &mut others {
                     let (verdict, why) = match record {
+                        Some(it) if may_be_the_token(*token, it) => {
+                            (Verdict::Unclear, Some(OWNERS_TOKEN))
+                        }
                         Some(record) => judge(owner, again, record, who.is_none()),
                         None => (Verdict::Unclear, None),
                     };
@@ -690,7 +688,7 @@ impl Run {
             }
             others
         });
-        for (who, Sent { answer, .. }) in judging.await.unwrap_or_default() {
+        for (who, Sent { answer, .. }, _) in judging.await.unwrap_or_default() {
             match who {
                 Some(name) => {
                     row.accounts.insert(name, answer);

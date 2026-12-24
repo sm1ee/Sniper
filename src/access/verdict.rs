@@ -27,7 +27,15 @@ pub enum Verdict {
 
 pub(super) const SIGNED_OUT: &str = "Looks signed out";
 pub(super) const CUT_OFF: &str = "The answer did not come whole";
+pub(super) const OWNERS_TOKEN: &str = "The request has the owner's CSRF token";
 const OWN_DIFFER: &str = "The owner's own answers differ";
+
+/// Whether an answer can be a refusal of the token against forgery that a
+/// request still has of the owner, and so say nothing of the account. Laravel
+/// answers 419.
+pub(super) fn may_be_the_token(token: bool, record: &TransactionRecord) -> bool {
+    token && matches!(record.status, Some(403 | 419)) && !looks_signed_out(record)
+}
 
 /// What `other` was given, by what the owner was given before it and after it:
 /// what differs between those two changes by itself. The owner's answers are

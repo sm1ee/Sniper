@@ -1224,3 +1224,95 @@ async fn a_held_request_tells_where_a_client_sends_a_value() {
     waits.await.unwrap();
     assert!(check("https://api.example.com").await.is_err());
 }
+
+#[tokio::test]
+async fn an_account_gets_its_own_header_against_forgery() {
+    let app = App::new();
+    let here = app.session("here").await;
+    let home = app.session("home").await;
+    let shop = "https://shop.example.com/";
+    let place = "https://shop.example.com";
+    let save =
+        |session, name, cookie| app.save(session, name, row(shop, &[("Cookie", cookie)], 200, &[]));
+    save(&here, "user A", A).await.unwrap();
+    save(&home, "user B", B).await.unwrap();
+    const OF_A: &str = "3f9a8b7c-of-a";
+    const OF_B: &str = "9c8b7a6d-of-b";
+    const NEWER: &str = "7d1e2f3a-of-b";
+
+    let put = |name: Option<&'static str>, lines: &[(&str, &str)], body: &str| {
+        let mut request = draft("https", "shop.example.com", lines);
+        (request.method, request.body) = ("POST".to_string(), body.to_string());
+        let (state, here) = (Arc::clone(&app.state), Arc::clone(&here));
+        async move {
+            let left = put_as(&state, &here, &mut request, name, place).await;
+            (request.headers, left.unwrap())
+        }
+    };
+    let asked = [("Cookie", A), ("Accept", "*/*"), ("X-CSRF-Token", OF_A)];
+
+    // Nobody saw user B send one, and what is there is the owner's.
+    let (sent, left) = put(Some("user B"), &asked, "").await;
+    let not_found = [("Cookie", B), ("Accept", "*/*"), ("X-CSRF-Token", OF_A)];
+    assert_eq!((sent, left), (headers(&not_found), true));
+
+    let with = |url: &str, cookie: &str, token: &str, status: u16| {
+        row(
+            url,
+            &[("cookie", cookie), ("x-csrf-token", token)],
+            status,
+            &[],
+        )
+    };
+    let mut later = Utc::now();
+    let mut add = |mut record: TransactionRecord, note: Option<&str>| {
+        later += chrono::Duration::seconds(1);
+        record.started_at = later;
+        record.notes.extend(note.map(String::from));
+        record
+    };
+    let both = format!("{B}; XSRF-TOKEN={NEWER}");
+    // It was saved from another session, and the newest is there.
+    here.store.insert(add(with(shop, B, OF_B, 200), None)).await;
+    home.store
+        .insert(add(with(shop, &both, NEWER, 200), None))
+        .await;
+    // Not of user B, not at this place, not signed in, and not of a client.
+    let other = "https://other.example.com/";
+    here.store
+        .insert(add(with(shop, A, "of-user-a-too", 200), None))
+        .await;
+    here.store
+        .insert(add(with(other, B, "of-another-host", 200), None))
+        .await;
+    here.store
+        .insert(add(with(shop, B, "signed-out-now", 401), None))
+        .await;
+    let sent = add(with(shop, B, "of-the-owner-again", 200), Some(REPLAY_NOTE));
+    here.store.insert(sent).await;
+    // The cookie of a double submit comes along, or the two would differ.
+    let own = [
+        ("cookie", &*both),
+        ("x-csrf-token", NEWER),
+        ("Accept", "*/*"),
+    ];
+    let (sent, left) = put(Some("user B"), &asked, "").await;
+    assert_eq!((sent, left), (headers(&own), false));
+
+    // One in a form stays, and so does the owner's when nobody is signed in.
+    let (_, left) = put(Some("user B"), &asked, "authenticity_token=3f9a8b7c&a=1").await;
+    assert!(left);
+    let (sent, left) = put(None, &asked, "").await;
+    assert_eq!((sent, left), (headers(&asked[1..]), true));
+
+    // Without one, or with a flag that is the same for all, there is nothing
+    // to change.
+    for more in [("Accept", "*/*"), ("X-CSRF", "1")] {
+        let (sent, left) = put(Some("user B"), &[("Cookie", A), more], "").await;
+        assert_eq!((sent, left), (headers(&[("Cookie", B), more]), false));
+    }
+    let nowhere = "https://other.example.com";
+    let mut request = draft("https", "other.example.com", &asked);
+    let refused = put_as(&app.state, &here, &mut request, Some("user B"), nowhere).await;
+    assert!(refused.is_err() && request.headers == headers(&asked));
+}
