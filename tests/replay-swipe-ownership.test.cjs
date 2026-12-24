@@ -23,7 +23,7 @@ function setup() {
   });
   f.context.window.matchMedia = () => ({ matches: true });
   f.context.REPEATER_HISTORY_LIMIT = 30;
-  for (const name of ['normalizeHttpRequestAuthority', 'httpRequestAuthoritiesEquivalent', 'joinAuthority', 'targetStatesEquivalent', 'deriveRepeaterRequest', 'parseEditableRawRequest', 'canNavigateReplayHistory', 'isUnsentReplayEntry', 'replayEntryTarget', 'keepUnsentReplayEdit', 'restoreRepeaterHistoryEntry', 'navigateReplayHistory']) {
+  for (const name of ['normalizeHttpRequestAuthority', 'httpRequestAuthoritiesEquivalent', 'joinAuthority', 'targetStatesEquivalent', 'deriveRepeaterRequest', 'parseEditableRawRequest', 'canNavigateReplayHistory', 'isUnsentReplayEntry', 'recordRepeaterHistory', 'cloneRepeaterHistoryEntry', 'replayEntryTarget', 'keepUnsentReplayEdit', 'restoreRepeaterHistoryEntry', 'navigateReplayHistory']) {
     vm.runInContext(source(name), f.context);
   }
   vm.runInContext(swipeSource.slice(swipeSource.indexOf('const REPLAY_SWIPE_THRESHOLD_PX'), swipeSource.indexOf('function navigateReplayHistory')), f.context);
@@ -145,6 +145,26 @@ test('an edit that was not sent stays as the newest entry when < or > leaves it'
   go(1);
   assert.deepEqual(f.a.historyEntries.map(entry => entry.targetHost || ''), ['', '', 'example.com', 'other.example.com']);
   assert.equal(f.a.historyIndex, 1);
+});
+
+test('an entry that was sent stays, also without an answer or a reason', () => {
+  // 0.5.0 saved one so when its answer was too large.
+  const f = setup(), texts = () => f.a.historyEntries.map(entry => entry.requestText), sent = texts();
+  const draft = sent[0].replace('history-0', 'draft');
+  for (const [at, direction] of [[0, 1], [1, -1]]) {
+    f.a.historyIndex = at; f.a.requestText = draft;
+    f.context.navigateReplayHistory(direction);
+    assert.deepEqual(texts(), [...sent, draft]);
+    f.a.historyEntries.pop();
+  }
+  // It is there too when the edit goes out.
+  f.a.historyIndex = 0;
+  f.context.recordRepeaterHistory(f.a, { request: f.a.baseRequest, requestText: draft, target: {} });
+  assert.deepEqual(texts(), [...sent, draft]);
+  // A copy of the tab still knows the edit that was not sent.
+  f.a.historyIndex = 1; f.a.requestText = `${draft}more`;
+  f.context.navigateReplayHistory(1);
+  assert.deepEqual(f.a.historyEntries.map(f.context.cloneRepeaterHistoryEntry).map(f.context.isUnsentReplayEntry), [false, false, false, true]);
 });
 
 test('an edit is kept in a history that is full', () => {

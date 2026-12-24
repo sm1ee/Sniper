@@ -30018,6 +30018,7 @@ function cloneRepeaterHistoryEntry(entry) {
     httpVersionMode: replayHttpVersionState(entry.request, entry.requestText, entry.httpVersionMode),
     responseRecord: cloneTransactionRecord(entry.responseRecord),
     notice: entry.notice || "",
+    unsent: !!entry.unsent,
     targetScheme: normalizedTarget.scheme,
     targetHost: normalizedTarget.host,
     targetPort: normalizedTarget.port,
@@ -30148,9 +30149,10 @@ function recordRepeaterHistory(tab, snapshot) {
   tab.historyIndex = tab.historyEntries.length - 1;
 }
 
-// A send that got no answer has the reason as its notice.
+// Only what this window kept counts. One without an answer may have been sent:
+// 0.5.0 saved it so when the answer was too large.
 function isUnsentReplayEntry(entry) {
-  return !entry.responseRecord && !entry.notice;
+  return !!entry.unsent;
 }
 
 function replayEntryTarget(entry) {
@@ -30175,6 +30177,7 @@ function keepUnsentReplayEdit(tab) {
     httpVersionMode: tab.httpVersionMode,
     responseRecord: null,
     notice: "",
+    unsent: true,
     targetScheme: target.scheme,
     targetHost: target.host,
     targetPort: target.port,

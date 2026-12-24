@@ -310,7 +310,7 @@ for (const action of ["sendReplay", "followRedirect"]) {
   test(`${action} from an older entry keeps the newer ones`, async () => {
     const f = setup(), text = path => `GET ${path} HTTP/1.1\r\nHost: example.com\r\n\r\n`;
     const target = { targetScheme: "https", targetHost: "example.com", targetPort: "443" };
-    const entry = (path, answer) => ({ request: f.a.baseRequest, requestText: text(path), notice: "", ...target, responseRecord: answer ? { id: path } : null });
+    const entry = (path, answer) => ({ request: f.a.baseRequest, requestText: text(path), notice: "", ...target, responseRecord: answer ? { id: path } : null, unsent: !answer });
     f.a.historyEntries = [entry("/one", true), entry("/two", true), entry("/draft", false)];
     f.a.historyIndex = 0;
     const answers = () => plain(f.a.historyEntries).map(it => it.responseRecord?.id ?? null);
