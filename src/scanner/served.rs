@@ -315,6 +315,8 @@ fn open_database(
     Some(make_finding(record, severity, "info", title, detail, path))
 }
 
+pub(super) const OPEN_BUCKET: &str = "Storage bucket lets anyone write";
+
 /// The access list of a bucket that everybody may write to, or change.
 fn open_bucket(record: &TransactionRecord, response: &MessageRecord) -> Option<ScannerFinding> {
     static GRANT: LazyLock<Regex> = LazyLock::new(|| {
@@ -329,7 +331,7 @@ fn open_bucket(record: &TransactionRecord, response: &MessageRecord) -> Option<S
         record,
         Severity::High,
         "info",
-        "Storage bucket lets anyone write",
+        OPEN_BUCKET,
         "The access list of this bucket lets everybody write files to it or change the list.",
         GRANT.find(body)?.as_str(),
     ))

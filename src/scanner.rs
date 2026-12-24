@@ -901,7 +901,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         )
         | ("info", "Email address in response") => endpoint(),
         // Each sign-in makes another token; its detail names the claims.
-        ("jwt", NO_EXPIRATION) => finding.detail.clone(),
+        ("jwt", NO_EXPIRATION | leaks::SECRET_CLAIM) => finding.detail.clone(),
         ("disclosure" | "jwt", _) => match finding.evidence.rsplit_once(KEY_DIGEST) {
             Some((_, digest)) => digest.to_string(),
             None => finding.evidence.clone(),
@@ -968,6 +968,7 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "ColdFusion source code in response",
     "Database dump exposed",
     "Storage bucket listing exposed",
+    served::OPEN_BUCKET,
     "Password hash file exposed",
     "Log file exposed",
 ];
@@ -16315,6 +16316,48 @@ mod tests {
             late.remove(why);
         }
         assert!(late.is_empty(), "these take too long: {late:?}");
+    }
+
+    #[test]
+    fn a_second_token_or_bucket_with_a_fault_of_its_own_is_a_second_finding() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let sent = |host: &str, claims: serde_json::Value| {
+            let part = |it: serde_json::Value| URL_SAFE_NO_PAD.encode(it.to_string());
+            let header = part(serde_json::json!({ "alg": "HS256", "typ": "JWT" }));
+            let token = format!(
+                "Bearer {header}.{}.c2lnbmF0dXJlLW9mLXNhbXBsZQ",
+                part(claims)
+            );
+            at(
+                host,
+                "/me",
+                make_record(vec![("authorization", &token)], vec![], "", 200),
+            )
+        };
+        let password = |id: u32| serde_json::json!({ "id": id, "password": "Rt58vBn2Zq" });
+        let listed = found(
+            &[
+                sent("www.example.com", password(1)),
+                sent(
+                    "api.example.com",
+                    serde_json::json!({ "apiKey": "Xk29pLm7Qw" }),
+                ),
+                // Another person's, with the same fault.
+                sent("m.example.com", password(2)),
+            ],
+            leaks::SECRET_CLAIM,
+        );
+        assert_eq!(listed.len(), 2);
+        assert!(listed[0].detail.ends_with("reads its apiKey."));
+        assert_eq!(listed[1].also_at, ["m.example.com"]);
+
+        let open = |path: &str| {
+            let list = r#"<AccessControlPolicy><Grant><Grantee><URI>http://acs.example.com/groups/global/AllUsers</URI></Grantee><Permission>WRITE</Permission></Grant></AccessControlPolicy>"#;
+            let kind = vec![("content-type", "application/xml")];
+            at("s3.example.com", path, make_record(vec![], kind, list, 200))
+        };
+        let buckets = [open("/one?acl"), open("/two?acl"), open("/two?acl=")];
+        assert_eq!(found(&buckets, served::OPEN_BUCKET).len(), 2);
     }
 
     // The first letters of a key in PKCS#8 say that it is one of RSA, and are

@@ -223,6 +223,8 @@ pub(super) fn secret_claims(payload: &Value) -> Vec<String> {
     found
 }
 
+pub(super) const SECRET_CLAIM: &str = "Secret in the payload of a JWT";
+
 pub(super) fn secret_claims_finding(
     record: &TransactionRecord,
     token: &str,
@@ -233,7 +235,7 @@ pub(super) fn secret_claims_finding(
         record,
         Severity::Medium,
         "jwt",
-        "Secret in the payload of a JWT",
+        SECRET_CLAIM,
         format!(
             "The payload of a JWT is encoded, not encrypted. Whoever gets this one reads its {}.",
             truncate_evidence(&claims, 200)
@@ -547,7 +549,7 @@ mod tests {
             assert_eq!(found.len(), usize::from(expected.is_some()), "{claims}");
             assert!(detail.contains(expected.unwrap_or("")), "{detail}");
             for finding in found {
-                assert_eq!(finding.title, "Secret in the payload of a JWT");
+                assert_eq!(finding.title, SECRET_CLAIM);
                 assert!(!finding.evidence.contains('.'), "{}", finding.evidence);
             }
         }
