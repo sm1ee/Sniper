@@ -184,6 +184,7 @@ fn tool_list() -> Vec<Value> {
                 "around": number("Characters to show on either side of `contains`, 40 unless given, 400 at most."),
                 "request": number("Looks for `contains` in the bodies of this request alone and gives every place, with its position for request_read."),
                 "from": number("With `request`: go on from this place."),
+                "browser_requests": { "type": "boolean", "description": "Also what the browser sent by itself, for updates and its own services. Left out unless true." },
             }),
             &[],
         ),
@@ -489,6 +490,8 @@ struct HistorySearch {
     around: Option<usize>,
     request: Option<u64>,
     from: Option<usize>,
+    #[serde(default)]
+    browser_requests: bool,
 }
 
 impl HistorySearch {
@@ -508,6 +511,7 @@ impl HistorySearch {
             mime: self.mime.clone(),
             before_sequence: self.before,
             limit: Some(self.limit.unwrap_or(50).clamp(1, 200)),
+            hide_browser_requests: !self.browser_requests,
             page: true,
             ..Default::default()
         }
@@ -774,7 +778,7 @@ impl Tools {
             None => "Searched HTTP".to_string(),
         };
         self.step(&step, None, None).await;
-        Ok(text + &self.tunnels_text(&search).await?)
+        Ok(text + &self.left_out_text(&search).await?)
     }
 
     /// Every place in the bodies of one request that has a text, in parts.
@@ -837,10 +841,11 @@ impl Tools {
     async fn search(&self, search: &HistorySearch) -> Result<(String, bool)> {
         let args = search.rows();
         let limit = args.limit.unwrap_or_default();
-        let without_tunnels = match &search.method {
+        let mut without = match &search.method {
             Some(method) if method.trim().eq_ignore_ascii_case("connect") => "",
             _ => "&hide_connect=true",
-        };
+        }
+        .to_string();
         if let Some(value) = &search.contains {
             let args = HistorySearchArgs {
                 query: args.query,
@@ -857,14 +862,17 @@ impl Tools {
                 byte_budget: Some(1 << 30),
                 ..Default::default()
             };
+            if !search.browser_requests {
+                without += "&hide_browser_requests=true";
+            }
             let path = history_search_path(Some(self.session), &args);
-            let mut found: Value = self.get(&(path + without_tunnels)).await?;
+            let mut found: Value = self.get(&(path + &without)).await?;
             self.mask_places(&mut found);
             let matched = found["records_considered"] != 0;
             return Ok((matches_text(&found, limit, search.around()), matched));
         }
         let path = history_list_path(Some(self.session), &args)?;
-        let rows = page_rows(self.get(&(path + without_tunnels)).await?);
+        let rows = page_rows(self.get(&(path + &without)).await?);
         if rows.is_empty() {
             return Ok(("Nothing in HTTP matches.\n".to_string(), false));
         }
@@ -896,31 +904,50 @@ impl Tools {
         }
     }
 
-    /// What a search says of the CONNECT tunnels it left out, as the History
-    /// screen leaves them out.
-    async fn tunnels_text(&self, search: &HistorySearch) -> Result<String> {
-        if search.method.is_some() {
-            return Ok(String::new());
+    /// What a search says of the rows it left out, as the History screen leaves
+    /// them out: the CONNECT tunnels, and what the browser sent by itself.
+    async fn left_out_text(&self, search: &HistorySearch) -> Result<String> {
+        let page = |hide_browser_requests: bool| {
+            let args = HistoryListArgs {
+                limit: Some(1),
+                before_sequence: None,
+                hide_browser_requests,
+                // In the order of capture the server stops at the limit, and
+                // knows no total.
+                sort_key: Some("host".to_string()),
+                ..search.rows()
+            };
+            async move {
+                let path = history_list_path(Some(self.session), &args)?;
+                self.get::<Value>(&(path + "&hide_connect=true")).await
+            }
+        };
+        let count = |page: &Value, of: &str| page[of].as_u64().unwrap_or_default();
+        let left_out = |count: u64, one: &str, more: &str, how: &str| match count {
+            0 => String::new(),
+            1 => format!("1 {one} is left out: {how} gives it.\n"),
+            count => format!("{count} {more} are left out: {how} gives them.\n"),
+        };
+        let all = page(false).await?;
+        let mut text = match search.method {
+            Some(_) => String::new(),
+            None => left_out(
+                count(&all, "hidden_connect_total"),
+                "CONNECT tunnel",
+                "CONNECT tunnels",
+                "`method`: CONNECT",
+            ),
+        };
+        if !search.browser_requests {
+            let rest = page(true).await?;
+            text += &left_out(
+                count(&all, "filtered_total").saturating_sub(count(&rest, "filtered_total")),
+                "request that the browser sent by itself",
+                "requests that the browser sent by itself",
+                "`browser_requests`: true",
+            );
         }
-        let args = HistoryListArgs {
-            method: Some("CONNECT".to_string()),
-            limit: Some(1),
-            before_sequence: None,
-            // In the order of capture the server stops at the limit, and
-            // knows no total.
-            sort_key: Some("host".to_string()),
-            ..search.rows()
-        };
-        let path = history_list_path(Some(self.session), &args)?;
-        let page: Value = self.get(&path).await?;
-        let left_out = match page["filtered_total"].as_u64().unwrap_or_default() {
-            0 => return Ok(String::new()),
-            1 => "1 CONNECT tunnel is".to_string(),
-            count => format!("{count} CONNECT tunnels are"),
-        };
-        Ok(format!(
-            "{left_out} left out: `method`: CONNECT gives them.\n"
-        ))
+        Ok(text)
     }
 
     async fn rows(&self, args: &HistoryListArgs) -> Result<Vec<TransactionSummary>> {

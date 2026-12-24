@@ -1086,7 +1086,8 @@ async fn the_agent_is_told_what_sniper_did_to_a_request() {
     assert!(ended.contains("Failed to read upstream"), "{ended}");
     assert!(!ended.contains("Sniper wrote this response"), "{ended}");
 
-    let rows = tools.call("history_search", json!({})).await.unwrap();
+    let all = json!({ "browser_requests": true });
+    let rows = tools.call("history_search", all).await.unwrap();
     let row = |number: u64| {
         let begins = format!("#{number} ");
         let row = rows.lines().find(|line| line.starts_with(&begins));
@@ -2111,6 +2112,64 @@ async fn a_page_in_another_charset_reads_as_the_window_shows_it() {
         .await
         .unwrap();
     assert!(found.contains("#1 GET"), "{found}");
+}
+
+/// A browser asks for updates and for its own services all day, and a search
+/// showed the agent those instead of what the person did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_leaves_out_what_the_browser_sent_by_itself() {
+    let fixture = Fixture::start().await;
+    fixture.row("https", "shop.example.com", "/orders").await;
+    let store = &fixture.state.session().await.store;
+    let mut record = store.numbered(1).await.unwrap();
+    record.host = "updates.example.com".to_string();
+    for (name, value) in [
+        ("sec-fetch-dest", "empty"),
+        ("sec-fetch-site", "none"),
+        ("sec-fetch-mode", "no-cors"),
+    ] {
+        record.request.headers.push(HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+    }
+    for _ in 0..3 {
+        record.id = Uuid::new_v4();
+        record.sequence = 0;
+        store.insert(record.clone()).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let search = |arguments: Value| {
+        let tools = tools.clone();
+        async move { tools.call("history_search", arguments).await.unwrap() }
+    };
+    let left_out = "3 requests that the browser sent by itself are left out: \
+                    `browser_requests`: true gives them.\n";
+    for (arguments, rows) in [
+        (json!({}), true),
+        (json!({ "limit": 1 }), true),
+        (json!({ "method": "GET" }), true),
+        (json!({ "contains": "example" }), true),
+        (json!({ "query": "/orders" }), true),
+        (json!({ "host": "updates.example.com" }), false),
+        (json!({ "host": "updates", "contains": "example" }), false),
+    ] {
+        let found = search(arguments.clone()).await;
+        assert_eq!(found.contains("#1 GET"), rows, "{arguments}: {found}");
+        assert!(!found.contains("#2 "), "{arguments}: {found}");
+        assert!(found.ends_with(left_out), "{arguments}: {found}");
+    }
+    for arguments in [
+        json!({ "browser_requests": true }),
+        json!({ "browser_requests": true, "contains": "example" }),
+    ] {
+        let found = search(arguments.clone()).await;
+        assert!(found.contains("#4 GET"), "{arguments}: {found}");
+        assert!(found.contains("#1 GET"), "{arguments}: {found}");
+        assert!(!found.contains("left out"), "{arguments}: {found}");
+    }
+    let shop = search(json!({ "host": "shop" })).await;
+    assert!(!shop.contains("left out"), "{shop}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
