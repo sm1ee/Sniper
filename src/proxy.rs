@@ -2896,17 +2896,7 @@ async fn handle_forwardable_request(
     }
     let on_upgrade = is_websocket.then(|| hyper::upgrade::on(&mut request));
     let (mut parts, body) = request.into_parts();
-    // The URL may name the site alone, and the tunnel only where it goes.
-    if let Some(authority) = parts.uri.authority() {
-        parts.headers = with_host(std::mem::take(&mut parts.headers), authority.as_str());
-    }
-    // HTTP/2 names the site in the URI, as HTTP/1.1 does in `Host`. In a tunnel
-    // neither decides where the request goes.
-    if authority_override.is_some() && parts.version == Version::HTTP_2 {
-        if let Some(path) = parts.uri.path_and_query().cloned() {
-            parts.uri = path.into();
-        }
-    }
+    name_site_in_host(&mut parts, authority_override.is_some());
     if let Err(error) = validate_forwardable_host_headers(&parts.headers) {
         return record_http_rejection(
             &state,
@@ -3078,6 +3068,20 @@ async fn handle_forwardable_request(
         secure_special_host,
     ))
     .await
+}
+
+/// The URL may name the site alone, and the tunnel only where it goes.
+fn name_site_in_host(parts: &mut Parts, in_tunnel: bool) {
+    if let Some(authority) = parts.uri.authority() {
+        parts.headers = with_host(std::mem::take(&mut parts.headers), authority.as_str());
+    }
+    // HTTP/2 names the site in the URI, as HTTP/1.1 does in `Host`. In a tunnel
+    // neither decides where the request goes.
+    if in_tunnel && parts.version == Version::HTTP_2 {
+        if let Some(path) = parts.uri.path_and_query().cloned() {
+            parts.uri = path.into();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -7310,13 +7314,14 @@ impl Drop for ReadRequest {
         });
         let (state, started, scheme) = (self.state.clone(), self.started, self.scheme);
         let (none, ()) = Request::new(()).into_parts();
-        let client = std::mem::replace(&mut self.client, none);
+        let mut client = std::mem::replace(&mut self.client, none);
         let tunnel = self.tunnel.take();
         let work = async move {
             let (session, _owner) = match session {
                 Some(session) => session,
                 None => state.session_with_proxy_owner().await,
             };
+            name_site_in_host(&mut client, tunnel.is_some());
             let asked = client.extensions.get::<AskedName>();
             let (uri, headers) = (&client.uri, &client.headers);
             let uri = resolve_absolute_uri(uri, headers, scheme, tunnel.as_deref(), asked)
@@ -12935,6 +12940,41 @@ mod tests {
         assert_eq!(paths, ["/relay", "/shop"]);
         // The row that says why is still to come.
         assert!(lists_refusal(&session, "GET", "127.0.0.1:18943", "/poll").await);
+        drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // In a tunnel `:authority` is the site that is asked for, and not where the
+    // request goes.
+    #[tokio::test]
+    async fn an_http2_request_that_is_cut_has_the_server_of_its_tunnel_in_its_row() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-left-in-tunnel");
+        let session = state.session().await;
+        for tunnel in ["gw.example.com:8443", "192.0.2.10:443"] {
+            let request = Request::get("https://shop.example.com/cart?id=1");
+            let request = request.version(Version::HTTP_2);
+            let mut read = read_request(&state, &session, request, "https", Some(tunnel));
+            let gateway = tunnel.split(':').next().unwrap();
+            let asked = AskedName::in_tunnel_to(gateway, "shop.example.com").unwrap();
+            read.client.extensions.insert(asked);
+            drop(read);
+            let row = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let rows = session.store.snapshot(None).await;
+                    if let Some(row) = rows.into_iter().find(|row| row.host == tunnel) {
+                        break row;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let row = row.await;
+            let row = row.unwrap_or_else(|_| panic!("no row says {tunnel}"));
+            let host = &row.request.headers[0];
+            assert_eq!((&*host.name, &*host.value), ("host", "shop.example.com"));
+            assert_eq!((&*row.scheme, &*row.path), ("https", "/cart?id=1"));
+        }
+        assert_eq!(session.store.snapshot(None).await.len(), 2);
         drain_proxy_connections(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(data_dir);
     }
