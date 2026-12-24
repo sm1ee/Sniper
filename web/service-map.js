@@ -1985,6 +1985,8 @@
     let htmlGeneratorsAbort = null;
     let parametersAbort = null;
     let notCalledAbort = null;
+    // Names that the server returns and the person wants in a request.
+    const returnedChosen = new Set();
     // Both exports target the same clipboard. Latest intent wins even when
     // that write fails; an older fallback must not revive afterward.
     let copyActionId = 0;
@@ -3151,6 +3153,7 @@
       parametersAbort?.abort();
       parametersAbort = null;
       Object.assign(state, { parameters: null, parametersKey: null, parametersLoading: false, parametersError: "" });
+      returnedChosen.clear();
     }
     // Not the history version: every captured row moves it, and would reread
     // an open endpoint's parameters each poll.
@@ -3179,6 +3182,8 @@
           rows: count(result.rows), moreRows: result.more_rows === true, omitted: count(result.omitted_parameters), unreadBodies: count(result.unread_bodies),
           items: array(result.parameters).filter((item) => typeof item?.name === "string" && ["query", "form", "json", "multipart"].includes(item.location))
             .map((item) => ({ name: item.name, location: item.location, rows: count(item.rows), examples: array(item.examples).filter((value) => typeof value === "string") })),
+          newest: typeof result.newest === "string" ? result.newest : null,
+          returned: array(result.returned).filter((item) => typeof item?.name === "string").map(({ name, value }) => ({ name, value })),
         } : null;
         state.parametersError = result.available === true ? "" : array(result.reasons).includes("inactive_session") ? "Parameters are read only in the session the proxy records into." : "Parameters unavailable.";
       } catch {
@@ -4202,7 +4207,10 @@
         : state.parametersError ? `<p class="service-map-muted">${escape(state.parametersError)}</p>`
         : !result?.items.length ? `<p class="service-map-muted">No parameters in the newest ${rows(result?.rows || 0)}.</p>`
         : `<ul class="service-map-parameters">${result.items.map((item) => `<li><div><span class="service-map-parameter-name">${escape(item.name)}</span><span class="service-map-muted">${item.location} · ${rows(item.rows)}</span></div>${item.examples.length ? `<div class="service-map-parameter-values">${item.examples.map((value) => `<code>${escape(value)}</code>`).join("")}</div>` : ""}</li>`).join("")}</ul>${notes.length ? `<p class="service-map-muted">${notes.join(" · ")}.</p>` : ""}`;
-      return `<section class="service-map-parameters-section" aria-label="Parameters"><h4>Parameters</h4>${body}</section>`;
+      const returned = result?.returned.length && result.newest ? `<p class="service-map-returned">Returned, never sent: ${result.returned.map(({ name, value }) =>
+        `<button class="service-map-returned-field" type="button" data-service-returned="${escape(name)}" data-service-focus="returned:${escape(name)}" aria-pressed="${returnedChosen.has(name)}" title="${escape(JSON.stringify(value))}">${escape(name)}</button>`).join(", ")}${returnedChosen.size
+        ? ' <button class="secondary-action" type="button" data-service-returned-replay data-service-focus="returned-replay">Open in Replay</button>' : ""}</p>` : "";
+      return `<section class="service-map-parameters-section" aria-label="Parameters"><h4>Parameters</h4>${body}${returned}</section>`;
     }
     // Front-end technologies retained scripts, pages and asset URLs name, each
     // with the rows to open.
@@ -4499,6 +4507,13 @@
         state.detailTab = "evidence";
         if (data.serviceRelationEvidence) loadEvidence(data.serviceRelationEvidence);
         else renderDetail();
+      } else if (data.serviceReturned !== undefined) {
+        if (!returnedChosen.delete(data.serviceReturned)) returnedChosen.add(data.serviceReturned);
+        renderDetail();
+      } else if (data.serviceReturnedReplay !== undefined) {
+        const { newest, returned } = state.parameters || {}, actionId = replayActionId;
+        const fields = (returned || []).filter(({ name }) => returnedChosen.has(name)).map(({ name, value }) => [name, value]);
+        if (fields.length) sendToReplay?.(newest, () => actionId === replayActionId && visible, { fields });
       } else if (data.serviceNotCalled !== undefined) openNotCalled(Number(data.serviceNotCalled));
       else if (data.serviceEndpoint !== undefined) {
         if (state.view === "apis") {

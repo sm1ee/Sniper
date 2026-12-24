@@ -917,26 +917,50 @@ fn parameter_body(
 ) -> Option<String> {
     match (row.body.take(), row.locator, file) {
         (Some(body), _, _) => Some(body),
-        (None, Some(locator), Some(_))
-            if locator.len as usize > crate::service_map_parameters::MAX_ROW_BYTES
-                || locator.len as usize > *budget =>
-        {
-            None
-        }
         (None, Some(locator), Some(file)) => {
-            // Checked before it is charged: a row that is not read must not
-            // take from the rows after it.
-            validate_service_map_body_locator(
-                &inner.blocking_read(),
-                &row.key,
-                file_generation,
-                locator,
-            )
-            .ok()?;
-            *budget -= locator.len as usize;
-            crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
+            charge_row(inner, file_generation, budget, &row.key, locator).and_then(|()| {
+                crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
+            })
         }
         _ => Some(String::new()),
+    }
+}
+
+/// Takes a retained row from `budget`, if there is so much and the file still
+/// has the row there.
+fn charge_row(
+    inner: &RwLock<StoreInner>,
+    file_generation: Uuid,
+    budget: &mut usize,
+    key: &crate::service_map::EvidenceKey,
+    locator: crate::session::BodyLocator,
+) -> Option<()> {
+    let size = locator.len as usize;
+    if size > crate::service_map_parameters::MAX_ROW_BYTES || size > *budget {
+        return None;
+    }
+    // Checked before it is charged: a row that is not read must not take from
+    // the rows after it.
+    let inner = inner.blocking_read();
+    validate_service_map_body_locator(&inner, key, file_generation, locator).ok()?;
+    *budget -= size;
+    Some(())
+}
+
+/// Whether a row is of a path that differs from this one in its IDs alone, at
+/// the same origin.
+fn of_one_path<'a>(path: &'a str, origin: &'a str) -> impl Fn(&TransactionRecord) -> bool + 'a {
+    let grouped = |path: &str| crate::service_map::path_group(path).unwrap_or_else(|| path.into());
+    let group = grouped(path);
+    move |record| {
+        let (path, _) = path_and_query(&record.path);
+        // Most rows are told apart by the start of the path.
+        path.starts_with(group.split('{').next().unwrap_or(""))
+            && grouped(path) == group
+            && !record.is_a_guess()
+            && crate::service_map::canonical_origin(&format!("{}://{}", record.scheme, record.host))
+                .as_deref()
+                == Some(origin)
     }
 }
 
@@ -3427,7 +3451,8 @@ impl TransactionStore {
         path: &str,
     ) -> crate::service_map_parameters::EndpointParameters {
         use crate::service_map_parameters::{
-            EndpointParameters, ParameterTally, MAX_ROWS, MAX_TOTAL_BODY_BYTES,
+            read_bodies, EndpointParameters, ParameterTally, ReturnedTally, MAX_ANSWERS,
+            MAX_BODY_BYTES, MAX_ROWS, MAX_TOTAL_BODY_BYTES,
         };
         let mut result =
             EndpointParameters::new(session_id, origin.into(), method.into(), path.into());
@@ -3462,6 +3487,41 @@ impl TransactionStore {
             }
             inner.file_generation
         };
+        result.newest = rows.first().map(|row| row.key.record_id);
+        // What the answers have that no request sends: those of a read of the
+        // same path say as much as those of the update.
+        let mut answers = Vec::new();
+        if matches!(method, "POST" | "PUT" | "PATCH") {
+            let inner = self.inner.read().await;
+            let of_this = of_one_path(path, origin);
+            let of_this = inner
+                .entries
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|it| of_this(it.1));
+            for (index, record) in of_this.take(MAX_ANSWERS) {
+                let (_, query) = path_and_query(&record.path);
+                let generation = self.saved_cursor_generation;
+                let mut row = parameter_row(&inner, index, session_id, generation, query);
+                let retained = inner.is_authoritative(&record.id, index);
+                row.locator = retained
+                    .then(|| inner.locators.get(&record.id).copied())
+                    .flatten();
+                let answered = record.response.as_ref().filter(|response| {
+                    let kind = response.content_type.as_deref().unwrap_or("");
+                    kind.to_ascii_lowercase().contains("json")
+                        && matches!(record.status, Some(200..=299))
+                });
+                // An unsaved one is copied, and no larger than what is parsed
+                // of a request.
+                let body = answered.map(|response| match response.body_preview.len() {
+                    ..=MAX_BODY_BYTES => response.body_preview.clone(),
+                    _ => String::new(),
+                });
+                answers.push((row, body));
+            }
+        }
         let inner = Arc::clone(&self.inner);
         let storage_dir = self.storage_dir.clone();
         let task = tokio::task::spawn_blocking(move || {
@@ -3487,10 +3547,28 @@ impl TransactionStore {
                 );
                 read += 1;
             }
-            (tally.finish(), read, unread)
+            let mut returned = ReturnedTally::default();
+            for (row, answered) in answers {
+                let (sent, answered) = match (row.locator, file.as_mut()) {
+                    (Some(locator), Some(file)) => {
+                        let read =
+                            charge_row(&inner, file_generation, &mut budget, &row.key, locator)
+                                .and_then(|()| read_bodies(file, locator, row.key.record_id));
+                        let Some((sent, body)) = read else { continue };
+                        (sent, answered.map(|_| body))
+                    }
+                    _ => (row.body.unwrap_or_default(), answered),
+                };
+                returned.sent(row.query.as_deref(), row.content_type.as_deref(), &sent);
+                if let Some(answered) = answered {
+                    returned.answered(&answered);
+                }
+            }
+            (tally.finish(), read, unread, returned.finish())
         });
         match task.await {
-            Ok(((parameters, omitted), read, unread)) => {
+            Ok(((parameters, omitted), read, unread, returned)) => {
+                result.returned = returned;
                 result.parameters = parameters;
                 result.omitted_parameters = omitted;
                 result.rows = read;
@@ -8934,6 +9012,56 @@ pub(crate) mod tests {
                 text.contains(" 3 requests with a body were not read"),
                 "{text}"
             );
+        }
+
+        /// Read from memory and from the files alike.
+        #[tokio::test]
+        async fn parameters_name_what_the_answers_of_the_path_have_and_no_request_sends() {
+            let json = |sequence, method: &str, path: &str, sent: &str, answered: &str| {
+                let mut record = api_record(sequence, method, path, sent, 0);
+                if !sent.is_empty() {
+                    record.request.content_type = Some("application/json".into());
+                }
+                let response = record.response.as_mut().unwrap();
+                response.content_type = Some("application/json; charset=utf-8".into());
+                response.body_preview = answered.into();
+                response.body_size = answered.len();
+                record
+            };
+            let rows = [
+                json(1, "PATCH", "/users/7", r#"{"name":"A"}"#, r#"{"ok":true}"#),
+                json(
+                    2,
+                    "PATCH",
+                    "/users/8?full=1",
+                    r#"{"name":"A","nick":"a"}"#,
+                    "{}",
+                ),
+                // The answer to a read says as much.
+                json(
+                    3,
+                    "GET",
+                    "/users/9",
+                    "",
+                    r#"{"user":{"name":"A","nick":"a","role":"member"}}"#,
+                ),
+                json(4, "GET", "/users", "", r#"{"name":"A","other":1}"#),
+            ];
+            for saved in [false, true] {
+                let (store, dir) = fixture_store(&rows, saved).await;
+                let read = |method: &'static str, path: &'static str| {
+                    let origin = "https://api.example.com";
+                    store.service_map_parameters(Uuid::new_v4(), origin, method, path)
+                };
+                let update = read("PATCH", "/users/7").await;
+                let names: Vec<_> = update.returned.iter().map(|it| &*it.name).collect();
+                assert_eq!(names, ["role"], "saved: {saved}");
+                assert_eq!(update.newest, Some(rows[0].id));
+                // Nothing is sent with a read.
+                assert!(read("GET", "/users/9").await.returned.is_empty());
+                drop(store);
+                fs::remove_dir_all(dir).unwrap();
+            }
         }
 
         #[tokio::test]

@@ -27424,13 +27424,46 @@ function openReconEndpointInReplay(endpoint, sourceIsCurrent = () => false) {
 
 // A request that nobody made, with the headers of one to the same origin but
 // for those that are about its body and its answer.
-function openLikeRequestInReplay(record, { method, path }, isCurrent) {
+function openLikeRequestInReplay(record, { method, path, fields }, isCurrent) {
   const like = editableRequestFromRecord(record);
+  if (fields) {
+    const request = requestWithFields(like, fields);
+    return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: record.id }, isCurrent, "opening a request");
+  }
   const request = {
     ...like, method, path, body: "", body_encoding: "utf8", preview_truncated: false,
     headers: like.headers.filter(({ name }) => !/^(content-|transfer-encoding$|trailer$|expect$|range$|if-)/i.test(name)),
   };
   return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: null }, isCurrent, "opening a request");
+}
+
+// The request with these names and values in its body, which is not written
+// anew: a number too long for JavaScript would come out as another one.
+function requestWithFields(request, fields) {
+  const body = request.body || "";
+  const type = headerValue(request.headers, "content-type") || (body ? "" : "application/json");
+  const text = request.body_encoding !== "base64" && !request.preview_truncated;
+  let changed = null;
+  if (text && /^application\/x-www-form-urlencoded/i.test(type)) {
+    const more = new URLSearchParams(fields.map(([name, value]) => [name, typeof value === "string" ? value : JSON.stringify(value)]));
+    changed = body + (body ? "&" : "") + more;
+  } else if (text && /json/i.test(type)) {
+    let sent = {};
+    try { sent = JSON.parse(body || "{}"); } catch (_) { sent = null; }
+    const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
+    if (isObject(sent)) {
+      const more = fields.map(([name, value]) => `${JSON.stringify(name)}:${JSON.stringify(value)}`).join(",");
+      // `{"user": {…}}` has its fields one level down.
+      const inner = Object.values(sent), wrapped = inner.length === 1 && isObject(inner[0]);
+      const empty = !Object.keys(wrapped ? inner[0] : sent).length;
+      changed = (body || "{}").replace(wrapped ? /\}\s*\}\s*$/ : /\}\s*$/, (end) => `${empty ? "" : ","}${more}${end}`);
+    }
+  }
+  if (changed === null) throw new Error("Fields can be put into JSON or a form, and this body is neither.");
+  const headers = normalizedHeaders(request.headers).map((header) => (headerNameEquals(header, "content-length")
+    ? { ...header, value: String(new TextEncoder().encode(changed).length) } : header));
+  if (!body && !headerValue(headers, "content-type")) headers.push({ name: "Content-Type", value: type });
+  return { ...request, headers, body: changed };
 }
 
 function openBlankReplayTab() {

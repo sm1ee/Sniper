@@ -11157,6 +11157,12 @@ button.utility-button.replay-tab-add {
 .service-map-parameters li { padding: 6px 0; border-bottom: 1px solid var(--line); }
 .service-map-parameters li > div:first-child { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
 .service-map-parameter-name { font-family: var(--mono); color: var(--text); overflow-wrap: anywhere; }
+.service-map-returned { font-size: var(--font-xs); color: var(--text-soft); overflow-wrap: anywhere; }
+.service-map-returned-field { padding: 1px 3px; border: 0; border-radius: 4px; background: none; color: var(--text); font-family: var(--mono); font-size: inherit; cursor: pointer; }
+.service-map-returned-field:hover { background: var(--point-soft); }
+.service-map-returned-field[aria-pressed="true"] { background: var(--point-soft); box-shadow: inset 0 0 0 1px var(--point); }
+.service-map-returned-field:focus-visible { outline: 2px solid var(--point); outline-offset: 1px; }
+.service-map-returned .secondary-action { min-height: 0; padding: 2px 8px; font-size: var(--font-xs); }
 .service-map-parameter-values { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .service-map-parameter-values code { max-width: 100%; padding: 0 4px; border-radius: 4px; background: var(--panel-code); font-family: var(--mono); overflow-wrap: anywhere; }
 .service-map-origin-actions .secondary-action { min-height: 0; padding: 4px 10px; font-size: var(--font-xs); }

@@ -1240,6 +1240,16 @@ impl Tools {
             let shown = mask(name, header, &|value| self.stand_in(value));
             fields.insert("value".to_string(), json!(shown));
         }
+        // A parameter, with a few of the values it was sent with.
+        if let Some(name) = fields.get("name").and_then(Value::as_str) {
+            let name = name.to_string();
+            let sent = fields.get_mut("examples").and_then(Value::as_array_mut);
+            for value in sent.into_iter().flatten() {
+                if let Some(text) = value.as_str() {
+                    *value = json!(mask(&name, text, &|value| self.stand_in(value)));
+                }
+            }
+        }
         leave_out_taken(fields);
         let encoded = fields.get("body_encoding").is_some_and(|it| it == "base64");
         for (name, value) in fields.iter_mut() {

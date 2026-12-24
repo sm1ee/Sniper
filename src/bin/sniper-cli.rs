@@ -5376,13 +5376,20 @@ fn service_map_catalog_output_schema(mut schema: Value, exact_row: bool) -> Valu
 }
 
 fn service_map_parameters_output_schema() -> Value {
-    use sniper::service_map_parameters::{MAX_EXAMPLES, MAX_PARAMETERS, MAX_ROWS};
+    use sniper::service_map_parameters::{
+        MAX_ANSWERS, MAX_EXAMPLES, MAX_PARAMETERS, MAX_RETURNED, MAX_ROWS,
+    };
     let count = json!({"type":"integer","minimum":0});
     let parameter = service_map_object(json!({
         "name":{"type":"string"},
         "location":{"type":"string","enum":["query","form","json","multipart"]},
         "rows":{"type":"integer","minimum":1,"maximum":MAX_ROWS},
         "examples":{"type":"array","maxItems":MAX_EXAMPLES,"items":{"type":"string"},"description":"Distinct values as captured, each cut to 80 characters."}
+    }));
+    let returned = service_map_object(json!({
+        "name":{"type":"string"},
+        "rows":{"type":"integer","minimum":1,"maximum":MAX_ANSWERS},
+        "value":{"description":"As the newest answer that has it shows it."}
     }));
     let mut result = service_map_object(json!({
         "schema_version":{"type":"integer","enum":[1]},
@@ -5394,7 +5401,9 @@ fn service_map_parameters_output_schema() -> Value {
         "more_rows":{"type":"boolean","description":"More rows matched than were read."},
         "parameters":{"type":"array","maxItems":MAX_PARAMETERS,"items":parameter},
         "omitted_parameters":count,
-        "unread_bodies":{"type":"integer","minimum":1,"description":"Retained rows whose body was not read once the per-read byte budget was spent; their query strings still count."}
+        "unread_bodies":{"type":"integer","minimum":1,"description":"Retained rows whose body was not read once the per-read byte budget was spent; their query strings still count."},
+        "returned":{"type":"array","maxItems":MAX_RETURNED,"items":returned,"description":"For a POST, PUT or PATCH: fields that the JSON answers for this path have and no request to it sends, the most often returned first. The server may take one that it should not. Absent when there are none."},
+        "newest":{"type":"string","format":"uuid","description":"The newest request to the endpoint."}
     }));
     result["required"] = json!([
         "schema_version",
@@ -6726,7 +6735,7 @@ fn service_map_manifest_operations() -> Vec<CliOperationSpec> {
         ("target.service_map.packet.get", "scope service-map packet --session-id <uuid> --evidence-id <token> --variant <current|original>", "Read both retained current or original messages for one exact evidence key in the active session. Original fields are never synthesized. Explicit unavailable and body-unavailable states distinguish retention from empty content. Sensitive stored headers/body previews are returned without decoding, target requests, retries, UUID fallback or activation. The whole serialized response and disk row each have a 2 MiB limit; retained previews are not wire transcripts.", CliSideEffect::Read, false, &["session_id", "evidence_id", "variant"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000","variant":"current"})]);
         ("target.service_map.get", "scope service-map [--technology-catalog-version <1|2>]", "Read a bounded passive inventory from retained captured metadata. No requests to mapped services, scans, replay, or crawling. Counts include duplicate-ID rows; inspect completeness and unavailable fields. Catalog 2 is requested by default; explicit 1 limits coverage. Legacy servers return strict v1 with a stderr warning; negotiation never adds requests or retries.", CliSideEffect::Read, false, &[], vec![json!({}), json!({"session_id":"00000000-0000-0000-0000-000000000000","in_scope_only":true,"max_records":10000,"technology_catalog_version":2}), json!({"all_rows":true}), json!({"technology_catalog_version":1})]);
         ("target.service_map.body_references.get", "scope service-map body-references --session-id <uuid> --evidence-id <token>", "Explicitly read literal absolute HTTP(S) URL references from one retained UTF-8 HTML/JavaScript response preview. Active session only; inactive sessions return unavailable without loading or activation. Returns origins and preview-byte offsets, never body text or URL paths, queries, or credentials. No target requests or automatic/batch reads; references do not prove calls or ownership. Inspect status, completeness, truncation, reasons, and limits.", CliSideEffect::Read, false, &["session_id", "evidence_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000"})]);
-        ("target.service_map.parameters.get", "scope service-map parameters --session-id <uuid> --origin <origin> --method <method> --path <path>", "List the parameters one endpoint was called with, from its newest 200 retained rows: query string pairs and form, top-level JSON or multipart body fields, each with where it was sent, the rows that carried it and up to three values as captured, cut to 80 characters. Active session only; inactive sessions return unavailable without loading or activation. Reads retained request bodies from their first 64 KiB, at most 32 MiB per read; no target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin", "method", "path"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","method":"GET","path":"/search"})]);
+        ("target.service_map.parameters.get", "scope service-map parameters --session-id <uuid> --origin <origin> --method <method> --path <path>", "List the parameters one endpoint was called with, from its newest 200 retained rows: query string pairs and form, top-level JSON or multipart body fields, each with where it was sent, the rows that carried it and up to three values as captured, cut to 80 characters. For a POST, PUT or PATCH, `returned` has the fields that the JSON answers for the path have and no request sends. Active session only; inactive sessions return unavailable without loading or activation. Reads retained request bodies from their first 64 KiB, at most 32 MiB per read; no target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin", "method", "path"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","method":"GET","path":"/search"})]);
         ("target.service_map.unnamed.get", "scope service-map unnamed [--session-id <uuid>] [--kind banners|headers|cookies] [--limit <n>]", "List what no rule names across the session's whole map: Server and X-Powered-By banners, response header names and Set-Cookie names, each with how many origins and rows carried it, up to five of those origins and three evidence tokens. Most widespread first. Reads the same whole-history map as `scope service-map --all-rows`; no target requests. Judge a signal by opening its evidence, then record a conclusion with `capture http annotate`.", CliSideEffect::Read, false, &["session_id", "kind", "limit"], vec![json!({}), json!({"kind":"headers","limit":50})]);
         ("target.service_map.openapi.get", "scope service-map openapi --session-id <uuid> --origin <origin>", "Describe one origin's API as an OpenAPI 3.1 document built from all its retained rows: each method and path template with ID segments as {number}, {uuid}, {hex} or mixed {id}, query and body field names with native JSON types preserved and text types guessed from their values, response statuses and media types, and the credentials the rows showed as security schemes. No captured value is included; operations that only served pages or static files are left out, and at most 500 are listed. Active session only; an inactive session is refused without loading or activation. No target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com"})]);
         ("target.service_map.not_called.get", "scope service-map not-called [--session-id <uuid>]", "List the endpoints that captured scripts, forms and API descriptions of the hosts in Scope name and that no request of the session went to: the path as it was named, the method if it is known, the request that names it, and `like`, a request whose headers a new one can have. Static files, other sites and addresses that called paths start with are left out. No target requests.", CliSideEffect::Read, false, &[], vec![json!({})]);
@@ -14283,7 +14292,7 @@ fn validate_service_map_parameters_response(
     args: &ServiceMapParametersArgs,
 ) -> Result<()> {
     use sniper::service_map_parameters::{
-        MAX_EXAMPLES, MAX_EXAMPLE_CHARS, MAX_PARAMETERS, MAX_ROWS,
+        MAX_ANSWERS, MAX_EXAMPLES, MAX_EXAMPLE_CHARS, MAX_PARAMETERS, MAX_RETURNED, MAX_ROWS,
     };
     let valid = result.schema_version == 1
         && result.session_id == args.session_id
@@ -14292,6 +14301,8 @@ fn validate_service_map_parameters_response(
         && result.path == args.path
         && result.rows <= MAX_ROWS
         && result.parameters.len() <= MAX_PARAMETERS
+        && result.returned.len() <= MAX_RETURNED
+        && (result.returned.iter()).all(|field| (1..=MAX_ANSWERS).contains(&field.rows))
         && (result.available || !result.reasons.is_empty() && result.parameters.is_empty())
         && result.parameters.iter().all(|parameter| {
             ["query", "form", "json", "multipart"].contains(&parameter.location.as_str())
@@ -25191,6 +25202,15 @@ mod tests {
             super::validate_service_map_parameters_response(&overcounted, &args).is_err(),
             "more rows than were read"
         );
+        let mut returned = result.clone();
+        returned.returned = vec![sniper::service_map_parameters::ReturnedField {
+            name: "is_admin".into(),
+            rows: 1,
+            value: json!(false),
+        }];
+        assert!(super::validate_service_map_parameters_response(&returned, &args).is_ok());
+        returned.returned[0].rows = 0;
+        assert!(super::validate_service_map_parameters_response(&returned, &args).is_err());
         let mut located = result.clone();
         located.parameters[0].location = "cookie".into();
         assert!(super::validate_service_map_parameters_response(&located, &args).is_err());

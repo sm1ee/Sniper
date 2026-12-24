@@ -2075,6 +2075,46 @@ async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
     assert!(!other.contains(named), "{other}");
 }
 
+// A name and its value are two fields here, and the name is what tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_returned_field_that_signs_in_is_named_without_its_value() {
+    let fixture = Fixture::start().await;
+    let [sent, returned] = ["41f9a8b7c6d5e4f3a2b1", "52f9a8b7c6d5e4f3a2b1"];
+    let mut kind = HeaderMap::new();
+    kind.insert("content-type", "application/json".parse().unwrap());
+    let message = |body: String| MessageRecord::from_headers_and_body(&kind, body.as_bytes(), 4096);
+    let record = TransactionRecord::http(
+        chrono::Utc::now(),
+        "PATCH".into(),
+        "https".into(),
+        "shop.example.com".into(),
+        "/me".into(),
+        Some(200),
+        1,
+        message(format!(r#"{{"name":"A","password":"{sent}"}}"#)),
+        Some(message(format!(
+            r#"{{"name":"A","role":"member","api_key":"{returned}"}}"#
+        ))),
+        vec![],
+        None,
+        None,
+    );
+    let session = fixture.state.session().await;
+    session.store.insert(record).await;
+    let (tools, _messages) = fixture.agent();
+    let read = json!({
+        "operation": "target.service_map.parameters.get",
+        "input": { "origin": "https://shop.example.com", "method": "PATCH", "path": "/me" },
+    });
+    let read = tools.call("action", read).await.unwrap();
+    for name in ["role", "member", "api_key", "password"] {
+        assert!(read.contains(name), "{name}: {read}");
+    }
+    for value in [sent, returned] {
+        assert!(!read.contains(value), "{read}");
+    }
+}
+
 // No cookie and no known header of the session has these: their names tell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {

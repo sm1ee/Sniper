@@ -292,6 +292,14 @@ session, up to 64 KiB each; multipart gives names only.
 sniper-cli scope service-map parameters --session-id <active-session-uuid> --origin https://example.com --method GET --path /search
 ```
 
+For a POST, PUT or PATCH, **Returned, never sent** names the fields that JSON
+answers for the same path have (`is_admin`, `plan`) and no request to it sends,
+from its newest 50 rows and the most often returned first. A server that takes
+one of them lets its caller set what only it should. Click the ones to try, then
+**Open in Replay**: the newest such request, with those fields at the values that
+were returned. Nothing is sent. The names stand only beside an answer that shares
+a field with the requests, so a sign-in's token is not among them.
+
 **Not called** lists what the app names and no request went to: paths in captured
 scripts and in the scripts of pages, forms, and the operations of captured OpenAPI
 documents, for the hosts in Scope. `{id}` is where a script puts a value. A row
