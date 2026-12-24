@@ -2120,8 +2120,6 @@ fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> boo
     changed
 }
 
-/// Writes `state.json` for a snapshot whose transactions are taken out. The
-/// WebSocket records are in `snapshot.json`.
 /// What a load says of the TCP records that it could not read and renamed.
 fn left_out_connections(set_aside: &[PathBuf]) -> Option<EventLogEntry> {
     let name = set_aside.first()?.file_name()?;
@@ -2138,6 +2136,8 @@ fn left_out_connections(set_aside: &[PathBuf]) -> Option<EventLogEntry> {
     ))
 }
 
+/// Writes `state.json` for a snapshot whose transactions are taken out. The
+/// WebSocket records are in `snapshot.json`.
 fn write_state_without_traffic(storage_dir: &Path, snapshot: &StoredSessionSnapshot) -> Result<()> {
     let mut state_only = snapshot.clone();
     state_only.websockets.clear();
@@ -3159,10 +3159,12 @@ impl SessionRegistry {
                         .filter_map(|path| fs::metadata(path).ok())
                         .map(|metadata| metadata.len())
                         .sum();
-                    error.context(format!(
+                    // Without the path and the cause: a window shows this.
+                    warn!(?error, session_id = %id, "no room to open a session");
+                    anyhow!(
                         "opening the session needs about {} MB of free disk space",
                         bytes / 1_000_000 + 1
-                    ))
+                    )
                 })?;
             write_json(&snapshot_path(&storage_dir), &snapshot)?;
             // Keep state.json at least as fresh as snapshot.json so recovered
@@ -9439,7 +9441,10 @@ mod tests {
             let told = registry.refused_at_start().unwrap();
             let event = &active.event_log.list(None).await[0];
             let (name, reason) = event.message.split_once(": ").unwrap();
-            assert!(reason.contains("free disk space"), "{reason}");
+            assert_eq!(
+                reason,
+                "opening the session needs about 1 MB of free disk space"
+            );
             assert_eq!(
                 told,
                 format!("“{name}” did not open: {reason}. Requests are recorded in “Other”.")
