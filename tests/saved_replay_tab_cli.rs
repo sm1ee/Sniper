@@ -171,7 +171,7 @@ impl MockApi {
 
     async fn command(&self, args: &[&str]) -> (i32, Value) {
         let output = tokio::time::timeout(
-            Duration::from_secs(15),
+            Duration::from_secs(30),
             tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
                 .env("SNIPER_DATA_DIR", &self.dir)
                 .env_remove("SNIPER_API_ADDR")

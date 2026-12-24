@@ -1,0 +1,667 @@
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+use axum::{http::Uri, response::IntoResponse};
+use serde_json::{json, Value};
+
+use super::*;
+use crate::{
+    config::AppConfig,
+    model::{MessageRecord, ACCESS_NOTE},
+    runtime::RuntimeSettingsUpdate,
+};
+
+// No key that a scanner of this repository could take for a real one.
+const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
+const BOB: &str = "sid=9c8b7a6d5e4f3a2b1c0d";
+
+/// A shop in which each path is right or wrong in its own way.
+async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
+    let who = match cookie {
+        Some(ADA) => Some("ada"),
+        Some(BOB) => Some("bob"),
+        _ => None,
+    };
+    let order = json!({ "id": 1001, "owner": "ada", "street": "1 Main Street" });
+    let given = |data: Value| Json(data).into_response();
+    let refused = |status: StatusCode| (status, Json(json!({ "error": "no" }))).into_response();
+    match (uri.path(), who) {
+        ("/slow", _) => std::future::pending().await,
+        ("/news", _) => given(json!({ "news": "We are open" })),
+        // Public, and its head says who is signed in.
+        ("/stories/7", who) => page(who, ""),
+        // The same head and as long a text, and a little of somebody's data.
+        ("/receipts/7", None) => page(None, "Please log in."),
+        ("/receipts/7", who) => {
+            let sold = "Sold to Ada Lovelace, 1 Main Street, Springfield. Two tents, one lamp, \
+                        five ropes, paid by card on the fourth of May.";
+            page(who, sold)
+        }
+        // Lets everybody in.
+        ("/export/7", _) => given(order),
+        (_, None) if headers.contains_key("x-old") => {
+            (StatusCode::FOUND, [("location", "/login")]).into_response()
+        }
+        ("/soft/7", None) => given(json!({ "error": "Sign in first" })),
+        // Sends a visitor home, and one that asks too often away.
+        ("/bills/7", None) => (StatusCode::FOUND, [("location", "/")]).into_response(),
+        ("/busy/7", None) => refused(StatusCode::TOO_MANY_REQUESTS),
+        (_, None) => refused(StatusCode::UNAUTHORIZED),
+        ("/orders/1001", Some("ada")) => given(order),
+        ("/orders/1001", _) => refused(StatusCode::FORBIDDEN),
+        // Asks for a sign-in, and not for whose.
+        ("/invoices/7" | "/soft/7" | "/bills/7" | "/busy/7", _) => given(order),
+        ("/stats", _) => {
+            let at = ASKED.fetch_add(1, Ordering::SeqCst);
+            given(json!({
+                "now": format!("2026-01-02T10:{:02}:{:02}Z", at / 60 % 60, at % 60),
+                "request": Uuid::new_v4(),
+                "orders": 412,
+            }))
+        }
+        // Wants a second sign-in of whoever is not at home in it.
+        ("/vault/7", Some("bob")) => refused(StatusCode::UNAUTHORIZED),
+        ("/vault/7", _) => given(order),
+        ("/me", Some(who)) => given(json!({ "name": who })),
+        // An error, with 200.
+        ("/notes/7", Some("ada")) => given(json!({ "text": "buy milk" })),
+        ("/notes/7", _) => given(json!({ "error": "This is not yours" })),
+        _ => refused(StatusCode::NOT_FOUND),
+    }
+}
+
+fn page(who: Option<&str>, text: &str) -> axum::response::Response {
+    let links = match who {
+        Some(_) => "<a href=/my>My page</a> | <a href=/bye>Log out</a>",
+        None => "<a href=/login>Log in</a> | <a href=/join>Join</a>",
+    };
+    let story = "The shop has moved to a larger house by the river. ".repeat(20);
+    let page =
+        format!("<html><body><nav>{links}</nav>\n<p>{story}</p>\n<p>{text}</p></body></html>");
+    axum::response::Html(page).into_response()
+}
+
+struct App {
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    data_dir: PathBuf,
+    shop: SocketAddr,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.data_dir);
+    }
+}
+
+impl App {
+    async fn new() -> Self {
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let data_dir = std::env::temp_dir().join(format!("sniper-access-{}", Uuid::new_v4()));
+        let config = AppConfig {
+            proxy_addr: any,
+            ui_addr: any,
+            max_entries: 500,
+            max_transaction_entries: 500,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        };
+        let state = Arc::new(AppState::new(config).unwrap());
+        let listener = tokio::net::TcpListener::bind(any).await.unwrap();
+        let shop_at = listener.local_addr().unwrap();
+        let shop = axum::Router::new().fallback(shop);
+        tokio::spawn(async move { axum::serve(listener, shop).await.unwrap() });
+        Self {
+            session: state.session().await,
+            state,
+            data_dir,
+            shop: shop_at,
+        }
+    }
+
+    /// Puts a request of a browser in History.
+    async fn walk(&self, path: &str, headers: &[(&'static str, &str)]) -> Uuid {
+        let headers: HeaderMap = headers
+            .iter()
+            .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+            .collect();
+        let message = |headers| MessageRecord::from_headers_and_body(headers, &[], 0);
+        let record = TransactionRecord::http(
+            Utc::now(),
+            "GET".to_string(),
+            "http".to_string(),
+            self.shop.to_string(),
+            path.to_string(),
+            Some(200),
+            1,
+            message(&headers),
+            Some(message(&HeaderMap::new())),
+            Vec::new(),
+            None,
+            None,
+        );
+        let id = record.id;
+        self.session.store.insert(record).await;
+        id
+    }
+
+    async fn save(&self, name: &str, cookie: &str) {
+        let id = self.walk("/", &[("cookie", cookie)]).await;
+        let record = self.session.store.get(id).await.unwrap();
+        let sign_ins = &self.state.sign_ins;
+        sign_ins
+            .save(self.session.id(), name, &record)
+            .await
+            .unwrap();
+    }
+
+    async fn ask(&self, body: Value) -> Result<Value, ApiError> {
+        let mut asked = json!({ "session_id": self.session.id() });
+        let fields = asked.as_object_mut().unwrap();
+        fields.extend(body.as_object().unwrap().clone());
+        let asked = serde_json::from_value(asked).unwrap();
+        let state = State(Arc::clone(&self.state));
+        start(state, HeaderMap::new(), Json(asked))
+            .await
+            .map(|it| it.0)
+    }
+
+    async fn check(&self, body: Value) -> AccessCheck {
+        let started = self.ask(body).await.unwrap();
+        let id = started["id"].as_str().unwrap().parse().unwrap();
+        for _ in 0..3_000 {
+            let check = self.session.access.get(id).unwrap();
+            if !check.summary.running {
+                return check;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the check did not end");
+    }
+
+    /// The notes of the rows that were sent, and what each signed in with.
+    async fn sent(&self) -> Vec<(TransactionRecord, Vec<(String, String)>)> {
+        let mut sent = Vec::new();
+        for row in self.session.store.list(&Default::default()).await {
+            let record = self.session.store.get(row.id).await.unwrap();
+            if record.notes.iter().any(|note| note == ACCESS_NOTE) {
+                let with = credentials(&record.request.headers);
+                sent.push((record, with));
+            }
+        }
+        sent
+    }
+}
+
+fn verdicts(check: &AccessCheck) -> Vec<(&str, Option<Verdict>, Option<Verdict>, bool)> {
+    let rows = check.rows.iter().map(|row| {
+        let of = |it: Option<&AccessAnswer>| it.and_then(|it| it.verdict);
+        let nobody = of(row.signed_out.as_ref());
+        (
+            &*row.path,
+            of(row.accounts.get("bob")),
+            nobody,
+            row.stands_out,
+        )
+    });
+    rows.collect()
+}
+
+#[tokio::test]
+async fn the_answers_that_others_get_too_stand_out() {
+    use Verdict::*;
+    let app = App::new().await;
+    app.save("ada", ADA).await;
+    app.save("bob", BOB).await;
+    let mut ids = Vec::new();
+    let paths = [
+        "/orders/1001",
+        "/invoices/7",
+        "/export/7",
+        "/me",
+        "/news",
+        "/stats",
+        "/notes/7",
+        "/soft/7",
+        "/stories/7",
+        "/receipts/7",
+        "/bills/7",
+        "/busy/7",
+    ];
+    for path in paths {
+        ids.push(
+            app.walk(path, &[("cookie", ADA), ("if-none-match", "\"1\"")])
+                .await,
+        );
+    }
+    let check = app
+        .check(json!({ "requests": ids, "as": ["bob"], "signed_out": true }))
+        .await;
+    let expected = vec![
+        ("/invoices/7", Some(Same), Some(Refused), true),
+        ("/stats", Some(Same), Some(Refused), true),
+        ("/soft/7", Some(Same), Some(Different), true),
+        ("/receipts/7", Some(Same), Some(Different), true),
+        ("/bills/7", Some(Same), Some(Unclear), true),
+        ("/orders/1001", Some(Refused), Some(Refused), false),
+        ("/export/7", Some(Same), Some(Same), false),
+        ("/me", Some(Different), Some(Refused), false),
+        ("/news", Some(Same), Some(Same), false),
+        ("/notes/7", Some(Different), Some(Refused), false),
+        ("/stories/7", Some(Same), Some(Unclear), false),
+        ("/busy/7", Some(Same), Some(Unclear), false),
+    ];
+    assert_eq!(verdicts(&check), expected);
+    let summary = &check.summary;
+    assert_eq!((summary.endpoints, summary.stand_out), (12, 5));
+    assert_eq!((summary.planned, summary.sent), (48, 48));
+    assert!(!summary.stopped && summary.ended.is_empty());
+    assert!(check
+        .rows
+        .iter()
+        .all(|row| row.owner.as_deref() == Some("ada")));
+
+    // Each went out as who it says, and is no sign that the site has its path.
+    let sent = app.sent().await;
+    let count = |cookie: Option<&str>| {
+        let with: Vec<_> = cookie
+            .iter()
+            .map(|it| ("cookie".to_string(), it.to_string()))
+            .collect();
+        sent.iter().filter(|(_, sent)| *sent == with).count()
+    };
+    assert_eq!(
+        (count(Some(ADA)), count(Some(BOB)), count(None)),
+        (24, 12, 12)
+    );
+    assert!(sent
+        .iter()
+        .all(|(it, _)| it.is_a_guess() && it.is_sent_by_sniper()));
+    let conditional = |it: &TransactionRecord| it.request.header_value("if-none-match").is_some();
+    assert!(!sent.iter().any(|(it, _)| conditional(it)));
+    let given = &check.rows[0].accounts["bob"];
+    let given =
+        |it: &TransactionRecord| Some(it.id) == given.request && Some(it.sequence) == given.number;
+    assert!(sent.iter().any(|(it, with)| given(it) && with[0].1 == BOB));
+
+    // Its own rows do not stand for an endpoint when it is run again.
+    let all: Vec<_> = app.session.store.list(&Default::default()).await;
+    let all: Vec<_> = all.iter().map(|it| it.id).collect();
+    let plan = Plan::of(&app.session, &app.state.sign_ins, &all).await;
+    for endpoint in &plan.endpoints {
+        let record = app.session.store.get(endpoint.request).await.unwrap();
+        assert!(!record.is_sent_by_sniper(), "{}", record.path);
+    }
+}
+
+#[tokio::test]
+async fn the_request_of_one_account_does_not_stand_for_that_of_another() {
+    let app = App::new().await;
+    app.save("bob", BOB).await;
+    let ids = [
+        app.walk("/orders/1001", &[("cookie", ADA)]).await,
+        // Bob signed in later, and saw his own.
+        app.walk("/orders/2002", &[("cookie", BOB)]).await,
+        app.walk("/orders/2003", &[("cookie", BOB)]).await,
+    ];
+    let check = app.check(json!({ "requests": ids, "as": ["bob"], "signed_out": true }));
+    let check = check.await;
+    assert_eq!(
+        check.summary.left_out,
+        BTreeMap::from([(LeftOut::Duplicate, 1)])
+    );
+    let row = check.rows.iter().find(|row| row.path == "/orders/1001");
+    let row = row.expect("the request of ada");
+    assert_eq!(row.owner, None);
+    assert_eq!(row.accounts["bob"].verdict, Some(Verdict::Refused));
+}
+
+#[tokio::test]
+async fn nothing_goes_out_before_it_is_asked_for() {
+    let app = App::new().await;
+    app.save("bob", BOB).await;
+    let mut ids = vec![
+        app.walk("/orders/1001", &[("cookie", ADA)]).await,
+        app.walk("/orders/1002", &[("cookie", ADA)]).await,
+        app.walk("/logout", &[("cookie", ADA)]).await,
+        app.walk("/news", &[]).await,
+        Uuid::new_v4(),
+    ];
+    let preview = app.ask(json!({ "requests": ids, "signed_out": true, "preview": true }));
+    let preview: AccessPreview = serde_json::from_value(preview.await.unwrap()).unwrap();
+    assert_eq!(
+        (preview.chosen, preview.endpoints, preview.planned),
+        (5, 1, 3)
+    );
+    // One that could be asked for too.
+    assert_eq!(preview.accounts, ["bob"]);
+    assert_eq!(preview.hosts, [format!("http://{}", app.shop)]);
+    let left_out = [
+        (LeftOut::Duplicate, 1),
+        (LeftOut::SignsOut, 1),
+        (LeftOut::NoSignIn, 1),
+        (LeftOut::Gone, 1),
+    ];
+    assert_eq!(preview.left_out, BTreeMap::from(left_out));
+
+    let why = |answer: Result<Value, ApiError>| answer.unwrap_err();
+    let bad = StatusCode::BAD_REQUEST;
+    let none = app.ask(json!({ "requests": ids, "as": [] })).await;
+    assert_eq!(
+        why(none),
+        (bad, "Choose an account, or signed out.".to_string())
+    );
+    let eve = app.ask(json!({ "requests": ids, "as": ["eve"] })).await;
+    assert_eq!(
+        why(eve),
+        (bad, "There is no sign-in with the name eve.".to_string())
+    );
+    let nothing = ids.split_off(2);
+    let nothing = app
+        .ask(json!({ "requests": nothing, "signed_out": true }))
+        .await;
+    let (status, text) = why(nothing);
+    assert_eq!(status, bad);
+    assert!(
+        text.starts_with("There is nothing to check: left out "),
+        "{text}"
+    );
+    // By its number too, which is the first after the one that was saved.
+    let by_number = json!({ "requests": ["#2"], "signed_out": true, "preview": true });
+    assert_eq!(app.ask(by_number).await.unwrap()["endpoints"], 1);
+    let gone = app
+        .ask(json!({ "requests": ["999"], "signed_out": true }))
+        .await;
+    assert_eq!(
+        why(gone),
+        (bad, "History does not have request 999.".to_string())
+    );
+    assert!(app.sent().await.is_empty() && app.session.access.list().is_empty());
+}
+
+#[tokio::test]
+async fn nothing_goes_out_where_nobody_else_is_asked() {
+    let app = App::new().await;
+    app.save("ada", ADA).await;
+    app.save("bob", BOB).await;
+    let here = app.walk("/me", &[("cookie", ADA)]).await;
+    // Bob is saved for no other host.
+    let mut elsewhere = app.session.store.get(here).await.unwrap();
+    elsewhere.id = Uuid::new_v4();
+    elsewhere.host = "other.example.com".to_string();
+    let ids = [here, elsewhere.id];
+    app.session.store.insert(elsewhere).await;
+    let count = |body: Value| {
+        let mut body = body;
+        body["requests"] = json!(ids);
+        body["preview"] = json!(true);
+        app.ask(body)
+    };
+    let bob = count(json!({ "as": ["bob"] })).await.unwrap();
+    let left_out = json!({ "no_other_account": 1 });
+    assert_eq!((&bob["planned"], &bob["left_out"]), (&json!(3), &left_out));
+    let hosts = json!([format!("http://{}", app.shop)]);
+    assert_eq!(bob["hosts"], hosts);
+    // Signed out is somebody else everywhere, and the dialog has not asked yet.
+    let both = count(json!({ "as": ["bob"], "signed_out": true }))
+        .await
+        .unwrap();
+    assert_eq!(
+        (&both["endpoints"], &both["planned"]),
+        (&json!(2), &json!(7))
+    );
+    let nobody = count(json!({})).await.unwrap();
+    assert_eq!(nobody["endpoints"], 2);
+    // The one whose requests they are.
+    let (status, why) = count(json!({ "as": ["ada"] })).await.unwrap_err();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        why,
+        "There is nothing to check: left out 2 without another account."
+    );
+}
+
+#[tokio::test]
+async fn an_owner_who_gets_nothing_is_no_measure() {
+    let app = App::new().await;
+    app.save("bob", BOB).await;
+    let old = [("cookie", "sid=0a1b2c3d4e5f6a7b8c9d"), ("x-old", "1")];
+    let ids = [
+        app.walk("/invoices/7", &old).await,
+        app.walk("/slow", &[("cookie", ADA)]).await,
+        app.walk("/gone", &[("cookie", ADA)]).await,
+    ];
+    let check = app.check(json!({ "requests": ids, "as": ["bob"], "signed_out": true }));
+    let check = check.await;
+    let why = |at: usize| check.rows[at].not_judged.as_deref().unwrap();
+    assert_eq!(why(0), "Looks signed out");
+    assert_eq!(why(2), "The owner gets 404");
+    assert!(why(1).to_lowercase().contains("timed out"), "{}", why(1));
+    // Nobody else is asked then.
+    assert_eq!(check.summary.sent, 3);
+    let log = app.session.event_log.list(Some(1)).await;
+    assert_eq!(
+        log[0].message,
+        "3 requests sent, 0 of 3 endpoints stand out, 3 not judged"
+    );
+    assert_eq!(check.summary.stand_out, 0);
+    assert!(check
+        .rows
+        .iter()
+        .all(|row| row.accounts.is_empty() && row.signed_out.is_none()));
+}
+
+#[tokio::test]
+async fn an_account_that_is_signed_out_is_named() {
+    let app = App::new().await;
+    app.save("bob", "sid=0a1b2c3d4e5f6a7b8c9d").await;
+    let ids = [
+        app.walk("/invoices/7", &[("cookie", ADA)]).await,
+        app.walk("/me", &[("cookie", ADA)]).await,
+        // Whoever asks is given this one.
+        app.walk("/news", &[("cookie", ADA)]).await,
+        app.walk("/soft/7", &[("cookie", ADA)]).await,
+        app.walk("/stories/7", &[("cookie", ADA)]).await,
+    ];
+    for signed_out in [false, true] {
+        let asked = match signed_out {
+            true => &ids[..],
+            false => &ids[..3],
+        };
+        let check =
+            app.check(json!({ "requests": asked, "as": ["bob"], "signed_out": signed_out }));
+        let check = check.await;
+        assert_eq!(check.summary.ended, ["bob"], "{signed_out}");
+        let row = check.rows.iter().find(|row| row.path == "/invoices/7");
+        let row = row.unwrap();
+        assert_eq!(row.accounts["bob"].verdict, Some(Verdict::Refused));
+        assert_eq!(row.signed_out.is_some(), signed_out);
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_one_page_turns_away_is_not_signed_out() {
+    let app = App::new().await;
+    app.save("bob", BOB).await;
+    let ids = [
+        app.walk("/vault/7", &[("cookie", ADA)]).await,
+        app.walk("/news", &[("cookie", ADA)]).await,
+        app.walk("/me", &[("cookie", ADA)]).await,
+    ];
+    for signed_out in [false, true] {
+        let check = app.check(json!({ "requests": ids, "as": ["bob"], "signed_out": signed_out }));
+        assert!(check.await.summary.ended.is_empty(), "{signed_out}");
+    }
+}
+
+#[tokio::test]
+async fn a_rule_that_changes_the_sign_in_says_nothing_of_the_account() {
+    let app = App::new().await;
+    app.save("bob", BOB).await;
+    let rule = json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+        "target": "header_value", "search": BOB, "replace": ADA, "regex": false,
+        "case_sensitive": true,
+    });
+    let rules = vec![serde_json::from_value(rule).unwrap()];
+    app.session.match_replace.replace_all(rules).await;
+    let id = app.walk("/orders/1001", &[("cookie", ADA)]).await;
+    let check = app.check(json!({ "requests": [id], "as": ["bob"] })).await;
+    let answer = &check.rows[0].accounts["bob"];
+    assert_eq!(answer.verdict, Some(Verdict::Unclear));
+    assert_eq!(
+        answer.why.as_deref(),
+        Some("A Replace rule changed the sign-in")
+    );
+    assert!(!check.rows[0].stands_out);
+}
+
+#[tokio::test]
+async fn a_rule_that_changes_the_host_sends_no_sign_in_there() {
+    let app = App::new().await;
+    app.save("bob", BOB).await;
+    let id = app.walk("/invoices/7", &[("cookie", ADA)]).await;
+    let rule = json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+        "target": "header_value", "search": "127.0.0.1", "replace": "localhost", "regex": false,
+        "case_sensitive": true,
+    });
+    let rules = vec![serde_json::from_value(rule).unwrap()];
+    app.session.match_replace.replace_all(rules).await;
+    let check = app.check(json!({ "requests": [id], "as": ["bob"], "signed_out": true }));
+    let check = check.await;
+    let why = check.rows[0].not_judged.as_deref().unwrap_or_default();
+    assert!(why.contains("somewhere else"), "{why:?}");
+    assert_eq!(check.summary.sent, 0);
+    assert!(app.sent().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_leaves_what_is_done() {
+    let app = App::new().await;
+    let mut ids = vec![app.walk("/news", &[("cookie", ADA)]).await];
+    for path in ["/slow", "/slow/a", "/slow/b"] {
+        ids.push(app.walk(path, &[("cookie", ADA)]).await);
+    }
+    let delay = json!({ "min_ms": 100, "max_ms": 100 });
+    let body = json!({ "requests": ids, "signed_out": true, "delay": delay });
+    let started = app.ask(body.clone()).await.unwrap();
+    let id: Uuid = started["id"].as_str().unwrap().parse().unwrap();
+    assert!(app.session.access.is_running());
+    assert_eq!(app.session.activity().await.0, ["access"]);
+    let (status, _) = app.ask(body).await.unwrap_err();
+    assert_eq!(status, StatusCode::CONFLICT);
+    while app.session.access.get(id).unwrap().rows.is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let state = State(Arc::clone(&app.state));
+    let session_id = app.session.id();
+    let stopped = stop(state, Path(id), Json(SessionQuery { session_id })).await;
+    let stopped = stopped.unwrap().0;
+    assert!(stopped.summary.stopped && !stopped.summary.running);
+    assert_eq!(stopped.rows.len(), 1, "{:?}", stopped.rows);
+    assert!(!app.session.access.is_running() && !app.session.access.stop(None).await);
+    // The one that was out then has a row in History too.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !app.sent().await.iter().any(|(it, _)| it.path == "/slow") {
+        assert!(Instant::now() < deadline, "no row for /slow");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(stopped.summary.sent, app.sent().await.len());
+    let log = app.session.event_log.list(Some(1)).await;
+    assert_eq!(
+        (&*log[0].source, &*log[0].title),
+        ("access", "Access check stopped")
+    );
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_checks_and_sends_nothing() {
+    let app = App::new().await;
+    let id = app.walk("/news", &[("cookie", ADA)]).await;
+    let check = app
+        .check(json!({ "requests": [id], "signed_out": true }))
+        .await;
+    let mut kept = app.session.access.snapshot();
+    let mut running = check.clone();
+    running.summary.id = Uuid::new_v4();
+    running.summary.running = true;
+    running.summary.finished_at = None;
+    kept.push(running);
+    let kept: Vec<AccessCheck> = serde_json::from_value(json!(kept)).unwrap();
+    let store = AccessStore::from_snapshot(kept);
+    let list = store.list();
+    assert!(list[0].stopped && !list[0].running && list[0].finished_at.is_some());
+    assert!(!list[1].stopped);
+    assert_eq!(json!(store.get(list[1].id)), json!(Some(check)));
+}
+
+// Each save writes the rows of every check of the session again.
+#[tokio::test]
+async fn rows_that_come_fast_do_not_each_ask_for_a_save() {
+    let app = App::new().await;
+    let mut ids = Vec::new();
+    for at in 0..30 {
+        ids.push(app.walk(&format!("/{at}x"), &[("cookie", ADA)]).await);
+    }
+    let delay = json!({ "min_ms": 100, "max_ms": 100 });
+    let body = json!({ "requests": ids, "signed_out": true, "delay": delay });
+    app.ask(body).await.unwrap();
+    let kept = app.session.storage_dir().join("state.json");
+    let read = || {
+        let state: Value = serde_json::from_slice(&std::fs::read(&kept).ok()?).ok()?;
+        Some(state["access_checks"][0]["rows"].as_array()?.len())
+    };
+    let mut saved = Vec::new();
+    while app.session.access.is_running() {
+        saved.extend(read().filter(|rows| *rows > 0));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    saved.dedup();
+    assert!(saved.len() <= 1, "{saved:?}");
+    while app.session.state_persist_pending() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(read(), Some(30));
+}
+
+#[tokio::test]
+async fn old_checks_go_when_the_rows_are_too_many() {
+    let app = App::new().await;
+    let id = app.walk("/news", &[("cookie", ADA)]).await;
+    let body = json!({ "requests": [id], "signed_out": true });
+    let one = app.check(body.clone()).await;
+    let with = |rows: usize| {
+        let mut check = one.clone();
+        check.summary.id = Uuid::new_v4();
+        check.rows = vec![check.rows[0].clone(); rows];
+        check
+    };
+    let old = vec![with(10), with(MOST_ROWS - 100), with(99)];
+    let ids: Vec<_> = old.iter().map(|it| it.summary.id).collect();
+    *app.session.access.checks.lock().unwrap() = old;
+    let new = app.check(body).await.summary.id;
+    let list: Vec<_> = app.session.access.list().iter().map(|it| it.id).collect();
+    assert_eq!(list, [new, ids[2], ids[1]]);
+}
+
+#[tokio::test]
+async fn scope_holds_for_what_is_sent() {
+    let app = App::new().await;
+    let id = app.walk("/news", &[("cookie", ADA)]).await;
+    let scope = RuntimeSettingsUpdate {
+        scope_patterns: Some(vec!["shop.example.com".to_string()]),
+        ..Default::default()
+    };
+    app.session.runtime.update(scope).await.unwrap();
+    let (_, why) = app
+        .ask(json!({ "requests": [id], "signed_out": true }))
+        .await
+        .unwrap_err();
+    assert_eq!(why, "There is nothing to check: left out 1 outside Scope.");
+}

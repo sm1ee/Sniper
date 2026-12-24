@@ -286,7 +286,7 @@ test("the Scan tool is registered where the UI and the server keep their tool li
   assert.doesNotMatch(shell, /Consent/);
   // Each risk the server allows has its box, and dos has none.
   const boxes = [...html.matchAll(/data-risk="([^"]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(boxes, templates.RISKS);
+  assert.deepEqual(boxes.join(" ").split(" "), templates.RISKS);
   assert.ok(!boxes.includes("dos"));
   assert.match(app, /getSessionId: currentSessionId,\s*openRecord: jumpToTransaction/);
   assert.equal((app.match(/templatesController\?\.syncSession\(\)/g) || []).length, 2);
@@ -351,6 +351,8 @@ async function listFixture(items, arrowStep, {
   };
   const status = { state: "idle", library, templates: items.length, passive_supported: 0, passive_enabled: 0, ...libraryStatus };
   const urls = [];
+  // `preview` in it answers the next counts of a scan.
+  const fixture = {};
   const timers = [];
   const controller = templates.createController({
     root: shell, getSessionId: () => sessionId, getScopeIncludeCount: () => scopeCount, arrowStep, openRecord,
@@ -372,7 +374,7 @@ async function listFixture(items, arrowStep, {
           : String(url).startsWith("/api/templates/auto") ? Object.assign(auto, init.method === "POST" ? JSON.parse(init.body) : {})
             : String(url).startsWith("/api/templates/scans") && init.method === "POST"
               ? (JSON.parse(init.body).preview
-                ? { requests: 3, templates: 1, targets: JSON.parse(init.body).targets, max_requests: 10000 }
+                ? fixture.preview || { requests: 3, templates: 1, targets: JSON.parse(init.body).targets, max_requests: 10000 }
                 : { id: "example-job", session_id: sessionId, status: "running", targets: JSON.parse(init.body).targets })
             : String(url).startsWith("/api/templates/scans/") ? jobs.find((job) => String(url).includes(job.id))
               : String(url).startsWith("/api/templates/scans") ? { session_id: sessionId, jobs }
@@ -389,7 +391,7 @@ async function listFixture(items, arrowStep, {
     for (const timer of timers.splice(0)) if (timer.live) timer.callback();
     await settle();
   };
-  return { controller, els, doc, urls, sent, runTimers, jobs, rows: () => els.get("#templatesRows").children };
+  return Object.assign(fixture, { controller, els, doc, urls, sent, runTimers, jobs, rows: () => els.get("#templatesRows").children });
 }
 
 test("the auto scan request carries its hosts and pace, and turning it on is the consent", () => {
@@ -404,7 +406,7 @@ test("the auto scan request carries its hosts and pace, and turning it on is the
   assert.throws(() => templates.autoRequest({ ...values, rate: "0" }, "s-1", true), /from 1 to 50/);
   assert.throws(() => templates.autoRequest(values, null, true), /session/);
   // The card's badge says On or Off.
-  assert.equal(templates.autoLine({ enabled: false, templates: 0 }), "0 templates");
+  assert.equal(templates.autoLine({ enabled: false, templates: 0 }), "No templates on");
   assert.equal(
     templates.autoLine({ enabled: true, templates: 12, scanned: 1, queued: 3 }),
     "12 templates · 1 host scanned · 3 waiting",
@@ -565,7 +567,7 @@ test("a current library keeps Download hidden, and the menu switches channel", a
   assert.deepEqual(f.sent.at(-1), { url: "/api/templates/library/download", body: { acknowledged: true, channel: "release" } });
   f.controller.dispose();
 });
-test("Start scan is ready at once and sends the form as it stands, and the plan follows the form", async () => {
+test("Start scan waits for a target and a template to send, and the plan follows the form", async () => {
   const items = [{ id: "example-active", name: "Example Active", severity: "high", tags: [], active_supported: true }];
   const f = await listFixture(items, () => 0, { sessionId: "s-1" });
   const start = f.els.get("#templatesScanStart");
@@ -574,17 +576,23 @@ test("Start scan is ready at once and sends the form as it stands, and the plan 
   f.els.get("#templatesScanRate").value = "10";
   f.els.get("#templatesScanConcurrency").value = "4";
   f.els.get("#templatesScanMaxRequests").value = "10000";
-  assert.equal(start.disabled, false, "nothing to do before Start");
+  assert.equal(start.disabled, true, "no target");
   start.dispatch("click", {});
   await settle();
-  assert.match(f.els.get("#templatesScanNotice").textContent, /Name at least one target/);
   assert.equal(f.sent.filter((sent) => sent.url === "/api/templates/scans").length, 0);
 
   f.els.get("#templatesScanTargets").value = "https://app.example.com";
   f.els.get("#templatesScanTargets").dispatch("input", {});
-  // The form changed, so the last refusal no longer applies.
-  assert.equal(f.els.get("#templatesScanNotice").textContent, "");
+  assert.equal(start.disabled, false, "nobody waits for the count");
+  f.preview = { templates: 0, requests: 0, targets: [] };
   await f.runTimers();
+  assert.equal(start.disabled, true, "nothing to send");
+  assert.match(f.els.get("#templatesScanPlan").textContent, /No template/);
+  // A template turned on counts the form again.
+  f.preview = undefined;
+  f.els.get("#templatesEnableShown").dispatch("click", {});
+  await settle();
+  assert.equal(start.disabled, false);
   assert.equal(f.sent.at(-1).body.preview, true);
   assert.equal(f.els.get("#templatesScanPlan").textContent, "Sends 3 requests from 1 template to https://app.example.com.");
   start.dispatch("click", {});
@@ -634,9 +642,9 @@ test("a started scan opens its results, and a row opens its exchange", async () 
   assert.equal(f.els.get("#templatesTable").classList.contains("hidden"), true);
   const rows = () => f.els.get("#templatesResultsRows").children;
   assert.deepEqual(rows().map((row) => row.children.map((cell) => cell.textContent)), [
-    ["200", "GET", "/.git/config", "git-config", "3 ms", "✓"],
-    ["200", "GET", "/", "php-version", "42 ms", ""],
-    ["error", "GET", "/x", "git-config", "15,000 ms", ""],
+    ["✓", "200", "GET", "/.git/config", "git-config", "3 ms"],
+    ["", "200", "GET", "/", "php-version", "42 ms"],
+    ["", "error", "GET", "/x", "git-config", "15,000 ms"],
   ]);
 
   const nodes = () => {
@@ -659,7 +667,7 @@ test("a started scan opens its results, and a row opens its exchange", async () 
   const matchedOnly = f.els.get("#templatesResultsMatched");
   assert.equal(matchedOnly.classList.contains("hidden"), false);
   matchedOnly.dispatch("click", {});
-  assert.deepEqual(rows().map((row) => row.children[2].textContent), ["/.git/config"]);
+  assert.deepEqual(rows().map((row) => row.children[3].textContent), ["/.git/config"]);
 
   // The list comes back with its own switch.
   f.els.get("#templatesViews").dispatch("click", { target: inside(Object.assign(fakeElement(), { dataset: { templatesView: "templates" } })) });
@@ -929,8 +937,8 @@ test("opening Scan rereads the scope, and its warning follows the scope it is to
 test("Start scan can be pressed once the library and session jobs have loaded", async () => {
   const els = new Map();
   const shell = {
-    ownerDocument: fakeDocument(() => fakeElement()),
-    querySelector(selector) { const element = fakeElement(); els.set(selector, element); return element; },
+    ownerDocument: fakeDocument(() => listeningElement()),
+    querySelector(selector) { const element = listeningElement(); els.set(selector, element); return element; },
   };
   const status = { state: "idle", library: { source: "import", verified: false }, templates: 1, passive_supported: 0, passive_enabled: 0 };
   const controller = templates.createController({
@@ -945,8 +953,23 @@ test("Start scan can be pressed once the library and session jobs have loaded", 
   assert.equal(start.disabled, true, "nothing to send before the library loads");
   controller.setVisible(true);
   for (let tick = 0; tick < 5; tick += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(start.disabled, true, "no target yet");
+  els.get("#templatesScanTargets").value = "https://app.example.com";
+  els.get("#templatesScanTargets").dispatch("input", {});
   assert.equal(start.disabled, false);
   controller.dispose();
+});
+
+// The two forms can do nothing without templates, so the library stands alone.
+test("without a library the left column holds the library alone", async () => {
+  const none = await listFixture([], () => 0, { sessionId: "s-1", library: null });
+  for (const part of ["Scan", "Auto"]) assert.equal(none.els.get(`#templates${part}`).classList.contains("hidden"), true, part);
+  assert.equal(none.els.get("#templatesDownload").classList.contains("hidden"), false);
+  assert.equal(none.els.get("#templatesImport").classList.contains("hidden"), false);
+  none.controller.dispose();
+  const some = await listFixture([], () => 0, { sessionId: "s-1" });
+  for (const part of ["Scan", "Auto"]) assert.equal(some.els.get(`#templates${part}`).classList.contains("hidden"), false, part);
+  some.controller.dispose();
 });
 
 test("Recon and Active Scan are the Scan tab's own tabs", () => {
@@ -954,18 +977,18 @@ test("Recon and Active Scan are the Scan tab's own tabs", () => {
   assert.doesNotMatch(html, /class="main-tab" data-tool="recon"/);
   const scan = html.slice(html.indexOf('id="scanShell"'));
   assert.match(scan, /data-scan-tool="recon"[^>]*>Recon</);
-  assert.match(scan, /data-scan-tool="templates"[^>]*>Active Scan</);
+  assert.match(scan, /data-scan-tool="templates"[^>]*>Active scan</);
   assert.ok(scan.indexOf('id="reconShell"') > 0 && scan.indexOf('id="templatesShell"') > 0, "both open inside it");
   const app = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
   assert.match(app, /scanShell: document\.getElementById\("scanShell"\)/);
 });
 
-test('scan layout places targets and execution before library maintenance and automation', () => {
+test('scan layout places targets and execution before automation and library maintenance', () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
   const side = html.slice(html.indexOf('<div class="templates-side">'), html.indexOf('<section class="panel-card recon-inventory templates-list">'));
   assert.ok(side.indexOf('id="templatesScanTitle"') < side.indexOf('id="templatesTitle"'));
   assert.ok(side.indexOf('id="templatesScanStart"') < side.indexOf('id="templatesTitle"'));
-  assert.ok(side.indexOf('id="templatesTitle"') < side.indexOf('id="templatesAutoTitle"'));
+  assert.ok(side.indexOf('id="templatesAutoTitle"') < side.indexOf('id="templatesTitle"'));
   assert.ok(side.indexOf('id="templatesScanTargets"') < side.indexOf('id="templatesScanSelection"'));
   assert.ok(side.indexOf('id="templatesScanPlan"') < side.indexOf('id="templatesScanStart"'));
   for (const id of ['templatesScanTargets', 'templatesScanSelection', 'templatesScanRisks', 'templatesScanStart', 'templatesAutoToggle', 'templatesDownload']) {

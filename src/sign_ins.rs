@@ -1,0 +1,915 @@
+//! Sign-ins that have a name: what signed a request in, by the place it was
+//! sent to, and it goes to no other place. The values are in memory, in a file
+//! of the session they were saved from and in the requests they are put on. An
+//! answer about a sign-in, an error and a log have its name, its places and
+//! the names of its headers.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+use crate::{
+    agent::hidden::{looks_random, SHORTEST},
+    model::{
+        BodyEncoding, EditableRequest, HeaderRecord, MessageRecord, RequestTargetOverride,
+        TransactionRecord,
+    },
+    scanner::percent_decode,
+    service_map::request_kind,
+    service_map_auth::{credentials, mask, names_a_session, signs_in},
+    session::SessionContext,
+    store::TransactionStore,
+};
+
+pub(crate) mod routes;
+
+const FILE: &str = "sign-ins.json";
+const LONGEST_NAME: usize = 80;
+const NOTHING_NEWER: &str = "Sign in again in that session's browser, then update.";
+
+/// The error is a sentence for the person.
+pub type Answer<T> = Result<T, String>;
+
+/// What may be told of a sign-in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignInInfo {
+    pub name: String,
+    pub session_id: Uuid,
+    pub saved_at: DateTime<Utc>,
+    pub hosts: Vec<HostInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HostInfo {
+    /// `scheme://host[:port]`, as `place` gives it.
+    pub host: String,
+    /// The names of the headers.
+    pub headers: Vec<String>,
+    /// The number and the time of the request it was taken from.
+    pub request: u64,
+    pub captured_at: DateTime<Utc>,
+}
+
+/// Has the values, so it cannot be printed.
+#[derive(Clone, Serialize, Deserialize)]
+struct SignIn {
+    name: String,
+    saved_at: DateTime<Utc>,
+    hosts: Vec<Host>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Host {
+    host: String,
+    headers: Vec<HeaderRecord>,
+    request: u64,
+    captured_at: DateTime<Utc>,
+}
+
+type Saved = BTreeMap<Uuid, Vec<SignIn>>;
+
+/// The sign-ins of every session. A session is not loaded to know them.
+pub struct SignIns {
+    folder: PathBuf,
+    saved: Arc<Mutex<Saved>>,
+    /// The sessions whose file is there and could not be read. It may be whole,
+    /// so nothing is written over it.
+    unread: HashSet<Uuid>,
+    /// Held while a file is written, so that what is in memory is what the
+    /// file has.
+    saving: Arc<AsyncMutex<()>>,
+}
+
+impl SignIns {
+    /// `folder` has a folder for each session, named by its id.
+    pub fn load(folder: PathBuf, sessions: impl IntoIterator<Item = Uuid>) -> Self {
+        let (mut saved, mut unread) = (Saved::new(), HashSet::new());
+        for id in sessions {
+            let path = folder.join(id.to_string()).join(FILE);
+            match read(&path) {
+                Ok(sign_ins) => saved.extend(sign_ins.map(|it| (id, it))),
+                Err(error) => {
+                    tracing::warn!(session_id = %id, ?error, "failed to read saved sign-ins");
+                    unread.insert(id);
+                }
+            }
+        }
+        Self {
+            folder,
+            saved: Arc::new(Mutex::new(saved)),
+            unread,
+            saving: Arc::default(),
+        }
+    }
+
+    pub fn list(&self) -> Vec<SignInInfo> {
+        let saved = self.saved();
+        let mut list: Vec<_> = each(&saved).map(|(id, it)| it.info(*id)).collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    /// The names of the sign-ins that were saved for a place.
+    pub fn names_for(&self, place: &str) -> Vec<String> {
+        let fits = |it: &SignInInfo| it.hosts.iter().any(|host| host.host == place);
+        let list = self.list().into_iter();
+        list.filter(fits).map(|it| it.name).collect()
+    }
+
+    /// What signs in at a place under a name, for `put`. Nowhere else.
+    pub fn headers(&self, name: &str, place: &str) -> Answer<Vec<HeaderRecord>> {
+        let saved = self.saved();
+        let (_, sign_in) = find(&saved, name)?;
+        match sign_in.hosts.iter().find(|host| host.host == place) {
+            Some(host) => Ok(host.headers.clone()),
+            None => Err(sign_in.not_for(place)),
+        }
+    }
+
+    /// Refuses a request that takes a saved value to a place it was not saved
+    /// for, for what the agent sends. A value that a client of the session
+    /// sends there too is no secret at that place.
+    pub async fn check(
+        &self,
+        request: &EditableRequest,
+        place: &str,
+        session: &SessionContext,
+    ) -> Answer<()> {
+        let sent = Said::by(request);
+        let strays: Vec<(Pair, String)> = {
+            let saved = self.saved();
+            let of = |(_, it)| {
+                let it: &SignIn = it;
+                it.hosts.iter().map(move |host| (it, host))
+            };
+            let here = each(&saved).flat_map(of).filter(|(_, it)| it.host == place);
+            let here: Vec<_> = here.flat_map(|(_, it)| identity(&it.headers)).collect();
+            let is_here = |pair: &Pair| {
+                let plain = |it: &Pair| alone(it).map(percent_decode);
+                let same =
+                    |it: &Pair| it == pair || plain(it).is_some_and(|it| Some(it) == plain(pair));
+                here.iter().any(same)
+            };
+            let strays = |(it, host): (&SignIn, &Host)| {
+                let mut strays = identity(&host.headers);
+                strays.retain(|pair| sent.has(pair) && !is_here(pair));
+                let why = it.not_for(place);
+                strays.into_iter().map(move |pair| (pair, why.clone()))
+            };
+            each(&saved).flat_map(of).flat_map(strays).collect()
+        };
+        for (pair, why) in strays {
+            let sends = |record: &TransactionRecord| {
+                !record.is_sent_by_sniper()
+                    && place_of(record).is_ok_and(|it| it == place)
+                    && Said::in_history(record).has(&pair)
+            };
+            // A request gets its row once Intercept has let it go.
+            let is_held = |held: &EditableRequest| {
+                place_at(&held.scheme, &held.host, None).is_ok_and(|it| it == place)
+                    && Said::by(held).has(&pair)
+            };
+            if session.store.newest(sends).await.is_none()
+                && !session.intercepts.any_held(is_held).await
+            {
+                return Err(why);
+            }
+        }
+        Ok(())
+    }
+
+    /// The saved sign-in that a request to a place carries: the one with the
+    /// most values, all of which the request has. None when two have as many.
+    pub fn carried(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
+        let request = pairs(headers);
+        let has = |it: &Pair| request.iter().any(|(pair, _)| pair == it);
+        let saved = self.saved();
+        let of = |sign_in: &SignIn| {
+            let host = sign_in.hosts.iter().find(|host| host.host == place)?;
+            let values = identity(&host.headers);
+            let all = values.iter().all(has);
+            all.then(|| (values.len(), sign_in.name.clone()))
+        };
+        let mut found: Vec<_> = saved.values().flatten().filter_map(of).collect();
+        found.sort();
+        let (most, name) = found.pop()?;
+        found
+            .last()
+            .is_none_or(|(it, _)| *it < most)
+            .then_some(name)
+    }
+
+    /// Saves what signs `record` in, for the place it was sent to.
+    pub async fn save(
+        &self,
+        session: Uuid,
+        name: &str,
+        record: &TransactionRecord,
+    ) -> Answer<SignInInfo> {
+        let name = checked(name)?;
+        let host = Host::of(record, &record.request)?;
+        let to_save = name.clone();
+        self.change(session, move |saved| {
+            let taken = |(id, it): (&Uuid, &SignIn)| *id != session && it.name == to_save;
+            if each(saved).any(taken) {
+                return Err(format!(
+                    "Another session has a sign-in with the name {to_save}."
+                ));
+            }
+            let mut sign_ins = saved.get(&session).cloned().unwrap_or_default();
+            if let Some(same) = saved_as(saved, session, &to_save, &host) {
+                return Err(format!("This is the same sign-in as {same}."));
+            }
+            let at = sign_ins.iter().position(|it| it.name == to_save);
+            let sign_in = match at {
+                Some(at) => &mut sign_ins[at],
+                None => {
+                    sign_ins.push(SignIn {
+                        name: to_save.clone(),
+                        saved_at: Utc::now(),
+                        hosts: Vec::new(),
+                    });
+                    sign_ins.last_mut().expect("just added")
+                }
+            };
+            sign_in.saved_at = Utc::now();
+            sign_in.hosts.retain(|it| it.host != host.host);
+            sign_in.hosts.push(host);
+            Ok(sign_ins)
+        })
+        .await?;
+        self.info(&name)
+    }
+
+    /// The session a sign-in was saved from.
+    pub fn session_of(&self, name: &str) -> Answer<Uuid> {
+        Ok(self.info(name)?.session_id)
+    }
+
+    /// Takes newer values of a sign-in from `history`, that of the session it
+    /// was saved from: for one place, or for all it has.
+    pub async fn update(
+        &self,
+        name: &str,
+        place: Option<&str>,
+        history: &TransactionStore,
+    ) -> Answer<SignInInfo> {
+        let session = self.session_of(name)?;
+        let hosts: Vec<Host> = {
+            let saved = self.saved();
+            let hosts = find(&saved, name)?.1.hosts.iter();
+            let asked = |host: &&Host| place.is_none_or(|place| host.host == place);
+            hosts.filter(asked).cloned().collect()
+        };
+        let mut newer = Vec::new();
+        for old in hosts {
+            let record = history.newest(|record| old.is_renewed_by(record)).await;
+            // The newest one counts. An older one would sign in as somebody
+            // who has left meanwhile.
+            newer.extend(record.and_then(|it| Host::of(&it, by_client(&it)).ok()));
+        }
+        let to_update = name.to_string();
+        self.change(session, move |saved| {
+            newer.retain(|host| saved_as(saved, session, &to_update, host).is_none());
+            if newer.is_empty() {
+                return Err(NOTHING_NEWER.to_string());
+            }
+            let mut sign_ins = saved.get(&session).cloned().unwrap_or_default();
+            for old in named(&mut sign_ins, &to_update)?.hosts.iter_mut() {
+                if let Some(at) = newer.iter().position(|host| host.host == old.host) {
+                    *old = newer.swap_remove(at);
+                }
+            }
+            Ok(sign_ins)
+        })
+        .await?;
+        self.info(name)
+    }
+
+    pub async fn rename(&self, name: &str, to: &str) -> Answer<SignInInfo> {
+        let to = checked(to)?;
+        let (from, new) = (name.to_string(), to.clone());
+        self.change(self.session_of(name)?, move |saved| {
+            let (session, _) = find(saved, &from)?;
+            if from != new && find(saved, &new).is_ok() {
+                return Err(format!("There is a sign-in with the name {new}."));
+            }
+            let mut sign_ins = saved[&session].clone();
+            named(&mut sign_ins, &from)?.name = new;
+            Ok(sign_ins)
+        })
+        .await?;
+        self.info(&to)
+    }
+
+    pub async fn remove(&self, name: &str) -> Answer<()> {
+        let from = name.to_string();
+        self.change(self.session_of(name)?, move |saved| {
+            let (session, _) = find(saved, &from)?;
+            let mut sign_ins = saved[&session].clone();
+            sign_ins.retain(|it| it.name != from);
+            Ok(sign_ins)
+        })
+        .await
+    }
+
+    /// The session was deleted, and its file with it.
+    pub async fn forget(&self, session: Uuid) {
+        let _saving = self.saving.lock().await;
+        self.saved().remove(&session);
+    }
+
+    /// The saved values that are `wanted`.
+    pub fn values(&self, wanted: impl Fn(&str) -> bool) -> HashSet<String> {
+        let values = RefCell::new(HashSet::new());
+        let keep = |value: &str| {
+            values.borrow_mut().insert(value.to_string());
+            String::new()
+        };
+        for (_, sign_in) in each(&self.saved()) {
+            for header in sign_in.hosts.iter().flat_map(|host| &host.headers) {
+                mask(&header.name, &header.value, &keep);
+            }
+        }
+        let mut values = values.into_inner();
+        values.retain(|value: &String| wanted(value));
+        values
+    }
+
+    fn saved(&self) -> MutexGuard<'_, Saved> {
+        self.saved.lock().expect("sign-ins lock poisoned")
+    }
+
+    fn info(&self, name: &str) -> Answer<SignInInfo> {
+        let saved = self.saved();
+        let (session, sign_in) = find(&saved, name)?;
+        Ok(sign_in.info(session))
+    }
+
+    /// Writes the sign-ins of a session as `to` gives them, and then has them
+    /// in memory: all of it or nothing, also when the caller has left.
+    async fn change(
+        &self,
+        session: Uuid,
+        to: impl FnOnce(&Saved) -> Answer<Vec<SignIn>>,
+    ) -> Answer<()> {
+        if self.unread.contains(&session) {
+            let why = "The sign-ins of this session could not be read. Start Sniper again.";
+            return Err(why.to_string());
+        }
+        let saving = Arc::clone(&self.saving).lock_owned().await;
+        let changed = to(&self.saved())?;
+        let path = self.folder.join(session.to_string()).join(FILE);
+        let saved = Arc::clone(&self.saved);
+        let write = move || {
+            let _saving = saving;
+            // The session was deleted meanwhile, and gets no folder again.
+            if !path.parent().is_some_and(Path::is_dir) {
+                return Err("This session is gone.".to_string());
+            }
+            crate::session::write_json(&path, &changed).map_err(|error| {
+                tracing::warn!(?error, "failed to keep a sign-in");
+                "The sign-in could not be saved.".to_string()
+            })?;
+            let mut saved = saved.lock().expect("sign-ins lock poisoned");
+            saved.insert(session, changed);
+            Ok(())
+        };
+        let written = tokio::task::spawn_blocking(write).await;
+        written.unwrap_or_else(|_| Err("The sign-in could not be saved.".to_string()))
+    }
+}
+
+/// None when there is no file. One that is no list of sign-ins is moved aside:
+/// the next save would write over the only copy.
+fn read(path: &Path) -> anyhow::Result<Option<Vec<SignIn>>> {
+    let bytes = match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        bytes => bytes?,
+    };
+    let sign_ins = serde_json::from_slice(&bytes).ok();
+    if sign_ins.is_none() {
+        // The error of a parser can quote the text, so it is not told.
+        tracing::warn!(path = %path.display(), "ignoring saved sign-ins that are no list of them");
+        crate::session::move_corrupt_session_file_aside(path, "sign-ins")?;
+    }
+    Ok(sign_ins)
+}
+
+impl SignIn {
+    fn not_for(&self, place: &str) -> String {
+        let hosts: Vec<_> = self.hosts.iter().map(|it| it.host.as_str()).collect();
+        let (name, hosts) = (&self.name, hosts.join(", "));
+        format!("{name} was not saved for {place}, only for {hosts}.")
+    }
+
+    fn info(&self, session_id: Uuid) -> SignInInfo {
+        let hosts = self.hosts.iter().map(|host| HostInfo {
+            host: host.host.clone(),
+            headers: host.headers.iter().map(|it| it.name.clone()).collect(),
+            request: host.request,
+            captured_at: host.captured_at,
+        });
+        SignInInfo {
+            name: self.name.clone(),
+            session_id,
+            saved_at: self.saved_at,
+            hosts: hosts.collect(),
+        }
+    }
+}
+
+impl Host {
+    fn of(record: &TransactionRecord, sent: &MessageRecord) -> Answer<Self> {
+        let headers = of(&sent.headers);
+        if headers.is_empty() {
+            return Err("This request has no cookie or sign-in header.".to_string());
+        }
+        Ok(Self {
+            host: place_of(record)?,
+            headers,
+            request: record.sequence,
+            captured_at: record.started_at,
+        })
+    }
+
+    /// Whether a later request of a client signs in here in the same way. The
+    /// numbers of History begin again when it was cleared, so the time tells
+    /// what is later. A page to sign in on and what it loads are sent before
+    /// there is a sign-in, with the cookie of any visitor. One whose sign-in was
+    /// edited, or changed by a Replace rule, says nothing of the client's.
+    // shortcut: a page or an API that answers visitors with 200 too is taken,
+    // until a second Update after the person has signed in.
+    fn is_renewed_by(&self, record: &TransactionRecord) -> bool {
+        record.started_at > self.captured_at
+            && record.response.is_some()
+            && !record.is_sent_by_sniper()
+            && !looks_signed_out(record)
+            && !signs_in_on(path_of(&record.path))
+            && !matches!(request_kind(record), "script" | "static")
+            && place_of(record).is_ok_and(|place| place == self.host)
+            && self.is_like(&by_client(record).headers)
+            && identity(&by_client(record).headers) == identity(&record.request.headers)
+    }
+
+    /// Whether other headers sign in with the same credentials, by name. A
+    /// cookie that no name tells of can come and go.
+    fn is_like(&self, headers: &[HeaderRecord]) -> bool {
+        let new = pairs(headers);
+        let has = |(name, _): &Pair| new.iter().any(|((it, _), _)| it == name);
+        let old = identity(&self.headers);
+        let mut named = old.iter().filter(|(name, value)| {
+            let cookie = name.strip_prefix(COOKIE);
+            cookie.is_none_or(|name| names_a_session(name, value))
+        });
+        named.all(has) && old.iter().any(has)
+    }
+}
+
+/// Where a request is sent, as `scheme://host[:port]`: to its target, whatever
+/// its `Host` header says.
+pub fn place(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Answer<String> {
+    place_at(&request.scheme, &request.host, target)
+}
+
+/// Where a request of History went.
+pub fn place_of(record: &TransactionRecord) -> Answer<String> {
+    place_at(&record.scheme, &record.host, None)
+}
+
+fn place_at(scheme: &str, host: &str, target: Option<&RequestTargetOverride>) -> Answer<String> {
+    let scheme = match scheme {
+        "ws" => "http",
+        "wss" => "https",
+        scheme => scheme,
+    };
+    // What else is in the request can be half typed, and says nothing here.
+    let request = EditableRequest {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        method: "GET".to_string(),
+        path: "/".to_string(),
+        headers: Vec::new(),
+        body: String::new(),
+        body_encoding: BodyEncoding::Utf8,
+        preview_truncated: false,
+    };
+    crate::proxy::goes_to(&request, target).map_err(|error| error.to_string())
+}
+
+/// What the client sent, whatever was made of it on its way.
+fn by_client(record: &TransactionRecord) -> &MessageRecord {
+    record.original_request.as_ref().unwrap_or(&record.request)
+}
+
+/// The headers that sign a request in. HTTP/2 lets a client split its cookies
+/// over several headers; they are one here. `Cookie : a=1` goes out as it is
+/// written, and many servers read it.
+pub fn of(headers: &[HeaderRecord]) -> Vec<HeaderRecord> {
+    let is_cookie = |header: &HeaderRecord| header.name.trim().eq_ignore_ascii_case("cookie");
+    let mut found: Vec<HeaderRecord> = Vec::new();
+    for header in headers {
+        let value = header.value.trim();
+        if value.is_empty() || !signs_in(&header.name, value) {
+            continue;
+        }
+        match found.iter_mut().find(|it| is_cookie(it)) {
+            Some(cookies) if is_cookie(header) => {
+                cookies.value = format!("{}; {value}", cookies.value);
+            }
+            _ => found.push(header.clone()),
+        }
+    }
+    found
+}
+
+/// Whether a request has anything that can sign it in. A cookie that counts
+/// visits cannot, and any other one may.
+pub fn may_sign_in(headers: &[HeaderRecord]) -> bool {
+    let may = |((name, _), _): &(Pair, bool)| {
+        let cookie = name.strip_prefix(COOKIE);
+        cookie.is_none_or(|name| !name.is_empty() && !is_not_who(&name.to_ascii_lowercase()))
+    };
+    pairs(headers).iter().any(may)
+}
+
+/// Signs a request in with other headers, or out with none. The new ones stand
+/// where the first old one stood, and the rest keeps its order.
+pub fn put(headers: &mut Vec<HeaderRecord>, sign_in: &[HeaderRecord]) {
+    let old = |header: &HeaderRecord| gives_way(header, sign_in);
+    put_where(headers, old, sign_in.iter().cloned());
+}
+
+/// Gives a request the values that its sign-in has now, each in the place of
+/// the old one. What else it says stays, as `put` does not let it: a cookie that
+/// was changed to try it is what the request is about. So does a cookie against
+/// forgery: a sign-in does not have the header that must say the same.
+pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
+    let new = pairs(sign_in).into_iter().filter(|(_, is_who)| *is_who);
+    let new: BTreeMap<String, String> = new.map(|(pair, _)| pair).collect();
+    for header in headers {
+        let name = header.name.trim().to_ascii_lowercase();
+        if name != "cookie" {
+            header.value = new.get(&name).unwrap_or(&header.value).clone();
+            continue;
+        }
+        let cookies = header.value.split(';').map(|pair| {
+            let name = pair.split('=').next().unwrap_or_default();
+            match new.get(&format!("{COOKIE}{}", name.trim())) {
+                Some(value) => format!("{name}={value}"),
+                None => pair.to_string(),
+            }
+        });
+        header.value = cookies.collect::<Vec<_>>().join(";");
+    }
+}
+
+/// Whether a request says who sent it. Nearly every one of a browser has a
+/// cookie, and one that counts visitors or keeps a theme says nobody.
+pub(crate) fn says_who(headers: &[HeaderRecord]) -> bool {
+    pairs(headers).iter().any(|(_, who)| *who)
+}
+
+/// Whether a header goes when a request is signed in with others: it signs in,
+/// or it has the name of one that does. `X-Session-Id: null` is what an app
+/// sends there for nobody.
+fn gives_way(header: &HeaderRecord, sign_in: &[HeaderRecord]) -> bool {
+    let named = |new: &HeaderRecord| new.name.eq_ignore_ascii_case(&header.name);
+    signs_in(&header.name, &header.value) || sign_in.iter().any(named)
+}
+
+fn put_where<T>(all: &mut Vec<T>, old: impl Fn(&T) -> bool, new: impl Iterator<Item = T>) {
+    let at = all.iter().position(&old).unwrap_or(all.len());
+    all.retain(|it| !old(it));
+    all.splice(at..at, new);
+}
+
+/// `put` for the text of a request, of which all else stays as it is written:
+/// the positions of the Fuzzer, line ends, a header that is half typed.
+pub fn put_in_text(text: &str, sign_in: &[HeaderRecord]) -> String {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let blank = lines.iter().skip(1).position(|line| line.trim().is_empty());
+    let body = lines.split_off(blank.map_or(lines.len(), |at| at + 1));
+    let end = match lines.first() {
+        Some(line) if line.ends_with("\r\n") => "\r\n",
+        _ => "\n",
+    };
+    // The last line can have no end.
+    let open = lines.last_mut().filter(|line| !line.ends_with('\n'));
+    let open = open.map(|line| line.push_str(end)).is_some();
+    // A path with a colon in it is no header.
+    let first = lines.iter().take(1).cloned().collect::<String>();
+    lines.drain(..lines.len().min(1));
+    let old = |line: &String| header_in(line).is_some_and(|it| gives_way(&it, sign_in));
+    let new = sign_in.iter();
+    let new = new.map(|header| format!("{}: {}{end}", header.name, header.value));
+    put_where(&mut lines, old, new);
+    let mut text = first + &lines.concat();
+    if open {
+        text.truncate(text.len() - end.len());
+    }
+    text + &body.concat()
+}
+
+/// A header's value with what signs in hidden, to print it.
+pub fn hidden(name: &str, value: &str) -> String {
+    mask(name, value, &|_| "<hidden>".to_string())
+}
+
+/// The same for the text of a request.
+pub fn hidden_in_text(text: &str) -> String {
+    let head = text.lines().skip(1);
+    let head = head.take_while(|line| !line.trim().is_empty());
+    let mut sign_in = of(&head.filter_map(header_in).collect::<Vec<_>>());
+    for header in &mut sign_in {
+        header.value = hidden(&header.name, &header.value);
+    }
+    put_in_text(text, &sign_in)
+}
+
+fn header_in(line: &str) -> Option<HeaderRecord> {
+    let (name, value) = line.split_once(':')?;
+    Some(HeaderRecord {
+        name: name.trim().to_string(),
+        value: value.trim().to_string(),
+    })
+}
+
+/// Whether an answer says that nobody is signed in: 401, or a redirect to a
+/// page to sign in on. A 403 is for somebody it knows.
+pub fn looks_signed_out(record: &TransactionRecord) -> bool {
+    let Some(status) = record.status else {
+        return false;
+    };
+    if status == 401 {
+        return true;
+    }
+    let headers = record.response.iter().flat_map(|it| &it.headers);
+    let mut locations = headers.filter(|it| it.name.eq_ignore_ascii_case("location"));
+    let Some(location) = locations.next().filter(|_| (300..400).contains(&status)) else {
+        return false;
+    };
+    let from = place_of(record).ok();
+    let Some(from) = from.and_then(|place| url::Url::parse(&place).ok()) else {
+        return false;
+    };
+    let Ok(to) = from.join(location.value.trim()) else {
+        return false;
+    };
+    let host = to.host_str().filter(|_| to.host_str() != from.host_str());
+    if host.is_some_and(|host| host.split('.').next().is_some_and(is_login_word)) {
+        return true;
+    }
+    // A word at the same place in both is of the app that lives there, or of the
+    // page to sign in on itself.
+    let own: Vec<_> = path_of(&record.path).split('/').collect();
+    let mut words = to.path().split('/').enumerate();
+    !is_way_back(to.path())
+        && words.any(|(at, word)| is_login_word(word) && own.get(at) != Some(&word))
+}
+
+fn path_of(target: &str) -> &str {
+    target.split(['?', '#']).next().unwrap_or_default()
+}
+
+/// Whether a path is of a page to sign in on. Whole apps live below `/auth` or
+/// `/sso`, so such a word counts at the end alone.
+fn signs_in_on(path: &str) -> bool {
+    let end = path.split('/').rfind(|word| !word.is_empty());
+    !is_way_back(path) && (path.split('/').any(says_login) || end.is_some_and(is_login_word))
+}
+
+fn is_way_back(path: &str) -> bool {
+    path.split('/').any(|word| word == "callback")
+}
+
+fn is_login_word(word: &str) -> bool {
+    let plain = word.split('.').next().unwrap_or_default();
+    let plain = plain.to_ascii_lowercase().replace(['-', '_'], "");
+    says_login(word)
+        || matches!(
+            plain.as_str(),
+            "auth" | "authorize" | "authenticate" | "sso" | "saml" | "saml2"
+        )
+}
+
+/// `userLogin.do` and `sign-in` do, and `catalog-index` does not.
+fn says_login(word: &str) -> bool {
+    let word = word.split('.').next().unwrap_or_default();
+    let word = word.to_ascii_lowercase();
+    let parts: Vec<_> = word.split(['-', '_']).collect();
+    let has = |part: &&str| {
+        ["login", "signin", "logon"]
+            .iter()
+            .any(|it| part.contains(it))
+    };
+    let is = |two: &[&str]| matches!(two, ["log" | "sign", "in" | "on"]);
+    parts.iter().any(has) || parts.windows(2).any(is)
+}
+
+/// Cookies that count visits or spread the load. They change while the person
+/// stays who they are.
+// shortcut: the usual names only, extend it when a sign-in is not recognised.
+const NOT_WHO: [&str; 22] = [
+    "_ga",
+    "_gid",
+    "_gcl",
+    "__utm",
+    "_fbp",
+    "_hj",
+    "_clck",
+    "_clsk",
+    "_dd_s",
+    "__cf",
+    "cf_clearance",
+    "awsalb",
+    "incap_ses",
+    "visid_incap",
+    "ak_bmsc",
+    "bm_",
+    "datadome",
+    "_abck",
+    "_pk_",
+    "_uet",
+    "mp_",
+    "wcs_bt",
+];
+
+/// The name of a cookie, in lower case.
+fn is_not_who(name: &str) -> bool {
+    NOT_WHO.iter().any(|start| name.starts_with(start))
+}
+
+/// In front of the name of a cookie, which a header can have too.
+const COOKIE: &str = "cookie ";
+
+/// A credential: its name and its value.
+type Pair = (String, String);
+
+/// Every credential of a request, and whether it says who sent it.
+// shortcut: a cookie whose name and value both say nothing (`u=17`) does not
+// count beside a credential that two accounts share. Add its name when one does.
+fn pairs(headers: &[HeaderRecord]) -> Vec<(Pair, bool)> {
+    let mut found = Vec::new();
+    for header in of(headers) {
+        let name = header.name.trim().to_ascii_lowercase();
+        if name != "cookie" {
+            found.push(((name, header.value.trim().to_string()), true));
+            continue;
+        }
+        for pair in header.value.split(';') {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let (name, value) = (name.trim(), value.trim());
+            let lower = name.to_ascii_lowercase();
+            let who = !value.is_empty()
+                && !is_not_who(&lower)
+                && !lower.contains("csrf")
+                && !lower.contains("xsrf")
+                && (is_secret(name, value) || names_a_user(&lower));
+            found.push(((format!("{COOKIE}{name}"), value.to_string()), who));
+        }
+    }
+    found
+}
+
+/// Whether a cookie has what signs in, and not only a word about the person.
+fn is_secret(name: &str, value: &str) -> bool {
+    names_a_session(name, value) || looks_random(value.trim_matches('"'))
+}
+
+/// The name of a cookie, in lower case.
+fn names_a_user(name: &str) -> bool {
+    let mut parts = name.split(|letter: char| !letter.is_ascii_alphanumeric());
+    parts.any(|part| matches!(part, "user" | "userid" | "username" | "uid" | "account"))
+}
+
+/// The value that is looked for by itself, wherever it stands and whatever is
+/// its name there. A short one can stand in a request for another reason, and
+/// so can the address of the person.
+fn alone((name, value): &Pair) -> Option<&str> {
+    let cookie = name.strip_prefix(COOKIE);
+    if cookie.is_some_and(|name| !is_secret(name, value)) {
+        return None;
+    }
+    let value = credentials(value).1.trim_matches('"');
+    (value.len() >= SHORTEST).then_some(value)
+}
+
+/// What a request says: its credentials by their names, and all of it as text.
+struct Said {
+    pairs: Vec<(Pair, bool)>,
+    text: String,
+}
+
+impl Said {
+    fn by(request: &EditableRequest) -> Self {
+        let body = request.try_body_bytes();
+        let body = body.unwrap_or_else(|_| request.body.clone().into_bytes());
+        let line = [&*request.method, &*request.host, &*request.path];
+        Self::new(&line, &request.headers, &String::from_utf8_lossy(&body))
+    }
+
+    /// The bodies of History are on the disk, and are not read for this.
+    fn in_history(record: &TransactionRecord) -> Self {
+        Self::new(&[&record.path], &record.request.headers, "")
+    }
+
+    fn new(line: &[&str], headers: &[HeaderRecord], body: &str) -> Self {
+        let headers_too = headers.iter().flat_map(|it| [&*it.name, &*it.value]);
+        let mut text: Vec<_> = line
+            .iter()
+            .copied()
+            .chain(headers_too)
+            .chain([body])
+            .collect();
+        // A sequence and the Fuzzer encode what they put in a URL or a form.
+        let decoded = percent_decode(&text.join("\n"));
+        text.push(&decoded);
+        Self {
+            pairs: pairs(headers),
+            text: text.join("\n"),
+        }
+    }
+
+    /// Whether it has a credential, by its name or in any other place, as it is
+    /// or percent-encoded. A cookie's own value is often encoded already.
+    // shortcut: in another form (in Base64, cut in two, compressed, in UTF-16)
+    // it is not found; see docs/integrations/agent-panel.md.
+    fn has(&self, pair: &Pair) -> bool {
+        let has = |value: &str| {
+            let plain = percent_decode(value);
+            self.text.contains(value) || plain.len() >= SHORTEST && self.text.contains(&plain)
+        };
+        self.pairs.iter().any(|(it, _)| it == pair) || alone(pair).is_some_and(has)
+    }
+}
+
+/// What tells a sign-in from another one: the credentials that say who it is,
+/// or all there are when none does.
+fn identity(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
+    let pairs = pairs(headers);
+    let none = !pairs.iter().any(|(_, who)| *who);
+    let these = pairs.into_iter().filter(|(_, who)| *who || none);
+    these.map(|(pair, _)| pair).collect()
+}
+
+fn each(saved: &Saved) -> impl Iterator<Item = (&Uuid, &SignIn)> {
+    let of = |(id, sign_ins)| {
+        let sign_ins: &Vec<SignIn> = sign_ins;
+        sign_ins.iter().map(move |it| (id, it))
+    };
+    saved.iter().flat_map(of)
+}
+
+fn find<'a>(saved: &'a Saved, name: &str) -> Answer<(Uuid, &'a SignIn)> {
+    let mut all = each(saved);
+    let found = all.find(|(_, sign_in)| sign_in.name == name);
+    let (id, sign_in) = found.ok_or_else(|| no_such(name))?;
+    Ok((*id, sign_in))
+}
+
+fn named<'a>(sign_ins: &'a mut [SignIn], name: &str) -> Answer<&'a mut SignIn> {
+    let found = sign_ins.iter_mut().find(|it| it.name == name);
+    found.ok_or_else(|| no_such(name))
+}
+
+fn no_such(name: &str) -> String {
+    format!("There is no sign-in with the name {name}.")
+}
+
+/// The name that has the values of `new` already: at the same place, or at
+/// another one under another name of the session, which can take this place.
+fn saved_as(saved: &Saved, session: Uuid, name: &str, new: &Host) -> Option<String> {
+    let values = identity(&new.headers);
+    let same = |(id, sign_in): &(&Uuid, &SignIn)| {
+        let other = **id == session && sign_in.name != name;
+        let mut hosts = sign_in.hosts.iter();
+        hosts.any(|it| (other || it.host == new.host) && identity(&it.headers) == values)
+    };
+    each(saved).find(same).map(|(_, it)| it.name.clone())
+}
+
+fn checked(name: &str) -> Answer<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("A sign-in needs a name.".to_string());
+    }
+    if name.chars().count() > LONGEST_NAME || name.chars().any(char::is_control) {
+        return Err(format!(
+            "A name is one line of at most {LONGEST_NAME} characters."
+        ));
+    }
+    Ok(name.to_string())
+}
+
+#[cfg(test)]
+#[path = "sign_ins_tests.rs"]
+mod tests;

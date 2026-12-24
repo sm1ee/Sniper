@@ -181,6 +181,23 @@ const customjwt = {
     }
   },
 
+  // Takes the token, or its decoded text as it was edited.
+  sign: (token, key) => {
+    try {
+      const parts = splitToken(token.includes("{") ? customjwt.encode(token) : token);
+      const bits = /^HS(256|384|512)$/.exec(parseJsonSegment(parts.header).alg)[1];
+      parseJsonSegment(parts.payload);
+      const signed = parts.header + "." + parts.payload;
+      return signed + "." + base64ToBase64Url(CryptoJS["HmacSHA" + bits](signed, key).toString(CryptoJS.enc.Base64));
+    } catch (error) {
+      return "";
+    }
+  },
+
+  // For a server that keeps its key in Base64, as Spring's often do.
+  signBase64: (token, key) => /^(?=.)(?:[\w+/-]{4})*(?:[\w+/-]{2}==|[\w+/-]{3}=)?$/.test(key)
+    ? customjwt.sign(token, CryptoJS.enc.Base64.parse(base64UrlToBase64(key))) : "",
+
   none: (token) => {
     try {
       return rewriteHeader(token, function (header) {

@@ -30,7 +30,7 @@
 </p>
 
 <p align="center">
-  <img src="web/screenshot.png" width="800" alt="Sniper's HTTP history with synthetic example.com traffic: the session list with a pinned session and two groups, a tagged POST /v1/cart request, and its request and response" />
+  <img src="web/screenshot.png" width="800" alt="Sniper's HTTP history with synthetic example.com traffic: the session list with a pinned session and two groups, a POST /v1/cart request with a color and a note, and its request and response" />
 </p>
 
 <p align="center">
@@ -126,57 +126,67 @@ Defaults: the proxy on `127.0.0.1:8080`, the headless server's UI on `127.0.0.1:
 
 | Category | What you get |
 |---|---|
-| **Proxy** | HTTP forwarding, HTTPS MITM, upstream HTTP/SOCKS5 proxy chain with login, persistent root CA, `https://sniper` certificate page |
+| **Proxy** | HTTP forwarding, HTTPS MITM, gRPC calls, upstream HTTP/SOCKS5 proxy chain with login, persistent root CA, `https://sniper` certificate page |
 | **Browsers** | One click opens a browser wired to the proxy and CA, which an AI agent can also drive |
-| **Capture** | HTTP history, WebSocket sessions, intercept queue, match & replace rules, HTML and image responses rendered in a sandbox |
+| **Capture** | HTTP history, WebSocket sessions, intercept queue, Replace rules, HTML and image responses rendered in a sandbox. **hosts not read** lists the hosts whose HTTPS Sniper could not read, and why |
 | **TCP** | Relays for non-HTTP protocols: TCP or UDP listeners to a target, with TLS decryption and other devices if you allow them, plus CONNECT tunnels that are not TLS or HTTP. Each connection reads as a conversation in Hex or Text, split into messages and searchable; Intercept holds, edits, forwards or drops reads, and Replay resends them ([guide](docs/guides/tcp-relay.md)) |
-| **Findings** | Passive checks for sensitive data, CORS, missing headers, JWT issues, and the management endpoints and backend addresses the Service Map names. One entry per issue per host, endpoint or value; **Rescan** re-checks captured traffic |
+| **Findings** | Passive checks for sensitive data, CORS, missing headers, JWT issues, and the management endpoints and backend addresses the Service Map names. One entry per issue per host, endpoint or value, and those of one issue on one host are one row that opens; **Rescan** re-checks captured traffic |
 | **Scan ▸ Recon** | Endpoint discovery per session from a scoped crawler, urlscan and Wayback, with consent per external service and optional limits |
-| **Scan ▸ Active Scan** | Nuclei community templates: turned-on templates check captured in-scope traffic without sending anything; a manual scan sends the ones you pick to targets you name |
+| **Scan ▸ Active scan** | Nuclei community templates: turned-on templates check captured in-scope traffic without sending anything; a manual scan sends the ones you pick to targets you name |
+| **Scan ▸ Access** | **Check access…** in the menu of a request sends it, or one request for each endpoint in the list, as your other accounts and signed out, and says who gets the same data. Only GET and HEAD go out |
+| **Sign-ins** | **Save sign-in…** keeps the cookies and sign-in headers of a request under a name. Replay, Check access, `sniper-cli` and the agent use an account by that name |
 | **Known vulnerabilities** | Advisories for detected front-end library versions, from retire.js, CISA KEV and FIRST EPSS files fetched once a day and matched locally: Info findings and Service Map badges, leads to confirm |
-| **Replay** | Edit and resend any captured request, override host and port, render the response. Related tabs go in groups that fold. **Fields** reads Protobuf (without a schema), MessagePack, CBOR and gRPC bodies and edits Protobuf, MessagePack and CBOR request fields. A body that is not text, such as a file upload, is edited one character per byte, as in Burp's Raw view, and bytes left alone are sent unchanged. **Import cURL** reads `-F` forms |
-| **Fuzzer** | Payload lists sent at marked positions (Sniper or Battering ram), also inside a binary body such as a file upload, in the background with progress, Stop, a delay between requests and a stop on matching responses |
-| **Tools** | Decode, encode, hash, JWT inspector, data transformations |
+| **Replay** | Edit and resend any captured request, override host and port, render the response. Over HTTP/1.x every byte goes out as you wrote it. **Changes** marks what differs from the response before. Related tabs go in groups that fold. **Send at once…**, in the menu beside Send, sends a request up to 50 times so that all arrive at the same moment, or each tab of a group once. **Fields** reads Protobuf (without a schema), MessagePack, CBOR, gRPC and gRPC-Web bodies and edits Protobuf, MessagePack and CBOR request fields. **GraphQL** shows the query of a request with its line breaks, and the variables, and writes an edit back. A body that is not text, such as a file upload, is edited one character per byte, as in Burp's Raw view, and bytes left alone are sent unchanged. Text in a charset that its type names, such as EUC-KR, is edited as text and sent in that charset. **Import cURL** reads `-F` forms |
+| **Fuzzer** | Payload lists sent at marked positions (Sniper, Battering ram, or Pitchfork with a list for each position), also inside a binary body such as a file upload, in the background with progress, Stop, a delay between requests and a stop on matching responses. Sort the results by Odd to see first those that answered unlike the others, or select a value in one response and show it for each result in a column |
+| **Tools** | Decode, encode, hash, read and sign JWTs, data transformations |
 | **Sessions** | Separate workspaces, each with its own records, scope and state, listed beside every tool: one click shows a session, and its row shows where it receives from, held requests and running or finished jobs. A session can capture through a proxy port of its own while the others capture too, with its own browser and TCP listeners. The list groups, pins and sorts sessions, and you choose what a row shows under the name: domains, last capture, created, requests |
 | **Scope** | Host and wildcard filters beside the captured hosts and paths, and a switch that keeps requests to any other host from leaving |
-| **Map** | A passive Service Map of captured origins, how they relate, and the APIs they serve |
-| **Agent** | Runs your Claude Code, Codex, OMP or OpenCode in a panel beside the session. Tell it what to do: it reads the traffic, sends requests, and uses Scope, Sequence, the Fuzzer and the other screens for you. You allow each change and each send, or let it send inside Scope ([guide](docs/integrations/agent-panel.md)) |
+| **Map** | A passive Service Map of captured origins, how they relate, and the APIs they serve. **Not called** lists endpoints that captured scripts, forms and OpenAPI documents name and no request went to |
+| **Agent** | Runs your Claude Code, Codex, OMP or OpenCode in a panel beside the session. Tell it what to do: it reads the traffic, sends requests, opens pages in a browser, and uses Scope, Sequence, the Fuzzer and the other screens for you. You allow each change and each send, or let it send inside Scope ([guide](docs/integrations/agent-panel.md)) |
 | **Themes** | 12 themes: 7 dark, 5 light |
 | **CLI** | `sniper-cli`, JSON-first automation for scripts |
 | **AI Skills** | Claude Code and Codex skills built on `sniper-cli` |
 
-### Finding a session
+### Finding a screen, tab or session
 
-Press **⌘K** (Windows/Linux **Ctrl+K**) to find a session by name or group,
-including pinned and folded sessions. Use ↑/↓ to choose, Enter to open, and
-Escape in the search field to return to your previous scroll position.
+Press **⌘K** (Windows/Linux **Ctrl+K**) and type a part of the name of a
+screen, a Replay tab or a session, or of a group. Use ↑/↓ to choose and Enter
+to open.
 
 ## Screenshots
 
-All captured from Sniper v0.4.0 with synthetic example.com traffic.
+All captured from Sniper v0.5.0 with synthetic example.com traffic.
 
 ### Session
 
 A session's size, requests, findings, scope, pins, rules and scans on one page, with a table of every session on the tab beside it. The gear above the session list opens this screen.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-session.jpg" width="800" alt="The session page beside the session list: the open session's requests, findings, last capture and size, its scope, busiest hosts, pinned Replay tab, Replace rule, manual scan and findings by severity. The list has a pinned session, two groups and Default, and shows which sessions receive on which port" />
+  <img src="docs/assets/sniper-v0.5.0-session.jpg" width="800" alt="The session page beside the session list: the open session's requests, findings, last capture and size, its scope, busiest hosts, marked requests, manual scan and findings by severity. The list has a pinned session, two groups and Default, and shows which sessions receive on which port" />
 </p>
 
 ### Replay
 
-Edit a captured request, send it again and read the answer beside it.
+Edit a captured request, send it again and read the answer beside it. **Changes** marks what differs from the answer before.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-replay.jpg" width="800" alt="Replay with a pinned tab named Cart total check: a POST /v1/cart request on the left and its 201 JSON response on the right" />
+  <img src="docs/assets/sniper-v0.5.0-replay.jpg" width="800" alt="Replay with two tabs in a group named Orders and a tab that the agent opened: a POST /v1/cart request with another coupon on the left, and on the right its 201 JSON response with the two values that changed marked" />
 </p>
 
-### Scan ▸ Active Scan
+### Scan ▸ Active scan
 
 Run Nuclei templates against targets you name; a match opens with the exchange that proved it.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan, Active Scan: 14,224 Nuclei templates in the library, a finished manual scan of admin.example.com with three matches, and the matched /actuator/health request and response" />
+  <img src="docs/assets/sniper-v0.5.0-scan.jpg" width="800" alt="Scan, Active scan: a finished manual scan of admin.example.com with eight templates and four matches, and the matched /actuator/env request and response" />
+</p>
+
+### Scan ▸ Access
+
+Send requests as your other accounts and signed out, and see who gets the same data.
+
+<p align="center">
+  <img src="docs/assets/sniper-v0.5.0-access.jpg" width="800" alt="Scan, Access: nine endpoints of Alice checked as Bob and signed out. Bob gets the same data for an order of Alice and its invoice, and both responses are open side by side" />
 </p>
 
 ### Intercept
@@ -184,7 +194,7 @@ Run Nuclei templates against targets you name; a match opens with the exchange t
 Hold a request on its way out, edit it, then forward or drop it.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-intercept.jpg" width="800" alt="Intercept, with the session list put away, holding a POST /v1/cart request in the request queue, with its headers and JSON body open for editing and Drop and Forward buttons" />
+  <img src="docs/assets/sniper-v0.5.0-intercept.jpg" width="800" alt="Intercept holding three requests: POST /v1/cart is open with its headers and JSON body for editing, and Drop and Forward buttons" />
 </p>
 
 ### Fuzzer
@@ -194,15 +204,17 @@ The [Fuzzer quick start (한국어)](docs/guides/fuzzer-assisted-workflow.ko.md)
 shows what to paste, how to mark a value and how to preview before sending.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-fuzzer.jpg" width="800" alt="The Fuzzer with a marked page parameter and its results sorted by status: quote payloads answered 500, others 400" />
+  <img src="docs/assets/sniper-v0.5.0-fuzzer.jpg" width="800" alt="The Fuzzer with a marked order number and its results sorted by Odd: an answer longer than the others first, then the 404s, with the customer of each order in a column" />
 </p>
 
 ### Findings
 
-Passive checks and template matches, each with its evidence highlighted.
+Passive checks and template matches, each with its evidence highlighted. A finding
+of the agent can be sent again: **Retest** says whether it is still there
+([how](docs/integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-findings.jpg" width="800" alt="Findings from passive checks and template matches, with a Spring Boot health endpoint selected and the matched words highlighted in its response" />
+  <img src="docs/assets/sniper-v0.5.0-findings.jpg" width="800" alt="Findings with the worst first: an issue found at three places is one row marked ×3, and a finding of the agent is open with “Reproduced 3 of 3” and the matched words highlighted in its response" />
 </p>
 
 ### Map ▸ Flow
@@ -210,15 +222,23 @@ Passive checks and template matches, each with its evidence highlighted.
 One origin's requests in time order, page load by page load.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-flow.jpg" width="800" alt="Map, Flow: the client, www.example.com, api.example.com and auth.example.org as lanes, with each page load's requests and redirects drawn in time order" />
+  <img src="docs/assets/sniper-v0.5.0-flow.jpg" width="800" alt="Map, Flow: the client, www.example.com, api.example.com, auth.example.org and static.example.net as lanes, with each page load's requests and redirects drawn in time order" />
 </p>
 
 ### Tools
 
-A pasted JWT opens the JWT tool: header and claims decoded, <code>alg: none</code> variants ready.
+A pasted JWT opens the JWT tool: header and claims decoded, the token signed with a key you enter, <code>alg: none</code> variants ready.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-tools.jpg" width="800" alt="Tools with a JWT pasted in: the JWT tool opened by itself, with the decoded header and claims and alg none variants" />
+  <img src="docs/assets/sniper-v0.5.0-tools.jpg" width="800" alt="Tools with a JWT pasted in: the decoded header and claims, the token signed with the key entered below, and alg none variants" />
+</p>
+
+### Agent
+
+Ask about the traffic, or say what to do. A card waits for your answer before a request goes out.
+
+<p align="center">
+  <img src="docs/assets/sniper-v0.5.0-agent.jpg" width="800" alt="HTTP with the Agent panel open: a question about the cart, what the agent read, its answer, and a card that asks before it sends a request to api.example.com" />
 </p>
 
 ## CLI and AI agents

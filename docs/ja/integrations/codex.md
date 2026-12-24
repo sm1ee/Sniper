@@ -57,7 +57,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 
 **「そのリクエストをReplayで開いて再送して。」** `replay open` が返すタブ `id` を `replay send` に渡します。ターゲット上書きは接続先のみを変更し、リクエスト本文の `Host:` ヘッダーは変えません。キャプチャ元のホストがIPアドレスの場合は拒否されます。
 
-Findingsとイベントログは読み取り専用のため、`findings list`、`findings get --id <uuid>`、`findings count`、`event-log list` に `--yes` は不要です。一覧は既定で最新100件を返し、`--session-id` で切り替えずに別セッションを読めます。
+`findings list`、`findings get --id <uuid>`、`findings count`、`event-log list` は読み取りだけのため `--yes` は不要です。`findings retest` はリクエストを送信するため `--yes` が必要です。一覧は既定で最新100件を返し、`--session-id` で切り替えずに別セッションを読めます。
 
 その他の操作は `sniper-cli manifest` で一覧でき、`sniper-cli schema input <operation>` でJSON Schema、`sniper-cli examples <operation>` で入力例を取得できます。`sniper-cli call <operation> --input '<json>'` で任意の操作を実行すると結果が `data` 配下に返ります（従来のサブコマンドは生JSONを返します）。詳細は [CLI契約](../guides/cli.md#reads-writes-and-the-manifest) を参照してください。
 

@@ -1,14 +1,14 @@
 // Synthetic paging and filter fixtures only: no app startup, capture, or network.
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const { loadFunctions, toggleButton } = require("./frontend-test-helpers.cjs");
 
 const http = { id: "http", method: "GET", host: "http.example.com", path: "/", scheme: "https", status: 200, has_response: true };
 const tunnel = { id: "tunnel", method: "CONNECT", host: "tunnel.example.com:443", path: "tunnel.example.com:443", scheme: "https", status: 200, has_response: true };
 
 function fixture(rows = [http, tunnel], query = "") {
   const state = { query, method: "", items: [], historyListError: "", historyColumnOrder: ["method"], sortKey: "index", sortDirection: "desc" };
-  const els = { historyMeta: {}, historyTableBody: {} };
+  const els = { historyMeta: {}, historyFirst: toggleButton(), historyTableBody: {} };
   let visibleRows = [], browserLaunchers = 0;
   const c = loadFunctions([
     "createDefaultFilterSettings", "summaryMatchesActiveHistoryFilters", "summaryMatchesStatusFilter",
@@ -19,6 +19,7 @@ function fixture(rows = [http, tunnel], query = "") {
     "foldHeaderSearchText", "isKnownCount", "countHiddenConnectItems", "renderHistory",
     "describeHttpFilters", "isSessionEmpty", "emptySessionMessage", "historyEmptyMessage", "escapeHtml",
     "createHistoryQueryState", "historyQuerySignature", "isCurrentHistoryQuerySignature",
+    "buildTransactionsPageUrl", "searchHistoryBodies", "renderHistoryFirst", "hiddenExtensionOfSearch", "showHiddenExtension",
   ], {
     state, els, formatTimestamp: () => "", isInScopeHost: () => true,
     SERVICE_MAP_FILTER_MIME_LABELS: { html: "HTML", script: "script", json: "JSON", css: "CSS", image: "images", websocket: "WebSocket", other: "other types" },
@@ -26,6 +27,7 @@ function fixture(rows = [http, tunnel], query = "") {
     currentSessionId: () => "fixture-session",
     // The proxy listener records into the session these tests show.
     sessionFeed: () => ({ kind: "main", port: "8080" }),
+    sessionProxyAddress: () => "127.0.0.1:8080",
     getVisibleEntries: () => state.items.filter(row => c.summaryMatchesActiveHistoryFilters(row)).map(item => ({ item })),
     renderSortHeaders() {},
     renderHistoryVirtual() { visibleRows = state._historyEntries.map(entry => entry.item.id); },
@@ -75,6 +77,9 @@ test("the same mixed session without a filter still displays its captured HTTP r
 test("the filter summary is the match count and what the filter dialog hides", () => {
   const f = fixture();
   f.render();
+  assert.equal(f.els.historyMeta.textContent, "1 request · hiding browser requests, png, ico +8");
+  f.state.filterSettings.hideBrowserRequests = false;
+  f.render();
   assert.equal(f.els.historyMeta.textContent, "1 request · hiding png, ico, css +7");
   f.state.filterSettings.hideWithoutResponses = true;
   f.state.filterSettings.hiddenExtensions = "";
@@ -88,11 +93,27 @@ test("the filter summary is the match count and what the filter dialog hides", (
   assert.equal(f.els.historyMeta.textContent, "Loading requests… · responses only");
 });
 
+test("what the browser sent by itself is listed only when the filter shows it", () => {
+  const own = { ...http, id: "own", browser_request: true };
+  const f = fixture([http, own]);
+  const shown = () => { f.render(); return Array.from(f.visibleRows); };
+  const asked = () => new URLSearchParams(f.c.buildTransactionsPageUrl({ limit: 100 }).split("?")[1]).get("hide_browser_requests");
+  Object.assign(f.c, { URLSearchParams });
+  // Its rows come from the server and, live, from the feed: both go by the filter.
+  f.state.items = [http, own];
+  assert.deepEqual(shown(), ["http"]);
+  assert.equal(asked(), "true");
+  const signature = f.c.historyQuerySignature();
+  f.state.filterSettings.hideBrowserRequests = false;
+  assert.notEqual(f.c.historyQuerySignature(), signature);
+  assert.deepEqual(shown(), ["http", "own"]);
+  assert.equal(asked(), null);
+});
+
 test("exact complete counts allow a conditional CA hint for an entirely tunnel-only session", () => {
   const f = fixture([tunnel]);
   const html = f.render();
-  assert.match(html, /Only CONNECT tunnels are retained in this session/);
-  assert.match(html, /If you expected decrypted HTTPS traffic/);
+  assert.match(html, /This session has only CONNECT tunnels, which the list hides\./);
   assert.match(html, /Sniper Root CA/);
   assert.doesNotMatch(html, /data-browser-launcher/);
 });
@@ -153,7 +174,7 @@ test("a loaded CONNECT fallback is not exact evidence about the whole session", 
 test("zero retained traffic keeps the capture onboarding message", () => {
   const f = fixture([]);
   const html = f.render();
-  assert.match(html, /Nothing captured yet/);
+  assert.match(html, /No traffic yet/);
   assert.match(html, /data-browser-launcher/);
   assert.doesNotMatch(html, /Only CONNECT|Root CA/);
 });
@@ -164,12 +185,138 @@ test("filter errors take precedence over complete and loading tunnel-only states
     f.state.historyListError = "Synthetic filter error";
     f.state.historyPaging.loading = loading;
     f.state.historyPaging.fullyLoaded = !loading;
-    assert.equal(f.message(), "HTTP History filter error: Synthetic filter error");
+    assert.equal(f.message(), "HTTP filter error: Synthetic filter error");
   }
 });
 
 test("an ordinary no-match without hidden tunnels retains its filter explanation", () => {
-  const f = fixture([http], "absent");
+  const f = fixture([http]);
+  f.state.filterSettings.hideWithoutResponses = true;
+  f.state.items = [];
   assert.equal(f.message(), "No traffic matches the current filter settings.");
-  assert.doesNotMatch(f.render(), /Root CA|data-browser-launcher/);
+  assert.doesNotMatch(f.render(), /Root CA|data-browser-launcher|data-search-bodies/);
+});
+
+test("a text that is not found says where it was looked for and offers the bodies", () => {
+  const f = fixture([http], "access_token");
+  assert.match(f.render(), /Not found in hosts, paths and headers\.[^]*<button[^>]*data-search-bodies[^>]*>Search bodies<\/button>/);
+  // The filter dialog's text is looked for in the same places.
+  const filter = fixture([http]);
+  filter.state.filterSettings.searchTerm = "access_token";
+  filter.state.items = [];
+  assert.equal(filter.message(), "Not found in hosts, paths and headers.");
+  assert.doesNotMatch(filter.render(), /data-search-bodies/);
+});
+
+test("a path whose extension the filter hides says so, and one press shows it", () => {
+  // As a press on it in the Site map searches for it.
+  const picture = { ...http, id: "picture", path: "/logo.PNG" };
+  const f = fixture([http, picture], "http.example.com /logo.PNG");
+  let saves = 0;
+  const refreshes = [];
+  Object.assign(f.c, { scheduleUiSettingsSave() { saves++; }, scheduleRefresh: options => refreshes.push(options) });
+  assert.match(f.render(), /The filter hides png\.[^]*<button[^>]*data-show-extension[^>]*>Show png<\/button>/);
+  assert.doesNotMatch(f.render(), /data-search-bodies/);
+
+  f.c.showHiddenExtension();
+  assert.equal(f.state.filterSettings.hiddenExtensions, "ico,css,woff,woff2,ttf,svg,jpg,jpeg,gif");
+  assert.deepEqual([saves, refreshes.length], [1, 1]);
+  assert.ok(f.c.summaryMatchesActiveHistoryFilters(picture));
+
+  // It is not there once the filter shows it: then the text was not found.
+  f.state.items = [];
+  assert.match(f.render(), /Not found in hosts, paths and headers\./);
+});
+
+function bodySearchFixture(outcome) {
+  const f = fixture([{ ...http, sequence: 7 }], "access_token");
+  const calls = [], refreshes = [], toasts = [];
+  Object.assign(f.c, {
+    URLSearchParams, HTTP_HISTORY_PAGE_SIZE: 100,
+    fetch: async url => { calls.push(new URL(url, "http://127.0.0.1")); return { ok: true, json: async () => outcome }; },
+    requireOkResponse: async () => {}, scheduleRefresh: options => refreshes.push(options),
+    showToast: (...args) => toasts.push(args),
+  });
+  return Object.assign(f, { calls, refreshes, toasts });
+}
+
+test("a search of the bodies asks with the list's filters and lists what it found", async () => {
+  const f = bodySearchFixture({ transactions: [{ sequence: 7 }, { sequence: 3 }], complete: true });
+  f.state.method = "POST";
+  f.state.filterSettings.port = "443";
+  await f.c.searchHistoryBodies();
+  const asked = Object.fromEntries(f.calls[0].searchParams);
+  assert.equal(f.calls[0].pathname, "/api/transactions-search");
+  assert.deepEqual([asked.value, asked.sides, asked.method, asked.port, asked.hide_connect, asked.session_id, asked.q],
+    ["access_token", "request-body,response-body", "POST", "443", "true", "fixture-session", undefined]);
+  assert.equal(f.refreshes.length, 1, "the list is read again with the hits");
+  const page = () => new URL(f.c.buildTransactionsPageUrl(), "http://127.0.0.1").searchParams;
+  assert.deepEqual([page().get("q"), page().get("body_hits")], ["access_token", "7,3"]);
+  f.state.method = "";
+  assert.equal(page().get("body_hits"), null, "other filters were not searched with");
+  f.state.method = "POST";
+  f.state.sortKey = "length";
+  assert.equal(page().get("body_hits"), "7,3", "the order of the list changes nothing");
+  assert.equal(f.c.summaryMatchesActiveHistoryFilters({ ...http, method: "POST", sequence: 7 }), true);
+  assert.equal(f.c.summaryMatchesActiveHistoryFilters({ ...http, method: "POST", sequence: 8 }), false);
+  f.state.query = "access_tokens";
+  assert.equal(page().get("body_hits"), null, "another text was not searched for");
+});
+
+test("a search of the bodies that finds nothing says what it looked at", async () => {
+  for (const [complete, message] of [
+    [true, "Not found in hosts, paths, headers and bodies."],
+    [false, "Not found in hosts, paths and headers, nor in the bodies that could be read."],
+  ]) {
+    const f = bodySearchFixture({ transactions: [], complete });
+    await f.c.searchHistoryBodies();
+    assert.match(f.els.historyTableBody.innerHTML, new RegExp(message));
+    assert.doesNotMatch(f.els.historyTableBody.innerHTML, /data-search-bodies/);
+    assert.equal(f.refreshes.length, 0);
+  }
+});
+
+test("a search of the bodies that stops early says so", async () => {
+  const f = bodySearchFixture({ transactions: [{ sequence: 7 }], complete: false, stopped_by: "max_matches" });
+  await f.c.searchHistoryBodies();
+  assert.match(f.toasts[0][0], /older requests/i);
+  assert.equal(f.calls.length, 1, "what was left out can be the first");
+});
+
+test("the line above the list says that the bodies are searched, then where the text was first", async () => {
+  const items = [{ id: "four", sequence: 4, method: "POST", host: "example.com", path: "/login" }];
+  for (const [outcome, line] of [
+    [{ transactions: [{ sequence: 7 }], complete: true, items }, "First in #4"],
+    [{ transactions: [], complete: true, items }, "First in #4"],
+    [{ transactions: [], complete: true, items: [] }, ""],
+    // A cut body somewhere is in every real session; a search that stopped never came to the oldest.
+    [{ transactions: [{ sequence: 7 }], complete: false, items }, "First in #4"],
+    [{ transactions: [{ sequence: 7 }], complete: false, stopped_by: "byte_budget", items }, ""],
+  ]) {
+    const f = bodySearchFixture(outcome), first = f.els.historyFirst;
+    f.c.getVisibleEntries = () => [{ item: http }];
+    f.render();
+    const done = f.c.searchHistoryBodies();
+    assert.deepEqual([first.textContent, first.disabled], ["Searching bodies…", true]);
+    assert.equal(f.message(), "Searching bodies…");
+    await done;
+    assert.deepEqual([first.textContent, first.disabled, first.classList.contains("hidden")], [line, false, !line]);
+    assert.equal(/could not be searched/.test(first.title), !!line && !outcome.complete);
+    if (!outcome.stopped_by) {
+      const asked = Object.fromEntries(f.calls[1].searchParams);
+      assert.deepEqual([asked.q, asked.sort_key, asked.sort_direction, asked.limit], ["access_token", "index", "asc", "1"]);
+      assert.equal(asked.body_hits, outcome.transactions.length ? "7" : undefined, "the rows of the list, and no others");
+    }
+    f.state.query = "another";
+    f.c.renderHistoryFirst();
+    assert.equal(first.textContent, "");
+  }
+});
+
+test("a search of the bodies that fails leaves the list as it was", async () => {
+  const f = bodySearchFixture({});
+  f.c.requireOkResponse = async () => { throw new Error("no"); };
+  await assert.rejects(f.c.searchHistoryBodies());
+  assert.equal(f.state.historyBodySearch, null);
+  assert.match(f.els.historyTableBody.innerHTML, /data-search-bodies/);
 });

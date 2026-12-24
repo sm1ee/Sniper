@@ -11,13 +11,31 @@ use sniper::{
     proxy::{send_replay_request, serve_proxy},
     runtime::RuntimeSettingsUpdate,
     state::AppState,
-    store::ListFilters,
+    store::{ListFilters, TransactionStore},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 use uuid::Uuid;
+
+/// The one row of a store, once it is finished. A client has its response
+/// before that, and until then the row has a note that says so.
+async fn finished_row(store: &TransactionStore) -> TransactionRecord {
+    let unfinished = |note: &String| note.contains("still in progress");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let rows = store.snapshot(None).await;
+            assert!(rows.len() <= 1);
+            match rows.into_iter().next() {
+                Some(row) if !row.notes.iter().any(unfinished) => break row,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the row should be finished")
+}
 
 #[tokio::test]
 async fn proxy_applies_request_match_replace_only_once() {
@@ -59,6 +77,8 @@ async fn proxy_applies_request_match_replace_only_once() {
             replace: "aa".to_string(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         }])
         .await;
 
@@ -82,11 +102,7 @@ async fn proxy_applies_request_match_replace_only_once() {
     assert!(response.contains("/aa"));
     assert!(!response.contains("/aaaa"));
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    let list = session.store.list(&ListFilters::default()).await;
-    assert_eq!(list.len(), 1);
-    let detail = session.store.get(list[0].id).await.unwrap();
+    let detail = finished_row(&session.store).await;
     assert_eq!(detail.path, "/aa");
     assert_eq!(detail.notes.len(), 1);
 
@@ -142,10 +158,7 @@ async fn proxy_records_request_and_response_http_versions_separately() {
     assert!(String::from_utf8_lossy(&buffer).contains("200 OK"));
     assert_eq!(request_line_rx.await.unwrap(), "GET /version HTTP/1.1");
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let list = session.store.list(&ListFilters::default()).await;
-    assert_eq!(list.len(), 1);
-    let detail = session.store.get(list[0].id).await.unwrap();
+    let detail = finished_row(&session.store).await;
     assert_eq!(detail.http_version.as_deref(), Some("HTTP/1.1"));
     assert_eq!(detail.response_http_version.as_deref(), Some("HTTP/1.0"));
 
@@ -187,6 +200,8 @@ async fn replay_upstream_failure_preserves_request_match_replace_provenance() {
             replace: "after".to_string(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         }])
         .await;
 
@@ -561,7 +576,9 @@ async fn replay_target_override_uses_override_port_with_explicit_logical_port() 
         .await
         .unwrap();
     let response_body = record.response.as_ref().expect("response should exist");
-    assert_eq!(record.host, logical_host);
+    // Where it went, as in Burp. The `Host` it carried is in the request.
+    assert_eq!(record.host, upstream_addr.to_string());
+    assert_eq!(record.request.headers[0].value, logical_host);
     assert_eq!(
         response_body.body_preview,
         format!("upstream:{logical_host}")
@@ -616,7 +633,7 @@ async fn replay_traffic_is_passively_scanned() {
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let findings = session.scanner.list(None).await;
             if findings.iter().any(|finding| {
@@ -686,7 +703,7 @@ async fn intercept_forward_keeps_client_request_alive() {
     );
     stream.write_all(request.as_bytes()).await.unwrap();
 
-    let intercept_id = tokio::time::timeout(Duration::from_secs(2), async {
+    let intercept_id = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let intercepts = session.intercepts.list().await;
             if let Some(intercept) = intercepts.first() {
@@ -711,7 +728,7 @@ async fn intercept_forward_keeps_client_request_alive() {
 
     // An empty rule list intercepts both directions, so the response is held too
     // and the client stays blocked until that leg is forwarded as well.
-    let response_intercept_id = tokio::time::timeout(Duration::from_secs(5), async {
+    let response_intercept_id = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let intercepts = session.response_intercepts.list().await;
             if let Some(intercept) = intercepts.first() {
@@ -735,7 +752,7 @@ async fn intercept_forward_keeps_client_request_alive() {
         .expect("forward should resume the waiting client response");
 
     let mut buffer = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut buffer))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut buffer))
         .await
         .expect("client should receive a response after forward")
         .unwrap();

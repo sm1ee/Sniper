@@ -89,7 +89,7 @@ sniper-cli --output compact replay send --tab-id <tab-id> --yes
 
 `replay open` 返回包含 `request_text` 以及独立 `target_host`/`target_port` 字段的标签页。目标字段仅控制连接地址，与请求文本中的 `Host:` 头相互独立。`replay send` 返回完整的事务记录，并附带 `"notes": ["Sent from Replay."]`。
 
-Findings 和事件日志均为只读：`findings list`、`findings get --id <uuid>`、`findings count` 和 `event-log list` 无需 `--yes`。列表默认返回最新 100 条，传入 `--session-id` 可在不切换活动会话的情况下读取其他会话。详见 [CLI 契约](../guides/cli.md#reads-writes-and-the-manifest)。
+`findings list`、`findings get --id <uuid>`、`findings count` 和 `event-log list` 只读取数据，无需 `--yes`。`findings retest` 会发送请求，需要 `--yes`。列表默认返回最新 100 条，传入 `--session-id` 可在不切换活动会话的情况下读取其他会话。详见 [CLI 契约](../guides/cli.md#reads-writes-and-the-manifest)。
 
 ## 需要你批准的操作
 

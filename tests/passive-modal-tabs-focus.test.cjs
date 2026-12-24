@@ -64,7 +64,6 @@ function tabFixture() {
   assert.equal(compareTabs.length, 2);
   assert.ok(captureTabs.length >= 3);
   const panels = ["runtime", "display", "shortcuts"].map(name => node({ settingsPanel: name }));
-  const actions = node();
   const els = {};
   for (const name of [
     "colorTagFilter", "filterBar", "trafficRegion", "historyWorkbenchResizer", "lowerWorkbench",
@@ -77,7 +76,6 @@ function tabFixture() {
     if (selector === "[data-settings-panel]") return panels;
     assert.fail(`Unexpected modal selector: ${selector}`);
   };
-  els.displaySettingsModal.querySelector = selector => selector === ".modal-actions" ? actions : null;
   document.querySelectorAll = selector => {
     if (selector === ".sub-tab") return tabs;
     if ([".sub-tab[data-proxy-tab]", "[data-proxy-tab]", ".sub-tabs .sub-tab"].includes(selector)) return captureTabs;
@@ -100,7 +98,7 @@ function tabFixture() {
     loadTransactions: async () => loads.push("history"),
     consumeHistoryLoadOptions: () => ({}),
     applySavedWebsocketPaneWidth() {}, hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {}, renderShortcutReference() {}, loadVulndataStatus() {},
-    displaySettingsReturnFocus: null, displaySettingsPreviewActive: false, displaySettingsEditedControls: new Set(),
+    displaySettingsReturnFocus: null, displaySizeTyped: false,
     window: { getComputedStyle: value => ({ visibility: value.visibility }) },
     fetch() { assert.fail("Passive tab tests must not make requests"); },
   });
@@ -115,7 +113,7 @@ function tabFixture() {
   const settingsEnd = appSource.indexOf("\n  wireReplayHistorySwipe();", settingsStart);
   assert.ok(settingsStart >= 0 && settingsEnd > settingsStart);
   vm.runInContext(appSource.slice(settingsStart, settingsEnd), context);
-  return { context, document, els, state, saved, loads, tabs, settingsTabs, compareTabs, captureTabs, panels, actions };
+  return { context, document, els, state, saved, loads, tabs, settingsTabs, compareTabs, captureTabs, panels };
 }
 
 test("Settings arrow keys, Home and End move selection and the single tab stop together", () => {
@@ -129,7 +127,6 @@ test("Settings arrow keys, Home and End move selection and the single tab stop t
     assert.equal(f.document.activeElement, next);
     assert.deepEqual(f.settingsTabs.filter(tab => tab.tabIndex === 0), [next]);
     assert.equal(next.attrs.get("aria-selected"), "true");
-    assert.equal(f.actions.classList.contains("settings-actions-off"), next !== display);
   }
   assert.equal(runtime.key("ArrowRight", { metaKey: true }), false);
   assert.equal(runtime.key("ArrowRight", { isComposing: true }), false);
@@ -186,7 +183,7 @@ test("a real Capture tab still updates its view, schedules one save, and perform
   assert.deepEqual(f.loads, ["websockets"]);
 });
 
-test("Settings selection changes only local panels and Display action visibility", () => {
+test("Settings selection changes only local panels", () => {
   const f = tabFixture();
   for (const name of ["runtime", "display", "shortcuts", "display", "runtime"]) {
     f.context.selectSettingsTab(name);
@@ -195,7 +192,6 @@ test("Settings selection changes only local panels and Display action visibility
       assert.equal(tab.attrs.get("aria-selected"), String(tab.dataset.settingsTab === name));
     }
     for (const panel of f.panels) assert.equal(panel.classList.contains("settings-panel-off"), panel.dataset.settingsPanel !== name);
-    assert.equal(f.actions.classList.contains("settings-actions-off"), name !== "display");
   }
   assert.deepEqual(f.saved, []);
   assert.deepEqual(f.loads, []);
@@ -293,6 +289,8 @@ function indicatorFixture() {
     active: { offsetLeft: 35, offsetTop: 1, offsetWidth: 82, offsetHeight: 28 },
     querySelector: selector => { assert.equal(selector, strip.dataset.tabActive || ".active"); return strip.active; },
     appendChild: node => appended.push(node),
+    scrollWidth: 400, clientWidth: 400, scrollLeft: 0, listeners: {},
+    addEventListener(type, callback) { this.listeners[type] = callback; },
   };
   function observer(list) {
     return class {

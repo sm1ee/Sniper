@@ -50,7 +50,7 @@ function fixture() {
   }
   const display = loadFunctions(["decoderOutputShows", "markEmptyDecoderOutputs"], {
     document: { getElementById: () => ({ querySelectorAll: () => rows }) },
-    els: { toolsOutputHint: { classList: { toggle() {} } } },
+    window: { tabs: { encode: 7, cipher: 4 }, hasher: {} }, els: { toolsOutputNote: { classList: { toggle() {} } } },
   });
   return { context, hasher: context.hasher, rows, values, display };
 }

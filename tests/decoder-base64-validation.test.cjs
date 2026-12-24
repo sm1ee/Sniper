@@ -43,15 +43,14 @@ function fixture(rowIds = ["e2", "e3"]) {
     querySelector: () => nodes.get("#" + element.id),
   }));
   const output = { querySelectorAll: () => rows };
-  const hint = node();
   const display = loadFunctions(["decoderOutputShows", "markEmptyDecoderOutputs"], {
-    document: { getElementById: () => output }, els: { toolsOutputHint: hint },
+    document: { getElementById: () => output }, window: { tabs: { encode: 7, cipher: 4 }, hasher: {} }, els: { toolsOutputNote: node() },
   });
-  return { context, values, elements, rows, hint, display, nodes };
+  return { context, values, elements, rows, display, nodes };
 }
 
 const invalidInputs = [
-  "!!!!", "A!A!", "SGVsbG8-", "SGVsbG8_", "SGVsbG8$", "\0AAA", "SGV\u200bsbG8=",
+  "!!!!", "A!A!", "SGVsbG8$", "\0AAA", "SGV\u200bsbG8=",
   "Zg==\u0085",
   "A", "AAAAA", "SGVsbG8AA",
   "=", "==", "===", "====", "A=", "A==", "A===", "Zg=", "Zg===", "Zm8==",
@@ -66,6 +65,21 @@ for (const element of ["e2", "e3"]) {
     }
   });
 }
+
+test("base64url, as in tokens and cookies, decodes like the standard alphabet", () => {
+  const { elements } = fixture();
+  for (const input of ["Pz8/Pj4+7ZWc6riA", "Pz8_Pj4-7ZWc6riA"]) {
+    assert.equal(elements.e2.calculate(input), "???>>>한글", input);
+    assert.equal(elements.e3.calculate(input), "3f3f3f3e3e3eed959ceab880", input);
+  }
+});
+
+test("numeric entities decode in one pass, and what is no character stays", () => {
+  const decode = (text) => fixture().elements.e9.calculate(text);
+  assert.equal(decode("&#39;x&#x27;&#039;&quot;&#xD55C;&#128512;&#X41;"), "'x''\"한😀A");
+  assert.equal(decode("&amp;#39; &#38;lt;"), "&#39; &lt;");
+  for (const kept of ["&#;", "&#x;", "&#xZZ;", "&#1114112;", "&#xD800;", "&#39", "&nbsp;"]) assert.equal(decode(kept), kept);
+});
 
 test("Base64 text and hex decoding preserve padded, unpadded and supported whitespace input", () => {
   const { elements } = fixture();
@@ -102,7 +116,7 @@ test("valid binary Base64 remains available as exact hex when it is not UTF-8 te
 });
 
 test("actual Tools updates hide fabricated or stale Base64 results and recover without changing input", () => {
-  const { context, values, elements, rows, hint, display } = fixture();
+  const { context, values, elements, rows, display } = fixture();
   context.hasher.tab = context.tabs.encode;
   const steps = [
     ["aGVsbG8=", "hello", "68656c6c6f", [true, true]],
@@ -120,7 +134,6 @@ test("actual Tools updates hide fabricated or stale Base64 results and recover w
     assert.equal(values.get("#" + elements.e2.id), text, JSON.stringify(input));
     assert.equal(values.get("#" + elements.e3.id), hex, JSON.stringify(input));
     assert.deepEqual(rows.map(row => !row.classList.contains("hidden")), visible, JSON.stringify(input));
-    assert.equal(hint.classList.contains("hidden"), visible.some(Boolean));
     assert.equal(values.get("#input-value"), input);
   }
 });

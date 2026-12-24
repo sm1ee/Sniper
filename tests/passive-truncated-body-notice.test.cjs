@@ -26,7 +26,7 @@ for (const target of ["request", "response"]) {
         const view = c.buildMessagePresentation(target, saved);
         const head = target === "request" ? c.buildRawRequestHead(saved) : c.buildRawResponseHead(saved);
         const body = !preview ? "" : encoding === "base64" ? atob(preview) : preview;
-        assert.equal(view, `${head}\n\n${body}${body ? "\n\n" : ""}[preview truncated]`);
+        assert.equal(view, `${head}\n\n${body}${body ? "\n\n" : ""}[body incomplete]`);
         assert.equal(JSON.stringify(saved), original);
       });
     }
@@ -41,7 +41,7 @@ test("complete empty, missing and text bodies keep their presentation; binary sh
 });
 
 test("a missing preview with explicit truncation still displays its metadata notice", () => {
-  assert.equal(c.renderBody({ body_encoding: "utf8", preview_truncated: true, body_size: 4 }), "[preview truncated]");
+  assert.equal(c.renderBody({ body_encoding: "utf8", preview_truncated: true, body_size: 4 }), "[body incomplete]");
 });
 
 test("Hex keeps a single truncation notice outside its byte dump for all preview types", () => {
@@ -50,7 +50,7 @@ test("Hex keeps a single truncation notice outside its byte dump for all preview
     for (const [preview, encoding] of examples) {
       const saved = record(target, preview, encoding, true);
       const view = c.buildMessagePresentation(target, saved);
-      assert.equal(view.match(/\[preview truncated\]/g)?.length, 1);
+      assert.equal(view.match(/\[body incomplete\]/g)?.length, 1);
       const actual = view.split("\n").filter(line => /^[0-9a-f]{8}  /i.test(line))
         .flatMap(line => (line.slice(10, 59).match(/[0-9a-f]{2}/g) || []).map(hex => parseInt(hex, 16)));
       const head = target === "request" ? c.buildRawRequestHead(saved) : c.buildRawResponseHead(saved);

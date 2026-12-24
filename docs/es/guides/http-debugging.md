@@ -17,7 +17,7 @@ proceso. `sniper` es el mismo servidor sin ventana. Ambos aceptan tráfico del
 proxy en `127.0.0.1:8080`. `sniper` sirve la interfaz y la API local en
 `127.0.0.1:23001`. `sniper-desktop` toma un puerto libre en cada arranque salvo
 que `SNIPER_UI_ADDR` fije uno, y lo muestra como **UI listener** en
-**Capture ▸ Settings ▸ Runtime details**.
+**Settings ▸ Runtime**.
 
 Sniper bloquea su directorio de datos, así que una segunda instancia sobre el
 mismo directorio sale con
@@ -108,9 +108,11 @@ así.
 
 Sniper también puede abrir un navegador con el proxy y el certificado ya
 configurados: pulsa **Open browser** en la barra superior o en un historial
-vacío. Su flecha lista todos los navegadores, marca el predeterminado e incluye
-**Make default**. Dos casillas aplican solo a esa apertura: **Let an agent drive
-it** (`--agent`) y **Throwaway profile (discard logins on quit)** (`--fresh`).
+vacío. Su flecha lista los navegadores instalados, marca el predeterminado e
+incluye **Make default**; **More browsers…** muestra los demás, con un enlace
+para instalarlos. Dos casillas aplican solo a esa apertura: **Let an agent drive
+it** (`--agent`) y **Throwaway profile** (`--fresh`), que se borra al cerrar el
+navegador.
 
 Desde la CLI:
 
@@ -386,7 +388,7 @@ previas; vuelve a capturar el tráfico para ver el resto.
 La pestaña **Render** en el historial HTTP, Replay y resultados de Fuzzer dibuja
 HTML e imágenes en un marco aislado (sandbox), con scripts, formularios, enlaces
 y acceso a red desactivados.
-**Settings ▸ Display ▸ Render ▸ Load images, styles and fonts** permite obtener
+**Settings ▸ Display ▸ Load images, styles and fonts in Render** permite obtener
 las imágenes, hojas de estilo y fuentes que referencia la página a través de
 Sniper y de la cadena de proxy. Esas peticiones van al destino y a cualquier
 otro host que mencione la página, y el historial HTTP no las registra. Los
@@ -413,7 +415,7 @@ openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 En un navegador conectado al proxy, `http://sniper` (o `https://sniper`) ofrece
 los botones **Download PEM** y **Download DER**. DER también está en
 `http://sniper/cert/root.der` y en `/api/certificates/root.der` en la API local.
-En la interfaz de escritorio, **Capture ▸ Settings ▸ Root CA** abre la carpeta
+En la interfaz de escritorio, **Settings ▸ Runtime ▸ Certificate authority ▸ Open folder** abre la carpeta
 con los archivos.
 
 Una máquina que confía en esa raíz acepta certificados para *cualquier* host de
@@ -560,9 +562,13 @@ ser la que iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
 - Sniper solo captura clientes que usen el proxy.
 - Las aplicaciones con fijación de certificados (certificate pinning) rechazan
   la raíz de Sniper. Añade sus hosts a **TLS passthrough** en
-  **Capture ▸ Settings** para tunelizar su tráfico sin leerlo.
-- La ruta MITM habla HTTP/1.1 con el cliente, así que no es la herramienta
-  adecuada para problemas específicos de HTTP/2.
+  **Capture ▸ Settings** para tunelizar su tráfico sin leerlo. **hosts not
+  read**, junto al número de peticiones del historial HTTP, lista los hosts cuya
+  aplicación rechazó el certificado o cortó la conexión, con un botón para
+  dejar pasar cada uno. `sniper-cli capture http unread` da la misma lista.
+- La ruta MITM habla HTTP/1.1 con el cliente, salvo con uno que solo ofrece
+  HTTP/2, como los clientes gRPC. Así que no es la herramienta adecuada para
+  problemas específicos de HTTP/2 de un navegador.
 - `sniper-cli manifest` lista todo lo que cubre la CLI. El filtro de historial
   por Scope y la pestaña Tools no están ahí.
 - Los hallazgos vienen de un análisis pasivo del tráfico que ya circuló; nada

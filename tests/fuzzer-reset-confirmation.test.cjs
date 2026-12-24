@@ -72,11 +72,10 @@ for (const kind of ["manual", "imported", "scheme-only"]) {
     assert.equal(f.confirmations.length, 1); assert.equal(f.snapshot(), before);
     // Cancel only dismisses the generic modal; it never calls its confirm callback.
     assert.equal(f.requests, 0);
-    assert.equal(f.confirmations[0].options.title, "Reset Fuzzer draft?");
-    assert.equal(f.confirmations[0].options.confirmLabel, "Reset draft");
-    assert.match(f.confirmations[0].message, /payload list.*current results/s);
-    assert.match(f.confirmations[0].message, /overrides.*options.*saved runs/s);
-    assert.doesNotMatch(f.confirmations[0].message, /cannot be undone|permanent|delete/i);
+    assert.equal(f.confirmations[0].options.title, "Reset");
+    assert.equal(f.confirmations[0].options.confirmLabel, "Reset");
+    assert.equal(f.confirmations[0].message, kind === "manual" ? "Clear the request, payloads and results? Saved runs stay."
+      : "Put the request back as it came, and clear the payloads and results? Saved runs stay.");
   });
   test(`${kind}: current confirmation resets once through the unchanged core and preserves options and saved runs`, () => {
     const f = fixture(kind); f.c.setFuzzerAttackRecord({ id: "saved-run", results: [] });

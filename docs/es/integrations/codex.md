@@ -86,8 +86,8 @@ un `id` de pestaña para `replay send`. Sobrescribir el destino solo cambia a
 dónde se conecta, no la cabecera `Host:` del texto de la petición, y se rechaza
 cuando el host capturado es una dirección IP.
 
-Los hallazgos y registros de eventos son de solo lectura: `findings list`,
-`findings get --id <uuid>`, `findings count` y `event-log list` no requieren
+`findings list`, `findings get --id <uuid>`, `findings count` y `event-log list`
+solo leen y no requieren `--yes`. `findings retest` envía peticiones y requiere
 `--yes`. Las listas devuelven las 100 entradas más recientes por defecto, y
 `--session-id` lee otra sesión sin cambiar a ella.
 

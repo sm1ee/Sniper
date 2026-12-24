@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Stands in for Claude Code in the tests of src/agent/run.rs.
 
-The last line of a message says what happens: "wait", "fail" and "die". What it
-got goes to the file STAND_IN_LOG names, one JSON value a line. It lists no
-models while a file named "broken" is beside that one, and a file named "own"
-has what the person set.
+The last line of a message says what happens: "wait", "fail" and "die". One
+that comes in a turn that waits is read in that turn, and "after" once the turn
+is over. What it got goes to the file STAND_IN_LOG names, one JSON value a line.
+It lists no models while a file named "broken" is beside that one, a file named
+"own" has what the person set, and one named "silent" makes it a version that
+does not say what it has read.
 """
 import json
 import os
@@ -41,6 +43,11 @@ def answer(text):
 
 def result(**more):
     say(**{"type": "result", "subtype": "success", "is_error": False, "result": "", **more})
+
+
+def told(message, state):
+    if "uuid" in message and not os.path.exists(os.path.join(os.path.dirname(LOG), "silent")):
+        say(type="command_lifecycle", command_uuid=message["uuid"], state=state)
 
 
 def speed():
@@ -90,7 +97,21 @@ for line in sys.stdin:
         body.update({"error": error} if error else {"response": response})
         say(type="control_response", response=body)
         continue
-    text = message["message"]["content"].splitlines()[-1]
+    # Words alone, or pictures and then the words.
+    content = message["message"]["content"]
+    text = (content if isinstance(content, str) else content[-1]["text"]).splitlines()[-1]
+    told(message, "queued")
+    if waiting:
+        waiting = False
+        if "after" in text:
+            result()
+        else:
+            told(message, "started")
+            answer(f"{model} {effort}")
+            result()
+            told(message, "completed")
+            continue
+    told(message, "started")
     tools = ["mcp__sniper__history_search"] + (["Bash"] if text == "shell" else [])
     tools += ["Task"] if "Agent" in sys.argv else []
     say(type="system", subtype="init", tools=tools, mcp_servers=[{"name": "sniper", "status": "connected"}], **speed())

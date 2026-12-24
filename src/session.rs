@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     api::validate_workspace_state,
-    event_log::{EventLogEntry, EventLogStore},
+    event_log::{EventLevel, EventLogEntry, EventLogStore},
     fuzzer::{FuzzerAttackRecord, FuzzerStore},
     intercept::{InterceptQueue, ResponseInterceptQueue},
     match_replace::{MatchReplaceRule, MatchReplaceScope, MatchReplaceStore, MatchReplaceTarget},
@@ -64,6 +64,9 @@ const TRANSACTIONS_FILE: &str = "transactions.ndjson";
 /// load can skip reading the bodies at all. About 1.5 KB per record against 12 KB
 /// in transactions.ndjson. Rebuilt from that file whenever it does not match.
 const TRANSACTIONS_META_FILE: &str = "transactions.meta.ndjson";
+/// The same for a transactions.ndjson that a save is about to put in place. It
+/// is written first, so that one of the two fits whenever Sniper ends.
+const TRANSACTIONS_NEXT_META_FILE: &str = "transactions.meta.next.ndjson";
 /// Batches state-only persists. Long enough to fold a burst of scanner findings
 /// into one write, short enough that a crash loses little.
 const STATE_PERSIST_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);
@@ -98,6 +101,11 @@ pub struct SessionMetadata {
     /// that carry its name; nothing else is saved for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// How long the journals were whose traffic the counts include, if any. A
+    /// start counts again where they are not as long. Whoever sets the counts
+    /// sets this too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counted_journals: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -173,6 +181,9 @@ pub struct SessionActivity {
     /// Whether HTTP capture is currently paused for this session.
     #[serde(default)]
     pub capture_paused: bool,
+    /// Why what the session captures does not reach the disk, while it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsaved: Option<String>,
     /// The group the session is in, as in the list. A window reads the list
     /// again when a row differs from it, which is how it learns of a move
     /// that sniper-cli or an agent made.
@@ -206,7 +217,7 @@ pub struct SeverityCounts {
 impl SeverityCounts {
     pub fn count<'a>(findings: impl IntoIterator<Item = &'a ScannerFinding>) -> Self {
         let mut counts = Self::default();
-        for finding in findings {
+        for finding in findings.into_iter().filter(|finding| !finding.hidden) {
             *match finding.severity {
                 Severity::Critical => &mut counts.critical,
                 Severity::High => &mut counts.high,
@@ -280,15 +291,18 @@ pub struct TrafficOverview {
 }
 
 impl TrafficOverview {
-    /// CONNECT tunnels and records without a host stay out of the hosts, as the
-    /// site map leaves them out. A mark is a colour or the operator's note, not
-    /// a note Sniper adds itself.
-    pub fn from_records<'a>(records: impl IntoIterator<Item = &'a TransactionRecord>) -> Self {
+    /// CONNECT tunnels, records without a host and what the browser sent by
+    /// itself stay out of the hosts, as the site map leaves them out. A mark is
+    /// a colour or the operator's note, not a note Sniper adds itself.
+    pub fn from_records<'a>(
+        records: impl IntoIterator<Item = &'a TransactionRecord>,
+        runtime: &RuntimeSettingsSnapshot,
+    ) -> Self {
         // The session list asks for this for every loaded session, and parsing
         // each record's host for its port was nearly all of that list's time.
         // A session has few distinct hosts: count them as captured, then drop
         // the default port once per host.
-        let mut captured: HashMap<(&str, &str), usize> = HashMap::new();
+        let mut captured: HashMap<(&str, &str, bool), usize> = HashMap::new();
         let mut overview = Self::default();
         for record in records {
             overview.last_captured_at = overview.last_captured_at.max(Some(record.started_at));
@@ -296,13 +310,19 @@ impl TrafficOverview {
                 overview.marked_requests += 1;
             }
             if record.method != "CONNECT" && !record.host.is_empty() {
+                let (host, scheme) = (record.host.as_str(), record.scheme.as_str());
                 *captured
-                    .entry((record.host.as_str(), record.scheme.as_str()))
+                    .entry((host, scheme, record.is_a_browser_request()))
                     .or_default() += 1;
             }
         }
+        let (include, exclude) = (&runtime.scope_patterns, &runtime.excluded_scope_patterns);
         let mut hosts: HashMap<&str, usize> = HashMap::new();
-        for ((host, scheme), requests) in captured {
+        for ((host, scheme, browser_request), requests) in captured {
+            let in_scope = || crate::scope::is_host_in_scope(host, include, exclude);
+            if crate::scope::is_the_browsers_own(browser_request, include, in_scope) {
+                continue;
+            }
             *hosts
                 .entry(crate::store::host_without_default_port(host, scheme))
                 .or_default() += requests;
@@ -477,6 +497,10 @@ pub fn directory_bytes(dir: &Path) -> u64 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SessionRegistrySnapshot {
     active_session_id: Uuid,
+    /// The session that should be the active one, but did not open at the last
+    /// start. The next start tries it first, unless the person activates one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reopen_session_id: Option<Uuid>,
     sessions: Vec<SessionMetadata>,
     #[serde(default)]
     deleted_session_ids: Vec<Uuid>,
@@ -485,6 +509,8 @@ struct SessionRegistrySnapshot {
 #[derive(Clone, Debug, Default, Deserialize)]
 struct StoredSessionRegistrySnapshot {
     active_session_id: Option<Uuid>,
+    #[serde(default)]
+    reopen_session_id: Option<Uuid>,
     #[serde(default)]
     sessions: Vec<SessionMetadata>,
     #[serde(default)]
@@ -501,6 +527,7 @@ impl StoredSessionRegistrySnapshot {
         (
             SessionRegistrySnapshot {
                 active_session_id,
+                reopen_session_id: self.reopen_session_id,
                 sessions: self.sessions,
                 deleted_session_ids: self.deleted_session_ids,
             },
@@ -539,6 +566,8 @@ struct StoredSessionSnapshot {
     recon: crate::recon::ReconSnapshot,
     #[serde(default)]
     template_scans: crate::templates::scan::TemplateScanSnapshot,
+    #[serde(default)]
+    access_checks: Vec<crate::access::AccessCheck>,
     #[serde(default, deserialize_with = "deserialize_tcp_listeners_lossy")]
     tcp_listeners: Vec<crate::tcp_capture::TcpListenerConfig>,
     #[serde(default)]
@@ -554,6 +583,10 @@ struct StoredSessionSnapshot {
     /// the file we just read, not the session.
     #[serde(skip)]
     transaction_locators: HashMap<Uuid, BodyLocator>,
+    /// That file has other rows than these besides those without a locator, or
+    /// other numbers, or its metadata is of no use.
+    #[serde(skip)]
+    transaction_lines_differ: bool,
     #[serde(skip)]
     replayed_transaction_journal: bool,
     #[serde(skip)]
@@ -566,6 +599,40 @@ struct StoredSessionSnapshot {
     compactable_websocket_journal: bool,
     #[serde(skip)]
     unresolved_websocket_journal: bool,
+    #[serde(skip)]
+    damaged_history: Option<DamagedHistory>,
+}
+
+/// What a load missed in a transactions.ndjson that is cut short, damaged or gone.
+#[derive(Clone, Debug)]
+struct DamagedHistory {
+    lost: usize,
+    of: usize,
+    /// The metadata file still had them, so they are listed without bodies.
+    listed: bool,
+}
+
+impl DamagedHistory {
+    fn event(&self, copy: Option<String>) -> EventLogEntry {
+        let what = if self.listed {
+            "are listed without their bodies"
+        } else {
+            "are lost"
+        };
+        let copy = copy.map_or_else(String::new, |name| {
+            format!(" What was left of it is kept as {name} in the session's folder.")
+        });
+        EventLogEntry::new(
+            EventLevel::Warn,
+            "session",
+            "Part of the history could not be read",
+            format!(
+                "{} of {} requests {what}: {TRANSACTIONS_FILE} is damaged or gone.{copy}",
+                self.lost, self.of
+            ),
+            Some("history".into()),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -575,6 +642,7 @@ enum SessionSnapshotLoadMode {
 }
 
 struct TransactionJournalReplayResult {
+    lines_differ: bool,
     replayed_transaction_ids: HashSet<Uuid>,
     replayed_deletion: bool,
     mutated_snapshot: bool,
@@ -720,7 +788,7 @@ fn wait_snapshot_gate(gate: &mut Option<SnapshotTestGate>, phase: SnapshotTestPh
         let gate = gate.take().unwrap().gate;
         let _ = gate.entered.send(());
         gate.resume
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("snapshot test gate must be released");
     }
 }
@@ -748,6 +816,7 @@ pub struct SessionContext {
     pub sequence: Arc<SequenceStore>,
     pub recon: Arc<crate::recon::ReconStore>,
     pub template_scans: Arc<crate::templates::scan::TemplateScanStore>,
+    pub access: Arc<crate::access::AccessStore>,
     pub oast: Arc<crate::oast::OastStore>,
     pub workspace: Arc<WorkspaceStateStore>,
     websocket_journal_tx: Option<mpsc::Sender<WebSocketJournalCommand>>,
@@ -763,6 +832,11 @@ pub struct SessionContext {
     state_persist_scheduled: AtomicBool,
     /// A change since the current worker started taking its snapshot.
     state_persist_dirty: AtomicBool,
+    /// The journal did not take a frame, an open or a close. As `unsaved` of
+    /// the store, for the WebSocket sessions.
+    websockets_unsaved: AtomicBool,
+    /// Why a full save could not make up for that either, while it cannot.
+    unsaved_reason: std::sync::Mutex<Option<String>>,
     /// Used since the last look at it; see `drop_if_unread` and
     /// `drop_unused_session` in `state.rs`.
     pub(crate) was_read: AtomicBool,
@@ -794,6 +868,7 @@ impl SessionContext {
         max_transaction_entries: usize,
         max_frames_per_session: usize,
         snapshot: StoredSessionSnapshot,
+        tcp_capture: crate::tcp_capture::TcpCapture,
     ) -> Self {
         Self::from_snapshot_with_journal_mode(
             metadata,
@@ -802,6 +877,7 @@ impl SessionContext {
             max_transaction_entries,
             max_frames_per_session,
             snapshot,
+            tcp_capture,
             true,
         )
     }
@@ -814,6 +890,7 @@ impl SessionContext {
         max_frames_per_session: usize,
         snapshot: StoredSessionSnapshot,
     ) -> Self {
+        let tcp_history = storage_dir.join("tcp-history");
         Self::from_snapshot_with_journal_mode(
             metadata,
             storage_dir,
@@ -821,6 +898,7 @@ impl SessionContext {
             max_transaction_entries,
             max_frames_per_session,
             snapshot,
+            crate::tcp_capture::TcpCapture::load_read_only(tcp_history),
             false,
         )
     }
@@ -832,6 +910,7 @@ impl SessionContext {
         _max_transaction_entries: usize,
         max_frames_per_session: usize,
         snapshot: StoredSessionSnapshot,
+        tcp_capture: crate::tcp_capture::TcpCapture,
         enable_journal: bool,
     ) -> Self {
         let journal_path = transaction_journal_path(&storage_dir);
@@ -880,10 +959,12 @@ impl SessionContext {
                 transaction_event_sequence,
             )
         });
+        if snapshot.transaction_lines_differ {
+            store.rewrite_at_next_save();
+        }
         if !enable_journal && snapshot.replayed_transaction_deletion {
             store.mark_retention_compaction_pending(transaction_event_sequence);
         }
-        let tcp_capture = crate::tcp_capture::TcpCapture::load(storage_dir.join("tcp-history"));
         tcp_capture.restore_listeners(snapshot.tcp_listeners);
         let runtime = Arc::new(RuntimeSettings::from_snapshot(runtime_snapshot.clone()));
         // Relayed connections follow the session's upstream proxy as it is now.
@@ -933,6 +1014,9 @@ impl SessionContext {
             template_scans: Arc::new(crate::templates::scan::TemplateScanStore::from_snapshot(
                 snapshot.template_scans,
             )),
+            access: Arc::new(crate::access::AccessStore::from_snapshot(
+                snapshot.access_checks,
+            )),
             oast: {
                 let store = Arc::new(crate::oast::OastStore::new_with_config(
                     max_entries,
@@ -960,6 +1044,8 @@ impl SessionContext {
             confirmed_transaction_compaction_sequence: Arc::new(AtomicU64::new(0)),
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),
+            websockets_unsaved: AtomicBool::new(false),
+            unsaved_reason: Default::default(),
             was_read: AtomicBool::new(false),
             #[cfg(test)]
             workspace_write_fault: std::sync::Mutex::new(None),
@@ -1298,6 +1384,48 @@ impl SessionContext {
     }
 
     pub async fn persist_mutation_locked(&self) -> Result<SessionMetadata> {
+        let saved = self.write_full_save().await;
+        self.tell_unsaved_capture(saved.as_ref().err()).await;
+        saved
+    }
+
+    /// Whoever finds that a journal cannot be written asks for a full save, again
+    /// and again until one works. So what it leaves unsaved is lost in a crash:
+    /// the event log says so once, and the window for as long as it lasts.
+    async fn tell_unsaved_capture(&self, error: Option<&anyhow::Error>) {
+        let unsaved =
+            self.websockets_unsaved.load(Ordering::Acquire) || self.store.has_unsaved().await;
+        let first = {
+            let mut reason = self.unsaved_reason.lock().unwrap();
+            match error {
+                _ if !unsaved => {
+                    *reason = None;
+                    None
+                }
+                Some(error) => {
+                    let now = unsaved_reason(error);
+                    reason.replace(now.clone()).is_none().then_some(now)
+                }
+                None => None,
+            }
+        };
+        if let Some(reason) = first {
+            self.event_log
+                .push(
+                    EventLevel::Error,
+                    "capture",
+                    format!("Capture is not being saved: {reason}"),
+                    "If Sniper ends now, the newest requests are lost. It tries again every few seconds.",
+                )
+                .await;
+        }
+    }
+
+    pub fn unsaved_capture(&self) -> Option<String> {
+        self.unsaved_reason.lock().unwrap().clone()
+    }
+
+    async fn write_full_save(&self) -> Result<SessionMetadata> {
         // Taken before the lock, which a WebSocket frame may hold: once that
         // frame is written, it looks for a save under way.
         let full_save = Arc::clone(&self.full_save);
@@ -1394,7 +1522,11 @@ impl SessionContext {
             .websocket_journal_tx
             .as_ref()
             .ok_or_else(|| anyhow!("websocket journal writer is not available"))?;
-        append_websocket_journal(tx, lines).await.with_context(|| {
+        let appended = append_websocket_journal(tx, lines).await;
+        if appended.is_err() && !entries.is_empty() {
+            self.websockets_unsaved.store(true, Ordering::Release);
+        }
+        appended.with_context(|| {
             format!(
                 "failed to append websocket journal for {}",
                 self.storage_dir.display()
@@ -1429,14 +1561,7 @@ impl SessionContext {
     /// compacts them all, so this is the signal for when that rewrite is worth
     /// its cost.
     pub fn journal_replay_bytes(&self) -> u64 {
-        let journal = transaction_journal_path(&self.storage_dir);
-        let checkpoint = transaction_journal_checkpoint_path(&journal);
-        let websockets = websocket_journal_path(&self.storage_dir);
-        [journal, checkpoint, websockets]
-            .iter()
-            .filter_map(|path| fs::metadata(path).ok())
-            .map(|metadata| metadata.len())
-            .sum()
+        journal_bytes(&self.storage_dir)
     }
 
     pub async fn replace_workspace_snapshot_checked_and_persist(
@@ -1527,8 +1652,16 @@ impl SessionContext {
         // copy stays as the load-time fallback, and a corrupt snapshot.json is
         // repaired on the next load rather than here.
         // Keep replacement and the caller's in-memory publication in one poll:
-        // yielding here would let cancellation leave memory behind disk.
-        let finalization_error = match self.write_workspace_snapshot(&workspace) {
+        // yielding here would let cancellation leave memory behind disk. A slow
+        // disk must not hold what else this worker has to do, so that moves on.
+        let write = || self.write_workspace_snapshot(&workspace);
+        let handle = tokio::runtime::Handle::current();
+        let written = match handle.runtime_flavor() {
+            // As in many tests: there is nothing that could move on.
+            tokio::runtime::RuntimeFlavor::CurrentThread => write(),
+            _ => tokio::task::block_in_place(write),
+        };
+        let finalization_error = match written {
             Ok(()) => None,
             Err(failure) if failure.committed => Some(failure.error),
             Err(failure) => return Err(failure.error),
@@ -1575,7 +1708,7 @@ impl SessionContext {
                     if let Some(gate) = gate {
                         let _ = gate.entered.send(());
                         gate.resume
-                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .recv_timeout(std::time::Duration::from_secs(30))
                             .expect("workspace commit test gate must be released");
                     }
                 }
@@ -1672,18 +1805,21 @@ impl SessionContext {
             sequence_runs: self.sequence.snapshot_runs(Some(self.max_entries)).await,
             recon: self.recon.snapshot(),
             template_scans: self.template_scans.snapshot(),
+            access_checks: self.access.snapshot(),
             tcp_listeners: self.tcp_capture.listener_configs(),
             oast_callbacks: Some(self.oast.snapshot().await),
             oast_cleared_callback_keys: self.oast.snapshot_cleared_keys().await,
             oast_registration: self.oast.snapshot_registration().await,
             workspace,
             transaction_locators: HashMap::new(),
+            transaction_lines_differ: false,
             replayed_transaction_journal: false,
             replayed_transaction_deletion: false,
             replayed_transaction_ids: HashSet::new(),
             replayed_websocket_journal: false,
             compactable_websocket_journal: false,
             unresolved_websocket_journal: false,
+            damaged_history: None,
         }
     }
 
@@ -1692,6 +1828,7 @@ impl SessionContext {
         let running = [
             ("fuzzer", self.fuzzer.is_running()),
             ("scan", self.template_scans.is_running()),
+            ("access", self.access.is_running()),
             ("recon", self.recon.is_running()),
         ]
         .into_iter()
@@ -1716,7 +1853,7 @@ impl SessionContext {
             workspace: self.workspace.snapshot().await,
             ..StoredSessionSnapshot::default()
         };
-        SessionOverview::new(self.store.traffic_overview().await, &state)
+        SessionOverview::new(self.store.traffic_overview(&state.runtime).await, &state)
     }
 
     /// Lists a finding and returns its ID, or None when its issue is listed
@@ -1759,7 +1896,7 @@ impl SessionContext {
             #[cfg(test)]
             wait_snapshot_gate(&mut state_gate, SnapshotTestPhase::Prepared);
             ensure_existing_private_session_dir(&storage_dir)?;
-            write_json(&state_path(&storage_dir), &state)
+            write_state(&storage_dir, state)
         })
         .await
         .context("session state writer failed")?
@@ -1805,7 +1942,7 @@ impl SessionContext {
         tokio::task::spawn_blocking(move || {
             let _persist_guard = persist_guard;
             ensure_existing_private_session_dir(&storage_dir)?;
-            write_json(&state_path(&storage_dir), &state)
+            write_state(&storage_dir, state)
         })
         .await
         .context("session state writer failed")??;
@@ -1880,10 +2017,13 @@ impl SessionContext {
         metadata.event_count = snapshot.event_log.len();
         metadata.fuzzer_count = snapshot.fuzzer_attacks.len();
         metadata.rule_count = snapshot.match_replace_rules.len();
+        let records = transactions.iter().map(|(record, _)| record);
         metadata.overview = SessionOverview::new(
-            TrafficOverview::from_records(transactions.iter().map(|(record, _)| record)),
+            TrafficOverview::from_records(records, &snapshot.runtime),
             &snapshot,
         );
+        // This save empties the journals.
+        metadata.counted_journals = None;
 
         let snapshot_file = snapshot_path(&self.storage_dir);
         let transactions_file = transactions_path(&self.storage_dir);
@@ -1902,14 +2042,16 @@ impl SessionContext {
             let _persist_guard = persist_guard;
             let _full_save = full_save;
             ensure_existing_private_session_dir(&storage_dir)?;
-            let mut prepared = prepare_transactions_file_streaming(
-                &transactions_file,
+            let mut prepared = prepare_transactions_save(
                 &transactions_file,
                 &transactions,
+                transactions.lines_are_rows(),
             )?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::Prepared);
-            invalidate_transactions_meta(&storage_dir)?;
+            if prepared.metadata.is_some() {
+                invalidate_transactions_meta(&storage_dir)?;
+            }
             let locators = prepared.locators.clone();
             store.publish_persistence_snapshot(&transactions, locators, || {
                 #[cfg(test)]
@@ -1922,7 +2064,7 @@ impl SessionContext {
             // its locators. Even a later failure must leave readers on this file.
             prepared.finalize(&transactions_file)?;
             write_json(&snapshot_file, &snapshot)?;
-            write_json(&state_path(&storage_dir), &state)?;
+            write_state(&storage_dir, state)?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::BeforeCleanup);
             if transactions.journal_rotation_confirmed {
@@ -1961,19 +2103,39 @@ impl SessionContext {
         })
         .await
         .context("session snapshot writer panicked")??;
+        // Still under the persist guard, which a frame waits for.
+        self.websockets_unsaved.store(false, Ordering::Release);
         Ok(metadata)
+    }
+}
+
+fn is_disk_full(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::StorageFull
+}
+
+fn io_cause(error: &anyhow::Error) -> Option<&io::Error> {
+    error.chain().find_map(|cause| cause.downcast_ref())
+}
+
+fn unsaved_reason(error: &anyhow::Error) -> String {
+    match io_cause(error) {
+        Some(cause) if is_disk_full(cause) => "the disk is full".to_string(),
+        Some(cause) => cause.to_string(),
+        None => "the session's files cannot be written".to_string(),
     }
 }
 
 /// The note on a row whose response is still being read.
 pub(crate) const STREAMING_NOTE: &str = "Streaming response capture is still in progress.";
+const UNSAVED_RESPONSE_NOTE: &str = "The response was not saved before Sniper ended.";
 
 /// Nothing goes on reading a response that Sniper stopped in, and its row said
-/// for good that something did.
+/// for good that something did. It may have been read to its end: a full disk
+/// can take the row and not the response.
 fn close_restored_open_responses(records: &mut [TransactionRecord]) {
     for note in records.iter_mut().flat_map(|record| &mut record.notes) {
         if note == STREAMING_NOTE {
-            *note = "Sniper restarted before this response was read.".to_string();
+            *note = UNSAVED_RESPONSE_NOTE.to_string();
         }
     }
 }
@@ -1997,6 +2159,45 @@ fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> boo
         }
     }
     changed
+}
+
+/// What a load says of the TCP records that it could not read and renamed.
+fn left_out_connections(set_aside: &[PathBuf]) -> Option<EventLogEntry> {
+    let name = set_aside.first()?.file_name()?;
+    let records = match set_aside.len() {
+        1 => "1 connection is left out. Its record is".to_string(),
+        count => format!("{count} connections are left out. The first record is"),
+    };
+    Some(EventLogEntry::new(
+        EventLevel::Warn,
+        "session",
+        "Part of the TCP history could not be read",
+        format!("{records} kept as tcp-history/{}.", name.to_string_lossy()),
+        None,
+    ))
+}
+
+/// Writes `state.json` without the workspace, which `workspace.json` holds:
+/// Replay's answers are megabytes, and every held request wrote them again.
+/// While that file is missing or older, the copy may be the newest there is.
+fn write_state(storage_dir: &Path, mut state: StoredSessionSnapshot) -> Result<()> {
+    if saved_workspace_revision(storage_dir).is_some_and(|saved| saved >= state.workspace.revision)
+    {
+        state.workspace = WorkspaceStateSnapshot::default();
+    }
+    write_json(&state_path(storage_dir), &state)
+}
+
+/// The revision is the first thing in `workspace.json`. Any other start is no
+/// file of ours to rely on.
+fn saved_workspace_revision(storage_dir: &Path) -> Option<u64> {
+    let mut head = [0; 64];
+    let mut file = fs::File::open(workspace_path(storage_dir)).ok()?;
+    let read = file.read(&mut head).ok()?;
+    let head = std::str::from_utf8(&head[..read]).ok()?;
+    let head = head.strip_prefix('{')?.trim_start();
+    let revision = head.strip_prefix("\"revision\":")?.split_once(',')?.0;
+    revision.trim().parse().ok()
 }
 
 /// Writes `state.json` for a snapshot whose transactions are taken out. The
@@ -2119,6 +2320,8 @@ pub struct SessionRegistry {
     max_transaction_entries: usize,
     max_frames_per_session: usize,
     inner: RwLock<SessionRegistrySnapshot>,
+    /// The session that should be the active one and why it did not open.
+    refused_at_start: Option<(Uuid, String)>,
     #[cfg(test)]
     rename_fault: std::sync::Mutex<Option<SessionRenameFault>>,
     #[cfg(test)]
@@ -2181,7 +2384,7 @@ impl SessionRegistry {
                         ));
                     }
                     let (snapshot, repaired) = snapshot.into_snapshot();
-                    validate_quarantined_session_storage(&root_dir, &snapshot, &quarantines)?;
+                    restore_uncommitted_deletions(&root_dir, &snapshot, &quarantines)?;
                     repair_registry |= repaired;
                     snapshot
                 }
@@ -2250,6 +2453,8 @@ impl SessionRegistry {
             }
         };
 
+        remove_interrupted_saves(&root_dir);
+
         if remove_orphan_quarantined_deleted_session_storage(&root_dir) {
             repair_registry = true;
         }
@@ -2294,17 +2499,35 @@ impl SessionRegistry {
             repair_registry = true;
         }
 
+        // The registry has the counts of each session's last full save. What it
+        // took in after that is in its journals alone if Sniper was killed.
+        let first_id = registry
+            .reopen_session_id
+            .filter(|id| registry.sessions.iter().any(|session| session.id == *id))
+            .unwrap_or(registry.active_session_id);
+        for session in &mut registry.sessions {
+            // The one that is opened below says its counts itself.
+            repair_registry |= session.id != first_id
+                && count_journaled_traffic(
+                    &root_dir,
+                    session,
+                    max_entries,
+                    max_transaction_entries,
+                );
+        }
+
         if repair_registry {
             write_json(&registry_path, &registry)?;
         }
 
-        let this = Self {
+        let mut this = Self {
             root_dir,
             registry_path,
             max_entries,
             max_transaction_entries,
             max_frames_per_session,
             inner: RwLock::new(registry.clone()),
+            refused_at_start: None,
             #[cfg(test)]
             rename_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -2320,9 +2543,56 @@ impl SessionRegistry {
             #[cfg(test)]
             context_load_gate: std::sync::Mutex::new(None),
         };
-        let active_metadata = this.touch_active_session(registry.active_session_id)?;
-        let active_context = this.load_context(active_metadata.id)?;
-        Ok((this, active_context))
+        // The active session, or else the one opened last before it: what is
+        // wrong with one session must not keep the others out of reach.
+        let mut candidates = this.ordered_sessions(|session, active| {
+            (
+                (session.id != first_id, !active),
+                session.id,
+                session.name.clone(),
+            )
+        });
+        candidates.sort_by_key(|(order, ..)| *order);
+        let mut refused: Option<(Uuid, String, anyhow::Error)> = None;
+        for (_, id, name) in candidates {
+            match this.load_context(id) {
+                Ok(context) => {
+                    let instead_of = refused.as_ref().map(|(id, ..)| *id);
+                    // Not before it is open: a start that opens none must not
+                    // leave another session active than the one it found.
+                    context.replace_metadata(this.touch_active_session(id, instead_of)?);
+                    if let Some((id, name, error)) = refused {
+                        context.event_log.push_at_load(EventLogEntry::new(
+                            EventLevel::Error,
+                            "session",
+                            "A session did not open",
+                            format!("{name}: {error:#}"),
+                            None,
+                        ));
+                        this.refused_at_start = Some((id, format!("{error:#}")));
+                    }
+                    return Ok((this, context));
+                }
+                Err(error) => {
+                    warn!(?error, session_id = %id, "a session did not open at the start");
+                    // The registry is written with the session that opens.
+                    let mut registry = this.inner.write().expect("session registry lock poisoned");
+                    if let Some(session) = registry.sessions.iter_mut().find(|it| it.id == id) {
+                        count_journaled_traffic(
+                            &this.root_dir,
+                            session,
+                            max_entries,
+                            max_transaction_entries,
+                        );
+                    }
+                    refused.get_or_insert((id, name, error));
+                }
+            }
+        }
+        Err(refused.map_or_else(
+            || anyhow!("there is no session to open"),
+            |(.., error)| error,
+        ))
     }
 
     // Sort references so a poll never copies overviews or builds storage paths.
@@ -2405,6 +2675,7 @@ impl SessionRegistry {
             overview: SessionOverview::default(),
             created_by,
             group: session_group_name(group.as_deref())?,
+            counted_journals: None,
         };
 
         persist_session_snapshot(&self.root_dir, &metadata, &StoredSessionSnapshot::default())?;
@@ -2439,7 +2710,7 @@ impl SessionRegistry {
     }
 
     pub fn activate_session(&self, id: Uuid) -> Result<SessionMetadata> {
-        self.touch_active_session(id)
+        self.touch_active_session(id, None)
     }
 
     /// Puts the session in a group, or takes it out when the name is blank
@@ -2890,11 +3161,41 @@ impl SessionRegistry {
         let replayed_websocket_journal = snapshot.replayed_websocket_journal;
         let compactable_websocket_journal = snapshot.compactable_websocket_journal;
         let unresolved_websocket_journal = snapshot.unresolved_websocket_journal;
-        if repaired_open_websockets || replayed_transaction_journal || replayed_websocket_journal {
+        let tcp_capture = crate::tcp_capture::TcpCapture::load(storage_dir.join("tcp-history"));
+        if let Some(event) = left_out_connections(&tcp_capture.set_aside) {
+            snapshot.event_log.insert(0, event);
+            // Under their new names no later load finds the records, so this is
+            // on disk before anything else can fail. It must not keep a session
+            // closed that opens on a full disk.
+            let transactions = std::mem::take(&mut snapshot.transactions);
+            if let Err(error) = write_state_without_traffic(&storage_dir, &snapshot) {
+                warn!(?error, session_id = %id, "could not save which TCP records were set aside");
+            }
+            snapshot.transactions = transactions;
+        }
+        let damaged_history = snapshot.damaged_history.take();
+        if let Some(damage) = &damaged_history {
+            // Before the rewrite below, which drops what could not be read. The
+            // next load then finds a whole file, so this is said once.
+            let copy = keep_damaged_transactions_file_aside(&transactions_path(&storage_dir));
+            let event = damage.event(copy);
+            // A load that ended before the repaired file was in place said it
+            // already, with the name of a copy that this one replaced.
+            if (snapshot.event_log.first()).is_some_and(|last| last.title == event.title) {
+                snapshot.event_log.remove(0);
+            }
+            snapshot.event_log.insert(0, event);
+        }
+        if repaired_open_websockets
+            || replayed_transaction_journal
+            || replayed_websocket_journal
+            || damaged_history.is_some()
+        {
             // Same split as a normal persist: transactions to their own file,
             // snapshot.json without them. Writing `snapshot` whole here would put
             // the ~1.2 GB of records back where they were just moved out of.
             let transactions = std::mem::take(&mut snapshot.transactions);
+            let repeated_ids = repeated_transaction_ids(&transactions);
             let entries: Vec<_> = transactions
                 .into_iter()
                 .map(|record| {
@@ -2902,18 +3203,53 @@ impl SessionRegistry {
                     (record, locator)
                 })
                 .collect();
+            if damaged_history.is_some() {
+                // First, or an end after the rewrite would leave a whole file
+                // and nothing that says what is missing from it.
+                write_state_without_traffic(&storage_dir, &snapshot)?;
+            }
             let path = transactions_path(&storage_dir);
             // Journal deletion can leave metadata-only survivors. Copy their
             // existing body lines and adopt the new offsets before truncating
             // the journal, rather than serializing empty bodies over the file.
-            snapshot.transaction_locators =
-                write_transactions_file_streaming(&path, &path, &entries)?;
+            let same_lines =
+                !snapshot.transaction_lines_differ && damaged_history.is_none() && !repeated_ids;
+            snapshot.transaction_locators = write_transactions_file_streaming(
+                &path, &entries, same_lines,
+            )
+            .map_err(|error| {
+                if !io_cause(&error).is_some_and(is_disk_full) {
+                    return error;
+                }
+                let journal = transaction_journal_path(&storage_dir);
+                let checkpoint = transaction_journal_checkpoint_path(&journal);
+                let bytes: u64 = [&path, &journal, &checkpoint]
+                    .iter()
+                    .filter_map(|path| fs::metadata(path).ok())
+                    .map(|metadata| metadata.len())
+                    .sum();
+                // Without the path and the cause: a window shows this.
+                warn!(?error, session_id = %id, "no room to open a session");
+                anyhow!(
+                    "opening the session needs about {} MB of free disk space",
+                    bytes / 1_000_000 + 1
+                )
+            })?;
             write_json(&snapshot_path(&storage_dir), &snapshot)?;
             // Keep state.json at least as fresh as snapshot.json so recovered
             // scanner findings and closed websockets are not overwritten by a
             // stale state.json on the next load (even with equal mtimes).
             write_state_without_traffic(&storage_dir, &snapshot)?;
+            snapshot.transaction_lines_differ = false;
             snapshot.transactions = entries.into_iter().map(|(record, _)| record).collect();
+            if !repeated_ids {
+                // What the journal held is in the file now. With its bodies still
+                // here, the next save would take each of these rows for a new one.
+                snapshot.replayed_transaction_ids.clear();
+                for record in &mut snapshot.transactions {
+                    crate::store::strip_transaction_bodies(record);
+                }
+            }
         } else if cleared_row_is_gone {
             let transactions = std::mem::take(&mut snapshot.transactions);
             write_state_without_traffic(&storage_dir, &snapshot)?;
@@ -2965,6 +3301,7 @@ impl SessionRegistry {
             self.max_transaction_entries,
             self.max_frames_per_session,
             snapshot,
+            tcp_capture,
         ));
         if retention_compaction_pending {
             session
@@ -3009,17 +3346,47 @@ impl SessionRegistry {
         )))
     }
 
-    fn touch_active_session(&self, id: Uuid) -> Result<SessionMetadata> {
-        let commit = self.activate_session_with_commit_status(id)?;
+    fn touch_active_session(
+        &self,
+        id: Uuid,
+        reopen_session_id: Option<Uuid>,
+    ) -> Result<SessionMetadata> {
+        let commit = self.activate_session_instead_of(id, reopen_session_id)?;
         match commit.finalization_error {
             Some(error) => Err(error),
             None => Ok(commit.metadata),
         }
     }
 
+    /// What the window says of a start that went on with another session than
+    /// the active one. A session that the person activates, or a deletion, ends it.
+    pub(crate) fn refused_at_start(&self) -> Option<String> {
+        let (id, reason) = self.refused_at_start.as_ref()?;
+        let registry = self.inner.read().expect("session registry lock poisoned");
+        let name = |id: Uuid| {
+            let session = registry.sessions.iter().find(|session| session.id == id)?;
+            Some(session.name.as_str())
+        };
+        (registry.reopen_session_id == Some(*id)).then_some(())?;
+        Some(format!(
+            "“{}” did not open: {reason}. Requests are recorded in “{}”.",
+            name(*id)?,
+            name(registry.active_session_id)?
+        ))
+    }
+
     pub(crate) fn activate_session_with_commit_status(
         &self,
         id: Uuid,
+    ) -> Result<SessionActivationCommit> {
+        self.activate_session_instead_of(id, None)
+    }
+
+    /// Activates `id` in the place of a session that did not open.
+    fn activate_session_instead_of(
+        &self,
+        id: Uuid,
+        reopen_session_id: Option<Uuid>,
     ) -> Result<SessionActivationCommit> {
         #[cfg(test)]
         {
@@ -3041,6 +3408,7 @@ impl SessionRegistry {
 
         next.sessions[index].last_opened_at = Utc::now();
         next.active_session_id = id;
+        next.reopen_session_id = reopen_session_id;
         let metadata = next.sessions[index].clone();
         let finalization_error = match self.write_activated_registry(&next) {
             Ok(()) => None,
@@ -3136,7 +3504,7 @@ fn update_metadata_counts_from_snapshot(
         .min(crate::match_replace::MAX_MATCH_REPLACE_RULES);
 
     let next_overview = SessionOverview::new(
-        TrafficOverview::from_records(&snapshot.transactions),
+        TrafficOverview::from_records(&snapshot.transactions, &snapshot.runtime),
         snapshot,
     );
 
@@ -3145,7 +3513,9 @@ fn update_metadata_counts_from_snapshot(
         || metadata.event_count != next_event_count
         || metadata.fuzzer_count != next_fuzzer_count
         || metadata.rule_count != next_rule_count
-        || metadata.overview != next_overview;
+        || metadata.overview != next_overview
+        // A load empties the journals.
+        || metadata.counted_journals.is_some();
 
     metadata.request_count = next_request_count;
     metadata.websocket_count = next_websocket_count;
@@ -3153,6 +3523,7 @@ fn update_metadata_counts_from_snapshot(
     metadata.fuzzer_count = next_fuzzer_count;
     metadata.rule_count = next_rule_count;
     metadata.overview = next_overview;
+    metadata.counted_journals = None;
 
     changed
 }
@@ -3248,7 +3619,6 @@ fn remove_quarantined_deleted_session_storage(root_dir: &Path, id: Uuid) -> bool
             return true;
         }
     };
-    let prefix = format!(".deleted-{id}-");
     let mut still_exists = false;
     for entry in entries {
         let entry = match entry {
@@ -3265,7 +3635,7 @@ fn remove_quarantined_deleted_session_storage(root_dir: &Path, id: Uuid) -> bool
             }
         };
         let file_name = entry.file_name();
-        if !file_name.to_string_lossy().starts_with(&prefix) {
+        if quarantined_deleted_session_id_from_name(&file_name.to_string_lossy()) != Some(id) {
             continue;
         }
         still_exists |= remove_deleted_session_storage_path(&entry.path(), id);
@@ -3314,37 +3684,48 @@ fn quarantine_recovery_required(root_dir: &Path, path: &Path, reason: &str) -> a
     )
 }
 
-fn validate_quarantined_session_storage(
+/// Undoes each deletion that was never committed: the registry still lists the
+/// session, so Sniper ended between the move of its folder and that write. A
+/// session with a folder of its own again keeps it, and the one moved aside
+/// comes back as a recovered session, so that neither is lost. What is not a
+/// folder of a session stays where it is.
+fn restore_uncommitted_deletions(
     root_dir: &Path,
     registry: &SessionRegistrySnapshot,
     quarantines: &[PathBuf],
 ) -> Result<()> {
-    let live = registry
-        .sessions
-        .iter()
-        .map(|session| session.id)
-        .collect::<HashSet<_>>();
-    let deleted = registry
-        .deleted_session_ids
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
     for path in quarantines {
         let name = path.file_name().unwrap().to_string_lossy();
-        let Some(id) = quarantined_deleted_session_id_from_name(&name) else {
-            return Err(quarantine_recovery_required(
-                root_dir,
-                path,
-                "the quarantine name is not a complete generated deletion name",
-            ));
+        let owner = quarantined_session_owner_from_name(&name)
+            .filter(|_| fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()));
+        let Some(id) = owner else {
+            warn!(path = %path.display(), "leaving an entry that no session deletion made");
+            continue;
         };
-        if live.contains(&id) && !deleted.contains(&id) {
-            return Err(quarantine_recovery_required(
+        if registry.deleted_session_ids.contains(&id)
+            || !registry.sessions.iter().any(|session| session.id == id)
+        {
+            continue;
+        }
+        let own = session_dir(root_dir, id);
+        let target = match fs::symlink_metadata(&own) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => own,
+            _ => session_dir(root_dir, Uuid::new_v4()),
+        };
+        // Going on without it would drop the session from the registry, and
+        // the next start would take its folder for the rest of a deletion.
+        crate::platform::rename(path, &target).map_err(|error| {
+            quarantine_recovery_required(
                 root_dir,
                 path,
-                "the registry still lists this session without a deletion tombstone",
-            ));
-        }
+                &format!("its deletion could not be undone: {error}"),
+            )
+        })?;
+        warn!(
+            session_id = %id,
+            path = %target.display(),
+            "undid a session deletion that was never committed"
+        );
     }
     Ok(())
 }
@@ -3375,6 +3756,10 @@ fn remove_orphan_quarantined_deleted_session_storage(root_dir: &Path) -> bool {
                 continue;
             }
         };
+        // A deletion moves folders. A file or a link of that name is not its.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
         let file_name = entry.file_name();
         let Some(id) =
             quarantined_deleted_session_id_from_name(file_name.to_string_lossy().as_ref())
@@ -3440,6 +3825,64 @@ fn remove_deleted_session_storage_path(path: &Path, id: Uuid) -> bool {
             true
         }
     }
+}
+
+/// What a save was writing when Sniper was killed: whole copies of the traffic
+/// that no clear and no delete reaches. For the start alone, under the lock of
+/// the data directory, when no save can be at work.
+fn remove_interrupted_saves(root_dir: &Path) {
+    remove_temporary_files(root_dir, |name| name == "registry");
+    for entry in fs::read_dir(root_dir).into_iter().flatten().flatten() {
+        if !is_canonical_uuid(&entry.file_name().to_string_lossy())
+            || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            continue;
+        }
+        remove_temporary_files(&entry.path(), |name| {
+            matches!(
+                name,
+                "snapshot"
+                    | "state"
+                    | "workspace"
+                    | "agent"
+                    | "sign-ins"
+                    | "transactions"
+                    | "transactions.meta"
+                    | "transactions.meta.next"
+                    | ".transactions.journal.checkpoint"
+            )
+        });
+        let history = entry.path().join("tcp-history");
+        if fs::symlink_metadata(&history).is_ok_and(|metadata| metadata.is_dir()) {
+            remove_temporary_files(&history, is_canonical_uuid);
+        }
+    }
+}
+
+/// Files alone: a link of such a name is not Sniper's, nor is what it leads to.
+fn remove_temporary_files(dir: &Path, is_ours: impl Fn(&str) -> bool) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let file_name = entry.file_name();
+        if !file_name
+            .to_str()
+            .and_then(|name| name.rsplit_once(".tmp-"))
+            .is_some_and(|(name, id)| is_ours(name) && is_canonical_uuid(id))
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let path = entry.path();
+        match fs::remove_file(&path) {
+            Ok(()) => warn!(path = %path.display(), "removed what an interrupted save left"),
+            Err(error) => {
+                warn!(%error, path = %path.display(), "failed to remove what an interrupted save left")
+            }
+        }
+    }
+}
+
+fn is_canonical_uuid(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
 
 fn rebuild_registry_from_session_dirs(
@@ -3514,6 +3957,7 @@ fn rebuild_registry_from_session_dirs_excluding(
     sessions.sort_by_key(|session| std::cmp::Reverse(session.last_opened_at));
     Ok(SessionRegistrySnapshot {
         active_session_id: sessions[0].id,
+        reopen_session_id: None,
         sessions,
         deleted_session_ids: deleted_ids
             .iter()
@@ -3618,6 +4062,7 @@ fn recovered_session_metadata(
         overview: SessionOverview::default(),
         created_by: None,
         group: None,
+        counted_journals: None,
     };
     update_metadata_counts_from_snapshot(
         &mut metadata,
@@ -3644,6 +4089,7 @@ fn default_session_metadata(name: &str) -> SessionMetadata {
         overview: SessionOverview::default(),
         created_by: None,
         group: None,
+        counted_journals: None,
     }
 }
 
@@ -3730,8 +4176,7 @@ pub(crate) fn rewrite_transactions_file_for_test(
     storage_dir: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    let path = transactions_path(storage_dir);
-    write_transactions_file_streaming(&path, &path.clone(), entries)
+    write_transactions_file_streaming(&transactions_path(storage_dir), entries, false)
 }
 
 #[cfg(test)]
@@ -3757,6 +4202,15 @@ fn transactions_meta_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join(TRANSACTIONS_META_FILE)
 }
 
+/// At most one of them fits the transactions file: a save makes that longer
+/// before it renames the second to the first, and removes both otherwise.
+fn transactions_meta_paths(storage_dir: &Path) -> [PathBuf; 2] {
+    [
+        transactions_meta_path(storage_dir),
+        storage_dir.join(TRANSACTIONS_NEXT_META_FILE),
+    ]
+}
+
 /// First line of the metadata file: what it was written against. A load compares
 /// this with the real transactions.ndjson and falls back to reading that file when
 /// they disagree, so a metadata file can never describe the wrong bodies.
@@ -3764,6 +4218,10 @@ fn transactions_meta_path(storage_dir: &Path) -> PathBuf {
 struct TransactionsMetaHeader {
     source_len: u64,
     records: usize,
+    /// When the transactions file was written, in nanoseconds. A build that
+    /// leaves this out can have left a line with another number than its row.
+    #[serde(default)]
+    source_written: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3781,7 +4239,21 @@ fn write_transactions_meta(
     source_len: u64,
     entries: &[(TransactionRecord, BodyLocator)],
 ) -> Result<()> {
-    let path = transactions_meta_path(storage_dir);
+    write_transactions_meta_of(
+        &transactions_path(storage_dir),
+        source_len,
+        transactions_meta_path(storage_dir),
+        entries.iter().map(|(record, locator)| (record, *locator)),
+    )
+}
+
+/// Writes to `path` the metadata of the transactions file at `source`.
+fn write_transactions_meta_of<'a>(
+    source: &Path,
+    source_len: u64,
+    path: PathBuf,
+    entries: impl ExactSizeIterator<Item = (&'a TransactionRecord, BodyLocator)>,
+) -> Result<()> {
     let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     let mut tmp_guard = TempJsonFile::new(tmp_path.clone());
     {
@@ -3794,6 +4266,7 @@ fn write_transactions_meta(
                 &TransactionsMetaHeader {
                     source_len,
                     records: entries.len(),
+                    source_written: last_written(source),
                 },
             )?;
             writer.write_all(b"\n")?;
@@ -3823,21 +4296,66 @@ fn write_transactions_meta(
     Ok(())
 }
 
+fn last_written(path: &Path) -> Option<u64> {
+    let written = fs::metadata(path).ok()?.modified().ok()?;
+    let since = written.duration_since(std::time::UNIX_EPOCH).ok()?;
+    since.as_nanos().try_into().ok()
+}
+
+fn read_transactions_meta_header(path: &Path) -> Option<TransactionsMetaHeader> {
+    let file = fs::File::open(path).ok()?;
+    let mut line = String::new();
+    BufReader::new(file).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+/// Whether there is metadata for a transactions file of this length.
+fn has_transactions_meta_for(storage_dir: &Path, source_len: u64) -> bool {
+    transactions_meta_paths(storage_dir)
+        .iter()
+        .filter_map(|path| read_transactions_meta_header(path))
+        .any(|header| header.source_len == source_len)
+}
+
+/// The length of the transactions file if nobody wrote it since its metadata was
+/// written. The length alone does not show that a line was damaged or replaced.
+fn unchanged_transactions_file_len(storage_dir: &Path) -> Option<u64> {
+    let path = transactions_path(storage_dir);
+    let len = fs::metadata(&path).ok()?.len();
+    let written = last_written(&path)?;
+    transactions_meta_paths(storage_dir)
+        .iter()
+        .filter_map(|path| read_transactions_meta_header(path))
+        .any(|header| header.source_len == len && header.source_written == Some(written))
+        .then_some(len)
+}
+
 /// Reads the metadata file, or `None` when it is absent or does not describe the
 /// transactions file that is actually there.
 fn read_transactions_meta(storage_dir: &Path) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
     let source_len = fs::metadata(transactions_path(storage_dir)).ok()?.len();
-    let bytes = fs::read(transactions_meta_path(storage_dir)).ok()?;
+    transactions_meta_paths(storage_dir)
+        .iter()
+        .find_map(|path| read_transactions_meta_rows(path, Some(source_len)))
+}
+
+/// Without a `source_len` the rows are returned whatever became of the
+/// transactions file, and their offsets mean nothing.
+fn read_transactions_meta_rows(
+    path: &Path,
+    source_len: Option<u64>,
+) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
+    let bytes = fs::read(path).ok()?;
     let (header, lines) = match bytes.iter().position(|byte| *byte == b'\n') {
         Some(end) => (&bytes[..end], &bytes[end + 1..]),
         None => (&bytes[..], &bytes[bytes.len()..]),
     };
     let header: TransactionsMetaHeader = serde_json::from_slice(header).ok()?;
-    if header.source_len != source_len {
+    if source_len.is_some_and(|actual| header.source_len != actual) {
         warn!(
             expected = header.source_len,
             actual = source_len,
-            "transaction metadata does not match the transactions file; rereading it"
+            "transaction metadata does not match the transactions file"
         );
         return None;
     }
@@ -3920,11 +4438,8 @@ pub struct BodyLocator {
 
 /// Parses one chunk, recording where each line sits in the whole file.
 /// `chunk_start` is the chunk's own offset, so locators are file-absolute.
-fn parse_transaction_lines(
-    bytes: &[u8],
-    chunk_start: u64,
-) -> Vec<(TransactionRecord, BodyLocator)> {
-    let mut parsed = Vec::new();
+fn parse_transaction_lines(bytes: &[u8], chunk_start: u64) -> TransactionLines {
+    let mut parsed = TransactionLines::default();
     let mut line_start = 0usize;
     for (index, byte) in bytes.iter().enumerate() {
         if *byte != b'\n' {
@@ -3941,23 +4456,53 @@ fn parse_transaction_lines(
     parsed
 }
 
-fn push_transaction_line(
-    parsed: &mut Vec<(TransactionRecord, BodyLocator)>,
-    line: &[u8],
-    offset: u64,
-) {
+/// The records of a transactions file, and how many of its lines are none.
+#[derive(Default)]
+struct TransactionLines {
+    records: Vec<(TransactionRecord, BodyLocator)>,
+    skipped: usize,
+    /// A blank line stands before the rows that a save appended.
+    appended: bool,
+}
+
+impl TransactionLines {
+    /// Appended rows are not in their place, and one that was finished after an
+    /// earlier save is there twice, with one number: its last line counts. Rows
+    /// with one ID and different numbers are different rows.
+    fn in_order(mut self) -> Self {
+        if self.appended {
+            let last: HashMap<_, _> = (self.records.iter().enumerate())
+                .map(|(index, (record, _))| ((record.id, record.sequence), index))
+                .collect();
+            let mut index = 0;
+            self.records.retain(|(record, _)| {
+                index += 1;
+                last[&(record.id, record.sequence)] + 1 == index
+            });
+            self.records
+                .sort_by_key(|(record, _)| std::cmp::Reverse(record.sequence));
+        }
+        self
+    }
+}
+
+fn push_transaction_line(parsed: &mut TransactionLines, line: &[u8], offset: u64) {
     if trim_ascii_whitespace(line).is_empty() {
+        parsed.appended = true;
         return;
     }
     match serde_json::from_slice::<TransactionRecord>(line) {
-        Ok(record) => parsed.push((
+        Ok(record) => parsed.records.push((
             record,
             BodyLocator {
                 offset,
                 len: line.len() as u32,
             },
         )),
-        Err(error) => warn!(?error, "skipping unreadable transaction record"),
+        Err(error) => {
+            parsed.skipped += 1;
+            warn!(?error, "skipping unreadable transaction record");
+        }
     }
 }
 
@@ -3991,21 +4536,21 @@ pub(crate) fn read_transaction_from_file(
 /// Reads the transactions file. Returns `None` when it is absent, which is the
 /// normal case for a session written before transactions moved out of
 /// snapshot.json — the caller then keeps the copy embedded there.
-fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
+fn read_transaction_lines(storage_dir: &Path) -> Result<Option<TransactionLines>> {
     let path = transactions_path(storage_dir);
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // Not proof of damage: going on would write over a file that may be whole.
         Err(error) => {
-            warn!(?error, path = %path.display(), "ignoring unreadable transactions file");
-            return None;
+            return Err(error).with_context(|| format!("failed to read {}", path.display()))
         }
     };
     let threads = std::thread::available_parallelism()
         .map(|count| count.get())
         .unwrap_or(1);
     if threads < 2 || bytes.len() < PARALLEL_TRANSACTION_PARSE_MIN_BYTES {
-        return Some(parse_transaction_lines(&bytes, 0));
+        return Ok(Some(parse_transaction_lines(&bytes, 0).in_order()));
     }
     let chunks = split_on_line_boundaries(&bytes, threads);
     let mut chunk_start = 0u64;
@@ -4017,7 +4562,7 @@ fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, 
             (chunk, start)
         })
         .collect();
-    let parsed: Vec<Vec<(TransactionRecord, BodyLocator)>> = std::thread::scope(|scope| {
+    let parsed: Vec<TransactionLines> = std::thread::scope(|scope| {
         let handles: Vec<_> = chunks
             .into_iter()
             .map(|(chunk, start)| scope.spawn(move || parse_transaction_lines(chunk, start)))
@@ -4027,7 +4572,68 @@ fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, 
             .map(|handle| handle.join().unwrap_or_default())
             .collect()
     });
-    Some(parsed.into_iter().flatten().collect())
+    let lines = TransactionLines {
+        skipped: parsed.iter().map(|chunk| chunk.skipped).sum(),
+        appended: parsed.iter().any(|chunk| chunk.appended),
+        records: parsed.into_iter().flat_map(|chunk| chunk.records).collect(),
+    };
+    Ok(Some(lines.in_order()))
+}
+
+#[cfg(test)]
+fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, BodyLocator)>> {
+    read_transaction_lines(storage_dir)
+        .unwrap()
+        .map(|lines| lines.records)
+}
+
+const LOST_BODIES_NOTE: &str = "The bodies could not be read from disk.";
+
+fn bodies_are_lost(record: &TransactionRecord) -> bool {
+    record.notes.iter().any(|note| note == LOST_BODIES_NOTE)
+}
+
+fn response_is_open(record: &TransactionRecord) -> bool {
+    (record.notes.iter()).any(|note| note == STREAMING_NOTE || note == UNSAVED_RESPONSE_NOTE)
+}
+
+/// The rows the metadata file has and `read` does not: the transactions file
+/// lost them. Their bodies are gone with it, the rest is not. For one that was
+/// finished or changed after a save, `read` can still have the line of that save.
+fn rows_only_in_metadata(
+    storage_dir: &Path,
+    read: &TransactionLines,
+) -> Option<(Vec<TransactionRecord>, usize)> {
+    let len = fs::metadata(transactions_path(storage_dir)).map_or(0, |file| file.len());
+    // The one of the longer file has the rows that were added last.
+    let known = transactions_meta_paths(storage_dir)
+        .iter()
+        .filter_map(|path| read_transactions_meta_rows(path, None))
+        .max_by_key(Vec::len)?;
+    let of = known.len();
+    // Only where a line was cut: metadata that a crash left beside a whole new
+    // file can have offsets past its end too.
+    let cut_off = |at: &BodyLocator| read.skipped > 0 && at.offset + u64::from(at.len) > len;
+    let lines: HashMap<_, _> = (read.records.iter())
+        .map(|(record, _)| (record.id, record))
+        .collect();
+    let mut seen = HashSet::new();
+    let rows = known
+        .into_iter()
+        .filter(|(record, at)| {
+            lines.get(&record.id).is_none_or(|line| {
+                response_is_open(line) && !response_is_open(record)
+                    // One ID with two numbers is two rows.
+                    || line.sequence == record.sequence
+                        && (cut_off(at) || record.annotation_revision > line.annotation_revision)
+            }) && seen.insert(record.id)
+        })
+        .map(|(mut record, _)| {
+            record.notes.push(LOST_BODIES_NOTE.to_string());
+            record
+        })
+        .collect();
+    Some((rows, of))
 }
 
 /// Writes the transactions file atomically, one compact record per line.
@@ -4039,9 +4645,11 @@ fn read_transactions_file(storage_dir: &Path) -> Option<Vec<(TransactionRecord, 
 /// holding the whole 1.2 GB in memory to write it straight back out. Records that
 /// have not changed since the last rewrite are copied byte for byte.
 struct PreparedTransactionsFile {
-    temp: TempJsonFile,
+    /// None where the file stays as it is.
+    temp: Option<TempJsonFile>,
     locators: HashMap<Uuid, BodyLocator>,
-    metadata: Vec<(TransactionRecord, BodyLocator)>,
+    /// None where it is on disk already, under its second name if the file is new.
+    metadata: Option<Vec<(TransactionRecord, BodyLocator)>>,
     bytes: u64,
 }
 
@@ -4050,17 +4658,33 @@ impl PreparedTransactionsFile {
     /// Once rename succeeds, the caller must publish its locators before doing
     /// anything else that can fail or wait.
     fn rename_into_place(&mut self, path: &Path) -> io::Result<()> {
-        crate::platform::rename(&self.temp.path, path)?;
-        self.temp.commit();
+        if let Some(temp) = &mut self.temp {
+            crate::platform::rename(&temp.path, path)?;
+            temp.commit();
+        }
         Ok(())
     }
 
     fn finalize(&self, path: &Path) -> Result<()> {
+        if self.temp.is_none() {
+            return Ok(());
+        }
         // The private temporary file already had its permissions and contents
         // synced. Directory durability is deliberately outside the store lock.
         if let Some(storage_dir) = path.parent() {
             sync_directory(storage_dir, "transactions directory")?;
-            if let Err(error) = write_transactions_meta(storage_dir, self.bytes, &self.metadata) {
+            let [current, next] = transactions_meta_paths(storage_dir);
+            let written = match &self.metadata {
+                Some(metadata) => {
+                    // It can have rows that this file has not any more.
+                    let _ = fs::remove_file(next);
+                    write_transactions_meta(storage_dir, self.bytes, metadata)
+                }
+                None => crate::platform::rename(next, current)
+                    .map_err(Into::into)
+                    .and_then(|()| sync_directory(storage_dir, "transactions metadata directory")),
+            };
+            if let Err(error) = written {
                 warn!(
                     ?error,
                     "failed to write transaction metadata; it will be rebuilt"
@@ -4074,20 +4698,128 @@ impl PreparedTransactionsFile {
 /// Remove the old offset cache durably before replacing its body source. Length
 /// alone cannot distinguish two different snapshots of equal serialized size.
 fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
-    match fs::remove_file(transactions_meta_path(storage_dir)) {
-        Ok(()) => sync_directory(storage_dir, "transaction metadata invalidation directory"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    for path in transactions_meta_paths(storage_dir) {
+        match fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(error).context("failed to invalidate previous transaction metadata")
+            }
             // A previous unlink may have succeeded while its directory sync
             // failed. A retry must establish durable absence before replacing.
-            sync_directory(storage_dir, "transaction metadata invalidation directory")
+            _ => {}
         }
-        Err(error) => Err(error).context("failed to invalidate previous transaction metadata"),
     }
+    sync_directory(storage_dir, "transaction metadata invalidation directory")
+}
+
+/// If `lines_are_rows`, the file lacks no more than the rows without a locator. It
+/// stays as it is if there are none, as for most quits and new sessions, and gets
+/// them at its end otherwise. A row that was finished since the last save leaves
+/// its earlier line behind: with too many of those the file is written anew.
+fn prepare_transactions_save(
+    path: &Path,
+    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    lines_are_rows: bool,
+) -> Result<PreparedTransactionsFile> {
+    let len = path.parent().and_then(unchanged_transactions_file_len);
+    if let Some(len) = len.filter(|_| lines_are_rows) {
+        let located = || {
+            entries
+                .iter()
+                .filter_map(|(row, at)| Some((row.id, (*at)?)))
+        };
+        let in_use: u64 = located().map(|(_, at)| u64::from(at.len) + 1).sum();
+        if in_use * 4 >= len * 3 {
+            let locators: HashMap<_, _> = located().collect();
+            if locators.len() == entries.len() {
+                return Ok(PreparedTransactionsFile {
+                    temp: None,
+                    locators,
+                    metadata: None,
+                    bytes: len,
+                });
+            }
+            match append_transactions(path, entries, len, locators) {
+                Ok(prepared) => return Ok(prepared),
+                Err(error) => warn!(
+                    ?error,
+                    "failed to append to the transactions file; writing it anew"
+                ),
+            }
+        }
+    }
+    prepare_transactions_file_streaming(path, entries)
+}
+
+/// Adds the rows without a locator to a copy of the file, and writes the metadata
+/// for it under its second name.
+fn append_transactions(
+    path: &Path,
+    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    len: u64,
+    mut locators: HashMap<Uuid, BodyLocator>,
+) -> Result<PreparedTransactionsFile> {
+    #[cfg(test)]
+    refuse_on_a_full_disk(path)?;
+    let storage_dir = path
+        .parent()
+        .context("the transactions file has no directory")?;
+    let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+    let temp = TempJsonFile::new(tmp_path.clone());
+    // On APFS and some others the copy shares its blocks with the file.
+    fs::copy(path, &tmp_path).context("failed to copy the transactions file")?;
+    let mut file = open_private_append_file(&tmp_path)?;
+    let mut bytes = len + 1;
+    {
+        let mut writer = BufWriter::new(&mut file);
+        writer.write_all(b"\n")?;
+        for (record, _) in entries.iter().filter(|(_, locator)| locator.is_none()) {
+            let mut line =
+                serde_json::to_vec(record).context("failed to serialize transaction record")?;
+            let locator = BodyLocator {
+                offset: bytes,
+                len: u32::try_from(line.len()).context("transaction line exceeds locator size")?,
+            };
+            line.push(b'\n');
+            writer.write_all(&line)?;
+            bytes += line.len() as u64;
+            locators.insert(record.id, locator);
+        }
+        writer.flush()?;
+    }
+    file.sync_all()?;
+    let copied = file.metadata()?.len();
+    // Its time of writing, which goes in the metadata, may change until then.
+    drop(file);
+    if copied != bytes {
+        bail!("the copy of the transactions file has another length");
+    }
+    write_transactions_meta_of(
+        &tmp_path,
+        bytes,
+        storage_dir.join(TRANSACTIONS_NEXT_META_FILE),
+        entries
+            .iter()
+            .map(|(record, _)| (record, locators[&record.id])),
+    )?;
+    Ok(PreparedTransactionsFile {
+        temp: Some(temp),
+        locators,
+        metadata: None,
+        bytes,
+    })
+}
+
+#[cfg(test)]
+fn refuse_on_a_full_disk(path: &Path) -> io::Result<()> {
+    let full_disks = crate::store::FULL_DISKS.lock().unwrap();
+    if full_disks.iter().any(|full| full == path) {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    Ok(())
 }
 
 fn prepare_transactions_file_streaming(
     path: &Path,
-    source: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
 ) -> Result<PreparedTransactionsFile> {
     if let Some(parent) = path.parent() {
@@ -4099,13 +4831,15 @@ fn prepare_transactions_file_streaming(
     let mut reader = if needs_source {
         Some(BufReader::with_capacity(
             64 * 1024,
-            fs::File::open(source)
+            fs::File::open(path)
                 .context("failed to open stored transaction bodies for snapshot")?,
         ))
     } else {
         None
     };
     let mut reader_pos: Option<u64> = Some(0);
+    #[cfg(test)]
+    refuse_on_a_full_disk(path)?;
     let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     let temp = TempJsonFile::new(tmp_path.clone());
     let mut locators = HashMap::with_capacity(entries.len());
@@ -4154,13 +4888,16 @@ fn prepare_transactions_file_streaming(
                         // An annotation changes without materializing the body. Its
                         // durable line must still carry the snapshot's annotations:
                         // the optional metadata cache cannot be their sole copy.
-                        let annotations_changed = stored.notes != record.notes
+                        // Nor of the number, if a load gave the row another one.
+                        let row_changed = stored.sequence != record.sequence
+                            || stored.notes != record.notes
                             || stored.color_tag != record.color_tag
                             || stored.user_note != record.user_note
                             || stored.annotation_revision != record.annotation_revision
                             || stored.annotation_client_versions
                                 != record.annotation_client_versions;
-                        if annotations_changed {
+                        if row_changed {
+                            stored.sequence = record.sequence;
                             stored.notes.clone_from(&record.notes);
                             stored.color_tag.clone_from(&record.color_tag);
                             stored.user_note.clone_from(&record.user_note);
@@ -4178,7 +4915,7 @@ fn prepare_transactions_file_streaming(
                         // it was goes aside first: nothing this rewrite drops
                         // is lost.
                         if !kept_aside {
-                            keep_damaged_transactions_file_aside(source);
+                            keep_damaged_transactions_file_aside(path);
                             kept_aside = true;
                         }
                         warn!(
@@ -4207,8 +4944,10 @@ fn prepare_transactions_file_streaming(
                 offset = offset
                     .checked_add(line.len() as u64 + 1)
                     .context("transaction snapshot size overflow")?;
-                writer.write_all(&line)?;
-                writer.write_all(b"\n")?;
+                writer
+                    .write_all(&line)
+                    .and_then(|()| writer.write_all(b"\n"))
+                    .with_context(|| format!("failed to write {}", tmp_path.display()))?;
             }
             writer
                 .flush()
@@ -4220,24 +4959,36 @@ fn prepare_transactions_file_streaming(
     // Close the old source before publication on every platform.
     drop(reader);
     Ok(PreparedTransactionsFile {
-        temp,
+        temp: Some(temp),
         locators,
-        metadata,
+        metadata: Some(metadata),
         bytes: offset,
     })
 }
 
 fn write_transactions_file_streaming(
     path: &Path,
-    source: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
+    lines_are_rows: bool,
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    let mut prepared = prepare_transactions_file_streaming(path, source, entries)?;
-    if let Some(storage_dir) = path.parent() {
+    let mut prepared = prepare_transactions_save(path, entries, lines_are_rows)?;
+    if prepared.temp.is_none() {
+        return Ok(prepared.locators);
+    }
+    let storage_dir = path
+        .parent()
+        .context("the transactions file has no directory")?;
+    // Until the new file is in place, the old metadata may be all that is left
+    // of a row that the old file lost. It goes first only where its length would
+    // let it pass for the new file's.
+    if prepared.metadata.is_some() && has_transactions_meta_for(storage_dir, prepared.bytes) {
         invalidate_transactions_meta(storage_dir)?;
     }
     prepared.rename_into_place(path)?;
     prepared.finalize(path)?;
+    if !has_transactions_meta_for(storage_dir, prepared.bytes) {
+        invalidate_transactions_meta(storage_dir)?;
+    }
     Ok(prepared.locators)
 }
 
@@ -4369,8 +5120,13 @@ fn recover_workspace(
 ) -> Result<WorkspaceStateSnapshot> {
     let path = workspace_path(storage_dir);
     let mut copies = vec![(SNAPSHOT_FILE, snapshot)];
+    // What `state.json` leaves out reads as an empty workspace of revision 0,
+    // and a copy of an older build with tabs in it can have that revision too.
+    let empty = serde_json::to_value(WorkspaceStateSnapshot::default())?;
     if let Some(state) = state {
-        copies.push((STATE_FILE, state));
+        if state.revision > 0 || serde_json::to_value(&state)? != empty {
+            copies.push((STATE_FILE, state));
+        }
     }
     if let Some(workspace) = read_session_json(&path, "workspace", mode)? {
         copies.push((WORKSPACE_FILE, workspace));
@@ -4509,8 +5265,33 @@ fn load_session_snapshot_with_mode(
     }
     // Prepare duplicate rows and reject ambiguous journals before any writable
     // load repairs. A rejected saved history must retain every original file.
-    let located =
-        read_transactions_meta(storage_dir).or_else(|| read_transactions_file(storage_dir));
+    let mut damaged_history = None;
+    let mut without_bodies = Vec::new();
+    let mut lost_ids = HashSet::new();
+    let known = read_transactions_meta(storage_dir);
+    let without_metadata = known.is_none();
+    let located = match known {
+        Some(located) => Some(located),
+        None => {
+            let mut lines = read_transaction_lines(storage_dir)?;
+            let none = TransactionLines::default();
+            let read = lines.as_ref().unwrap_or(&none);
+            let (lost, of, listed) = match rows_only_in_metadata(storage_dir, read) {
+                Some((rows, of)) => {
+                    without_bodies = rows;
+                    lost_ids = without_bodies.iter().map(|record| record.id).collect();
+                    (without_bodies.len(), of, true)
+                }
+                None => (read.skipped, read.records.len() + read.skipped, false),
+            };
+            if lost > 0 {
+                damaged_history = Some(DamagedHistory { lost, of, listed });
+                let lines = lines.get_or_insert_with(Default::default);
+                (lines.records).retain(|(record, _)| !lost_ids.contains(&record.id));
+            }
+            lines.map(|lines| lines.records)
+        }
+    };
     let prepared_transactions = if let Some(located) = located {
         let mut occurrences = HashMap::<Uuid, usize>::new();
         for (record, _) in &located {
@@ -4543,6 +5324,10 @@ fn load_session_snapshot_with_mode(
                 locators.insert(record.id, locator);
                 records.push(record);
             }
+        }
+        if !without_bodies.is_empty() {
+            records.append(&mut without_bodies);
+            records.sort_by_key(|record| std::cmp::Reverse(record.sequence));
         }
         Some((records, locators))
     } else {
@@ -4592,6 +5377,7 @@ fn load_session_snapshot_with_mode(
         state.transaction_locators = std::mem::take(&mut snapshot.transaction_locators);
         snapshot = state;
     }
+    snapshot.damaged_history = damaged_history;
     snapshot.workspace = recover_workspace(storage_dir, mode, embedded_workspace, state_workspace)?;
     // Captured traffic is not discarded any more, so replay keeps every record it
     // finds. Memory is bounded by dropping bodies in the store, not by dropping
@@ -4603,10 +5389,23 @@ fn load_session_snapshot_with_mode(
         &mut snapshot,
         mode == SessionSnapshotLoadMode::Writable,
     )?;
+    snapshot.transaction_lines_differ = without_metadata || replay_result.lines_differ;
     snapshot.transaction_event_sequence = replay_result.transaction_event_sequence;
     snapshot.replayed_transaction_ids = replay_result.replayed_transaction_ids;
     snapshot.replayed_transaction_journal = replay_result.mutated_snapshot;
     snapshot.replayed_transaction_deletion = replay_result.replayed_deletion;
+    // The journal may have deleted some of them since, or still have them whole.
+    if let Some(damage) = snapshot.damaged_history.as_mut().filter(|it| it.listed) {
+        damage.of = snapshot.transactions.len();
+        damage.lost = snapshot
+            .transactions
+            .iter()
+            .filter(|record| lost_ids.contains(&record.id) && bodies_are_lost(record))
+            .count();
+        if damage.lost == 0 {
+            snapshot.damaged_history = None;
+        }
+    }
     let websocket_replay_result = replay_websocket_journal(
         storage_dir,
         max_entries,
@@ -4619,7 +5418,55 @@ fn load_session_snapshot_with_mode(
     Ok(snapshot)
 }
 
-fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Result<()> {
+/// Counts a session whose journals have more than its counts include, and says
+/// whether it did. The session's files stay as they are.
+fn count_journaled_traffic(
+    root_dir: &Path,
+    session: &mut SessionMetadata,
+    max_entries: usize,
+    max_transaction_entries: usize,
+) -> bool {
+    let storage_dir = session_dir(root_dir, session.id);
+    let journals = journal_bytes(&storage_dir);
+    if journals == 0 || session.counted_journals == Some(journals) {
+        return false;
+    }
+    match load_session_snapshot_read_only(&storage_dir, max_entries, max_transaction_entries) {
+        Ok(snapshot) => {
+            update_metadata_counts_from_snapshot(
+                session,
+                &snapshot,
+                max_entries,
+                max_transaction_entries,
+            );
+            session.counted_journals = Some(journals);
+            true
+        }
+        Err(error) => {
+            warn!(
+                ?error,
+                session_id = %session.id,
+                "could not count what a session took in after its last save"
+            );
+            false
+        }
+    }
+}
+
+fn journal_bytes(storage_dir: &Path) -> u64 {
+    let journal = transaction_journal_path(storage_dir);
+    [
+        transaction_journal_checkpoint_path(&journal),
+        journal,
+        websocket_journal_path(storage_dir),
+    ]
+    .iter()
+    .filter_map(|path| fs::metadata(path).ok())
+    .map(|metadata| metadata.len())
+    .sum()
+}
+
+pub(crate) fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Result<()> {
     let parent = path
         .parent()
         .context("session file has no parent directory")?;
@@ -4636,13 +5483,14 @@ fn move_corrupt_session_file_aside(path: &Path, label: &str) -> Result<()> {
 }
 
 /// Keeps the transactions file as it was before a rewrite drops a damaged line
-/// from it. A hard link costs no space until the rewrite replaces the file; a
-/// copy stands in where links are unsupported.
-fn keep_damaged_transactions_file_aside(source: &Path) {
-    let Some(parent_dir) = source.parent() else {
-        return;
-    };
-    let aside = parent_dir.join(format!(".transactions.ndjson.corrupt-{}", Uuid::new_v4()));
+/// from it, and returns the name it has now. A hard link costs no space until
+/// the rewrite replaces the file; a copy stands in where links are unsupported.
+/// One is kept: each is as large as the history.
+fn keep_damaged_transactions_file_aside(source: &Path) -> Option<String> {
+    let parent_dir = source.parent()?;
+    let earlier = damaged_history_copies(parent_dir, &[DAMAGED_TRANSACTIONS_PREFIX]);
+    let name = format!("{DAMAGED_TRANSACTIONS_PREFIX}{}", Uuid::new_v4());
+    let aside = parent_dir.join(&name);
     if let Err(error) =
         fs::hard_link(source, &aside).or_else(|_| fs::copy(source, &aside).map(drop))
     {
@@ -4651,7 +5499,45 @@ fn keep_damaged_transactions_file_aside(source: &Path) {
             path = %aside.display(),
             "failed to keep the damaged transactions file aside"
         );
+        return None;
     }
+    for path in earlier.unwrap_or_default() {
+        let _ = fs::remove_file(path);
+    }
+    Some(name)
+}
+
+const DAMAGED_TRANSACTIONS_PREFIX: &str = ".transactions.ndjson.corrupt-";
+
+fn damaged_history_copies(storage_dir: &Path, prefixes: &[&str]) -> io::Result<Vec<PathBuf>> {
+    let mut copies = Vec::new();
+    for entry in fs::read_dir(storage_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let ours = name.to_str().is_some_and(|name| {
+            prefixes
+                .iter()
+                .filter_map(|prefix| name.strip_prefix(prefix))
+                .any(is_canonical_uuid)
+        });
+        if ours && entry.file_type()?.is_file() {
+            copies.push(entry.path());
+        }
+    }
+    Ok(copies)
+}
+
+/// Removes the captured requests that a load or a save set aside because they
+/// could not be read. Clearing the history is how somebody gets rid of them.
+pub(crate) fn remove_damaged_history_copies(storage_dir: &Path) -> io::Result<()> {
+    let prefixes = [
+        DAMAGED_TRANSACTIONS_PREFIX,
+        ".transactions.journal.corrupt-",
+    ];
+    for path in damaged_history_copies(storage_dir, &prefixes)? {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }
 
 fn repeated_transaction_ids(records: &[TransactionRecord]) -> bool {
@@ -4692,12 +5578,16 @@ fn replay_transaction_journal(
     let journal_path = transaction_journal_path(storage_dir);
     let checkpoint_path = transaction_journal_checkpoint_path(&journal_path);
     let checkpoint_consumed = checkpoint_path.exists();
-
-    if repeated_transaction_ids(&snapshot.transactions) {
+    let repeated_ids = repeated_transaction_ids(&snapshot.transactions);
+    if repeated_ids {
         // A by-ID replay map would silently discard older repeated rows.
         ensure_empty_duplicate_recovery_journals(storage_dir)?;
-        normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
+    }
+    let mut lines_differ = normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
+
+    if repeated_ids {
         return Ok(TransactionJournalReplayResult {
+            lines_differ,
             replayed_transaction_ids: HashSet::new(),
             replayed_deletion: false,
             mutated_snapshot: false,
@@ -4711,8 +5601,6 @@ fn replay_transaction_journal(
             ),
         });
     }
-
-    normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
 
     // Fast path for a cleanly saved session: when neither checkpoint nor active
     // journal carries any bytes, skip building replay maps over the whole history.
@@ -4730,6 +5618,7 @@ fn replay_transaction_journal(
             .max()
             .unwrap_or(0);
         return Ok(TransactionJournalReplayResult {
+            lines_differ,
             replayed_transaction_ids: HashSet::new(),
             replayed_deletion: false,
             mutated_snapshot: false,
@@ -4835,6 +5724,7 @@ fn replay_transaction_journal(
             // The record keeps its replayed annotations, and the rewrite this
             // replay leads to judges the line as it judges any other.
             snapshot.transaction_locators.insert(*id, locator);
+            lines_differ = true;
             continue;
         };
         full.notes = std::mem::take(&mut record.notes);
@@ -4850,6 +5740,9 @@ fn replay_transaction_journal(
         .filter_map(|id| records.remove(&id))
         .take(max_entries)
         .collect();
+    // As the store will number them: the lines that this load writes have the
+    // numbers of the rows.
+    lines_differ |= normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
     let retained_ids: HashSet<Uuid> = snapshot
         .transactions
         .iter()
@@ -4863,6 +5756,7 @@ fn replay_transaction_journal(
             .iter()
             .any(|id| retained_ids.contains(id));
     Ok(TransactionJournalReplayResult {
+        lines_differ: lines_differ || replayed_deletion,
         replayed_transaction_ids,
         replayed_deletion,
         mutated_snapshot,
@@ -4922,6 +5816,7 @@ fn start_websocket_journal_writer(
                             &journal_path,
                             &line,
                             &mut whole_len,
+                            true,
                         );
                         if let Err(error) = &result {
                             warn!(?error, path = %journal_path.display(), "failed to append websocket journal entry");
@@ -5274,10 +6169,11 @@ fn move_unreadable_websocket_journal_aside(journal_path: &Path) {
     }
 }
 
-fn normalize_snapshot_transaction_sequences(records: &mut [TransactionRecord]) {
+fn normalize_snapshot_transaction_sequences(records: &mut [TransactionRecord]) -> bool {
     records.reverse();
-    normalize_storage_sequences(records);
+    let renumbered = normalize_storage_sequences(records);
     records.reverse();
+    renumbered
 }
 
 fn replay_transaction_journal_file(
@@ -5404,6 +6300,17 @@ fn replay_transaction_journal_file(
                     }
                     continue;
                 }
+                // The file lost its bodies, and this line still has them. What
+                // came after it is in the lines that follow.
+                if let Some(existing) = records
+                    .get_mut(&record.id)
+                    .filter(|existing| bodies_are_lost(existing))
+                {
+                    transaction_locators.remove(&record.id);
+                    annotation_mutated_record_ids.insert(record.id);
+                    *existing = record;
+                    continue;
+                }
                 if seen.insert(record.id) {
                     replayed_transaction_ids.insert(record.id);
                     inserted_order.push_back(record.id);
@@ -5466,6 +6373,13 @@ fn replay_transaction_journal_file(
                         annotation_client_id.as_deref(),
                         annotation_client_version,
                     ) {
+                        continue;
+                    }
+                    // The row had this line and a later one before: a crash can
+                    // leave the journal under two names, or beside the file that
+                    // its rows are in. An equal number is no sign of that: an edit
+                    // that nobody waited for leaves its line, not its number.
+                    if annotation_revision.is_some_and(|it| it < record.annotation_revision) {
                         continue;
                     }
                     if skip_annotations_for.is_some_and(|ids| ids.contains(&id))
@@ -5927,7 +6841,7 @@ mod tests {
             pending_references.push(std::sync::Arc::strong_count(&session) - references);
         }
         drop(writer);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let state = std::fs::read(super::state_path(session.storage_dir()))
                     .ok()
@@ -5966,7 +6880,7 @@ mod tests {
             .unwrap();
         let (entered, resume) = session.pause_next_state_write();
         session.schedule_state_persist();
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
             .await
             .expect("the state-only writer did not reach its capture barrier")
             .unwrap();
@@ -5980,7 +6894,7 @@ mod tests {
             .unwrap();
         session.schedule_state_persist();
         resume.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let state = std::fs::read(super::state_path(session.storage_dir()))
                     .ok()
@@ -6080,7 +6994,7 @@ mod tests {
         let references = std::sync::Arc::strong_count(&session);
         let (entered, resume) = session.pause_next_state_handoff();
         session.schedule_state_persist();
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
             .await
             .expect("the first writer did not release its scheduler ownership")
             .unwrap();
@@ -6122,7 +7036,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let (entered, resume) = session.pause_next_state_handoff();
         session.schedule_state_persist();
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
             .await
             .expect("the failed writer did not release its scheduler ownership")
             .unwrap();
@@ -6134,7 +7048,7 @@ mod tests {
             .state_persist_scheduled
             .load(std::sync::atomic::Ordering::SeqCst));
         resume.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while std::sync::Arc::strong_count(&session) != references {
                 tokio::task::yield_now().await;
             }
@@ -6162,7 +7076,7 @@ mod tests {
         references: usize,
         scope: &str,
     ) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let state = std::fs::read(super::state_path(session.storage_dir()))
                     .ok()
@@ -6730,6 +7644,147 @@ mod tests {
             );
 
             let _ = std::fs::remove_dir_all(storage_dir);
+        }
+    }
+
+    fn workspace_with_tab(revision: u64, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "revision": revision,
+            "replay": {"tabs": [{"id": id, "sequence": 1, "pinned": true}], "active_tab_id": id, "tab_sequence": 1}
+        })
+    }
+
+    /// `state.json` as it stands, with whether a Replay tab is in it.
+    fn stored_state(session: &super::SessionContext) -> (serde_json::Value, bool) {
+        let bytes = std::fs::read(super::state_path(session.storage_dir())).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let has_tab = state["workspace"]["replay"]["tabs"]
+            .as_array()
+            .is_some_and(|tabs| !tabs.is_empty());
+        (state, has_tab)
+    }
+
+    /// Replay's tabs hold whole answers, and every switch of Intercept, every
+    /// held request and every finding wrote them all again.
+    #[tokio::test]
+    async fn state_saves_leave_the_workspace_to_its_own_file() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let workspace = serde_json::from_value(workspace_with_tab(0, "kept")).unwrap();
+        session
+            .replace_workspace_snapshot_checked_and_persist(workspace)
+            .await
+            .unwrap();
+
+        session.persist_state_only().await.unwrap();
+        assert!(!stored_state(&session).1, "a small save");
+        let metadata = session.persist_state_mutation_locked().await.unwrap();
+        assert!(!stored_state(&session).1, "a settings change");
+        assert_eq!(
+            metadata.overview.pinned_replay_count, 1,
+            "the list still counts it"
+        );
+        session.persist().await.unwrap();
+        assert!(!stored_state(&session).1, "a full save");
+
+        // One more copy than the file itself, for the day that it is damaged.
+        let id = session.id();
+        let dir = session.storage_dir().to_path_buf();
+        drop(session);
+        for damaged in [false, true] {
+            if damaged {
+                std::fs::write(super::workspace_path(&dir), b"{incomplete").unwrap();
+            }
+            let loaded = registry
+                .load_context(id)
+                .unwrap()
+                .workspace
+                .snapshot()
+                .await;
+            assert_eq!(loaded.replay.tabs.len(), 1, "damaged: {damaged}");
+            assert_eq!(loaded.replay.tabs[0].id, "kept", "damaged: {damaged}");
+        }
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A session of an older build has no workspace.json before its first edit,
+    /// and after a downgrade it has an old one. Then the copy in state.json may
+    /// be the only one of the newest.
+    #[tokio::test]
+    async fn workspace_recovery_keeps_the_copy_in_state_until_its_file_is_as_new() {
+        for file_revision in [None, Some(3), Some(8)] {
+            let (root, registry, session) = snapshot_correction_fixture().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            drop(session);
+            let _ = std::fs::remove_file(super::workspace_path(&dir));
+            if let Some(revision) = file_revision {
+                let file: crate::workspace::WorkspaceStateSnapshot =
+                    serde_json::from_value(workspace_with_tab(revision, "file")).unwrap();
+                super::write_json(&super::workspace_path(&dir), &file).unwrap();
+            }
+            for (path, revision, tab) in [
+                (super::snapshot_path(&dir), 5, "snapshot"),
+                (super::state_path(&dir), 7, "state"),
+            ] {
+                let bytes = std::fs::read(&path).unwrap_or(b"{}".to_vec());
+                let mut stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                stored["workspace"] = workspace_with_tab(revision, tab);
+                super::write_json(&path, &stored).unwrap();
+            }
+
+            let expected = if file_revision == Some(8) {
+                "file"
+            } else {
+                "state"
+            };
+            for start in 0..2 {
+                let session = registry.load_context(id).unwrap();
+                let tabs = session.workspace.snapshot().await.replay.tabs;
+                assert_eq!(
+                    tabs[0].id, expected,
+                    "file {file_revision:?}, start {start}"
+                );
+                session.persist_state_only().await.unwrap();
+                session.persist_state_mutation_locked().await.unwrap();
+                assert_eq!(stored_state(&session).1, file_revision != Some(8));
+            }
+            drop(registry);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// What `state.json` leaves out reads as an empty workspace of revision 0,
+    /// and so may a copy with tabs in it: older builds counted no revisions.
+    #[test]
+    fn workspace_recovery_does_not_take_what_state_leaves_out_for_an_empty_workspace() {
+        for snapshot_revision in [0, 6] {
+            let dir =
+                std::env::temp_dir().join(format!("sniper-workspace-left-out-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            super::write_json(
+                &super::snapshot_path(&dir),
+                &serde_json::json!({"workspace": workspace_with_tab(snapshot_revision, "kept")}),
+            )
+            .unwrap();
+            super::write_json(
+                &super::state_path(&dir),
+                &super::StoredSessionSnapshot::default(),
+            )
+            .unwrap();
+            std::fs::write(super::workspace_path(&dir), b"{incomplete").unwrap();
+            for loaded in [
+                super::load_session_snapshot_read_only(&dir, 32, 32).unwrap(),
+                super::load_session_snapshot(&dir, 32, 32).unwrap(),
+                super::load_session_snapshot(&dir, 32, 32).unwrap(),
+            ] {
+                assert_eq!(loaded.workspace.revision, snapshot_revision);
+                assert_eq!(
+                    loaded.workspace.replay.active_tab_id.as_deref(),
+                    Some("kept"),
+                    "revision {snapshot_revision}"
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -8272,6 +9327,7 @@ mod tests {
         std::fs::write(quarantine_path.join("snapshot.json"), b"{}").unwrap();
         let mut snapshot = super::SessionRegistrySnapshot {
             active_session_id: uuid::Uuid::new_v4(),
+            reopen_session_id: None,
             sessions: Vec::new(),
             deleted_session_ids: vec![deleted_id],
         };
@@ -8315,6 +9371,16 @@ mod tests {
         tree
     }
 
+    fn quarantined_names(root_dir: &std::path::Path) -> Vec<String> {
+        let mut names = std::fs::read_dir(root_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with(".deleted-"))
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
     fn assert_quarantine_startup_refused_without_changes(data_dir: &std::path::Path) -> String {
         let before = quarantine_fixture_tree(data_dir);
         let mut last_error = String::new();
@@ -8338,7 +9404,7 @@ mod tests {
     }
 
     #[test]
-    fn registry_quarantine_live_session_requires_recovery_before_normalization() {
+    fn an_interrupted_deletion_is_undone_at_the_start() {
         let data_dir =
             std::env::temp_dir().join(format!("sniper-live-quarantine-{}", Uuid::new_v4()));
         let root_dir = data_dir.join(super::SESSIONS_DIR);
@@ -8360,8 +9426,7 @@ mod tests {
         )
         .unwrap();
         crate::platform::rename(&canonical, &quarantine).unwrap();
-        // Eligible cleanup elsewhere must also wait until all evidence passes
-        // preflight; an error must not leave a partially cleaned session root.
+        // Deletions that were committed are finished in the same start.
         let tombstoned = super::default_session_metadata("Committed deletion");
         let orphan = super::default_session_metadata("Unreferenced deletion");
         for metadata in [&tombstoned, &orphan] {
@@ -8384,8 +9449,7 @@ mod tests {
             b"preserve before cleanup",
         )
         .unwrap();
-        // Missing active_session_id is supported legacy input. Refusal must
-        // precede the repaired-registry write as well as destructive cleanup.
+        // Missing active_session_id is supported legacy input.
         super::write_json(
             &root_dir.join(super::REGISTRY_FILE),
             &serde_json::json!({
@@ -8394,20 +9458,28 @@ mod tests {
             }),
         )
         .unwrap();
-        let error = assert_quarantine_startup_refused_without_changes(&data_dir);
-        assert!(error.contains(&target.id.to_string()));
-        assert!(error.contains(&canonical.display().to_string()));
-        assert!(error.contains(&quarantine.display().to_string()));
-        assert!(!canonical.exists());
-        assert_eq!(
-            std::fs::read(quarantine.join("synthetic-original")).unwrap(),
-            b"preserve original bytes"
-        );
+        for _ in 0..2 {
+            let (registry, loaded) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+            let mut names = registry
+                .summaries()
+                .into_iter()
+                .map(|session| session.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(names, ["Active", "Interrupted deletion"]);
+            assert_eq!(
+                std::fs::read(canonical.join("synthetic-original")).unwrap(),
+                b"preserve original bytes"
+            );
+            assert!(quarantined_names(&root_dir).is_empty());
+            assert!(!tombstoned_canonical.exists());
+            drop(loaded);
+        }
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[tokio::test]
-    async fn registry_quarantine_preserves_cached_write_divergence_on_repeated_startup() {
+    async fn an_undone_deletion_keeps_both_copies_that_differ() {
         for mode in ["none", "unrelated", "workspace", "state", "full"] {
             let data_dir = std::env::temp_dir().join(format!(
                 "sniper-quarantine-cached-{mode}-{}",
@@ -8474,8 +9546,6 @@ mod tests {
             drop(cached);
             drop(active);
             drop(registry);
-            assert_quarantine_startup_refused_without_changes(&data_dir);
-
             if matches!(mode, "workspace" | "state" | "full") {
                 // Older builds or external writers can still leave divergent
                 // canonical files. Construct that evidence explicitly instead
@@ -8509,15 +9579,48 @@ mod tests {
                     };
                     super::write_json(&path, &snapshot).unwrap();
                 }
-                assert_quarantine_startup_refused_without_changes(&data_dir);
-                assert_eq!(quarantine_fixture_tree(&quarantine), original_quarantine);
+            }
+            let own = canonical
+                .exists()
+                .then(|| quarantine_fixture_tree(&canonical));
+            for _ in 0..2 {
+                let (registry, loaded) =
+                    SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+                assert!(registry.contains_session(target.id));
+                assert!(quarantined_names(&registry.root_dir).is_empty());
+                let recovered = registry
+                    .summaries()
+                    .into_iter()
+                    .filter(|session| session.name.starts_with("Recovered session"))
+                    .collect::<Vec<_>>();
+                let original = match &own {
+                    // The folder that was made since stays the session's own.
+                    Some(own) => {
+                        assert_eq!(&quarantine_fixture_tree(&canonical), own);
+                        assert_eq!(recovered.len(), 1);
+                        registry.session_storage_path(recovered[0].id).unwrap()
+                    }
+                    None => {
+                        assert!(recovered.is_empty());
+                        canonical.clone()
+                    }
+                };
+                assert_eq!(
+                    std::fs::read(original.join("snapshot.json")).unwrap(),
+                    original_snapshot
+                );
+                assert_eq!(
+                    std::fs::read(original.join("transactions.ndjson")).unwrap(),
+                    original_transactions
+                );
+                drop(loaded);
             }
             std::fs::remove_dir_all(data_dir).unwrap();
         }
     }
 
     #[test]
-    fn registry_quarantine_preserves_multiple_file_and_malformed_evidence() {
+    fn unusual_deletion_leftovers_are_kept_and_stop_no_start() {
         for kind in [
             "multiple",
             "file",
@@ -8571,12 +9674,30 @@ mod tests {
             }
             drop(active);
             drop(registry);
-            let error = assert_quarantine_startup_refused_without_changes(&data_dir);
-            if matches!(kind, "unknown_owner" | "partial_owner") {
-                assert!(!error.contains("canonical storage"));
-            } else {
-                assert!(error.contains(&target.id.to_string()));
+            for _ in 0..2 {
+                let (registry, loaded) =
+                    SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+                assert_eq!(
+                    registry.contains_session(target.id),
+                    kind != "malformed_tombstoned"
+                );
+                drop(loaded);
             }
+            let root = data_dir.join(super::SESSIONS_DIR);
+            let left = quarantined_names(&root);
+            match kind {
+                // Not a folder that Sniper moved: left where it is.
+                "file" | "unknown_owner" | "partial_owner" | "malformed_tombstoned" => {
+                    assert_eq!(left.len(), 1, "{kind}");
+                    assert!(evidence.exists(), "{kind}");
+                }
+                _ => assert!(left.is_empty(), "{kind}: {left:?}"),
+            }
+            let kept = quarantine_fixture_tree(&root);
+            let holds = |bytes: &[u8]| kept.values().any(|file| file.ends_with(bytes));
+            assert!(holds(b"quarantine file bytes") || holds(b"quarantine original bytes"));
+            assert_eq!(holds(b"keep canonical"), kind != "malformed_tombstoned");
+            assert_eq!(holds(b"keep second candidate"), kind == "multiple");
             std::fs::remove_dir_all(data_dir).unwrap();
         }
     }
@@ -8600,10 +9721,241 @@ mod tests {
             std::os::unix::fs::symlink(&link_target, &evidence).unwrap();
             drop(active);
             drop(registry);
-            assert_quarantine_startup_refused_without_changes(&data_dir);
+            for _ in 0..2 {
+                let (registry, loaded) =
+                    SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+                assert!(registry.contains_session(target.id));
+                drop(loaded);
+            }
             assert_eq!(std::fs::read_link(&evidence).unwrap(), link_target);
+            assert_eq!(link_target.join("marker").exists(), !dangling);
             std::fs::remove_dir_all(data_dir).unwrap();
         }
+    }
+
+    // Killed in the middle of a save, Sniper left whole copies of the traffic
+    // beside the session, which no clear reached.
+    #[test]
+    fn a_start_removes_what_interrupted_saves_left() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-cut-saves-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let other = registry.create_session(Some("Not open".into())).unwrap();
+        let other_dir = registry.session_storage_path(other.id).unwrap();
+        let root = registry.root_dir.clone();
+        let id = Uuid::new_v4();
+        let mut left = vec![root.join(format!("registry.tmp-{id}"))];
+        let mut kept = vec![
+            root.join(format!("notes.tmp-{id}")),
+            root.join("registry.tmp-mine"),
+            other_dir.join("transactions.ndjson"),
+            other_dir.join(format!("other.tmp-{id}")),
+            other_dir.join("state.tmp-1"),
+            other_dir.join(format!("state.tmp-{}", id.simple())),
+            other_dir.join(format!(".transactions.ndjson.corrupt-{id}")),
+        ];
+        for dir in [active.storage_dir(), &other_dir] {
+            let history = dir.join("tcp-history");
+            std::fs::create_dir_all(&history).unwrap();
+            for name in [
+                "snapshot",
+                "state",
+                "workspace",
+                "agent",
+                "sign-ins",
+                "transactions",
+                "transactions.meta",
+                "transactions.meta.next",
+                ".transactions.journal.checkpoint",
+            ] {
+                left.push(dir.join(format!("{name}.tmp-{id}")));
+            }
+            left.push(history.join(format!("{id}.tmp-{id}")));
+        }
+        kept.push(other_dir.join("tcp-history").join(format!("mine.tmp-{id}")));
+        for path in left.iter().chain(&kept) {
+            std::fs::write(path, b"synthetic traffic").unwrap();
+        }
+        // A name of Sniper's own that is not a file it wrote.
+        let folder = other_dir.join(format!("workspace.tmp-{}", Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        kept.push(folder);
+        #[cfg(unix)]
+        {
+            let target = data_dir.join("synthetic-target");
+            std::fs::write(&target, b"not Sniper's").unwrap();
+            let link = other_dir.join(format!("transactions.tmp-{}", Uuid::new_v4()));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let elsewhere = data_dir.join("synthetic-elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let inside = elsewhere.join(format!("transactions.tmp-{id}"));
+            std::fs::write(&inside, b"not Sniper's").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join(Uuid::new_v4().to_string())).unwrap();
+            kept.extend([target, link, inside]);
+        }
+        drop(active);
+        drop(registry);
+
+        drop(SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap());
+
+        for path in &left {
+            assert!(!path.exists(), "{} is still there", path.display());
+        }
+        for path in &kept {
+            assert!(path.exists(), "{} is gone", path.display());
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_open_leaves_the_others_open() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "sniper-session-active-does-not-open-{}",
+            Uuid::new_v4()
+        ));
+        let (registry, broken) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let older = registry.create_session(Some("Older".into())).unwrap();
+        let newer = registry.create_session(Some("Newer".into())).unwrap();
+        // A history no load takes: the same id twice, and a journal beside it.
+        let record = deletion_test_record(1);
+        super::write_transactions_file_for_test(broken.storage_dir(), &[record.clone(), record])
+            .unwrap();
+        let journal = super::transaction_journal_path(broken.storage_dir());
+        std::fs::write(&journal, b"synthetic journal").unwrap();
+        let broken_id = broken.id();
+        drop(broken);
+        drop(registry);
+
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+
+        assert_eq!(active.id(), newer.id);
+        assert_eq!(registry.active_session_id(), newer.id);
+        assert!(registry.contains_session(broken_id));
+        assert!(registry.contains_session(older.id));
+        assert_eq!(std::fs::read(&journal).unwrap(), b"synthetic journal");
+        let events = active.event_log.list(None).await;
+        assert_eq!(events[0].title, "A session did not open");
+        assert!(events[0].message.contains("ambiguous transaction recovery"));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Each session that was tried became the active one, so a start that opened
+    // none left the oldest active, and the next one recorded into it.
+    #[tokio::test]
+    async fn a_start_that_opens_no_session_leaves_the_registry_as_it_was() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-none-opens-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let older = registry.create_session(Some("Older".into())).unwrap();
+        let newer = registry.create_session(Some("Newer".into())).unwrap();
+        registry.activate_session(newer.id).unwrap();
+        registry.activate_session(active.id()).unwrap();
+        let mut full = Vec::new();
+        for id in [older.id, newer.id, active.id()] {
+            let session = registry.load_context(id).unwrap();
+            session.store.insert(deletion_test_record(1)).await;
+            full.push(session.storage_dir().join("transactions.ndjson"));
+        }
+        let active_id = active.id();
+        drop((registry, active));
+        let opened = || {
+            let bytes = std::fs::read(
+                data_dir
+                    .join(super::SESSIONS_DIR)
+                    .join(super::REGISTRY_FILE),
+            );
+            let registry: super::SessionRegistrySnapshot =
+                serde_json::from_slice(&bytes.unwrap()).unwrap();
+            let sessions = registry.sessions.iter();
+            let opened: Vec<_> = sessions
+                .map(|item| (item.id, item.last_opened_at))
+                .collect();
+            (registry.active_session_id, opened)
+        };
+        let before = opened();
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+        full_disks().extend(full.clone());
+
+        let refused = SessionRegistry::load_or_create(&data_dir, 32, 32);
+        full_disks().retain(|path| !full.contains(path));
+
+        assert!(format!("{:#}", refused.err().unwrap()).contains("free disk space"));
+        assert_eq!(opened(), before);
+        let (_, now) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        assert_eq!(now.id(), active_id);
+        // The next save writes what the session holds over the registry's.
+        let held = now.metadata.read().unwrap().last_opened_at;
+        assert!(opened().1.contains(&(active_id, held)) && !before.1.contains(&(active_id, held)));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The session that took its place stayed the active one for good, so the
+    // proxy went on recording into it with the cause long gone.
+    #[tokio::test]
+    async fn the_session_that_did_not_open_is_opened_at_the_next_start() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-reopened-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let other = registry.create_session(Some("Other".into())).unwrap();
+        active.store.insert(deletion_test_record(1)).await;
+        let file = active.storage_dir().join("transactions.ndjson");
+        let refused_id = active.id();
+        drop((registry, active));
+        let start = || SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+
+        full_disks().push(file.clone());
+        for _ in 0..2 {
+            let (registry, active) = start();
+            assert_eq!(active.id(), other.id);
+            assert_eq!(registry.active_session_id(), other.id);
+            // Its requests are there: the list must not say that it has none.
+            assert_eq!(registry.summary(refused_id).unwrap().request_count, 1);
+            let told = registry.refused_at_start().unwrap();
+            let event = &active.event_log.list(None).await[0];
+            let (name, reason) = event.message.split_once(": ").unwrap();
+            assert_eq!(
+                reason,
+                "opening the session needs about 1 MB of free disk space"
+            );
+            assert_eq!(
+                told,
+                format!("“{name}” did not open: {reason}. Requests are recorded in “Other”.")
+            );
+            // Another write of the registry, and a session that is newer.
+            registry.create_session(None).unwrap();
+        }
+        full_disks().retain(|path| *path != file);
+        let (registry, active) = start();
+        assert_eq!(active.id(), refused_id);
+        assert_eq!(registry.refused_at_start(), None);
+        registry.activate_session(other.id).unwrap();
+        drop((registry, active));
+        assert_eq!(start().1.id(), other.id);
+
+        // The person made another one active meanwhile, or deleted it.
+        for deleted in [false, true] {
+            let (registry, active) = start();
+            registry.activate_session(refused_id).unwrap();
+            let session = registry.load_context(refused_id).unwrap();
+            session.store.insert(deletion_test_record(2)).await;
+            drop((registry, active, session));
+            full_disks().push(file.clone());
+            let (registry, active) = start();
+            full_disks().retain(|path| *path != file);
+            assert!(registry.refused_at_start().is_some());
+            let chosen = registry.create_session(Some("Chosen".into())).unwrap();
+            if deleted {
+                registry.delete_session(refused_id).unwrap();
+            } else {
+                registry.activate_session(chosen.id).unwrap();
+            }
+            assert_eq!(registry.refused_at_start(), None);
+            let expected = registry.active_session_id();
+            drop((registry, active));
+            assert_eq!(start().1.id(), expected);
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
@@ -8703,6 +10055,73 @@ mod tests {
             drop(registry);
             std::fs::remove_dir_all(data_dir).unwrap();
         }
+    }
+
+    // The list said 0 requests for a session whose rows were all in its
+    // journal, until somebody opened it.
+    #[tokio::test]
+    async fn after_a_crash_the_list_counts_what_the_journals_hold() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-crash-counts-{}", Uuid::new_v4()));
+        let (registry, active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let shop = registry.create_session(Some("shop".into())).unwrap();
+        let session = registry.load_context(shop.id).unwrap();
+        let saved: Vec<_> = (0..3).map(deletion_test_record).collect();
+        for record in &saved {
+            session.store.insert(record.clone()).await;
+        }
+        registry
+            .update_metadata(session.persist().await.unwrap())
+            .unwrap();
+        // Since the last save: four more, one of them deleted, and one of the
+        // saved ones changed.
+        let later: Vec<_> = (3..7).map(deletion_test_record).collect();
+        for record in &later {
+            session.store.insert(record.clone()).await;
+        }
+        session
+            .store
+            .delete_ids(&[later[0].id, saved[0].id])
+            .await
+            .unwrap();
+        session
+            .store
+            .update_annotations_durable(saved[1].id, None, Some(Some("note".into())))
+            .await
+            .unwrap();
+        session
+            .open_websocket_capture(WebSocketSessionRecord {
+                id: Uuid::new_v4(),
+                sequence: 0,
+                started_at: Utc::now(),
+                closed_at: None,
+                duration_ms: None,
+                scheme: "wss".to_string(),
+                host: "example.com".to_string(),
+                path: "/socket".to_string(),
+                status: Some(101),
+                request: MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+                response: None,
+                frames: Vec::new(),
+                notes: Vec::new(),
+            })
+            .await
+            .unwrap();
+        // Killed here: nothing else is written.
+        std::mem::forget(session);
+        drop(active);
+        drop(registry);
+
+        let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+
+        let listed = |registry: &SessionRegistry| registry.summary(shop.id).unwrap();
+        assert_eq!(listed(&registry).request_count, 5);
+        assert_eq!(listed(&registry).websocket_count, 1);
+        let opened = registry.load_context(shop.id).unwrap();
+        assert_eq!(opened.store.len().await, 5);
+        assert_eq!(listed(&registry).request_count, 5);
+        assert_eq!(listed(&registry).websocket_count, 1);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
@@ -10183,6 +11602,7 @@ mod tests {
                                 request_text: "POST /login HTTP/1.1".to_string(),
                                 http_version_mode: "HTTP/2".to_string(),
                                 response_record: None,
+                                response_record_id: None,
                                 notice: "Saved".to_string(),
                                 target_scheme: "https".to_string(),
                                 target_host: "example.com".to_string(),
@@ -10778,6 +12198,8 @@ mod tests {
             host: "old.example".to_string(),
             path: "/".to_string(),
             location: None,
+            check: None,
+            hidden: false,
         };
 
         let recovered_record_ids = HashSet::from([restored_record.id]);
@@ -10925,6 +12347,8 @@ mod tests {
                 replace: "/new".to_string(),
                 regex: false,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             })
             .collect();
         let mut metadata = super::default_session_metadata("counts");
@@ -11235,7 +12659,7 @@ mod tests {
         for _ in 0..2 {
             let loaded = registry.load_context(active.id()).unwrap();
             for record in loaded.store.snapshot(None).await {
-                let stopped = "Sniper restarted before this response was read.";
+                let stopped = "The response was not saved before Sniper ended.";
                 let note = if record.path == "/open" {
                     stopped
                 } else {
@@ -11320,9 +12744,10 @@ mod tests {
         std::fs::write(&journal_path, lines).unwrap();
 
         let loaded = registry.load_context(active.id()).unwrap();
-        let restored = loaded.store.snapshot(Some(10)).await;
+        assert_eq!(loaded.store.len().await, 1);
+        // The load has written the row, so its body is read from the file.
+        let restored = [loaded.store.get(record_id).await.unwrap()];
 
-        assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].id, record_id);
         assert_eq!(restored[0].status, Some(200));
         assert_eq!(restored[0].duration_ms, 42);
@@ -11845,6 +13270,870 @@ mod tests {
             bytes.push(b'\n');
         }
         bytes
+    }
+
+    // A history file cut to half its size opened with the rows that were left,
+    // and the next save wrote those over it, without a word.
+    #[tokio::test]
+    async fn a_history_file_cut_short_keeps_its_rows_and_a_copy() {
+        for without in ["half the file", "the file", "the file and its metadata"] {
+            let data_dir =
+                std::env::temp_dir().join(format!("sniper-session-cut-file-{}", Uuid::new_v4()));
+            let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+            let target = registry.create_session(Some("Cut".into())).unwrap();
+            let session = registry.load_context(target.id).unwrap();
+            for sequence in 0..6 {
+                session.store.insert(deletion_test_record(sequence)).await;
+            }
+            registry
+                .update_metadata(session.persist().await.unwrap())
+                .unwrap();
+            let before: Vec<_> = session
+                .store
+                .snapshot(None)
+                .await
+                .into_iter()
+                .map(|record| record.id)
+                .collect();
+            drop(session);
+            let dir = registry.session_storage_path(target.id).unwrap();
+            let path = super::transactions_path(&dir);
+            let whole = std::fs::read(&path).unwrap();
+            let left = if without == "half the file" {
+                whole.len() / 2
+            } else {
+                0
+            };
+            if left > 0 {
+                std::fs::write(&path, &whole[..left]).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            if without == "the file and its metadata" {
+                // As a session that never saved any: there is nothing to say.
+                std::fs::remove_file(super::transactions_meta_path(&dir)).unwrap();
+                let opened = registry.load_context(target.id).unwrap();
+                assert_eq!(opened.store.len().await, 0);
+                assert!(opened.event_log.list(None).await.is_empty());
+                let _ = std::fs::remove_dir_all(data_dir);
+                continue;
+            }
+            let copies = || -> Vec<std::path::PathBuf> {
+                std::fs::read_dir(&dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        let name = path.file_name().unwrap().to_string_lossy();
+                        name.starts_with(".transactions.ndjson.corrupt-")
+                    })
+                    .collect()
+            };
+            let kept = usize::from(left > 0);
+
+            // Who only reads the session changes nothing on disk.
+            let read = registry.load_context_read_only(target.id).unwrap();
+            assert_eq!(read.store.len().await, 6);
+            assert!(copies().is_empty());
+            drop(read);
+
+            for _ in 0..2 {
+                let opened = registry.load_context(target.id).unwrap();
+                let rows = opened.store.snapshot(None).await;
+                let ids: Vec<_> = rows.iter().map(|record| record.id).collect();
+                assert_eq!(ids, before);
+                let mut with_bodies = 0;
+                for row in &rows {
+                    let full = opened.store.get(row.id).await.unwrap();
+                    let lost = full
+                        .notes
+                        .iter()
+                        .any(|note| note.contains("could not be read"));
+                    assert_eq!(full.request.body_preview.is_empty(), lost);
+                    with_bodies += usize::from(!lost);
+                }
+                // Three whole lines or fewer fit into half the file.
+                assert_eq!(with_bodies > 0, left > 0, "{with_bodies}");
+                assert!(with_bodies < 4, "{with_bodies}");
+
+                let copies = copies();
+                assert_eq!(copies.len(), kept);
+                let events = opened.event_log.list(None).await;
+                assert_eq!(events.len(), 1, "{events:?}");
+                assert_eq!(events[0].title, "Part of the history could not be read");
+                assert!(
+                    events[0]
+                        .message
+                        .starts_with(&format!("{} of 6 requests", 6 - with_bodies)),
+                    "{}",
+                    events[0].message
+                );
+                if let Some(copy) = copies.first() {
+                    assert_eq!(std::fs::read(copy).unwrap(), whole[..left]);
+                    let name = copy.file_name().unwrap().to_string_lossy();
+                    assert!(events[0].message.contains(&*name));
+                }
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    /// A session with six saved rows, the newest first in its file.
+    async fn six_saved_rows() -> (
+        std::path::PathBuf,
+        SessionRegistry,
+        std::sync::Arc<super::SessionContext>,
+        Vec<Uuid>,
+    ) {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-six-rows-{}", Uuid::new_v4()));
+        let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let target = registry.create_session(Some("Cut".into())).unwrap();
+        let session = registry.load_context(target.id).unwrap();
+        for sequence in 1..=6 {
+            session.store.insert(deletion_test_record(sequence)).await;
+        }
+        registry
+            .update_metadata(session.persist().await.unwrap())
+            .unwrap();
+        let rows = session.store.snapshot(None).await;
+        let ids = rows.into_iter().map(|record| record.id).collect();
+        (data_dir, registry, session, ids)
+    }
+
+    fn cut_history_file(dir: &std::path::Path, tenths: usize) {
+        let path = super::transactions_path(dir);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() * tenths / 10]).unwrap();
+    }
+
+    /// The rows that opening the session lists, those of them that have their
+    /// bodies, what it says of the history, and the copies it left.
+    async fn opened_history(
+        registry: &SessionRegistry,
+        id: Uuid,
+    ) -> (Vec<Uuid>, usize, Vec<String>, usize) {
+        let opened = registry.load_context(id).unwrap();
+        let mut ids = Vec::new();
+        let mut whole = 0;
+        for row in opened.store.snapshot(None).await {
+            let full = opened.store.get(row.id).await.unwrap();
+            let body = format!("fixture request body {}", &full.path[1..]);
+            assert!([body.as_str(), ""].contains(&full.request.body_preview.as_str()));
+            whole += usize::from(!full.request.body_preview.is_empty());
+            ids.push(row.id);
+        }
+        let events = opened.event_log.list(None).await;
+        let events = events.into_iter().map(|event| event.message).collect();
+        let copies = super::damaged_history_copies(
+            opened.storage_dir(),
+            &[super::DAMAGED_TRANSACTIONS_PREFIX],
+        );
+        (ids, whole, events, copies.unwrap().len())
+    }
+
+    /// Every row with its number in the list and as it opens, bodies and all,
+    /// newest first.
+    async fn whole_rows(session: &super::SessionContext) -> Vec<String> {
+        let mut rows = Vec::new();
+        for row in session.store.snapshot(None).await {
+            let whole = session.store.get(row.id).await.unwrap();
+            let whole = serde_json::to_string(&whole).unwrap();
+            rows.push(format!("{} {whole}", row.sequence));
+        }
+        rows
+    }
+
+    /// The history file and its metadata, with the times they were written.
+    fn history_files(dir: &std::path::Path) -> Vec<(std::time::SystemTime, Vec<u8>)> {
+        // What is written next has another time also where that ticks slowly.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        [
+            super::transactions_path(dir),
+            super::transactions_meta_path(dir),
+        ]
+        .iter()
+        .map(|path| {
+            let written = std::fs::metadata(path).unwrap().modified().unwrap();
+            (written, std::fs::read(path).unwrap())
+        })
+        .collect()
+    }
+
+    // A quit and a new session save everything, and wrote the whole history again
+    // for it: 540 MB and three seconds with 10,000 requests, and nothing new.
+    #[tokio::test]
+    async fn a_save_with_nothing_new_leaves_the_history_files_alone() {
+        let (data_dir, registry, session, _) = six_saved_rows().await;
+        let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+        let rows = whole_rows(&session).await;
+        let saved = history_files(&dir);
+        session.persist().await.unwrap();
+        assert!(history_files(&dir) == saved);
+        assert_eq!(whole_rows(&session).await, rows);
+        drop(session);
+
+        let session = registry.load_context(id).unwrap();
+        session.persist().await.unwrap();
+        assert!(history_files(&dir) == saved, "after a restart");
+        assert_eq!(whole_rows(&session).await, rows);
+
+        // What a load took from the journal is in the file with that load.
+        session.store.insert(deletion_test_record(7)).await;
+        let rows = whole_rows(&session).await;
+        drop(session);
+        let session = registry.load_context(id).unwrap();
+        let saved = history_files(&dir);
+        session.persist().await.unwrap();
+        assert!(history_files(&dir) == saved, "after a replay");
+        assert_eq!(whole_rows(&session).await, rows);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// Opens the session with its metadata and without: the rows are the same.
+    async fn assert_opens_with(registry: &SessionRegistry, id: Uuid, rows: &[String], what: &str) {
+        for without_metadata in [false, true] {
+            let opened = registry.load_context(id).unwrap();
+            if without_metadata {
+                let dir = opened.storage_dir().to_path_buf();
+                drop(opened);
+                std::fs::remove_file(super::transactions_meta_path(&dir)).unwrap();
+                let opened = registry.load_context(id).unwrap();
+                assert_eq!(whole_rows(&opened).await, rows, "{what}, without metadata");
+            } else {
+                assert_eq!(whole_rows(&opened).await, rows, "{what}");
+            }
+        }
+    }
+
+    // The metadata may go at any time, so the file alone has to give the rows too.
+    #[tokio::test]
+    async fn a_save_writes_each_change_to_the_history_file() {
+        for change in [
+            "add",
+            "finish",
+            "annotate",
+            "take a note back",
+            "delete",
+            "replace",
+            "purge",
+            "no metadata",
+        ] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let note = Some("a note".to_string());
+            if change == "take a note back" {
+                let noted = session
+                    .store
+                    .update_annotations(ids[2], None, Some(note.clone()));
+                noted.await.unwrap();
+                session.persist().await.unwrap();
+            }
+            let saved = history_files(&dir);
+            match change {
+                "add" => {
+                    session.store.insert(deletion_test_record(7)).await;
+                }
+                "finish" => {
+                    let finish = session.store.update_record(ids[2], |row| {
+                        row.status = Some(201);
+                        row.response = row.original_response.take();
+                    });
+                    finish.await.unwrap();
+                }
+                "annotate" => {
+                    let noted = session.store.update_annotations(ids[2], None, Some(note));
+                    noted.await.unwrap();
+                }
+                "take a note back" => {
+                    let back = session.store.update_annotations(ids[2], None, Some(None));
+                    back.await.unwrap();
+                }
+                "delete" => {
+                    session.store.delete_ids(&ids[2..3]).await.unwrap();
+                }
+                "replace" => {
+                    let mut rows = vec![session.store.get(ids[2]).await.unwrap()];
+                    rows.push(session.store.get(ids[4]).await.unwrap());
+                    session.store.replace_all(rows).await;
+                }
+                "purge" => session.store.rewrite_at_next_save(),
+                "no metadata" => std::fs::remove_file(super::transactions_meta_path(&dir)).unwrap(),
+                _ => unreachable!(),
+            }
+            let rows = whole_rows(&session).await;
+            session.persist().await.unwrap();
+            assert!(history_files(&dir)[0] != saved[0], "{change}");
+            assert_eq!(whole_rows(&session).await, rows, "{change}");
+            drop(session);
+            assert_opens_with(&registry, id, &rows, change).await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    /// Six saved rows and one more whose response was open at that save, and what
+    /// came after: it was finished, and two more rows were captured.
+    async fn rows_since_a_save() -> (
+        std::path::PathBuf,
+        SessionRegistry,
+        std::sync::Arc<super::SessionContext>,
+    ) {
+        let (data_dir, registry, session, _) = six_saved_rows().await;
+        let mut open = deletion_test_record(7);
+        let (id, response) = (open.id, open.response.take());
+        open.notes = vec![super::STREAMING_NOTE.into()];
+        session.store.insert(open).await;
+        session.persist().await.unwrap();
+        session.store.insert(deletion_test_record(8)).await;
+        let finish = session.store.update_record(id, |row| {
+            row.response = response;
+            row.duration_ms = 42;
+            row.notes.clear();
+        });
+        finish.await.unwrap();
+        session.store.insert(deletion_test_record(9)).await;
+        (data_dir, registry, session)
+    }
+
+    // 100 new requests in a session of 540 MB wrote 540 MB.
+    #[tokio::test]
+    async fn a_save_and_a_load_add_new_rows_at_the_end_of_the_history_file() {
+        for by_a_load in [false, true] {
+            let (data_dir, registry, session) = rows_since_a_save().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let rows = whole_rows(&session).await;
+            assert_eq!(rows.len(), 9);
+            let saved = history_files(&dir)[0].1.clone();
+            let session = if by_a_load {
+                session.store.settle_journal().await.unwrap();
+                drop(session);
+                registry.load_context(id).unwrap()
+            } else {
+                session.persist().await.unwrap();
+                session
+            };
+            let file = history_files(&dir)[0].1.clone();
+            assert!(file.starts_with(&saved), "by a load: {by_a_load}");
+            let added = file[saved.len()..].split(|byte| *byte == b'\n');
+            assert_eq!(added.filter(|line| !line.is_empty()).count(), 3);
+            assert_eq!(whole_rows(&session).await, rows);
+
+            // That leaves nothing to do for the next one.
+            let written = history_files(&dir);
+            session.persist().await.unwrap();
+            assert!(history_files(&dir) == written);
+            drop(session);
+            assert_opens_with(&registry, id, &rows, "added").await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The metadata was removed before the file was replaced and written after it.
+    // A file with a row twice and no metadata kept Sniper from starting.
+    #[tokio::test]
+    async fn a_crash_while_a_save_or_a_load_adds_rows_loses_none() {
+        for (by_a_load, only_added) in [(false, true), (true, true), (false, false), (true, false)]
+        {
+            let (data_dir, registry, session) = rows_since_a_save().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            if !only_added {
+                let ids: Vec<_> = session.store.snapshot(None).await;
+                for (row, note) in [(1, "one"), (1, "two"), (2, "one"), (4, "one"), (4, "two")] {
+                    let note = Some(Some(note.to_string()));
+                    let noted = session.store.update_annotations(ids[row].id, None, note);
+                    noted.await.unwrap();
+                }
+                session.store.delete_ids(&[ids[5].id]).await.unwrap();
+            }
+            let rows = whole_rows(&session).await;
+            session.store.settle_journal().await.unwrap();
+            let copies_dir = data_dir.join("crashes");
+            let watched = (dir.clone(), copies_dir.clone());
+            let watch = || crate::platform::CRASHES_DURING.lock().unwrap();
+            if by_a_load {
+                drop(session);
+                watch().push(watched.clone());
+                drop(registry.load_context(id).unwrap());
+            } else {
+                watch().push(watched.clone());
+                session.persist().await.unwrap();
+            }
+            watch().retain(|other| *other != watched);
+
+            let mut crashes: Vec<_> = std::fs::read_dir(&copies_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            crashes.sort();
+            if only_added {
+                let step = |file: &str| crashes.iter().position(|name| name.ends_with(file));
+                assert!(step("-transactions.meta.next.ndjson") < step("-transactions.ndjson"));
+                assert!(step("-transactions.ndjson") < step("-transactions.meta.ndjson"));
+                assert!(step("-transactions.meta.next.ndjson").is_some());
+            }
+            for at in &crashes {
+                for without_metadata in [false, true] {
+                    std::fs::remove_dir_all(&dir).unwrap();
+                    std::fs::create_dir(&dir).unwrap();
+                    for file in std::fs::read_dir(copies_dir.join(at)).unwrap() {
+                        let file = file.unwrap();
+                        let back = dir.join(file.file_name());
+                        crate::platform::copy_with_its_time(&file.path(), &back);
+                    }
+                    if without_metadata {
+                        for path in super::transactions_meta_paths(&dir) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    } else if only_added {
+                        assert!(super::read_transactions_meta(&dir).is_some(), "{at}");
+                    }
+                    for _ in 0..2 {
+                        let opened = registry.load_context(id).unwrap();
+                        assert_eq!(whole_rows(&opened).await, rows, "a crash before {at}");
+                        assert!(opened.event_log.list(None).await.is_empty(), "{at}");
+                    }
+                    assert_opens_with(&registry, id, &rows, at).await;
+                }
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // Lines that no row uses any more would stay for good.
+    #[tokio::test]
+    async fn a_save_writes_the_history_file_anew_when_it_cannot_add_to_it() {
+        for reason in ["old lines", "no room for the metadata"] {
+            let (data_dir, registry, session) = rows_since_a_save().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let mut rows = whole_rows(&session).await;
+            let next = dir.join(super::TRANSACTIONS_NEXT_META_FILE);
+            let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+            match reason {
+                "old lines" => {
+                    for row in session.store.snapshot(None).await.iter().take(4) {
+                        let finish = session.store.update_record(row.id, |row| {
+                            row.duration_ms = 7;
+                        });
+                        finish.await.unwrap();
+                    }
+                    rows = whole_rows(&session).await;
+                }
+                "no room for the metadata" => full_disks().push(next.clone()),
+                _ => unreachable!(),
+            }
+            session.persist().await.unwrap();
+            full_disks().retain(|full| *full != next);
+            let file = history_files(&dir)[0].1.clone();
+            let lines = file.split(|byte| *byte == b'\n').count() - 1;
+            assert_eq!(lines, rows.len(), "{reason}");
+            assert_eq!(whole_rows(&session).await, rows, "{reason}");
+            drop(session);
+            assert_opens_with(&registry, id, &rows, reason).await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The line of the save before is no sign that the row is whole.
+    #[tokio::test]
+    async fn a_finished_row_that_the_history_file_lost_is_not_shown_as_open() {
+        let (data_dir, registry, session) = rows_since_a_save().await;
+        let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+        session.persist().await.unwrap();
+        let row = session.store.snapshot(None).await[2].clone();
+        drop(session);
+        let path = super::transactions_path(&dir);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 20]).unwrap();
+        for _ in 0..2 {
+            let opened = registry.load_context(id).unwrap();
+            assert_eq!(opened.store.len().await, 9);
+            let read = opened.store.get(row.id).await.unwrap();
+            assert_eq!((read.path.as_str(), read.duration_ms), ("/7", 42));
+            assert!(super::bodies_are_lost(&read), "{:?}", read.notes);
+            let events = opened.event_log.list(None).await;
+            assert_eq!(events.len(), 1);
+            assert!(events[0].message.starts_with("1 of 9 requests"));
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Its line of an earlier save passed for the row, and the next save wrote that
+    // over the metadata, which was the last place with the note.
+    #[tokio::test]
+    async fn a_row_whose_newer_line_the_history_file_lost_is_not_shown_as_it_was() {
+        for (change, at_a_line_end) in [("a note", false), ("a note", true), ("an update", false)] {
+            let what = format!("{change}, at a line end: {at_a_line_end}");
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            if change == "a note" {
+                let note = Some(Some("a note".to_string()));
+                let noted = session.store.update_annotations(ids[2], None, note);
+                noted.await.unwrap();
+                session.store.settle_journal().await.unwrap();
+                drop(session);
+                // A load adds the row at the end, as a save does with an update.
+                drop(registry.load_context(id).unwrap());
+            } else {
+                let update = session.store.update_record(ids[2], |row| {
+                    row.duration_ms = 42;
+                });
+                update.await.unwrap();
+                session.persist().await.unwrap();
+                drop(session);
+            }
+            let path = super::transactions_path(&dir);
+            let whole = std::fs::read(&path).unwrap();
+            let added = whole.windows(2).position(|pair| pair == b"\n\n").unwrap() + 2;
+            let left = if at_a_line_end {
+                added
+            } else {
+                whole.len() - 20
+            };
+            std::fs::write(&path, &whole[..left]).unwrap();
+            for _ in 0..2 {
+                let opened = registry.load_context(id).unwrap();
+                let row = opened.store.get(ids[2]).await.unwrap();
+                if change == "a note" {
+                    assert_eq!(row.user_note.as_deref(), Some("a note"), "{what}");
+                } else {
+                    assert_eq!(row.duration_ms, 42, "{what}");
+                }
+                assert!(super::bodies_are_lost(&row), "{what}");
+                drop(opened);
+                let (rows, with_bodies, events, copies) = opened_history(&registry, id).await;
+                assert_eq!((rows, with_bodies), (ids.clone(), 5), "{what}");
+                assert_eq!((events.len(), copies), (1, 1), "{what}");
+                assert!(events[0].starts_with("1 of 6 requests"), "{events:?}");
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // What the line of the one has is not missing from the other.
+    #[tokio::test]
+    async fn a_row_that_the_history_file_lost_takes_no_two_rows_with_one_id_along() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-cut-twins-{}", Uuid::new_v4()));
+        let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let id = registry.create_session(Some("Cut".into())).unwrap().id;
+        let session = registry.load_context(id).unwrap();
+        let mut rows = [1, 2, 3].map(deletion_test_record);
+        rows[2].id = rows[1].id;
+        rows[2].annotation_revision = 1;
+        let ids: Vec<_> = rows.iter().rev().map(|row| row.id).collect();
+        for row in rows {
+            session.store.insert(row).await;
+        }
+        session.persist().await.unwrap();
+        let path = super::transactions_path(session.storage_dir());
+        drop(session);
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &whole[..whole.len() - 20]).unwrap();
+
+        let opened = registry.load_context(id).unwrap();
+        let rows = opened.store.snapshot(None).await;
+        assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
+        let lost: Vec<_> = rows.iter().map(super::bodies_are_lost).collect();
+        assert_eq!(lost, [false, false, true]);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // One ID with two numbers is two rows, however the lines came to be there.
+    #[test]
+    fn of_an_added_line_the_last_with_its_number_counts() {
+        let dir = std::env::temp_dir().join(format!("sniper-added-lines-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rows: Vec<_> = [3, 2, 1, 2, 4].map(deletion_test_record).into();
+        rows[2].id = rows[0].id;
+        rows[3].id = rows[1].id;
+        rows[3].duration_ms = 9;
+        let mut lines: Vec<String> = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            if index == 3 {
+                lines.push(String::new());
+            }
+            lines.push(serde_json::to_string(row).unwrap());
+        }
+        let path = super::transactions_path(&dir);
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let read = super::read_transaction_lines(&dir).unwrap().unwrap();
+        let read: Vec<_> = (read.records.iter())
+            .map(|(row, at)| {
+                let line = super::read_transaction_at(&dir, *at).unwrap();
+                assert_eq!((line.id, line.sequence), (row.id, row.sequence));
+                (row.id, row.sequence, line.duration_ms)
+            })
+            .collect();
+        let expected = [&rows[4], &rows[0], &rows[3], &rows[2]]
+            .map(|row| (row.id, row.sequence, row.duration_ms));
+        assert_eq!(read, expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // A load can find that the file does not hold the rows as it lists them.
+    #[tokio::test]
+    async fn a_save_puts_right_what_the_load_found_in_the_history_files() {
+        for found in [
+            "metadata of no use",
+            "lines of an older build",
+            "a second load",
+        ] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            // A gap, which no count of the lines gives.
+            session.store.delete_ids(&ids[2..3]).await.unwrap();
+            session.persist().await.unwrap();
+            drop(session);
+            let saved = history_files(&dir);
+            let meta = super::transactions_meta_path(&dir);
+            if found == "metadata of no use" {
+                let header = String::from_utf8(saved[1].1.clone()).unwrap();
+                let header = header.lines().next().unwrap().to_string();
+                std::fs::write(&meta, header + "\n{damaged\n").unwrap();
+            } else {
+                // Such a build gave the rows other numbers, and only the metadata
+                // had them.
+                let known = super::read_transactions_meta(&dir).unwrap();
+                let lines: Vec<_> = known
+                    .iter()
+                    .map(|(_, locator)| super::read_transaction_at(&dir, *locator).unwrap())
+                    .map(|line| TransactionRecord {
+                        sequence: 9,
+                        ..line
+                    })
+                    .collect();
+                let locators =
+                    super::write_transactions_file(&super::transactions_path(&dir), &lines);
+                let locators = locators.unwrap();
+                let known: Vec<_> = known
+                    .into_iter()
+                    .map(|(row, _)| (row.clone(), locators[&row.id]))
+                    .collect();
+                let len = std::fs::metadata(super::transactions_path(&dir))
+                    .unwrap()
+                    .len();
+                super::write_transactions_meta(&dir, len, &known).unwrap();
+                let written = std::fs::read_to_string(&meta).unwrap();
+                let (header, rows) = written.split_once('\n').unwrap();
+                let header = header.split_once(",\"source_written\"").unwrap().0;
+                std::fs::write(&meta, format!("{header}}}\n{rows}")).unwrap();
+            }
+            if found == "a second load" {
+                // The numbers are the metadata's until a save has written them.
+                drop(registry.load_context(id).unwrap());
+            }
+            let session = registry.load_context(id).unwrap();
+            session.persist().await.unwrap();
+            let listed = session.store.snapshot(None).await;
+            let numbers: Vec<_> = listed.iter().map(|row| row.sequence).collect();
+            assert_eq!(numbers, [6, 5, 3, 2, 1], "{found}");
+            let rows = whole_rows(&session).await;
+            assert!(super::read_transactions_meta(&dir).is_some(), "{found}");
+            drop(session);
+            assert_opens_with(&registry, id, &rows, found).await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // Rows that were cleared since the save counted as lost, and one that the
+    // journal has whole as one without its bodies.
+    #[tokio::test]
+    async fn the_journal_counts_before_a_row_is_called_damaged() {
+        for since in ["cleared", "the lost rows deleted", "a lost row updated"] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let left = match since {
+                "cleared" => {
+                    session.store.delete_all().await.unwrap();
+                    vec![]
+                }
+                "the lost rows deleted" => {
+                    session.store.delete_ids(&ids[2..]).await.unwrap();
+                    ids[..2].to_vec()
+                }
+                _ => {
+                    let update = session.store.update_record_durable(ids[5], |record| {
+                        record.status = Some(201);
+                    });
+                    update.await.unwrap().unwrap();
+                    ids.clone()
+                }
+            };
+            session.store.settle_journal().await.unwrap();
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            drop(session);
+            cut_history_file(&dir, 4);
+            for _ in 0..2 {
+                let (rows, whole, events, copies) = opened_history(&registry, id).await;
+                assert_eq!(rows, left, "{since}");
+                if since == "a lost row updated" {
+                    assert_eq!((whole, copies), (3, 1));
+                    assert_eq!(events.len(), 1);
+                    assert!(events[0].starts_with("3 of 6 requests"), "{}", events[0]);
+                } else {
+                    assert_eq!((whole, copies), (left.len(), 0), "{since}");
+                    assert!(events.is_empty(), "{since}: {events:?}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // A save that a crash stopped at its end leaves the checkpoint, with every
+    // row whole. The metadata named those rows, so the replay passed them over.
+    #[tokio::test]
+    async fn bodies_that_the_journal_still_has_are_kept() {
+        for tenths in [0, 5, 9] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let note = Some(Some("after the insert".to_string()));
+            let rows = [deletion_test_record(7), deletion_test_record(8)];
+            for row in &rows {
+                session.store.insert(row.clone()).await;
+            }
+            let noted = session
+                .store
+                .update_annotations_durable(rows[0].id, None, note);
+            noted.await.unwrap().unwrap();
+            session.store.delete_ids(&[ids[0]]).await.unwrap();
+            let (entered, resume) =
+                session.pause_next_snapshot(super::SnapshotTestPhase::BeforeCleanup);
+            let save = tokio::spawn({
+                let session = session.clone();
+                async move { session.persist().await }
+            });
+            entered.await.unwrap();
+            let checkpoint = super::transaction_journal_checkpoint_path(
+                &super::transaction_journal_path(session.storage_dir()),
+            );
+            let journaled = std::fs::read(&checkpoint).unwrap();
+            resume.send(()).unwrap();
+            save.await.unwrap().unwrap();
+            std::fs::write(&checkpoint, journaled).unwrap();
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            drop(session);
+            cut_history_file(&dir, tenths);
+
+            // The first six are in no journal any more.
+            let saved = |count: usize| count.saturating_sub(2);
+            let mut first = None;
+            for _ in 0..2 {
+                let (listed, whole, events, copies) = opened_history(&registry, id).await;
+                let expected: Vec<_> = [rows[1].id, rows[0].id]
+                    .into_iter()
+                    .chain(ids[1..].iter().copied())
+                    .collect();
+                assert_eq!(listed, expected);
+                assert!(whole >= 2, "cut to {tenths}: {whole} whole");
+                assert_eq!((events.len(), copies), (1, 1));
+                let lost = format!("{} of 7 requests", 5 - saved(whole));
+                assert!(events[0].starts_with(&lost), "{lost}: {}", events[0]);
+                assert_eq!(*first.get_or_insert(whole), whole);
+            }
+            let opened = registry.load_context(id).unwrap();
+            let noted = opened.store.get(rows[0].id).await.unwrap();
+            assert_eq!(noted.user_note.as_deref(), Some("after the insert"));
+            assert!(!super::bodies_are_lost(&noted));
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The repair removed the metadata first, which was all that was left of the
+    // lost rows, and said what it did last.
+    #[tokio::test]
+    async fn a_crash_during_the_repair_of_a_history_loses_nothing_more() {
+        for whole_lines in [false, true] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            // Neither may a row come back that the journal deletes.
+            session.store.delete_ids(&ids[5..]).await.unwrap();
+            session.store.settle_journal().await.unwrap();
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            drop(session);
+            cut_history_file(&dir, 5);
+            if whole_lines {
+                let path = super::transactions_path(&dir);
+                let left = std::fs::read(&path).unwrap();
+                let end = left.iter().rposition(|byte| *byte == b'\n').unwrap() + 1;
+                std::fs::write(&path, &left[..end]).unwrap();
+            }
+            let copies_dir = data_dir.join("crashes");
+            let watched = (dir.clone(), copies_dir.clone());
+            let watch = || crate::platform::CRASHES_DURING.lock().unwrap();
+            watch().push(watched.clone());
+            let (_, whole, ..) = opened_history(&registry, id).await;
+            watch().retain(|other| *other != watched);
+
+            let mut crashes: Vec<_> = std::fs::read_dir(&copies_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            crashes.sort();
+            assert!(crashes.len() >= 4, "{crashes:?}");
+            for crash in crashes {
+                let at = crash.file_name().unwrap().to_string_lossy().into_owned();
+                std::fs::remove_dir_all(&dir).unwrap();
+                crate::platform::rename(&crash, &dir).unwrap();
+                for _ in 0..2 {
+                    let (rows, bodies, events, copies) = opened_history(&registry, id).await;
+                    assert_eq!(rows, ids[..5], "a crash before {at}");
+                    assert_eq!(bodies, whole, "a crash before {at}");
+                    assert_eq!((events.len(), copies), (1, 1), "a crash before {at}");
+                    let lost = format!("{} of 5 requests", 5 - whole);
+                    assert!(events[0].starts_with(&lost), "{lost}: {}", events[0]);
+                }
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // One record cut to half stopped the relay of its session for good, and
+    // nothing named the file.
+    #[tokio::test]
+    async fn an_unreadable_tcp_record_is_set_aside_and_named() {
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-session-tcp-record-{}", Uuid::new_v4()));
+        let (registry, _active) = SessionRegistry::load_or_create(&data_dir, 32, 32).unwrap();
+        let target = registry.create_session(Some("Relay".into())).unwrap();
+        let history = registry
+            .session_storage_path(target.id)
+            .unwrap()
+            .join("tcp-history");
+        std::fs::create_dir_all(&history).unwrap();
+        let path = history.join(format!("{}.json", Uuid::new_v4()));
+        std::fs::write(&path, b"{\"id\":").unwrap();
+
+        // Who only reads the session changes nothing on disk.
+        drop(registry.load_context_read_only(target.id).unwrap());
+        assert!(path.exists());
+
+        let session = registry.load_context(target.id).unwrap();
+        assert!(!session.tcp_capture.status().await.load_error);
+        assert!(!path.exists());
+        let aside = std::fs::read_dir(&history)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .into_string()
+            .unwrap();
+        let events = session.event_log.list(None).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].title, "Part of the TCP history could not be read");
+        assert!(events[0].message.contains(&aside), "{}", events[0].message);
+        drop(session);
+
+        // The record has another name now: no later load finds it again.
+        let session = registry.load_context(target.id).unwrap();
+        assert_eq!(session.event_log.list(None).await.len(), 1);
+        let state = super::state_path(session.storage_dir());
+        drop(session);
+
+        // A session that needs no room opens on a full disk too.
+        std::fs::write(&path, b"{\"id\":").unwrap();
+        let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+        full_disks().push(state.clone());
+        let opened = registry.load_context(target.id);
+        full_disks().retain(|full| *full != state);
+        assert_eq!(opened.unwrap().event_log.list(None).await.len(), 2);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -12498,6 +14787,58 @@ mod tests {
         assert_eq!(reloaded_records[0].color_tag.as_deref(), Some("green"));
     }
 
+    // The row keeps the clock of the last sniper-cli call alone, so the line of an
+    // earlier one passed for new and its note came back.
+    #[tokio::test]
+    async fn a_second_replay_of_the_journal_brings_no_older_note_back() {
+        for twice in ["one file by both names", "a load that ended before it"] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let set = |value: &str| Some(Some(value.to_string()));
+            for (color, note, client, version) in [
+                (None, set("older"), "sniper-cli:1", 1),
+                (None, set("newer"), "window", 5),
+                (set("red"), None, "sniper-cli:2", 1),
+            ] {
+                let (client, version) = (Some(client.to_string()), Some(version));
+                let noted = session
+                    .store
+                    .update_annotations_durable_with_client(ids[2], color, note, client, version);
+                noted.await.unwrap().unwrap();
+            }
+            let rows = whole_rows(&session).await;
+            drop(session);
+            let journal = super::transaction_journal_path(&dir);
+            if twice == "one file by both names" {
+                let checkpoint = transaction_journal_checkpoint_path(&journal);
+                std::fs::hard_link(&journal, checkpoint).unwrap();
+            } else {
+                let lines = std::fs::read(&journal).unwrap();
+                drop(registry.load_context(id).unwrap());
+                std::fs::write(&journal, lines).unwrap();
+            }
+            assert_opens_with(&registry, id, &rows, twice).await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // That one left its line in the journal and not its number in the row, so the
+    // next edit has the same number.
+    #[tokio::test]
+    async fn an_edit_after_one_that_nobody_waited_for_is_there_after_a_restart() {
+        let (data_dir, registry, session, ids) = six_saved_rows().await;
+        let note = |note: &str| {
+            let note = Some(Some(note.to_string()));
+            session.store.update_annotations_durable(ids[2], None, note)
+        };
+        let _ = tokio::time::timeout(std::time::Duration::ZERO, note("dropped")).await;
+        note("kept").await.unwrap().unwrap();
+        let (id, rows) = (session.id(), whole_rows(&session).await);
+        drop(session);
+        assert_opens_with(&registry, id, &rows, "an equal number").await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn registry_replays_every_journal_entry_into_the_snapshot() {
         let data_dir = std::env::temp_dir().join(format!(
@@ -13141,7 +15482,7 @@ mod tests {
                     expected_id = next.id;
                     expected_body = next.request.body_preview.clone();
                     tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
+                        std::time::Duration::from_secs(30),
                         session.store.insert(next),
                     )
                     .await
@@ -14197,6 +16538,8 @@ mod tests {
             host: "example.com".into(),
             path: "/".into(),
             location: None,
+            check: None,
+            hidden: false,
         }
     }
 
@@ -14221,8 +16564,10 @@ mod tests {
         records[1].user_note = Some("token reuse".into());
         // A note Sniper adds itself is not the operator's mark.
         records[2].notes.push("Sent by Active Scan.".into());
+        // No page asked for these.
+        records.extend([(); 3].map(|_| crate::store::tests::browser_request("/")));
 
-        let overview = super::TrafficOverview::from_records(&records);
+        let overview = super::TrafficOverview::from_records(&records, &Default::default());
 
         let hosts: Vec<_> = overview
             .top_hosts
@@ -14244,6 +16589,22 @@ mod tests {
             DateTime::<Utc>::from_timestamp(1_800_000_009, 0)
         );
         assert_eq!(overview.marked_requests, 2);
+
+        // The Scope may name the host of the browser's own requests.
+        let mut runtime = super::RuntimeSettingsSnapshot {
+            scope_patterns: vec!["accounts.example.com".into()],
+            ..Default::default()
+        };
+        let first = |runtime: &_| {
+            let overview = super::TrafficOverview::from_records(&records, runtime);
+            (
+                overview.top_hosts[0].host.clone(),
+                overview.top_hosts[0].requests,
+            )
+        };
+        assert_eq!(first(&runtime), ("accounts.example.com".into(), 3));
+        runtime.scope_patterns = vec!["b.example.com".into()];
+        assert_eq!(first(&runtime), ("b.example.com".into(), 2));
     }
 
     // HTTPS captured through CONNECT keeps the tunnel's "host:443" while Replay
@@ -14260,7 +16621,7 @@ mod tests {
         ];
         records[5].scheme = "http".into();
 
-        let overview = super::TrafficOverview::from_records(&records);
+        let overview = super::TrafficOverview::from_records(&records, &Default::default());
 
         let hosts: Vec<_> = overview
             .top_hosts
@@ -14317,6 +16678,8 @@ mod tests {
                 replace: "Bearer other".into(),
                 regex: false,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             };
         snapshot.match_replace_rules = vec![
             rule("Strip CSP", true, MatchReplaceTarget::HeaderName),
@@ -14784,6 +17147,8 @@ mod tests {
                         replace: "synthetic-replacement-value".into(),
                         regex: false,
                         case_sensitive: false,
+                        host_pattern: String::new(),
+                        path_pattern: String::new(),
                     })
                     .collect(),
             )

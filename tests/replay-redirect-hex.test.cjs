@@ -18,7 +18,7 @@ function setup() {
     },
   });
   for (const name of [
-    'followRedirect', 'isReplayTabStillCurrent', 'setReplaySending', 'cancelReplaySend',
+    'followRedirect', 'replayTabOfSend', 'isReplayTabStillCurrent', 'setReplaySending', 'cancelReplaySend',
     'replayEffectiveHttpVersion', 'buildUrlFromTarget', 'joinAuthority', 'isDefaultPortForScheme',
     'redirectTargetsSameOrigin', 'isRedirectCredentialHeader', 'isRedirectRequestBodyHeader',
     'httpRequestAuthoritiesEquivalent', 'normalizeHttpRequestAuthority',
@@ -51,6 +51,16 @@ for (const nextMode of ['raw', 'pretty']) {
     assert.match(f.cv().getContent(), /^GET \/next /);
   });
 }
+
+test('Follow counts the lines of the new request and names its tab again', async () => {
+  const f = setup(); const drawn = [];
+  f.state.replayMessageViews.request = 'pretty'; f.context.renderReplayViewContent('request');
+  f.context.updateReplaySearchPane = (target, text) => drawn.push(`${target}: ${text.split(' ')[1]}`);
+  f.context.renderReplayTabs = () => drawn.push(`tabs: ${f.a.requestText.split(' ')[1]}`);
+  await f.finish(f.start());
+  assert.ok(drawn.includes('request: /next'), drawn.join());
+  assert.ok(drawn.includes('tabs: /next'), drawn.join());
+});
 
 test('a newer editable draft remains current when the Hex redirect completes', async () => {
   const f = setup(); const pending = f.start();

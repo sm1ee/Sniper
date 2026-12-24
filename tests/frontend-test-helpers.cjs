@@ -15,15 +15,65 @@ function loadFunctions(names, globals = {}) {
     context.uiSettingsBaseline = null;
     names = [...new Set([...names, "isUiSettingsLoadSnapshot", "mergeWindowPreferences"])];
   }
+  // A body line is coloured by what the whole of it reads as, a long one in parts.
+  if (names.includes("buildHttpDecorations")) {
+    context.LONG_BODY_LINE ??= 10000;
+    names = [...new Set([...names, "httpMessageHead", "longBodyLineTokens"])];
+  }
+  if (names.includes("highlightBodyLine") || names.includes("longBodyLineTokens")) {
+    names = [...new Set([...names, "bodyLineMode", "highlightBodyPart"])];
+  }
+  if (["highlightJsonLine", "highlightMarkupLine", "highlightJavaScriptLine", "longBodyLineTokens"].some(name => names.includes(name))) {
+    names = [...new Set([...names, "bodyTokenPattern"])];
+  }
+  // What draws the HTTP table leaves out the columns a person hid, and the
+  // settings keep which those are. A fixture that says nothing of it hides none.
+  const columnCallers = ["renderHistory", "renderHistoryVirtual", "renderHistoryHeader", "fittedHistoryColumnWidths",
+    "bindColumnDragAndDrop", "snapshotUiSettings", "applyUiSettingsSnapshot"];
+  if (names.some(name => columnCallers.includes(name))) {
+    names = [...new Set([...names, ...["shownHistoryColumns", "redrawHistoryColumns"].filter(name => !(name in globals))])];
+    if (!names.includes("sanitizeHistoryHiddenColumns")) context.sanitizeHistoryHiddenColumns ??= (value) => value || [];
+    if (globals.state) globals.state.historyHiddenColumns ??= [];
+  }
+  // The settings say how Replay's two panes lie.
+  if (names.includes("applyUiSettingsSnapshot")) {
+    names = [...new Set([...names, ...["clamp", "sanitizeReplayRequestPercent", "applyReplayArrangement", "centreWithin"].filter(name => !(name in globals))])];
+  }
+  // A finding's pane opens with a selection, and its row stays in sight.
+  if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "findingsArrowNav"].includes(name))) {
+    names = [...new Set([...names, ...["openFindingDetailPane", "keepFindingInView"].filter(name => !(name in globals))])];
+  }
+  // Settings asks whether sniper-cli is on PATH each time it opens.
+  if (names.includes("openDisplaySettingsModal") && !names.includes("loadCliPathStatus")) context.loadCliPathStatus ??= () => {};
+  // Whatever shows or leaves a finding draws the line that says what came of
+  // sending it again. A fixture without that line has none.
+  if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "clearFindingDetail"].includes(name))) {
+    names = [...new Set([...names, ...["showFindingCheck"].filter(name => !(name in globals))])];
+  }
+  if (names.includes("loadFindings")) context.refreshFindingCheck ??= async () => {};
+  if (names.includes("replayChangesHost")) names = [...new Set([...names, "compareResponses"])];
   if (names.includes("renderSequencePanel")) {
     names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
   }
+  const attackCallers = ["renderFuzzer", "renderFuzzerSetup", "renderFuzzerResultsWorkflow", "followRestoredFuzzerAttack"];
+  if (names.some(name => attackCallers.includes(name))) names = [...new Set([...names, "fuzzerFailedText", "fuzzerFailedCount"])];
   if (names.includes("visibleFuzzerResults")) names = [...new Set([...names, "fuzzerResultStatus"])];
   if (names.includes("readFuzzerWorkspace") || names.includes("resetSessionScopedUiState")) names = [...new Set([...names, "fuzzerDraftOptions"])];
   if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
-    names = [...new Set([...names, "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin"])];
+    names = [...new Set([...names, "sequenceShownText", "sequenceStoredText", "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
+      "followSequenceStepEdit", "urlTargetOfEdit", "requestUrlTarget"])];
   }
-  if (names.includes("renderToolPanels") && !("openFirstSequence" in globals)) context.openFirstSequence = () => {};
+  if (names.includes("updateFuzzerRequestText")) {
+    names = [...new Set([...names, "followFuzzerRequestEdit", "bindFuzzerTarget", "fuzzerRequestAuthorityFromText",
+      "urlTargetOfEdit", "requestUrlTarget", "splitRawHttpMessage"])];
+  }
+  if (["activeFuzzerTargetForRequest", "readFuzzerWorkspace", "snapshotFuzzerWorkspace", "setFuzzerTransport", "updateFuzzerRequestText", "runFuzzerAttack"].some(name => names.includes(name))) {
+    names = [...new Set([...names, ...["fuzzerAuthoritiesMatch", "bindFuzzerTarget", "fuzzerRequestAuthorityFromText",
+      "fuzzerAuthorityFromSavedValue", "normalizeFuzzerTargetAuthority", "defaultHttpPortForScheme", "targetStatesEquivalent", "joinAuthority", "httpRequestAuthoritiesEquivalent",
+      "normalizeHttpRequestAuthority", "authorityToTargetState", "normalizeFuzzerTargetOverride"].filter(name => !(name in globals))])];
+  }
+  if (names.includes("renderToolPanels") && !("openFirstSequence" in globals)) context.openFirstSequence = context.openLastSequenceRun = () => {};
+  if (names.includes("applyWorkspaceState") && !names.includes("takeBackReplaySends")) context.takeBackReplaySends ??= () => {};
   const hexCallers = ["replayRequestHexText", "renderReplay", "renderReplayResponseOnly", "renderReplayViewContent", "updateReplaySearchPane"];
   if (names.some(name => hexCallers.includes(name))) {
     names = [...new Set([...names, "replayHexTextSource", "replayHexPageText", "syncReplayHexPager"])];
@@ -32,9 +82,17 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => replaySizeCallers.includes(name))) {
     names = [...new Set([...names, "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit"])];
   }
+  if (names.includes("saveWorkspaceState")) {
+    context.workspaceAnswerSizes ??= new WeakMap();
+    names = [...new Set([...names, "savedReplayAnswers", "workspaceAnswerBytes", "utf8ByteLength"])];
+  }
+  if (names.includes("syncReplayRequestTextFromEditor")) {
+    names = [...new Set([...names, "followReplayRequestUrl", "urlTargetOfEdit", "requestUrlTarget"])];
+  }
   // The parse and the Replay editor write a body's length into the request text.
   if (names.some(name => ["parseEditableRawRequest", "replayRequestEditCandidate"].includes(name))) {
-    names = [...new Set([...names, "rawRequestWithContentLength"])];
+    names = [...new Set([...names, "rawRequestWithContentLength", "namesARequestHost", "beginsWithAChunk"])];
+    context.URL ??= URL;
   }
   // The Replay editor shows a binary body as bytes and keeps the draft in Base64.
   const binaryBodyCallers = ["replayRequestEditorText", "replayEditorShowsDraft", "syncReplayRequestTextFromEditor",
@@ -43,14 +101,26 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "replayTabBodyIsBinary", "replayDraftFromEditor", "replayDraftShown",
       "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "binaryBodyText", "binaryBodyBase64"])];
   }
+  // The same for a Sequence draft.
+  if (names.some(name => ["selectSequence", "createNewSequence", "openFirstSequence", "refreshSequences", "runCurrentSequence"].includes(name))) {
+    names = [...new Set([...names, ...["openSequenceDraft", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
+  }
+  // A Scope draft keeps which lists it began from, and its save names them.
+  if (names.some(name => ["saveTargetScope", "renderTarget"].includes(name))) {
+    names = [...new Set([...names, ...["scopeLists", "scopePatternLines", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
+  }
+  // What sends a tab of Replay looks at the fields of its target first.
+  if (names.some(name => ["sendReplay", "sendReplayTabsAtOnce"].includes(name)) && !("replayTargetFieldsAreValid" in globals)) {
+    names = [...new Set([...names, "replayTargetFieldsAreValid"])];
+  }
   // A refused save of the Replace rules reads them again.
   if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
     names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
   }
   // A page in another charset is read as text by whatever shows a body.
-  if (names.some(name => ["renderBody", "prettyFormat", "responseRenderModel", "copyResponseContentForRecord",
+  if (names.some(name => ["renderBody", "prettyFormat", "responseRenderModel", "copyMessageContentForRecord",
     "buildPacketMessagePresentation", "packetActionReason", "runPacketMenuAction"].includes(name))) {
-    names = [...new Set([...names, "readableMessage", "base64ToBytes"])];
+    names = [...new Set([...names, "readableMessage"])];
     context.TextDecoder ??= TextDecoder;
     context.Uint8Array ??= Uint8Array;
     context.atob ??= atob;
@@ -67,10 +137,16 @@ function loadFunctions(names, globals = {}) {
       .filter(name => !(name in globals))])];
   }
   // A copied command says what its library changes in the URL.
-  if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell"].includes(name))) {
-    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString"].filter(name => !(name in globals))])];
+  if (names.includes("fuzzerTransportState")) names = [...new Set([...names, "requestUrlTarget"])];
+  if (names.includes("requestFormatExportBlockedReason")) context.state ??= {};
+  if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell", "requestFormatExportBlockedReason"].includes(name))) {
+    names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk"].filter(name => !(name in globals))])];
   }
+  // The preview goes where the engine does with a Host that names no server.
+  if (names.includes("fuzzerSetupPreflight") && !names.includes("namesARequestHost")) names = [...names, "namesARequestHost"];
   if (names.includes("init")) context.takeOverAutoContentLength ??= () => {};
+  // What reads HTTP history reads the hosts that were not read too.
+  for (const name of ["loadUnreadHosts", "scheduleUnreadHosts", "renderUnreadHosts", "renderHistoryFirst"]) context[name] ??= () => {};
   if (names.includes("connectEvents")) names = [...new Set([...names, "followMatchReplaceChange"])];
   if (names.includes("parseCurlCommand")) {
     names = [...new Set([...names, "parseCurlFormField", "pathWithoutDotSegments", "rawPathFromUrlString"])];
@@ -84,21 +160,31 @@ function loadFunctions(names, globals = {}) {
       "fuzzerMarkerDraft", "fuzzerBaseRequestFor"])];
   }
   // What draws rows again lets them slide. The rows of a fixture do not move.
-  const moving = ["renderSessionSidebar", "renderInterceptRules", "renderSequencePanel", "renderReplayTabs", "animateReplayTabStrip", "showToast"];
+  if (names.some(name => ["showToast", "showActionToast"].includes(name))) names = [...new Set([...names, "expireToast"])];
+  const moving = ["renderSessionSidebar", "renderInterceptRules", "renderSequencePanel", "renderReplayTabs", "animateReplayTabStrip", "expireToast"];
   if (names.some(name => moving.includes(name))) {
     names = [...new Set([...names, ...["trackMoves", "slideIn", "prefersReducedMotion"].filter(name => !(name in globals))])];
   }
   if (names.includes("renderTarget")) {
     names = [...new Set([...names, ...("slideHeight" in globals ? [] : ["slideHeight"])])];
   }
+  // A fixture's tabs are named by what it says a label is: they go nowhere.
+  if (names.includes("renderReplayTabs")) {
+    context.replayTabHosts ??= () => {};
+    context.replayTabStripLabel ??= (tab) => context.replayTabLabel(tab);
+  }
+  // tests/replay-send-button.test.cjs has what Send and the arrows show.
+  for (const name of ["syncReplaySendButton", "syncReplayHistoryButtons"]) context[name] ??= () => {};
+  context.replayWaitText ??= () => "";
   // A confirmation is taken away once it has gone out of view: at once here.
   if (names.includes("showConfirmDialog")) {
+    names = [...new Set([...names, "openOneUseDialog"])];
     context.MOTION ??= { duration: 0 };
     context.setTimeout ??= (callback) => { callback(); };
   }
   // The Session table names a session as the sidebar does, and a severity as
   // the Findings table does.
-  if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionIdentity", "severityLabel"])];
+  if (names.includes("renderDashboard")) names = [...new Set([...names, "sessionCapturePaused", "severityLabel"])];
   // Whatever says where a session's traffic comes from asks these. A fixture
   // that supplies one of its own keeps it.
   const feedCallers = ["renderDashboard", "sessionSidebarRow", "syncHttpCapturePill", "emptySessionMessage",
@@ -110,10 +196,49 @@ function loadFunctions(names, globals = {}) {
       "sessionFeedMenuItems", "sessionMakerMark", "sessionGroupMenuItems"];
     names = [...new Set([...names, ...feed.filter(name => !(name in globals))])];
   }
+  // Both know the session on screen, and so whether its capture is saved.
+  if (names.some(name => ["applySessionActivity", "updateProxyStatusIndicator"].includes(name)) && !("renderUnsavedCapture" in globals)) {
+    names = [...new Set([...names, "renderUnsavedCapture"])];
+  }
   // A row says under its name what the list's menu chose from what it offers.
-  if (names.includes("sessionSidebarRow")) names = [...new Set([...names, "sessionRowDetail", "sessionDay", "sessionIdentity"])];
+  if (names.includes("sessionSidebarRow")) names = [...new Set([...names, "sessionRowDetail", "sessionDay", "sessionIdentity", "sessionCapturePaused"])];
   if (names.some(name => ["showSessionViewMenu", "toggleSessionRowDetail"].includes(name))) {
     names = [...new Set([...names, "sessionRowDetailChoices"])];
+  }
+  // The draft's text holds a list for each position, and the editor shows one.
+  if (names.some(name => ["applyFuzzerPayloadList", "updateFuzzerPayloadsText", "initFuzzerSetupControls"].includes(name))) {
+    names = [...new Set([...names, ...["fuzzerPayloadsThatFit", "updateFuzzerPayloadsText", "fuzzerPayloadCount"].filter(name => !(name in globals))])];
+    context.TextEncoder ??= TextEncoder;
+    context.SniperFuzzerWorkflow ??= require("../web/fuzzer-workflow.js");
+  }
+  const listCallers = ["renderFuzzerPayloadsEditor", "renderFuzzerSetup", "fuzzerSetupPreflight", "applyFuzzerPayloadList", "askFuzzerPayloadMode", "runFuzzerAttack"];
+  if (names.some(name => listCallers.includes(name))) {
+    names = [...new Set([...names, ...["shownFuzzerPayloadList", "fuzzerPayloadListText", "fuzzerPayloadsTextWith", "fuzzerPayloadsOf",
+      "splitFuzzerPayloadLines", "renderFuzzerPayloadLists", "renderFuzzerPayloadsEditor"].filter(name => !(name in globals))])];
+  }
+  if (names.some(name => [...listCallers, "readFuzzerSavedRun"].includes(name))) context.SniperFuzzerWorkflow ??= require("../web/fuzzer-workflow.js");
+  // Parts of the Fuzzer and of Sequence that other parts of them call.
+  for (const [callers, called] of [
+    [["visibleFuzzerResults", "renderFuzzerResultsVirtual"], ["fuzzerResultOdd", "fuzzerResultMetric"]],
+    [["renderEmptyFuzzerResults", "renderFuzzerResultsVirtual"], ["syncFuzzerColumns", "fuzzerShortNote", "readFuzzerShownValues"]],
+    [["hideFuzzerDetailPanel", "selectFuzzerResultIndex", "showFuzzerResultDetail"], ["showFuzzerDetailPanel"]],
+    [["renderFuzzerResultsWorkflow"], ["fuzzerCompareLabel"]],
+    [["initFuzzerSetupControls"], ["askFuzzerPayloadMode", "offerFuzzerPayloads"]],
+    [["renderFuzzerSetup"], ["displayHost", "defaultSummaryPortForScheme", "extractHostPort"]],
+    [["fuzzerSetupPreflight", "syncFuzzerColumns"], ["jsonArray"]],
+    [["syncFuzzerColumns", "visibleFuzzerResults"], ["fuzzerShownValues", "fuzzerShownValue", "fuzzerResultsWorkflowState", "currentSessionId"]],
+    [["markSequenceDraftDirty", "renderSequencePanel"], ["syncSequenceSaveButton"]],
+    [["openFirstSequence", "selectSequence", "deleteSequence"], ["openLastSequenceRun"]],
+  ]) {
+    if (names.some(name => callers.includes(name))) {
+      names = [...new Set([...names, ...called.filter(name => !(name in globals))])];
+    }
+  }
+  // Whatever asks HTTP history's filter asks since when it shows rows.
+  if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "renderHistory", "historyEmptyMessage",
+    "hydrateFilterForm", "applyFilterSettings"].includes(name))) {
+    names = [...new Set([...names, ...["historySince", "historySinceTime"].filter(name => !(name in globals))])];
+    if (!("currentSessionId" in globals)) context.currentSessionId ??= () => "fixture-session";
   }
   // Whatever draws or moves a folder asks where Default is among the groups.
   if (names.some(name => ["renderSessionSidebar", "dropSidebarGroup", "renameSessionGroup"].includes(name))) {
@@ -135,6 +260,23 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => rawBodyCallers.includes(name))) {
     names = [...new Set([...names, "binaryBodyText", "binaryBodyBase64"])];
   }
+  // A Fuzzer draft's base made anew keeps the way its body is read.
+  if (names.some(name => ["bindFuzzerTarget", "setFuzzerTransport", "runFuzzerAttack", "renderFuzzer"].includes(name))) {
+    names = [...new Set([...names, ...["keepFuzzerBase", "fuzzerDraftForEdit", "fuzzerBodyIsBinary"].filter(name => !(name in globals))])];
+  }
+  // Whatever shows or takes a body asks which charset it is a text in.
+  if (names.some(name => ["readableMessage", "binaryBodyText", "binaryBodyBase64", "rawRequestWithBinaryBody", "sequenceShownText",
+    "fuzzerShownText", "fuzzerStoredText", "keepFuzzerBase", "forwardSelectedIntercept", "forwardSelectedResponseIntercept"].includes(name))) {
+    names = [...new Set([...names, "binaryBodyText", "binaryBodyBase64", ...["charsetTable", "bodyCharset", "charsetOfBody", "charsetSequenceAt",
+      "charsetText", "charsetBytes", "messageForEdit", "isTextType", "declaredCharset", "base64ToBytes", "splitRawHttpMessage", "headerValue",
+      "normalizedHeaders", "headerNameEquals"].filter(name => !(name in globals))])];
+    context.charsetTables = new Map();
+    context.openedCharsets = new WeakMap();
+    context.TextDecoder ??= TextDecoder;
+    context.TextEncoder ??= TextEncoder;
+    context.atob ??= atob;
+    context.btoa ??= btoa;
+  }
   // Rows that come in above the list, and a reload of it, keep the place in it.
   if (names.includes("mergeHistoryItems")) {
     names = [...new Set([...names, ...["holdHistoryScroll", "compareHistorySequence", "canUseSequenceCursorForHistoryPaging"]
@@ -150,12 +292,31 @@ function loadFunctions(names, globals = {}) {
   }
   // The count on the Findings tab also tells how much of it the list holds.
   if (names.includes("updateFindingsBadge")) names = [...new Set([...names, "updateFindingsLimitNote"])];
+  // Findings name their category one way, and count what is Critical or High.
+  if (names.some(name => ["renderFindingsVirtual", "renderFindings", "getFilteredFindings", "ensureFindingsCategoryOption", "showFindingDetail"].includes(name))) {
+    names = [...new Set([...names, ...["findingCategoryName"].filter(name => !(name in globals))])];
+    context.FINDING_CATEGORY_NAMES ??= new Map(Object.entries({ ...context.BUILTIN_RULE_LABELS, agent: "Agent" }));
+  }
+  if (names.some(name => ["loadFindings", "handleFindingEvent"].includes(name))) names = [...new Set([...names, "isSevereFinding"])];
+  if (names.some(name => ["updateFindingsBadge", "commitFindingsBadgeCount", "resetFindingsUiState"].includes(name))) context.findingsBadgeSevere ??= false;
+  if (names.includes("syncQuickToggle") && !names.includes("renderFindings")) {
+    context.findingsData ??= [];
+    context.renderFindings ??= () => {};
+  }
+  // The Findings list puts the same finding on one row.
+  if (names.includes("renderFindings") && !("groupFindings" in globals)) {
+    names = [...new Set([...names, "groupFindings", ...["displayHost", "extractHostPort", "defaultSummaryPortForScheme"].filter(name => !(name in globals))])];
+  }
   // The lists read on a timer write their rows through one function.
   const rowWriters = ["renderFindings", "renderFindingsVirtual", "renderOastCallbacks", "renderIntercepts", "renderResponseIntercepts"];
   if (names.some(name => rowWriters.includes(name)) && !("writeRows" in globals)) names = [...new Set([...names, "writeRows"])];
   // The Settings form is filled through one function, which knows what was typed.
   if (names.some(name => ["renderProxySettings", "renderOastSettingsControls"].includes(name))) {
     names = [...new Set([...names, "fillProxySetting"])];
+  }
+  // Both places that show the root certificate say until when it is valid.
+  if (names.some(name => ["renderProxySettings", "_applySettings"].includes(name))) {
+    names = [...new Set([...names, "certificateDay"])];
   }
   // The two Intercept queues say when each message was held.
   if (names.some(name => ["renderIntercepts", "renderResponseIntercepts"].includes(name)) && !("formatHeldTime" in globals)) {
@@ -172,9 +333,13 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => dragResizers.includes(name))) {
     names = [...new Set([...names, "startDragResize", "bindHorizontalWidthResizer"])];
   }
-  // Forward and the queue's menu read the request from the editor.
-  if (names.some(name => ["forwardSelectedIntercept", "runInterceptMenuAction"].includes(name))) {
-    names = [...new Set([...names, "interceptRequestDraft"])];
+  if (names.some(name => ["editInterceptRule", "saveInterceptRuleFromRow", "toggleInterceptRuleEnabled"].includes(name))) {
+    names = [...new Set([...names, "interceptRuleRowValues", "patchInterceptRule"])];
+  }
+  // The edits of held messages go with the session they were typed in.
+  if (names.includes("resetSessionScopedUiState")) context.clearInterceptDrafts ??= () => {};
+  if (names.includes("runInterceptMenuAction")) {
+    names = [...new Set([...names, ...["interceptDraftForReplay", "openHeldRequestInReplay"].filter(name => !(name in globals))])];
   }
   // Request and response intercept queues share one queue loader/action helper.
   const interceptQueueCallers = [
@@ -183,7 +348,42 @@ function loadFunctions(names, globals = {}) {
     "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
   ];
   if (names.some(name => interceptQueueCallers.includes(name))) {
-    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction"])];
+    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "interceptForwardPayload"])];
+  }
+  // The list asks what a search of the bodies found.
+  if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {
+    names = [...new Set([...names, "historyBodySearch"])];
+  }
+  // The panes' menus ask the editor for its selection; these fixtures have none.
+  context.offerMenuEdits ??= () => {};
+  context.paneMenuPlace ??= () => null;
+  context.hidePortNotes ??= () => {};
+  context.HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
+  context.HISTORY_BODY_HITS_MAX = 5000;
+  // Forward and the queue's menu read a held message from its editor, and
+  // whatever changes the selection keeps an edit that is there.
+  if (names.includes("toggleIntercept")) {
+    if (!names.includes("loadIntercepts")) context.forwardInterceptEdits ??= async () => {};
+    else names = [...new Set([...names, "forwardInterceptEdits"])];
+  }
+  const interceptDraftCallers = [...interceptQueueCallers, "runInterceptMenuAction", "selectInterceptQueueItem",
+    "takeInterceptDraftRecovery", "handleInterceptDraftReadFailure", "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection"];
+  if (names.some(name => interceptDraftCallers.includes(name))) {
+    names = [...new Set([...names, ...["interceptQueueSpec", "interceptDraft", "keepInterceptDraft", "offerLostInterceptDrafts",
+      "heldMessageName", "interceptDraftForReplay", "replayRequestSizeError"].filter(name => !(name in globals))])];
+    if (globals.state) {
+      globals.state.interceptDrafts ??= new Map();
+      globals.state.interceptEditSending ??= new Set();
+    }
+  }
+  // A row's cells: when it was, and what Sniper itself noted on it.
+  // The Map gives a method the colour that HTTP gives it.
+  if (names.includes("initializeTargetWorkspace") && !("methodTone" in globals)) names = [...new Set([...names, "methodTone"])];
+  // An empty list asks whether the filter hides what is searched for.
+  if (names.some(name => ["renderHistory", "historyEmptyMessage"].includes(name)) && !names.includes("hiddenExtensionOfSearch")) context.hiddenExtensionOfSearch ??= () => "";
+  if (names.some(name => ["getHistoryTimeLabel", "renderWebsocketSessionTable", "renderFindingsVirtual", "renderOastCallbacks"].includes(name))) names = [...new Set([...names, "formatRowTime", "formatHeldTime"])];
+  if (names.includes("renderHistoryCell")) {
+    vm.runInContext(`${appSource.match(/^const HISTORY_OWN_NOTES = \[[^]*?^\];/m)[0]}\nglobalThis.HISTORY_OWN_NOTES = HISTORY_OWN_NOTES;`, context);
   }
   for (const name of names) {
     assert.match(name, /^[A-Za-z_$][\w$]*$/);

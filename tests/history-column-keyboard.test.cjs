@@ -54,7 +54,7 @@ function fixture() {
   } });
   const table = { style: { setProperty(key, value) { styles[key] = value; } }, querySelector: () => headers,
     querySelectorAll: selector => selector === ".column-resize-handle" ? handles : selector === ".sort-header" ? buttons : [] };
-  const c = loadFunctions(["renderHistoryHeader", "bindHistoryColumnResizers", "applyHistoryColumnWidths", "saveHistoryColumnWidths",
+  const c = loadFunctions(["renderHistoryHeader", "bindHistoryColumnResizers", "applyHistoryColumnWidths", "fittedHistoryColumnWidths", "saveHistoryColumnWidths",
     "bindColumnDragAndDrop", "clamp"], {
     state, document, window, els: { historyTable: table }, historyColumnHandles: [], columnDragState: null,
     scheduleUiSettingsSave() { saves.push({ ...state.historyColumnWidths }); },

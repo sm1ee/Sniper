@@ -49,7 +49,7 @@ function fixture({ missingGlobals = false, partialFailure = false } = {}) {
   }
   const els = Object.fromEntries([
     "dashboardShell", "proxyShell", "replayShell", "toolsShell", "fuzzerShell",
-    "sequenceShell", "targetShell", "loggerShell", "toolsActiveToolTitle",
+    "sequenceShell", "targetShell", "loggerShell", "toolsOutputNote",
   ].map(name => [name, element()]));
   els.toolsLoadError = element(["hidden"]);
   els.toolsLoadError.textContent = noticeMarkup?.[2] || "";
@@ -216,7 +216,6 @@ test("successful inert initialization and later visits keep the error hidden wit
   assert.equal(f.state.toolsReady, true);
   assert.equal(f.bindings.length, 2);
   assert.equal(f.updates(), 1);
-  assert.equal(f.els.toolsActiveToolTitle.textContent, "Encode output");
   f.render(); f.render("dashboard"); f.render("tools"); await nextTurn();
   assert.equal(f.els.toolsLoadError.classList.contains("hidden"), true);
   assert.equal(f.els.toolsLoadError.classWrites, 0);

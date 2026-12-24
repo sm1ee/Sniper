@@ -282,8 +282,8 @@ function menu(run) {
   const handlers = {};
   const input = { value: "", handlers: {}, addEventListener(type, handler) { this.handlers[type] = handler; }, focus() {}, select() {} };
   const calls = [];
-  return { calls, input, open: (state) => {
-    const context = loadFunctions(["showReplayTabMenu", "showReplayTabGroupMenu", "openReplayStripMenu", "askReplayGroupName", "replayGroupTabs",
+  return { calls, input, open: (state, closed = 0) => {
+    const context = loadFunctions(["showReplayTabMenu", "reopenReplayTabItem", "showReplayTabGroupMenu", "openReplayStripMenu", "askReplayGroupName", "replayGroupTabs",
       "normalizeReplayTabCustomLabel", "escapeHtml"], {
       state: { replaySelectedTabIds: [], ...state },
       closeSessionContextMenu: () => calls.push(["closed"]),
@@ -291,8 +291,15 @@ function menu(run) {
         getBoundingClientRect: () => ({ width: 180, height: 90 }), querySelector: () => input }; return element; }, body: { appendChild() {} } },
       window: { innerWidth: 1000, innerHeight: 800 },
       moveReplayTabsToGroup: (...args) => calls.push(["move", ...args]),
+      sendReplayTabsAtOnce: (tabs, summary) => calls.push(["at once", tabs.map((tab) => tab.id), summary]),
       renameReplayTabGroup: (...args) => calls.push(["rename", ...args]),
       closeReplayTabGroup: (...args) => calls.push(["close", ...args]),
+      beginReplayTabRename: (id) => calls.push(["rename tab", id]),
+      openReplayTab: (id) => { context.state.activeReplayTabId = id; calls.push(["open", id]); },
+      duplicateActiveReplayTab: () => calls.push(["duplicate", context.state.activeReplayTabId]),
+      closeReplayTabs: (tabs, ...args) => calls.push(["close tabs", tabs.map((tab) => tab.id), ...args]),
+      lastClosedReplayTabs: () => (closed ? { tabs: Array(closed).fill({}) } : undefined),
+      reopenClosedReplayTabs: () => calls.push(["reopen"]),
     });
     vm.runInContext("var sessionContextMenuEl = null;", context);
     run(context, { clientX: 990, clientY: 20 });
@@ -311,18 +318,55 @@ test("a tab's menu moves it, or all the selected, to a group, a new one or none"
   const tabs = [{ id: "a" }, { id: "b", group: "login" }, { id: "c", group: "admin" }];
   let m = menu((context, event) => context.showReplayTabMenu(event, "b"));
   let opened = m.open({ replayTabs: tabs });
-  assert.deepEqual(opened.items, ["Move to admin", "New group…", "Remove from group"]);
+  assert.deepEqual(opened.items, ["Rename", "Duplicate", "Move to admin", "New group…", "Remove from group", "Close", "Close others"]);
   assert.equal(opened.element.style.left, "816px", "kept inside the window");
   opened.pick("Move to admin");
   opened.pick("Remove from group");
   assert.deepEqual(plain(m.calls.filter(([name]) => name === "move")), [["move", ["b"], "admin"], ["move", ["b"], ""]]);
   m = menu((context, event) => context.showReplayTabMenu(event, "a"));
   opened = m.open({ replayTabs: tabs, replaySelectedTabIds: ["b", "a"] });
-  assert.deepEqual(opened.items, ["Move to admin", "Move to login", "New group…", "Remove from group"]);
+  assert.deepEqual(opened.items, ["Move to admin", "Move to login", "New group…", "Remove from group", "Close 2 tabs", "Close others"]);
   assert.equal(opened.pick("New group…"), true, "the menu stays for the name");
   m.input.value = "  sign   up ";
   m.input.handlers.keydown({ key: "Enter", stopPropagation() {} });
   assert.deepEqual(plain(m.calls.find(([name]) => name === "move")), ["move", ["b", "a"], "sign up"]);
+});
+
+test("a tab's menu renames, copies and closes it, and closes the others but the pinned ones", () => {
+  const m = menu((context, event) => context.showReplayTabMenu(event, "b"));
+  const opened = m.open({ activeReplayTabId: "a", replayTabs: [{ id: "a" }, { id: "p", pinned: true }, { id: "b" }, { id: "c" }] });
+  for (const item of ["Rename", "Duplicate", "Close", "Close others"]) opened.pick(item);
+  assert.deepEqual(plain(m.calls.filter(([name]) => name !== "closed")), [["rename tab", "b"], ["open", "b"], ["duplicate", "b"],
+    ["close tabs", ["b"]], ["close tabs", ["a", "c"], "Close others"]]);
+  const alone = m.open({ replayTabs: [{ id: "p", pinned: true }, { id: "b" }] });
+  assert.equal(alone.items.includes("Close others"), false, "a pinned tab alone is no other to close");
+});
+
+test("closing several tabs asks once, and they come back together", async () => {
+  const asked = [], closed = [];
+  const context = loadFunctions(["closeReplayTabs"], {
+    state: { activeReplayTabId: "a" }, showConfirmDialog: (...args) => asked.push(args), handleWorkspaceActionError() {},
+    closeRepeaterTab: async (id, rename, close) => { closed.push([id, close]); },
+  });
+  await context.closeReplayTabs([{ id: "b" }], "Close");
+  assert.deepEqual(closed.map(([id]) => id), ["b"]);
+  assert.equal(asked.length, 0, "one tab closes as its × does");
+  closed.length = 0;
+  context.closeReplayTabs([{ id: "a" }, { id: "b" }, { id: "c" }], "Close others");
+  assert.equal(asked[0][0], "Close 3 tabs?");
+  assert.equal(closed.length, 0);
+  await asked[0][1]();
+  assert.deepEqual(closed.map(([id]) => id), ["b", "c", "a"], "the open one last, or each beside it would open in its turn");
+  assert.equal(new Set(closed.map(([, close]) => close)).size, 1);
+});
+
+test("a tab's menu brings back what was closed last", () => {
+  const m = menu((context, event) => context.showReplayTabMenu(event, "a"));
+  assert.deepEqual(m.open({ replayTabs: [{ id: "a" }] }, 1).items, ["Rename", "Duplicate", "New group…", "Close", "Reopen closed tab"]);
+  const opened = m.open({ replayTabs: [{ id: "a" }] }, 3);
+  assert.deepEqual(opened.items, ["Rename", "Duplicate", "New group…", "Close", "Reopen 3 closed tabs"]);
+  opened.pick("Reopen 3 closed tabs");
+  assert.deepEqual(m.calls.at(-1), ["reopen"]);
 });
 
 test("no name, a composing Enter and Escape make no group", () => {
@@ -338,7 +382,7 @@ test("no name, a composing Enter and Escape make no group", () => {
 
 test("a group's menu renames it, ends it or closes its tabs", () => {
   const m = menu((context, event) => context.showReplayTabGroupMenu(event, "login"));
-  const opened = m.open({ replayTabs: [{ id: "b", group: "login" }] });
+  const opened = m.open({ replayTabs: [{ id: "b", group: "login" }, { id: "w", group: "login", type: "websocket" }] });
   assert.deepEqual(opened.items, ["Rename group", "Ungroup", "Close group"]);
   opened.pick("Rename group");
   assert.match(opened.element.innerHTML, /value="login"/);
@@ -349,16 +393,25 @@ test("a group's menu renames it, ends it or closes its tabs", () => {
   assert.deepEqual(plain(m.calls.filter(([name]) => name !== "closed")), [["rename", "login", "sign up"], ["rename", "login", ""], ["close", "login"]]);
 });
 
+test("the tabs of a group go at once when there are two that can", () => {
+  const m = menu((context, event) => context.showReplayTabGroupMenu(event, "login"));
+  const tab = (id, more) => ({ id, group: "login", ...more });
+  const opened = m.open({ replayTabs: [tab("a"), tab("p", { pinned: true }), tab("w", { type: "websocket" }), tab("b")] });
+  assert.equal(opened.items[0], "Send at once…");
+  opened.pick("Send at once…");
+  assert.deepEqual(plain(m.calls.filter(([name]) => name !== "closed")), [["at once", ["a", "b"], "The 2 tabs of “login”, each once."]]);
+});
+
 test("closing a group asks first, and closes its tabs but not a pinned one", async () => {
   const closed = [];
   let asked = null;
-  const { closeReplayTabGroup } = loadFunctions(["closeReplayTabGroup", "replayGroupTabs"], {
+  const { closeReplayTabGroup } = loadFunctions(["closeReplayTabGroup", "closeReplayTabs", "replayGroupTabs"], {
     state: { replayTabs: [{ id: "a" }, { id: "g1", group: "login" }, { id: "p", group: "login", pinned: true }, { id: "g2", group: "login" }] },
     showConfirmDialog: (message, confirm, options) => { asked = { message, confirm, options }; },
     closeRepeaterTab: async (id) => closed.push(id), handleWorkspaceActionError() {},
   });
   closeReplayTabGroup("login");
-  assert.equal(asked.message, 'Close 2 tabs in "login"? Their Replay history is deleted.');
+  assert.equal(asked.message, 'Close 2 tabs in "login"?');
   assert.deepEqual(closed, []);
   await asked.confirm();
   assert.deepEqual(closed, ["g1", "g2"]);

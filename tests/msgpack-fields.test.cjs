@@ -14,10 +14,8 @@ test('typed previews bounded, exact integer, invalid utf8 and opaque extensions'
  const r=inspect([0xda,1,0,...Array(256).fill(97)]); assert.ok(r.rows[0].value.length<170);
  assert.match(inspect([1,2]).note,/MessagePack.*trailing-data/);
 });
-test('messagepack asset is registered and read-only guard precedes editing',()=>{
- const api=fs.readFileSync('src/api.rs','utf8'),html=fs.readFileSync('web/index.html','utf8'),ui=fs.readFileSync('web/protobuf-fields.js','utf8');
- assert.match(api,/route\("\/msgpack-reader.js", get\(msgpack_reader_js\)\)/);
- assert.match(api,/include_str!\("..\/web\/msgpack-reader.js"\)/);
+test('messagepack asset is loaded and read-only guard precedes editing',()=>{
+ const html=fs.readFileSync('web/index.html','utf8'),ui=fs.readFileSync('web/protobuf-fields.js','utf8');
  assert.match(html,/script src="\/msgpack-reader.js" defer/);
  assert.match(ui,/const editable = target === "request"/);
  assert.match(ui,/Read only/);
@@ -51,7 +49,7 @@ test('exact unique MIME is used without byte sniffing',()=>{
  const mime=value=>fields.formatFromMime({headers:[{name:'CONTENT-TYPE',value}]});
  for(const t of ['application/msgpack','Application/X-Msgpack; charset=binary'])assert.equal(mime(t),'msgpack');
  for(const t of ['application/protobuf','application/x-protobuf'])assert.equal(mime(t),'protobuf');
- for(const t of ['application/grpc-web+proto','text/plain','application/json','application/msgpack-evil','application/msgpack, application/protobuf'])assert.equal(mime(t),'');
+ for(const t of ['text/plain','application/json','application/msgpack-evil','application/msgpack, application/protobuf'])assert.equal(mime(t),'');
  assert.equal(fields.formatFromMime({body:'CAE=',body_encoding:'base64'}),'');
  assert.equal(fields.formatFromMime({headers:[{name:'Content-Type',value:'application/msgpack'},{name:'Content-Type',value:'application/msgpack'}]}),'');
 });

@@ -1,0 +1,439 @@
+//! What `sniper-cli` says of a sequence or an attack that failed, and of a
+//! saved step that uses a variable nothing sets: a caller that sees only the
+//! answer needs the step, the count and the reason.
+use std::{path::PathBuf, sync::Arc};
+
+use serde_json::{json, Value};
+use sniper::{config::AppConfig, state::AppState};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+struct Fixture {
+    dir: PathBuf,
+    api: String,
+    server: JoinHandle<()>,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!("sniper-run-answers-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                data_dir: dir.clone(),
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 100,
+                max_transaction_entries: 100,
+                body_preview_bytes: 4096,
+            })
+            .unwrap(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let router = sniper::api::router(state);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir, api, server }
+    }
+
+    async fn command(&self, args: &[&str]) -> (i32, Value) {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+            .env("SNIPER_DATA_DIR", &self.dir)
+            .args(["--output", "compact", "--api", &self.api])
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        let answer = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| panic!("{args:?}: {output:?}"));
+        (output.status.code().unwrap(), answer)
+    }
+
+    /// Saves a sequence of one GET per path to a port that refuses, and gives
+    /// its id and the answer.
+    async fn create(&self, steps: &[(&str, &str)]) -> (String, Value) {
+        let id = Uuid::new_v4().to_string();
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|(label, path)| {
+                json!({
+                    "id": Uuid::new_v4(), "label": label,
+                    "request": {
+                        "scheme": "http", "host": "127.0.0.1:1", "method": "GET", "path": path,
+                        "headers": [], "body": "", "body_encoding": "utf8", "preview_truncated": false,
+                    },
+                })
+            })
+            .collect();
+        let file = self.dir.join("sequence.json");
+        let sequence = json!({ "id": id, "name": "Example", "steps": steps });
+        std::fs::write(&file, sequence.to_string()).unwrap();
+        let (exit, answer) = self
+            .command(&[
+                "sequence",
+                "create",
+                "--file",
+                file.to_str().unwrap(),
+                "--yes",
+            ])
+            .await;
+        assert_eq!(exit, 0, "{answer}");
+        (id, answer)
+    }
+
+    /// Makes a template with one position, sent to `target`, and its payloads.
+    async fn prepare_attack(&self, target: axum::Router, payloads: &[&str]) {
+        let file = self.dir.join("template.txt");
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = upstream.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(upstream, target).await });
+        let template = format!("GET /$payload$ HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        std::fs::write(&file, template).unwrap();
+        let file = file.to_str().unwrap();
+        let set = ["fuzzer", "set-template", "--scheme", "http", "--yes"];
+        let (exit, answer) = self
+            .command(&[&set[..], &["--request-file", file]].concat())
+            .await;
+        assert_eq!(exit, 0, "{answer}");
+        let set = ["fuzzer", "set-payloads", "--yes"];
+        let payloads: Vec<_> = payloads.iter().flat_map(|it| ["--payload", it]).collect();
+        let (exit, answer) = self.command(&[&set[..], &payloads].concat()).await;
+        assert_eq!(exit, 0, "{answer}");
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        self.server.abort();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_run_says_which_step_of_how_many_failed_and_why() {
+    let fixture = Fixture::start().await;
+    let (id, _) = fixture
+        .create(&[("Sign in", "/sign-in"), ("Profile", "/profile")])
+        .await;
+    let (exit, failed) = fixture
+        .command(&["sequence", "run", "--id", &id, "--yes"])
+        .await;
+    assert_eq!(exit, 5, "{failed}");
+    let message = failed["error"]["message"].as_str().unwrap();
+    assert!(
+        message
+            .starts_with("sequence run failed: step 1 of 2 (\"Sign in\"): Upstream request failed"),
+        "{message}"
+    );
+    let record = &failed["error"]["details"]["record"];
+    assert_eq!(record["planned_steps"], 2);
+    assert_eq!(record["step_results"].as_array().unwrap().len(), 1);
+
+    let (_, runs) = fixture.command(&["sequence", "runs"]).await;
+    let run = &runs[0];
+    assert_eq!(run["status"], "failed");
+    assert_eq!(
+        (&run["step_count"], &run["planned_steps"]),
+        (&json!(1), &json!(2))
+    );
+    assert_eq!(
+        format!("sequence run failed: {}", run["error"].as_str().unwrap()),
+        message
+    );
+}
+
+// "11 of 11 requests sent" was said of an attack that could not send three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_attack_tells_what_was_sent_from_what_was_not() {
+    let fixture = Fixture::start().await;
+    fixture
+        .prepare_attack(axum::Router::new(), &["a", "b\rc"])
+        .await;
+
+    let run = ["fuzzer", "run", "--raw-payloads", "--yes"];
+    let (exit, failed) = fixture.command(&run).await;
+    assert_eq!(exit, 5, "{failed}");
+    assert_eq!(
+        failed["error"]["message"],
+        "fuzzer attack failed: 1 of 2 requests sent, 1 failed"
+    );
+    let id = failed["error"]["details"]["record"]["id"].as_str().unwrap();
+    let (_, status) = fixture.command(&["fuzzer", "status", "--id", id]).await;
+    let (_, list) = fixture.command(&["fuzzer", "list"]).await;
+    for attack in [&status, &list[0]] {
+        assert_eq!(attack["result_count"], 2, "{attack}");
+        assert_eq!(attack["failed_count"], 1, "{attack}");
+    }
+}
+
+// Marking a value in the body of a captured request made its right
+// Content-Length a wrong one, and the template before it stayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_template_keeps_its_content_length() {
+    let fixture = Fixture::start().await;
+    let file = fixture.dir.join("template.txt");
+    let set = async |length: usize, body: &str| {
+        let template = format!(
+            "POST /login HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {length}\r\n\r\n{body}"
+        );
+        std::fs::write(&file, &template).unwrap();
+        let file = file.to_str().unwrap();
+        let set = ["fuzzer", "set-template", "--request-file", file, "--yes"];
+        let (exit, answer) = fixture.command(&set).await;
+        (exit, answer, template)
+    };
+    for (length, body) in [
+        (24, "user=alice&password=wron"),
+        (24, "user=alice&password=§wron§"),
+        // Counted with its marks, as it had to be.
+        (28, "user=alice&password=§wron§"),
+        (20, "user=alice&password=$payload$"),
+        // A wrong one is sent as it is written, and a note on the row says so.
+        (23, "user=alice&password=wron"),
+    ] {
+        let (exit, answer, template) = set(length, body).await;
+        assert_eq!(exit, 0, "{answer}");
+        assert_eq!(answer["request_text"], json!(template));
+        assert_eq!(answer["base_request"]["body"], body);
+    }
+}
+
+// Only `status` said that an attack ran or was stopped. The others said that it
+// was completed, so a script went on with 1 of 3 results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_command_has_the_same_word_for_where_an_attack_is() {
+    let fixture = Fixture::start().await;
+    let waits = || async { std::future::pending::<&str>().await };
+    let target = axum::Router::new()
+        .route("/a", axum::routing::get(|| async { "found" }))
+        .route("/b", axum::routing::get(waits));
+    fixture.prepare_attack(target, &["a", "b", "c"]).await;
+
+    let run = ["fuzzer", "run", "--async", "--yes"];
+    let (exit, started) = fixture.command(&run).await;
+    assert_eq!(exit, 0, "{started}");
+    let started = &started["attack"];
+    assert_eq!(started["status"], "running", "{started}");
+    assert_eq!(started.get("completed_at"), None, "{started}");
+    let id = started["id"].as_str().unwrap();
+    let answers = || async {
+        let (_, list) = fixture.command(&["fuzzer", "list"]).await;
+        let (_, results) = fixture.command(&["fuzzer", "results", "--id", id]).await;
+        let odd = ["fuzzer", "results", "--id", id, "--sort", "odd"];
+        let (_, odd) = fixture.command(&odd).await;
+        let (_, status) = fixture.command(&["fuzzer", "status", "--id", id]).await;
+        [list[0].clone(), results, odd, status]
+    };
+    for answer in answers().await {
+        assert_eq!(answer["status"], "running", "{answer}");
+        assert_eq!(answer.get("completed_at"), None, "{answer}");
+    }
+
+    let stop = ["fuzzer", "stop", "--id", id, "--yes"];
+    let (exit, stopped) = fixture.command(&stop).await;
+    assert_eq!((exit, &stopped["status"]), (0, &json!("stopped")));
+    for answer in answers().await {
+        assert_eq!(answer["status"], "stopped", "{answer}");
+        assert!(answer["completed_at"].is_string(), "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_results_of_an_attack_begin_with_the_odd_one_when_asked() {
+    let fixture = Fixture::start().await;
+    let target = axum::Router::new().route("/c", axum::routing::get(|| async { "found" }));
+    fixture
+        .prepare_attack(target, &["a", "b", "c", "d", "e", "f"])
+        .await;
+    let (exit, run) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(exit, 0, "{run}");
+    let id = run["id"].as_str().unwrap();
+    let payloads = |answer: &Value| -> String {
+        let results = answer["results"].as_array().unwrap();
+        let payloads = results.iter().map(|it| it["payload"].as_str().unwrap());
+        payloads.collect()
+    };
+
+    let results = ["fuzzer", "results", "--id", id];
+    let (exit, plain) = fixture.command(&results).await;
+    assert_eq!(exit, 0, "{plain}");
+    assert_eq!(payloads(&plain), "abcdef");
+    assert_eq!(plain.get("odd"), None);
+    assert_eq!(plain["results"][0].get("odd"), None);
+
+    let sorted = [&results[..], &["--sort", "odd"]].concat();
+    let input = json!({ "id": id, "sort": "odd" }).to_string();
+    let called = ["call", "fuzzer.results", "--input", &input];
+    for command in [&sorted[..], &called] {
+        let (exit, answer) = fixture.command(command).await;
+        assert_eq!(exit, 0, "{answer}");
+        let odd = answer.get("data").unwrap_or(&answer);
+        // A busy machine makes the time of another far from the rest as well.
+        assert_eq!(payloads(odd)[..1], *"c", "{odd}");
+        let numbers = odd["results"].as_array().unwrap().iter();
+        let numbers: Vec<_> = numbers.map(|it| it["odd"].as_u64().unwrap()).collect();
+        assert!(numbers[0] > 2 * numbers[1], "{numbers:?}");
+        assert_eq!(numbers.len(), 6);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_warns_of_a_variable_that_no_earlier_step_sets() {
+    let fixture = Fixture::start().await;
+    let warning = "Step 2 (\"Profile\"): no earlier step sets {{token}}.";
+    // `{{7*7}}` is no name: it can be what is tested.
+    let (id, saved) = fixture
+        .create(&[
+            ("Sign in", "/sign-in?q={{7*7}}"),
+            ("Profile", "/profile?t={{token}}"),
+        ])
+        .await;
+    assert_eq!(saved["warnings"], json!([warning]));
+    let (_, kept) = fixture.command(&["sequence", "get", "--id", &id]).await;
+    assert_eq!(kept["steps"].as_array().unwrap().len(), 2, "it is saved");
+    assert_eq!(kept.get("warnings"), None);
+
+    let file = fixture.dir.join("sequence.json");
+    let input = json!({ "file": file }).to_string();
+    let (exit, called) = fixture
+        .command(&["call", "sequence.create", "--input", &input, "--yes"])
+        .await;
+    assert_eq!(exit, 0, "{called}");
+    assert_eq!(called["warnings"], json!([warning]));
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut definition = kept;
+    definition["session_id"] = saved["session_id"].clone();
+    let save = |definition: Value| {
+        let request = client.post(format!("{}/api/sequences", fixture.api));
+        async move { request.json(&definition).send().await.unwrap() }
+    };
+    let answer: Value = save(definition.clone()).await.json().await.unwrap();
+    assert_eq!(answer, json!({ "warnings": [warning] }));
+
+    definition["steps"][0]["extractions"] = json!([
+        { "variable_name": "token", "source": "response_header", "pattern": "X-Token" },
+    ]);
+    let answer = save(definition).await;
+    assert_eq!(answer.status(), 204, "nothing to say");
+
+    let (_, quiet) = fixture.create(&[("Sign in", "/sign-in")]).await;
+    assert_eq!(quiet.get("warnings"), None);
+}
+
+// "failed to parse sequence JSON" was all there was, and its hint led to a
+// schema that named the options and not what the file holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_file_is_told_what_is_wrong_and_the_schema_shows_a_right_one() {
+    let fixture = Fixture::start().await;
+    let file = fixture.dir.join("input.json");
+    let path = file.to_str().unwrap();
+    let rules = ["capture", "auto-replace", "set", "--file", path, "--yes"];
+    let sequence = ["sequence", "create", "--file", path, "--yes"];
+    for (command, text, why) in [
+        (
+            &rules[..],
+            "[{\"enabled\":true}]",
+            "missing field `id` at line 1",
+        ),
+        (
+            &rules,
+            "{\"rules\":[{\"enabled\":true}]}",
+            "missing field `id` at line 1",
+        ),
+        (&rules, "{\"enabled\":true}", "missing field `rules`"),
+        (&rules, "[{]", "at line 1 column 3"),
+        (&sequence, "{\"name\":\"x\"}", "missing field `id`"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let (exit, failed) = fixture.command(command).await;
+        assert_eq!(exit, 2, "{failed}");
+        assert_eq!(failed["error"]["code"], "INVALID_INPUT");
+        let message = failed["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{text}: {message}");
+    }
+
+    for (operation, command) in [
+        ("capture.auto_replace.set", &rules[..]),
+        ("sequence.create", &sequence),
+    ] {
+        let (_, schema) = fixture.command(&["schema", "input", operation]).await;
+        let about = &schema["schema"]["properties"]["file"]["description"];
+        let about = about.as_str().unwrap();
+        let (_, example) = about.split_once("Example: ").unwrap();
+        std::fs::write(&file, example).unwrap();
+        let (exit, saved) = fixture.command(command).await;
+        assert_eq!(exit, 0, "{saved}");
+    }
+}
+
+// Two files are a list for each position. A run without a type then sends them
+// as they were given, not the first list into both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_for_each_position_is_sent_line_by_line() {
+    let fixture = Fixture::start().await;
+    fixture.prepare_attack(axum::Router::new(), &["one"]).await;
+    let (_, draft) = fixture
+        .command(&["fuzzer", "set-payloads", "--payload", "one", "--yes"])
+        .await;
+    let request = draft["request_text"].as_str().unwrap();
+    let template = fixture.dir.join("two.txt");
+    std::fs::write(&template, request.replace("/$payload$", "/§a§/§b§")).unwrap();
+    let set = [
+        "fuzzer",
+        "set-template",
+        "--scheme",
+        "http",
+        "--yes",
+        "--request-file",
+    ];
+    let set = [&set[..], &[template.to_str().unwrap()]].concat();
+    assert_eq!(fixture.command(&set).await.0, 0);
+
+    let paths = |attack: &serde_json::Value| -> Vec<String> {
+        let results = attack["results"].as_array().unwrap().iter();
+        results
+            .map(|it| it["payload"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // The draft of one list goes on as it was.
+    let (_, record) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(paths(&record), ["one"], "{record}");
+    assert_eq!(record.get("pitchfork"), None);
+
+    let mut set = vec!["fuzzer", "set-payloads", "--yes"];
+    let files = [("users", "ann\nben\nzoe\n"), ("passwords", "pw1\npw2")];
+    let files = files.map(|(name, text)| {
+        let file = fixture.dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        file.to_str().unwrap().to_string()
+    });
+    files.iter().for_each(|file| set.extend(["--file", file]));
+    let (exit, draft) = fixture.command(&set).await;
+    assert_eq!((exit, &draft["options"]["pitchfork"]), (0, &json!(true)));
+    assert_eq!(draft["options"]["attack_type"], "battering_ram");
+
+    let (exit, record) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(exit, 0, "{record}");
+    assert_eq!(paths(&record), ["ann\npw1", "ben\npw2"], "{record}");
+    assert_eq!(
+        (&record["pitchfork"], &record["planned"]),
+        (&json!(true), &json!(2))
+    );
+    assert_eq!(
+        record["shortest_list"],
+        "The list of position 2 ends first, after 2 payloads."
+    );
+    let (_, rows) = fixture
+        .command(&["capture", "http", "list", "--limit", "2"])
+        .await;
+    let sent = rows.to_string();
+    assert!(
+        sent.contains("/ann/pw1") && sent.contains("/ben/pw2"),
+        "{sent}"
+    );
+    // Another way to attack has the first list.
+    let ram = ["fuzzer", "run", "--attack-type", "battering-ram", "--yes"];
+    let (_, record) = fixture.command(&ram).await;
+    assert_eq!(paths(&record), ["ann", "ben", "zoe"], "{record}");
+}

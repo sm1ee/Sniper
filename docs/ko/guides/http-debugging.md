@@ -8,7 +8,7 @@ Sniper는 인터셉팅 프록시다. 클라이언트가 무엇을 보냈고 무�
 
 ## 실행하기
 
-`sniper-desktop`은 프록시를 내장한 데스크톱 앱이고 `sniper`는 창 없는 서버다. 둘 다 기본 프록시 포트는 `127.0.0.1:8080`이다. `sniper`의 UI·로컬 API는 `127.0.0.1:23001`이고 `sniper-desktop`은 `SNIPER_UI_ADDR`을 따로 주지 않으면 실행할 때마다 빈 포트를 골라 **Capture ▸ Settings ▸ Runtime details**의 **UI listener**에 표시한다.
+`sniper-desktop`은 프록시를 내장한 데스크톱 앱이고 `sniper`는 창 없는 서버다. 둘 다 기본 프록시 포트는 `127.0.0.1:8080`이다. `sniper`의 UI·로컬 API는 `127.0.0.1:23001`이고 `sniper-desktop`은 `SNIPER_UI_ADDR`을 따로 주지 않으면 실행할 때마다 빈 포트를 골라 **Settings ▸ Runtime**의 **UI listener**에 표시한다.
 
 Sniper는 데이터 디렉터리에 락을 걸므로 같은 디렉터리에 두 번째 인스턴스를 띄우면 `another Sniper runtime is already using data dir ...` 오류로 종료한다. 아래 예시는 내 세션을 건드리지 않도록 임시 디렉터리와 포트로 따로 띄운다. UI 주소는 `http://127.0.0.1:18901`이다.
 
@@ -81,7 +81,7 @@ curl -s -x http://127.0.0.1:18902 -X POST http://127.0.0.1:18911/api/orders \
 <a id="or-open-a-browser-that-is-already-wired"></a>
 ### 프록시·CA가 미리 연결된 브라우저 열기
 
-상단 바나 빈 기록 화면의 **Open browser**를 누르면 프록시와 인증서 신뢰가 잡힌 브라우저가 바로 열린다. 옆 화살표에서 브라우저 목록과 기본값을 보고 **Make default**로 바꾼다. 메뉴의 체크박스 두 개는 이번 실행에만 적용된다. **Let an agent drive it**(`--agent`)과 **Throwaway profile (discard logins on quit)**(`--fresh`)다.
+상단 바나 빈 기록 화면의 **Open browser**를 누르면 프록시와 인증서 신뢰가 잡힌 브라우저가 바로 열린다. 옆 화살표에서 설치된 브라우저와 기본값을 보고 **Make default**로 바꾼다. **More browsers…**는 나머지 브라우저와 설치 링크를 보여 준다. 메뉴의 체크박스 두 개는 이번 실행에만 적용된다. **Let an agent drive it**(`--agent`)과 브라우저를 끄면 지워지는 **Throwaway profile**(`--fresh`)이다.
 
 CLI에서는 다음처럼 쓴다.
 
@@ -228,7 +228,7 @@ UI에서 행을 누르면 상세 패널이 열린다. CLI는 `get`을 쓴다.
 
 ## 응답 렌더링
 
-HTTP 기록, Replay, Fuzzer 결과의 **Render** 탭은 스크립트, 폼, 링크, 네트워크 접근이 차단된 샌드박스 프레임에 HTML과 이미지를 그린다. **Settings ▸ Display ▸ Render ▸ Load images, styles and fonts**를 켜면 페이지가 참조하는 이미지·스타일시트·폰트를 Sniper와 프록시 체인을 거쳐 가져온다. 이 요청들은 대상과 페이지가 가리키는 외부 호스트로 전송되며 HTTP 기록에는 남지 않는다. 스크립트는 절대 실행되지 않는다.
+HTTP 기록, Replay, Fuzzer 결과의 **Render** 탭은 스크립트, 폼, 링크, 네트워크 접근이 차단된 샌드박스 프레임에 HTML과 이미지를 그린다. **Settings ▸ Display ▸ Load images, styles and fonts in Render**를 켜면 페이지가 참조하는 이미지·스타일시트·폰트를 Sniper와 프록시 체인을 거쳐 가져온다. 이 요청들은 대상과 페이지가 가리키는 외부 호스트로 전송되며 HTTP 기록에는 남지 않는다. 스크립트는 절대 실행되지 않는다.
 
 ## HTTP 기록에서 Finding 표시
 
@@ -243,7 +243,7 @@ curl -s -x http://127.0.0.1:18902 http://sniper/cert/root.pem -o /tmp/sniper-doc
 openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 ```
 
-프록시에 연결된 브라우저에서 `http://sniper`(또는 `https://sniper`)를 열면 **Download PEM**과 **Download DER** 버튼이 있다. DER은 `http://sniper/cert/root.der`와 로컬 API의 `/api/certificates/root.der`에서도 받는다. 데스크톱 UI의 **Capture ▸ Settings ▸ Root CA**는 인증서 폴더를 열어 준다.
+프록시에 연결된 브라우저에서 `http://sniper`(또는 `https://sniper`)를 열면 **Download PEM**과 **Download DER** 버튼이 있다. DER은 `http://sniper/cert/root.der`와 로컬 API의 `/api/certificates/root.der`에서도 받는다. 데스크톱 UI의 **Settings ▸ Runtime ▸ Certificate authority ▸ Open folder**는 인증서 폴더를 열어 준다.
 
 루트 CA를 신뢰한 머신은 그 개인 키를 가진 쪽이 발급한 *모든* 호스트 인증서를 받아들이며 개인 키는 데이터 디렉터리에 암호화 없이 저장된다. 테스트 머신에만 등록하고 작업이 끝나면 제거한다.
 
@@ -328,8 +328,8 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 ## 하지 않는 일
 
 - 프록시를 쓰도록 설정되지 않은 클라이언트의 트래픽은 잡지 않는다.
-- 인증서 피닝 앱은 Sniper 루트를 거부한다. **Capture ▸ Settings**의 **TLS passthrough**에 호스트를 넣어 복호화 없이 통과시킨다.
-- MITM 클라이언트 구간은 HTTP/1.1로 통신하므로 HTTP/2 전용 문제를 디버깅하는 용도는 아니다.
+- 인증서 피닝 앱은 Sniper 루트를 거부한다. **Capture ▸ Settings**의 **TLS passthrough**에 호스트를 넣어 복호화 없이 통과시킨다. HTTP 기록의 요청 수 옆 **hosts not read**가 앱이 인증서를 거부하거나 연결을 끊은 호스트를 보여 주고, 여기서 바로 통과시킬 수 있다. `sniper-cli capture http unread`도 같은 목록을 출력한다.
+- MITM 클라이언트 구간은 HTTP/1.1로 통신한다. gRPC 클라이언트처럼 HTTP/2만 제시하는 클라이언트는 예외다. 그래서 브라우저의 HTTP/2 전용 문제를 디버깅하는 용도는 아니다.
 - CLI가 지원하는 작업 목록은 `sniper-cli manifest`에 있다. UI의 in-scope 토글과 Tools 탭은 CLI에 없다.
 - Findings는 이미 지나간 트래픽에 대한 패시브 점검 결과이며 스스로 대상을 크롤링하거나 프로빙하지 않는다. 호스트·엔드포인트·값당 한 번만 기록하고 처음 나타난 요청으로 연결한다.
 

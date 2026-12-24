@@ -30,17 +30,17 @@ function fixture() {
   let renders = 0;
   const renderSource = appSource.split('  // Render sort arrows in headers\n')[1].split('\n  els.dashboardSessionsBody.innerHTML')[0];
   const context = vm.createContext({ state, document, renderDashboard() { renders++; vm.runInContext(`{${renderSource}}`, context); } });
-  const bindingSource = appSource.split('  // Session table sort headers\n')[1].split('\n  onClickWithProgress(els.clearEventLogButton')[0];
+  const bindingSource = appSource.split('  // Session table sort headers\n')[1].split('\n  els.clearEventLogButton.addEventListener(')[0];
   vm.runInContext(bindingSource, context);
   context.renderDashboard();
   return { state, headers, document, render: context.renderDashboard, renders: () => renders };
 }
 
-test('nine native header buttons are tab-reachable; Action is not a control', () => {
+test('nine native header buttons are tab-reachable; the last column has a name for a screen reader alone', () => {
   for (const key of keys) {
     assert.match(markup, new RegExp(`<th data-sort-key="${key}"[^>]*><button class="session-sort-button" type="button">[^<]+<\\/button><\\/th>`));
   }
-  assert.match(markup, /<th>Action<\/th>/);
+  assert.match(markup, /<th aria-label="Actions"><\/th>/);
   assert.doesNotMatch(markup, /tabindex="-1"/);
   assert.match(css, /\.session-table \.session-sort-button:focus-visible\s*\{[^}]*outline:/);
   assert.doesNotMatch(css, /\.session-table thead th\s*\{[^}]*cursor: pointer/);

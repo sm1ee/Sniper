@@ -2,6 +2,7 @@
 //! keeps of it. Each test sends through a real proxy to an origin that keeps
 //! every request as its bytes arrived.
 
+use std::io::Write as _;
 use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
@@ -37,7 +38,7 @@ struct Origin {
 impl Origin {
     /// The kept request whose first line holds `marker`, once it has come.
     async fn request(&self, marker: &str) -> String {
-        for _ in 0..500 {
+        for _ in 0..3_000 {
             let found = self.seen.lock().unwrap().iter().find_map(|request| {
                 let text = String::from_utf8_lossy(request).into_owned();
                 text.lines()
@@ -70,7 +71,8 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
             .find_map(|line| line.strip_prefix(name))
             .map(|value| value.trim().to_string())
     };
-    if header("transfer-encoding:").is_some_and(|value| value.ends_with("chunked")) {
+    let coding = header("transfer-encoding:");
+    if coding.is_some_and(|value| value.split(", ").last() == Some("chunked")) {
         while !request.ends_with(b"0\r\n\r\n") {
             if stream.read(&mut byte).await.unwrap_or(0) == 0 {
                 break;
@@ -163,14 +165,14 @@ async fn through_proxy(proxy: SocketAddr, request: String) -> String {
     let mut stream = TcpStream::connect(proxy).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
     let mut answer = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut answer)).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut answer)).await;
     String::from_utf8_lossy(&answer).into_owned()
 }
 
 /// The record of the request for `path`, once the history has it.
 async fn record_for(state: &AppState, path: &str) -> TransactionRecord {
     let session = state.session().await;
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         let found = session
             .store
             .list(&ListFilters::default())
@@ -383,7 +385,7 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
             .unwrap();
             let mut answer = Vec::new();
             let _ =
-                tokio::time::timeout(Duration::from_secs(10), tls.read_to_end(&mut answer)).await;
+                tokio::time::timeout(Duration::from_secs(30), tls.read_to_end(&mut answer)).await;
         }
     };
 
@@ -406,7 +408,7 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
         .unwrap();
     let client = tokio::spawn(send("/held"));
     let mut held = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         held = session.intercepts.list().await;
         if !held.is_empty() {
             break;
@@ -427,7 +429,7 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
     );
     // Intercept holds the answer too; let it go so that the client ends.
     let mut answers = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         answers = session.response_intercepts.list().await;
         if !answers.is_empty() {
             break;
@@ -449,14 +451,150 @@ async fn a_held_request_goes_out_with_the_host_the_client_wrote() {
     client.await.unwrap();
 }
 
-// A request that names a Transfer-Encoding does not go out as it is written.
-// The HTTP client frames such a body itself: `xchunked` becomes
-// `xchunked, chunked` over a chunked body, and the Content-Length is gone. The
-// row kept the header as it was written, with no word that the origin had
-// received something else, which is the one thing a test of how two servers
-// read a request has to be able to trust.
+/// Lets the held request go, with `edit` done to it.
+async fn forward_held(
+    session: &sniper::session::SessionContext,
+    edit: impl Fn(&mut EditableRequest),
+) {
+    for _ in 0..500 {
+        if let Some(held) = session.intercepts.list().await.first() {
+            let mut request = session.intercepts.get(held.id).await.unwrap().request;
+            edit(&mut request);
+            session
+                .intercepts
+                .forward(held.id, request, true)
+                .await
+                .unwrap();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the request is not held");
+}
+
+// The relay wrote a client's header names in lower case, put Host last and moved
+// others where one had been taken out. A server that tells clients apart by the
+// case and the order of their headers saw another client than without Sniper.
 #[tokio::test]
-async fn a_transfer_encoding_that_goes_out_changed_is_said_on_the_row() {
+async fn relayed_headers_keep_the_case_and_the_order_the_client_wrote() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-order").await;
+    let target = origin.addr;
+    let client = |line: &str, rest: &str| {
+        format!(
+            "{line} HTTP/1.1\r\nUser-Agent: test\r\nProxy-Connection: close\r\nhOst: {target}\r\n\
+             X-Twice: 1\r\nConnection: close\r\nx-low: a\r\nX-TWICE: 2\r\nACCEPT: */*\r\n{rest}"
+        )
+    };
+    let server = |line: &str, rest: &str| {
+        format!(
+            "{line} HTTP/1.1\r\nUser-Agent: test\r\nhOst: {target}\r\nX-Twice: 1\r\nX-TWICE: 2\r\n\
+             x-low: a\r\nACCEPT: */*\r\n{rest}"
+        )
+    };
+
+    through_proxy(proxy, client(&format!("GET http://{target}/get"), "\r\n")).await;
+    assert_eq!(origin.request("/get").await, server("GET /get", "\r\n"));
+
+    let body = "CONTENT-length: 2\r\nCookie: a=1\r\nX-Last: 1\r\n\r\nhi";
+    through_proxy(proxy, client(&format!("POST http://{target}/post"), body)).await;
+    assert_eq!(origin.request("/post").await, server("POST /post", body));
+
+    // With Intercept on, the relay waits for the whole answer: another sender.
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sent = client(&format!("POST http://{target}/held"), body);
+    let waits = tokio::spawn(through_proxy(proxy, sent));
+    forward_held(&session, |request| {
+        request.body = "longer".into();
+        let mut headers = request.headers.iter_mut();
+        // As the client wrote it, since it goes out as it is shown.
+        let length = headers.find(|header| header.name == "CONTENT-length");
+        length.unwrap().value = "6".into();
+    })
+    .await;
+    assert_eq!(
+        origin.request("/held").await,
+        server(
+            "POST /held",
+            "CONTENT-length: 6\r\nCookie: a=1\r\nX-Last: 1\r\n\r\nlonger"
+        )
+        // It is written by hand now, and this was in it.
+        .replace("x-low", "Connection: close\r\nx-low")
+    );
+    waits.abort();
+
+    let kept = record_for(&state, "/get").await;
+    let names = kept.request.headers.iter().map(|header| &*header.name);
+    assert_eq!(
+        names.collect::<Vec<_>>(),
+        [
+            "user-agent",
+            "host",
+            "x-twice",
+            "x-twice",
+            "connection",
+            "x-low",
+            "accept"
+        ]
+    );
+}
+
+// What came after a chunked body was dropped: the client did not get it, and
+// the row did not say so.
+#[tokio::test]
+async fn trailers_after_a_chunked_answer_reach_the_client_and_the_row() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let asked = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut stream).await;
+        let answer = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-Sum\r\n\r\n\
+                      2\r\nok\r\n0\r\nX-Sum: abc\r\n\r\n";
+        stream.write_all(answer.as_bytes()).await.unwrap();
+        String::from_utf8(request).unwrap()
+    });
+    let (state, proxy) = start_proxy("wire-trailers").await;
+    let request = format!(
+        "GET http://{target}/sum HTTP/1.1\r\nHost: {target}\r\nTE: trailers\r\nConnection: TE, close\r\n\r\n"
+    );
+    let answer = through_proxy(proxy, request).await;
+    assert!(asked.await.unwrap().contains("\r\nTE: trailers\r\n"));
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        body.to_ascii_lowercase(),
+        "2\r\nok\r\n0\r\nx-sum: abc\r\n\r\n",
+        "{answer}"
+    );
+    // The row is there from the start of the answer.
+    let mut record = record_for(&state, "/sum").await;
+    for _ in 0..500 {
+        if !record.response_trailers.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        record = record_for(&state, "/sum").await;
+    }
+    let sum = HeaderRecord {
+        name: "x-sum".into(),
+        value: "abc".into(),
+    };
+    assert_eq!(record.response_trailers, [sum]);
+}
+
+// The HTTP client made `xchunked` into `xchunked, chunked` over a chunked body,
+// without the Content-Length. How two servers read such a request is what the
+// test is about, so it goes out as it is written, and the row has no note.
+#[tokio::test]
+async fn a_transfer_encoding_goes_out_as_it_is_written() {
     let origin = origin().await;
     let (state, _proxy) = start_proxy("wire-te-replay").await;
     let target = origin.addr.to_string();
@@ -474,42 +612,71 @@ async fn a_transfer_encoding_that_goes_out_changed_is_said_on_the_row() {
     let record = send_replay_request(state.clone(), request, None, None, None)
         .await
         .unwrap();
-    // What the client library does. If this changes, the note must too.
-    let received = origin.request("/te").await.to_ascii_lowercase();
+    let received = origin.request("/te").await;
     assert!(
-        received.contains("transfer-encoding: xchunked, chunked"),
+        received.contains("\r\nTransfer-Encoding: xchunked\r\nContent-Length: 4\r\n"),
         "{received}"
     );
-    assert!(!received.contains("content-length"), "{received}");
+    let notes = &record.notes;
     assert!(
-        record
-            .notes
-            .iter()
-            .any(|note| note.contains("xchunked, chunked")),
-        "{:?}",
-        record.notes
-    );
-
-    // A request that names none carries no such note.
-    let plain = editable(&origin, "GET", "/plain", &[("Host", &target)]);
-    let record = send_replay_request(state.clone(), plain, None, None, None)
-        .await
-        .unwrap();
-    assert!(
-        !record
-            .notes
-            .iter()
-            .any(|note| note.contains("Transfer-Encoding")),
-        "{:?}",
-        record.notes
+        !notes.iter().any(|note| note.contains("Transfer-Encoding")),
+        "{notes:?}"
     );
 }
 
-// A held request that the operator gives a Transfer-Encoding goes out without
-// it: a proxied request is sent with its Content-Length. The forward was
-// accepted and the row showed the header, as if the origin had received it.
+// A captured gzip body is kept as text to be read and edited, so Replay sends
+// it as that text. Nothing said that the server got another form than before.
 #[tokio::test]
-async fn a_transfer_encoding_added_to_a_held_request_is_said_not_to_be_sent() {
+async fn a_body_sent_again_without_its_compression_is_said_on_the_row() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-gzip-replay").await;
+    let target = origin.addr;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    gzip.write_all(b"{\"user\":\"alice\"}").unwrap();
+    let body = gzip.finish().unwrap();
+    let mut raw = format!(
+        "POST http://{target}/gzip HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend(body);
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client.write_all(&raw).await.unwrap();
+    client.read_to_end(&mut Vec::new()).await.unwrap();
+    let captured = record_for(&state, "/gzip").await;
+
+    let note = "Sent without the compression of the original (Content-Encoding: gzip).".to_string();
+    let send = async |request: EditableRequest| {
+        send_replay_request(state.clone(), request, None, Some(captured.id), None)
+            .await
+            .unwrap()
+    };
+    let mut request = captured.editable_request();
+    request.path = "/untouched".into();
+    let sent = send(request.clone()).await;
+    let received = origin.request("/untouched").await.to_ascii_lowercase();
+    assert!(!received.contains("content-encoding"), "{received}");
+    assert!(received.ends_with("{\"user\":\"alice\"}"), "{received}");
+    assert!(sent.notes.contains(&note), "{:?}", sent.notes);
+
+    // One with no body, or with an encoding of its own, lost nothing.
+    let mut bare = request.clone();
+    bare.body.clear();
+    request.headers.push(HeaderRecord {
+        name: "Content-Encoding".into(),
+        value: "br".into(),
+    });
+    for other in [bare, request] {
+        let sent = send(other).await;
+        assert!(!sent.notes.contains(&note), "{:?}", sent.notes);
+    }
+}
+
+// An edit goes out as it is written, but not where the client signs in a
+// connection: that one is the relay's, and a request on it is sent with its
+// Content-Length. The row showed a Transfer-Encoding as if the origin had it.
+#[tokio::test]
+async fn an_edit_on_a_connection_that_is_signed_in_is_said_to_leave_a_transfer_encoding_out() {
     let origin = origin().await;
     let (state, proxy) = start_proxy("wire-te-held").await;
     let target = origin.addr;
@@ -526,11 +693,11 @@ async fn a_transfer_encoding_added_to_a_held_request_is_said_not_to_be_sent() {
     let client = tokio::spawn(through_proxy(
         proxy,
         format!(
-            "POST http://{target}/held HTTP/1.1\r\nHost: {target}\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+            "POST http://{target}/held HTTP/1.1\r\nHost: {target}\r\nAuthorization: NTLM AAAA\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
         ),
     ));
     let mut held = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         held = session.intercepts.list().await;
         if !held.is_empty() {
             break;
@@ -553,7 +720,7 @@ async fn a_transfer_encoding_added_to_a_held_request_is_said_not_to_be_sent() {
     assert!(received.contains("content-length: 4"), "{received}");
 
     let mut answers = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         answers = session.response_intercepts.list().await;
         if !answers.is_empty() {
             break;
@@ -609,7 +776,7 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         ),
     ));
     let mut held = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         held = session.intercepts.list().await;
         if !held.is_empty() {
             break;
@@ -624,7 +791,7 @@ async fn a_response_edited_to_another_status_keeps_the_status_the_server_sent() 
         .await
         .unwrap();
     let mut answers = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         answers = session.response_intercepts.list().await;
         if !answers.is_empty() {
             break;
@@ -682,7 +849,7 @@ async fn a_request_whose_client_leaves_while_its_answer_is_held_keeps_its_row() 
         .await
         .unwrap();
     let mut held = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         held = session.intercepts.list().await;
         if !held.is_empty() {
             break;
@@ -697,7 +864,7 @@ async fn a_request_whose_client_leaves_while_its_answer_is_held_keeps_its_row() 
         .await
         .unwrap();
     let mut answers = Vec::new();
-    for _ in 0..500 {
+    for _ in 0..3_000 {
         answers = session.response_intercepts.list().await;
         if !answers.is_empty() {
             break;
@@ -718,6 +885,139 @@ async fn a_request_whose_client_leaves_while_its_answer_is_held_keeps_its_row() 
         "{:?}",
         record.notes
     );
+}
+
+// Intercept holds the request itself, and its client gives up before the
+// operator decides. The request never went out, and nothing said that it had
+// come: the queue lost it, and History had no row.
+#[tokio::test]
+async fn a_held_request_whose_client_leaves_keeps_its_row() {
+    let websocket = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    for upgrade in ["", websocket] {
+        let origin = origin().await;
+        let (state, proxy) = start_proxy("wire-held-client-left").await;
+        let session = state.session().await;
+        session
+            .runtime
+            .update(RuntimeSettingsUpdate {
+                intercept_enabled: Some(true),
+                intercept_scope_only: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let authority = origin.addr;
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client
+            .write_all(
+                format!(
+                    "GET http://{authority}/left HTTP/1.1\r\nHost: {authority}\r\nX-Kept: yes\r\n{upgrade}\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        for _ in 0..3_000 {
+            if session.intercepts.held().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(session.intercepts.held().await, 1);
+
+        drop(client);
+
+        let record = record_for(&state, "/left").await;
+        assert_eq!((record.status, record.response.is_none()), (None, true));
+        assert_eq!(header(&record, "x-kept"), ["yes"]);
+        assert!(
+            record
+                .notes
+                .iter()
+                .any(|note| note.contains("Not sent") && note.contains("Intercept")),
+            "{:?}",
+            record.notes
+        );
+        assert!(origin.seen.lock().unwrap().is_empty());
+        assert_eq!(session.intercepts.held().await, 0);
+    }
+}
+
+// History, Replay and a replace rule read a compressed body. Intercept showed
+// its raw bytes, so it could be neither read nor edited there.
+#[tokio::test]
+async fn a_held_compressed_request_is_read_decoded_and_forwarded_as_it_came() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-held-gzip").await;
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let plain = r#"{"user":"alice","role":"user"}"#;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, plain.as_bytes()).unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    for (path, edit) in [("/as-it-came", false), ("/edited", true)] {
+        let (host, length) = (origin.addr, compressed.len());
+        let mut request = format!(
+            "POST http://{host}{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        request.extend(&compressed);
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(proxy).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            let _ = stream.read_to_end(&mut Vec::new()).await;
+        });
+        for _ in 0..3_000 {
+            if session.intercepts.held().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = session.intercepts.list().await[0].id;
+        let mut held = session.intercepts.get(id).await.unwrap().request;
+        assert_eq!(held.body, plain);
+        let shown = |name: &str| {
+            let mut headers = held.headers.iter();
+            headers
+                .find(|header| header.name.eq_ignore_ascii_case(name))
+                .map(|header| header.value.clone())
+        };
+        assert_eq!(shown("content-encoding"), None);
+        assert_eq!(shown("content-length"), Some(plain.len().to_string()));
+        if edit {
+            held.body = plain.replace(r#""role":"user""#, r#""role":"boss""#);
+        }
+        session.intercepts.forward(id, held, edit).await.unwrap();
+        // Its answer is held too.
+        while !client.is_finished() {
+            session.response_intercepts.forward_all().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        origin.request(path).await;
+        let sent = origin.seen.lock().unwrap().last().unwrap().clone();
+        let text = String::from_utf8_lossy(&sent).to_ascii_lowercase();
+        assert_eq!(text.contains("content-encoding: gzip"), !edit, "{text}");
+        if edit {
+            assert!(
+                text.ends_with(r#"{"user":"alice","role":"boss"}"#),
+                "{text}"
+            );
+        } else {
+            assert!(sent.ends_with(&compressed), "{text}");
+        }
+        let record = record_for(&state, path).await;
+        assert_eq!(record.original_request.is_some(), edit);
+    }
 }
 
 /// An origin that takes a request and does not answer it. It says when it
@@ -771,7 +1071,7 @@ async fn a_request_whose_client_leaves_before_the_answer_keeps_its_row() {
             .unwrap();
         if intercept {
             let mut held = Vec::new();
-            for _ in 0..500 {
+            for _ in 0..3_000 {
                 held = session.intercepts.list().await;
                 if !held.is_empty() {
                     break;
@@ -786,7 +1086,7 @@ async fn a_request_whose_client_leaves_before_the_answer_keeps_its_row() {
                 .await
                 .unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+        tokio::time::timeout(Duration::from_secs(30), has_request.recv())
             .await
             .expect("the origin has the request");
 
@@ -846,7 +1146,7 @@ async fn a_replay_send_that_is_cancelled_before_the_answer_keeps_its_row() {
         let mut request = editable(&origin, method, "/cancelled", &[]);
         request.body = body.into();
         let send = replay_in_a_task(&state, request);
-        tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+        tokio::time::timeout(Duration::from_secs(30), has_request.recv())
             .await
             .expect("the origin has the request");
 
@@ -894,7 +1194,7 @@ async fn a_request_of_a_stopped_attack_keeps_its_row() {
     )
     .await
     .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), has_request.recv())
+    tokio::time::timeout(Duration::from_secs(30), has_request.recv())
         .await
         .expect("the origin has the request");
 

@@ -87,7 +87,7 @@ test('each read asks for the results since the last one, and the end replaces th
     read.resolve(response(given(from, to))); await tick();
     shown.push(f.state.fuzzerAttackRecord.results.map(result => result.index).join());
   }
-  assert.deepEqual(asked, [0, 2, 2].map(after => `/api/fuzzer/attacks/attack-a?after=${after}&session_id=session-a`));
+  assert.deepEqual(asked, [0, 2, 2].map(after => `/api/fuzzer/attacks/attack-a?odd=true&after=${after}&session_id=session-a`));
   assert.deepEqual(shown, ['0,1', '0,1', '0,1,2,3,4']);
   const ended = await f.poll();
   assert.match(ended.url, /after=5/);

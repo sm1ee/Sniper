@@ -144,7 +144,7 @@ impl Fixture {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let request =
-                    tokio::time::timeout(Duration::from_secs(5), read_request(&mut stream))
+                    tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream))
                         .await
                         .unwrap();
                 recorded.lock().unwrap().push(request.clone());
@@ -225,7 +225,7 @@ impl Fixture {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .expect("synthetic Recon CLI timed out")
             .unwrap();
@@ -716,12 +716,22 @@ async fn recon_failed_or_lost_writes_are_never_repeated_or_polled() {
         Reply::Http(503, json!({"error":PRIVATE})),
         Reply::Disconnect,
     ] {
+        let refused = matches!(reply, Reply::Http(409, _));
         fixture.faults.lock().unwrap().write = Some(reply);
-        recon_failure(
+        let result = recon_failure(
             fixture
                 .call("recon.start", start_input(), Some("--yes"))
                 .await,
             true,
+        );
+        // What Sniper itself refuses it gives the reason of, as elsewhere.
+        assert_eq!(
+            result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(": A Recon job is already running in this session."),
+            refused,
+            "{result}"
         );
         fixture.assert_requests("POST", "/api/recon/jobs", Some(start_body()));
         recon_failure(

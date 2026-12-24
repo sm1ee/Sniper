@@ -1292,13 +1292,28 @@ pub struct ListQuery {
 
 pub const SORT_KEYS: &[&str] = &["on", "severity", "name", "mode", "tags"];
 
-/// Why a list query's sort is not one the list offers, if it is not.
-pub fn sort_error(query: &ListQuery) -> Option<String> {
-    if let Some(sort) = query.sort.as_deref().filter(|sort| !sort.is_empty()) {
-        if !SORT_KEYS.contains(&sort) {
+/// Those a template can have; `unknown` is one that gives none, or another.
+const SEVERITIES: &[&str] = &["critical", "high", "medium", "low", "info", "unknown"];
+const SUPPORT: &[&str] = &["passive", "active", "unsupported"];
+
+/// Why a list query names a value the list does not have, if it does.
+/// `protocol` is not asked: its values come from the template files.
+pub fn query_error(query: &ListQuery) -> Option<String> {
+    let given = |value: &Option<String>| value.iter().cloned().collect::<Vec<_>>();
+    for (field, values, known) in [
+        ("sort", given(&query.sort), SORT_KEYS),
+        (
+            "severity",
+            split_list(query.severity.as_deref()),
+            SEVERITIES,
+        ),
+        ("support", given(&query.support), SUPPORT),
+    ] {
+        let mut values = values.iter().filter(|value| !value.is_empty());
+        if let Some(value) = values.find(|value| !known.contains(&value.as_str())) {
             return Some(format!(
-                "unknown sort `{sort}`; use one of {}",
-                SORT_KEYS.join(", ")
+                "unknown {field} `{value}`; use one of {}",
+                known.join(", ")
             ));
         }
     }
@@ -1865,7 +1880,7 @@ pub async fn set_auto_update(
 }
 
 pub async fn list(State(state): State<Arc<AppState>>, Query(query): Query<ListQuery>) -> Response {
-    if let Some(error) = sort_error(&query) {
+    if let Some(error) = query_error(&query) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
     Json(state.templates.list(&query)).into_response()
@@ -1928,6 +1943,9 @@ async fn turn_on(
     set: fn(&TemplateLibrary, &[String], bool) -> Result<(usize, usize)>,
     count_field: &'static str,
 ) -> Response {
+    if let Some(error) = request.filter.as_ref().and_then(query_error) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     let library = Arc::clone(&state.templates);
     let outcome = tokio::task::spawn_blocking(move || {
         let ids = match &request.filter {
@@ -2403,6 +2421,34 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    // No template has a value that does not exist, so a misspelt one gave an
+    // empty list, as if there were no such templates.
+    #[test]
+    fn a_severity_or_support_that_does_not_exist_is_refused_with_those_that_do() {
+        let ask = |query: serde_json::Value| -> Option<String> {
+            query_error(&serde_json::from_value(query).unwrap())
+        };
+        for wrong in ["urgent", "high,urgent"] {
+            assert_eq!(
+                ask(json!({ "severity": wrong })).unwrap(),
+                "unknown severity `urgent`; use one of critical, high, medium, low, info, unknown"
+            );
+        }
+        assert_eq!(
+            ask(json!({ "support": "scan" })).unwrap(),
+            "unknown support `scan`; use one of passive, active, unsupported"
+        );
+        // What the window and older callers send.
+        for right in ["", "critical", "High, medium,low,info", "unknown"] {
+            assert_eq!(ask(json!({ "severity": right })), None, "{right}");
+        }
+        for right in ["", "passive", "active", "unsupported"] {
+            assert_eq!(ask(json!({ "support": right })), None, "{right}");
+        }
+        // The protocols are those of the template files.
+        assert_eq!(ask(json!({ "protocol": "example" })), None);
+    }
+
     #[test]
     fn lists_sort_by_a_column_and_keep_the_default_order_for_ties() {
         let dir = std::env::temp_dir().join(format!("sniper-templates-{}", uuid::Uuid::new_v4()));
@@ -2417,7 +2463,7 @@ mod tests {
                 direction: Some(direction.into()),
                 ..ListQuery::default()
             };
-            assert_eq!(sort_error(&query), None);
+            assert_eq!(query_error(&query), None);
             library
                 .list(&query)
                 .items
@@ -2456,7 +2502,7 @@ mod tests {
                 direction: Some(direction.into()),
                 ..ListQuery::default()
             };
-            assert!(sort_error(&query).is_some(), "{sort} {direction}");
+            assert!(query_error(&query).is_some(), "{sort} {direction}");
         }
         let _ = fs::remove_dir_all(dir);
     }

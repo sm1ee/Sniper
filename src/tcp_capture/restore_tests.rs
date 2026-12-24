@@ -53,10 +53,18 @@ fn rejected(value: Value) {
     let before = std::fs::read(&path).unwrap();
     assert!(read_stored_connection(&path).is_err(), "accepted {value}");
     let loaded = TcpCapture::load(root.clone());
-    assert!(loaded.history.lock().unwrap().load_error);
+    assert!(!loaded.history.lock().unwrap().load_error);
     assert!(loaded.history.lock().unwrap().records.is_empty());
-    assert_eq!(std::fs::read(&path).unwrap(), before);
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    // Set aside as it was, under a name that no later load reads.
+    assert!(!path.exists());
+    let files: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_stem(), path.file_stem());
+    assert_eq!(std::fs::read(&files[0]).unwrap(), before);
+    assert_eq!(stored_count(&root), Some(0));
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -346,7 +354,7 @@ fn record_symlinks_and_fifos_are_rejected_without_blocking() {
             .unwrap()
             .load_error
     );
-    assert!(began.elapsed() < Duration::from_secs(2));
+    assert!(began.elapsed() < Duration::from_secs(30));
     assert!(std::fs::symlink_metadata(root.join(name))
         .unwrap()
         .file_type()

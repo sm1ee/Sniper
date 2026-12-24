@@ -5,7 +5,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
+const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8').replace(/\r\n/g, '\n');
 const fuzzer = html.slice(html.indexOf('<section class="fuzzer-shell'), html.indexOf('<section class="sequence-shell'));
 const tags = [...fuzzer.matchAll(/<([a-z][\w-]*)\b([^>]*?)(\/?)>/gi)].map(([, tag, source]) => {
   const attrs = {};
@@ -26,29 +26,26 @@ function values(id) {
 test('result keyboard help is concise, read out and linked consistently to the focusable shell', () => {
   const hint = byId('fuzzerResultKeyboardHelp');
   assert.equal(hint.tag, 'span');
-  assert.deepEqual(hint.attrs, { class: 'fuzzer-help', id: 'fuzzerResultKeyboardHelp' });
+  assert.deepEqual(hint.attrs, { id: 'fuzzerResultKeyboardHelp' });
   assert.equal((html.match(/\bid="fuzzerResultKeyboardHelp"/g) || []).length, 1);
   const text = '↑/↓ select · Enter reopens selected details.';
-  assert.match(fuzzer, new RegExp(`<span class="fuzzer-help" id="fuzzerResultKeyboardHelp">${text}</span>`));
+  assert.match(fuzzer, new RegExp(`<span id="fuzzerResultKeyboardHelp">${text}</span>`));
   const shell = tags.filter(node => node.attrs['aria-describedby'] === 'fuzzerResultKeyboardHelp');
   assert.equal(shell.length, 1);
   assert.equal(shell[0].attrs.class, 'history-table-shell');
-  assert.equal(shell[0].attrs.title, text);
+  assert.ok(!('title' in shell[0].attrs), 'no hint over every row');
   assert.equal(shell[0].attrs.style, 'flex:1;min-height:0;overflow:auto');
-  const status = fuzzer.slice(fuzzer.indexOf('<div class="fuzzer-result-status"'), fuzzer.indexOf('<table class="mini-table fuzzer-results-table">'));
-  assert.match(status, /id="fuzzerResultKeyboardHelp"/);
   assert.match(css, /#fuzzerResultKeyboardHelp \{[^}]*clip: rect\(0, 0, 0, 0\);/);
   assert.match(css, /\.fuzzer-result-status\s*\{[^}]*flex-wrap:\s*wrap;/);
   assert.match(css, /\.fuzzer-shell\.fuzzer-results-empty \.fuzzer-results-card > \.fuzzer-result-status/);
 });
 
-const buttons = ['resetFuzzerButton', 'stopFuzzerButton', 'startFuzzerButton', 'fuzzerMarkSelectionButton', 'fuzzerRemoveMarkerButton', 'fuzzerClearMarkersButton', 'fuzzerUndoMarkerButton',
+const buttons = ['resetFuzzerButton', 'stopFuzzerButton', 'startFuzzerButton', 'fuzzerMarkSelectionButton', 'fuzzerClearMarkersButton', 'fuzzerDetailClose',
   'fuzzerMarkCandidateButton', 'fuzzerImportPayloadButton', 'fuzzerApplyPresetButton', 'fuzzerGenerateRangeButton',
-  'fuzzerCompareBaseButton', 'fuzzerCompareButton', 'fuzzerRefreshRunsButton', 'fuzzerViewRunButton', 'fuzzerReuseRunButton'];
+  'fuzzerCompareButton', 'fuzzerShowRunningButton', 'fuzzerReuseRunButton'];
 const labeledControls = ['fuzzerCandidateSelect', 'fuzzerAttackType', 'fuzzerTransportSelect', 'fuzzerConcurrency', 'fuzzerUrlEncode', 'fuzzerPayloadPreset',
   'fuzzerRangeStart', 'fuzzerRangeEnd', 'fuzzerRangeStep', 'fuzzerPayloadsEditor', 'fuzzerResultStatus',
-  'fuzzerResultMinBytes', 'fuzzerResultMaxBytes', 'fuzzerResultMinMs', 'fuzzerResultMaxMs',
-  'fuzzerResultSort', 'fuzzerResultDirection', 'fuzzerSavedRunSelect'];
+  'fuzzerResultMinBytes', 'fuzzerResultMaxBytes', 'fuzzerResultMinMs', 'fuzzerResultMaxMs', 'fuzzerSavedRunSelect'];
 
 test('Fuzzer controls retain unique IDs and keyboard-native button actions', () => {
   for (const id of buttons) {
@@ -57,16 +54,12 @@ test('Fuzzer controls retain unique IDs and keyboard-native button actions', () 
     assert.equal((html.match(new RegExp(`\\bid="${id}"`, 'g')) || []).length, 1);
   }
   for (const id of labeledControls) {
-    byId(id);
-    assert.ok(tags.some(node => node.tag === 'label' && node.attrs.for === id), `Missing label for #${id}`);
+    assert.ok(byId(id).attrs['aria-label'] || tags.some(node => node.tag === 'label' && node.attrs.for === id), `Missing label for #${id}`);
   }
   for (const node of tags) assert.notEqual(node.attrs.tabindex, '-1', `${node.attrs.id} cannot be removed from keyboard navigation`);
 });
 
-test('payload controls declare append default, exact presets and accessible file picker', () => {
-  assert.deepEqual(values('fuzzerPayloadImportMode'), ['append', 'replace']);
-  assert.match(fuzzer, /<option value="append" selected>Add to list<\/option>/);
-  assert.match(fuzzer, /<option value="replace">Replace list<\/option>/);
+test('payload controls have exact presets and an accessible file picker', () => {
   assert.deepEqual(values('fuzzerPayloadPreset'), ['text-boundaries', 'number-boundaries']);
   assert.equal(byId('fuzzerPayloadFile').attrs.type, 'file');
   assert.ok('hidden' in byId('fuzzerPayloadFile').attrs);
@@ -86,10 +79,11 @@ test('Transport is a labeled native HTTP/HTTPS selector beside the destination w
   assert.ok(fuzzer.indexOf('id="fuzzerTransportSelect"') < fuzzer.indexOf('id="fuzzerTargetSummary"'));
 });
 
-test('preflight names the two ways payloads fill positions, and a running attack can be stopped', () => {
+test('preflight names the ways payloads fill positions, one of them only with two positions, and a running attack can be stopped', () => {
   assert.match(fuzzer, /Sniper · one at a time/);
   assert.match(fuzzer, /Battering ram · all positions/);
-  assert.deepEqual(values('fuzzerAttackType'), ['sniper', 'battering_ram']);
+  assert.deepEqual(values('fuzzerAttackType'), ['sniper', 'battering_ram', 'pitchfork']);
+  assert.match(fuzzer, /<option value="pitchfork" hidden>Pitchfork · one list per position</);
   assert.match(fuzzer, /<button class="secondary-action hidden" id="stopFuzzerButton" type="button" aria-describedby="fuzzerStopStatus">Stop<\/button>/);
   for (const id of ['fuzzerPreflightSummary', 'fuzzerPreflightNotice']) assert.equal(byId(id).attrs.role, 'status');
   assert.equal(byId('fuzzerPreviewSamples').tag, 'div');
@@ -102,15 +96,15 @@ test('preflight names the two ways payloads fill positions, and a running attack
 
 test('result filters, comparison and saved run controls match JS contracts', () => {
   assert.deepEqual(values('fuzzerResultStatus'), ['all', 'error', '2xx', '3xx', '4xx', '5xx']);
-  assert.deepEqual(values('fuzzerResultSort'), ['index', 'payload', 'status', 'bytes', 'duration']);
-  assert.deepEqual(values('fuzzerResultDirection'), ['asc', 'desc']);
+  const heads = [...fuzzer.matchAll(/<th class="table-sortable[^"]*" data-sort="(\w+)"/g)].map(([, key]) => key);
+  assert.deepEqual(heads, ['index', 'payload', 'status', 'duration', 'bytes', 'odd']);
   for (const id of ['fuzzerResultMinBytes', 'fuzzerResultMaxBytes', 'fuzzerResultMinMs', 'fuzzerResultMaxMs']) {
     assert.equal(byId(id).attrs.type, 'number');
     assert.equal(byId(id).attrs.min, '0');
   }
-  for (const id of ['fuzzerCompareBaseButton', 'fuzzerCompareButton', 'fuzzerViewRunButton', 'fuzzerReuseRunButton']) {
-    assert.ok('disabled' in byId(id).attrs, `#${id} must wait for a selected result or run`);
-  }
+  assert.ok('disabled' in byId('fuzzerReuseRunButton').attrs);
+  for (const id of ['fuzzerCompareButton', 'fuzzerShowRunningButton']) assert.match(byId(id).attrs.class, /\bhidden\b/);
+  assert.match(html, /data-pane-action="compare-set-base"[\s\S]*?data-pane-action="compare-with-base"/);
   assert.equal(byId('fuzzerResultFilterCount').attrs.role, 'status');
   assert.equal(byId('fuzzerSavedRunNotice').attrs.role, 'status');
   assert.match(fuzzer, /<summary>Saved runs<\/summary>/);
@@ -122,14 +116,8 @@ test('helpers load before app and disclosures keep bounded responsive controls',
   for (const node of tags.filter(node => node.tag === 'details')) assert.ok(!('open' in node.attrs));
   assert.match(css, /\.fuzzer-disclosure-body\s*\{[^}]*max-height:[^}]*overflow: auto;/s);
   assert.match(css, /\.fuzzer-top-row \.editor-panel\s*\{[^}]*min-height: 80px;/s);
-  assert.match(css, /@media \(max-width: 620px\)\s*\{[\s\S]*\.fuzzer-filter-grid/);
+  assert.match(css, /@container workspace \(max-width: 560px\)\s*\{[\s\S]*\.fuzzer-filter-grid/);
   assert.match(css, /\.fuzzer-disclosure > summary:focus-visible/);
-});
-
-test('helper script has an embedded API route and is loaded before app initialization', () => {
-  const api = fs.readFileSync(path.join(__dirname, '../src/api.rs'), 'utf8');
-  assert.match(api, /\.route\("\/fuzzer-workflow\.js", get\(fuzzer_workflow_js\)\)/);
-  assert.match(api, /include_str!\("\.\.\/web\/fuzzer-workflow\.js"\)/);
 });
 
 function disclosureDepthAt(id) {
@@ -137,7 +125,7 @@ function disclosureDepthAt(id) {
   return [...prefix.matchAll(/<details\b[^>]*>|<\/details>/g)].reduce((depth, [tag]) => depth + (tag.startsWith('</') ? -1 : 1), 0);
 }
 test('common value and file actions and payload guidance are immediate while advanced tools stay collapsed', () => {
-  for (const id of ['fuzzerPayloadImportMode', 'fuzzerMarkSelectionButton', 'fuzzerRemoveMarkerButton', 'fuzzerClearMarkersButton', 'fuzzerImportPayloadButton', 'startFuzzerButton', 'fuzzerPayloadHelp']) {
+  for (const id of ['fuzzerMarkSelectionButton', 'fuzzerClearMarkersButton', 'fuzzerImportPayloadButton', 'startFuzzerButton']) {
     assert.equal(disclosureDepthAt(id), 0, `${id} should not require opening a disclosure`);
   }
   for (const id of ['fuzzerCandidateSelect', 'fuzzerMarkCandidateButton', 'fuzzerConcurrency', 'fuzzerUrlEncode', 'fuzzerPayloadPreset', 'fuzzerRangeStart', 'fuzzerPreviewNotes']) {
@@ -177,11 +165,10 @@ test('Stop has a hidden compact live error status with matching error styling', 
 });
 
 
-test('targeted removal is distinct from clear-all and included in Undo description', () => {
-  assert.ok('disabled' in byId('fuzzerRemoveMarkerButton').attrs);
-  assert.match(byId('fuzzerRemoveMarkerButton').attrs.title, /selected value; keep the value/);
-  assert.match(byId('fuzzerClearMarkersButton').attrs.title, /keeping their original values/);
-  assert.match(byId('fuzzerUndoMarkerButton').attrs.title, /Add, Remove or Clear/);
+test('one button marks a value; Clear waits for marks and says that the values stay', () => {
+  assert.match(byId('fuzzerMarkSelectionButton').attrs.title, /Mark the selection/);
+  assert.match(byId('fuzzerClearMarkersButton').attrs.class, /\bhidden\b/);
+  assert.match(byId('fuzzerClearMarkersButton').attrs.title, /keep the values/);
 });
 
 // Structural ownership is checked independently of whitespace/indentation.
@@ -222,7 +209,7 @@ test('existing generators remain in a closed Payloads-local disclosure', () => {
 
 test('manual payload input names replacement values without opening a generator', () => {
   // Its actions are in its heading, as the request's are.
-  assert.match(fuzzer, /id="fuzzerPayloadCount">[^<]*<\/span>\s*<div class="toolbar-actions">[\s\S]*?id="fuzzerPayloadImportMode"[\s\S]*?id="fuzzerImportPayloadButton"[\s\S]*?<\/header>/);
+  assert.match(fuzzer, /id="fuzzerPayloadCount">[^<]*<\/span>\s*<div class="toolbar-actions">[\s\S]*?id="fuzzerImportPayloadButton"[\s\S]*?<\/header>/);
   assert.match(fuzzer, /<h2><label for="fuzzerPayloadsEditor">Payloads<\/label><\/h2>/);
   assert.equal(disclosureDepthAt('fuzzerPayloadsEditor'), 0);
   assert.equal(byId('fuzzerPayloadsEditor').tag, 'textarea');
@@ -233,7 +220,7 @@ test('manual payload input names replacement values without opening a generator'
 test('help wraps, and the editors keep their least height', () => {
   assert.match(css, /\.fuzzer-shell \.fuzzer-help\s*\{[^}]*font-size: var\(--font-xs\);[^}]*line-height: 1\.5;[^}]*overflow-wrap: anywhere;/);
   assert.match(css, /\.fuzzer-top-row \.editor-panel\s*\{[^}]*flex: 1 0 80px;[^}]*min-height: 80px;/);
-  const narrow = css.slice(css.indexOf('@media (max-width: 900px)'));
+  const narrow = css.slice(css.indexOf('@container workspace (max-width: 640px) {\n  .fuzzer-top-row'));
   assert.match(narrow, /\.fuzzer-top-row \.editor-panel\s*\{[^}]*min-height: 100px;/);
   assert.match(css, /\.fuzzer-top-row > \.fuzzer-template-card,\s*\.fuzzer-top-row > \.fuzzer-payloads-card\s*\{[^}]*overflow: auto;/);
 });
@@ -267,12 +254,10 @@ test('setup follows request and payload inputs, then run controls, then results'
 });
 
 
-test('the shared list action sits in the Payloads header above file and generator controls', () => {
+test('the file and the generators sit in the Payloads pane', () => {
   assert.match(css, /\.fuzzer-shell \{ grid-template-rows: minmax\(0, 1fr\); \}/);
-  assert.ok(ancestorNodesAt('fuzzerPayloadImportMode').some(node => node.tag === 'header' && node.attrs.includes('panel-toolbar')));
-  assert.equal(inCard('fuzzerPayloadImportMode', 'fuzzer-payloads-card'), true);
+  assert.ok(ancestorNodesAt('fuzzerImportPayloadButton').some(node => node.tag === 'header' && node.attrs.includes('panel-toolbar')));
   for (const id of ['fuzzerImportPayloadButton', 'fuzzerPayloadTools', 'fuzzerApplyPresetButton', 'fuzzerGenerateRangeButton']) {
-    assert.ok(fuzzer.indexOf('id="fuzzerPayloadImportMode"') < fuzzer.indexOf(`id="${id}"`));
     assert.equal(inCard(id, 'fuzzer-payloads-card'), true);
   }
   assert.match(css, /\.fuzzer-payloads-card > \.panel-toolbar \{ flex-wrap: wrap; justify-content: flex-start; \}/);

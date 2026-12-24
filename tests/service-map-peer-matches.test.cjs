@@ -65,7 +65,7 @@ function fixture() {
   let session = SESSION, stream = true;
   const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(key => [key, element()]));
   const requests = [], doc = { activeElement: null, body: {}, querySelector: () => null };
-  const controller = map.createController({ elements: els, document: doc, getSessionId: () => session, getEventStreamReady: () => stream,
+  const controller = map.createController({ elements: els, document: doc, getSessionId: () => session, getEventStreamReady: () => stream, formatTime: value => `time of ${value}`,
     request(url, options) { const wait = pending(); requests.push({ url, options, ...wait }); return wait.promise; } });
   controller.setVisible(true);
   return { controller, els, requests, state: controller.getState(), setSession(value) { session = value; }, setStream(value) { stream = value; },
@@ -157,7 +157,7 @@ test('peer group renders a distinct endpoint and undirected spokes within shared
 });
 test('outside-default-map origin is captured in this inspection, with only matched totals and separately allowlisted evidence', async () => {
   const f = fixture(); await f.show(); f.controller.selectOrigin(MATCH);
-  assert.match(f.els.detail.innerHTML, /Captured in this peer inspection/); assert.match(f.els.detail.innerHTML, /1 other matching rows/); assert.doesNotMatch(f.els.detail.innerHTML, /Referenced only|no captured rows|\b0 requests/);
+  assert.match(f.els.detail.innerHTML, /Captured in this peer inspection/); assert.match(f.els.detail.innerHTML, /1 other matching requests/); assert.doesNotMatch(f.els.detail.innerHTML, /Referenced only|no captured requests|\b0 requests/);
   assert.match(f.els.detail.innerHTML, new RegExp(SAMPLE.replaceAll('.', '\\.')));
   let count = f.requests.length; assert.equal(await f.controller.loadEvidence(SAMPLE), false); assert.equal(f.requests.length, count);
   assert.equal(await f.controller.loadPeerEvidence(SAMPLE.replace(REVISION, ROW), MATCH), false); assert.equal(await f.controller.loadPeerEvidence(SAMPLE, OTHER), false); assert.equal(f.requests.length, count);
@@ -362,6 +362,13 @@ test('only three-sample omissions cannot claim projection_byte_limit even with v
   assert.equal(normalize(value).counts.omitted_sample_rows, 1);
   value.reasons = ['projection_byte_limit', 'sample_limit']; assert.throws(() => normalize(value));
 });
+// They were the server's own text, in UTC and to the microsecond.
+test('the details say every time as the rest of the app does', async () => {
+  const f = fixture(); await f.show(); const seen = [f.els.detail.innerHTML, f.els.overlayStatus.innerHTML, f.els.boundsDetails.textContent];
+  const task = f.controller.loadPeerEvidence(SAMPLE, MATCH); f.requests.at(-1).resolve(response(evidence(SAMPLE, MATCH))); await task;
+  const said = [...seen, f.els.detail.innerHTML].join(' ');
+  assert.match(said, /Recorded time of 20/); assert.doesNotMatch(said.replaceAll('time of 20', ''), /20\d\d-\d\d-\d\dT/);
+});
 test('peer-only exact sample offers no supplementary reads it cannot make', async () => {
   const f = fixture(); await f.show(); const task = f.controller.loadPeerEvidence(SAMPLE, MATCH); f.requests.at(-1).resolve(response(evidence(SAMPLE, MATCH))); assert.equal(await task, true);
   const count = f.requests.length;
@@ -396,7 +403,7 @@ for (const kind of ['before Show', 'same shown source', 'unrelated shown source'
   assert.equal(await f.inspect(value), true);
   assert.equal(f.requests.length, count + 1); assert.equal(f.state.evidence, source); assert.equal(f.state.socketPeer, peer); assert.equal(f.state.bodyReferenceOverlay, overlay); assert.equal(f.els.canvas.innerHTML, canvas);
   assert.equal(f.state.peerMatches.status, 'unavailable'); assert.equal(f.controller.showPeerMatchesOnMap(), false); assert.equal(f.requests.length, count + 1);
-  assert.match(f.els.detail.innerHTML, /Scope matching reached the inspection work limit\. Narrow the scope rules or use a smaller latest-row window in the CLI\./);
+  assert.match(f.els.detail.innerHTML, /Scope matching reached the inspection work limit\. Narrow the scope rules or use a smaller window in the CLI\./);
   assert.match(f.els.detail.innerHTML, /Capture info/); assert.match(f.els.detail.innerHTML, /Recorded peer/); assert.equal(f.state.socketPeer.status, 'observed'); assert.ok(f.els.detail.innerHTML.includes(f.state.socketPeer.ip));
   assert.equal(f.state.evidenceError, ''); assert.ok(f.requests.every(request => request.options.redirect === 'error' && !request.options.method));
 });

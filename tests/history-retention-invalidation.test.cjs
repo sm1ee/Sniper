@@ -32,7 +32,7 @@ function fixture() {
   };
   const window = { ...node(), setTimeout(fn) { timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); } };
   const els = { historyRecoveredNotes: node(), historyRecoveredNotesSummary: node(), historyRecoveredNotesList: node(),
-    historyMeta: node(), liveStatus: node(), contextMenu: node(), displaySettingsModal: node(), filterModal: node() };
+    historyMeta: node(), contextMenu: node(), displaySettingsModal: node(), filterModal: node() };
   els.contextMenu.classList.add('hidden'); els.displaySettingsModal.classList.add('hidden'); els.filterModal.classList.add('hidden');
   const functions = [
     'applyHistoryRetentionDeletedEvent', 'applyConfirmedHistoryRemoval', 'preserveDeletedHistoryNote', 'renderRecoveredHistoryNotes', 'discardRecoveredHistoryNote',

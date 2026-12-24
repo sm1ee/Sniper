@@ -8,7 +8,7 @@ Sniperはインターセプトプロキシです。このガイドでは、ク�
 
 ## 起動する
 
-`sniper-desktop` はプロキシを同一プロセス内で動かすウィンドウ付きアプリです。`sniper` はウィンドウなしの同一サーバーです。どちらも `127.0.0.1:8080` でプロキシトラフィックを受け付けます。`sniper` は `127.0.0.1:23001` でUIとローカルAPIを提供します。`sniper-desktop` は `SNIPER_UI_ADDR` が未設定の場合、起動ごとに空きポートを割り当て、**Capture ▸ Settings ▸ Runtime details** の **UI listener** に表示します。
+`sniper-desktop` はプロキシを同一プロセス内で動かすウィンドウ付きアプリです。`sniper` はウィンドウなしの同一サーバーです。どちらも `127.0.0.1:8080` でプロキシトラフィックを受け付けます。`sniper` は `127.0.0.1:23001` でUIとローカルAPIを提供します。`sniper-desktop` は `SNIPER_UI_ADDR` が未設定の場合、起動ごとに空きポートを割り当て、**Settings ▸ Runtime** の **UI listener** に表示します。
 
 Sniperはデータディレクトリをロックするため、同じディレクトリで2つ目を起動すると `another Sniper runtime is already using data dir ...` で終了します。以下の手順は自身のセッションではなく、専用のディレクトリとポートを指定した使い捨てインスタンスで試してください。この例ではUIが `http://127.0.0.1:18901` で開きます。
 
@@ -81,7 +81,7 @@ curl -s -x http://127.0.0.1:18902 -X POST http://127.0.0.1:18911/api/orders \
 <a id="or-open-a-browser-that-is-already-wired"></a>
 ### 設定済みのブラウザを開く
 
-Sniperから、プロキシと証明書が設定済みのブラウザを直接開けます。トップバーまたは空の履歴画面にある **Open browser** をクリックします。横の矢印メニューに全ブラウザが表示され、既定ブラウザの印と **Make default** があります。チェックボックスの **Let an agent drive it**（`--agent`）と **Throwaway profile (discard logins on quit)**（`--fresh`）はその回の起動にのみ適用されます。
+Sniperから、プロキシと証明書が設定済みのブラウザを直接開けます。トップバーまたは空の履歴画面にある **Open browser** をクリックします。横の矢印メニューにインストール済みのブラウザが表示され、既定ブラウザの印と **Make default** があります。**More browsers…** で残りのブラウザとインストール用リンクが表示されます。チェックボックスの **Let an agent drive it**（`--agent`）と ブラウザ終了時に削除される **Throwaway profile**（`--fresh`）はその回の起動にのみ適用されます。
 
 CLIからの実行例：
 
@@ -228,7 +228,7 @@ UIでは履歴の行をクリックすると詳細パネルが開きます。CLI
 
 ## レスポンスを描画する
 
-HTTP履歴、Replay、Fuzzer結果の **Render** タブは、スクリプト・フォーム・リンク・ネットワークアクセスを無効にしたサンドボックスフレーム内でHTMLと画像を描画します。**Settings ▸ Display ▸ Render ▸ Load images, styles and fonts** を有効にすると、ページが参照する画像・スタイルシート・フォントをSniperとプロキシチェーン経由で取得します。これらのリクエストは対象サイトおよびページが参照する外部ホストへ送信され、HTTP履歴には記録されません。スクリプトは一切実行されません。
+HTTP履歴、Replay、Fuzzer結果の **Render** タブは、スクリプト・フォーム・リンク・ネットワークアクセスを無効にしたサンドボックスフレーム内でHTMLと画像を描画します。**Settings ▸ Display ▸ Load images, styles and fonts in Render** を有効にすると、ページが参照する画像・スタイルシート・フォントをSniperとプロキシチェーン経由で取得します。これらのリクエストは対象サイトおよびページが参照する外部ホストへ送信され、HTTP履歴には記録されません。スクリプトは一切実行されません。
 
 ## 履歴でのFindings表示
 
@@ -243,7 +243,7 @@ curl -s -x http://127.0.0.1:18902 http://sniper/cert/root.pem -o /tmp/sniper-doc
 openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 ```
 
-プロキシ経由のブラウザで `http://sniper`（または `https://sniper`）を開くと **Download PEM** と **Download DER** ボタンがあります。DER形式は `http://sniper/cert/root.der` およびローカルAPIの `/api/certificates/root.der` からも取得できます。デスクトップUIでは **Capture ▸ Settings ▸ Root CA** から格納フォルダを開けます。
+プロキシ経由のブラウザで `http://sniper`（または `https://sniper`）を開くと **Download PEM** と **Download DER** ボタンがあります。DER形式は `http://sniper/cert/root.der` およびローカルAPIの `/api/certificates/root.der` からも取得できます。デスクトップUIでは **Settings ▸ Runtime ▸ Certificate authority ▸ Open folder** から格納フォルダを開けます。
 
 ルートCAを信頼したマシンは、秘密鍵を持つ者が署名した**あらゆる**ホストの証明書を受け入れます。秘密鍵はデータディレクトリ内に平文で保存されています。テスト用マシンでのみ信頼し、作業が終わったら削除してください。
 
@@ -328,8 +328,8 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 ## このツールができないこと
 
 - プロキシを経由しないクライアントの通信はキャプチャしません。
-- 証明書ピンニングを行うアプリはSniperのルートCAを拒否します。**Capture ▸ Settings** の **TLS passthrough** にホストを追加すると、復号せずトンネル通過させます。
-- MITM経路のクライアント側はHTTP/1.1で話すため、HTTP/2固有の問題の検証には向きません。
+- 証明書ピンニングを行うアプリはSniperのルートCAを拒否します。**Capture ▸ Settings** の **TLS passthrough** にホストを追加すると、復号せずトンネル通過させます。HTTP履歴のリクエスト数の横にある **hosts not read** には、アプリが証明書を拒否したか接続を切ったホストが並び、そこから通過させることもできます。`sniper-cli capture http unread` でも同じ一覧を出力できます。
+- MITM経路のクライアント側はHTTP/1.1で話します。gRPCクライアントのようにHTTP/2だけを提示するクライアントは例外です。そのため、ブラウザのHTTP/2固有の問題の検証には向きません。
 - CLIが対応する機能は `sniper-cli manifest` で一覧できます。履歴のインスコープ切替とToolsタブはCLI対象外です。
 - Findingsは通過済みトラフィックに対するパッシブ検査の結果であり、自動でクロールやプローブは行いません。各問題はホスト・エンドポイント・値ごとに1件として記録され、最初に検出したリクエストへリンクします。
 

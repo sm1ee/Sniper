@@ -17,8 +17,7 @@ for (const activeSession of [null, undefined, session("old-active", true)]) {
   test(`empty dashboard has a neutral status with ${JSON.stringify(activeSession)} workspace metadata`, () => {
     const f = fixture([], activeSession, "old-selection");
     f.c.renderDashboard();
-    assert.equal(f.els.dashboardCurrentSessionPath.textContent, "");
-    assert.equal(f.els.dashboardCurrentSessionStorage.hidden, true);
+    assert.equal(f.els.dashboardDetail.innerHTML, "");
     assert.equal(f.state.selectedSessionId, null);
     assert.equal(f.state.activeSession, activeSession, "rendering must not change workspace ownership");
   });
@@ -28,7 +27,7 @@ test("an active selected saved session keeps its active mark", () => {
   const active = session("current", true);
   const f = fixture([active], active, active.id);
   f.c.renderDashboard();
-  assert.match(f.els.dashboardSessionsBody.innerHTML, /class="history-row selected session-active" data-id="current"/);
+  assert.match(f.els.dashboardSessionsBody.innerHTML, /class="history-row selected session-active session-receiving" data-id="current"/);
 });
 
 test("a stored selected session carries no active mark", () => {
@@ -36,7 +35,7 @@ test("a stored selected session carries no active mark", () => {
   const f = fixture([active, stored], active, stored.id);
   f.c.renderDashboard();
   assert.match(f.els.dashboardSessionsBody.innerHTML, /class="history-row selected" data-id="stored"/);
-  assert.match(f.els.dashboardSessionsBody.innerHTML, /class="history-row session-active" data-id="current"/);
+  assert.match(f.els.dashboardSessionsBody.innerHTML, /class="history-row session-active session-receiving" data-id="current"/);
 });
 
 test("clearing the dashboard list removes a previously active mark", () => {
@@ -46,6 +45,6 @@ test("clearing the dashboard list removes a previously active mark", () => {
   f.state.sessions.splice(0);
   f.c.renderDashboard();
   assert.doesNotMatch(f.els.dashboardSessionsBody.innerHTML, /session-active/);
-  assert.equal(f.els.dashboardCurrentSessionStorage.hidden, true);
+  assert.equal(f.els.dashboardDetail.innerHTML, "");
   assert.equal(f.state.activeSession, active);
 });

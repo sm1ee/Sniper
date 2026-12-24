@@ -27,11 +27,12 @@ test('a 0x0D byte comes back with Undo after Fields apply',()=>{
  assert.equal(f.undo(),true);assert.equal(f.a.requestText,before);
  assert.equal(f.redo(),true);assert.match(f.a.requestText,/CA4=$/);
 });
-test('auto length off rejects size change before state/editor mutation',()=>{
- const f=fixture(false),before=f.a.requestText;
- assert.throws(()=>f.provider().applyFields(f.snapshot(),Uint8Array.from([8,128,1])),/Content-Length/);
+test('auto length off keeps the length that is written when the body changes size',()=>{
+ const f=fixture(false),before=f.a.requestText,length=/Content-Length: .*/.exec(before)[0];
+ f.provider().applyFields(f.snapshot(),Uint8Array.from([8,128,1]));
  // The editor shows the binary body as bytes; the draft keeps Base64.
- assert.equal(f.a.requestText,before);assert.equal(f.cv().getText(),f.context.rawRequestWithBinaryBody(before));assert.equal(f.undo(),false);
+ assert.match(f.a.requestText,/CIAB$/);assert.ok(f.a.requestText.includes(length));assert.equal(f.cv().getText(),f.context.rawRequestWithBinaryBody(f.a.requestText));
+ assert.equal(f.undo(),true);assert.equal(f.a.requestText,before);
 });
 test('owner and edit-and-revert revision prevent stale apply',()=>{
  const f=fixture(true),s=f.snapshot();f.edit(f.cv().getContent().length,f.cv().getContent().length,' ');f.undo();
@@ -71,7 +72,7 @@ test('CBOR actual Replay apply preserves framing undo and stale guards',()=>{
  f.provider().applyFields(s,Uint8Array.from([0x62,97,98]));assert.match(f.a.requestText,/Content-Length: 3/);assert.match(f.a.requestText,/YmFi$/);
  assert.equal(f.undo(),true);assert.equal(f.a.requestText,before);assert.equal(f.redo(),true);
  assert.throws(()=>f.provider().applyFields(s,Uint8Array.from([1])),/stale-source/);
- const g=fixture(false,'cbor');assert.throws(()=>g.provider().applyFields({...g.snapshot(),format:'cbor'},Uint8Array.from([0x62,97,98])),/Content-Length/);
+ const g=fixture(false,'cbor'),length=/Content-Length: .*/.exec(g.a.requestText)[0];g.provider().applyFields({...g.snapshot(),format:'cbor'},Uint8Array.from([0x62,97,98]));assert.match(g.a.requestText,/YmFi$/);assert.ok(g.a.requestText.includes(length));
 });
 
 for (const format of ['protobuf', 'msgpack', 'cbor']) {

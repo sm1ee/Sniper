@@ -82,7 +82,7 @@ function fixture({ labels = ['Start', 'Sign in', 'Finish'], invalid = [1], store
     'bumpSequenceDraftVersion', 'syncSequenceStepFromDom', 'currentSequenceSessionId', 'isCurrentSequenceSession',
     'isCurrentSequenceRun', 'runCurrentSequence', 'buildEditableRawRequest', 'parseEditableRawRequest', 'splitRawHttpMessage',
     'normalizeReplayHttpVersion', 'replayHttpVersionFromText', 'parseReplayHttpVersionToken', 'headerValue', 'normalizedHeaders',
-    'mergeHeaders', 'headerNameEquals', 'decodedBase64Length', 'isBase64Text', 'editableRequestBodyLength', 'validateRawHttpBodyFraming', 'escapeHtml',
+    'mergeHeaders', 'headerNameEquals', 'decodedBase64Length', 'editableRequestBodyLength', 'validateRawHttpBodyFraming', 'escapeHtml',
     'onClickWithProgress', 'withButtonProgress'];
   if (/^function sequenceRequestErrorMessage\(/m.test(appSource)) names.push('sequenceRequestErrorMessage');
   c = loadFunctions(names, { state, document, TextEncoder, URL, btoa, atob, workspaceLoaded: true, workspaceStateGeneration: 1,

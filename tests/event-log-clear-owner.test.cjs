@@ -12,10 +12,10 @@ function deferred() {
 }
 const response = payload => ({ ok: true, json: async () => payload });
 const entry = id => ({ id, captured_at: "2026-01-01", level: "info", source: "fixture", title: id, message: "Saved event" });
-const fallback = "Failed to clear event log.";
+const fallback = "Could not clear the event log.";
 
 function fixture() {
-  const requests = [], reads = [], actions = [], renders = [], toasts = [], errors = [], timers = new Map();
+  const requests = [], questions = [], reads = [], actions = [], renders = [], toasts = [], errors = [], timers = new Map();
   const state = { activeSession: { id: "session-a", name: "Active A", active: true },
     sessions: [], selectedSessionId: "session-a", replayTabs: [], _itemsVersion: 0,
     activeTool: "logger", activeProxyTab: "http-history", eventLog: [entry("saved-a")] };
@@ -25,17 +25,18 @@ function fixture() {
     classList: { add: (...names) => names.forEach(name => classes.add(name)), remove: (...names) => names.forEach(name => classes.delete(name)) },
     addEventListener: (name, callback) => listeners.set(name, callback),
   };
-  const els = { clearEventLogButton: button, eventLogStatus: {}, eventLogTableBody: {} };
+  const els = { clearEventLogButton: button, eventLogSearch: { value: "" } };
   const c = loadFunctions([
     "clearEventLog", "resetEventLogUiState", "loadEventLog", "mergeEventLogEntries", "jsonArray",
     "currentSessionId", "expectedActiveSessionIdForWrite", "sessionWritePath", "sessionQueryPath",
     "requireOkResponse", "readApiErrorMessage", "formatStructuredApiErrorMessage",
     "handleExternalSessionChanged", "reloadSessionWorkspace", "resetSessionScopedUiState", "loadSessions",
     "hasPendingWorkspaceStateSave", "canLeaveSessionAfterDraftPreflight", "onClickWithProgress", "withButtonProgress",
-    "renderEventLog", "escapeHtml",
+    "renderEventLog",
   ], {
-    state, els, URLSearchParams, EVENT_LOG_LIMIT: 500, BUTTON_PROGRESS_DELAY_MS: 180,
-    _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 3, _eventLogClearGeneration: 2,
+    state, els, URLSearchParams, EVENT_LOG_LIMIT: 500, EVENT_LOG_PAGE: 500, _eventLogIsWhole: false, _eventLogFrame: 0,
+    eventLogView: {}, newEventLogView: () => ({}), setToggleButton() {}, drawEventLog() {}, BUTTON_PROGRESS_DELAY_MS: 180,
+    renderEventLogNews() {}, _eventLogSeen: new Map(), _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 3, _eventLogClearGeneration: 2,
     workspaceLoaded: true, workspaceStateGeneration: 7, workspaceSaveDirty: false, workspaceSaveTimer: null,
     workspaceSaveInFlight: false, workspaceSaveLoopPromise: null, workspaceSaveConflictPending: false,
     wsTranscriptSaveTimer: null, sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0,
@@ -49,6 +50,7 @@ function fixture() {
     clearTimeout: id => timers.delete(id),
     preserveActiveHttpReplayDraftBeforeSessionChange: () => true,
     showToast: (...args) => toasts.push(args), formatTimestamp: value => value,
+    showConfirmDialog(message, confirm, options) { questions.push({ message, confirm, options }); },
     fetch(path, options) {
       if (options) {
         assert.equal(options.method, "DELETE");
@@ -86,13 +88,13 @@ function fixture() {
   c.renderEventLog();
   const progress = c.withButtonProgress;
   c.withButtonProgress = (...args) => { const pending = progress(...args); actions.push(pending); return pending; };
-  const start = appSource.indexOf("  onClickWithProgress(els.clearEventLogButton, () => {");
+  const start = appSource.indexOf('  els.clearEventLogButton.addEventListener("click", () => {');
   const end = appSource.indexOf("\n  });", start) + 6;
   assert.ok(start >= 0 && end > start);
   vm.runInContext(appSource.slice(start, end), c);
   function click() {
     listeners.get("click")({ currentTarget: button });
-    return actions.at(-1);
+    return questions.at(-1).confirm();
   }
   async function change(id) {
     assert.equal(c.workspaceLoaded, true);
@@ -106,18 +108,28 @@ function fixture() {
     assert.equal(c.workspaceStateGeneration, generation + 1, "production reset must advance the owner generation");
     assert.deepEqual(Array.from(state.eventLog, item => item.id), [`fresh-${id}`]);
   }
-  return { c, state, els, button, requests, reads, actions, renders, toasts, errors, timers, click, change };
+  return { c, state, els, button, questions, ask: () => listeners.get("click")(), requests, reads, actions, renders, toasts, errors, timers, click, change };
 }
 
 function take(f) {
   return { events: f.state.eventLog, rendered: f.renders.length,
     mutation: f.c._eventLogMutationGeneration, clear: f.c._eventLogClearGeneration,
-    load: f.c._eventLogLoadGeneration, status: f.els.eventLogStatus.textContent, html: f.els.eventLogTableBody.innerHTML };
+    load: f.c._eventLogLoadGeneration };
 }
 function assertIdle(f) {
   assert.equal(f.button.disabled, false); assert.equal(f.button._buttonProgress, undefined);
   assert.equal(f.button.classes.size, 0); assert.equal(f.timers.size, 0);
 }
+test("Clear asks first, and the answer counts for the log that was on screen", async () => {
+  const f = fixture(), before = take(f); f.ask();
+  const { message, confirm, options } = f.questions[0];
+  assert.match(message, /every entry .*\nThis cannot be undone\./);
+  assert.deepEqual({ ...options }, { title: "Clear event log", confirmLabel: "Clear" });
+  assert.equal(f.requests.length, 0); assert.deepEqual(take(f), before);
+  await f.change("session-b"); await confirm();
+  assert.equal(f.requests.length, 0); assert.match(f.toasts[0][0], /not cleared/); assertIdle(f);
+});
+
 const changes = {
   "A to B": f => f.change("session-b"),
   "same-ID initialized reload": f => f.change("session-a"),
@@ -185,7 +197,7 @@ test("current Clear targets its captured session once, advances counters, and re
   assert.equal(f.c._eventLogMutationGeneration, before.mutation + 1);
   assert.equal(f.c._eventLogClearGeneration, before.clear + 1);
   assert.equal(f.c._eventLogLoadGeneration, before.load);
-  assert.equal(f.renders.length, before.rendered + 1); assert.equal(f.els.eventLogStatus.textContent, "0 entries");
+  assert.equal(f.renders.length, before.rendered + 1);
   assert.deepEqual(f.toasts, []); assertIdle(f);
 });
 

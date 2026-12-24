@@ -151,3 +151,18 @@ test("the menu applies the change to the tab and clears its stale response", () 
   assert.equal(tab.requestText, lines("GET /a?b=1 HTTP/1.1", "Host: example.com"));
   assert.deepEqual(calls, ["clear", "sync", "save"]);
 });
+
+test("a target with a space moves whole", () => {
+  assert.equal(c.requestTextWithMethod("GET /find?q=x y HTTP/1.1\nHost: example.com", "POST"), lines(
+    "POST /find HTTP/1.1",
+    "Host: example.com",
+    "Content-Type: application/x-www-form-urlencoded",
+    "Content-Length: 5",
+    "",
+    "q=x y",
+  ));
+  const post = lines("POST /find?a=x y HTTP/1.1", "Host: example.com", "Content-Type: application/x-www-form-urlencoded", "Content-Length: 3", "", "b=1");
+  assert.equal(c.requestTextWithMethod(post, "GET"), lines("GET /find?a=x y&b=1 HTTP/1.1", "Host: example.com"));
+  // A line without a version stays without one.
+  assert.equal(c.requestTextWithMethod("GET /find?q=x\nHost: example.com", "POST").split("\n")[0], "POST /find");
+});

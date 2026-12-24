@@ -42,7 +42,7 @@ function fixture() {
   const renders = { http: 0, saved: 0 };
   const els = {};
   for (const name of [
-    "detailTitle", "detailTags", "attributesCount", "protocolStrip", "summaryList", "requestHeaderCount",
+    "detailTitle", "detailTags", "notesPanel", "summaryList", "requestHeaderCount",
     "responseHeaderCount", "requestHeadersBody", "responseHeadersBody", "notesCard", "requestMrToggle", "responseMrToggle",
   ]) els[name] = { classList: classes() };
   const document = {
@@ -63,9 +63,9 @@ function fixture() {
     renderFuzzerDetailPanes() { renders.saved += 1; c.syncFuzzerDetailTabs(); },
     currentSessionId: () => "synthetic-session", transactionPath: () => "/synthetic-only",
     fetch() { return new Promise(resolve => pending.push(resolve)); },
-    observeAnnotationRevision() {}, cancelHistoryDetailLoading() {}, inferProtocolState: () => ({}),
+    observeAnnotationRevision() {}, cancelHistoryDetailLoading() {}, recordProtocol: () => "HTTP/1.1", displayHost: host => host,
     normalizedHeaders: () => [], formatTimestamp: () => "-", formatSize: () => "0 B",
-    renderProtocolStrip: () => "", renderSummaryRows: () => "", renderHeaderList: () => "",
+    renderSummaryRows: () => "", renderHeaderList: () => "",
   });
   const declaration = appSource.match(/^const viewTabs = .+;$/m)?.[0];
   assert.ok(declaration);

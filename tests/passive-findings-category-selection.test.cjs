@@ -95,7 +95,7 @@ test("an empty refresh retains the category for later matching and unrelated arr
   f.choose("custom-check");
   f.render([]);
   assert.equal(f.category.value, "custom-check");
-  assert.match(f.els.findingsBody.innerHTML, /No findings yet\./);
+  assert.match(f.els.findingsBody.innerHTML, /No findings yet/);
 
   f.render([row("header", "header")]);
   assert.equal(f.category.value, "custom-check");
@@ -180,7 +180,7 @@ for (const transition of ["cleared findings", "changed session"]) {
     assert.equal(f.els.findingsFilterSearch.value, "saved");
     assert.equal(f.els.findingsFilterSeverity.value, "info");
     assert.equal(f.els.findingsInScopeOnly.checked, true);
-    assert.match(f.els.findingsBody.innerHTML, /No findings yet\./);
+    assert.match(f.els.findingsBody.innerHTML, /No findings yet/);
 
     f.render([row("new-header", "header")]);
     assert.deepEqual(f.ids(), []);

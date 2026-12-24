@@ -120,3 +120,30 @@ test("turning Intercept off sends one runtime write and reads both queues again"
   assert.deepEqual(reloads, ["requests", "responses"]);
   assert.equal(state.runtime.intercept_enabled, false);
 });
+
+// What the browser sent by itself is hidden unless the Scope names its host, so
+// a Scope that sniper-cli sets changes which rows an open HTTP list has.
+test("an open HTTP list takes a Scope that another client set, and is read again for it alone", async () => {
+  const scope = { scope_patterns: ["app.example.com"], excluded_scope_patterns: [], http_capture_enabled: true };
+  const f = fixture([scope, { ...scope }]);
+  Object.assign(f.state, { activeProxyTab: "http-history" });
+  Object.assign(f.state.runtime, { scope_patterns: [], excluded_scope_patterns: [] });
+  let reloads = 0;
+  f.c._lastHttpHistoryFallbackPoll = Date.now();
+  f.c.HTTP_HISTORY_POLL_FALLBACK_MS = 30_000;
+  f.c.scheduleRefresh = () => { reloads += 1; };
+  await f.c.pollAuxiliaryData();
+  assert.deepEqual(f.state.runtime.scope_patterns, ["app.example.com"]);
+  assert.equal(reloads, 1);
+  f.c._lastRuntimePoll = 0;
+  await f.c.pollAuxiliaryData();
+  assert.deepEqual([f.reads.length, reloads], [2, 1], "the same Scope is no reason to read the list");
+
+  // Where another screen learns of it first, HTTP has to know by the time it is opened.
+  const g = fixture([scope]);
+  Object.assign(g.state.runtime, { scope_patterns: [], excluded_scope_patterns: [] });
+  let marked = 0;
+  g.c.scheduleRefresh = () => { marked += 1; };
+  await g.c.pollAuxiliaryData();
+  assert.deepEqual([g.state.activeProxyTab, marked], ["intercept", 1]);
+});

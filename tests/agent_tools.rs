@@ -11,13 +11,18 @@ use std::{
     time::Duration,
 };
 
-use axum::{extract::Path, http::HeaderMap, routing::get};
+use axum::{
+    extract::Path,
+    http::{HeaderMap, HeaderName},
+    routing::get,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sniper::{
     agent::{Answer, AskState, Kind, Mode, Step, Turn, What},
     config::AppConfig,
     match_replace::MatchReplaceRule,
+    model::{HeaderRecord, MessageRecord, TransactionRecord},
     state::AppState,
 };
 use tokio::{
@@ -27,6 +32,9 @@ use tokio::{
     task::JoinHandle,
 };
 use uuid::Uuid;
+
+#[path = "agents/devtools.rs"]
+mod devtools;
 
 const SESSION: &str = "4f1c9a7d2b8e60531122334455667788";
 const TOKEN: &str = "fixture-token-0123456789abcdef";
@@ -78,6 +86,14 @@ fn shop(seen: Seen) -> axum::Router {
             get(|| async { format!(r#"{{"access_token":"{TOKEN}"}}"#) }),
         )
         .route(
+            "/search",
+            axum::routing::post(|body: String| async move { format!("found {body}") }),
+        )
+        .route(
+            "/picture/:width",
+            get(|Path(width): Path<u32>| async move { picture(width) }),
+        )
+        .route(
             "/long",
             get(|| async {
                 (0..3000)
@@ -85,6 +101,14 @@ fn shop(seen: Seen) -> axum::Router {
                     .collect::<String>()
             }),
         )
+}
+
+/// As much of a PNG of 40 pixels in height as tells what it is.
+fn picture(width: u32) -> Vec<u8> {
+    let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    bytes.extend(width.to_be_bytes());
+    bytes.extend([0, 0, 0, 40, 8, 2, 0, 0, 0]);
+    bytes
 }
 
 struct Fixture {
@@ -114,8 +138,8 @@ impl Fixture {
                 data_dir: dir.clone(),
                 proxy_addr: "127.0.0.1:0".parse().unwrap(),
                 ui_addr: "127.0.0.1:0".parse().unwrap(),
-                max_entries: 100,
-                max_transaction_entries: 100,
+                max_entries: 1_000,
+                max_transaction_entries: 1_000,
                 body_preview_bytes: 256 * 1024,
             })
             .unwrap(),
@@ -161,6 +185,64 @@ impl Fixture {
             )
             .await;
         assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    }
+
+    /// Puts a request in History that nobody sent. One with no path is a
+    /// CONNECT tunnel.
+    async fn row(&self, scheme: &str, host: &str, path: &str) {
+        let message = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+        let (now, host) = (chrono::Utc::now(), host.to_string());
+        let record = match path {
+            "" => TransactionRecord::tunnel(now, host, Some(200), 1, message, vec![]),
+            path => TransactionRecord::http(
+                now,
+                "GET".into(),
+                scheme.into(),
+                host,
+                path.into(),
+                Some(200),
+                1,
+                message.clone(),
+                Some(message),
+                vec![],
+                None,
+                None,
+            ),
+        };
+        self.state.session().await.store.insert(record).await;
+    }
+
+    /// Puts a response in History that no server gave.
+    async fn answer(
+        &self,
+        status: u16,
+        headers: &[(&'static str, &str)],
+        body: impl AsRef<[u8]>,
+    ) -> Uuid {
+        let headers = headers
+            .iter()
+            .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+            .collect();
+        let message = |headers: &HeaderMap, body: &[u8]| {
+            MessageRecord::from_headers_and_body(headers, body, usize::MAX)
+        };
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "http".into(),
+            "shop.example.com".into(),
+            "/orders".into(),
+            Some(status),
+            1,
+            message(&HeaderMap::new(), b""),
+            Some(message(&headers, body.as_ref())),
+            vec![],
+            None,
+            None,
+        );
+        let id = record.id;
+        self.state.session().await.store.insert(record).await;
+        id
     }
 
     async fn post(&self, path: &str, body: &Value) -> reqwest::Response {
@@ -230,7 +312,7 @@ impl Fixture {
             if let Some((id, _)) = waits {
                 return id;
             }
-            let change = tokio::time::timeout(Duration::from_secs(10), changed.changed());
+            let change = tokio::time::timeout(Duration::from_secs(30), changed.changed());
             change.await.expect("a card comes up").unwrap();
         }
     }
@@ -255,6 +337,46 @@ impl Fixture {
         let (_, what) = lines.into_iter().find(|(id, _)| *id == card).unwrap();
         assert!(self.state.agents.answer(self.session, card, answer));
         (what, call.await.unwrap())
+    }
+
+    /// Another session signs in at the shop, and that is saved as user B. What
+    /// signs in there.
+    async fn save_another_sessions_sign_in(&self) -> &'static str {
+        let theirs = "5d2e8f0a1b3c4d6e7f8091a2b3c4d5e6";
+        self.save_as_user_b(theirs).await;
+        theirs
+    }
+
+    async fn save_as_user_b(&self, theirs: &str) {
+        let made = json!({ "name": "Other", "activate": false });
+        let made = self.post("/api/sessions", &made).await;
+        let made: Value = made.json().await.unwrap();
+        let other = made["id"].as_str().unwrap().to_string();
+        let request = json!({
+            "session_id": other,
+            "request": {
+                "scheme": "http", "host": self.shop, "method": "GET", "path": "/orders/7",
+                "headers": [{ "name": "Host", "value": self.shop },
+                    { "name": "Cookie", "value": format!("session={theirs}") }],
+            },
+        });
+        let save = json!({ "session_id": other, "request": "1", "name": "user B" });
+        for (path, body) in [("/api/replay/send", request), ("/api/sign-ins", save)] {
+            let done = self.post(path, &body).await;
+            assert!(done.status().is_success(), "{}", done.text().await.unwrap());
+        }
+    }
+
+    /// The person has every Replay tab go to the shop by another name.
+    async fn move_tabs_to_localhost(&self) {
+        let change = |workspace: &mut Value| {
+            for tab in workspace["replay"]["tabs"].as_array_mut().unwrap() {
+                let text = tab["request_text"].as_str().unwrap();
+                tab["request_text"] = json!(text.replace("127.0.0.1", "localhost"));
+                tab["target_host"] = json!("localhost");
+            }
+        };
+        self.save_as_the_window(change).await;
     }
 
     fn last_step(&self) -> Step {
@@ -341,7 +463,7 @@ impl Tools {
         self.waiting.lock().unwrap().insert(id, answer);
         self.write(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await;
-        let answered = tokio::time::timeout(Duration::from_secs(20), answered);
+        let answered = tokio::time::timeout(Duration::from_secs(30), answered);
         answered.await.expect("an answer in time").unwrap()
     }
 
@@ -389,6 +511,8 @@ async fn the_agent_gets_its_tools_only_from_the_panel() {
             "replay_open",
             "replay_send",
             "finding_add",
+            "browser_read",
+            "browser_do",
             "show",
             "sequence_save",
             "fuzzer_run",
@@ -404,7 +528,7 @@ async fn the_agent_gets_its_tools_only_from_the_panel() {
     // Without a run there is nobody to ask, and a run that ended is none.
     for token in [None, Some("ended")] {
         let output = tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(30),
             command(&fixture, token).stdin(Stdio::null()).output(),
         );
         assert!(
@@ -412,6 +536,55 @@ async fn the_agent_gets_its_tools_only_from_the_panel() {
             "{token:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_response_that_is_a_picture_is_given_as_one() {
+    let fixture = Fixture::start().await;
+    for path in ["/picture/900", "/picture/2001", "/orders/1"] {
+        fixture.capture(path).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let read = async |request: Value| {
+        let params = json!({ "name": "request_read", "arguments": request });
+        let answer = tools.request("tools/call", params).await;
+        let result = answer["result"].as_object().unwrap().clone();
+        // With either of these a program leaves out the picture.
+        assert_eq!(result["isError"], false, "{answer}");
+        assert!(!result.contains_key("structuredContent"), "{answer}");
+        let content = result["content"].as_array().unwrap().clone();
+        let text = content[0]["text"].as_str().unwrap().to_string();
+        (text, content[1..].to_vec())
+    };
+    let shown = json!({
+        "type": "image", "mimeType": "image/png", "data": STANDARD.encode(picture(900)),
+    });
+    let (text, more) = read(json!({ "request": 1 })).await;
+    assert!(text.contains("GET /picture/900"), "{text}");
+    assert!(
+        text.contains("(image/png, 900 × 40 pixels, 29 bytes)"),
+        "{text}"
+    );
+    assert_eq!(more, [shown]);
+
+    // Its size and its type in words where it is too large, and nothing with
+    // what is asked for beside it or with a response that is none.
+    let (text, more) = read(json!({ "request": 2 })).await;
+    let says =
+        "(image/png, 2001 × 40 pixels, 29 bytes. An image can have 2000 pixels on a side at most.)";
+    assert!(text.contains(says), "{text}");
+    assert!(more.is_empty());
+    for other in [
+        json!({ "request": 1, "request_body_from": 0 }),
+        json!({ "request": 3 }),
+    ] {
+        assert!(read(other).await.1.is_empty());
+    }
+    // Who reads on in it wants its bytes.
+    let (text, more) = read(json!({ "request": 1, "response_body_from": 8 })).await;
+    assert!(text.contains("(binary, 29 bytes; 8 to 29 here)"), "{text}");
+    assert!(text.contains(" 49 48 44 52 "), "{text}");
+    assert!(more.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -427,9 +600,9 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
         .unwrap();
     for part in [
         "GET /me HTTP/1.1".to_string(),
-        format!("cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]"),
-        format!("authorization: Bearer {HIDDEN} 3]"),
-        format!("x-api-key: {HIDDEN} 4]"),
+        format!("Cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]"),
+        format!("Authorization: Bearer {HIDDEN} 3]"),
+        format!("X-Api-Key: {HIDDEN} 4]"),
         format!("set-cookie: session={HIDDEN} 5]; Path=/; HttpOnly"),
         "200".to_string(),
         r#""user":"alice""#.to_string(),
@@ -440,7 +613,7 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
     let other = tools.call("request_read", json!({ "request": 2 })).await;
     assert!(other
         .unwrap()
-        .contains(&format!("cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]")));
+        .contains(&format!("Cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]")));
     // The shop repeats the cookie in its body.
     let found = tools
         .call("history_search", json!({ "contains": "session" }))
@@ -448,6 +621,10 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
         .unwrap();
     let newest = found.find("#2 GET").expect("the second request");
     assert!(newest < found.find("#1 GET").unwrap(), "{found}");
+    assert!(found.ends_with("\nFirst: #1\n"), "{found}");
+    let hidden = json!({ "contains": SESSION });
+    let hidden = tools.call("history_search", hidden).await.unwrap();
+    assert_eq!(hidden, "No request has it.\n");
     let first = json!({ "contains": "session", "limit": 1 });
     let first = tools.call("history_search", first).await.unwrap();
     assert!(
@@ -501,6 +678,438 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
     )));
 }
 
+// A value of less than 16 characters is found by the name of its header alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_sign_in_value_is_hidden_by_the_name_of_its_header() {
+    let fixture = Fixture::start().await;
+    let headers = |headers: &[(&'static str, &str)]| {
+        let headers = headers
+            .iter()
+            .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()));
+        MessageRecord::from_headers_and_body(&headers.collect(), b"", 0)
+    };
+    let request = headers(&[
+        ("accept", "*/*"),
+        ("authorization", "Basic YWRtaW46cHc="),
+        ("x-api-key", "k-55231"),
+        (
+            "cookie",
+            "PHPSESSID=q1w2e3r; theme=a-name-that-is-long-enough-to-cut; lang=en",
+        ),
+        ("x-last", "end"),
+    ]);
+    let response = headers(&[
+        ("server", "nginx/1.18.0"),
+        ("set-cookie", "PHPSESSID=q9w8e7r; Path=/"),
+    ]);
+    let record = TransactionRecord::http(
+        chrono::Utc::now(),
+        "GET".into(),
+        "https".into(),
+        "shop.example.com".into(),
+        "/me".into(),
+        Some(200),
+        1,
+        request,
+        Some(response),
+        vec![],
+        None,
+        None,
+    );
+    let session = fixture.state.session().await;
+    session.store.insert(record).await;
+    let rule: MatchReplaceRule = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "Sign in",
+        "scope": "request", "target": "header_name",
+        "search": "", "replace": "Cookie: PHPSESSID=q1w2e3r", "regex": false,
+        "case_sensitive": false,
+    }))
+    .unwrap();
+    session.match_replace.replace_all(vec![rule]).await;
+    let rescan = format!("/api/findings/rescan?session_id={}", fixture.session);
+    assert!(fixture
+        .post(&rescan, &json!({}))
+        .await
+        .status()
+        .is_success());
+    let (tools, _messages) = fixture.agent();
+
+    let mut read = Vec::new();
+    for (contains, shown) in [
+        ("authorization", "authorization: Basic [hidden by Sniper]"),
+        ("x-api-key", "x-api-key: [hidden by Sniper]"),
+        (
+            "phpsessid",
+            "set-cookie: PHPSESSID=[hidden by Sniper]; Path=/",
+        ),
+        ("nginx/1.18", "server: nginx/1.18.0"),
+        // Far behind the name of its header, and right behind such a header.
+        ("lang", "request-headers\n"),
+        ("x-last", "x-last: end"),
+    ] {
+        let search = json!({ "contains": contains });
+        let found = tools.call("history_search", search).await.unwrap();
+        assert!(found.contains(shown), "{shown} in {found}");
+        read.push(found);
+    }
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let cookie = list.lines().find(|line| line.contains("PHPSESSID"));
+    let id = cookie.unwrap_or_else(|| panic!("{list}")).split(' ').next();
+    let finding = tools.call("findings_read", json!({ "id": id })).await;
+    let finding = finding.unwrap();
+    assert!(finding.contains("; Path=/"), "{finding}");
+    read.push(finding);
+    let rules = json!({ "operation": "capture.auto_replace.list" });
+    read.push(tools.call("action", rules).await.unwrap());
+    let values = ["q1w2e", "q9w8e", "YWRtaW4", "k-55"];
+    read.retain(|text| values.iter().any(|value| text.contains(value)));
+    assert!(read.is_empty(), "{read:#?}");
+}
+
+// A changed answer read as the shop's, so the agent could report what the shop
+// never said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_is_told_what_sniper_did_to_a_request() {
+    let fixture = Fixture::start().await;
+    let session = fixture.state.session().await;
+    let rule = |scope: &str, target: &str, search: &str, replace: &str| -> MatchReplaceRule {
+        serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": format!("Swap the {target}"),
+            "scope": scope, "target": target, "search": search, "replace": replace,
+            "regex": false, "case_sensitive": true,
+        }))
+        .unwrap()
+    };
+    let rules = vec![
+        rule("response", "body", "alice", "administrator"),
+        rule("request", "path", "/orders/2", "/orders/1"),
+    ];
+    session.match_replace.replace_all(rules).await;
+    fixture.capture("/me").await;
+    // What the proxy keeps of a request that Intercept dropped, and of an
+    // answer that ended early.
+    for (status, body, note) in [
+        (
+            403,
+            "Request dropped in intercept.",
+            "Request dropped in intercept.",
+        ),
+        (
+            200,
+            "only this",
+            "Failed to read upstream response body: error decoding response body",
+        ),
+    ] {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+        let message =
+            |body: &str| MessageRecord::from_headers_and_body(&headers, body.as_bytes(), 1024);
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            "/me".into(),
+            Some(status),
+            1,
+            message(""),
+            Some(message(body)),
+            vec![note.into()],
+            None,
+            None,
+        );
+        session.store.insert(record.clone()).await;
+        if status == 200 {
+            // One that no page made is listed too, and says so.
+            let mut own = record;
+            own.id = Uuid::new_v4();
+            own.notes.clear();
+            own.request.headers = ["site: none", "mode: no-cors", "dest: empty"]
+                .map(|it| it.split_once(": ").unwrap())
+                .map(|(name, value)| HeaderRecord {
+                    name: format!("sec-fetch-{name}"),
+                    value: value.into(),
+                })
+                .into();
+            session.store.insert(own).await;
+        }
+    }
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let (tools, _messages) = fixture.agent();
+    let read = |number: u64| {
+        let tools = tools.clone();
+        async move {
+            let request = json!({ "request": number });
+            tools.call("request_read", request).await.unwrap()
+        }
+    };
+
+    let changed = read(1).await;
+    for part in [
+        "Replace rule applied to the response: Swap the body",
+        "Sniper changed this response",
+        r#"{"user":"alice","#,
+        r#"{"user":"administrator","#,
+    ] {
+        assert!(changed.contains(part), "{part} in {changed}");
+    }
+    assert!(!changed.contains("changed this request"), "{changed}");
+    assert_hidden("the original", &changed);
+    let dropped = read(2).await;
+    assert!(dropped.contains("Sniper wrote this response"), "{dropped}");
+    let ended = read(3).await;
+    assert!(ended.contains("Failed to read upstream"), "{ended}");
+    assert!(!ended.contains("Sniper wrote this response"), "{ended}");
+
+    let rows = tools.call("history_search", json!({})).await.unwrap();
+    let row = |number: u64| {
+        let begins = format!("#{number} ");
+        let row = rows.lines().find(|line| line.starts_with(&begins));
+        row.unwrap_or_else(|| panic!("{rows}")).to_string()
+    };
+    assert!(row(1).contains(" B, changed by Sniper"), "{rows}");
+    assert!(row(2).ends_with("29 B, note: Request dropped in intercept."));
+    assert!(!row(3).contains("changed"), "{rows}");
+    assert!(!row(3).contains("browser"), "{rows}");
+    assert!(row(4).ends_with(" B, sent by the browser itself"), "{rows}");
+
+    let url = format!("http://{}/orders/2", fixture.shop);
+    let open = json!({ "label": "Order", "url": url });
+    tools.call("replay_open", open).await.unwrap();
+    let sent = tools.call("replay_send", json!({ "tab": 1 })).await;
+    let sent = sent.unwrap();
+    for part in [
+        "Sniper changed this request",
+        "- GET /orders/2 HTTP/1.1",
+        "+ GET /orders/1 HTTP/1.1",
+        "Swap the path",
+        "order 1",
+    ] {
+        assert!(sent.contains(part), "{part} in {sent}");
+    }
+}
+
+// A picture, a protobuf message or a reply of a relayed service was "(binary,
+// 1026 bytes)", two more than it had, and nothing gave the bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_data_is_shown_as_bytes_without_what_signs_in() {
+    let fixture = Fixture::start().await;
+    let session = fixture.state.session().await;
+    let counted: Vec<u8> = (0..1024).map(|at| (at % 256) as u8).collect();
+    let password = concat!("hunt", "er22x");
+    let form = [&b"\xff\x01\x0e"[..], b"password=", password.as_bytes()].concat();
+    let form = [&form, &b"\xe9\x12shop"[..]].concat();
+    let wide = format!("password={password}");
+    let wide: Vec<u8> = wide.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let wide = [&b"\xff\xfe"[..], &wide].concat();
+    // One that begins in the first part, and ends behind it.
+    let long = [&[0xff; 240][..], b"password=", password.as_bytes()].concat();
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/octet-stream".parse().unwrap());
+    for body in [&counted, &form, &wide, &long] {
+        let message = |body: &[u8]| MessageRecord::from_headers_and_body(&headers, body, 4096);
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "POST".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            "/upload".into(),
+            Some(200),
+            1,
+            message(body),
+            Some(message(b"")),
+            vec![],
+            None,
+            None,
+        );
+        session.store.insert(record).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let read = |request: Value| tools.call("request_read", request);
+
+    let first = read(json!({ "request": 1 })).await.unwrap();
+    for part in [
+        "(binary, 1024 bytes; 0 to 256 here)",
+        "0040  40 41 42 43 44 45 46 47 48 49 4a 4b 4c 4d 4e 4f  @ABCDEFGHIJKLMNO",
+        "`request_body_from`: 256 goes on.",
+    ] {
+        assert!(first.contains(part), "{part} in {first}");
+    }
+    assert!(!first.contains("\n0100  "), "{first}");
+    let last = read(json!({ "request": 1, "request_body_from": 768 })).await;
+    let last = last.unwrap();
+    assert!(last.contains("\n03f0  f0 f1"), "{last}");
+    assert!(!last.contains("goes on"), "{last}");
+
+    let hex = |text: &str| -> String { text.bytes().map(|byte| format!("{byte:02x} ")).collect() };
+    for number in [2, 3, 4] {
+        let shown = read(json!({ "request": number })).await.unwrap();
+        assert!(
+            shown.contains("something in it is hidden)"),
+            "{number}: {shown}"
+        );
+        for part in ["hunt", "h.u.n.t", &hex("hunt"), "68 00 75 00"] {
+            assert!(!shown.contains(part), "{number}: {part} in {shown}");
+        }
+    }
+    let shown = read(json!({ "request": 2 })).await.unwrap();
+    assert!(shown.contains("password=[hidden"), "{shown}");
+    assert!(shown.contains("shop"), "{shown}");
+
+    // What was relayed comes from another place, and through `action`.
+    let (host, port) = fixture.shop.split_once(':').unwrap();
+    let line = [b"password: ", password.as_bytes(), b"\r\n\xff"].concat();
+    let mut relayed = String::new();
+    for message in [
+        &b"\0\x01\x02\x03\xff"[..],
+        &form,
+        b"Cookie: s=q1w2e3r\r\n\xff",
+        &line,
+    ] {
+        let sent = fixture
+            .post(
+                &format!("/api/tcp/replay?session_id={}", fixture.session),
+                &json!({
+                    "target_host": host, "target_port": port.parse::<u16>().unwrap(),
+                    "tls": false, "wait_ms": 50, "messages": [STANDARD.encode(message)],
+                }),
+            )
+            .await;
+        let sent: Value = sent.json().await.unwrap();
+        let input = json!({ "operation": "tcp.get", "input": { "id": sent["id"] } });
+        relayed += &tools.call("action", input).await.unwrap();
+    }
+    for part in [
+        "0000  00 01 02 03 ff ",
+        "password=[hidden",
+        "Cookie: s=[hidden",
+    ] {
+        assert!(relayed.contains(part), "{part} in {relayed}");
+    }
+    for part in ["hunt", &hex("hunt"), "q1w2e3r"] {
+        assert!(!relayed.contains(part), "{part} in {relayed}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_responses_are_told_by_what_differs() {
+    let fixture = Fixture::start().await;
+    let json = |date: &'static str, cookie: String| {
+        [
+            ("content-type", "application/json".to_string()),
+            ("date", date.to_string()),
+            ("set-cookie", format!("session={cookie}; Path=/")),
+        ]
+    };
+    let one = json("Thu, 24 Dec 2026 10:00:00 GMT", SESSION.into());
+    let one = one.each_ref().map(|(name, value)| (*name, value.as_str()));
+    let body = format!(
+        r#"{{"id":1002,"owner":"alice","access_token":"{TOKEN}","password":"swordfish1","coupon":"X"}}"#
+    );
+    let first = fixture.answer(200, &one, &body).await;
+    let two = json("Thu, 24 Dec 2026 10:00:05 GMT", NEXT_SESSION.into());
+    let two = two.each_ref().map(|(name, value)| (*name, value.as_str()));
+    let body = format!(
+        r#"{{"id":1003,"owner":"alice","access_token":"{TOKEN}","password":"swordfish2","total":12}}"#
+    );
+    let second = fixture.answer(403, &two, &body).await;
+    let (tools, _messages) = fixture.agent();
+
+    let read = json!({ "request": 2, "compared_to": 1 });
+    let read = tools.call("request_read", read).await.unwrap();
+    for part in [
+        "#2 GET http://shop.example.com/orders compared to #1 GET http://shop.example.com/orders"
+            .to_string(),
+        "6 changes".to_string(),
+        "status: 200 -> 403".to_string(),
+        "id: 1002 -> 1003".to_string(),
+        r#"coupon: "X" -> (none)"#.to_string(),
+        "total: (none) -> 12".to_string(),
+        "date: Thu, 24 Dec 2026 10:00:00 GMT -> Thu, 24 Dec 2026 10:00:05 GMT".to_string(),
+    ] {
+        assert!(read.contains(&part), "{part} in {read}");
+    }
+    // A value that is hidden is told by its number.
+    let (real, noise) = read.split_once("By themselves").expect("both kinds");
+    let hidden = |text: &str, name: &str| {
+        let line = text.lines().find(|line| line.starts_with(name));
+        let line = line.unwrap_or_else(|| panic!("{name} in {read}"));
+        assert_eq!(line.matches(HIDDEN).count(), 2, "{line}");
+    };
+    hidden(real, "password: \"");
+    hidden(real, "set-cookie: session=");
+    assert_eq!(noise.matches(" -> ").count(), 1, "{read}");
+    assert!(!read.contains("alice"), "{read}");
+    assert!(!read.contains("swordfish"), "{read}");
+    assert_hidden("a comparison", &read);
+    assert_eq!(fixture.last_step().text, "Compared GET /orders with #1");
+
+    // The command line gives the same as data, with nothing hidden.
+    let output = Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+        .args(["capture", "http", "compare"])
+        .args([first.to_string(), second.to_string()])
+        .env("SNIPER_DATA_DIR", &fixture.dir)
+        .env("SNIPER_API_ADDR", &fixture.api)
+        .env_remove("SNIPER_AGENT_TOKEN")
+        .output()
+        .await
+        .unwrap();
+    let told: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        (&told["real"], &told["noise"]),
+        (&json!(6), &json!(1)),
+        "{told}"
+    );
+    assert_eq!(
+        told["changes"][0],
+        json!({ "part": "status", "at": "", "old": "200", "new": "403", "noise": false })
+    );
+
+    let same = json!({ "request": 1, "compared_to": 1 });
+    let same = tools.call("request_read", same).await.unwrap();
+    assert!(same.ends_with("No changes."), "{same}");
+    for (wrong, says) in [
+        (json!({ "tab": 1, "compared_to": 1 }), "goes with"),
+        (
+            json!({ "request": 1, "compared_to": 1, "response_body_from": 5 }),
+            "goes with",
+        ),
+        (
+            json!({ "request": 1, "compared_to": 9 }),
+            "HTTP has no request #9",
+        ),
+    ] {
+        let told = tools.call("request_read", wrong).await.unwrap_err();
+        assert!(told.contains(says), "{told}");
+    }
+}
+
+/// A text is compared by the word, and a word can be a part of a hidden value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_part_of_a_hidden_value_is_told_as_a_change() {
+    let fixture = Fixture::start().await;
+    let html = [("content-type", "text/html")];
+    let page = |token: &str, name: &str| {
+        format!("<script>app({{\"access_token\":\"{token}\"}})</script><b>{name}</b>")
+    };
+    let one = page("Qm9va3M1Zm9y.c2FsZQ7MTIzNDU2", "Alice");
+    let two = page("Qm9va3M1Zm9y.cGxlYXNl8Nzg5MDEy", "Bob");
+    fixture.answer(200, &html, &one).await;
+    fixture.answer(200, &html, &two).await;
+    let (tools, _messages) = fixture.agent();
+    let read = json!({ "request": 2, "compared_to": 1 });
+    let read = tools.call("request_read", read).await.unwrap();
+    let real = "1 change:\nline 1: Alice -> Bob";
+    assert!(read.contains(real), "{read}");
+    // It is as random as the value is.
+    let noise = format!("By themselves (moments, ids, random values):\nline 1: {HIDDEN} ");
+    assert!(read.contains(&noise), "{read}");
+    assert_eq!(read.matches(HIDDEN).count(), 2, "{read}");
+    for part in ["Qm9va3M1", "c2FsZQ7", "MTIzNDU2", "cGxlYXNl8", "Nzg5MDEy"] {
+        assert!(!read.contains(part), "{part} in {read}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
     let fixture = Fixture::start().await;
@@ -530,8 +1139,8 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
         text.starts_with("GET /orders/1002?full=1 HTTP/1.1\n"),
         "{text}"
     );
-    assert!(text.contains(&format!("cookie: session={SESSION}; theme=dark")));
-    assert!(text.contains(&format!("authorization: Bearer {TOKEN}")));
+    assert!(text.contains(&format!("Cookie: session={SESSION}; theme=dark")));
+    assert!(text.contains(&format!("Authorization: Bearer {TOKEN}")));
     assert_eq!(tab["custom_label"], "Another order");
     assert_eq!(tab["opened_by"], "Claude");
     // The person stays on the tab they are on.
@@ -557,8 +1166,8 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
         text.starts_with("POST /orders/1002?full=1 HTTP/1.1\n"),
         "{text}"
     );
-    assert!(text.contains(&format!("cookie: session={SESSION}; theme=light")));
-    assert!(!text.contains("authorization"), "{text}");
+    assert!(text.contains(&format!("Cookie: session={SESSION}; theme=light")));
+    assert!(!text.contains("Authorization"), "{text}");
     assert!(
         text.contains("\nContent-Type: application/json\n"),
         "{text}"
@@ -607,6 +1216,558 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
         fixture.tab(1).await["request_text"],
         "GET /mine HTTP/1.1\nHost: example.com"
     );
+}
+
+// A name can be of another session, whose History the agent does not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_name_signs_a_request_in_only_where_it_was_saved_for() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+
+    // Nothing in this session signs in with it, and a body has it.
+    let host = json!([{ "name": "Host", "value": fixture.shop }]);
+    fixture
+        .capture_with(&format!("/orders/{theirs}"), host)
+        .await;
+
+    let (tools, _messages) = fixture.agent();
+    let open = |arguments| tools.call("replay_open", arguments);
+    let hidden = |answer: Result<String, String>| {
+        let text = format!("{answer:?}");
+        assert!(!text.contains(theirs), "{text}");
+        answer
+    };
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = hidden(read).unwrap();
+    assert!(read.contains(&format!("order {HIDDEN}")), "{read}");
+    let list = tools
+        .call("action", json!({ "operation": "sign_in.list" }))
+        .await;
+    let list = hidden(list).unwrap();
+    assert!(
+        list.contains("user B") && list.contains(&fixture.shop),
+        "{list}"
+    );
+
+    let url = format!("http://{}/me", fixture.shop);
+    let as_them = json!({ "label": "As B", "url": url, "sign_in_from": "user B" });
+    let opened = hidden(open(as_them).await).unwrap();
+    assert!(opened.contains(&format!("session={HIDDEN}")), "{opened}");
+    let tab = fixture.tab(1).await;
+    let text = tab["request_text"].as_str().unwrap();
+    assert!(text.contains(&format!("session={theirs}")), "{text}");
+    // The answer has it in its body, where no header says what it is.
+    let send = json!({ "tab": 1 });
+    let (card, told) = fixture
+        .asked(&tools, "replay_send", send, Answer::Send)
+        .await;
+    let told = hidden(told).unwrap();
+    assert!(
+        told.contains(&format!("\"cookie\":\"session={HIDDEN}")),
+        "{told}"
+    );
+    let whom = json!(card)["sign_in"].clone();
+    assert_eq!(whom, "user B", "{card:?}");
+
+    // It does not get the value for another place, and does not take it there.
+    let elsewhere = url.replace("127.0.0.1", "localhost");
+    let why = "user B was not saved for http://localhost";
+    let there = json!({ "label": "x", "url": elsewhere, "sign_in_from": "user B" });
+    let refused = hidden(open(there).await).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    // Nor is it left there for the person to send, whatever it is made of.
+    let host = json!([{ "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": format!("session={theirs}") }]);
+    fixture.capture_with("/orders/8", host).await;
+    for made_of in [
+        json!({ "tab": 1 }),
+        json!({ "from_tab": 1 }),
+        json!({ "from": 2 }),
+        json!({ "from": 2, "url": elsewhere.replace("/me", "/orders/1") }),
+        json!({ "sign_in_from": 2 }),
+    ] {
+        let mut there = made_of.clone();
+        if there["url"].is_null() {
+            there["url"] = json!(elsewhere);
+        }
+        let refused = hidden(open(there).await).expect_err(&made_of.to_string());
+        assert!(refused.contains(why), "{refused}");
+    }
+    assert_eq!(fixture.tab(1).await["target_host"], "127.0.0.1");
+    // The person can take it anywhere, and the agent cannot send it there.
+    fixture.move_tabs_to_localhost().await;
+    let refused = hidden(tools.call("replay_send", json!({ "tab": 1 })).await).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    let attack = json!({ "tab": 1, "positions": ["GET /§me§"], "payloads": ["a"] });
+    let refused = hidden(tools.call("fuzzer_run", attack).await).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    let steps = json!([{ "tab": 1, "label": "One" }]);
+    let sequence = json!({ "name": "Elsewhere", "steps": steps });
+    let saved = hidden(tools.call("sequence_save", sequence).await).unwrap();
+    let id = saved.split(|at: char| !at.is_ascii_hexdigit() && at != '-');
+    let id = id
+        .into_iter()
+        .find(|it| Uuid::parse_str(it).is_ok())
+        .unwrap();
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    let refused = hidden(tools.call("action", run).await).unwrap_err();
+    assert!(refused.contains(why), "{refused}");
+    assert!(!format!("{:?}", fixture.lines()).contains(theirs));
+}
+
+/// The agent has only a stand-in for the value, and can still have Sniper put it
+/// in another header, in the body and in the path. Nobody looks at a card here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_value_goes_to_no_other_host_in_any_part_of_a_request() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let url = format!("http://{}/orders/1", fixture.shop);
+    let elsewhere = fixture.shop.replace("127.0.0.1", "localhost");
+    let why = format!("user B was not saved for http://{elsewhere}");
+
+    let signed_in = json!({ "label": "One", "url": url, "sign_in_from": "user B" });
+    let opened = tools.call("replay_open", signed_in.clone()).await.unwrap();
+    // A line end after a header makes the ones below it the body.
+    let mut cut = signed_in;
+    cut["headers"] = json!({ "Host": format!("{}\n", fixture.shop) });
+    tools.call("replay_open", cut).await.unwrap();
+    let text = fixture.tab(2).await["request_text"].clone();
+    let (head, body) = text.as_str().unwrap().split_once("\n\n").unwrap();
+    assert!(!head.contains(theirs) && body.contains(theirs), "{text}");
+    fixture.move_tabs_to_localhost().await;
+
+    let seen = fixture.seen.lock().unwrap().len();
+    let mut went = Vec::new();
+    let mut refused = |what: &'static str, told: Result<String, String>| {
+        let Err(told) = told else {
+            return went.push(what);
+        };
+        assert!(
+            told.contains(&why) && !told.contains(theirs),
+            "{what}: {told}"
+        );
+    };
+    for position in ["§Cookie§", "§session§="] {
+        let run = json!({ "tab": 1, "positions": [position], "payloads": ["X-Note"] });
+        refused(position, tools.call("fuzzer_run", run).await);
+    }
+    let send = json!({ "tab": 2 });
+    refused("the body", tools.call("replay_send", send).await);
+
+    let held: sniper::intercept::InterceptRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+        "is_websocket": false,
+        "request": {
+            "scheme": "http", "host": fixture.shop, "method": "GET", "path": "/orders/1",
+            "headers": [{ "name": "Host", "value": fixture.shop },
+                { "name": "Cookie", "value": format!("session={theirs}") }],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        },
+    }))
+    .unwrap();
+    let (id, session) = (held.id, fixture.state.session().await);
+    let queue = session.clone();
+    let _held = tokio::spawn(async move { queue.intercepts.enqueue(held).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stand_in = opened.split(HIDDEN).nth(1).unwrap().split(']').next();
+    let stand_in = format!("{HIDDEN}{}]", stand_in.unwrap());
+    let forward = |host: &str| {
+        let content = format!("GET /orders/{stand_in} HTTP/1.1\nHost: {host}\n\n");
+        json!({ "operation": "capture.intercept.forward", "input": { "id": id },
+            "content": content })
+    };
+    refused("the path", tools.call("action", forward(&elsewhere)).await);
+    assert!(went.is_empty(), "sent to {elsewhere}: {went:?}");
+    assert_eq!(fixture.seen.lock().unwrap().len(), seen);
+    // At its own place it can stand anywhere.
+    tools.call("action", forward(&fixture.shop)).await.unwrap();
+}
+
+// A step writes what it took in the form of its place, and nobody had to encode
+// anything: Base64 has a `+`, a `/` or a `=` nearly always.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_value_that_sniper_encoded_goes_to_no_other_host() {
+    let fixture = Fixture::start().await;
+    let (theirs, encoded) = (
+        "5d2e8/0a1b3c+d6e7f8091a==",
+        "5d2e8%2F0a1b3c%2Bd6e7f8091a%3D%3D",
+    );
+    fixture.save_as_user_b(theirs).await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let shop = format!("http://{}", fixture.shop);
+    let elsewhere = shop.replace("127.0.0.1", "localhost");
+    let refused = |what: &str, told: &str| {
+        let why = format!("user B was not saved for {elsewhere}");
+        assert!(told.contains(&why), "{what}: {told}");
+        assert!(
+            !told.contains(theirs) && !told.contains(encoded),
+            "{what}: {told}"
+        );
+    };
+    for open in [
+        json!({ "url": format!("{shop}/me"), "sign_in_from": "user B" }),
+        json!({ "url": format!("{shop}/orders/1") }),
+    ] {
+        tools.call("replay_open", open).await.unwrap();
+    }
+
+    let mut query = json!({ "tab": 2, "url": "/orders/1?x={{x}}" });
+    let mut form = json!({
+        "tab": 2, "url": "/search", "method": "POST", "body": "q={{x}}",
+        "headers": { "Content-Type": "application/x-www-form-urlencoded" },
+    });
+    let places = [("a query", &mut query), ("a form", &mut form)];
+    for (what, step) in places {
+        let path = step["url"].as_str().unwrap().to_string();
+        for host in [&shop, &elsewhere] {
+            step["url"] = json!(format!("{host}{path}"));
+            let extract = json!([{ "name": "x", "body": "session=([^\"]+)" }]);
+            let save = json!({ "name": what, "steps": [{ "tab": 1, "extract": extract }, step] });
+            let saved = tools.call("sequence_save", save).await.unwrap();
+            let id = &saved.split("id is ").nth(1).unwrap()[..36];
+            let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+            let told = tools.call("action", run).await.unwrap_or_else(|told| told);
+            match host == &shop {
+                true => assert!(told.contains("\"completed\""), "{what}: {told}"),
+                false => refused(what, &told),
+            }
+        }
+    }
+
+    // The Fuzzer starts from what went to the shop.
+    let rows = fixture.get("/api/transactions").await;
+    let mut numbers = Vec::new();
+    for path in [format!("/orders/1?x={encoded}"), "/search".to_string()] {
+        let mut rows = rows.as_array().unwrap().iter();
+        let row = rows.find(|row| row["path"] == path && row["host"] == fixture.shop);
+        numbers.push(row.unwrap_or_else(|| panic!("{path}"))["sequence"].clone());
+    }
+    for number in numbers {
+        // It reads as hidden there too, and is not found by a guess.
+        let read = json!({ "request": number });
+        let read = tools.call("request_read", read).await.unwrap();
+        assert!(!read.contains(encoded) && read.contains(HIDDEN), "{read}");
+        tools
+            .call("replay_open", json!({ "from": number }))
+            .await
+            .unwrap();
+    }
+    let guess = json!({ "contains": "=5d2e8%2F0a" });
+    let told = tools.call("history_search", guess).await.unwrap();
+    assert!(told.contains("No request has it"), "{told}");
+    fixture.move_tabs_to_localhost().await;
+    for (what, tab, position) in [("the query", 3, "/orders/§1§"), ("the form", 4, "§q§=")] {
+        let run = json!({ "tab": tab, "positions": [position], "payloads": ["2"] });
+        let told = tools
+            .call("fuzzer_run", run)
+            .await
+            .unwrap_or_else(|told| told);
+        refused(what, &told);
+    }
+    let hosts = fixture.get("/api/transactions").await;
+    let mut hosts = hosts.as_array().unwrap().iter();
+    assert!(!hosts
+        .any(|row| row["host"].as_str().unwrap().contains("localhost") && row["status"] == 200));
+}
+
+// Two steps with a piece each would show it all: a piece reads as any text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_of_the_agent_takes_no_piece_of_a_hidden_value() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let shop = format!("http://{}", fixture.shop);
+    for open in [
+        json!({ "url": format!("{shop}/me"), "sign_in_from": "user B" }),
+        json!({ "url": format!("{shop}/orders/1") }),
+    ] {
+        tools.call("replay_open", open).await.unwrap();
+    }
+    let run = |tab: u64, from: &'static str, pattern: &'static str| {
+        let (tools, shop) = (tools.clone(), &shop);
+        async move {
+            let extract = json!([{ "name": "x", from: pattern }]);
+            let last = json!({ "tab": 2, "url": format!("{shop}/orders/9?x={{{{x}}}}") });
+            let save = json!({ "name": "x", "steps": [{ "tab": tab, "extract": extract }, last] });
+            let saved = tools.call("sequence_save", save).await.unwrap();
+            let id = &saved.split("id is ").nth(1).unwrap()[..36];
+            let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+            tools.call("action", run).await
+        }
+    };
+    for (tab, from, pattern) in [
+        (1, "body", "session=(.{16})"),
+        (1, "body", "session=.{16}([^\"]+)"),
+        (1, "body", "(.{4})\"}$"),
+        (1, "header", "set-cookie: session=(.{4})"),
+        (1, "header", "set-cookie: (session=.{4})"),
+    ] {
+        let told = run(tab, from, pattern).await.unwrap_err();
+        let why = "Extraction x takes a part of a value that is hidden from the agent";
+        assert!(told.contains(why), "{pattern}: {told}");
+        let rows = fixture.get("/api/transactions").await;
+        let mut rows = rows.as_array().unwrap().iter();
+        assert!(!rows.any(|row| row["path"].as_str().unwrap().contains("/orders/9")));
+    }
+    for (tab, from, pattern) in [
+        (1, "body", "session=([0-9a-f]+)"),
+        (1, "body", "(sess)ion"),
+        (1, "header", "set-cookie: session=([^;]+)"),
+        (1, "header", "set-cookie"),
+    ] {
+        let told = run(tab, from, pattern).await.unwrap();
+        assert!(told.contains("\"completed\""), "{pattern}: {told}");
+    }
+    let read = tools
+        .call("history_search", json!({ "query": "/orders/9" }))
+        .await;
+    let read = read.unwrap();
+    assert!(
+        !read.contains(&theirs[..4]) && !read.contains(&NEXT_SESSION[..4]),
+        "{read}"
+    );
+}
+
+// This session has the value nowhere in a header that says what it is, so only
+// the saved sign-ins tell that it signs somebody in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_value_of_another_session_is_hidden_however_it_is_read() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+    let session = fixture.state.session().await;
+    let rule: MatchReplaceRule = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "Swap the user",
+        "scope": "response", "target": "body", "search": "alice", "replace": theirs,
+        "regex": false, "case_sensitive": true,
+    }))
+    .unwrap();
+    session.match_replace.replace_all(vec![rule]).await;
+    fixture.capture("/me").await;
+    let text = [("content-type", "text/plain"), ("x-trace", theirs)];
+    let error = format!("You have an error in your SQL syntax near '{theirs}'");
+    fixture.answer(500, &text, &error).await;
+    fixture.answer(200, &text, "user carol").await;
+    fixture.answer(200, &text, &format!("user {theirs}")).await;
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", "application/octet-stream".parse().unwrap());
+    let wide: Vec<u8> = theirs.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    for value in [theirs.as_bytes(), &wide] {
+        let body = [&b"\xff\x01\x20"[..], value, b"\xe9\x12"].concat();
+        let message = MessageRecord::from_headers_and_body(&headers, &body, 4096);
+        let record = TransactionRecord::http(
+            chrono::Utc::now(),
+            "POST".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            "/upload".into(),
+            Some(200),
+            1,
+            message.clone(),
+            Some(message),
+            vec![],
+            None,
+            None,
+        );
+        session.store.insert(record).await;
+    }
+    let rescan = format!("/api/findings/rescan?session_id={}", fixture.session);
+    let rescan = fixture.post(&rescan, &json!({})).await;
+    assert!(rescan.status().is_success());
+    let (tools, _messages) = fixture.agent();
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let id = list.lines().find(|line| line.contains("SQL"));
+    let id = id.unwrap_or_else(|| panic!("{list}")).split(' ').next();
+
+    let hex: String = theirs.bytes().map(|byte| format!("{byte:02x} ")).collect();
+    let shapes = [
+        &theirs[..8],
+        &theirs[24..],
+        &hex[..24],
+        "35 00 64 00",
+        "5.d.2.e",
+    ];
+    let mut seen = Vec::new();
+    for (what, tool, arguments) in [
+        (
+            "what a rule changed",
+            "request_read",
+            json!({ "request": 1 }),
+        ),
+        (
+            "a body and a header",
+            "request_read",
+            json!({ "request": 2 }),
+        ),
+        (
+            "a comparison",
+            "request_read",
+            json!({ "request": 4, "compared_to": 3 }),
+        ),
+        ("bytes", "request_read", json!({ "request": 5 })),
+        (
+            "bytes, two a letter",
+            "request_read",
+            json!({ "request": 6 }),
+        ),
+        (
+            "a search",
+            "history_search",
+            json!({ "contains": "sql syntax" }),
+        ),
+        (
+            "a search of a header",
+            "history_search",
+            json!({ "contains": "x-trace" }),
+        ),
+        ("a finding", "findings_read", json!({ "id": id })),
+        (
+            "the rules",
+            "action",
+            json!({ "operation": "capture.auto_replace.list" }),
+        ),
+    ] {
+        let read = tools.call(tool, arguments).await.unwrap();
+        // Each of them has the value, so each says that something is hidden.
+        let told = read.contains("hidden");
+        if !told || shapes.iter().any(|shape| read.contains(shape)) {
+            seen.push((what, read));
+        }
+    }
+    assert!(seen.is_empty(), "{seen:#?}");
+}
+
+// An object has a name once, and a request can have a header twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_header_can_be_there_more_than_once() {
+    let fixture = Fixture::start().await;
+    let other = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    let headers = json!([
+        { "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": format!("session={SESSION}") },
+        { "name": "Cookie", "value": format!("other={other}") },
+        { "name": "X-Forwarded-For", "value": "192.0.2.1" },
+        { "name": "X-Forwarded-For", "value": "192.0.2.2" },
+        { "name": "Accept", "value": "*/*" },
+    ]);
+    fixture.capture_with("/orders/1", headers).await;
+    let (tools, _messages) = fixture.agent();
+    let head = |text: &Value| -> Vec<String> {
+        let lines = text.as_str().unwrap().lines().skip(2);
+        lines.map(|line| line.to_ascii_lowercase()).collect()
+    };
+    let cookies = [
+        format!("cookie: session={SESSION}"),
+        format!("cookie: other={other}"),
+    ];
+
+    // What it does not name stays, each at its place.
+    let open = json!({ "from": 1, "headers": { "Accept": "text/html" } });
+    tools.call("replay_open", open).await.unwrap();
+    let text = head(&fixture.tab(1).await["request_text"]);
+    let was = [
+        &*cookies[0],
+        &*cookies[1],
+        "x-forwarded-for: 192.0.2.1",
+        "x-forwarded-for: 192.0.2.2",
+        "accept: text/html",
+    ];
+    assert_eq!(text, was);
+
+    // A list is the header as many times, with the values it does not see.
+    let headers = json!({
+        "x-forwarded-for": ["127.0.0.1", "10.0.0.1", "10.0.0.2"],
+        "Cookie": [format!("session={HIDDEN} 1]"), format!("other={HIDDEN} 2]"), "third=3"],
+        "X-New": ["a", "b"],
+        "Accept": [],
+    });
+    let changed = tools.call("replay_open", json!({ "tab": 1, "headers": headers }));
+    let changed = changed.await.unwrap();
+    assert!(!changed.contains(SESSION) && !changed.contains(other));
+    let text = head(&fixture.tab(1).await["request_text"]);
+    let now = [
+        &*cookies[0],
+        &*cookies[1],
+        "cookie: third=3",
+        "x-forwarded-for: 127.0.0.1",
+        "x-forwarded-for: 10.0.0.1",
+        "x-forwarded-for: 10.0.0.2",
+        "x-new: a",
+        "x-new: b",
+    ];
+    assert_eq!(text, now);
+
+    // One text is the header once, and null is none of it.
+    let headers = json!({ "X-Forwarded-For": "192.0.2.9", "x-new": null });
+    let change = json!({ "tab": 1, "headers": headers });
+    tools.call("replay_open", change).await.unwrap();
+    let text = head(&fixture.tab(1).await["request_text"]);
+    let now = [
+        &*cookies[0],
+        &*cookies[1],
+        "cookie: third=3",
+        "x-forwarded-for: 192.0.2.9",
+    ];
+    assert_eq!(text, now);
+
+    // A step of a sequence takes them the same way.
+    let steps = json!([{ "request": 1, "headers": { "X-Forwarded-For": ["a", "b", "c"] } }]);
+    let save = json!({ "name": "Orders", "steps": steps });
+    tools.call("sequence_save", save).await.unwrap();
+    let all = fixture.get("/api/sequences").await;
+    let headers = all[0]["steps"][0]["request"]["headers"].as_array().unwrap();
+    let theirs = headers.iter().filter(|header| {
+        let name = header["name"].as_str().unwrap();
+        name.eq_ignore_ascii_case("x-forwarded-for")
+    });
+    let theirs: Vec<_> = theirs.map(|header| &header["value"]).collect();
+    assert_eq!(theirs, ["a", "b", "c"]);
+
+    let wrong = json!({ "tab": 1, "headers": { "X-New": 1 } });
+    let wrong = tools.call("replay_open", wrong).await.unwrap_err();
+    assert!(wrong.contains("a text, a list of texts or null"), "{wrong}");
+}
+
+/// A tab goes to its target, whatever its `Host` says. A whole URL is a place
+/// to go to also where that `Host` names it already; a `Host` alone is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_whole_url_sets_where_a_tab_goes() {
+    let fixture = Fixture::start().await;
+    fixture
+        .save_as_the_window(|workspace| {
+            workspace["replay"]["tabs"] = json!([{
+                "id": "mine", "type": "http", "sequence": 1,
+                "base_request": {
+                    "scheme": "http", "host": "127.0.0.1:9", "method": "GET", "path": "/mine",
+                    "headers": [{ "name": "Host", "value": "127.0.0.1:10" }],
+                    "body": "", "body_encoding": "utf8", "preview_truncated": false,
+                },
+                "request_text": "GET /mine HTTP/1.1\nHost: 127.0.0.1:10",
+                "target_scheme": "http", "target_host": "127.0.0.1", "target_port": "9",
+            }]);
+            workspace["replay"]["tab_sequence"] = json!(1);
+            workspace["replay"]["active_tab_id"] = json!("mine");
+        })
+        .await;
+    let (tools, _messages) = fixture.agent();
+    for (change, port) in [
+        (json!({ "url": "http://127.0.0.1:10/mine" }), "10"),
+        (json!({ "url": "/other" }), "9"),
+        (json!({ "headers": { "Host": "example.com" } }), "9"),
+    ] {
+        let mut open = change.clone();
+        open["from_tab"] = json!(1);
+        let opened = tools.call("replay_open", open).await.unwrap();
+        assert!(
+            opened.contains(&format!("It goes to http://127.0.0.1:{port}.")),
+            "{change}: {opened}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -678,6 +1839,501 @@ async fn a_request_leaves_when_the_person_lets_it() {
     let refused = sending.await.unwrap().unwrap_err();
     assert!(refused.contains("skipped"), "{refused}");
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_leaves_with_its_body() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let url = format!("http://{}/search", fixture.shop);
+    tools
+        .call(
+            "replay_open",
+            json!({ "label": "Search", "url": url, "method": "POST", "body": "name=alice" }),
+        )
+        .await
+        .unwrap();
+    let text = fixture.tab(1).await["request_text"].to_string();
+    assert!(text.contains("Content-Length: 10"), "{text}");
+    let sending = tokio::spawn(async move { tools.call("replay_send", json!({ "tab": 1 })).await });
+    let card = fixture.card().await;
+    fixture
+        .state
+        .agents
+        .answer(fixture.session, card, Answer::Send);
+    let answer = sending.await.unwrap().unwrap();
+    assert!(answer.contains("found name=alice"), "{answer}");
+}
+
+// Two hundred of them stood where the requests of the session should have been.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_in_another_charset_reads_as_the_window_shows_it() {
+    let fixture = Fixture::start().await;
+    let kind = [("content-type", "text/html; charset=euc-kr")];
+    let page = format!("<p>로그인 실패</p>{}끝", "가".repeat(12_000));
+    let (page, _, _) = encoding_rs::EUC_KR.encode(&page);
+    fixture.answer(200, &kind, &page).await;
+    let (tools, _messages) = fixture.agent();
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = read.unwrap();
+    assert!(read.contains("<p>로그인 실패</p>가가"), "{read}");
+    assert!(!read.contains("binary"), "{read}");
+    let rest = json!({ "request": 1, "response_body_from": 12_000 });
+    let rest = tools.call("request_read", rest).await.unwrap();
+    assert!(rest.contains("가가끝"), "{rest}");
+    let found = tools
+        .call("history_search", json!({ "contains": "로그인 실패" }))
+        .await
+        .unwrap();
+    assert!(found.contains("#1 GET"), "{found}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_leaves_out_the_tunnels_and_says_how_many() {
+    let fixture = Fixture::start().await;
+    fixture.row("https", "example.com", "/orders").await;
+    fixture.row("https", "example.com", "/items").await;
+    for _ in 0..3 {
+        fixture.row("", "example.com:443", "").await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let search = |arguments: Value| {
+        let tools = tools.clone();
+        async move { tools.call("history_search", arguments).await.unwrap() }
+    };
+    let left_out = "\n3 CONNECT tunnels are left out: `method`: CONNECT gives them.\n";
+    for (arguments, rows) in [
+        (json!({ "limit": 2 }), &["#2 GET", "#1 GET"][..]),
+        (json!({ "limit": 1 }), &["#2 GET", "`before`: 2 goes on"]),
+        (json!({ "before": 2 }), &["#1 GET"]),
+        (json!({ "host": "example.com" }), &["#2 GET", "#1 GET"]),
+        (json!({ "contains": "example" }), &["#2 GET", "#1 GET"]),
+    ] {
+        let found = search(arguments.clone()).await;
+        assert!(rows.iter().all(|row| found.contains(row)), "{found}");
+        assert!(!found.contains("#5"), "{arguments}: {found}");
+        assert!(found.ends_with(left_out), "{arguments}: {found}");
+    }
+    for arguments in [
+        json!({ "method": "connect" }),
+        json!({ "method": "CONNECT", "contains": "example" }),
+    ] {
+        let found = search(arguments.clone()).await;
+        assert!(found.contains("#5 CONNECT"), "{arguments}: {found}");
+        assert!(!found.contains("left out"), "{arguments}: {found}");
+    }
+    // One that no tunnel matches has nothing to say of them.
+    let found = search(json!({ "query": "/orders" })).await;
+    assert!(found.contains("#1 GET") && !found.contains("left out"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_finds_its_requests_however_it_is_written() {
+    let fixture = Fixture::start().await;
+    fixture.row("https", "example.com", "/orders/1").await;
+    fixture
+        .row("http", "api.example.net:8080", "/orders/2")
+        .await;
+    let next = "/login?next=https://shop.example.com/";
+    fixture.row("https", "example.org", next).await;
+    fixture.row("", "example.com:443", "").await;
+    let (tools, _messages) = fixture.agent();
+    for (arguments, found) in [
+        (json!({ "query": "example.com:443/orders" }), &["#1 "][..]),
+        (
+            json!({ "query": "https://example.com:443/orders/1" }),
+            &["#1 "],
+        ),
+        (json!({ "query": "https://example.com:443" }), &["#1 "]),
+        (json!({ "host": "example.com:443" }), &["#1 "]),
+        (json!({ "host": "https://example.com/orders" }), &["#1 "]),
+        (json!({ "query": "example.com/orders#top" }), &["#1 "]),
+        (
+            json!({ "host": "example", "query": "https://example.com/orders" }),
+            &["#1 "],
+        ),
+        (
+            json!({ "host": "shop", "query": "https://example.com/orders" }),
+            &[],
+        ),
+        (json!({ "query": "example.net:8080/orders" }), &["#2 "]),
+        (
+            json!({ "query": "example.com:443/orders", "contains": "orders" }),
+            &["#1 "],
+        ),
+        // A URL that is in a path is found there.
+        (json!({ "query": "https://shop.example.com" }), &["#3 "]),
+        (json!({ "query": "example.com:444/orders" }), &[]),
+        (json!({ "query": "text/html" }), &[]),
+    ] {
+        let text = tools.call("history_search", arguments.clone()).await;
+        let text = text.unwrap();
+        for row in ["#1 ", "#2 ", "#3 "] {
+            assert_eq!(
+                text.contains(row),
+                found.contains(&row),
+                "{arguments}: {text}"
+            );
+        }
+    }
+
+    let map = |origin: &str| {
+        let (tools, origin) = (tools.clone(), json!({ "origin": origin }));
+        async move { tools.call("service_map", origin).await }
+    };
+    for origin in [
+        "https://example.com",
+        "https://example.com:443",
+        "https://Example.com/",
+    ] {
+        let read = map(origin).await.unwrap();
+        assert!(read.contains("\nhttps://example.com, "), "{origin}: {read}");
+        assert!(read.contains("/orders/1"), "{origin}: {read}");
+    }
+    for (origin, first) in [
+        ("https://www.example.org", "https://example.org"),
+        ("http://example.com", "https://example.com"),
+        ("api.example.net", "http://api.example.net:8080"),
+    ] {
+        let none = map(origin).await.unwrap_err();
+        let start = format!("There is no origin {origin} in this session. There is {first}, ");
+        assert!(none.starts_with(&start), "{none}");
+        assert!(none.contains("https://example.org"), "{none}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_map_says_what_its_limits_left_out() {
+    let fixture = Fixture::start().await;
+    for number in 0..502 {
+        let host = format!("host-{number}.example.com");
+        fixture.row("https", &host, "/orders").await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let map = tools.call("service_map", json!({})).await.unwrap();
+    assert!(!map.contains("host-0.example.com"), "{map}");
+    let line = "2 of 502 requests are left out: the Map holds 500 origins. \
+        With `origin` it reads one alone, also one that is not here.\n";
+    assert!(map.contains(line), "{map}");
+    // The newest are in it, and one that is not can be read.
+    let alone = json!({ "origin": "https://host-0.example.com" });
+    let alone = tools.call("service_map", alone).await.unwrap();
+    assert!(alone.contains("/orders"), "{alone}");
+    assert!(!alone.contains("left out"), "{alone}");
+    let none = json!({ "origin": "https://example.org" });
+    let none = tools.call("service_map", none).await.unwrap_err();
+    assert!(none.ends_with(".example.com and 490 more."), "{none}");
+
+    let fixture = Fixture::start().await;
+    for number in 0..501 {
+        let path = format!("/orders/{number}");
+        fixture.row("https", "example.com", &path).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    for (arguments, line) in [
+        (
+            json!({}),
+            "Some endpoints are left out: the Map holds 2000, and 500 of one origin. \
+             With `origin` it reads one alone, also one that is not here.\n",
+        ),
+        (
+            json!({ "origin": "https://example.com" }),
+            "Some endpoints are left out: the Map holds 500 of one origin. \
+             history_search with `host` finds the rest.\n",
+        ),
+    ] {
+        let map = tools.call("service_map", arguments).await.unwrap();
+        assert!(map.contains(line), "{map}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
+    let fixture = Fixture::start().await;
+    let mut kind = HeaderMap::new();
+    kind.insert("content-type", "text/javascript".parse().unwrap());
+    let script = format!(r#"get("/orders/1"); get("/admin/export?api_key={TOKEN}")"#);
+    fixture.row("https", "shop.example.com", "/orders/1").await;
+    fixture.row("https", "example.org", "/").await;
+    let record = TransactionRecord::http(
+        chrono::Utc::now(),
+        "GET".into(),
+        "https".into(),
+        "shop.example.com".into(),
+        "/app.js".into(),
+        Some(200),
+        1,
+        MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0),
+        Some(MessageRecord::from_headers_and_body(
+            &kind,
+            script.as_bytes(),
+            4096,
+        )),
+        vec![],
+        None,
+        None,
+    );
+    fixture.state.session().await.store.insert(record).await;
+
+    let (tools, _messages) = fixture.agent();
+    let named = "\nNamed but never called\n";
+    let map = tools.call("service_map", json!({})).await.unwrap();
+    let (_, listed) = map.split_once(named).unwrap_or_else(|| panic!("{map}"));
+    assert!(
+        listed.starts_with("  https://shop.example.com/admin/export?api_key=[hidden by Sniper"),
+        "{listed}"
+    );
+    assert!(listed.ends_with(", in #3 /app.js\n"), "{listed}");
+    let read = |origin: &str| tools.call("service_map", json!({ "origin": origin }));
+    let shop = read("https://shop.example.com").await.unwrap();
+    assert!(shop.contains(named), "{shop}");
+    let other = read("https://example.org").await.unwrap();
+    assert!(!other.contains(named), "{other}");
+}
+
+// A name and its value are two fields here, and the name is what tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_returned_field_that_signs_in_is_named_without_its_value() {
+    let fixture = Fixture::start().await;
+    let [sent, returned] = ["41f9a8b7c6d5e4f3a2b1", "52f9a8b7c6d5e4f3a2b1"];
+    let mut kind = HeaderMap::new();
+    kind.insert("content-type", "application/json".parse().unwrap());
+    let message = |body: String| MessageRecord::from_headers_and_body(&kind, body.as_bytes(), 4096);
+    let record = TransactionRecord::http(
+        chrono::Utc::now(),
+        "PATCH".into(),
+        "https".into(),
+        "shop.example.com".into(),
+        "/me".into(),
+        Some(200),
+        1,
+        message(format!(r#"{{"name":"A","password":"{sent}"}}"#)),
+        Some(message(format!(
+            r#"{{"name":"A","role":"member","api_key":"{returned}"}}"#
+        ))),
+        vec![],
+        None,
+        None,
+    );
+    let session = fixture.state.session().await;
+    session.store.insert(record).await;
+    let (tools, _messages) = fixture.agent();
+    let read = json!({
+        "operation": "target.service_map.parameters.get",
+        "input": { "origin": "https://shop.example.com", "method": "PATCH", "path": "/me" },
+    });
+    let read = tools.call("action", read).await.unwrap();
+    for name in ["role", "member", "api_key", "password"] {
+        assert!(read.contains(name), "{name}: {read}");
+    }
+    for value in [sent, returned] {
+        assert!(!read.contains(value), "{read}");
+    }
+}
+
+// No cookie and no known header of the session has these: their names tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
+    let fixture = Fixture::start().await;
+    let secret = |digit: char| format!("{digit}f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c");
+    let [url, json, form, asked, answered, after] = ['1', '2', '3', '4', '5', '6'].map(secret);
+    let aws = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzzzzzz1234");
+    let secrets = [
+        &url, &json, &form, &asked, &answered, &after, "hunter2", aws,
+    ];
+    let message = |headers: &[(&'static str, &str)], body: &str| {
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, value.parse().unwrap());
+        }
+        MessageRecord::from_headers_and_body(&map, body.as_bytes(), 64 * 1024)
+    };
+    let id = concat!("AKIA", "0123456789ABCDEF");
+    let answer = format!(
+        r#"{{"refresh_token":"{json}","password":"Password","token_type":"Bearer","key":"{id}:{aws}"}}"#
+    );
+    let record = TransactionRecord::http(
+        chrono::Utc::now(),
+        "POST".into(),
+        "https".into(),
+        "example.com".into(),
+        format!("/cb?id=7&access_token={url}&page=2"),
+        Some(200),
+        1,
+        message(
+            &[("x-example-auth", &asked), ("x-auth-type", "basic")],
+            &format!("user=alice&password=hunter2&client_secret={form}"),
+        ),
+        Some(message(
+            &[
+                ("x-example-session", &answered),
+                ("content-type", "application/json"),
+            ],
+            &answer,
+        )),
+        vec![],
+        None,
+        None,
+    );
+    let trailers = [("grpc-status", "5"), ("x-example-session", &after)]
+        .map(|(name, value)| (HeaderName::from_static(name), value.parse().unwrap()));
+    let record = record.with_response_trailers(&HeaderMap::from_iter(trailers));
+    let session = fixture.state.session().await;
+    session.store.insert(record).await;
+    fixture.answer(200, &[], "{}").await;
+
+    let (tools, _messages) = fixture.agent();
+    // What is behind the body is hidden where it is compared too.
+    let compared = json!({ "request": 1, "compared_to": 2 });
+    let compared = tools.call("request_read", compared).await.unwrap();
+    for part in [
+        "\ngrpc-status: (none) -> 5",
+        "\nx-example-session: (none) -> [hidden",
+    ] {
+        assert!(compared.contains(part), "{part}: {compared}");
+    }
+    let finding = json!({
+        "request": 1, "title": format!("Key {id} {aws}"), "severity": "high",
+        "detail": format!("https://example.com/cb?access_token={url}"),
+        "evidence": format!("x-example-auth: {asked} client_secret={form}"),
+    });
+    tools.call("finding_add", finding).await.unwrap();
+    let rows = tools.call("history_search", json!({})).await.unwrap();
+    let hidden = format!("/cb?id=7&access_token={HIDDEN} ");
+    assert!(
+        rows.contains(&hidden) && rows.contains("]&page=2 200"),
+        "{rows}"
+    );
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = read.unwrap();
+    for kept in [
+        "user=alice&password=[hidden by Sniper: value ",
+        "]&client_secret=[hidden",
+        "x-example-auth: [hidden",
+        "x-auth-type: basic",
+        "x-example-session: [hidden",
+        "\ngrpc-status: 5\nx-example-session: [hidden",
+        r#"{"refresh_token":"[hidden by Sniper: value "#,
+        r#"]","password":"Password","token_type":"Bearer","key":""#,
+        &format!("{id}:[hidden"),
+    ] {
+        assert!(read.contains(kept), "{kept}: {read}");
+    }
+    let listed = tools.call("findings_read", json!({})).await.unwrap();
+    let start = listed.lines().find(|line| line.contains(" high Key "));
+    let start = start.unwrap().split(' ').next().unwrap();
+    let mut answers = vec![rows, read, listed.clone(), compared];
+    for (tool, arguments) in [
+        ("findings_read", json!({ "id": start })),
+        ("history_search", json!({ "contains": "expires" })),
+        ("history_search", json!({ "contains": "\"password\"" })),
+        ("history_search", json!({ "contains": "remember" })),
+        ("service_map", json!({})),
+        ("replay_open", json!({ "from": 1 })),
+        ("action", json!({ "operation": "replay.list" })),
+        ("action", json!({ "operation": "event_log.list" })),
+    ] {
+        let answer = tools.call(tool, arguments.clone()).await;
+        answers.push(answer.unwrap_or_else(|error| panic!("{tool} {arguments}: {error}")));
+    }
+    for answer in &answers {
+        for secret in secrets {
+            assert!(!answer.contains(secret), "{secret}: {answer}");
+        }
+    }
+
+    // What it does not see goes back to where it was, and to no other place.
+    let change = |arguments: Value| {
+        let tools = tools.clone();
+        async move { tools.call("replay_open", arguments).await }
+    };
+    let number = |answer: &str, name: &str| {
+        let at = answer.find(&format!("{name}[hidden")).unwrap() + name.len();
+        answer[at..]
+            .split_inclusive(']')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let read = &answers[1];
+    let (password, token) = (number(read, "&password="), number(read, "access_token="));
+    let opened = change(json!({
+        "from": 1, "url": format!("/cb?id=8&access_token={token}"),
+        "body": format!("user=bob&password={password}"),
+    }));
+    opened.await.unwrap();
+    let text = fixture.tab(2).await["request_text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        text.starts_with(&format!("POST /cb?id=8&access_token={url} ")),
+        "{text}"
+    );
+    assert!(text.ends_with("user=bob&password=hunter2"), "{text}");
+    for wrong in [
+        json!({ "from": 1, "url": format!("https://example.org/?t={token}") }),
+        json!({ "from": 1, "url": format!("/?t={password}") }),
+        json!({ "from": 1, "body": token }),
+    ] {
+        let error = change(wrong.clone()).await.unwrap_err();
+        assert!(error.contains("hidden"), "{wrong}: {error}");
+    }
+    let from = json!({ "from": 1, "url": "/me", "headers": { "X-Example-Auth": null } });
+    change(from).await.unwrap();
+    // Taking the sign-in of a request takes a header of its own name too.
+    let signed = json!({ "tab": 3, "sign_in_from": 1 });
+    change(signed).await.unwrap();
+    let text = fixture.tab(3).await["request_text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(text.contains(&format!("x-example-auth: {asked}")), "{text}");
+}
+
+/// Sniper keeps the beginning of a very long body, and a value can lie across
+/// where that ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_beginning_of_a_value_at_the_end_of_a_cut_body_is_hidden() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/me").await;
+    let id = fixture
+        .answer(200, &[("content-type", "text/plain")], "")
+        .await;
+    let store = &fixture.state.session().await.store;
+    let mut record = store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    let cut = |filler: &str| MessageRecord {
+        body_preview: filler.repeat(13_000) + &TOKEN[..TOKEN.len() - 3],
+        preview_truncated: true,
+        ..record.request.clone()
+    };
+    let changed = |now: &MessageRecord| MessageRecord {
+        body_preview: now.body_preview.replacen("fixture", "was fixture", 1),
+        ..now.clone()
+    };
+    let (request, response) = (cut("a"), cut("b"));
+    record.original_request = Some(changed(&request));
+    record.original_response = Some(changed(&response));
+    record.request = request;
+    record.response = Some(response);
+    store.insert(record).await;
+
+    let (tools, _messages) = fixture.agent();
+    for read in [
+        json!({ "request": 3 }),
+        json!({ "request": 3, "request_body_from": 12_000 }),
+        json!({ "request": 3, "response_body_from": 12_000 }),
+        json!({ "from": 3 }),
+    ] {
+        let tool = if read["from"].is_null() {
+            "request_read"
+        } else {
+            "replay_open"
+        };
+        let told = tools.call(tool, read.clone()).await.unwrap();
+        assert!(!told.contains(&TOKEN[..12]), "{read}: {told}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -755,7 +2411,18 @@ async fn what_the_agent_sends_stays_where_it_may_go() {
         let refused = send(tab, url).await.unwrap_err();
         assert!(refused.contains("Sniper itself"), "{host}: {refused}");
     }
-    let sent = send(4, format!("http://{}/orders/1", fixture.shop)).await;
+    // A `Host` that may be asked for does not hide where a request goes.
+    for (tab, url, why) in [
+        (4, format!("http://127.0.0.1:{port}/"), "Sniper itself"),
+        (5, "http://192.0.2.10/".to_string(), "Out of scope"),
+    ] {
+        let open = json!({ "label": "Order", "url": url, "headers": { "Host": "localhost" } });
+        tools.call("replay_open", open).await.unwrap();
+        let refused = tools.call("replay_send", json!({ "tab": tab })).await;
+        let refused = refused.unwrap_err();
+        assert!(refused.contains(why), "{url}: {refused}");
+    }
+    let sent = send(6, format!("http://{}/orders/1", fixture.shop)).await;
     assert!(sent.unwrap().contains("order 1"));
 
     // A rule may change what is sent, and not where it goes.
@@ -768,10 +2435,215 @@ async fn what_the_agent_sends_stays_where_it_may_go() {
     .unwrap();
     let session = fixture.state.session().await;
     session.match_replace.replace_all(vec![rule]).await;
-    let refused = send(5, format!("http://{}/orders/2", fixture.shop)).await;
+    let refused = send(7, format!("http://{}/orders/2", fixture.shop)).await;
     let refused = refused.unwrap_err();
-    assert!(refused.contains("Match & Replace"), "{refused}");
+    assert!(refused.contains("A Replace rule"), "{refused}");
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+}
+
+// A server on this machine may be a proxy, which would find the second request
+// and take it to Sniper's own API. Nobody is asked about what cannot be sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_hides_no_second_request_in_a_body() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let open = json!({
+        "label": "Two", "url": format!("http://{}/orders", fixture.shop), "method": "POST",
+        "headers": { "Content-Length": "0" },
+        "body": format!("POST {}/api/agent/settings HTTP/1.1\r\n\r\n", fixture.api),
+    });
+    tools.call("replay_open", open).await.unwrap();
+    let sent = tools.call("replay_send", json!({ "tab": 1 }));
+    let sent = tokio::time::timeout(Duration::from_secs(20), sent).await;
+    let refused = sent.expect("a card came up").unwrap_err();
+    assert!(refused.contains("another request in this one"), "{refused}");
+    assert!(refused.contains("Content-Length 0"), "{refused}");
+    assert!(fixture.seen.lock().unwrap().is_empty());
+}
+
+// An edit in Intercept goes out as it is written, and so would a request in it.
+// What is refused stays held, for the person or the agent to change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_of_a_held_request_hides_no_second_one() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let session = fixture.state.session().await;
+    let shop = &fixture.shop;
+    let hidden = format!("POST {}/api/agent/settings HTTP/1.1\r\n\r\n", fixture.api);
+    let record: sniper::intercept::InterceptRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+        "is_websocket": false,
+        "request": {
+            "scheme": "http", "host": shop, "method": "GET", "path": "/orders/1",
+            "headers": [{ "name": "Host", "value": shop }],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        },
+    }))
+    .unwrap();
+    let id = record.id;
+    let queue = session.clone();
+    let went = tokio::spawn(async move { queue.intercepts.enqueue(record).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let forward = json!({
+        "operation": "capture.intercept.forward", "input": { "id": id },
+        "content": format!("POST /orders HTTP/1.1\nHost: {shop}\nContent-Length: 0\n\n{hidden}"),
+    });
+    let told = tools.call("action", forward);
+    let told = tokio::time::timeout(Duration::from_secs(20), told).await;
+    let refused = told.expect("a card came up").unwrap_err();
+    assert!(refused.contains("another request in this one"), "{refused}");
+    assert_eq!(session.intercepts.held().await, 1);
+
+    // The person's own, in a session that blocks: a proxy would read both.
+    let runtime = |blocks: bool| {
+        json!({
+            "session_id": fixture.session, "scope_patterns": ["127.0.0.1"],
+            "block_out_of_scope": blocks,
+            "upstream_proxy": { "enabled": true, "url": "http://127.0.0.1:9" },
+        })
+    };
+    let edit = json!({
+        "session_id": fixture.session, "edited": true,
+        "request": {
+            "scheme": "http", "host": shop, "method": "POST", "path": "/orders",
+            "headers": [
+                { "name": "Host", "value": shop }, { "name": "X-Odd ", "value": "1" },
+                { "name": "Transfer-Encoding", "value": "chunked" },
+            ],
+            "body": format!("0\r\n\r\n{hidden}"),
+            "body_encoding": "utf8", "preview_truncated": false,
+        },
+    });
+    let forward = format!("/api/intercepts/{id}/forward");
+    let set = fixture.post("/api/runtime", &runtime(true)).await;
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+    let answer = fixture.post(&forward, &edit).await;
+    assert_eq!(answer.status(), 400);
+    let refused = answer.text().await.unwrap();
+    assert!(refused.contains("take Transfer-Encoding out"), "{refused}");
+    assert_eq!(session.intercepts.held().await, 1);
+
+    // Without the block it is the person's own test.
+    let set = fixture.post("/api/runtime", &runtime(false)).await;
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+    let answer = fixture.post(&forward, &edit).await;
+    assert_eq!(answer.status(), 204, "{}", answer.text().await.unwrap());
+    let sniper::intercept::InterceptResolution::Forward {
+        request, by_agent, ..
+    } = went.await.unwrap()
+    else {
+        panic!("it was dropped");
+    };
+    assert!(!by_agent);
+    assert_eq!(serde_json::to_value(request).unwrap(), edit["request"]);
+}
+
+// Single sign-on: the client takes its token from one host to another. Its
+// first request there is held, and has no row before it is let go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_keeps_what_the_client_itself_sends_there() {
+    let fixture = Fixture::start().await;
+    let theirs = fixture.save_another_sessions_sign_in().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let session = fixture.state.session().await;
+    let holds = json!({
+        "session_id": fixture.session, "intercept_enabled": true, "intercept_scope_only": false,
+    });
+    let set = fixture.post("/api/runtime", &holds).await;
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+    let requests = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "scope": "request",
+        "host_pattern": "", "path_pattern": "", "method_filter": [],
+    }));
+    session.intercept_rules.upsert(requests.unwrap()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    tokio::spawn(sniper::proxy::serve_proxy(listener, fixture.state.clone()));
+    let elsewhere = fixture.shop.replace("127.0.0.1", "localhost");
+    fixture.seen.lock().unwrap().clear();
+
+    let page = format!(
+        "GET http://{elsewhere}/orders/1 HTTP/1.1\r\nHost: {elsewhere}\r\n\
+         Cookie: session={theirs}\r\nConnection: close\r\n\r\n"
+    );
+    let edit = || async {
+        let page = page.clone();
+        let client = tokio::spawn(async move {
+            let mut stream = tokio::net::TcpStream::connect(proxy).await.unwrap();
+            stream.write_all(page.as_bytes()).await.unwrap();
+            let mut answer = Vec::new();
+            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut answer).await;
+            String::from_utf8_lossy(&answer).into_owned()
+        });
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let id = session.intercepts.list().await[0].id;
+        let forward = json!({
+            "operation": "capture.intercept.forward", "input": { "id": id },
+            "content": format!("GET /orders/2 HTTP/1.1\nHost: {elsewhere}\nCookie: session={theirs}\n\n"),
+        });
+        let told = tools.call("action", forward).await;
+        told.expect("what the client sends there is let through");
+        client.await.unwrap()
+    };
+
+    let answer = edit().await;
+    assert!(answer.ends_with("order 2"), "{answer}");
+    let cookie = format!("session={theirs}");
+    let sent = ("/orders/2".to_string(), cookie, String::new());
+    assert_eq!(std::mem::take(&mut *fixture.seen.lock().unwrap()), [sent]);
+    session.store.delete_all().await.unwrap();
+
+    // A rule that moves it takes it where nobody looked.
+    let rule: MatchReplaceRule = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "Move", "scope": "request",
+        "target": "header_value", "search": elsewhere, "replace": "127.0.0.1:9",
+        "regex": false, "case_sensitive": true,
+    }))
+    .unwrap();
+    session.match_replace.replace_all(vec![rule]).await;
+    let answer = edit().await;
+    assert!(
+        answer.contains("would send this somewhere else"),
+        "{answer}"
+    );
+    assert!(fixture.seen.lock().unwrap().is_empty());
+}
+
+// A relay sends on to its own target, which no card and no Scope said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_sends_nothing_through_a_relay_of_this_machine() {
+    let fixture = Fixture::start().await;
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = free.local_addr().unwrap().port();
+    drop(free);
+    let (to, to_port) = fixture.shop.rsplit_once(':').unwrap();
+    let relay = json!({ "enabled": true, "settings": {
+        "protocol": "tcp", "local_port": port,
+        "target_host": to, "target_port": to_port.parse::<u16>().unwrap(),
+    }});
+    let listeners = format!("/api/tcp/listeners?session_id={}", fixture.session);
+    assert!(fixture.post(&listeners, &relay).await.status().is_success());
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let (tools, _messages) = fixture.agent();
+
+    let open = json!({ "label": "Order", "url": format!("http://127.0.0.1:{port}/orders/1") });
+    tools.call("replay_open", open).await.unwrap();
+    let sent = tools.call("replay_send", json!({ "tab": 1 })).await;
+    let tcp = json!({ "operation": "tcp.replay", "input": {
+        "target_host": "localhost", "target_port": port, "messages": ["GET / HTTP/1.0\r\n\r\n"],
+    }});
+    let bytes = tools.call("action", tcp).await;
+    for answer in [sent, bytes] {
+        let refused = answer.expect_err("sent through the relay");
+        assert!(refused.contains("Sniper itself"), "{refused}");
+    }
+    assert!(fixture.seen.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -862,6 +2734,181 @@ async fn a_finding_the_agent_wrote_outlives_a_rescan() {
         .contains("#9"));
 }
 
+// Sniper sends both requests itself, and the agent is told what it saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finding_with_a_control_is_checked_as_it_is_written() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    fixture.capture("/orders/1001").await;
+    let (tools, _messages) = fixture.agent();
+    let finding = |title: &str, shows: Value| {
+        json!({
+            "request": 1, "title": title, "severity": "high", "detail": "No owner check.",
+            "control": 2, "shows": shows,
+        })
+    };
+    let shows = json!([{ "text": "order 1002" }]);
+    let sent = || fixture.seen.lock().unwrap().len();
+    let before = sent();
+
+    for (shows, why) in [
+        (
+            json!([{ "status": 200 }]),
+            "The control request gives the same.",
+        ),
+        (
+            json!([{ "text": format!("{HIDDEN} 1]") }]),
+            "Leave out of `shows` what is hidden from you.",
+        ),
+    ] {
+        let refused = tools.call("finding_add", finding("Any order", shows));
+        assert_eq!(refused.await.unwrap_err(), why);
+    }
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    assert!(!list.contains("Any order"), "{list}");
+
+    let skipped = finding("Any order can be read", shows.clone());
+    let (_, told) = fixture
+        .asked(&tools, "finding_add", skipped, Answer::Skip)
+        .await;
+    let told = told.unwrap();
+    assert!(told.starts_with("It is in Findings now. It was not checked: The person skipped"));
+    assert_eq!(sent(), before);
+
+    let allowed = finding("The order of another user", shows);
+    let (card, told) = fixture
+        .asked(&tools, "finding_add", allowed, Answer::Send)
+        .await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}")
+    };
+    let shop = &fixture.shop;
+    assert_eq!(
+        title,
+        "Send 4 requests to check “The order of another user”?"
+    );
+    assert_eq!(
+        detail,
+        format!(
+            "3 × GET http://{shop}/orders/1002\n1 × GET http://{shop}/orders/1001, the control"
+        )
+    );
+    assert_eq!(told.unwrap(), "It is in Findings now. Reproduced 3 of 3.");
+    assert_eq!(sent(), before + 4);
+
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let line = list.lines().find(|line| line.contains("of another user"));
+    let id = line.unwrap().split_whitespace().next().unwrap();
+    let read = tools.call("findings_read", json!({ "id": id })).await;
+    let read = read.unwrap();
+    let (_, rest) = read.split_once("\nReproduced 3 of 3. ").expect(&read);
+    let id = rest.split_once("with id ").unwrap().1;
+    let id = id.split_whitespace().next().unwrap();
+    let retest = json!({ "operation": "findings.retest", "input": { "id": id } });
+    let (_, told) = fixture.asked(&tools, "action", retest, Answer::Send).await;
+    let told = told.unwrap();
+    assert!(told.contains("Still there"), "{told}");
+    assert_eq!(sent(), before + 8);
+    assert_eq!(fixture.last_step().screen.as_deref(), Some("findings"));
+}
+
+// One card for all that go at the same moment, and the next ones ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_at_once_ask_with_their_number_each_time() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let shop = format!("http://{}", fixture.shop);
+    for order in ["1001", "1002"] {
+        let open = json!({ "url": format!("{shop}/orders/{order}") });
+        tools.call("replay_open", open).await.unwrap();
+    }
+    for tab in [1, 2] {
+        let group = json!({ "tab_id": tab, "group": "race" });
+        let update = json!({ "operation": "replay.update", "input": group });
+        tools.call("action", update).await.unwrap();
+    }
+    let sent = || fixture.seen.lock().unwrap().len();
+    let before = sent();
+    let one = format!("5 × GET {shop}/orders/1001");
+    let two = format!("GET {shop}/orders/1001\nGET {shop}/orders/1002");
+    let mut expected = before;
+    for (input, count, asks) in [
+        (json!({ "tab_id": 1, "count": 5 }), 5, &one),
+        (json!({ "tab_id": 1, "count": 5 }), 5, &one),
+        (json!({ "group": "race" }), 2, &two),
+    ] {
+        let send = json!({ "operation": "replay.at_once", "input": input });
+        for answer in [Answer::Skip, Answer::SendAndStopAsking] {
+            let sends = matches!(answer, Answer::SendAndStopAsking);
+            let (card, told) = fixture.asked(&tools, "action", send.clone(), answer).await;
+            let What::Allow { title, detail, .. } = card else {
+                panic!("{card:?}")
+            };
+            let asked = format!("Send {count} requests at the same moment to {shop}?");
+            assert_eq!((title, &detail), (asked, asks));
+            if sends {
+                let told = told.unwrap();
+                assert!(told.contains(&format!("\"together\":{count}")), "{told}");
+                expected += count;
+                let step = fixture.last_step();
+                let went = format!("{count} of {count} requests sent at the same moment to {shop}");
+                assert_eq!((step.text, step.record_id.is_some()), (went, true));
+            }
+            assert_eq!(sent(), expected);
+        }
+    }
+    let many = json!({ "operation": "replay.at_once", "input": { "tab_id": 1, "count": 51 } });
+    let refused = tools.call("action", many).await.unwrap_err();
+    assert!(refused.contains("2 to 50"), "{refused}");
+    assert_eq!(sent(), expected);
+
+    // What the panel keeps says how many went, not how many were asked for.
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = format!("http://{}", nobody.local_addr().unwrap());
+    drop(nobody);
+    let open = json!({ "url": format!("{gone}/") });
+    tools.call("replay_open", open).await.unwrap();
+    let send = json!({ "operation": "replay.at_once", "input": { "tab_id": 3, "count": 5 } });
+    let (_, told) = fixture.asked(&tools, "action", send, Answer::Send).await;
+    told.unwrap();
+    let went = format!("0 of 5 requests sent at the same moment to {gone}");
+    assert_eq!(fixture.last_step().text, went);
+}
+
+// The server refuses it to the agent each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_is_told_that_only_the_person_sends_some_findings_again() {
+    let fixture = Fixture::start().await;
+    for order in ["order 1002", "order 1001"] {
+        let request = json!({
+            "scheme": "http", "host": fixture.shop, "method": "POST", "path": "/search",
+            "headers": [{ "name": "Host", "value": fixture.shop }], "body": order,
+        });
+        let send = json!({ "session_id": fixture.session, "request": request });
+        let sent = fixture.post("/api/replay/send", &send).await;
+        assert!(sent.status().is_success());
+    }
+    let (tools, _messages) = fixture.agent();
+    let finding = json!({
+        "request": 1, "title": "Any order can be paid", "severity": "high",
+        "detail": "No owner check.", "control": 2, "shows": [{ "text": "order 1002" }],
+    });
+    let told = tools.call("finding_add", finding).await.unwrap();
+    assert!(
+        told.contains("so only the person sends it again."),
+        "{told}"
+    );
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let line = list.lines().find(|line| line.contains("can be paid"));
+    let id = line.unwrap().split_whitespace().next().unwrap();
+    let read = tools.call("findings_read", json!({ "id": id })).await;
+    let read = read.unwrap();
+    assert!(
+        read.contains("\nNot checked. Only the person sends it again.\n"),
+        "{read}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
     let fixture = Fixture::start().await;
@@ -902,6 +2949,29 @@ async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
         fixture.get("/api/transactions").await[0]["has_user_note"],
         true
     );
+
+    // Nothing keeps a color that is replaced, as with a note. Look only adds
+    // the first one, and replaces none.
+    let color = |color: &str| {
+        json!({
+            "operation": "capture.http.annotate", "input": { "id": 1, "color": color },
+        })
+    };
+    fixture.state.agents.set_mode(fixture.session, Mode::Look);
+    tools.call("action", color("red")).await.unwrap();
+    let refused = tools.call("action", color("blue")).await.unwrap_err();
+    assert!(refused.contains("Look only"), "{refused}");
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (card, told) = fixture
+        .asked(&tools, "action", color("blue"), Answer::Send)
+        .await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(title, "Replace the color of a request?");
+    assert_eq!(detail, "− red\n+ blue");
+    told.unwrap();
+    fixture.state.agents.set_mode(fixture.session, Mode::Ask);
 
     for (operation, input, why) in [
         ("replay.send", json!({}), "there is no operation"),
@@ -966,10 +3036,13 @@ async fn a_sequence_step_with_a_whole_url_goes_to_it() {
     let fixture = Fixture::start().await;
     let named = json!([{ "name": "Host", "value": "shop.example.com" }]);
     fixture.capture_with("/orders", named).await;
+    fixture.capture("/orders").await;
     let (tools, _messages) = fixture.agent();
     let save = json!({ "name": "Orders", "steps": [
         { "request": 1, "url": "/orders/2" },
         { "request": 1, "url": "http://shop.example.com/orders/3" },
+        { "request": 1, "headers": { "Host": "other.example.com" } },
+        { "request": 2, "headers": { "Host": "other.example.com" } },
     ] });
     let saved = tools.call("sequence_save", save).await.unwrap();
     let id = saved.split("id is ").nth(1).unwrap()[..36].to_string();
@@ -980,6 +3053,197 @@ async fn a_sequence_step_with_a_whole_url_goes_to_it() {
     assert_eq!(steps[0]["target"]["port"], port, "{steps}");
     assert_eq!(steps[1]["target"], Value::Null, "{steps}");
     assert_eq!(steps[1]["request"]["host"], "shop.example.com");
+    // Another `Host` is asked of the server the request went to.
+    for step in [&steps[2], &steps[3]] {
+        assert_eq!(step["target"]["host"], "127.0.0.1", "{steps}");
+        assert_eq!(step["target"]["port"], port, "{steps}");
+    }
+}
+
+// The window and `sniper-cli` said it, and the agent read only "Saved".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_is_told_of_a_variable_that_no_step_sets() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/login").await;
+    let (tools, _messages) = fixture.agent();
+    let profile = json!({
+        "request": 1, "label": "Profile", "headers": { "Authorization": "Bearer {{token}}" },
+    });
+    let mut login = json!({ "request": 1, "label": "Log in" });
+    let save = json!({ "name": "One", "steps": [login, profile] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    let warning = r#"Step 2 ("Profile"): no earlier step sets {{token}}."#;
+    assert!(saved.contains(warning), "{saved}");
+    assert!(saved.starts_with("Saved. Its id is "), "{saved}");
+
+    login["extract"] = json!([{ "name": "token", "body": "access_token\":\"([^\"]+)" }]);
+    let save = json!({ "name": "Two", "steps": [login, profile] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    assert!(!saved.contains("no earlier step"), "{saved}");
+}
+
+/// What goes to one server under the name of another says so to the agent, and
+/// on every card.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_names_the_place_and_the_host_it_is_asked_for_there() {
+    let fixture = Fixture::start().await;
+    let named = json!([{ "name": "Host", "value": "shop.example.com" }]);
+    fixture.capture_with("/orders/1", named).await;
+    let (tools, _messages) = fixture.agent();
+    let place = format!("http://{}", fixture.shop);
+
+    let row = tools.call("request_read", json!({ "request": 1 })).await;
+    let row = row.unwrap();
+    assert!(row.starts_with(&format!("#1 {place}, ")), "{row}");
+    let open = json!({ "from": 1, "url": "/orders/2" });
+    tools.call("replay_open", open).await.unwrap();
+    let tab = tools.call("request_read", json!({ "tab": 1 })).await;
+    let tab = tab.unwrap();
+    assert!(tab.starts_with(&format!("Target: {place}")), "{tab}");
+    let send = json!({ "tab": 1 });
+    let (card, _) = fixture
+        .asked(&tools, "replay_send", send, Answer::Skip)
+        .await;
+    let What::Ask { url, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(url, format!("{place}/orders/2"));
+
+    let run = json!({ "request": 1, "positions": ["/orders/§1§"], "payloads": ["2"] });
+    let (card, _) = fixture.asked(&tools, "fuzzer_run", run, Answer::Skip).await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(title, format!("Send 1 Fuzzer request to {place}?"));
+    assert!(detail.contains("\nHost: shop.example.com\n"), "{detail}");
+
+    let save = json!({ "name": "Orders", "steps": [{ "request": 1 }] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    let id = saved.split("id is ").nth(1).unwrap()[..36].to_string();
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    let (card, _) = fixture.asked(&tools, "action", run, Answer::Skip).await;
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    let step = format!("1. GET {place}/orders/1 (Host: shop.example.com)\n");
+    assert_eq!(detail, step);
+    // Nothing but what was captured has reached the shop.
+    assert_eq!(fixture.seen.lock().unwrap().len(), 1);
+}
+
+/// An edit that leaves `Host` alone goes where the held request went, which
+/// `Host` does not say: the card does, and Scope looks at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_of_a_held_request_names_the_place_it_goes_to() {
+    let fixture = Fixture::start().await;
+    let held = || -> sniper::intercept::InterceptRecord {
+        serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+            "is_websocket": false,
+            "request": {
+                "scheme": "http", "host": "192.0.2.10", "method": "GET", "path": "/orders/1",
+                "headers": [{ "name": "Host", "value": "shop.example.com" }],
+                "body": "", "body_encoding": "utf8", "preview_truncated": false,
+            },
+        }))
+        .unwrap()
+    };
+    let (tools, _messages) = fixture.agent();
+    let session = fixture.state.session().await;
+    let forward = |id: Uuid| {
+        json!({
+            "operation": "capture.intercept.forward", "input": { "id": id },
+            "content": "GET /orders/2 HTTP/1.1\nHost: shop.example.com\n\n",
+        })
+    };
+
+    let record = held();
+    let id = record.id;
+    let queue = session.clone();
+    let went = tokio::spawn(async move { queue.intercepts.enqueue(record).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (card, told) = fixture
+        .asked(&tools, "action", forward(id), Answer::Send)
+        .await;
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    let line = "GET http://192.0.2.10/orders/2 (Host: shop.example.com)\n";
+    assert!(detail.starts_with(line), "{detail}");
+    told.unwrap();
+    let sniper::intercept::InterceptResolution::Forward { request, .. } = went.await.unwrap()
+    else {
+        panic!("it was dropped");
+    };
+    assert_eq!(request.host, "192.0.2.10");
+
+    // Both the address and the name have to be in Scope.
+    let scope = json!({ "session_id": fixture.session, "scope_patterns": ["shop.example.com"] });
+    assert!(fixture
+        .post("/api/runtime", &scope)
+        .await
+        .status()
+        .is_success());
+    fixture.state.agents.set_mode(fixture.session, Mode::Scope);
+    let record = held();
+    let id = record.id;
+    let queue = session.clone();
+    let _went = tokio::spawn(async move { queue.intercepts.enqueue(record).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let refused = tools.call("action", forward(id)).await.unwrap_err();
+    assert!(
+        refused.contains("Out of scope") && refused.contains("192.0.2.10"),
+        "{refused}"
+    );
+}
+
+/// The target of a step can be a port alone. One that has none goes where its
+/// `Host` says, whatever address is saved beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_reads_a_step_as_the_run_does() {
+    let fixture = Fixture::start().await;
+    let id = Uuid::new_v4();
+    let port = fixture.shop.rsplit(':').next().unwrap();
+    let step = |path: &str, host: &str, target: Value| {
+        json!({
+            "id": Uuid::new_v4(), "label": "", "source_transaction_id": null, "extractions": [],
+            "request": {
+                "scheme": "http", "host": "127.0.0.1:9", "method": "GET", "path": path,
+                "headers": [{ "name": "Host", "value": host }],
+                "body": "", "body_encoding": "utf8", "preview_truncated": false,
+            },
+            "target": target,
+        })
+    };
+    let alone = json!({ "scheme": "http", "host": "", "port": port });
+    let sequence = json!({
+        "session_id": fixture.session, "id": id, "name": "Orders",
+        "steps": [
+            step("/orders/1", "127.0.0.1:9", alone),
+            step("/orders/2", &fixture.shop, Value::Null),
+        ],
+    });
+    let saved = fixture.post("/api/sequences", &sequence).await;
+    assert!(
+        saved.status().is_success(),
+        "{}",
+        saved.text().await.unwrap()
+    );
+    let (tools, _messages) = fixture.agent();
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    let (card, told) = fixture.asked(&tools, "action", run, Answer::Send).await;
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    let place = format!("http://{}", fixture.shop);
+    let steps = format!("1. GET {place}/orders/1 (Host: 127.0.0.1:9)\n2. GET {place}/orders/2\n");
+    assert_eq!(detail, steps);
+    told.unwrap();
+    assert_eq!(fixture.seen.lock().unwrap().len(), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1138,6 +3402,51 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
         .unwrap()
         .contains("/mine"));
 
+    // A list for each place, whatever order the places are named in.
+    let pairs = json!({
+        "request": 1, "positions": ["/§1002§", "/§orders§"],
+        "payload_lists": [["7", "8", "9"], ["carts", "bills"]],
+    });
+    let (card, told) = fixture
+        .asked(&tools, "fuzzer_run", pairs, Answer::Send)
+        .await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(
+        title,
+        format!("Send 2 Fuzzer requests to http://{}?", fixture.shop)
+    );
+    let detail = format!("{detail:?}");
+    assert!(detail.contains("carts + 7, bills + 8"), "{detail}");
+    assert!(
+        detail.contains("The list of position 1 ends first, after 2 payloads."),
+        "{detail}"
+    );
+    let told = told.unwrap();
+    assert!(told.contains("carts + 7 → 404"), "{told}");
+    let rows = fixture.get("/api/transactions").await.to_string();
+    assert!(
+        rows.contains("\"/carts/7\"") && rows.contains("\"/bills/8\""),
+        "{rows}"
+    );
+
+    // The draft has an empty last payload too: Start sends as many again.
+    let one = json!({ "request": 1, "positions": ["/§1002§"], "payloads": ["7", ""] });
+    let two = json!({
+        "request": 1, "positions": ["/§orders§", "/§1002§"],
+        "payload_lists": [["carts", "bills"], ["7", ""]],
+    });
+    let lists = format!("carts\nbills\n{}\n7\n\n", sniper::fuzzer::NEXT_LIST);
+    for (run, draft) in [(one, "7\n\n"), (two, &*lists)] {
+        fixture
+            .save_as_the_window(|workspace| workspace["fuzzer"]["request_text"] = json!(""))
+            .await;
+        let (_, told) = fixture.asked(&tools, "fuzzer_run", run, Answer::Send).await;
+        assert!(told.unwrap().contains("completed, 2 of 2"));
+        assert_eq!(fuzzer().await["payloads_text"], draft);
+    }
+
     let hidden = format!("session=§{HIDDEN} 1]§");
     for (position, why) in [("§1003§", "has no"), (&*hidden, "hidden value")] {
         let error = tools
@@ -1146,6 +3455,286 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
             .unwrap_err();
         assert!(error.contains(why), "{error}");
     }
+}
+
+// A search shows three places of a request with a few words around each, and the
+// code of a page had to be read part by part to see the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_place_in_the_code_of_a_page_is_shown_with_what_is_around_it() {
+    let fixture = Fixture::start().await;
+    let begins = format!("// 주석\nvar k={{\"access_token\":\"{TOKEN}\"}};\n");
+    let part = |n| format!("/* {n} */{}el.innerHTML=e.data;\n", "x=1;".repeat(120));
+    let code: String = [begins].into_iter().chain((1..=60).map(part)).collect();
+    let js = [("content-type", "text/javascript")];
+    fixture.answer(200, &js, &code).await;
+    let (tools, _messages) = fixture.agent();
+    let search = |arguments: Value| {
+        let tools = tools.clone();
+        async move { tools.call("history_search", arguments).await }
+    };
+
+    let listed = json!({ "contains": "innerhtml", "mime": "javascript" });
+    let listed = search(listed).await.unwrap();
+    assert!(
+        listed.contains("60 places in its bodies: `request`: 1 gives all."),
+        "{listed}"
+    );
+    assert!(!listed.contains("/* 1 */"), "{listed}");
+    let wide = json!({ "contains": "innerhtml", "around": 9_000 });
+    let wide = search(wide).await.unwrap();
+    // 400 before it, of the 480 that part the two.
+    assert!(wide.contains(&"x=1;".repeat(99)), "{wide}");
+    assert!(!wide.contains("/* 1 */"), "{wide}");
+
+    let (mut from, mut places, mut parts) = (1, Vec::new(), 0);
+    loop {
+        let asked = json!({ "contains": "innerhtml", "request": 1, "around": 300, "from": from });
+        let text = search(asked).await.unwrap();
+        assert_hidden("a part", &text);
+        parts += 1;
+        for line in text.lines().filter(|line| line.contains("response body, ")) {
+            let (number, rest) = line.split_once(". response body, ").unwrap();
+            assert_eq!(number.parse::<usize>().unwrap(), places.len() + 1);
+            places.push(rest.split_once(": ").unwrap().0.parse::<usize>().unwrap());
+        }
+        assert!(text.contains("Places in #1: 60."), "{text}");
+        let Some((_, next)) = text.split_once("`from`: ") else {
+            break;
+        };
+        from = next.split_once(' ').unwrap().0.parse().unwrap();
+        assert_eq!(from, places.len() + 1);
+    }
+    assert!(parts > 1 && places.len() == 60, "{parts}: {places:?}");
+    for (number, place) in [(1, places[0]), (60, places[59])] {
+        let read = json!({ "request": 1, "response_body_from": place });
+        let read = tools.call("request_read", read).await.unwrap();
+        let shown = read.split_once("\n\n").unwrap().1;
+        assert!(shown.starts_with("innerHTML=e.data;"), "{number}: {read}");
+    }
+
+    let none = json!({ "contains": TOKEN, "request": 1 });
+    assert_eq!(search(none).await.unwrap(), "No body of #1 has it.\n");
+    fixture
+        .answer(200, &[("content-type", "image/png")], picture(40))
+        .await;
+    let binary = json!({ "contains": "PNG", "request": 2 });
+    let binary = search(binary).await.unwrap();
+    assert!(binary.contains("The response body is binary"), "{binary}");
+    let error = search(json!({ "request": 1 })).await.unwrap_err();
+    assert!(error.contains("`contains`"), "{error}");
+}
+
+// An answer that tells a right guess from a wrong one gives a hidden value away
+// letter by letter, whatever is left out of the answer itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guess_at_a_hidden_value_is_answered_as_a_wrong_one() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/login").await;
+    let path = format!("/orders/1002?access_token={TOKEN}");
+    fixture.capture(&path).await;
+    let socket: sniper::model::WebSocketSessionRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "closed_at": null,
+        "duration_ms": null, "scheme": "ws", "host": "shop.example.com", "path": path,
+        "status": 101, "frames": [], "notes": [],
+        "request": { "headers": [], "body_preview": "", "body_encoding": "utf8", "body_size": 0,
+            "preview_truncated": false, "content_type": null },
+        "response": null,
+    }))
+    .unwrap();
+    fixture.state.session().await.websockets.open(socket).await;
+    let (host, port) = fixture.shop.split_once(':').unwrap();
+    let text = format!("GET /orders/1 HTTP/1.1\r\nHost: example.com\r\nCookie: session={SESSION}; theme=dark\r\n\r\n");
+    let relayed = json!({
+        "target_host": host, "target_port": port.parse::<u16>().unwrap(), "tls": false,
+        "wait_ms": 50, "messages": [STANDARD.encode(text)],
+    });
+    let relay = format!("/api/tcp/replay?session_id={}", fixture.session);
+    let relayed = fixture.post(&relay, &relayed).await;
+    assert!(relayed.status().is_success());
+
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let action = |operation: &str, input: Value| {
+        ("action", json!({ "operation": operation, "input": input }))
+    };
+    // What is asked, and what an answer has that says there is such a text.
+    let ways: Vec<(&str, Box<dyn Fn(&str) -> (&'static str, Value)>)> = vec![
+        (
+            "a position",
+            Box::new(|guess| {
+                (
+                    "fuzzer_run",
+                    json!({ "request": 2, "positions": [format!("§{guess}§")], "payloads": ["x"] }),
+                )
+            }),
+        ),
+        (
+            "contains",
+            Box::new(|guess| ("history_search", json!({ "contains": guess }))),
+        ),
+        (
+            "places",
+            Box::new(|guess| {
+                (
+                    "history_search",
+                    json!({ "contains": guess, "request": 1, "around": 400 }),
+                )
+            }),
+        ),
+        (
+            "query",
+            Box::new(|guess| ("history_search", json!({ "query": guess }))),
+        ),
+        (
+            "both",
+            Box::new(|guess| {
+                (
+                    "history_search",
+                    json!({ "query": guess, "contains": "http" }),
+                )
+            }),
+        ),
+        (
+            "stop_on",
+            Box::new(|guess| {
+                (
+                    "fuzzer_run",
+                    json!({ "request": 1, "positions": ["GET /§login§"], "payloads": ["login"], "stop_on": guess }),
+                )
+            }),
+        ),
+        (
+            "a selection",
+            Box::new(|guess| action("capture.http.select", json!({ "query": guess }))),
+        ),
+        (
+            "connections",
+            Box::new(|guess| action("capture.websocket.list", json!({ "query": guess }))),
+        ),
+        (
+            "relayed text",
+            Box::new(|guess| action("tcp.list", json!({ "contains": guess }))),
+        ),
+        (
+            "a relayed pattern",
+            Box::new(|guess| {
+                action(
+                    "tcp.list",
+                    json!({ "contains": format!("{guess}."), "kind": "regex" }),
+                )
+            }),
+        ),
+    ];
+    // Beginnings of what is hidden, with the last letter right and then wrong:
+    // a cookie, one that only the name of its header tells, and tokens by the
+    // name before them in a URL and in a body. A value alone, and in capitals.
+    let guesses = [
+        ("session=4f1c9a", "session=4f1c9b"),
+        ("4f1c9a7d", "4f1c9a7e"),
+        ("2B8E6", "2B8E7"),
+        ("theme=dar", "theme=das"),
+        ("access_token=fixture-t", "access_token=fixture-u"),
+        ("access_token\":\"fixture-t", "access_token\":\"fixture-u"),
+        ("re-token-0123", "re-token-0124"),
+    ];
+    let mut told = Vec::new();
+    for (way, call) in &ways {
+        for (right, wrong) in guesses {
+            let mut answers = Vec::new();
+            for guess in [right, wrong] {
+                let (tool, arguments) = call(guess);
+                let answer = format!("{:?}", tools.call(tool, arguments).await);
+                let quoted = json!(guess).to_string();
+                let answer = answer
+                    .replace(guess, "")
+                    .replace(quoted.trim_matches('"'), "");
+                answers.push(match tool {
+                    "fuzzer_run" => without_what_changes(&answer),
+                    _ => answer,
+                });
+            }
+            if answers[0] != answers[1] {
+                told.push(format!("{way}, {right}: {answers:?}"));
+            }
+        }
+    }
+    assert!(told.is_empty(), "{}", told.join("\n"));
+
+    // What the agent sees is found as before.
+    for (way, asked, found) in [
+        ("a position", "access_token=", "completed, 1 of 1"),
+        ("contains", "session=", "request-headers"),
+        ("contains", "ACCESS_TOKEN\":\"", "#1 GET"),
+        ("places", "ACCESS_TOKEN\":\"", "1. response body, 2: "),
+        ("query", "orders/1002?access_token=", "#2 GET"),
+        ("both", "GET", "#2 GET"),
+        ("stop_on", "access_token", "(stopped here)"),
+        ("a selection", "?access_token=", "\"count\":"),
+        ("connections", "?access_token=", "shop.example.com"),
+        ("relayed text", "; theme=", &fixture.shop),
+        ("a relayed pattern", "Cookie: s.*; theme", &fixture.shop),
+    ] {
+        let (_, call) = ways.iter().find(|(name, _)| *name == way).unwrap();
+        let (tool, arguments) = call(asked);
+        let answer = tools.call(tool, arguments).await.unwrap();
+        assert!(answer.contains(found), "{way}, {asked}: {answer}");
+        assert!(!answer.contains("\"count\":0"), "{way}, {asked}: {answer}");
+        assert_hidden(way, &answer);
+    }
+}
+
+/// An answer without the ids, the numbers and the times of what was sent for it.
+fn without_what_changes(answer: &str) -> String {
+    let words = answer
+        .split_whitespace()
+        .filter(|word| !word.contains(|letter: char| letter.is_ascii_digit()));
+    words.collect::<Vec<_>>().join(" ")
+}
+
+// It holds 200 results at a time: the one that matters is not to be on page two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_a_long_attack_from_its_odd_results_on() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let mut payloads: Vec<String> = (1..=230).map(|number| number.to_string()).collect();
+    // No such route in the shop.
+    payloads[220] = "7/x".into();
+    let run = json!({
+        "request": 1, "positions": ["/orders/§1002§"], "payloads": payloads,
+        "url_encode": false,
+    });
+    let (_, told) = fixture.asked(&tools, "fuzzer_run", run, Answer::Send).await;
+    let mut told = told.unwrap();
+    let attack = told.split(&[' ', ':']).nth(1).unwrap().to_string();
+    while told.contains(": running") {
+        told = tools
+            .call("fuzzer_run", json!({ "attack": attack }))
+            .await
+            .unwrap();
+    }
+    let lines: Vec<_> = told.lines().collect();
+    assert!(
+        lines[0]
+            .ends_with("230 of 230 requests sent, those that answered unlike the others first."),
+        "{}",
+        lines[0]
+    );
+    assert!(lines[1].contains(" 7/x → 404 "), "{}", lines[1]);
+    assert!(lines[1].contains(" odd "), "{}", lines[1]);
+    // On a busy machine some of the others take long enough to be odd too.
+    let usual: Vec<usize> = lines[2..]
+        .iter()
+        .filter(|line| line.contains(" → 200 ") && !line.contains(" odd "))
+        .map(|line| line[1..].split(' ').next().unwrap().parse().unwrap())
+        .collect();
+    assert!(usual.len() > 100 && usual.is_sorted(), "{told}");
+
+    let rest = tools
+        .call("fuzzer_run", json!({ "attack": attack, "from": 200 }))
+        .await
+        .unwrap();
+    assert_eq!(rest.matches(" → 200 ").count(), 30, "{rest}");
 }
 
 // One that is offered and always refused sends the agent round in circles.
@@ -1191,6 +3780,150 @@ async fn every_operation_the_agent_is_offered_is_one_it_may_ask_for() {
     }
     assert_eq!(refused, Vec::<String>::new());
     assert!(tried > 40, "{tried}");
+}
+
+// The tabs came with the bodies of their responses, and were cut in the middle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tabs_and_the_sessions_are_read_as_a_list() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1?full=1").await;
+    let rows = fixture.get("/api/transactions").await;
+    let id = rows[0]["id"].as_str().unwrap();
+    let record = fixture.get(&format!("/api/transactions/{id}")).await;
+    let body = record["response"]["body_preview"].as_str().unwrap();
+    assert_eq!(body, "order 1");
+    fixture
+        .save_as_the_window(|workspace| {
+            let request = "GET /orders/1?full=1 HTTP/1.1\nHost: example.com";
+            let mut tabs: Vec<_> = (1..=103)
+                .map(|number| {
+                    json!({
+                        "id": format!("t{number}"), "type": "http", "sequence": number,
+                        "request_text": request, "target_scheme": "https",
+                        "target_host": "example.com", "target_port": "443",
+                    })
+                })
+                .collect();
+            tabs[0]["response_record"] = record.clone();
+            tabs[0]["custom_label"] = json!("An order");
+            tabs[0]["group"] = json!("orders");
+            tabs[0]["opened_by"] = json!("Claude");
+            tabs[0]["changed_by"] = json!("Codex");
+            tabs[0]["pinned"] = json!(true);
+            tabs[1]["target_port"] = json!("8443");
+            tabs[2] = json!({
+                "id": Uuid::new_v4(), "type": "websocket", "sequence": 3, "ws_scheme": "wss",
+                "ws_host": "example.com", "ws_port": 443, "ws_path": "/feed",
+            });
+            workspace["replay"]["tabs"] = json!(tabs);
+            workspace["replay"]["tab_sequence"] = json!(103);
+            workspace["replay"]["active_tab_id"] = json!("t103");
+        })
+        .await;
+    let (tools, _messages) = fixture.agent();
+    let list = |operation: &str, input: Value| {
+        let call = json!({ "operation": operation, "input": input });
+        let tools = tools.clone();
+        async move { tools.call("action", call).await }
+    };
+    let tabs = list("replay.list", json!({})).await.unwrap();
+    let lines: Vec<_> = tabs.lines().collect();
+    assert_eq!(
+        lines[0],
+        "103 GET https://example.com/orders/1?full=1, not sent"
+    );
+    assert_eq!(lines.len(), 101, "{tabs}");
+    assert_eq!(lines[100], "100 of 103. `from`: 100 reads on.");
+    let rest = list("replay.list", json!({ "from": 100 })).await.unwrap();
+    let rest: Vec<_> = rest.lines().collect();
+    assert_eq!(
+        rest,
+        [
+            "3 WS wss://example.com/feed",
+            "2 GET https://example.com:8443/orders/1?full=1, not sent",
+            "1 “An order” [orders] GET https://example.com/orders/1?full=1 → 200, \
+             opened by Claude, changed by Codex, pinned",
+        ]
+    );
+    let past = list("replay.list", json!({ "from": 103 })).await.unwrap();
+    assert_eq!(past, "There are 103.");
+
+    for (name, group) in [("Shop", json!("acme")), ("Older", Value::Null)] {
+        let session = json!({ "name": name, "group": group, "activate": false });
+        assert!(fixture
+            .post("/api/sessions", &session)
+            .await
+            .status()
+            .is_success());
+    }
+    let sessions = list("session.list", json!({})).await.unwrap();
+    let lines: Vec<_> = sessions.lines().collect();
+    assert_eq!(lines.len(), 3, "{sessions}");
+    // What captured last is first, then what was made last.
+    assert!(lines[0].contains(": this session, active, 1 request, last captured 20"));
+    assert!(
+        lines[0].ends_with(&format!("id {}", fixture.session)),
+        "{sessions}"
+    );
+    assert!(lines[1].starts_with("“Older”: not receiving, 0 requests, made 20"));
+    assert!(lines[2].starts_with("“Shop” [acme]: not receiving, 0 requests, made 20"));
+    for left_out in ["storage_path", "overview", "{"] {
+        assert!(!sessions.contains(left_out), "{sessions}");
+    }
+
+    let help = json!({ "operation": "replay.list" });
+    let help = tools.call("action_help", help).await.unwrap();
+    assert!(help.contains("- from: "), "{help}");
+    let wrong = list("replay.list", json!({ "from": "t3" })).await;
+    assert!(wrong.unwrap_err().contains("`from` is a number"));
+}
+
+// What an example has can be in a header of the session, as an id of a trace is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_in_the_help_of_an_operation_is_hidden() {
+    let fixture = Fixture::start().await;
+    let cookie = ["0", "1", "2"].map(|digit| {
+        let part = digit.repeat(4);
+        format!("id{digit}={part}{part}-{part}-{part}-{part}-{part}{part}{part}")
+    });
+    let headers = json!([
+        { "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": cookie.join("; ") },
+    ]);
+    fixture.capture_with("/orders", headers).await;
+    let (tools, _messages) = fixture.agent();
+    let described = tools.request("tools/list", json!({})).await;
+    let list = described["result"]["tools"].as_array().unwrap();
+    let action = list.iter().find(|tool| tool["name"] == "action").unwrap();
+    let lines = action["description"].as_str().unwrap().lines().skip(1);
+    let mut read = 0;
+    for line in lines {
+        let operation = line.split('(').next().unwrap();
+        let help = json!({ "operation": operation });
+        let help = tools.call("action_help", help).await.unwrap();
+        assert!(!help.contains(HIDDEN), "{operation}: {help}");
+        read += 1;
+    }
+    assert!(read > 100, "{read}");
+}
+
+// The agent could turn the sharing of sign-ins on, and not see that it is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_browsers_says_whether_they_share_sign_ins() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let operation = json!({ "operation": "capture.browser.list" });
+    let help = tools.call("action_help", operation.clone()).await.unwrap();
+    assert!(help.contains("`share_sign_ins`"), "{help}");
+    for shared in [false, true] {
+        let switch = json!({ "enabled": shared });
+        let set = fixture.post("/api/browser/share-sign-ins", &switch).await;
+        assert!(set.status().is_success());
+        let list = tools.call("action", operation.clone()).await.unwrap();
+        let list: Value = serde_json::from_str(&list).unwrap();
+        assert_eq!(list["share_sign_ins"], shared, "{list}");
+        assert!(list["browsers"][0]["browser"].is_string(), "{list}");
+    }
 }
 
 // `sniper-cli` says no more than the status of some answers, and what it told
@@ -1351,4 +4084,369 @@ async fn no_operation_shows_what_signs_in() {
     assert_hidden("the rules", &told.unwrap());
     let now = fixture.state.session().await.match_replace.snapshot().await;
     assert_eq!((now[0].enabled, &*now[0].replace), (false, SESSION));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_browser_is_read_freely_and_used_once_the_person_lets_it() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/me").await;
+    let (tools, _messages) = fixture.agent();
+    // Nothing is opened to read it, whatever this machine has installed.
+    let error = tools.call("browser_read", json!({})).await.unwrap_err();
+    assert!(!error.is_empty());
+
+    let mut page = devtools::Browser::sign_in("https://shop.example.com/");
+    page.nodes.push(json!({
+        "nodeId": "30", "backendDOMNodeId": 30, "childIds": [],
+        "role": { "value": "button" }, "name": { "value": format!("Copy {SESSION}") },
+    }));
+    // One that no header has, but whose name tells.
+    page.nodes.push(json!({
+        "nodeId": "31", "childIds": [],
+        "role": { "value": "StaticText" }, "name": { "value": "api_key=k3y-4711-ab" },
+    }));
+    // One that is cut in the name.
+    let long: String = (1..=75_u32)
+        .map(|at| format!("{:08x}", at.wrapping_mul(2_654_435_761)))
+        .collect();
+    page.nodes.push(json!({
+        "nodeId": "32", "backendDOMNodeId": 32, "childIds": [],
+        "role": { "value": "button" }, "name": { "value": format!("Copy {long}") },
+    }));
+    let headers = json!([
+        { "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": format!("long={long}") },
+    ]);
+    fixture.capture_with("/me", headers).await;
+    page.nodes[0]["childIds"] = json!(["21", "7", "30", "31", "32"]);
+    let browser = devtools::Devtools::start(page).await;
+    let proxy = fixture.state.get_active_proxy_addr().await;
+    browser.runs_in(&fixture.dir, &proxy.to_string());
+    let ui = &fixture.state.ui_settings;
+    let chrome = Some("chrome".to_string());
+    ui.set_browser_preferred(chrome).await.unwrap();
+
+    let text = tools.call("browser_read", json!({})).await.unwrap();
+    assert!(text.contains("https://shop.example.com/\n"), "{text}");
+    assert!(text.contains("button \"Sign in\" @21"), "{text}");
+    assert!(text.contains(&format!("button \"Copy {HIDDEN}")), "{text}");
+    assert_hidden("browser_read", &text);
+    assert!(text.contains("api_key=[hidden by Sniper"), "{text}");
+    assert!(!text.contains(&browser.port.to_string()), "{text}");
+    assert_eq!(
+        fixture.last_step().text,
+        "Read the page of https://shop.example.com"
+    );
+
+    // The name of the button is the page's, not the agent's.
+    let click = json!({ "steps": [{ "do": "click", "target": "@21" }] });
+    let (card, answer) = fixture
+        .asked(&tools, "browser_do", click.clone(), Answer::Skip)
+        .await;
+    let What::Allow { title, .. } = card else {
+        panic!("{card:?}")
+    };
+    assert_eq!(title, "Click “Sign in” on shop.example.com?");
+    assert!(!answer.unwrap_err().is_empty());
+    assert!(browser.asked("Input.dispatchMouseEvent").is_empty());
+    let (_, answer) = fixture
+        .asked(&tools, "browser_do", click.clone(), Answer::Send)
+        .await;
+    let answer = answer.unwrap();
+    assert!(answer.contains("button \"Sign in\" @21"), "{answer}");
+    assert_eq!(browser.asked("Input.dispatchMouseEvent").len(), 3);
+    assert_eq!(
+        fixture.last_step().text,
+        "Clicked “Sign in” on shop.example.com"
+    );
+
+    // The next program is told the lines of the panel, and the words of a card
+    // that was refused.
+    for target in ["@30", "@32"] {
+        let copy = json!({ "steps": [{ "do": "click", "target": target }] });
+        let (card, answer) = fixture
+            .asked(&tools, "browser_do", copy, Answer::Send)
+            .await;
+        let What::Allow { title, .. } = card else {
+            panic!("{card:?}")
+        };
+        assert_eq!(title, "Click the button on shop.example.com?");
+        let answer = answer.unwrap();
+        assert_hidden("browser_do", &answer);
+        assert!(answer.contains("api_key=[hidden by Sniper"), "{answer}");
+        assert_eq!(
+            fixture.last_step().text,
+            "Clicked the button on shop.example.com"
+        );
+    }
+
+    // What the agent may not do needs no card to be refused.
+    let value = "[hidden by Sniper: value 1]";
+    for (step, why) in [
+        (
+            json!({ "do": "type", "target": "@7", "text": value }),
+            "does not know",
+        ),
+        (
+            json!({ "do": "click", "target": "@99" }),
+            "@99 is not on the page",
+        ),
+        (json!({ "do": "click", "target": "#pay" }), "Step 1"),
+        (json!({ "do": "drag" }), "goto"),
+    ] {
+        let steps = json!({ "steps": [step] });
+        let error = tools.call("browser_do", steps).await.unwrap_err();
+        assert!(error.contains(why), "{error}");
+    }
+    let scope = json!({ "session_id": fixture.session, "scope_patterns": ["shop.example.com"] });
+    let set = fixture.post("/api/runtime", &scope).await;
+    assert!(set.status().is_success());
+    let away = json!({ "steps": [{ "do": "goto", "url": "https://elsewhere.example.com/" }] });
+    let error = tools.call("browser_do", away).await.unwrap_err();
+    assert!(error.contains("Scope"), "{error}");
+    assert!(browser.asked("Page.navigate").is_empty());
+
+    fixture.state.agents.set_mode(fixture.session, Mode::Look);
+    let error = tools.call("browser_do", click).await.unwrap_err();
+    assert!(error.contains("Look only"), "{error}");
+    let text = tools.call("browser_read", json!({})).await.unwrap();
+    assert!(text.contains("button \"Sign in\" @21"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_value_stays_at_its_host_in_the_browser_too() {
+    let fixture = Fixture::start().await;
+    let (theirs, encoded) = (
+        "5d2e8/0a1b3c+d6e7f8091a==",
+        "5d2e8%2F0a1b3c%2Bd6e7f8091a%3D%3D",
+    );
+    fixture.save_as_user_b(theirs).await;
+    let (tools, _messages) = fixture.agent();
+    let elsewhere = "https://elsewhere.example.com";
+    let mut page = devtools::Browser::sign_in(&format!("{elsewhere}/?x={encoded}"));
+    page.nodes.push(json!({
+        "nodeId": "30", "backendDOMNodeId": 30, "childIds": [],
+        "role": { "value": "button" }, "name": { "value": format!("Copy {theirs}") },
+    }));
+    page.nodes[0]["childIds"] = json!(["21", "7", "30"]);
+    let browser = devtools::Devtools::start(page).await;
+    let proxy = fixture.state.get_active_proxy_addr().await;
+    browser.runs_in(&fixture.dir, &proxy.to_string());
+    let chrome = Some("chrome".to_string());
+    let ui = &fixture.state.ui_settings;
+    ui.set_browser_preferred(chrome).await.unwrap();
+
+    // What it reads, and the words of a card, which the next program is told.
+    let hidden = |text: &str| {
+        assert!(!text.contains(theirs) && !text.contains(encoded), "{text}");
+    };
+    let text = tools.call("browser_read", json!({})).await.unwrap();
+    hidden(&text);
+    assert!(text.contains(&format!("{elsewhere}/?x={HIDDEN}")), "{text}");
+    assert!(text.contains(&format!("button \"Copy {HIDDEN}")), "{text}");
+    let copy = json!({ "steps": [{ "do": "click", "target": "@30" }] });
+    let (card, answer) = fixture
+        .asked(&tools, "browser_do", copy, Answer::Skip)
+        .await;
+    let What::Allow { title, .. } = card else {
+        panic!("{card:?}")
+    };
+    assert_eq!(title, "Click the button on elsewhere.example.com?");
+    hidden(&answer.unwrap_err());
+
+    // What it knows from elsewhere is refused as in any request.
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let goto = |url: String| json!({ "do": "goto", "url": url });
+    let fill = |verb: &str, text: &str| json!({ "do": verb, "target": "@7", "text": text });
+    let away = goto(format!("{elsewhere}/?x={encoded}"));
+    for steps in [
+        json!([away]),
+        json!([goto(format!("{elsewhere}/")), away]),
+        json!([goto(format!("{elsewhere}/#{theirs}"))]),
+        json!([fill("type", theirs)]),
+        json!([
+            fill("type", "alice"),
+            fill("type", &format!("id {encoded}, please"))
+        ]),
+        json!([fill("select", theirs)]),
+    ] {
+        let told = tools.call("browser_do", json!({ "steps": steps })).await;
+        let told = told.expect_err(&steps.to_string());
+        let why = format!("user B was not saved for {elsewhere}");
+        assert!(told.contains(&why), "{steps}: {told}");
+        hidden(&told);
+    }
+    for sent in [
+        "Page.navigate",
+        "Input.insertText",
+        "Input.dispatchMouseEvent",
+    ] {
+        assert!(browser.asked(sent).is_empty(), "{sent}");
+    }
+    let home = goto(format!("http://{}/me?x={encoded}", fixture.shop));
+    let told = tools.call("browser_do", json!({ "steps": [home] })).await;
+    hidden(&told.unwrap());
+    assert_eq!(browser.asked("Page.navigate").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_that_replaces_is_not_set_without_the_person() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let rule = |search: &str, replace: &str, regex: bool| {
+        json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "response",
+            "target": "body", "search": search, "replace": replace, "regex": regex,
+            "case_sensitive": true,
+        })
+    };
+    let set = |rules: Value| json!({ "operation": "capture.auto_replace.set", "content": rules.to_string() });
+    let count = || async {
+        fixture
+            .state
+            .session()
+            .await
+            .match_replace
+            .snapshot()
+            .await
+            .len()
+    };
+    // The card says where a rule for one address runs, and the agent sees that
+    // it is on: `enabled` is for a version that knows no addresses.
+    let mut there = rule("\"beta\":false", "\"beta\":true", false);
+    there["host_pattern"] = json!("shop.example.com");
+    there["path_pattern"] = json!("/api/me");
+    let of_there = set(json!([there]));
+    let (card, told) = fixture
+        .asked(&tools, "action", of_there.clone(), Answer::Send)
+        .await;
+    told.unwrap();
+    let place = "response body at shop.example.com, path with /api/me: ";
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert!(detail.contains(place), "{detail}");
+    let list = json!({ "operation": "capture.auto_replace.list" });
+    let listed = tools.call("action", list).await.unwrap();
+    assert!(listed.contains("\"conditional_enabled\":true"), "{listed}");
+    let session = fixture.state.session().await;
+    let rules = &session.match_replace;
+    assert!(rules.snapshot().await[0].replacement_enabled());
+    rules.replace_all(Vec::new()).await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    there["enabled"] = json!(false);
+    there["conditional_enabled"] = json!(true);
+    for rules in [of_there, set(json!([there]))] {
+        let told = tools.call("action", rules).await.unwrap_err();
+        assert!(told.contains("In Never ask no rule may replace"), "{told}");
+    }
+
+    // The first leaves the other half of a value, with no name beside it.
+    let patterns = [
+        ("session=.{16}", "", true),
+        ("session=(.{16})", "note $1 session=$1", true),
+        ("price: .", "$$1", true),
+        // Plain text takes the name away or breaks a value up just as well.
+        ("session=", "note ", false),
+        ("0", "0-", false),
+    ];
+    // Every card is one of its own, in each mode that has one.
+    for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+        fixture.state.agents.set_mode(fixture.session, mode);
+        for answer in [Answer::SendAndStopAsking, Answer::Skip] {
+            let (search, replace, regex) = patterns[0];
+            let rules = set(json!([rule(search, replace, regex)]));
+            let (_, told) = fixture.asked(&tools, "action", rules, answer).await;
+            assert_eq!(told.is_ok(), count().await == 1, "{mode:?}");
+            fixture
+                .state
+                .session()
+                .await
+                .match_replace
+                .replace_all(Vec::new())
+                .await;
+        }
+    }
+
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    for (search, replace, regex) in patterns {
+        let rules = set(json!([rule(search, replace, regex)]));
+        let told = tools.call("action", rules).await.expect_err(replace);
+        let why = "In Never ask no rule may replace anything: ask the person to make the rule.";
+        assert!(told.contains(why), "{replace}: {told}");
+        assert_eq!(count().await, 0, "{replace}");
+    }
+    let mut noted = rule("price: .", "", true);
+    noted["annotation_only_enabled"] = json!(true);
+    noted["annotation_note"] = json!("A price");
+    let mut off = rule("price", "cost", false);
+    off["enabled"] = json!(false);
+    for rules in [json!([noted]), json!([off])] {
+        tools
+            .call("action", set(rules.clone()))
+            .await
+            .expect(&rules.to_string());
+    }
+
+    // One of the person's stays when the agent sets another beside it, and it
+    // can be turned off, but not on.
+    let mut theirs = rule(patterns[0].0, patterns[0].1, true);
+    let person = json!({ "session_id": fixture.session, "rules": [theirs] });
+    let done = fixture.post("/api/match-replace", &person).await;
+    assert!(done.status().is_success());
+    tools
+        .call("action", set(json!([theirs, noted])))
+        .await
+        .unwrap();
+    assert_eq!(count().await, 2);
+    theirs["enabled"] = json!(false);
+    tools.call("action", set(json!([theirs]))).await.unwrap();
+    theirs["enabled"] = json!(true);
+    let told = tools
+        .call("action", set(json!([theirs])))
+        .await
+        .unwrap_err();
+    assert!(told.contains("In Never ask no rule may replace"), "{told}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_page_comes_in_parts() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let mut page = devtools::Browser::sign_in("https://shop.example.com/");
+    let rows: Vec<_> = (100..900).map(|id| id.to_string()).collect();
+    page.nodes[0]["childIds"] = json!(rows);
+    page.nodes.extend(rows.iter().map(|id| {
+        json!({
+            "nodeId": id, "backendDOMNodeId": id.parse::<u64>().unwrap(), "childIds": [],
+            "role": { "value": "button" }, "name": { "value": format!("Order {id}") },
+        })
+    }));
+    let browser = devtools::Devtools::start(page).await;
+    let proxy = fixture.state.get_active_proxy_addr().await;
+    browser.runs_in(&fixture.dir, &proxy.to_string());
+    let ui = &fixture.state.ui_settings;
+    let chrome = Some("chrome".to_string());
+    ui.set_browser_preferred(chrome).await.unwrap();
+
+    let (mut whole, mut from) = (String::new(), 0);
+    loop {
+        let text = tools.call("browser_read", json!({ "from": from })).await;
+        let text = text.unwrap();
+        let (_, page) = text.split_once("\n\n").unwrap();
+        let Some((part, more)) = page.split_once("\n[") else {
+            whole += page;
+            break;
+        };
+        whole += part;
+        let next = more.split_once("from=").unwrap().1.trim_end_matches(']');
+        assert!(next.parse::<usize>().unwrap() > from);
+        from = next.parse().unwrap();
+    }
+    assert!(from > 0);
+    let lines: Vec<_> = whole.lines().collect();
+    let expected = rows.iter().map(|id| format!("button \"Order {id}\" @{id}"));
+    assert_eq!(lines, expected.collect::<Vec<_>>());
+    // It was read once: the marks are of one page.
+    assert_eq!(browser.asked("Accessibility.getFullAXTree").len(), 1);
 }

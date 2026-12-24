@@ -6,9 +6,11 @@ import sys
 
 LOG = os.environ["STAND_IN_LOG"]
 MODELS = {"gpt-new": ("low", ["low", "high"]), "gpt-old": ("medium", ["medium", "max"]), "gpt-hidden": ("low", ["low"])}
+# What the models take. The program leaves it out for one that takes pictures.
+INPUT = {"gpt-new": ["text", "image"], "gpt-hidden": ["text"]}
 OWN = os.path.join(os.path.dirname(LOG), "own")
 own = json.load(open(OWN)) if os.path.exists(OWN) else {}
-model, effort, turn = "gpt-old", "max", 0
+model, effort, turn, running = "gpt-old", "max", 0, False
 # The person has Daybreak on, and it covers one model, which is not theirs.
 DAYBREAK = os.path.exists(os.path.join(os.path.dirname(LOG), "daybreak"))
 experimental = False
@@ -48,11 +50,13 @@ def listed(cursor):
     row["supportedReasoningEfforts"] = [{"reasoningEffort": level, "description": ""} for level in levels]
     if DAYBREAK:
         row["availableAccessPrograms"] = {"cyber": ["standard", "daybreakBlue"] if name == "gpt-old" else ["standard"]}
+    if name in INPUT:
+        row["inputModalities"] = INPUT[name]
     row["serviceTiers"] = [{"id": "priority", "name": "Fast", "description": ""}] if name == "gpt-new" else []
     return {"data": [row], "nextCursor": str(min(at + 1, len(MODELS) - 1))}
 
 
-log({"args": sys.argv[1:], "folder": os.getcwd(), "pid": os.getpid()})
+log({"args": sys.argv[1:], "folder": os.getcwd(), "token": os.environ.get("SNIPER_AGENT_TOKEN"), "pid": os.getpid()})
 if os.path.exists(os.path.join(os.path.dirname(LOG), "broken")):
     sys.exit("The list is broken.")
 for line in sys.stdin:
@@ -75,11 +79,24 @@ for line in sys.stdin:
     elif method == "turn/interrupt":
         reply(result={})
         ends("interrupted")
+        running = False
+    elif method == "turn/steer":
+        if "after" in params["input"][-1]["text"] and running:
+            running = False
+            ends("completed")
+        if not running or params["expectedTurnId"] != f"turn{turn}":
+            reply(error={"code": -32600, "message": "no active turn to steer"})
+            continue
+        running = False
+        reply(result={"turnId": f"turn{turn}"})
+        item("item/completed", type="userMessage", id="u", content=params["input"])
+        answer(f"{model} {effort}")
+        ends("completed")
     elif "cyberAccessProgram" in params and not experimental:
         reply(error={"message": "turn/start.cyberAccessProgram requires experimentalApi capability"})
     elif method == "turn/start":
         turn += 1
-        text = params["input"][0]["text"].splitlines()[-1]
+        text = params["input"][-1]["text"].splitlines()[-1]
         model, effort = params.get("model") or model, params.get("effort") or effort
         # It stays for the turns after.
         tier = params.get("serviceTier") or tier
@@ -89,6 +106,7 @@ for line in sys.stdin:
         elif "shell" in text:
             item("item/started", type="commandExecution", id="c", command="ls")
         elif "wait" in text:
+            running = True
             answer("Working on it")
         elif model not in MODELS:
             say(method="error", params={"error": {"message": "No such model"}, "willRetry": False})

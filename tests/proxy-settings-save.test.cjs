@@ -11,8 +11,8 @@ const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
 for (const [id, expected] of [
-  ["oastPayloadText", { id: "oastPayloadText", class: "oast-payload-input", type: "text",
-    placeholder: "Generate or paste a domain", spellcheck: "false", "aria-label": "OAST payload" }],
+  ["oastPayloadText", { id: "oastPayloadText", type: "text", autocomplete: "off",
+    placeholder: "Generate or paste a payload domain", spellcheck: "false", "aria-label": "OAST payload" }],
   ["proxySettingOastToken", { id: "proxySettingOastToken", type: "password", autocomplete: "off", spellcheck: "false",
     placeholder: "Optional", "aria-label": "OAST token" }],
 ]) test(`${id} retains its explicit name, input policy and empty default`, () => {
@@ -176,18 +176,28 @@ test("saving Settings sends the fields changed in the form, not settings changed
 test("a field typed in Settings is sent even when the form was redrawn under it", async () => {
   const f = fixture();
   f.c.renderProxySettings();
-  const scope = f.element("proxySettingScopePatterns");
-  scope.value = "app.example.com\napi.example.com";
-  // A runtime refresh redraws the form while the scope field is still in use.
-  f.document.activeElement = scope;
+  const passed = f.element("proxySettingPassthroughHosts");
+  passed.value = "app.example.com\napi.example.com";
+  // A runtime refresh redraws the form while the field is still in use.
+  f.document.activeElement = passed;
   f.c.renderProxySettings();
   f.element("proxyChainUrl").value = "http://proxy.example.com:3128";
   f.element("proxyChainEnabled").checked = true;
   await f.c.saveProxySettings();
   const sent = f.posts[0].body;
-  assert.deepEqual(sent.scope_patterns, ["app.example.com", "api.example.com"]);
+  assert.deepEqual(sent.passthrough_hosts, ["app.example.com", "api.example.com"]);
   assert.deepEqual(sent.upstream_proxy, { enabled: true, url: "http://proxy.example.com:3128", username: "", password: "" });
-  assert.equal(Object.hasOwn(sent, "intercept_enabled"), false);
+});
+
+// Both have a screen of their own, and a second editor here could put back
+// what was changed there.
+test("Scope and the Intercept switch are not in this form, and a save does not send them", async () => {
+  assert.doesNotMatch(html, /id="proxySetting(Intercept|ScopePatterns)"|data-settings-jump="captureSettingsScope"/);
+  const f = fixture(); f.state.runtime.intercept_enabled = true;
+  f.c.renderProxySettings();
+  f.element("proxySettingWebsocketCapture").checked = true;
+  await f.c.saveProxySettings();
+  assert.deepEqual(Object.keys(f.posts[0].body).sort(), ["expected_active_session_id", "session_id", "websocket_capture_enabled"]);
 });
 
 // Save and Revert appear only while there is something to save, and go away
@@ -202,7 +212,7 @@ test("Save and Revert show only while the form differs from what was loaded", ()
   assert.equal(hidden, false);
   f.element("proxySettingWebsocketCapture").checked = false; f.c.syncCaptureSettingsForm();
   assert.equal(hidden, true, "putting a change back leaves nothing to save");
-  f.element("proxySettingScopePatterns").value = "app.example.com\n  \n"; f.c.syncCaptureSettingsForm();
+  f.element("proxySettingPassthroughHosts").value = "\n  \n"; f.c.syncCaptureSettingsForm();
   assert.equal(hidden, true, "blank lines are not a change, as Save reads them");
   f.element("proxySettingPort").value = "8081"; f.c.syncCaptureSettingsForm();
   assert.equal(hidden, false, "a new listener port is a change");
@@ -277,15 +287,13 @@ function serverFixture() {
 
 test("a refused save keeps everything that was typed", async () => {
   const f = serverFixture(); await f.c.loadSettings();
-  f.element("proxySettingScopePatterns").value = "app.example.com\napi.example.com\n";
-  f.element("proxySettingPassthroughHosts").value = "pinned.example.com";
+  f.element("proxySettingPassthroughHosts").value = "pinned.example.com\n";
   f.element("proxyChainEnabled").checked = true;
   f.element("proxyChainUrl").value = "http://user:pass@proxy.example.com:3128";
   f.element("proxySettingOastInterval").value = "9";
   f.state.oastTokenClearPending = true;
   await assert.rejects(f.c.saveProxySettings(), { message: f.REFUSED });
-  assert.equal(f.value("proxySettingScopePatterns"), "app.example.com\napi.example.com\n");
-  assert.equal(f.value("proxySettingPassthroughHosts"), "pinned.example.com");
+  assert.equal(f.value("proxySettingPassthroughHosts"), "pinned.example.com\n");
   assert.equal(f.element("proxyChainEnabled").checked, true);
   assert.equal(f.value("proxyChainUrl"), "http://user:pass@proxy.example.com:3128");
   assert.equal(f.value("proxySettingOastInterval"), "9");
@@ -294,7 +302,7 @@ test("a refused save keeps everything that was typed", async () => {
   // Corrected and saved, the form shows what the server keeps.
   f.element("proxyChainUrl").value = "http://proxy.example.com:3128";
   await f.c.saveProxySettings();
-  assert.equal(f.value("proxySettingScopePatterns"), "app.example.com\napi.example.com");
+  assert.equal(f.value("proxySettingPassthroughHosts"), "pinned.example.com");
   assert.deepEqual(f.server.runtime.passthrough_hosts, ["pinned.example.com"]);
   assert.equal(f.server.runtime.oast_token, "");
   assert.equal(f.c.proxySettingsDirty(), false);
@@ -321,29 +329,29 @@ test("a save that is refused in part says which part was saved", async () => {
 
 test("a new read of the settings keeps what was typed and shows what others changed", async () => {
   const f = serverFixture(); await f.c.loadSettings();
-  f.element("proxySettingScopePatterns").value = "typed.example.com";
+  f.element("proxySettingPassthroughHosts").value = "typed.example.com";
   f.element("proxySettingUpstreamInsecure").checked = false;
-  Object.assign(f.server.runtime, { intercept_enabled: true, passthrough_hosts: ["agent.example.com"], scope_patterns: ["other.example.com"] });
+  Object.assign(f.server.runtime, { websocket_capture_enabled: true, passthrough_hosts: ["other.example.com"], upstream_bypass_hosts: ["agent.example.com"] });
   await f.c.loadSettings();
-  assert.equal(f.value("proxySettingScopePatterns"), "typed.example.com");
+  assert.equal(f.value("proxySettingPassthroughHosts"), "typed.example.com");
   assert.equal(f.element("proxySettingUpstreamInsecure").checked, false);
-  assert.equal(f.element("proxySettingIntercept").checked, true);
-  assert.equal(f.value("proxySettingPassthroughHosts"), "agent.example.com");
+  assert.equal(f.element("proxySettingWebsocketCapture").checked, true);
+  assert.equal(f.value("proxyChainBypassHosts"), "agent.example.com");
   await f.c.saveProxySettings();
   const { session_id, expected_active_session_id, ...sent } = f.posts[0].body;
-  assert.deepEqual(sent, { upstream_insecure: false, scope_patterns: ["typed.example.com"] });
+  assert.deepEqual(sent, { upstream_insecure: false, passthrough_hosts: ["typed.example.com"] });
 });
 
 test("Revert drops what was typed, and typing during a save is not part of it", async () => {
   const f = serverFixture(); await f.c.loadSettings();
-  f.element("proxySettingScopePatterns").value = "typed.example.com"; f.element("proxySettingPort").value = "8090";
+  f.element("proxyChainBypassHosts").value = "typed.example.com"; f.element("proxySettingPort").value = "8090";
   await f.revert();
-  assert.equal(f.value("proxySettingScopePatterns"), "app.example.com"); assert.equal(f.value("proxySettingPort"), "8080");
+  assert.equal(f.value("proxyChainBypassHosts"), ""); assert.equal(f.value("proxySettingPort"), "8080");
   assert.equal(f.c.proxySettingsDirty(), false);
-  f.element("proxySettingScopePatterns").value = "saved.example.com";
+  f.element("proxyChainBypassHosts").value = "saved.example.com";
   f.saving = () => { f.element("proxySettingPassthroughHosts").value = "later.example.com"; };
   await f.c.saveProxySettings();
-  assert.deepEqual(f.server.runtime.scope_patterns, ["saved.example.com"]);
+  assert.deepEqual(f.server.runtime.upstream_bypass_hosts, ["saved.example.com"]);
   assert.equal(f.value("proxySettingPassthroughHosts"), "later.example.com");
   assert.equal(f.c.proxySettingsDirty(), true);
 });

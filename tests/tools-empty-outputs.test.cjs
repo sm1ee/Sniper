@@ -1,33 +1,41 @@
 // An output row with nothing in it is noise: rows show once they hold a value,
-// and until one does the header says where results will appear.
+// and one that only repeats the input is named in a line under them.
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
-function fixture(values) {
+function fixture(values, { tab = "encode", input = "", key = "" } = {}) {
   const node = () => {
     const names = new Set();
     return { classList: { toggle: (n, on) => (on ? names.add(n) : names.delete(n)), contains: (n) => names.has(n) } };
   };
-  const rows = values.map((value) => Object.assign(node(), { querySelector: () => ({ value }) }));
-  const output = { querySelectorAll: () => rows };
-  const els = { toolsOutputHint: node() };
-  const c = loadFunctions(["markEmptyDecoderOutputs", "decoderOutputShows"], { document: { getElementById: () => output }, els });
-  return { c, rows, hint: els.toolsOutputHint };
+  const rows = values.map((value, index) => Object.assign(node(), {
+    querySelector: (selector) => (selector === ".title" ? { textContent: `row ${index}` } : { value }),
+  }));
+  const elements = { output: { querySelectorAll: () => rows }, "input-value": { value: input }, "input-password": { value: key } };
+  const els = { toolsOutputNote: node() };
+  const window = { tabs: { encode: "encode", cipher: "cipher", hash: "hash" }, hasher: { tab } };
+  const c = loadFunctions(["markEmptyDecoderOutputs", "decoderOutputShows"], { document: { getElementById: (id) => elements[id] }, els, window });
+  c.markEmptyDecoderOutputs();
+  const note = els.toolsOutputNote;
+  return { hidden: rows.map((row) => row.classList.contains("hidden")), note: note.classList.contains("hidden") ? "" : note.textContent };
 }
 
 // The library's words for "does not apply" are as empty as an empty output.
-test("empty and failed outputs hide, filled ones show, and the hint goes once one shows", () => {
-  const f = fixture(["", "dXNlcg==", "Invalid Base32 input", "NaN"]);
-  f.c.markEmptyDecoderOutputs();
-  assert.deepEqual(f.rows.map((row) => row.classList.contains("hidden")), [true, false, true, true]);
-  assert.equal(f.hint.classList.contains("hidden"), true);
+test("empty and failed outputs hide and filled ones show", () => {
+  assert.deepEqual(fixture(["", "dXNlcg==", "Invalid Base32 input", "NaN"], { input: "user" }),
+    { hidden: [true, false, true, true], note: "" });
 });
 
-test("with every output empty the hint shows", () => {
-  const f = fixture(["", ""]);
-  f.c.markEmptyDecoderOutputs();
-  assert.equal(f.hint.classList.contains("hidden"), false);
+test("an Encode output that repeats the input hides, and a line under the list names it", () => {
+  assert.deepEqual(fixture(["user", "dXNlcg==", "user"], { input: "user" }),
+    { hidden: [true, false, true], note: "Unchanged: row 0, row 2" });
+  assert.deepEqual(fixture(["user"], { input: "user", tab: "hash" }), { hidden: [false], note: "" });
+});
+
+test("a cipher asks for its key before it shows a value", () => {
+  assert.deepEqual(fixture(["U2FsdGVk"], { tab: "cipher", input: "user" }), { hidden: [true], note: "Enter a key." });
+  assert.deepEqual(fixture(["U2FsdGVk"], { tab: "cipher", input: "user", key: "k" }), { hidden: [false], note: "" });
 });
 
 test("an output shows unless it is empty or the library's word for not applying", () => {

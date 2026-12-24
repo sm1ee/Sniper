@@ -41,7 +41,7 @@ function fixture() {
     getActiveModalAction: () => ({ modal }), restoreModalFocus() {},
   });
   const start = appSource.indexOf('  document.getElementById("closeCurlImportButton").addEventListener(');
-  const end = appSource.indexOf('\n\n  els.applyDisplaySettingsButton.addEventListener(', start);
+  const end = appSource.indexOf('\n\n  els.retryDisplaySettingsButton.addEventListener(', start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(appSource.slice(start, end), c);
   const markup = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
@@ -342,4 +342,19 @@ test('a second URL is named, whichever way the two are given', () => {
     assert.equal(result.path, '/a', command);
     assert.match(result.notice, /https:\/\/example\.com\/b/, command);
   }
+});
+
+// curl writes the chunks itself, and Replay sends the body as it stands.
+test('a chunked body is imported with its length, since its chunks are none of the command', () => {
+  const { c } = fixture();
+  const command = (more) => `curl -H 'Transfer-Encoding: chunked' ${more} https://example.com/x`;
+  const sent = parsed(c, command("-d 'h\u00e9llo'"));
+  assert.deepEqual(headers(sent, 'transfer-encoding'), []);
+  assert.deepEqual(headers(sent, 'content-length'), ['6']);
+  assert.match(sent.requestText, /\nContent-Length: 6\n[^]*\n\nh\u00e9llo$/);
+  assert.deepEqual(headers(parsed(c, command("-H 'Content-Length: 5' -d hello")), 'content-length'), ['5']);
+  // Without a body, or in another coding, it is what the command is about.
+  assert.deepEqual(headers(parsed(c, command('')), 'transfer-encoding'), ['chunked']);
+  const other = parsed(c, "curl -H 'Transfer-Encoding: xchunked' -d hello https://example.com/x");
+  assert.deepEqual(headers(other, 'transfer-encoding'), ['xchunked']);
 });

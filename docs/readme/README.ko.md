@@ -30,52 +30,52 @@
 </p>
 
 <p align="center">
-  <img src="../../web/screenshot.png" width="800" alt="example.com 테스트 트래픽이 담긴 Sniper HTTP 기록 화면: 고정 세션과 그룹이 있는 세션 목록, 태그가 붙은 POST /v1/cart 요청, 아래 요청·응답 상세 패널" />
+  <img src="../../web/screenshot.png" width="800" alt="example.com 합성 트래픽이 담긴 Sniper의 HTTP 기록: 고정한 세션과 그룹 두 개가 있는 세션 목록, 색과 메모가 붙은 POST /v1/cart 요청, 그 요청과 응답" />
 </p>
 
 <p align="center">
-  <img src="../../web/screenshot-map.png" width="800" alt="같은 트래픽의 Map 화면: 브라우저·curl 클라이언트, 각 오리진의 서버·프레임워크·로그인 방식, 오른쪽 인스펙터의 www.example.com 엔드포인트 목록" />
+  <img src="../../web/screenshot-map.png" width="800" alt="같은 트래픽의 Map 화면: 브라우저와 curl 클라이언트, 서버·프레임워크·로그인 방식이 표시된 쇼핑몰의 오리진들, 인스펙터에 나온 www.example.com의 엔드포인트" />
 </p>
 
 <p align="center">
-  <img src="../../web/architecture.svg" width="800" alt="Sniper 구조도: 브라우저, 사용자, AI 에이전트가 MITM 프록시(세션별 포트 포함), 데스크톱 앱, sniper-cli를 거쳐 하나의 Sniper 코어에 붙고 코어가 여러 세션을 나란히 디스크에 기록한다" />
+  <img src="../../web/architecture.svg" width="800" alt="Sniper 구조도: 브라우저, 사용자, AI 에이전트가 MITM 프록시(세션별 포트 포함), 데스크톱 앱, sniper-cli를 거쳐 하나의 Sniper 코어에 붙고 코어가 여러 세션을 나란히 디스크에 기록합니다" />
 </p>
 
 ---
 
 ## Sniper란?
 
-브라우저와 테스트 대상 사이트 사이의 HTTP·HTTPS 트래픽을 잡아 멈춰서 고치고 다시 보내는 프록시다. macOS, Windows, Linux(Debian 13)에서 UI가 내장된 단일 Rust 바이너리로 돈다. 같은 동작을 JSON으로 처리하는 `sniper-cli`도 함께 들어 있어 스크립트나 Claude Code, Codex 같은 코딩 에이전트에서도 바로 쓴다.
+브라우저와 테스트 대상 사이트 사이의 HTTP·HTTPS 트래픽을 잡아 멈춰서 고치고 다시 보내는 프록시입니다. macOS, Windows, Linux(Debian 13)에서 UI가 내장된 단일 Rust 바이너리로 돕니다. 같은 동작을 JSON으로 처리하는 `sniper-cli`도 함께 들어 있어 스크립트나 Claude Code, Codex 같은 코딩 에이전트에서도 바로 쓸 수 있습니다.
 
 ## 설치
 
 ### macOS
 
-Homebrew로 설치하면 `sniper-cli`도 `PATH`에 같이 올라간다.
+Homebrew로 설치하면 `sniper-cli`도 `PATH`에 같이 올라갑니다.
 
 ```bash
 brew install --cask sm1ee/tap/sniper
 ```
 
-또는 [Releases](https://github.com/sm1ee/Sniper/releases/latest)에서 최신 `.dmg`를 받아 Applications 폴더에 옮긴다. ad-hoc 서명이라 공증이 되어 있지 않다. 처음 켤 때 시스템 설정 ▸ 개인정보 보호 및 보안에서 **확인 없이 열기**를 눌러야 할 수 있다.
+또는 [Releases](https://github.com/sm1ee/Sniper/releases/latest)에서 최신 `.dmg`를 받아 Applications 폴더로 옮깁니다. ad-hoc 서명이라 공증되어 있지 않습니다. 처음 켤 때 시스템 설정 ▸ 개인정보 보호 및 보안에서 **확인 없이 열기**를 눌러야 할 수 있습니다.
 
 ### Windows
 
-[Releases](https://github.com/sm1ee/Sniper/releases/latest)에서 최신 `-setup.exe`를 받아 실행하거나, 포터블 `.zip`을 풀어 `sniper-desktop.exe`(Windows x64)를 연다. 코드 서명이 없으므로 실행 전에 옆에 있는 `.sha256` 파일과 `Get-FileHash`로 먼저 대조한다. WebView2, 런타임 요구사항, HTTPS 인증서, 소스 빌드는 [Windows 설치 안내](../../packaging/windows/README.md)에 적혀 있다.
+[Releases](https://github.com/sm1ee/Sniper/releases/latest)에서 최신 `-setup.exe`를 받아 실행하거나, 포터블 `.zip`을 풀어 `sniper-desktop.exe`(Windows x64)를 엽니다. 코드 서명이 없으므로 실행 전에 옆에 있는 `.sha256` 파일과 `Get-FileHash`로 먼저 대조하세요. WebView2, 런타임 요구사항, HTTPS 인증서, 소스 빌드는 [Windows 설치 안내](../../packaging/windows/README.md)에 있습니다.
 
 ### Linux
 
-v0.3.1부터 x86_64 X11 환경의 Debian 13(trixie)을 지원한다. [최신 릴리즈](https://github.com/sm1ee/Sniper/releases/latest)에서 `.deb`나 포터블 `.tar.gz`를 받아 `.sha256`으로 검증한다. Ubuntu나 다른 배포판·Debian 버전, ARM, 네이티브 Wayland, XWayland는 지원하지 않는다. GTK 3·WebKitGTK 4.1 요구사항과 소스 빌드는 [Linux 설치 안내](../../packaging/linux/README.md)를 본다.
+v0.3.1부터 x86_64 X11 환경의 Debian 13(trixie)을 지원합니다. [최신 릴리즈](https://github.com/sm1ee/Sniper/releases/latest)에서 `.deb`나 포터블 `.tar.gz`를 받아 `.sha256`으로 검증하세요. Ubuntu나 다른 배포판·Debian 버전, ARM, 네이티브 Wayland, XWayland는 지원하지 않습니다. GTK 3·WebKitGTK 4.1 요구사항과 소스 빌드는 [Linux 설치 안내](../../packaging/linux/README.md)를 참고하세요.
 
 ### 창 없이 실행 (Headless)
 
-창 없이 프록시만 띄우고 `http://127.0.0.1:23001`에서 UI를 연다. macOS에서는 `sniper-server`(앱 내부 및 Homebrew `PATH`), Windows와 Linux에서는 `sniper`다. `sniper-cli`는 데이터 디렉터리를 보고 실행 중인 서버를 찾는다. 포그라운드에서 도므로 백그라운드로 직접 넘긴다.
+창 없이 프록시만 띄우고 `http://127.0.0.1:23001`에서 UI를 엽니다. macOS에서는 `sniper-server`(앱 내부 및 Homebrew `PATH`), Windows와 Linux에서는 `sniper`입니다. `sniper-cli`는 데이터 디렉터리를 보고 실행 중인 서버를 찾습니다. 포그라운드에서 도므로 백그라운드로 직접 넘기세요.
 
 ```bash
 nohup sniper-server > ~/sniper-server.log 2>&1 &
 ```
 
-데이터 디렉터리 하나에는 런타임 하나만 붙는다. 데스크톱 앱과 나란히 띄우려면 `SNIPER_DATA_DIR`을 따로 준다.
+데이터 디렉터리 하나에는 런타임 하나만 붙습니다. 데스크톱 앱과 나란히 띄우려면 `SNIPER_DATA_DIR`을 따로 지정하세요.
 
 ### 소스에서 빌드
 
@@ -90,107 +90,125 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 
 ## 빠른 시작
 
-1. Sniper를 받아 실행한다.
-2. 상단 바의 **Open browser**를 누른다. 프록시와 루트 CA 신뢰가 미리 잡힌 브라우저가 열린다([지원 브라우저 목록](../ko/guides/http-debugging.md#or-open-a-browser-that-is-already-wired)). 쓰던 브라우저를 그대로 쓰려면 HTTP 프록시(SOCKS 아님)를 `127.0.0.1:8080`으로 맞추고 `https://sniper`에 접속해 루트 CA를 받아 신뢰한다.
-3. 사이트를 탐색하면 요청이 HTTP 기록에 쌓인다.
+1. Sniper를 받아 실행합니다.
+2. 상단 바의 **Open browser**를 누릅니다. 프록시와 루트 CA 신뢰가 미리 잡힌 브라우저가 열립니다([지원 브라우저 목록](../ko/guides/http-debugging.md#or-open-a-browser-that-is-already-wired)). 쓰던 브라우저를 그대로 쓰려면 HTTP 프록시(SOCKS 아님)를 `127.0.0.1:8080`으로 맞추고 `https://sniper`에 접속해 루트 CA를 받아 신뢰하도록 설정하세요.
+3. 사이트를 탐색하면 요청이 HTTP 기록에 쌓입니다.
 
-기본 주소는 프록시 `127.0.0.1:8080`, Headless UI `127.0.0.1:23001`이다.
+기본 주소는 프록시 `127.0.0.1:8080`, Headless UI `127.0.0.1:23001`입니다.
 
 ## 기능
 
 | 항목 | 내용 |
 |---|---|
-| **Proxy** | HTTP 포워딩, HTTPS MITM, 인증 포함 업스트림 HTTP/SOCKS5 프록시 체인, 영구 루트 CA, `https://sniper` 인증서 페이지 |
-| **Browsers** | 클릭 한 번으로 프록시·CA가 연결된 브라우저를 띄우며 AI 에이전트 제어도 붙일 수 있다 |
-| **Capture** | HTTP 기록, WebSocket 세션, Intercept 대기열, Match & Replace 규칙, 샌드박스 내 HTML·이미지 렌더링 |
-| **TCP** | 비-HTTP 프로토콜 릴레이. 대상별 TCP/UDP 리스너(TLS 복호화 및 허용 시 외부 기기 접속 포함)와 비-TLS/비-HTTP CONNECT 터널을 잡는다. 연결마다 Hex/Text 대화로 보고 검색한다. Intercept로 읽기를 멈춰 고치거나 버리고 Replay로 다시 보낸다([가이드](../guides/tcp-relay.md)) |
-| **Findings** | 민감 정보, CORS, 누락된 보안 헤더, JWT 문제, Service Map이 찾아낸 관리 엔드포인트·백엔드 주소를 패시브로 점검한다. 호스트·엔드포인트·값 단위로 중복을 묶고 **Rescan**으로 기존 트래픽을 다시 검사한다 |
-| **Scan ▸ Recon** | 범위 지정 크롤러, urlscan, Wayback으로 세션별 엔드포인트를 찾는다. 외부 서비스마다 동의를 따로 받고 요청 한도도 정한다 |
-| **Scan ▸ Active Scan** | Nuclei 커뮤니티 템플릿. 켜 둔 패시브 템플릿은 외부 요청 없이 범위 내 트래픽만 검사하고 수동 스캔은 고른 템플릿을 지정한 대상에만 보낸다 |
-| **Known vulnerabilities** | 감지된 프론트엔드 라이브러리 버전의 취약점 권고. retire.js, CISA KEV, FIRST EPSS 파일을 하루 한 번 받아 로컬에서 대조해 Info finding과 Service Map 배지로 띄운다 |
-| **Replay** | 잡힌 요청을 고쳐 다시 보내고 호스트·포트를 바꿔 응답을 렌더링한다. 관련 탭은 그룹으로 묶어 접을 수 있다. **Fields**는 스키마 없이 Protobuf, MessagePack, CBOR, gRPC 본문을 읽고 Protobuf·MessagePack·CBOR 요청 필드를 편집한다. 파일 업로드 같은 바이너리 본문은 Burp Raw 뷰처럼 1바이트당 1문자로 편집하며 건드리지 않은 바이트는 그대로 보낸다. **Import cURL**은 `-F` 폼도 읽는다 |
-| **Fuzzer** | 지정한 위치에 payload 목록을 보낸다(Sniper / Battering ram). 파일 업로드 같은 바이너리 본문 내부에도 넣을 수 있고 백그라운드 진행률, Stop, 요청 간 지연, 응답 일치 시 중지를 지원한다 |
-| **Tools** | 디코드, 인코드, 해시, JWT 인스펙터, 데이터 변환 |
-| **Sessions** | 기록·스코프·상태를 분리한 작업 공간. 모든 도구 옆 목록에서 클릭 한 번으로 전환하고 수신 포트, 보류 요청, 실행 중·완료된 작업을 바로 본다. 세션마다 전용 프록시 포트, 전용 브라우저, TCP 리스너를 따로 띄워 동시에 캡처한다. 그룹·고정·정렬과 행 하단 표시 항목(도메인, 마지막 캡처, 생성 시각, 요청 수)을 고를 수 있다 |
-| **Scope** | 캡처된 호스트·경로 옆에서 호스트·와일드카드 필터를 관리하고, 스위치로 Scope 밖 요청이 나가지 않게 한다 |
-| **Map** | 캡처된 오리진, 오리진 간 관계, API 구조를 패시브로 그리는 Service Map |
-| **Agent** | 설치된 Claude Code나 Codex를 세션 옆 패널에서 실행. 트래픽을 읽고 Replay에 요청을 준비하며, 전송은 건마다 허용하거나 Scope 안에서만 맡김([가이드](../integrations/agent-panel.md)) |
+| **Proxy** | HTTP 포워딩, HTTPS MITM, gRPC 호출, 로그인을 지원하는 업스트림 HTTP/SOCKS5 프록시 체인, 영구 루트 CA, `https://sniper` 인증서 페이지 |
+| **Browsers** | 클릭 한 번으로 프록시와 CA가 연결된 브라우저를 엽니다. AI 에이전트도 이 브라우저를 조작할 수 있습니다 |
+| **Capture** | HTTP 기록, WebSocket 세션, Intercept 대기열, Replace 규칙, 샌드박스 안에서의 HTML·이미지 렌더링. **hosts not read**는 HTTPS를 읽지 못한 호스트와 그 이유를 보여 줍니다 |
+| **TCP** | HTTP가 아닌 프로토콜을 위한 릴레이입니다. 대상별 TCP·UDP 리스너(TLS 복호화, 허용하면 다른 기기 접속)와 TLS도 HTTP도 아닌 CONNECT 터널을 기록합니다. 연결마다 Hex나 Text 대화로 읽고 메시지 단위로 검색합니다. Intercept로 멈춰 고치거나 보내거나 버리고, Replay로 다시 보냅니다([가이드](../guides/tcp-relay.md)) |
+| **Findings** | 민감 정보, CORS, 빠진 헤더, JWT 문제, Service Map이 찾아낸 관리 엔드포인트와 백엔드 주소를 패시브로 점검합니다. 호스트·엔드포인트·값마다 한 번만 기록하고, 한 호스트의 같은 문제는 펼칠 수 있는 한 행으로 묶습니다. **Rescan**은 이미 캡처한 트래픽을 다시 점검합니다 |
+| **Scan ▸ Recon** | Scope 안의 크롤러, urlscan, Wayback으로 세션별 엔드포인트를 찾습니다. 외부 서비스마다 동의를 따로 받고 한도를 정할 수 있습니다 |
+| **Scan ▸ Active scan** | Nuclei 커뮤니티 템플릿입니다. 켜 둔 템플릿은 아무것도 보내지 않고 Scope 안의 캡처된 트래픽을 점검하고, 수동 스캔은 고른 템플릿을 지정한 대상에 보냅니다 |
+| **Scan ▸ Access** | 요청 메뉴의 **Check access…**는 그 요청이나 목록의 엔드포인트마다 요청 하나씩을 다른 계정과 로그아웃 상태로 보내고, 누가 같은 데이터를 받는지 알려 줍니다. GET과 HEAD만 보냅니다 |
+| **Sign-ins** | **Save sign-in…**은 요청의 쿠키와 로그인 헤더를 이름으로 저장합니다. Replay, Check access, `sniper-cli`, 에이전트가 그 이름으로 계정을 씁니다 |
+| **Known vulnerabilities** | 감지된 프론트엔드 라이브러리 버전의 취약점 권고입니다. retire.js, CISA KEV, FIRST EPSS 파일을 하루 한 번 받아 로컬에서 대조하고, 확인할 단서로 Info finding과 Service Map 배지를 보여 줍니다 |
+| **Replay** | 캡처한 요청을 고쳐 다시 보내고, 호스트와 포트를 바꾸고, 응답을 렌더링합니다. HTTP/1.x에서는 쓴 그대로 모든 바이트를 보냅니다. **Changes**는 이전 응답과 달라진 곳을 표시합니다. 관련 탭은 접을 수 있는 그룹으로 묶습니다. Send 옆 메뉴의 **Send at once…**는 요청 하나를 최대 50번, 또는 그룹의 탭을 한 번씩 같은 순간에 도착하도록 보냅니다. **Fields**는 Protobuf(스키마 없이), MessagePack, CBOR, gRPC, gRPC-Web 본문을 읽고 Protobuf·MessagePack·CBOR 요청 필드를 고칩니다. **GraphQL**은 요청의 쿼리를 줄바꿈 그대로, 변수와 함께 보여 주고 고친 내용을 요청에 다시 씁니다. 파일 업로드처럼 텍스트가 아닌 본문은 Burp의 Raw 뷰처럼 바이트마다 글자 하나로 고치고, 건드리지 않은 바이트는 그대로 보냅니다. EUC-KR처럼 타입에 적힌 문자 집합의 텍스트는 텍스트로 고치고 그 문자 집합으로 보냅니다. **Import cURL**은 `-F` 폼도 읽습니다 |
+| **Fuzzer** | 표시한 위치에 payload 목록을 보냅니다(Sniper, Battering ram, 위치마다 목록이 따로 있는 Pitchfork). 파일 업로드 같은 바이너리 본문 안에도 넣을 수 있습니다. 백그라운드에서 돌며 진행률, Stop, 요청 사이 지연, 일치하는 응답에서 멈추기를 지원합니다. 결과를 Odd로 정렬하면 다른 것과 다르게 답한 결과가 먼저 나오고, 응답에서 값을 고르면 모든 결과의 그 값을 열로 보여 줍니다 |
+| **Tools** | 디코드, 인코드, 해시, JWT 읽기와 서명, 데이터 변환 |
+| **Sessions** | 기록, Scope, 상태를 따로 갖는 작업 공간이며 모든 도구 옆에 목록이 있습니다. 클릭 한 번으로 세션을 보고, 행에서 수신 포트, 보류된 요청, 실행 중이거나 끝난 작업을 확인합니다. 세션마다 자기 프록시 포트, 브라우저, TCP 리스너로 다른 세션과 동시에 캡처할 수 있습니다. 목록에서 세션을 묶고 고정하고 정렬하며, 이름 아래에 보일 항목(도메인, 마지막 캡처, 생성 시각, 요청 수)을 고릅니다 |
+| **Scope** | 캡처된 호스트와 경로 옆에서 호스트·와일드카드 필터를 관리합니다. 스위치를 켜면 다른 호스트로 가는 요청이 나가지 않습니다 |
+| **Map** | 캡처된 오리진, 오리진 사이의 관계, 제공하는 API를 그리는 패시브 Service Map입니다. **Not called**는 캡처된 스크립트, 폼, OpenAPI 문서에 이름이 있지만 요청이 간 적 없는 엔드포인트를 보여 줍니다 |
+| **Agent** | 설치된 Claude Code, Codex, OMP, OpenCode를 세션 옆 패널에서 실행합니다. 할 일을 말하면 트래픽을 읽고, 요청을 보내고, 브라우저에서 페이지를 열고, Scope, Sequence, Fuzzer와 다른 화면을 대신 씁니다. 변경과 전송은 건마다 허용하거나 Scope 안에서는 맡길 수 있습니다([가이드](../integrations/agent-panel.md)) |
 | **Themes** | 다크 7종, 라이트 5종(총 12종) |
 | **CLI** | 스크립트 자동화를 위한 JSON 중심 `sniper-cli` |
 | **AI Skills** | `sniper-cli` 기반 Claude Code·Codex 스킬 |
 
 ## 스크린샷
 
-모두 Sniper v0.4.0에서 합성 `example.com` 트래픽으로 찍은 화면이다.
+모두 Sniper v0.5.0에서 합성 `example.com` 트래픽으로 찍은 화면입니다.
 
 ### Session
 
-열지 않고도 세션 크기, 요청 수, Finding, 스코프, 고정 탭, 규칙, 스캔 현황을 한 페이지에서 보고 옆 탭에서 전체 세션 표를 확인한다. 세션 목록 위의 톱니바퀴로 연다.
+세션의 크기, 요청 수, Findings, Scope, 고정 탭, 규칙, 스캔을 한 페이지에서 보여 주고, 옆 탭에는 모든 세션의 표가 있습니다. 세션 목록 위의 톱니바퀴로 엽니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-session.jpg" width="800" alt="세션 목록 옆 Session 화면: 요청 수, Finding, 마지막 캡처, 크기, 스코프, 상위 호스트, 고정 Replay 탭, Replace 규칙, 수동 스캔, 심각도별 Finding 요약" />
+  <img src="../assets/sniper-v0.5.0-session.jpg" width="800" alt="세션 목록 옆의 Session 화면: 열린 세션의 요청 수, Findings, 마지막 캡처, 크기, Scope, 요청이 많은 호스트, 표시한 요청, 수동 스캔, 심각도별 Findings. 목록에는 고정한 세션, 그룹 두 개, Default가 있고 세션마다 수신 포트가 보입니다" />
 </p>
 
 ### Replay
 
-잡힌 요청을 고쳐 다시 보내고 응답을 나란히 읽는다.
+캡처한 요청을 고쳐 다시 보내고 응답을 옆에서 읽습니다. **Changes**는 이전 응답과 달라진 곳을 표시합니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-replay.jpg" width="800" alt="Cart total check 고정 탭이 열린 Replay 화면: 왼쪽 POST /v1/cart 요청과 오른쪽 201 JSON 응답" />
+  <img src="../assets/sniper-v0.5.0-replay.jpg" width="800" alt="Orders 그룹의 탭 두 개와 에이전트가 연 탭이 있는 Replay: 왼쪽에는 쿠폰을 바꾼 POST /v1/cart 요청, 오른쪽에는 달라진 값 두 개가 표시된 201 JSON 응답" />
 </p>
 
-### Scan ▸ Active Scan
+### Scan ▸ Active scan
 
-지정한 대상에 Nuclei 템플릿을 돌리고 일치 항목을 근거 요청·응답과 함께 연다.
+지정한 대상에 Nuclei 템플릿을 실행합니다. 일치한 항목은 근거가 된 요청·응답과 함께 열립니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan Active Scan 화면: 라이브러리 내 14,224개 Nuclei 템플릿, admin.example.com 수동 스캔 일치 3건과 /actuator/health 요청·응답" />
+  <img src="../assets/sniper-v0.5.0-scan.jpg" width="800" alt="Scan의 Active scan: 템플릿 여덟 개로 admin.example.com을 수동 스캔해 네 개가 일치한 결과와, 일치한 /actuator/env 요청과 응답" />
+</p>
+
+### Scan ▸ Access
+
+다른 계정과 로그아웃 상태로 요청을 보내 누가 같은 데이터를 받는지 확인합니다.
+
+<p align="center">
+  <img src="../assets/sniper-v0.5.0-access.jpg" width="800" alt="Scan의 Access: Alice의 엔드포인트 아홉 개를 Bob과 로그아웃 상태로 확인한 결과. Bob이 Alice의 주문과 그 청구서에서 같은 데이터를 받으며, 두 응답이 나란히 열려 있습니다" />
 </p>
 
 ### Intercept
 
-나가는 요청을 붙잡아 고친 뒤 내보내거나 버린다.
+나가는 요청을 멈춰 고친 뒤 보내거나 버립니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-intercept.jpg" width="800" alt="Intercept 화면: POST /v1/cart 요청이 대기열에 잡혀 헤더·JSON 본문 편집창과 Drop·Forward 버튼이 열려 있다" />
+  <img src="../assets/sniper-v0.5.0-intercept.jpg" width="800" alt="요청 세 개를 잡아 둔 Intercept: 헤더와 JSON 본문을 고칠 수 있게 열린 POST /v1/cart와 Drop·Forward 버튼" />
 </p>
 
 ### Fuzzer
 
-지정한 위치에 payload 목록을 보내고 상태 코드, 길이, 응답 시간을 비교한다.
-[Fuzzer 빠른 시작 (한국어)](../guides/fuzzer-assisted-workflow.ko.md)에서 붙여 넣기, 위치 표시, 전송 전 미리보기 순서를 다룬다.
+표시한 위치에 payload 목록을 보내고 상태 코드, 길이, 응답 시간을 비교합니다.
+[Fuzzer 빠른 시작 (한국어)](../guides/fuzzer-assisted-workflow.ko.md)에서 붙여 넣기, 위치 표시, 전송 전 미리보기를 안내합니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-fuzzer.jpg" width="800" alt="page 파라미터가 표시된 Fuzzer 화면과 상태 코드순 결과: 따옴표 payload는 500, 나머지는 400 응답" />
+  <img src="../assets/sniper-v0.5.0-fuzzer.jpg" width="800" alt="주문 번호를 표시한 Fuzzer와 Odd로 정렬한 결과: 다른 것보다 긴 응답이 맨 위에, 다음에 404가 있고, 주문마다 고객 이름이 열로 나옵니다" />
 </p>
 
 ### Findings
 
-패시브 점검과 템플릿 일치 결과를 근거 하이라이트와 함께 본다.
+패시브 점검과 템플릿 일치 결과를 근거를 강조해 보여 줍니다. 에이전트가 찾은 항목은 다시 보낼 수 있습니다. **Retest**가 아직 남아 있는지 알려 줍니다([방법](../integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-findings.jpg" width="800" alt="Findings 화면: Spring Boot health 엔드포인트 항목이 선택되고 응답 내 일치 문구가 강조되어 있다" />
+  <img src="../assets/sniper-v0.5.0-findings.jpg" width="800" alt="심각한 것부터 나오는 Findings: 세 곳에서 나온 같은 문제는 ×3이 붙은 한 행이고, 에이전트가 찾은 항목이 “Reproduced 3 of 3”과 함께 열려 응답에서 일치한 부분이 강조되어 있습니다" />
 </p>
 
 ### Map ▸ Flow
 
-한 오리진의 요청을 페이지 로드 단위로 시간순 정리해 보여 준다.
+한 오리진의 요청을 페이지 로드별로 시간순으로 보여 줍니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-flow.jpg" width="800" alt="Map Flow 화면: 클라이언트, www.example.com, api.example.com, auth.example.org 레인에 페이지 로드별 요청과 리다이렉트가 시간순으로 그려져 있다" />
+  <img src="../assets/sniper-v0.5.0-flow.jpg" width="800" alt="Map의 Flow: 클라이언트, www.example.com, api.example.com, auth.example.org, static.example.net 레인에 페이지 로드별 요청과 리다이렉트를 시간순으로 그린 화면" />
 </p>
 
 ### Tools
 
-JWT를 붙여 넣으면 JWT 도구가 바로 열려 헤더·클레임을 풀고 `alg: none` 변형을 만든다.
+JWT를 붙여 넣으면 JWT 도구가 열립니다. 디코드한 헤더와 클레임, 입력한 키로 서명한 토큰, `alg: none` 변형이 나옵니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-tools.jpg" width="800" alt="Tools 화면: JWT가 붙여 넣어져 헤더·클레임 디코드 결과와 alg none 변형이 표시된다" />
+  <img src="../assets/sniper-v0.5.0-tools.jpg" width="800" alt="JWT를 붙여 넣은 Tools: 디코드한 헤더와 클레임, 아래에 넣은 키로 서명한 토큰, alg none 변형" />
+</p>
+
+### Agent
+
+트래픽에 관해 묻거나 할 일을 말합니다. 요청이 나가기 전에 카드가 답을 기다립니다.
+
+<p align="center">
+  <img src="../assets/sniper-v0.5.0-agent.jpg" width="800" alt="Agent 패널이 열린 HTTP: 장바구니에 관한 질문, 에이전트가 읽은 것, 답, 그리고 api.example.com으로 요청을 보내기 전에 묻는 카드" />
 </p>
 
 ## CLI와 AI 에이전트
 
-`sniper-cli`는 실행 중인 Sniper의 모든 기능을 JSON으로 호출한다. 상태를 바꾸는 명령은 `--dry-run`으로 미리 보거나 `--yes`를 붙여 실행한다.
+`sniper-cli`는 실행 중인 Sniper의 모든 기능을 JSON으로 호출합니다. 상태를 바꾸는 명령은 `--dry-run`으로 미리 보거나 `--yes`를 붙여 실행합니다.
 
 ```bash
 sniper-cli --output compact capture http list --limit 10
@@ -198,7 +216,7 @@ sniper-cli capture http replay --id <id> --dry-run
 sniper-cli skills install --all --yes
 ```
 
-마지막 명령은 Claude Code와 Codex용 `sniper-operator` 스킬을 설치한다. `PATH` 설정, manifest, 전체 CLI 계약은 [sniper-cli 사용법](../ko/guides/cli.md)을 본다.
+마지막 명령은 Claude Code와 Codex용 `sniper-operator` 스킬을 설치합니다. `PATH` 설정, manifest, 전체 CLI 계약은 [sniper-cli 사용법](../ko/guides/cli.md)을 참고하세요.
 
 ## 문서
 
@@ -213,7 +231,7 @@ sniper-cli skills install --all --yes
 | [에이전트 하네스 안의 Sniper](../ko/guides/agent-harness.md) | 하네스에서 Sniper가 맡는 역할과 데이터 경계 |
 | [Claude Code에서 Sniper 쓰기](../ko/integrations/claude-code.md) | 스킬 설치, 동작 확인, 요청 예시 |
 | [Codex에서 Sniper 쓰기](../ko/integrations/codex.md) | Codex용 설치·사용법 및 차이점 |
-| [Agent panel](../integrations/agent-panel.md) | 세션 옆에서 쓰는 Claude Code·Codex: 전송 범위, 외부로 나가는 데이터(영어) |
+| [Agent panel](../integrations/agent-panel.md) | 세션 옆에서 쓰는 Claude Code, Codex, OMP, OpenCode: 보낼 수 있는 것, 컴퓨터 밖으로 나가는 것 (영문) |
 | [디코드 미리보기](../decoded-preview.md) | 편집기를 벗어나지 않고 인코딩된 토큰 읽기 (영문) |
 | [아키텍처](../ko/architecture.md) | 설계 이유, 기술 스택, 모듈 배치 |
 | [기여 가이드](../../AGENTS.md) | 빌드, 테스트, 지켜야 할 불변식 (영문) |

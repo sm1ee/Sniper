@@ -135,7 +135,7 @@ for (const [action, label] of actions) {
       if (modern) f.writes[0].reject(new Error('Synthetic denied clipboard'));
       await tick();
       assert.deepEqual(f.fallback, [JSON.stringify(apiDocument('current document'), null, 2)]);
-      assert.deepEqual(f.toasts, [fallbackResult ? [label] : ['Failed to copy', 'error']]);
+      assert.deepEqual(f.toasts, [fallbackResult ? [label] : ['Could not copy.', 'error']]);
       assert.equal(f.attached.size, 0);
     });
   }

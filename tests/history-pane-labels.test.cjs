@@ -114,9 +114,9 @@ test("Capture names remain distinct for no selection, loading and detail-error m
     f.renderCapture();
     assert.equal(f.name("request"), "Captured request");
     assert.equal(f.name("response"), "Captured response");
-    assert.equal(f.captureView("request").getContent(), status === "empty" ? "Select a transaction from HTTP."
-      : status === "loading" ? "Loading selected transaction…" : "Synthetic detail error");
-    assert.equal(f.captureView("response").getContent(), status === "empty" ? "No response selected."
+    assert.equal(f.captureView("request").getContent(), status === "empty" ? ""
+      : status === "loading" ? "Loading the request…" : "Synthetic detail error");
+    assert.equal(f.captureView("response").getContent(), status === "empty" ? ""
       : status === "loading" ? "Loading response details." : "Synthetic detail error");
   }
   assert.equal(f.requests.length, 0);
@@ -186,7 +186,7 @@ test("empty captured WebSocket handshake uses the existing editor name hook", ()
   assert.equal(container.getAttribute("data-editor-label"), "Captured WebSocket handshake");
   assert.equal(container.getAttribute("role"), null, "textbox semantics stay on the CodeMirror content");
   const f = handshakeSetup(); f.renderHandshake();
-  assert.equal(f.handshakeView().getContent(), "Select a WebSocket session.");
+  assert.equal(f.handshakeView().getContent(), "");
   assertNamedHandshake(f);
 });
 
@@ -218,6 +218,6 @@ test("recreated captured WebSocket handshake editor retains its accessible name"
   f.renderHandshake();
   assert.notEqual(f.handshakeView(), original);
   assert.equal(original.view.destroyed, true);
-  assert.equal(f.handshakeView().getContent(), "Select a WebSocket session.");
+  assert.equal(f.handshakeView().getContent(), "");
   assertNamedHandshake(f);
 });

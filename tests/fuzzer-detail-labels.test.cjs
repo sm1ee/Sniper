@@ -25,7 +25,7 @@ function setup() {
     }
   };
   for (const side of ['Req', 'Res']) f.els[`fuzzerDetail${side}CM`] = element(`fuzzerDetail${side}CM`);
-  f.els.fuzzerDetailPanel = { classList: { remove() {} } };
+  f.els.fuzzerDetailPanel = { classList: { toggle() {} } };
   f.els.fuzzerDetailResponseMeta = { textContent: '' };
   Object.assign(f.state, { fuzzerAttackRecordId: 'synthetic-run', _selectedFuzzerResultKey: 'tx:synthetic' });
   Object.assign(f.context, {
@@ -36,7 +36,7 @@ function setup() {
     transactionPath: id => `/synthetic/${id}`,
     fetch: url => new Promise((resolve, reject) => pending.push({ url, resolve, reject })),
   });
-  for (const name of ['shownResponseView', 'responseRenders', 'renderFuzzerDetailPanes', 'clearFuzzerResponsePane', 'showFuzzerResultDetail'])
+  for (const name of ['shownResponseView', 'responseRenders', 'renderFuzzerDetailPanes', 'clearFuzzerResponsePane', 'showFuzzerDetailPanel', 'showFuzzerResultDetail'])
     vm.runInContext(source(name), f.context);
   f.detailView = side => f.context.getCMView(`fuzzerDetail${side}`);
   f.assertNames = () => {
@@ -85,7 +85,7 @@ for (const outcome of ['success', 'http-error', 'network-error']) test(`Fuzzer l
   const f = setup();
   const job = f.context.showFuzzerResultDetail('synthetic');
   const loadingNames = ['Req', 'Res'].map(side => f.detailView(side).view.contentDOM.getAttribute('aria-label'));
-  assert.equal(f.detailView('Req').getContent(), 'Loading transaction…');
+  assert.equal(f.detailView('Req').getContent(), 'Loading the request…');
   assert.equal(f.detailView('Res').getContent(), '');
   assert.equal(f.pending.length, 1);
   if (outcome === 'success') f.pending[0].resolve({ ok: true, json: async () => record('synthetic') });
@@ -94,6 +94,6 @@ for (const outcome of ['success', 'http-error', 'network-error']) test(`Fuzzer l
   await job; f.assertNames();
   assert.deepEqual(loadingNames, Object.values(labels));
   assert.equal(f.detailView('Req').getContent(), outcome === 'success' ? 'request-synthetic'
-    : outcome === 'http-error' ? 'Failed to load transaction: 503' : 'Error: synthetic offline');
+    : outcome === 'http-error' ? 'Could not load the request: 503' : 'Error: synthetic offline');
   assert.equal(f.detailView('Res').getContent(), outcome === 'success' ? 'response-synthetic' : '');
 });

@@ -30,9 +30,9 @@ function fixture() {
     selectedId: null, selectedRecord: null, sortKey: 'index', sortDirection: 'desc', filterSettings: {},
     items: [{ id: 'recent', sequence: 100 }], _itemsVersion: 0, historyPaging: { generation: 0, pageSize: 500, loading: false },
     historyDirty: false };
-  const els = { findingsDetailJump: element(), findingsBody: element(), historyMeta: element(), liveStatus: element(), historyTableBody: element(), searchInput: element() };
-  els.historyMeta.textContent = 'Newer history'; els.liveStatus.textContent = 'Live';
-  els.liveStatus.classList.add('online'); els.findingsBody.querySelector = () => null;
+  const els = { findingsDetailJump: element(), findingsBody: element(), historyMeta: element(), historyTableBody: element(), searchInput: element() };
+  els.historyMeta.textContent = 'Newer history';
+  els.findingsBody.querySelector = () => null;
   els.findingsDetailJump.dataset.recordId = record.id;
   for (const name of ['proxyShell', 'colorTagFilter', 'filterBar', 'trafficRegion', 'historyWorkbenchResizer',
     'lowerWorkbench', 'interceptPanel', 'websocketPanel', 'matchReplacePanel', 'findingsPanel', 'proxySettingsPanel']) els[name] = element();
@@ -122,7 +122,7 @@ function fixture() {
   }
   function doubleClickFinding() {
     const row = { dataset: { findingId: finding.id, recordId: record.id } };
-    els.findingsBody.listeners.dblclick({ target: { closest: () => row } });
+    els.findingsBody.listeners.dblclick({ target: { closest: selector => selector.startsWith('tr') ? row : null } });
   }
   function clickJump() { els.findingsDetailJump.click(); assert.equal(state.activeProxyTab, 'http-history'); }
   async function returnToFindings(checkSelected = true) {
@@ -138,7 +138,7 @@ function fixture() {
   }
   function snapshot() { return { selectedId: state.selectedId, selectedRecord: state.selectedRecord?.id ?? null,
     history: Array.from(state.items, value => value.id), toasts: [...toasts], loading: state.historyPaging.loading,
-    meta: els.historyMeta.textContent, live: els.liveStatus.textContent, online: els.liveStatus.classList.contains('online'),
+    meta: els.historyMeta.textContent,
     rendered: [...rendered], errors: errors.length, paints: paints.length, focuses: [...focuses] }; }
   async function reset(id = 'session-a') {
     assert.equal(c.workspaceLoaded, true, 'Only an already initialized session is reset.');
@@ -225,7 +225,7 @@ for (const outcome of ['success', 'network failure', 'JSON failure', 'HTTP failu
     await tick(); assert.equal(f.state.historyPaging.loading, false);
     assert.equal(f.state.selectedId, outcome === 'success' ? record.id : null);
     assert.equal(f.toasts.length, outcome === 'success' ? 0 : 1);
-    if (outcome === 'HTTP failure') { assert.match(f.els.historyMeta.textContent, /Synthetic current HTTP failure/); assert.equal(f.els.liveStatus.textContent, 'Filter error'); }
+    if (outcome === 'HTTP failure') assert.match(f.els.historyMeta.textContent, /Synthetic current HTTP failure/);
     if (outcome !== 'success') { await newerJump(f); assert.equal(f.state.selectedId, record.id); }
   });
 }
@@ -255,7 +255,7 @@ test('generic page caller without an owner keeps current HTTP error feedback', a
   const f = fixture(), read = f.c.fetchTransactionPage();
   f.reads[0].resolve({ ok: false, text: async () => 'Generic current failure' });
   await assert.rejects(read, /Generic current failure/);
-  assert.match(f.els.historyMeta.textContent, /Generic current failure/); assert.equal(f.els.liveStatus.textContent, 'Filter error');
+  assert.match(f.els.historyMeta.textContent, /Generic current failure/);
 });
 test('plain tab navigation keeps an otherwise current Jump intent without navigating back', async () => {
   const f = fixture(), settle = await pendingReveal(f);

@@ -71,16 +71,27 @@ works.
   [the session ports design](superpowers/specs/2026-11-19-session-proxy-ports-design.md).
 - `src/model.rs`: the transaction schema shared by the proxy, the API and other
   tooling.
+- `src/unread.rs`: which hosts a session was to read over HTTPS and could not,
+  and why. The store keeps it up to date as rows come.
 - `src/scanner.rs`: the passive vulnerability scanner.
 - `src/intercept.rs`, `src/match_replace.rs`: the request intercept queue and
-  the match & replace rules.
+  the Replace rules.
 - `src/fuzzer.rs`, `src/websocket.rs`: the payload fuzzer engine and WebSocket
-  capture.
+  capture. `src/fuzzer/odd.rs` finds the results that answered unlike the others.
+- `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` chooses
+  one request for each endpoint, `access.rs` sends it as each account, and
+  `verdict.rs` judges the answers by `response_changes.rs`.
+- `src/at_once.rs`, `web/at-once.js`: Replay's Send at once. Each request goes
+  out as Replay sends it, and a hook in the vendored reqwest keeps its end back
+  until the others are there.
+- `src/response_changes.rs`, `web/replay-changes.js`: what differs between two
+  responses. Replay's Changes button, `sniper-cli` and the agent ask the same
+  function; the window only finds the place of each change in the text it shows.
 - `src/tcp_capture.rs`, `web/tcp-capture.js`: the TCP and UDP relay. Each
   session's listeners relay to one target each, on loopback or, for listed
   devices, every interface; they can decrypt TLS with Sniper's CA. The proxy
-  hands it CONNECT tunnels that carry neither TLS nor HTTP, and passthrough
-  tunnels (`serve_connect_tunnel` in `src/proxy.rs`). It records each
+  hands it CONNECT tunnels that carry no HTTP, decrypted where they are in TLS,
+  and passthrough tunnels (`serve_connect_tunnel` in `src/proxy.rs`). It records each
   direction's reads with bounded previews, holds read ranges for Intercept,
   replays a conversation, and keeps one record per connection under the
   session's `tcp-history/`.
@@ -128,7 +139,8 @@ the file.
 
 The loader checks the workspace copies in descending revision order and uses
 the first valid one. At the same revision, `workspace.json` wins, followed by
-`state.json` and the copy in `snapshot.json`. A `state.json` older than
+`state.json` and the copy in `snapshot.json`. `state.json` has a copy only
+while `workspace.json` is missing or older. A `state.json` older than
 `snapshot.json` stays excluded for compatibility with older builds. A valid
 newer workspace with no tabs keeps them closed.
 
@@ -145,19 +157,22 @@ use the revision already visible on disk.
 ### Interrupted session deletion
 
 Deleting a session moves its storage into a `.deleted-<session UUID>-<UUID>`
-quarantine, then commits the registry tombstone. If that registry write and the
-rollback both fail, the data can stay in quarantine while the registry still
-lists the session. Startup then refuses to run and leaves the registry, the
-quarantine and any canonical directory untouched. It also refuses to run on
-quarantine evidence beside a missing, corrupt or incomplete registry, or on a
-malformed quarantine name. An uncertain deletion must not be completed only
-because its directory looks like debris. Quarantines from a normal deletion with
-a valid registry are still cleaned up.
+quarantine, then commits the registry tombstone. If Sniper ends between the two,
+or if that registry write and the rollback both fail, the registry still lists
+the session. That deletion was never committed, and the next startup puts the
+folder back. If the session has a folder of its own again, it keeps it, and the
+one moved aside comes back as a recovered session. Quarantines from a committed
+deletion are cleaned up.
 
-To recover, stop Sniper and back up the whole sessions directory first, because
-deleting a quarantine can discard the original data. The check runs only at
-startup, so a running process can still recreate partial canonical storage after
-a failed rollback. The next startup then stops and keeps both copies.
+Beside a missing, corrupt or incomplete registry, nothing says whether a
+deletion was committed. Startup then refuses to run and changes nothing. To
+recover, stop Sniper and back up the whole sessions directory first. Then rename
+the quarantine back to `<session UUID>` to keep the session, or move it away.
+
+A session that does not open does not stop the others. If it was the active one,
+Sniper starts with the one opened last before it. The window says so when it
+loads, and the Logger names the one that did not open. The next start tries that
+one first again, unless another session was made active meanwhile.
 
 ## HTTP history search
 
@@ -189,5 +204,10 @@ host.
 
 ## Known tradeoffs
 
-- Request bodies are fully collected before they are forwarded.
-- HTTPS MITM speaks HTTP/1.1 to the client side.
+- Request bodies are fully collected before they are forwarded. A gRPC call's
+  is not, unless Intercept or a Replace rule needs it.
+- HTTPS MITM speaks HTTP/1.1 to the client side, except to a client that offers
+  HTTP/2 alone, as gRPC clients do.
+- The calls of one HTTP/2 client share a connection to the server. A call over
+  the server's limit waits there, and has no row until it is answered or its
+  client gives up.

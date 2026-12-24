@@ -44,12 +44,12 @@ function node() {
 
 function fixture({ render = true } = {}) {
   const a = session(1, true), b = session(2);
-  const state = { sessions: [a, b], activeSession: a, selectedSessionId: a.id, activeTool: "dashboard" };
+  const state = { sessions: [a, b], activeSession: a, selectedSessionId: a.id, activeTool: "dashboard", sessionPageView: "overview" };
   const requests = [], toasts = [], errors = [], timers = new Map(), menus = [];
   let timerId = 0, rows = [];
   const button = node(), body = node();
   Object.defineProperty(body, "innerHTML", { set(value) {
-    rows = [...value.matchAll(/<tr class="history-row[^"]*" data-id="([^"]+)">/g)].map(match => {
+    rows = [...value.matchAll(/<tr class="history-row[^"]*" data-id="([^"]+)"[^>]*>/g)].map(match => {
       const row = node(); row.dataset.id = match[1];
       row.open = node(); row.open.closest = () => row;
       row.delete = node(); row.delete.closest = () => row;
@@ -62,7 +62,7 @@ function fixture({ render = true } = {}) {
     if (selector === ".session-delete-button") return rows.map(row => row.delete);
     assert.fail(`Unexpected dashboard selector: ${selector}`);
   };
-  const els = new Proxy({ dashboardOpenStorageBtn: button, dashboardSessionsBody: body }, {
+  const els = new Proxy({ sessionOverviewOpenStorageBtn: button, dashboardSessionsBody: body }, {
     get: (objects, key) => objects[key] ||= node(),
   });
   const document = {
@@ -114,17 +114,19 @@ function fixture({ render = true } = {}) {
     "loadWebsockets", "loadEventLog", "loadMatchReplaceRules", "loadSequences", "loadTargetSiteMap",
     "refreshScannerQuickToggle", "connectEvents", "renderToolPanels",
   ]) context[name] = () => {};
-  const start = appSource.indexOf("  onClickWithProgress(els.dashboardOpenStorageBtn,");
-  const end = appSource.indexOf("\n\n  // Session table sort headers", start);
+  const start = appSource.indexOf("  onClickWithProgress(els.sessionOverviewOpenStorageBtn,");
+  const end = appSource.indexOf("\n  els.sessionSidebarToggle.addEventListener(", start);
   assert.ok(start >= 0 && end > start, "Missing actual storage-folder click binding");
   vm.runInContext(appSource.slice(start, end), context);
   function row(id) { const found = rows.find(item => item.dataset.id === id); assert.ok(found, id); return found; }
-  function select(id) { row(id).dispatch("click"); }
+  function select(target) { state.activeSession = target; context.renderDashboard(); }
   function openMenu(id) {
+    state.sessionPageView = "all"; context.renderDashboard();
     row(id).dispatch("contextmenu", { clientX: 20, clientY: 20 });
     const menu = menus.at(-1);
     menu.dispatch("click", { target: { closest: () => ({ dataset: { action: "folder" } }) } });
     assert.equal(menu.removed, true, "Context menu closes after its action");
+    state.sessionPageView = "overview"; context.renderDashboard();
   }
   function open() { button.dispatch("click"); }
   function assertIdle() {
@@ -143,14 +145,13 @@ function fixture({ render = true } = {}) {
   return { a, b, state, context, els, button, requests, toasts, errors, timers, row, select, open, openMenu, assertIdle, assertTarget, succeed };
 }
 
-test("storage Open follows actual rendered A → B → A row selection without activating sessions", async () => {
+test("storage Open follows the session on screen", async () => {
   const f = fixture();
   for (const target of [f.a, f.b, f.a]) {
-    f.select(target.id);
-    assert.equal(f.els.dashboardCurrentSessionPath.textContent, target.storage_path);
+    f.select(target);
+    assert.equal(f.els.sessionOverviewPath.textContent, target.storage_path);
     const index = f.requests.length;
     f.open(); f.assertTarget(index, target); f.succeed(index, target); await tick(); f.assertIdle();
-    assert.equal(f.state.activeSession, f.a);
   }
   assert.deepEqual(f.toasts, [f.a, f.b, f.a].map(target => [`Opened ${target.storage_path}`]));
 });
@@ -163,67 +164,21 @@ test("storage Open has no hidden workspace fallback before the dashboard is rend
 
 test("an empty rendered dashboard cannot open its stale workspace owner", async () => {
   const f = fixture();
-  f.state.sessions = [];
+  f.state.sessions = []; f.state.activeSession = null;
   f.context.renderDashboard();
-  assert.equal(f.els.dashboardCurrentSessionStorage.hidden, true);
+  assert.equal(f.els.sessionOverviewStorage.hidden, true);
   f.open(); await tick();
-  assert.equal(f.requests.length, 0); assert.equal(f.state.activeSession, f.a); f.assertIdle();
+  assert.equal(f.requests.length, 0); f.assertIdle();
 });
-
-async function beginActivation(f) {
-  // Exercise the row's production activation binding, including stopPropagation.
-  const event = f.row(f.b.id).open.dispatch("click");
-  assert.equal(event.stopped, true);
-  await tick();
-  // Showing a session asks the server to load it and moves nothing.
-  assert.equal(f.requests[0].url, `/api/settings?session_id=${f.b.id}`);
-  f.requests[0].resolve(response({ ...f.b, active: true }));
-  await tick();
-  assert.equal(f.requests[1].url, "/api/sessions");
-  assert.equal(f.state.selectedSessionId, f.b.id);
-  assert.equal(f.context.workspaceStateGeneration, 1, "Actual workspace reset ran");
-  assert.equal(f.els.dashboardCurrentSessionPath.textContent, f.a.storage_path);
-}
-
-test("storage Open stays with the visible path during activation reload and follows the recovered render", async () => {
-  const f = fixture(); await beginActivation(f);
-  f.open(); f.assertTarget(2, f.a); f.succeed(2, f.a); await tick();
-  f.requests[1].resolve(response([{ ...f.a, active: false }, { ...f.b, active: true }]));
-  await tick();
-  assert.equal(f.els.dashboardCurrentSessionPath.textContent, f.b.storage_path);
-  assert.equal(f.state.activeSession.id, f.b.id);
-  f.open(); f.assertTarget(3, f.b); f.succeed(3, f.b); await tick(); f.assertIdle();
-});
-
-for (const failure of ["network", "HTTP", "JSON", "shape"]) {
-  test(`failed ${failure} activation reload keeps Open with the displayed session; explicit reload recovers`, async () => {
-    const f = fixture(); await beginActivation(f);
-    if (failure === "network") f.requests[1].reject(new Error("Synthetic session-list failure"));
-    if (failure === "HTTP") f.requests[1].resolve(httpError(500, "Synthetic session-list failure"));
-    if (failure === "JSON") f.requests[1].resolve({ ok: true, json: async () => { throw new SyntaxError("Synthetic session-list failure"); } });
-    if (failure === "shape") f.requests[1].resolve(response(null));
-    await tick();
-    assert.equal(f.errors.length, 1);
-    assert.equal(f.els.dashboardCurrentSessionPath.textContent, f.a.storage_path);
-    assert.equal(f.state.selectedSessionId, f.b.id, "Folder binding must not revert activation selection");
-    f.open(); f.assertTarget(2, f.a); f.succeed(2, f.a); await tick();
-    const reload = f.context.loadSessions();
-    f.requests[3].resolve(response([{ ...f.a, active: false }, { ...f.b, active: true }]));
-    await reload;
-    f.open(); f.assertTarget(4, f.b); f.succeed(4, f.b); await tick(); f.assertIdle();
-    assert.equal(f.state.activeSession.id, f.b.id);
-  });
-}
 
 for (const outcome of ["success", "error"]) {
   test(`late folder ${outcome} cannot change a newer displayed session`, async () => {
-    const f = fixture(); f.open(); f.assertTarget(0, f.a); f.select(f.b.id);
+    const f = fixture(); f.open(); f.assertTarget(0, f.a); f.select(f.b);
     if (outcome === "success") f.succeed(0, f.a);
     else f.requests[0].resolve(httpError(500, `Synthetic native launch failure for ${f.a.storage_path}`));
     await tick();
-    assert.equal(f.els.dashboardCurrentSessionPath.textContent, f.b.storage_path);
-    assert.equal(f.state.selectedSessionId, f.b.id);
-    assert.equal(f.state.activeSession, f.a);
+    assert.equal(f.els.sessionOverviewPath.textContent, f.b.storage_path);
+    assert.equal(f.state.activeSession, f.b);
     assert.deepEqual(f.toasts, outcome === "success"
       ? [[`Opened ${f.a.storage_path}`]] : [[`Synthetic native launch failure for ${f.a.storage_path}`, "error"]]);
     f.open(); f.assertTarget(1, f.b); f.succeed(1, f.b); await tick(); f.assertIdle();
@@ -231,10 +186,10 @@ for (const outcome of ["success", "error"]) {
 }
 
 test("late completion after an empty render cannot restore a stale folder target", async () => {
-  const f = fixture(); f.open(); f.state.sessions = []; f.context.renderDashboard();
+  const f = fixture(); f.open(); f.state.sessions = []; f.state.activeSession = null; f.context.renderDashboard();
   f.succeed(0, f.a); await tick(); f.open(); await tick();
   assert.equal(f.requests.length, 1);
-  assert.equal(f.els.dashboardCurrentSessionStorage.hidden, true); f.assertIdle();
+  assert.equal(f.els.sessionOverviewStorage.hidden, true); f.assertIdle();
 });
 
 test("double clicks issue one open request and progress clears even after its delayed indicator appears", async () => {
@@ -255,8 +210,8 @@ const malformed = [
   ["empty path", { ok: true, path: "" }], ["whitespace path", { ok: true, path: " \n\t\u00a0" }],
 ];
 
-for (const control of ["dashboard", "context menu"]) {
-  const trigger = f => control === "dashboard" ? f.open() : f.openMenu(f.a.id);
+for (const control of ["overview", "context menu"]) {
+  const trigger = f => control === "overview" ? f.open() : f.openMenu(f.a.id);
   for (const [label, payload] of malformed) {
     test(`${control} rejects ${label} reveal acknowledgement without success, payload snippets, or automatic retry`, async () => {
       const f = fixture(); trigger(f); f.assertTarget(0, f.a);
@@ -285,7 +240,7 @@ for (const control of ["dashboard", "context menu"]) {
       else f.requests[0].resolve(httpError(failure, message));
       await tick();
       assert.deepEqual(f.toasts, [[message, "error"]]); assert.equal(f.requests.length, 1); f.assertIdle();
-      assert.equal(f.els.dashboardCurrentSessionPath.textContent, f.a.storage_path);
+      assert.equal(f.els.sessionOverviewPath.textContent, f.a.storage_path);
       trigger(f); f.succeed(1, f.a); await tick(); f.assertIdle();
     });
   }
@@ -295,7 +250,7 @@ for (const control of ["dashboard", "context menu"]) {
       const f = fixture(); f.a.storage_path = path; f.context.renderDashboard(); trigger(f);
       f.assertTarget(0, f.a); f.succeed(0, f.a); await tick();
       assert.deepEqual(f.toasts, [[`Opened ${path}`]]);
-      assert.equal(f.els.dashboardCurrentSessionPath.textContent, path); f.assertIdle();
+      assert.equal(f.els.sessionOverviewPath.textContent, path); f.assertIdle();
     });
   }
 }

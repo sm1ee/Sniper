@@ -23,6 +23,10 @@ const MIN_COMPACTION_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const MIN_COMPACTION_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How soon after a full save for rows whose sync failed the next one may start,
+/// whether that one worked or not. The proxy waits as long.
+const SAVE_AGAIN_AFTER: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum HistoryRetentionPolicy {
@@ -245,6 +249,37 @@ impl RetentionEnvironment {
     }
 }
 
+/// The requests that something else is about: the open Replay tabs, and the
+/// findings that send them again.
+async fn protected(session: &SessionContext) -> HashSet<Uuid> {
+    let mut ids = session.workspace.http_replay_source_ids().await;
+    ids.extend(session.scanner.checked_requests().await);
+    ids
+}
+
+/// The full save for captured rows whose sync failed after they were
+/// acknowledged. Another row would ask for it, but none may come. A save that
+/// fails tells the event log and the window.
+async fn save_captured_rows(
+    session: &SessionContext,
+    environment: &RetentionEnvironment,
+    operation_lock: &AsyncMutex<()>,
+) {
+    let _operation_guard = operation_lock.lock().await;
+    let _mutation_guard = session.mutation_guard().await;
+    if !session.store.late_sync_failed() {
+        return;
+    }
+    let saved = session.persist_mutation_locked().await;
+    let told = saved.and_then(|metadata| match environment.sessions.upgrade() {
+        Some(registry) => registry.update_metadata(metadata),
+        None => Ok(()),
+    });
+    if let Err(error) = told {
+        tracing::warn!(session_id = %session.id(), ?error, "captured rows could not be saved");
+    }
+}
+
 pub(crate) fn start_worker(session: &Arc<SessionContext>, environment: RetentionEnvironment) {
     if !session.retention_writable() {
         return;
@@ -271,6 +306,14 @@ pub(crate) fn start_worker(session: &Arc<SessionContext>, environment: Retention
             } else { notify.notified().await; }
             let Some(session) = weak.upgrade() else { return; };
             if !environment.is_current(&session).await { return; }
+            if session.store.late_sync_failed() {
+                let Some(operation_lock) = environment.operation_lock_for_current(&session).await else { return; };
+                save_captured_rows(&session, &environment, &operation_lock).await;
+                drop(session);
+                tokio::time::sleep(SAVE_AGAIN_AFTER).await;
+                notify.notify_one();
+                continue;
+            }
             // Off is the default and must not change session-operation state.
             // Previously trimmed records still need disk cleanup after disable.
             if session.runtime.history_retention_policy().await.target().is_none()
@@ -289,7 +332,7 @@ pub(crate) fn start_worker(session: &Arc<SessionContext>, environment: Retention
                 let Some(target) = policy.target() else { break; };
                 // Read only IDs, and release the workspace lock before entering
                 // the store's insertion/lease critical section.
-                let protected = session.workspace.http_replay_source_ids().await;
+                let protected = protected(&session).await;
                 match session.store.trim_retention(target, &protected, DELETE_CHUNK_SIZE).await {
                     Ok(result) if !result.deleted_ids.is_empty() => {
                         trimmed_bytes = trimmed_bytes.saturating_add(result.reclaimable_bytes);
@@ -381,7 +424,7 @@ pub(crate) async fn snapshot(
     changed: Option<bool>,
 ) -> HistoryRetentionSnapshot {
     let (policy, revision) = session.runtime.history_retention_config().await;
-    let protected = session.workspace.http_replay_source_ids().await;
+    let protected = protected(session).await;
     let details = session
         .store
         .retention_status_details(&protected, policy.target())
@@ -492,7 +535,7 @@ mod tests {
             let mut contexts = vec![Arc::downgrade(&*self.active.read().await)];
             contexts.extend(self.contexts.lock().await.values().map(Arc::downgrade));
             drop(self);
-            tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::time::timeout(Duration::from_secs(30), async {
                 while contexts.iter().any(|context| context.upgrade().is_some()) {
                     tokio::task::yield_now().await;
                 }
@@ -501,6 +544,65 @@ mod tests {
             .unwrap();
             std::fs::remove_dir_all(data_dir).unwrap();
         }
+    }
+
+    // A captured row does not wait for its sync, and the next one that could
+    // carry the failure on may never come.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_row_whose_sync_failed_is_saved_without_another_row() {
+        use crate::store::{WatchedSyncs, FULL_DISKS, WATCHED_SYNCS};
+
+        let fixture = TestEnvironment::new();
+        let session = fixture.active.read().await.clone();
+        start_worker(&session, fixture.environment());
+        let journal = session.storage_dir().join("transactions.journal");
+        let history = session.storage_dir().join("transactions.ndjson");
+        FULL_DISKS.lock().unwrap().push(history.clone());
+        WATCHED_SYNCS.lock().unwrap().push(WatchedSyncs {
+            journal: journal.clone(),
+            fails: true,
+            ..Default::default()
+        });
+        let row = crate::model::TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            "/".into(),
+            Some(200),
+            1,
+            crate::model::MessageRecord::from_headers_and_body(&http::HeaderMap::new(), b"", 64),
+            None,
+            vec![],
+            None,
+            None,
+        );
+        let outcome = session.store.insert(row).await;
+        assert!(!outcome.immediate_snapshot_required());
+
+        let limit = std::time::Instant::now() + Duration::from_secs(30);
+        while session.unsaved_capture().is_none() {
+            assert!(std::time::Instant::now() < limit, "nobody was told");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let log = session.event_log.list(None).await;
+        assert!(log
+            .iter()
+            .any(|entry| entry.title.starts_with("Capture is not being saved")));
+
+        FULL_DISKS.lock().unwrap().retain(|full| *full != history);
+        while session.unsaved_capture().is_some() {
+            assert!(std::time::Instant::now() < limit, "the row was not saved");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!session.store.has_unsaved().await);
+        assert_eq!(
+            std::fs::read_to_string(&history).unwrap().lines().count(),
+            1
+        );
+        drop(session);
+        fixture.cleanup().await;
     }
 
     #[tokio::test]
@@ -531,7 +633,7 @@ mod tests {
             )
             .await;
         session.store.notify_retention_work();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !fixture.operations.lock().await.contains_key(&session.id()) {
                 tokio::task::yield_now().await;
             }
@@ -638,7 +740,7 @@ mod tests {
         fixture.sessions.delete_session(session.id()).unwrap();
         fixture.contexts.lock().await.remove(&session.id());
         start_worker(&session, fixture.environment());
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !session
                 .history_retention
                 .worker

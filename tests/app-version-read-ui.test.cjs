@@ -57,8 +57,7 @@ function fixture() {
     els[name] = element(name, markup[0].match(/\bclass="([^"]*)"/)?.[1]);
   }
   els.sessionSidebar = { classList: { remove() {} } };
-  els.appVersionLabel.textContent = "v...";
-  els.appVersionLabel.title = "Current version";
+  els.appVersionLabel.textContent = "Loading…";
   els.openUpdateButton.textContent = "Update";
   document.activeElement = els.openDisplaySettingsButton;
   document.getElementById = () => null;
@@ -72,8 +71,7 @@ function fixture() {
     console: { error: (...args) => errors.push(args) },
     localStorage: { getItem() { assert.fail("Unrelated local settings must be stubbed"); } },
     compareLoadGeneration: 0, appVersionReadGeneration: 0,
-    displaySettingsReturnFocus: null, displaySettingsPreviewActive: false,
-    displaySettingsEditedControls: new Set(),
+    displaySettingsReturnFocus: null, displaySizeTyped: false,
     fetch(url, options = {}) {
       assert.equal(url, "/api/app-version", "Only the mocked version read is allowed");
       assert.ok(!options.method || options.method === "GET", "No mutation requests");
@@ -104,7 +102,7 @@ function fixture() {
     "renderReplay", "renderDashboard", "renderEventLog", "renderMatchReplaceRules", "renderTarget", "renderFuzzer",
     "normalizeWorkbenchStackHeight", "initCliPathOnboarding", "applyDisplaySettingsState", "renderShortcutReference",
     "mountBrowserLaunchers", "installBrowserMenuDismissal", "bindCliPathControls", "bindVulndataControls", "loadVulndataStatus",
-    "wireReplayHistorySwipe", "wireTabIndicator", "wireTopStripFit", "renderSessionSidebar",
+    "wireReplayHistorySwipe", "wireTabIndicator", "wireTopStripFit", "wireHistoryColumnFit", "renderSessionSidebar",
   ]) globals[name] = () => { calls.push(name); return Promise.resolve(); };
 
   const context = loadFunctions([
@@ -127,7 +125,7 @@ function fixture() {
   function snapshot() {
     return {
       state: JSON.stringify(state.appVersion),
-      label: els.appVersionLabel.textContent, labelTitle: els.appVersionLabel.title,
+      label: els.appVersionLabel.textContent,
       button: els.openUpdateButton.textContent, buttonTitle: els.openUpdateButton.title,
       hidden: els.openUpdateButton.classList.contains("hidden"),
       busy: els.openUpdateButton.getAttribute("aria-busy"),
@@ -142,7 +140,7 @@ test("actual startup completes with one pending read and keeps the update action
   await f.context.init();
   assert.equal(f.requests.length, 1);
   assert.equal(f.state.appVersion, null);
-  assert.equal(f.els.appVersionLabel.textContent, "v...");
+  assert.equal(f.els.appVersionLabel.textContent, "Loading…");
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), true);
   assert.equal(f.els.openUpdateButton.listeners.get("click").length, 1);
   assert.equal(f.els.openUpdateButton.listeners.get("click")[0], f.context.performSelfUpdate);
@@ -150,8 +148,7 @@ test("actual startup completes with one pending read and keeps the update action
   assert.ok(f.calls.includes("initCliPathOnboarding"));
   assert.deepEqual(f.intervals.map(interval => interval.delay).sort((a, b) => a - b), [1200, 3000, 60 * 60 * 1000]);
   f.json(0, AVAILABLE); await nextTurn();
-  assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
-  assert.equal(f.els.appVersionLabel.title, "Current version 0.3.2");
+  assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
   assert.equal(f.els.openUpdateButton.title, "Update to v9.9.9");
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), false);
   assert.equal(f.els.openUpdateButton.getAttribute("aria-busy"), null);
@@ -199,6 +196,18 @@ test("a failed update is told once", async () => {
   await f.read(failed);
   await f.read(failed);
   assert.deepEqual(toasts, [["Did not update. The new version did not start.", "error", 12000]]);
+});
+
+// Traffic goes into another session than the person left active: not only in Logger.
+test("a session that did not open is told when the window loads", async () => {
+  for (const start_refusal of [undefined, "“Default session” did not open: no disk space. Requests are recorded in “Other”."]) {
+    const f = fixture(), toasts = [];
+    f.context.showToast = (...toast) => toasts.push(toast);
+    f.context.loadSettings = async () => { f.state.settings = { start_refusal }; };
+    f.context.init();
+    await nextTurn();
+    assert.deepEqual(toasts, start_refusal ? [[start_refusal, "error", 12000]] : []);
+  }
 });
 
 test("a slow read that finishes after a newer one cannot replace its answer", async () => {
@@ -252,7 +261,7 @@ test("sequential reads replace optional version data and keep current and availa
   assert.equal(f.state.appVersion.latest_version, undefined);
   assert.equal(f.state.appVersion.latest_release_url, undefined);
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), true);
-  assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+  assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
   await f.read({ ...AVAILABLE, latest_version: "v10.0.0", self_update_supported: false });
   assert.equal(f.els.openUpdateButton.title, "Update to v10.0.0");
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), false);
@@ -268,7 +277,7 @@ for (const latest of [undefined, null, ""]) {
     delete payload.latest_release_url;
     await f.read(payload);
     assert.equal(f.els.openUpdateButton.title, "Update available");
-    assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+    assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
     assert.equal(f.els.openUpdateButton.classList.contains("hidden"), false);
     assert.equal(f.requests.length, 1);
   });
@@ -290,7 +299,7 @@ for (const url of [undefined, null, "", "not a URL", 42, { unexpected: true }]) 
     const f = fixture();
     await f.read({ ...AVAILABLE, latest_release_url: url, self_update_supported: false });
     assert.equal(f.els.openUpdateButton.title, "Update to v9.9.9");
-    assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+    assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
     assert.equal(f.requests.length, 1);
   });
 }
@@ -299,7 +308,7 @@ test("optional release title is displayed literally without inserting markup", a
   const f = fixture();
   await f.read({ ...AVAILABLE, latest_version: '<b>v9.9.9</b> "synthetic"' });
   assert.equal(f.els.openUpdateButton.title, 'Update to <b>v9.9.9</b> "synthetic"');
-  assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+  assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
 });
 
 for (const failure of ["network", "http", "json"]) {

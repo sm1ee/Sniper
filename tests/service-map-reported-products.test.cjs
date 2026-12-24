@@ -296,7 +296,7 @@ test('same-session refresh, invalidation and scope preserve filters while exact 
 
 test('loaded product controls are a collapsed bounded toolbar disclosure with unchanged card geometry', () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8'), css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
-  assert.match(html, /<details class="service-map-product-filters"><summary>Products \/ versions<\/summary>/);
+  assert.match(html, /<details class="service-map-product-filters"><summary>Products<\/summary>/);
   assert.match(css, /\.service-map-product-filter-panel \{ position: absolute/); assert.match(css, /width: min\(560px, calc\(100% - 6px\)\)/);
   assert.match(css, /service-map-product-filter-controls select \{ width: 100%; min-width: 0; max-width: 100%/);
   for (const size of [8, 12, 20]) { const geometry = map.graphGeometry(size); assert.equal(geometry.cardWidth, 220); assert.ok(geometry.cardHeight >= 4 * size); }
@@ -405,6 +405,6 @@ test('peer source-origin extra matches remain separate per-inspection facts, wit
   const scan = peerScan(); scan.origins[0].origin = A; scan.origins.sort((a, b) => a.origin.localeCompare(b.origin));
   const task = f.controller.loadPeerMatches(); f.requests.at(-1).resolve(response(scan)); assert.equal(await task, true); assert.equal(f.controller.showPeerMatchesOnMap(), true);
   f.filter('product', 'php'); assert.deepEqual(cards(f), []);
-  assert.match(f.els.detail.innerHTML, /1 other matching rows</);
+  assert.match(f.els.detail.innerHTML, /1 other matching requests</);
   assert.equal(f.state.relationLayers.length, 1);
 });

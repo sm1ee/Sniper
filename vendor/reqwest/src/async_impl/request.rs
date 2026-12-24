@@ -45,6 +45,14 @@ pub(super) struct RawPathAndQuery {
     pub(super) url: Url,
 }
 
+/// Sniper: the URL's authority with its port written out.
+#[derive(Clone)]
+pub(super) struct RawAuthority(pub(super) http::uri::Authority);
+
+/// Sniper: the extensions of the request that is being relayed.
+#[derive(Clone)]
+pub(super) struct CameWith(pub(super) Extensions);
+
 impl Request {
     /// Constructs a new request.
     #[inline]
@@ -190,6 +198,26 @@ impl RequestBuilder {
                 target,
                 url: request.url.clone(),
             });
+        }
+        self
+    }
+
+    /// Sniper: sends the URL's host with its port written out, also where that
+    /// is the scheme's own, which a URL leaves out. Any other authority is
+    /// rejected at execution, before dialing.
+    pub fn raw_authority(mut self, authority: http::uri::Authority) -> RequestBuilder {
+        if let Ok(ref mut request) = self.request {
+            request.extensions.insert(RawAuthority(authority));
+        }
+        self
+    }
+
+    /// Sniper: writes the header names of a relayed request in the case they
+    /// were read in. hyper keeps that case in the extensions of a request that
+    /// its server read (`preserve_header_case`), in a type only it knows.
+    pub fn header_case_of(mut self, came_with: Extensions) -> RequestBuilder {
+        if let Ok(ref mut request) = self.request {
+            request.extensions.insert(CameWith(came_with));
         }
         self
     }

@@ -7,7 +7,9 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
-  <body>
+  <!-- macOS writes curly quotes and long dashes over what is typed wherever
+       spelling is checked. Fields here hold payloads and patterns, so none is. -->
+  <body spellcheck="false">
     <div class="toast-container" id="toastContainer" role="status" aria-atomic="false" aria-relevant="additions text"></div>
     <div class="app-shell">
       <header class="top-strip">
@@ -26,7 +28,7 @@
           <button class="main-tab" data-tool="fuzzer">Fuzzer</button>
           <button class="main-tab" data-tool="sequence">Sequence</button>
           <button class="main-tab" data-tool="tools">Tools</button>
-          <button class="main-tab" data-tool="logger">Logger</button>
+          <button class="main-tab" data-tool="logger" id="loggerTab">Logger</button>
         </nav>
 
         <div class="top-utilities">
@@ -38,7 +40,6 @@
             <span class="remote-ui-dot"></span>
             <span class="remote-ui-label">Exposed</span>
           </span>
-          <span class="utility-version" id="appVersionLabel" title="Current version">v…</span>
           <button
             class="utility-button hidden"
             id="openUpdateButton"
@@ -59,6 +60,7 @@
           </button>
           <span class="app-logo">SNIPER</span>
         </div>
+        <p class="capture-unsaved hidden" id="captureUnsaved" role="alert"></p>
         <section class="cli-path-banner hidden" id="cliPathBanner" aria-labelledby="cliPathBannerTitle" tabindex="-1">
           <div class="cli-path-banner-copy">
             <strong id="cliPathBannerTitle">Use sniper-cli from your terminal?</strong>
@@ -111,17 +113,25 @@
             </button>
           </span>
         </header>
-        <input class="session-sidebar-search" id="sessionSidebarSearch" type="search" aria-label="Search sessions by name or group" aria-controls="sessionSidebarList" aria-keyshortcuts="Meta+K Control+K" placeholder="Find session or group" autocomplete="off" spellcheck="false" />
+        <input class="session-sidebar-search" id="sessionSidebarSearch" type="search" aria-label="Search sessions by name or group" aria-controls="sessionSidebarList" placeholder="Find session or group" autocomplete="off" spellcheck="false" />
         <ul class="session-sidebar-list" id="sessionSidebarList"></ul>
         <div class="session-sidebar-resizer" id="sessionSidebarResizer" role="separator" aria-orientation="vertical" aria-label="Resize session list" tabindex="0"></div>
       </nav>
 
       <main class="workspace">
         <section class="session-page hidden" id="dashboardShell">
-          <nav class="sub-tabs" aria-label="Session views">
-            <button class="sub-tab active" type="button" data-session-view="overview">Overview</button>
-            <button class="sub-tab" type="button" data-session-view="all">All sessions</button>
-          </nav>
+          <div class="session-page-head">
+            <nav class="sub-tabs" aria-label="Session views">
+              <button class="sub-tab active" type="button" data-session-view="overview">Overview</button>
+              <button class="sub-tab" type="button" data-session-view="all">All sessions</button>
+            </nav>
+            <details class="more-menu hidden" id="dashboardSessionsMore">
+              <summary class="secondary-action" aria-label="More">⋯</summary>
+              <div class="context-menu more-menu-list" role="menu">
+                <button class="context-menu-item" id="dashboardReloadSessionsButton" type="button" role="menuitem">Reload sessions</button>
+              </div>
+            </details>
+          </div>
           <div class="dashboard-shell">
             <section class="panel-card" id="sessionOverviewPanel">
               <header class="panel-toolbar">
@@ -137,20 +147,6 @@
               <section class="dashboard-detail" id="sessionOverviewDetail" aria-label="This session"></section>
             </section>
             <section class="panel-card hidden" id="sessionAllPanel">
-              <header class="panel-toolbar">
-                <div>
-                  <h2>Sessions</h2>
-                  <p class="dashboard-storage" id="dashboardCurrentSessionStorage"><span class="dashboard-storage-path" id="dashboardCurrentSessionPath">Loading…</span> <button class="session-path-open-btn" id="dashboardOpenStorageBtn" type="button">Open</button></p>
-                </div>
-                <div class="toolbar-actions">
-                  <details class="more-menu" id="dashboardSessionsMore">
-                    <summary class="secondary-action" aria-label="More">⋯</summary>
-                    <div class="context-menu more-menu-list" role="menu">
-                      <button class="context-menu-item" id="dashboardReloadSessionsButton" type="button" role="menuitem">Reload sessions</button>
-                    </div>
-                  </details>
-                </div>
-              </header>
               <div class="dashboard-tiles" id="dashboardTiles"></div>
               <div class="history-table-shell">
                 <table class="history-table session-table" id="dashboardSessionsTable">
@@ -165,7 +161,7 @@
                       <th data-sort-key="finding_count" aria-sort="none"><button class="session-sort-button" type="button">Findings</button></th>
                       <th data-sort-key="last_captured_at" aria-sort="none"><button class="session-sort-button" type="button">Last HTTP capture</button></th>
                       <th data-sort-key="created_at" aria-sort="descending"><button class="session-sort-button" type="button">Created</button></th>
-                      <th>Action</th>
+                      <th aria-label="Actions"></th>
                     </tr>
                   </thead>
                   <tbody id="dashboardSessionsBody"></tbody>
@@ -186,18 +182,16 @@
             <button class="sub-tab" data-proxy-tab="findings">Findings <span class="findings-badge hidden" id="findingsBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="oast">OAST <span class="findings-badge hidden" id="oastBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="proxy-settings">Settings</button>
-            <div class="color-tag-filter" id="colorTagFilter">
-              <button class="color-dot-btn" data-color="red" type="button" title="Red" aria-label="Filter red"><span class="color-dot color-dot-red"></span></button>
-              <button class="color-dot-btn" data-color="orange" type="button" title="Orange" aria-label="Filter orange"><span class="color-dot color-dot-orange"></span></button>
-              <button class="color-dot-btn" data-color="yellow" type="button" title="Yellow" aria-label="Filter yellow"><span class="color-dot color-dot-yellow"></span></button>
-              <button class="color-dot-btn" data-color="green" type="button" title="Green" aria-label="Filter green"><span class="color-dot color-dot-green"></span></button>
-              <button class="color-dot-btn" data-color="blue" type="button" title="Blue" aria-label="Filter blue"><span class="color-dot color-dot-blue"></span></button>
-              <button class="color-dot-btn" data-color="purple" type="button" title="Purple" aria-label="Filter purple"><span class="color-dot color-dot-purple"></span></button>
-            </div>
           </nav>
 
           <section class="filter-bar" id="filterBar">
-            <button class="filter-summary" id="historyMeta" type="button">Loading requests…</button>
+            <div class="filter-summary" id="historyMeta">Loading requests…</div>
+            <button class="tcp-listener-link hidden" id="historyFirst" type="button"></button>
+            <button class="tcp-listener-link hidden" id="historyUnread" type="button" aria-haspopup="dialog"></button>
+            <span class="agent-chip hidden" id="historySince">
+              <span id="historySinceLabel"></span>
+              <button id="historySinceClear" type="button" data-detail-close aria-label="Show older requests too" title="Show older requests too (Esc)">×</button>
+            </span>
 
             <label class="search-box" aria-label="Search history">
               <input id="searchInput" type="search" placeholder="Search" />
@@ -217,8 +211,16 @@
             </label>
 
             <div class="filter-actions">
+              <div class="color-tag-filter" id="colorTagFilter">
+                <button class="color-dot-btn" data-color="red" type="button" title="Red" aria-label="Filter red"><span class="color-dot color-dot-red"></span></button>
+                <button class="color-dot-btn" data-color="orange" type="button" title="Orange" aria-label="Filter orange"><span class="color-dot color-dot-orange"></span></button>
+                <button class="color-dot-btn" data-color="yellow" type="button" title="Yellow" aria-label="Filter yellow"><span class="color-dot color-dot-yellow"></span></button>
+                <button class="color-dot-btn" data-color="green" type="button" title="Green" aria-label="Filter green"><span class="color-dot color-dot-green"></span></button>
+                <button class="color-dot-btn" data-color="blue" type="button" title="Blue" aria-label="Filter blue"><span class="color-dot color-dot-blue"></span></button>
+                <button class="color-dot-btn" data-color="purple" type="button" title="Purple" aria-label="Filter purple"><span class="color-dot color-dot-purple"></span></button>
+              </div>
               <button class="scope-pill" id="httpInScopeToggle" type="button" title="Show only in-scope hosts">In scope</button>
-              <button class="scope-pill active" id="httpFindingsToggle" type="button" aria-pressed="true" title="Mark requests with passive scan findings: severity in Notes, a row tint, and the evidence in the request and response">Findings</button>
+              <button class="scope-pill active" id="httpFindingsToggle" type="button" aria-pressed="true" title="Mark findings in the list">Findings</button>
               <button class="scope-pill scope-pill-run" id="httpCaptureToggle" type="button" title="Pause recording proxied traffic">Capturing</button>
               <button class="secondary-action" id="clearHistoryButton" type="button" title="Remove every captured request in this session">
                 Clear
@@ -262,6 +264,7 @@
               <div class="editor-shell">
                 <div id="requestViewCM" class="cm-container" data-editor-label="Captured request"></div>
               </div>
+              <p class="pane-empty">Select a request</p>
               <footer class="pane-footer">
                 <label class="pane-search" aria-label="Search request">
                   <input id="requestSearchInput" type="search" placeholder="Search request" />
@@ -285,7 +288,7 @@
                   <button class="view-tab active" data-target="response" data-view="pretty">Pretty</button>
                   <button class="view-tab" data-target="response" data-view="raw">Raw</button>
                   <button class="view-tab" data-target="response" data-view="hex">Hex</button>
-                  <button class="view-tab" data-target="response" data-view="render" title="The page as a browser draws it, sandboxed: no scripts, forms, navigation or network">Render</button>
+                  <button class="view-tab" data-target="response" data-view="render" title="Without scripts or network">Render</button>
                 </div>
               </header>
               <div class="editor-shell">
@@ -313,13 +316,15 @@
                     <button class="pane-close" id="closeInspectorButton" type="button" aria-label="Close inspector">&times;</button>
                   </header>
                   <div class="inspector-content" id="inspectorContent">
+                    <div class="notes-panel hidden" id="notesPanel">
+                      <h3>Notes</h3>
+                      <div id="notesCard"></div>
+                    </div>
                     <section class="inspector-section">
                       <button class="section-toggle" type="button">
                         <span>Attributes</span>
-                        <span class="section-count" id="attributesCount">0</span>
                       </button>
                       <div class="section-body">
-                        <div class="protocol-strip" id="protocolStrip"></div>
                         <dl class="summary-list" id="summaryList"></dl>
                       </div>
                     </section>
@@ -337,16 +342,11 @@
                       </button>
                       <div class="section-body" id="responseHeadersBody"></div>
                     </section>
-                    <div class="notes-panel" id="notesPanel">
-                      <h3>Notes</h3>
-                      <div id="notesCard"><p>No notes.</p></div>
-                    </div>
                   </div>
                 </div>
-                <nav class="inspector-rail">
-                  <button class="rail-tab active" data-inspector-tab="inspector" type="button">Inspector</button>
-                  <button class="rail-tab" data-inspector-tab="notes" type="button">Notes</button>
-                </nav>
+                <div class="inspector-rail">
+                  <button class="rail-tab" id="inspectorRailButton" type="button" aria-expanded="false" aria-controls="inspectorContent">Inspector</button>
+                </div>
               </div>
             </section>
 
@@ -362,9 +362,9 @@
                     <button class="switch" id="interceptStatus" type="button" role="switch" aria-checked="false" aria-labelledby="interceptTitle"></button>
                   </div>
                 </header>
-                <nav class="intercept-queue-tabs">
-                  <button class="intercept-queue-tab active" data-queue="request" id="interceptQueueTabRequest">Requests</button>
-                  <button class="intercept-queue-tab" data-queue="response" id="interceptQueueTabResponse">Responses</button>
+                <nav class="view-tabs intercept-queue-tabs">
+                  <button class="view-tab active" data-queue="request" id="interceptQueueTabRequest" type="button">Requests</button>
+                  <button class="view-tab" data-queue="response" id="interceptQueueTabResponse" type="button">Responses</button>
                 </nav>
                 <p class="intercept-queue-accessibility" id="interceptQueueInstructions">Use Up and Down arrow keys to select a held item.</p>
                 <p class="intercept-queue-accessibility" id="interceptQueueSelectionStatus" role="status" aria-live="polite" aria-atomic="true">Request queue is empty.</p>
@@ -404,7 +404,7 @@
 
               <section class="panel-card" id="interceptDetailPanel">
                 <header class="panel-toolbar">
-                  <h2 id="interceptDetailTitle">No request selected</h2>
+                  <h2 id="interceptDetailTitle">Request</h2>
                   <div class="toolbar-actions" id="interceptDetailActions">
                     <button class="secondary-action hidden" id="interceptDetailRetryButton" type="button" aria-describedby="interceptDetailStatus" aria-disabled="true" aria-busy="false">Retry detail</button>
                     <div class="toolbar-actions" id="interceptRequestActions">
@@ -418,6 +418,7 @@
                   </div>
                 </header>
                 <p class="intercept-detail-accessibility" id="interceptDetailStatus" role="status" aria-live="polite" aria-atomic="true"></p>
+                <p class="pane-empty">Nothing is held</p>
                 <div class="editor-panel" id="interceptRequestEditorPanel">
                   <div id="interceptRequestCM" class="cm-container" style="height:100%"></div>
                 </div>
@@ -445,7 +446,7 @@
                     <select id="tcpSearchKind" aria-label="Search as"><option value="text">Text</option><option value="hex">Hex</option><option value="regex">Regex</option></select>
                     <button class="scope-pill" id="tcpLiveOnly" type="button" aria-pressed="false">Live only</button>
                     <button class="secondary-action" id="tcpClearHistory" type="button" title="Remove every ended TCP connection in this session" disabled>Clear</button>
-                    <button class="tcp-listener-link" id="tcpOpenSettings" type="button">Listener off</button>
+                    <button class="secondary-action" id="tcpOpenSettings" type="button">Listener off</button>
                     <span class="tcp-intercept-control">
                       <span id="tcpInterceptLabel">Intercept</span>
                       <button class="switch" id="tcpInterceptToggle" type="button" role="switch" aria-checked="false" aria-labelledby="tcpInterceptLabel" disabled></button>
@@ -484,9 +485,9 @@
                     <button class="view-tab" id="tcpReplayTab" type="button" aria-pressed="false" hidden>Replay</button>
                   </div>
                   <span class="tcp-stream-title" id="tcpStreamTitle"></span>
-                  <div class="view-tabs">
+                  <div class="view-tabs tcp-stream-tools">
                     <select id="tcpDirection" aria-label="Direction"><option value="both">Both directions</option><option value="client_to_server">Client → Server</option><option value="server_to_client">Server → Client</option></select>
-                    <select id="tcpSplit" aria-label="Split by"><option value="reads">Reads</option><option value="lines">Lines (\n)</option><option value="crlf">Lines (\r\n)</option><option value="nul">NUL-terminated</option><option value="delimiter">Delimiter…</option><option value="u8">1-byte length</option><option value="u16be">2-byte length (big endian)</option><option value="u16le">2-byte length (little endian)</option><option value="u32be">4-byte length (big endian)</option><option value="u32le">4-byte length (little endian)</option></select>
+                    <select id="tcpSplit" aria-label="Split by"><option value="reads">Split by read</option><option value="lines">Split by line (\n)</option><option value="crlf">Split by line (\r\n)</option><option value="nul">Split by NUL</option><option value="delimiter">Split by delimiter…</option><option value="u8">Split by 1-byte length</option><option value="u16be">Split by 2-byte length (big endian)</option><option value="u16le">Split by 2-byte length (little endian)</option><option value="u32be">Split by 4-byte length (big endian)</option><option value="u32le">Split by 4-byte length (little endian)</option></select>
                     <input id="tcpSplitDelimiter" type="text" value="0a" placeholder="0a" aria-label="Delimiter as hex" spellcheck="false" autocomplete="off" hidden />
                     <button class="view-tab active" id="tcpHexView" type="button" aria-pressed="true">Hex</button>
                     <button class="view-tab" id="tcpTextView" type="button" aria-pressed="false">Text</button>
@@ -502,7 +503,7 @@
                   </div>
                 </header>
                 <div id="tcpStreamSurface" class="tcp-stream-surface">
-                  <div class="tcp-conversation" id="tcpStreamBytes" tabindex="0" aria-label="Captured TCP bytes">Select a connection.</div>
+                  <div class="tcp-conversation" id="tcpStreamBytes" tabindex="0" aria-label="Captured TCP bytes">Select a connection</div>
                   <div id="tcpInterceptHistory" class="tcp-intercept-history"></div>
                   <footer class="pane-footer" id="tcpStreamMeta"></footer>
                 </div>
@@ -512,7 +513,7 @@
                     <span id="tcpPendingMeta"></span>
                     <span class="view-tabs tcp-pending-mode"><button class="view-tab active" id="tcpPendingHexMode" type="button" aria-pressed="true">Hex</button><button class="view-tab" id="tcpPendingTextMode" type="button" aria-pressed="false">Text</button></span>
                     <button id="tcpDropAll" class="secondary-action" type="button" title="Drop every held read in this session" disabled>Drop all</button>
-                    <button id="tcpForwardAll" class="secondary-action" type="button" title="Forward every held read in this session unchanged" disabled>Forward all</button>
+                    <button id="tcpForwardAll" class="secondary-action" type="button" title="Forward every held read in this session, with its edit if it has one" disabled>Forward all</button>
                     <button id="tcpPendingReset" class="secondary-action" type="button" disabled>Reset</button>
                     <button id="tcpDrop" class="secondary-action" type="button" disabled>Drop</button>
                     <button id="tcpForward" class="primary-action" type="button" disabled>Forward</button>
@@ -548,11 +549,11 @@
                     Loading…
                   </div>
                   <label class="search-box" for="websocketSearchInput">
-                    <input id="websocketSearchInput" type="search" placeholder="Host, path, status" autocomplete="off" aria-label="Search captured WebSocket sessions" />
+                    <input id="websocketSearchInput" type="search" placeholder="Host, path, status" autocomplete="off" aria-label="Search captured WebSocket connections" />
                   </label>
                   <div class="filter-actions">
                     <button class="scope-pill" id="wsInScopeOnly" type="button" title="Show only in-scope hosts">In scope</button>
-                    <button class="scope-pill" id="wsHideClosed" type="button" title="Show only live sessions">Live only</button>
+                    <button class="scope-pill" id="wsHideClosed" type="button" title="Show only live connections">Live only</button>
                   </div>
                 </div>
                 <div class="history-table-shell">
@@ -572,7 +573,7 @@
                   </table>
                 </div>
               </section>
-              <div class="stack-resizer" id="websocketStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize sessions and workbench panes"></div>
+              <div class="stack-resizer" id="websocketStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize connections and workbench panes"></div>
               <section class="websocket-workbench" id="websocketWorkbench">
                 <section class="panel-card websocket-handshake-column" id="websocketHandshakeColumn">
                   <header class="panel-toolbar panel-toolbar-compact">
@@ -586,6 +587,7 @@
                   <div class="editor-shell" style="flex:1;min-height:0">
                     <div id="websocketHandshakeCM" class="cm-container" data-editor-label="Captured WebSocket handshake"></div>
                   </div>
+                  <p class="pane-empty">Select a connection</p>
                   <footer class="pane-footer">
                     <label class="pane-search" aria-label="Search handshake">
                       <input id="wsHandshakeSearchInput" type="search" placeholder="Search handshake" />
@@ -633,29 +635,22 @@
                   <h2>Replace rules</h2>
                   <div class="toolbar-actions">
                     <button class="accent-action" id="addMatchReplaceRuleButton" type="button">Add</button>
-                    <button class="danger-action" id="deleteMatchReplaceRuleButton" type="button" disabled>Delete</button>
                   </div>
                 </header>
                 <div class="history-table-shell">
                   <table class="mini-table match-replace-rules-table">
                     <colgroup>
                       <col class="match-replace-col-on" />
-                      <col class="match-replace-col-scope" />
-                      <col class="match-replace-col-target" />
+                      <col class="match-replace-col-place" />
                       <col />
                       <col />
-                      <col class="match-replace-col-flag" />
-                      <col class="match-replace-col-flag" />
                     </colgroup>
                     <thead>
                       <tr>
                         <th>On</th>
-                        <th>Scope</th>
-                        <th>Target</th>
-                        <th>Search</th>
-                        <th>Actions</th>
-                        <th title="Regex">Re</th>
-                        <th title="Case sensitive">Cs</th>
+                        <th>Applies to</th>
+                        <th>Find</th>
+                        <th>Replace with</th>
                       </tr>
                     </thead>
                     <tbody id="matchReplaceTableBody"></tbody>
@@ -667,13 +662,13 @@
                 <header class="panel-toolbar hidden" id="matchReplaceEditorHeader">
                   <h2 id="matchReplaceEditorTitle">New rule</h2>
                   <div class="toolbar-actions">
-                    <button class="primary-action" id="saveMatchReplaceRuleButton" type="button" disabled>Save</button>
+                    <button class="primary-action keeps-place" id="saveMatchReplaceRuleButton" type="button" disabled hidden>Save</button>
+                    <button class="secondary-action" id="deleteMatchReplaceRuleButton" type="button">Delete</button>
                   </div>
                 </header>
-                <p class="panel-empty" id="matchReplaceEmpty">Select a rule.</p>
                 <div class="settings-form hidden" id="matchReplaceForm">
                   <label class="settings-field">
-                    <span>Scope</span>
+                    <span>Message</span>
                     <select id="matchReplaceScope">
                       <option value="request">Request</option>
                       <option value="response">Response</option>
@@ -692,7 +687,7 @@
                   </label>
                   <div class="match-replace-search-group">
                     <label class="settings-field">
-                      <span>Search</span>
+                      <span>Find</span>
                       <input id="matchReplaceSearch" type="text" placeholder="foo.example.com" />
                     </label>
                     <div class="match-replace-search-options">
@@ -710,6 +705,19 @@
                     <label class="match-replace-replace-head"><span>Replace</span><input class="switch-input" id="matchReplaceReplaceEnabled" type="checkbox" role="switch" checked /></label>
                     <input id="matchReplaceReplace" type="text" aria-label="Replacement" placeholder="bar.example.com" />
                   </div>
+                  <details id="matchReplaceAddress">
+                    <summary>Host and path</summary>
+                    <div class="match-replace-annotation-fields">
+                      <label class="settings-field">
+                        <span>Host</span>
+                        <input id="matchReplaceHost" type="text" placeholder="*.example.com" />
+                      </label>
+                      <label class="settings-field">
+                        <span>Path contains</span>
+                        <input id="matchReplacePath" type="text" placeholder="/api/me" />
+                      </label>
+                    </div>
+                  </details>
                   <details class="match-replace-annotation" id="matchReplaceAnnotation">
                     <summary>Note and color</summary>
                     <div class="match-replace-annotation-fields">
@@ -744,49 +752,41 @@
                 <select id="findingsFilterSeverity" class="findings-filter-select" aria-label="Filter findings by severity">
                   <option value="">All severities</option>
                   <option value="critical">Critical</option>
-                  <option value="high">High+</option>
-                  <option value="medium">Medium+</option>
-                  <option value="low">Low+</option>
-                  <option value="info">Info+</option>
+                  <option value="high">High and up</option>
+                  <option value="medium">Medium and up</option>
+                  <option value="low">Low and up</option>
                 </select>
                 <select id="findingsFilterCategory" class="findings-filter-select" aria-label="Filter findings by category">
                   <option value="">All categories</option>
-                  <option value="jwt">JWT</option>
-                  <option value="header">Headers</option>
-                  <option value="cookie">Cookie</option>
-                  <option value="disclosure">Disclosure</option>
-                  <option value="cors">CORS</option>
-                  <option value="error">Error</option>
-                  <option value="server">Server disclosure</option>
-                  <option value="misconfig">Misconfiguration</option>
-                  <option value="info">Information</option>
-                  <option value="auth">Authentication</option>
-                  <option value="known_cve">Known vulnerabilities</option>
                 </select>
               </div>
               <div class="findings-toolbar-actions">
                 <button class="scope-pill" id="findingsInScopeOnly" type="button" aria-pressed="false" title="Show only in-scope findings">In scope</button>
-                <button class="scope-pill active" id="findingsHistoryToggle" type="button" aria-pressed="true" title="Mark these requests in HTTP history: severity in Notes, a row tint, and the evidence">Mark in HTTP</button>
-                <button class="scope-pill scope-pill-run active" id="scannerQuickToggle" type="button" aria-pressed="true" title="Scanning new traffic. Click to stop; existing findings stay.">Passive Scan</button>
-                <button class="secondary-action" id="findingsSettingsButton" type="button" title="Detection rules" aria-label="Detection rules">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true" focusable="false">
-                    <path d="M10.29 6.04 L10.61 4.12 L13.39 4.12 L13.71 6.04 L15.01 6.58 L16.59 5.45 L18.55 7.41 L17.42 8.99 L17.96 10.29 L19.88 10.61 L19.88 13.39 L17.96 13.71 L17.42 15.01 L18.55 16.59 L16.59 18.55 L15.01 17.42 L13.71 17.96 L13.39 19.88 L10.61 19.88 L10.29 17.96 L8.99 17.42 L7.41 18.55 L5.45 16.59 L6.58 15.01 L6.04 13.71 L4.12 13.39 L4.12 10.61 L6.04 10.29 L6.58 8.99 L5.45 7.41 L7.41 5.45 L8.99 6.58 Z M14.6 12 a2.6 2.6 0 1 0-5.2 0 a2.6 2.6 0 1 0 5.2 0 Z" />
-                  </svg>
-                </button>
-                <button class="secondary-action" id="findingsRescanButton" type="button" title="Scan the retained history again with the current rules">Rescan</button>
-                <button class="secondary-action" id="findingsClearButton" type="button">Clear</button>
+                <button class="scope-pill active hidden" id="findingsHiddenPill" type="button" aria-pressed="true" title="Back to the other findings">Hidden</button>
+                <button class="scope-pill scope-pill-run active" id="scannerQuickToggle" type="button" aria-pressed="true" title="Scanning new traffic. Click to stop; existing findings stay.">Passive scan</button>
+                <details class="more-menu" id="findingsMore">
+                  <summary class="secondary-action" id="findingsMoreButton" aria-label="More">⋯</summary>
+                  <div class="context-menu more-menu-list" role="menu">
+                    <button class="context-menu-item" id="findingsHistoryToggle" type="button" role="menuitemcheckbox" aria-checked="true" title="Mark findings in the list">Mark in HTTP</button>
+                    <button class="context-menu-item" id="findingsSettingsButton" type="button" role="menuitem">Detection rules…</button>
+                    <button class="context-menu-item" id="findingsRescanButton" type="button" role="menuitem" title="Scan all captured traffic again">Rescan</button>
+                    <button class="context-menu-item hidden" id="findingsHiddenButton" type="button" role="menuitem"></button>
+                    <div class="context-menu-divider"></div>
+                    <button class="context-menu-item" id="findingsClearButton" type="button" role="menuitem">Clear findings…</button>
+                  </div>
+                </details>
               </div>
             </div>
             <div class="history-table-shell">
               <table class="history-table findings-table" id="findingsTable">
                 <thead>
                   <tr>
-                    <th class="findings-col findings-col-severity findings-sortable" data-findings-sort="severity">Severity <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="severity"></span></th>
+                    <th class="findings-col findings-col-severity findings-sortable active" data-findings-sort="severity">Severity <span class="findings-sort-indicator">↓</span><span class="findings-col-resize" data-findings-col="severity"></span></th>
                     <th class="findings-col findings-col-category findings-sortable" data-findings-sort="category">Category <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="category"></span></th>
                     <th class="findings-col findings-col-title findings-sortable" data-findings-sort="title">Title <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="title"></span></th>
                     <th class="findings-col findings-col-host findings-sortable" data-findings-sort="host">Host <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="host"></span></th>
                     <th class="findings-col findings-col-path findings-sortable" data-findings-sort="path">Path <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="path"></span></th>
-                    <th class="findings-col findings-col-time findings-sortable active" data-findings-sort="found_at">Time <span class="findings-sort-indicator">↓</span></th>
+                    <th class="findings-col findings-col-time findings-sortable" data-findings-sort="found_at">Time <span class="findings-sort-indicator">↕</span></th>
                   </tr>
                 </thead>
                 <tbody id="findingsBody"></tbody>
@@ -794,9 +794,6 @@
             </div>
             <div class="findings-detail-resizer" id="findingsDetailResizer"></div>
             <div class="findings-detail-panel" id="findingsDetailPanel">
-              <div class="findings-detail-placeholder" id="findingsDetailPlaceholder">
-                <span class="text-muted">Select a finding.</span>
-              </div>
               <div class="findings-detail-content hidden" id="findingsDetailContent">
                 <div class="findings-detail-header">
                   <div class="findings-detail-info">
@@ -805,13 +802,18 @@
                     <h4 id="findingsDetailTitle"></h4>
                   </div>
                   <div class="findings-detail-actions">
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="Send to Replay (⌘ + R)">Replay</button>
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" title="Send to Fuzzer">Fuzzer</button>
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Jump</button>
-                    <button class="utility-button" id="findingsDetailClose" type="button" aria-label="Close finding detail">&times;</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailRetest" type="button" hidden>Retest</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Show in HTTP</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="⌘R" aria-label="Send to Replay"><span class="findings-send-to">Send to&nbsp;</span>Replay</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" aria-label="Send to Fuzzer"><span class="findings-send-to">Send to&nbsp;</span>Fuzzer</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailHide" type="button">Hide</button>
+                    <button class="frame-detail-close" id="findingsDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close finding detail">&times;</button>
                   </div>
                 </div>
                 <div class="findings-detail-desc" id="findingsDetailDesc"></div>
+                <div class="findings-check" id="findingsDetailCheck" role="status" hidden>
+                  <button class="view-tab" type="button" aria-pressed="false" title="Compare with the control"></button>
+                </div>
                 <div class="findings-detail-panes">
                 <section class="findings-pane">
                   <header class="pane-header"><strong>Request</strong></header>
@@ -847,7 +849,7 @@
             <div class="modal-card scanner-settings-modal" role="dialog" aria-modal="true" aria-labelledby="scannerSettingsTitle">
               <header class="modal-header">
                 <h3 id="scannerSettingsTitle">Detection rules</h3>
-                <button class="utility-button" id="scannerSettingsClose" type="button" aria-label="Close detection rules">&times;</button>
+                <button class="modal-close" id="scannerSettingsClose" type="button" aria-label="Close">&times;</button>
               </header>
               <div class="scanner-settings-body">
                 <!-- Built-in rules -->
@@ -860,7 +862,7 @@
                 <div class="scanner-rules-section">
                   <h4>Custom rules</h4>
                   <div id="scannerCustomRules" class="scanner-custom-rules-list"></div>
-                  <button class="secondary-action" id="scannerAddCustomRule" type="button">+ Add custom rule</button>
+                  <button class="secondary-action" id="scannerAddCustomRule" type="button">Add</button>
                 </div>
               </div>
               <footer class="modal-footer">
@@ -872,29 +874,30 @@
 
           <section class="proxy-panel hidden" id="oastPanel">
             <div class="stack-panel">
-              <section class="panel-card panel-card-top">
-                <header class="panel-toolbar">
-                  <div>
-                    <h2>Callbacks</h2>
-                    <p id="oastStatusText" class="oast-status-text">Not configured</p>
+              <section class="panel-card panel-card-top oast-list">
+                <div class="filter-bar">
+                  <button class="filter-summary" id="oastStatusText" type="button">OAST</button>
+                  <label class="search-box hidden" id="oastPayloadBox">
+                    <input id="oastPayloadText" type="text" placeholder="Generate or paste a payload domain" autocomplete="off" spellcheck="false" aria-label="OAST payload" />
+                  </label>
+                  <div class="filter-actions">
+                    <button class="secondary-action hidden" id="oastCopyPayloadButton" type="button" aria-label="Copy OAST payload">Copy</button>
+                    <button class="secondary-action hidden" id="oastGenerateButton" type="button">Generate payload</button>
+                    <details class="more-menu keeps-place" id="oastMore" hidden>
+                      <summary class="secondary-action" aria-label="More">⋯</summary>
+                      <div class="context-menu more-menu-list" role="menu">
+                        <button class="context-menu-item" id="oastClearButton" type="button" role="menuitem">Clear callbacks…</button>
+                      </div>
+                    </details>
                   </div>
-                  <div class="toolbar-actions">
-                    <button class="primary-action" id="oastGenerateButton" type="button">Generate payload</button>
-                    <button class="secondary-action" id="oastClearButton" type="button">Clear</button>
-                  </div>
-                </header>
-                <div id="oastPayloadDisplay" class="oast-payload-display">
-                  <span class="oast-payload-label">Payload</span>
-                  <input id="oastPayloadText" class="oast-payload-input" type="text" placeholder="Generate or paste a domain" spellcheck="false" aria-label="OAST payload" />
-                  <button class="utility-button" id="oastCopyPayloadButton" type="button" title="Copy" aria-label="Copy OAST payload">Copy</button>
                 </div>
                 <div class="history-table-shell">
-                  <table class="mini-table" id="oastTable">
+                  <table class="mini-table oast-table" id="oastTable">
                     <thead>
                       <tr>
-                        <th><button class="sort-header" data-oast-sort="received_at" type="button">Time<span class="sort-indicator">↕</span></button></th>
-                        <th><button class="sort-header" data-oast-sort="protocol" type="button">Protocol<span class="sort-indicator">↕</span></button></th>
-                        <th><button class="sort-header" data-oast-sort="remote_addr" type="button">Remote<span class="sort-indicator">↕</span></button></th>
+                        <th><button class="sort-header" data-oast-sort="received_at" type="button">Time<span class="sort-indicator">↕</span></button><span class="table-col-resize" aria-hidden="true"></span></th>
+                        <th><button class="sort-header" data-oast-sort="protocol" type="button">Protocol<span class="sort-indicator">↕</span></button><span class="table-col-resize" aria-hidden="true"></span></th>
+                        <th><button class="sort-header" data-oast-sort="remote_addr" type="button">Remote<span class="sort-indicator">↕</span></button><span class="table-col-resize" aria-hidden="true"></span></th>
                         <th><button class="sort-header" data-oast-sort="correlation_id" type="button">Correlation ID<span class="sort-indicator">↕</span></button></th>
                       </tr>
                     </thead>
@@ -902,10 +905,13 @@
                   </table>
                 </div>
               </section>
-              <section class="panel-card">
-                <header class="panel-toolbar">
-                  <h2 id="oastDetailTitle">No callback selected</h2>
+              <div class="stack-resizer" id="oastStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize callbacks and detail panes"></div>
+              <section class="panel-card oast-detail" id="oastDetail" hidden>
+                <header class="pane-header">
+                  <strong id="oastDetailTitle"></strong>
+                  <button class="frame-detail-close" id="oastDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close callback detail">&times;</button>
                 </header>
+                <div class="oast-sent-in" id="oastSentIn"></div>
                 <div class="editor-panel">
                   <pre class="simple-code-view" id="oastDetailView" tabindex="0"></pre>
                 </div>
@@ -916,12 +922,10 @@
           <section class="proxy-panel hidden capture-settings" id="proxySettingsPanel">
             <nav class="capture-settings-nav" aria-label="Capture settings sections">
               <button type="button" data-settings-jump="captureSettingsProxy">Proxy</button>
-              <button type="button" data-settings-jump="captureSettingsScope">Scope</button>
               <button type="button" data-settings-jump="captureSettingsChain">Proxy chain</button>
               <button type="button" data-settings-jump="captureSettingsOast">OAST</button>
               <button type="button" data-settings-jump="tcpSettingsSection">TCP</button>
               <button type="button" data-settings-jump="captureSettingsHistory">History</button>
-              <button type="button" data-settings-jump="captureSettingsRuntime">Runtime</button>
             </nav>
             <div class="capture-settings-body" id="captureSettingsBody">
               <section class="capture-settings-section" id="captureSettingsProxy" aria-labelledby="captureSettingsProxyTitle">
@@ -939,18 +943,9 @@
                   <option value="0.0.0.0">Other devices too</option>
                   <option value="::1">This machine only</option>
                 </datalist>
-                <label class="capture-settings-row"><span class="capture-settings-label">Intercept requests</span><input class="switch-input" id="proxySettingIntercept" type="checkbox" role="switch" /></label>
                 <label class="capture-settings-row"><span class="capture-settings-label">Capture WebSocket frames</span><input class="switch-input" id="proxySettingWebsocketCapture" type="checkbox" role="switch" /></label>
                 <label class="capture-settings-row"><span class="capture-settings-label">Update Content-Length after a body edit</span><input class="switch-input" id="proxySettingAutoContentLength" type="checkbox" role="switch" checked /></label>
                 <label class="capture-settings-row"><span class="capture-settings-label">Accept invalid upstream TLS certificates</span><input class="switch-input" id="proxySettingUpstreamInsecure" type="checkbox" role="switch" /></label>
-              </section>
-
-              <section class="capture-settings-section" id="captureSettingsScope" aria-labelledby="captureSettingsScopeTitle">
-                <h2 id="captureSettingsScopeTitle">Scope</h2>
-                <label class="capture-settings-row capture-settings-stacked">
-                  <span class="capture-settings-label">In scope</span>
-                  <textarea id="proxySettingScopePatterns" rows="3" placeholder="All hosts"></textarea>
-                </label>
                 <label class="capture-settings-row capture-settings-stacked">
                   <span class="capture-settings-label">TLS passthrough</span>
                   <textarea id="proxySettingPassthroughHosts" rows="2" placeholder="None"></textarea>
@@ -1102,31 +1097,6 @@
                 </div>
               </section>
 
-              <section class="capture-settings-section" id="captureSettingsRuntime" aria-labelledby="captureSettingsRuntimeTitle">
-                <div class="capture-settings-head">
-                  <h2 id="captureSettingsRuntimeTitle">Runtime</h2>
-                  <button class="secondary-action" id="openCertFolderButton" type="button">Root CA</button>
-                </div>
-                <dl class="modal-list runtime-list">
-                  <dt>Proxy listener</dt>
-                  <dd id="proxySettingsProxyAddr">Loading…</dd>
-                  <dt>Next launch proxy</dt>
-                  <dd id="proxySettingsNextProxyAddr">Loading…</dd>
-                  <dt>UI listener</dt>
-                  <dd id="proxySettingsUiAddr">Loading…</dd>
-                  <dt>Body preview cap</dt>
-                  <dd id="proxySettingsCaptureCap">Loading…</dd>
-                  <dt>Bootstrap host</dt>
-                  <dd id="proxySettingsBootstrap">Loading…</dd>
-                  <dt>Data directory</dt>
-                  <dd id="proxySettingsDataDir">Loading…</dd>
-                  <dt>Startup settings</dt>
-                  <dd id="proxySettingsStartupPath">Loading…</dd>
-                  <dt>Root CA</dt>
-                  <dd id="proxySettingsCertificateName">Loading…</dd>
-                </dl>
-              </section>
-
               <div class="capture-settings-savebar hidden" id="proxySettingsSaveBar" role="group" aria-label="Unsaved proxy settings">
                 <span>Unsaved changes</span>
                 <button class="secondary-action" id="reloadProxySettingsButton" type="button">Revert</button>
@@ -1148,8 +1118,12 @@
               </summary>
               <div class="context-menu more-menu-list">
                 <label class="context-menu-item replay-tab-wrap-option">
-                  <span>Wrap tabs onto multiple rows</span>
+                  <span>Wrap tabs</span>
                   <input type="checkbox" id="replayTabsWrapInput">
+                </label>
+                <label class="context-menu-item replay-tab-wrap-option">
+                  <span>Response below request</span>
+                  <input type="checkbox" id="replayStackedInput">
                 </label>
               </div>
             </details>
@@ -1158,9 +1132,9 @@
           <header class="replay-toolbar" id="httpReplayToolbar">
             <div class="replay-toolbar-actions">
               <button class="primary-action replay-send-button" id="sendReplayButton" type="button">Send</button>
-              <button class="secondary-action" id="cancelReplayButton" type="button" disabled>Cancel</button>
-              <button class="secondary-action replay-history-button" id="replayBackButton" type="button" aria-label="Previous replay history">&lt;</button>
-              <button class="secondary-action replay-history-button" id="replayForwardButton" type="button" aria-label="Next replay history">&gt;</button>
+              <button class="secondary-action replay-history-button" id="replaySendMenuButton" type="button" aria-haspopup="menu" aria-label="Other ways to send">&#9662;</button>
+              <button class="secondary-action replay-history-button keeps-place" id="replayBackButton" type="button" aria-label="Previous replay history" hidden>&lt;</button>
+              <button class="secondary-action replay-history-button keeps-place" id="replayForwardButton" type="button" aria-label="Next replay history" hidden>&gt;</button>
               <button class="accent-action hidden" id="replayFollowRedirectButton" type="button">Follow</button>
             </div>
             <div class="replay-target-cluster">
@@ -1198,11 +1172,11 @@
           <section class="split-panel replay-workbench" id="httpReplayWorkbench">
             <section class="panel-card">
               <header class="panel-toolbar replay-panel-toolbar">
-                <h2>Request</h2>
+                <h2>Request <small id="replaySignInName" title="The saved sign-in it carries"></small></h2>
                 <div class="view-tabs">
                   <button class="replay-view-tab active" data-replay-target="request" data-replay-view="pretty">Pretty</button>
-                  <button class="replay-view-tab" data-replay-target="request" data-replay-view="raw" title="Edit request text; binary bodies are Base64-encoded">Raw</button>
-                  <button class="replay-view-tab" data-replay-target="request" data-replay-view="hex" title="Request headers and decoded body bytes; reconstructed headers, not a wire transcript. Binary Hex is read-only.">Hex</button>
+                  <button class="replay-view-tab" data-replay-target="request" data-replay-view="raw" title="Binary bodies are Base64">Raw</button>
+                  <button class="replay-view-tab" data-replay-target="request" data-replay-view="hex" title="Decoded bytes, not the exact bytes on the wire">Hex</button>
                   <button class="replay-fields-tab" hidden data-fields-target="request" title="Inspect Protobuf, MessagePack, CBOR or gRPC fields">Fields</button>
                 </div>
               </header>
@@ -1223,7 +1197,7 @@
                 <span id="replayRequestSearchMeta"></span>
               </footer>
             </section>
-
+            <div class="pane-resizer" id="replayPaneResizer" role="separator" aria-orientation="vertical" aria-label="Resize request and response panes" tabindex="0"></div>
             <section class="panel-card">
               <header class="panel-toolbar replay-panel-toolbar">
                 <h2>Response</h2>
@@ -1231,11 +1205,19 @@
                 <div class="view-tabs">
                   <button class="replay-view-tab active" data-replay-target="response" data-replay-view="pretty">Pretty</button>
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="raw">Raw</button>
-                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="hex" title="Response headers and decoded body bytes; reconstructed headers, not a wire transcript">Hex</button>
+                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="hex" title="Decoded bytes, not the exact bytes on the wire">Hex</button>
                   <button class="replay-fields-tab" hidden data-fields-target="response" title="Inspect Protobuf, MessagePack, CBOR or gRPC fields">Fields</button>
-                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="render" title="The page as a browser draws it, sandboxed: no scripts, forms, navigation or network">Render</button>
+                  <button class="replay-view-tab" data-replay-target="response" data-replay-view="render" title="Drawn without scripts or network">Render</button>
+                  <span class="replay-changes" id="replayChanges" hidden>
+                    <button class="view-tab" id="replayChangesButton" type="button" aria-pressed="false">Changes</button>
+                    <button class="view-tab replay-changes-caret" id="replayChangesMenu" type="button" aria-haspopup="menu" aria-label="Compare with" title="Compare with" hidden>▾</button>
+                  </span>
                 </div>
               </header>
+              <div class="replay-sign-in-line hidden" id="replaySignInLine" role="status">
+                <span id="replaySignInText"></span>
+                <button class="accent-action hidden" id="replaySignInUpdate" type="button">Update</button>
+              </div>
               <div class="editor-panel">
                 <div id="replayResponseCM" class="cm-container" data-editor-label="Replay response"></div>
               </div>
@@ -1266,23 +1248,18 @@
                   </select>
                   <input id="wsHostInput" class="compact-field-inline ws-host-field" type="text" placeholder="host" aria-label="WebSocket host" />
                   <input id="wsPortInput" class="compact-field-inline ws-port-field" type="number" placeholder="443" aria-label="WebSocket port" />
-                </div>
-                <div class="ws-path-bar">
                   <input id="wsPathInput" class="compact-field-inline ws-path-field" type="text" placeholder="/path" aria-label="WebSocket path" />
                 </div>
                 <div class="ws-action-bar">
-                  <div class="ws-action-buttons">
-                    <button class="accent-action" id="wsConnectButton" type="button">Connect</button>
-                    <button class="danger-action" id="wsDisconnectButton" type="button" disabled>Disconnect</button>
-                  </div>
-                  <div class="ws-status-bar">
-                    <span id="wsStatusIndicator" class="ws-status-dot disconnected"></span>
-                    <span id="wsStatusText">Disconnected</span>
+                  <button class="accent-action ws-connect-button" id="wsConnectButton" type="button">Connect</button>
+                  <div class="ws-status-bar" id="wsStatusBar" role="status">
+                    <span id="wsStatusIndicator" class="ws-status-dot"></span>
+                    <span id="wsStatusText"></span>
                   </div>
                 </div>
               </div>
               <div class="ws-editor-section">
-                <label id="wsMessageLabel" class="ws-editor-label">MESSAGE</label>
+                <label id="wsMessageLabel" class="ws-editor-label">Message</label>
                 <div class="ws-message-highlight-shell">
                   <textarea id="wsMessageEditor" class="ws-message-editor-hidden" rows="6" spellcheck="false"></textarea>
                   <pre id="wsMessageHighlight" class="ws-message-highlight" contenteditable="plaintext-only" role="textbox" aria-multiline="true" aria-labelledby="wsMessageLabel" spellcheck="false" data-placeholder="Type a message…"></pre>
@@ -1299,7 +1276,7 @@
               </div>
               <div id="wsSetupQueue" class="ws-setup-queue hidden">
                 <div class="ws-setup-header">
-                  <span class="field-label">SETUP QUEUE</span>
+                  <span class="field-label">Setup queue</span>
                 </div>
                 <div id="wsSetupQueueList" class="ws-setup-list"></div>
               </div>
@@ -1313,17 +1290,18 @@
               <div class="ws-conversation">
                 <div class="ws-conversation-header">
                   <span class="ws-conversation-title">Frames</span>
-                  <span id="wsFrameCount" class="search-hit-count">0 frames</span>
+                  <span id="wsFrameCount" class="search-hit-count"></span>
                 </div>
                 <div class="ws-frame-list" id="wsFrameList">
                   <div class="empty-copy">Not connected.</div>
                 </div>
               </div>
               <div class="ws-replay-frame-resizer" id="wsReplayFrameResizer"></div>
-              <div class="ws-frame-detail">
+              <div class="ws-frame-detail" id="wsFrameDetail" hidden>
                 <div class="ws-frame-detail-header">
-                  <span id="wsFrameDetailPath" class="ws-frame-detail-meta">DETAIL</span>
-                  <span id="wsFrameDetailTitle" class="ws-frame-detail-title">Select a frame</span>
+                  <span id="wsFrameDetailTitle" class="ws-frame-detail-title"></span>
+                  <span id="wsFrameDetailPath" class="ws-frame-detail-meta"></span>
+                  <button class="frame-detail-close" id="wsFrameDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close frame detail">&times;</button>
                 </div>
                 <pre class="code-view" id="wsFrameDetailView" tabindex="0"></pre>
               </div>
@@ -1335,83 +1313,54 @@
             <div class="replay-empty-actions">
               <button class="secondary-action" id="replayEmptyNewTabButton" type="button">New tab</button>
               <button class="secondary-action" id="replayEmptyImportCurlButton" type="button">Import cURL</button>
+              <button class="secondary-action hidden" id="replayEmptyReopenButton" type="button">Reopen closed tab</button>
             </div>
           </div>
         </section>
 
         <section class="tools-shell hidden" id="toolsShell">
+          <ul id="tabs" class="sub-tabs tools-tool-list" data-tab-active=".on" aria-label="Tools">
+            <li id="encode" class="on"><button class="sub-tab" type="button" aria-pressed="true">Encode</button></li>
+            <li id="string"><button class="sub-tab" type="button" aria-pressed="false">Strings</button></li>
+            <li id="number"><button class="sub-tab" type="button" aria-pressed="false">Number</button></li>
+            <li id="json"><button class="sub-tab" type="button" aria-pressed="false">JSON</button></li>
+            <li id="jwt"><button class="sub-tab" type="button" aria-pressed="false">JWT</button></li>
+            <li id="hash"><button class="sub-tab" type="button" aria-pressed="false">Hash</button></li>
+            <li id="hmac"><button class="sub-tab" type="button" aria-pressed="false">HMAC</button></li>
+            <li id="crc"><button class="sub-tab" type="button" aria-pressed="false">CRC</button></li>
+            <li id="cipher"><button class="sub-tab" type="button" aria-pressed="false">Cipher</button></li>
+            <li id="net"><button class="sub-tab" type="button" aria-pressed="false">Net</button></li>
+            <li id="time"><button class="sub-tab" type="button" aria-pressed="false">Time</button></li>
+            <li id="morse"><button class="sub-tab" type="button" aria-pressed="false">Morse</button></li>
+            <li id="password"><button class="sub-tab" type="button" aria-pressed="false">Password</button></li>
+          </ul>
           <section class="tools-workbench">
-            <section class="panel-card tools-input-card">
-              <div>
-                <div class="panel-toolbar">
-                  <div>
-                    <h2>Tools</h2>
-                    <p class="settings-inline-status error hidden" id="toolsLoadError" role="status" aria-live="polite" aria-atomic="true">Tools failed to load. Save unsaved work, then reload.</p>
-                  </div>
-                </div>
-                <div class="tools-tool-strip">
-                  <ul id="tabs" class="tools-tool-list" data-tab-active=".on">
-                    <li id="encode" class="on"><button type="button" aria-pressed="true">Encode</button></li>
-                    <li id="string"><button type="button" aria-pressed="false">Strings</button></li>
-                    <li id="number"><button type="button" aria-pressed="false">Num</button></li>
-                    <li id="json"><button type="button" aria-pressed="false">JSON</button></li>
-                    <li id="jwt"><button type="button" aria-pressed="false">JWT</button></li>
-                    <li id="hash"><button type="button" aria-pressed="false">Hash</button></li>
-                    <li id="hmac"><button type="button" aria-pressed="false">HMAC</button></li>
-                    <li id="crc"><button type="button" aria-pressed="false">CRC</button></li>
-                    <li id="cipher"><button type="button" aria-pressed="false">Cipher</button></li>
-                    <li id="net"><button type="button" aria-pressed="false">Net</button></li>
-                    <li id="time"><button type="button" aria-pressed="false">Time</button></li>
-                    <li id="morse"><button type="button" aria-pressed="false">Morse</button></li>
-                    <li id="password"><button type="button" aria-pressed="false">Password</button></li>
-                  </ul>
-                </div>
-              </div>
-
-              <div class="tools-input-stack">
-                <label class="tools-field" for="input-value">
-                  <span>Input</span>
-                  <textarea
-                    id="input-value"
-                    class="request-editor tools-input-editor"
-                    data-autosize="decoder"
-                    spellcheck="false"
-                    placeholder="Paste text, JSON, JWT, or encoded data…"
-                  ></textarea>
-                </label>
-
-                <label class="tools-field tools-inline-field" id="input-password-wrapper" style="display: none;" for="input-password">
-                  <span>Password</span>
-                  <input
-                    id="input-password"
-                    class="tools-inline-input"
-                    type="password"
-                    autocomplete="off"
-                    placeholder="Required for HMAC and cipher tools"
-                  />
-                </label>
-
-                <label class="tools-field tools-inline-field" id="input-url-wrapper" style="display: none;" for="input-url">
-                  <span>Attack payload URL</span>
-                  <input
-                    id="input-url"
-                    class="tools-inline-input"
-                    type="text"
-                    autocomplete="off"
-                    placeholder="https://trusted.example@attacker.example"
-                  />
-                </label>
-              </div>
+            <section class="panel-card tools-input-card" aria-label="Input">
+              <textarea
+                id="input-value"
+                class="request-editor"
+                aria-label="Input"
+                spellcheck="false"
+                placeholder="Paste text, JSON, JWT, or encoded data…"
+              ></textarea>
+              <label class="tools-field" id="input-password-wrapper" style="display: none;" for="input-password">
+                <span>Key</span>
+                <input id="input-password" class="tools-inline-input" type="password" autocomplete="off" />
+              </label>
+              <label class="tools-field" id="input-key-wrapper" style="display: none;" for="input-key">
+                <span>Signing key</span>
+                <input id="input-key" class="tools-inline-input" type="text" autocomplete="off" spellcheck="false" placeholder="your-256-bit-secret" />
+              </label>
+              <label class="tools-field" id="input-url-wrapper" style="display: none;" for="input-url">
+                <span>jku, x5u and kid value</span>
+                <input id="input-url" class="tools-inline-input" type="text" autocomplete="off" placeholder="https://example.net/jwks.json" />
+              </label>
             </section>
 
-            <section class="panel-card tools-output-card">
-              <header class="panel-toolbar tools-output-toolbar">
-                <div>
-                  <h2 id="toolsActiveToolTitle">Encode output</h2>
-                  <p class="inline-copy" id="toolsOutputHint">Enter input to decode.</p>
-                </div>
-              </header>
+            <section class="panel-card tools-output-card" aria-label="Output">
+              <p class="settings-inline-status error hidden" id="toolsLoadError" role="status" aria-live="polite" aria-atomic="true">Tools failed to load. Save unsaved work, then reload.</p>
               <div id="output" class="tools-output-list"></div>
+              <p class="tools-output-note hidden" id="toolsOutputNote"></p>
             </section>
           </section>
         </section>
@@ -1424,20 +1373,17 @@
                   <h2 id="fuzzerRequestHeading">Request</h2>
                   <span class="fuzzer-count" id="fuzzerPositionCount">0 positions</span>
                   <div class="toolbar-actions">
-                    <button class="secondary-action" id="fuzzerMarkSelectionButton" type="button" title="Wrap selected text in § markers, or insert an empty position at the caret">Add §</button>
-                    <button class="secondary-action" id="fuzzerRemoveMarkerButton" type="button" title="Remove markers around the selected value; keep the value" disabled>Remove §</button>
-                    <button class="secondary-action" id="fuzzerClearMarkersButton" type="button" title="Remove recognized position markers, keeping their original values">Clear §</button>
-                    <button class="secondary-action" id="fuzzerUndoMarkerButton" type="button" title="Undo the last Add, Remove or Clear markers action" disabled>Undo</button>
+                    <button class="secondary-action hidden" id="fuzzerClearMarkersButton" type="button" title="Drop all marks, keep the values">Clear §</button>
+                    <button class="secondary-action" id="fuzzerMarkSelectionButton" type="button" title="Mark the selection">Add §</button>
                   </div>
                 </header>
                 <div class="fuzzer-request-target">
-                  <label class="compact-field fuzzer-transport-field" for="fuzzerTransportSelect">
-                    <span>Transport</span>
-                    <select id="fuzzerTransportSelect" aria-describedby="fuzzerTransportHelp fuzzerTargetSummary" disabled>
+                  <span class="compact-field fuzzer-transport-field">
+                    <select id="fuzzerTransportSelect" aria-label="Transport" aria-describedby="fuzzerTransportHelp fuzzerTargetSummary" disabled>
                       <option value="https">HTTPS</option>
                       <option value="http">HTTP</option>
                     </select>
-                  </label>
+                  </span>
                   <span class="fuzzer-target-shown">
                     <span id="fuzzerTargetSummary" class="fuzzer-target-summary"></span>
                     <button class="fuzzer-target-clear hidden" id="fuzzerClearTargetButton" type="button" title="Connect to the host instead" aria-label="Connect to the host instead">&times;</button>
@@ -1467,37 +1413,31 @@
                   <h2><label for="fuzzerPayloadsEditor">Payloads</label></h2>
                   <span class="fuzzer-count" id="fuzzerPayloadCount">0 payloads</span>
                   <div class="toolbar-actions">
-                    <label class="select-box"><select id="fuzzerPayloadImportMode" aria-label="Imported and generated payloads">
-                      <option value="append" selected>Add to list</option>
-                      <option value="replace">Replace list</option>
-                    </select></label>
                     <input id="fuzzerPayloadFile" type="file" accept=".txt,text/plain" hidden aria-label="Payload text file" />
                     <button class="secondary-action" id="fuzzerImportPayloadButton" type="button" aria-controls="fuzzerPayloadFile" aria-describedby="fuzzerPayloadImportStatus">Import file</button>
                   </div>
                 </header>
+                <div class="view-tabs fuzzer-payload-lists hidden" id="fuzzerPayloadLists" role="group" aria-label="Payloads of position"></div>
                 <p id="fuzzerPayloadImportStatus" class="fuzzer-import-status hidden" role="status" aria-live="polite"></p>
                 <details class="fuzzer-disclosure fuzzer-control-disclosure fuzzer-payload-tools" id="fuzzerPayloadTools">
                   <summary>Generate payloads</summary>
                   <div class="fuzzer-disclosure-body">
                     <div class="fuzzer-control-row">
                       <label class="compact-field fuzzer-field-grow" for="fuzzerPayloadPreset">
-                        <span>Boundary preset</span>
+                        <span>Edge cases</span>
                         <select id="fuzzerPayloadPreset">
-                          <option value="text-boundaries">Text boundaries</option>
-                          <option value="number-boundaries">Number boundaries</option>
+                          <option value="text-boundaries">Text</option>
+                          <option value="number-boundaries">Numbers</option>
                         </select>
                       </label>
-                      <button class="secondary-action" id="fuzzerApplyPresetButton" type="button">Use preset</button>
+                      <button class="secondary-action" id="fuzzerApplyPresetButton" type="button">Use</button>
                     </div>
-                    <fieldset class="fuzzer-range-fields">
-                      <legend>Inclusive number range</legend>
-                      <div class="fuzzer-range-grid">
-                        <label class="compact-field" for="fuzzerRangeStart"><span>From</span><input id="fuzzerRangeStart" type="number" value="1" step="1" /></label>
-                        <label class="compact-field" for="fuzzerRangeEnd"><span>Through</span><input id="fuzzerRangeEnd" type="number" value="10" step="1" /></label>
-                        <label class="compact-field" for="fuzzerRangeStep"><span>Step</span><input id="fuzzerRangeStep" type="number" value="1" step="1" /></label>
-                      </div>
-                      <button class="secondary-action" id="fuzzerGenerateRangeButton" type="button">Generate range</button>
-                    </fieldset>
+                    <div class="fuzzer-control-row" role="group" aria-label="Number range">
+                      <label class="compact-field fuzzer-range-field" for="fuzzerRangeStart"><span>From</span><input id="fuzzerRangeStart" type="number" value="1" step="1" /></label>
+                      <label class="compact-field fuzzer-range-field" for="fuzzerRangeEnd"><span>Through</span><input id="fuzzerRangeEnd" type="number" value="10" step="1" /></label>
+                      <label class="compact-field fuzzer-range-field" for="fuzzerRangeStep"><span>Step</span><input id="fuzzerRangeStep" type="number" value="1" step="1" /></label>
+                      <button class="secondary-action" id="fuzzerGenerateRangeButton" type="button">Generate</button>
+                    </div>
                   </div>
                 </details>
                 <div class="editor-panel">
@@ -1508,14 +1448,15 @@
             <header class="panel-toolbar replay-header fuzzer-workflow-header">
               <div class="fuzzer-header-row">
                 <h2>Run</h2>
-                <label class="compact-field fuzzer-mode-field" for="fuzzerAttackType">
-                  <span>Attack</span>
-                  <select id="fuzzerAttackType">
+                <span class="compact-field fuzzer-mode-field">
+                  <select id="fuzzerAttackType" aria-label="Attack">
                     <option value="sniper" selected>Sniper · one at a time</option>
                     <option value="battering_ram">Battering ram · all positions</option>
+                    <option value="pitchfork" hidden>Pitchfork · one list per position</option>
                   </select>
-                </label>
+                </span>
                 <div id="fuzzerPreflightSummary" class="fuzzer-preflight-summary" role="status" aria-live="polite">No request selected.</div>
+                <button class="fuzzer-running-link hidden" id="fuzzerShowRunningButton" type="button" title="Show the running attack"></button>
                 <div class="toolbar-actions">
                   <button class="secondary-action" id="resetFuzzerButton" type="button">Reset</button>
                   <button class="secondary-action hidden" id="stopFuzzerButton" type="button" aria-describedby="fuzzerStopStatus">Stop</button>
@@ -1540,7 +1481,7 @@
                         <span>Concurrent requests</span>
                         <input id="fuzzerConcurrency" type="number" min="1" max="16" step="1" value="4" />
                       </label>
-                      <label class="fuzzer-check" for="fuzzerUrlEncode"><input id="fuzzerUrlEncode" type="checkbox" checked /> URL-encode in the URL</label>
+                      <label class="fuzzer-check" for="fuzzerUrlEncode"><input id="fuzzerUrlEncode" type="checkbox" checked /> URL-encode in the URL and forms</label>
                       <label class="compact-field fuzzer-delay-field" for="fuzzerDelay" title="Wait between requests: 500, or a random time in a range such as 200-800">
                         <span>Delay (ms)</span>
                         <input id="fuzzerDelay" type="text" inputmode="numeric" placeholder="0" spellcheck="false" autocomplete="off" />
@@ -1562,14 +1503,13 @@
             <!-- Bottom: Run results + detail -->
             <section class="panel-card fuzzer-results-card" style="display:flex;flex-direction:column;min-height:0">
               <header class="panel-toolbar">
-                <div>
+                <div class="fuzzer-results-title">
                   <h2>Results</h2>
                   <p class="inline-copy" id="fuzzerMeta">No results yet.</p>
                   <button class="secondary-action hidden" id="fuzzerRetryWorkspaceButton" type="button">Retry load</button>
                 </div>
                 <div class="toolbar-actions">
-                  <button class="secondary-action" id="fuzzerCompareBaseButton" type="button" disabled title="Use the selected result as the comparison baseline">Set compare base</button>
-                  <button class="secondary-action" id="fuzzerCompareButton" type="button" disabled title="Compare the selected result with the comparison baseline">Compare selected</button>
+                  <button class="secondary-action hidden" id="fuzzerCompareButton" type="button">Compare with base</button>
                 </div>
               </header>
               <div class="fuzzer-result-tools">
@@ -1592,33 +1532,14 @@
                       <label class="compact-field" for="fuzzerResultMaxBytes"><span>Max bytes</span><input id="fuzzerResultMaxBytes" type="number" min="0" step="1" placeholder="Any" /></label>
                       <label class="compact-field" for="fuzzerResultMinMs"><span>Min ms</span><input id="fuzzerResultMinMs" type="number" min="0" step="any" placeholder="Any" /></label>
                       <label class="compact-field" for="fuzzerResultMaxMs"><span>Max ms</span><input id="fuzzerResultMaxMs" type="number" min="0" step="any" placeholder="Any" /></label>
-                      <label class="compact-field" for="fuzzerResultSort">
-                        <span>Sort by</span>
-                        <select id="fuzzerResultSort">
-                          <option value="index">Request order</option>
-                          <option value="payload">Payload</option>
-                          <option value="status">Status</option>
-                          <option value="bytes">Response bytes</option>
-                          <option value="duration">Duration</option>
-                        </select>
-                      </label>
-                      <label class="compact-field" for="fuzzerResultDirection">
-                        <span>Direction</span>
-                        <select id="fuzzerResultDirection">
-                          <option value="asc">Ascending</option>
-                          <option value="desc">Descending</option>
-                        </select>
-                      </label>
                     </div>
                   </div>
                 </details>
-                <details class="fuzzer-disclosure fuzzer-saved-runs">
+                <details class="fuzzer-disclosure fuzzer-saved-runs" id="fuzzerSavedRuns">
                   <summary>Saved runs</summary>
                   <div class="fuzzer-disclosure-body">
                     <div class="fuzzer-control-row">
-                      <label class="compact-field fuzzer-field-grow" for="fuzzerSavedRunSelect"><span>Saved run</span><select id="fuzzerSavedRunSelect"><option value="">Choose a saved run</option></select></label>
-                      <button class="secondary-action" id="fuzzerRefreshRunsButton" type="button">Refresh</button>
-                      <button class="secondary-action" id="fuzzerViewRunButton" type="button" disabled>View results</button>
+                      <span class="compact-field fuzzer-field-grow"><select id="fuzzerSavedRunSelect" aria-label="Saved run"><option value="">Choose a saved run</option></select></span>
                       <button class="secondary-action" id="fuzzerReuseRunButton" type="button" disabled>Reuse setup</button>
                     </div>
                     <p class="fuzzer-help" id="fuzzerSavedRunNotice" role="status" aria-live="polite"></p>
@@ -1627,10 +1548,10 @@
               </div>
               <div class="fuzzer-result-status" id="fuzzerResultStatusRow">
                 <p class="fuzzer-help fuzzer-filter-count" id="fuzzerResultFilterCount" role="status" aria-live="polite">No results to filter.</p>
-                <span class="fuzzer-help" id="fuzzerResultKeyboardHelp">↑/↓ select · Enter reopens selected details.</span>
                 <button class="secondary-action hidden" id="fuzzerClearResultFiltersButton" type="button">Clear filters</button>
               </div>
-              <div class="history-table-shell" style="flex:1;min-height:0;overflow:auto" aria-describedby="fuzzerResultKeyboardHelp" title="↑/↓ select · Enter reopens selected details.">
+              <span id="fuzzerResultKeyboardHelp">↑/↓ select · Enter reopens selected details.</span>
+              <div class="history-table-shell" style="flex:1;min-height:0;overflow:auto" aria-describedby="fuzzerResultKeyboardHelp">
                 <table class="mini-table fuzzer-results-table">
                   <thead id="fuzzerResultsHead">
                     <tr>
@@ -1638,8 +1559,10 @@
                       <th class="table-sortable" data-sort="payload" aria-sort="none">Payload <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
                       <th class="table-sortable" data-sort="status" aria-sort="none">Status <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
                       <th class="table-sortable" data-sort="duration" aria-sort="none">Duration <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
-                      <th class="table-sortable" data-sort="bytes" aria-sort="none">Response <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
-                      <th>Transaction</th>
+                      <th class="table-sortable" data-sort="bytes" aria-sort="none">Size <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
+                      <th class="table-sortable" data-sort="odd" aria-sort="none">Odd <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
+                      <th class="table-sortable" id="fuzzerValueHead" data-sort="value" aria-sort="none" hidden><span id="fuzzerValueName"></span> <span class="table-sort-indicator" aria-hidden="true">↕</span><button class="frame-detail-close" id="fuzzerValueRemove" type="button" title="Remove column" aria-label="Remove column">&times;</button><span class="table-col-resize" aria-hidden="true"></span></th>
+                      <th id="fuzzerNoteHead" hidden>Note</th>
                     </tr>
                   </thead>
                   <tbody id="fuzzerResultsBody"></tbody>
@@ -1670,8 +1593,9 @@
                         <button class="view-tab active fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="pretty">Pretty</button>
                         <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="raw">Raw</button>
                         <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="hex">Hex</button>
-                        <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="render" title="The page as a browser draws it, sandboxed: no scripts, forms, navigation or network">Render</button>
+                        <button class="view-tab fuzzer-detail-view-tab" data-fuzzer-detail-target="response" data-fuzzer-detail-view="render" title="Drawn without scripts or network">Render</button>
                       </div>
+                      <button class="frame-detail-close" id="fuzzerDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close result detail">&times;</button>
                     </header>
                     <div class="editor-shell" style="flex:1;min-height:0">
                       <div id="fuzzerDetailResCM" class="cm-container" data-editor-label="Fuzzer result response"></div>
@@ -1722,8 +1646,8 @@
                   <input id="sequenceNameInput" type="text" autocomplete="off" spellcheck="false" disabled />
                 </label>
                 <div class="toolbar-actions">
+                  <button class="secondary-action keeps-place" id="saveSequenceButton" type="button" disabled hidden>Save</button>
                   <button class="secondary-action" id="addSequenceStepButton" type="button" disabled>Add step</button>
-                  <button class="secondary-action" id="saveSequenceButton" type="button" disabled>Save</button>
                   <button class="primary-action" id="runSequenceButton" type="button" disabled>Run</button>
                 </div>
               </header>
@@ -1732,7 +1656,7 @@
 
             <section class="panel-card sequence-results-card">
               <header class="panel-toolbar">
-                <h2>Run results</h2>
+                <h2>Results</h2>
                 <span class="sequence-run-meta" id="sequenceRunMeta"></span>
               </header>
               <div class="history-table-shell">
@@ -1753,9 +1677,8 @@
                 <table class="mini-table sequence-past-runs">
                   <thead>
                     <tr>
-                      <th>Sequence</th>
-                      <th>Status</th>
                       <th>Time</th>
+                      <th>Status</th>
                     </tr>
                   </thead>
                   <tbody id="sequencePastRunsBody"></tbody>
@@ -1777,15 +1700,17 @@
               <div class="target-scope-body">
                 <label class="settings-field target-scope-field">
                   <span>In scope</span>
-                  <textarea id="targetScopeEditor" rows="4" placeholder="*.example.com&#10;api.example.com"></textarea>
-                  <small>Empty matches all hosts.</small>
+                  <textarea id="targetScopeEditor" rows="4" placeholder="All hosts"></textarea>
+                  <small>One host per line, such as *.example.com</small>
+                  <small data-port-note hidden>Every port of the host is covered.</small>
                 </label>
                 <label class="settings-field target-scope-field">
                   <span>Out of scope</span>
                   <textarea id="targetScopeExcludeEditor" rows="4" placeholder="log-*.example.com&#10;static.example.com"></textarea>
                   <small>Wins over In scope.</small>
+                  <small data-port-note hidden>Every port of the host is covered.</small>
                 </label>
-                <label class="capture-settings-row target-scope-field"><span class="capture-settings-label">Block out-of-scope requests</span><input class="switch-input" id="targetScopeBlock" type="checkbox" role="switch" /></label>
+                <label class="capture-settings-row target-scope-field"><span class="capture-settings-label">Block out-of-scope requests <small>Needs a host in or out of scope</small></span><input class="switch-input" id="targetScopeBlock" type="checkbox" role="switch" /></label>
               </div>
             </section>
             <section class="panel-card" id="targetPathsPanel" aria-labelledby="targetPathsTitle">
@@ -1798,7 +1723,7 @@
         <section class="map-shell hidden" id="mapShell">
           <header class="target-workspace-header">
             <div class="target-tabs" role="tablist" aria-label="Map views">
-              <button class="sub-tab target-tab active" id="targetServiceMapTab" type="button" data-target-view="service-map" role="tab" aria-selected="true" aria-controls="targetServiceMapPanel">Service Map</button>
+              <button class="sub-tab target-tab active" id="targetServiceMapTab" type="button" data-target-view="service-map" role="tab" aria-selected="true" aria-controls="targetServiceMapPanel">Service map</button>
               <button class="sub-tab target-tab" id="targetApisTab" type="button" data-target-view="apis" role="tab" aria-selected="false" aria-controls="targetServiceMapPanel">APIs</button>
             </div>
           </header>
@@ -1807,6 +1732,10 @@
               <div class="service-map-view-controls" id="serviceMapViewControls" role="group" aria-label="Service map view">
                 <button class="service-map-mode" id="serviceMapAllOrigins" type="button" aria-pressed="true" title="Captured origins and how they relate">Origins</button>
                 <button class="service-map-mode" id="serviceMapFlow" type="button" aria-pressed="false" title="Show the selected origin's requests in time order, one band per page load">Flow</button>
+              </div>
+              <div class="service-map-view-controls hidden" id="serviceMapCallControls" role="group" aria-label="Endpoints">
+                <button class="service-map-mode" id="serviceMapCalled" type="button" aria-pressed="true">Called</button>
+                <button class="service-map-mode" id="serviceMapNotCalled" type="button" aria-pressed="false" title="Endpoints that a captured script or form names and no request went to">Not called</button>
               </div>
               <div class="service-map-zoom-controls" id="serviceMapZoomControls" role="group" aria-label="Map zoom">
                 <button class="secondary-action" id="serviceMapZoomOut" type="button" aria-label="Zoom out">−</button>
@@ -1817,15 +1746,21 @@
               <button class="scope-pill" id="serviceMapScopeOnly" type="button" aria-pressed="false" title="Show only in-scope origins">In scope</button>
               <button class="secondary-action service-map-filter" id="serviceMapFilterButton" type="button" aria-haspopup="dialog" aria-describedby="serviceMapFilterSummary">Filter</button>
               <span class="service-map-filter-summary" id="serviceMapFilterSummary"></span>
-              <details class="service-map-product-filters"><summary>Products / versions</summary><div id="serviceMapProductFilters" class="service-map-product-filter-panel"></div></details>
-              <button class="secondary-action service-map-reload" id="serviceMapRefresh" type="button" title="Reload retained HTTP metadata. This view updates automatically while open.">Reload</button>
+              <details class="service-map-product-filters"><summary>Products</summary><div id="serviceMapProductFilters" class="service-map-product-filter-panel"></div></details>
+              <button class="secondary-action service-map-reload hidden" id="serviceMapRefresh" type="button">Reload</button>
+              <details class="more-menu" id="serviceMapMore">
+                <summary class="secondary-action" id="serviceMapMoreButton" aria-label="More">⋯</summary>
+                <div class="context-menu more-menu-list" role="menu">
+                  <button class="context-menu-item" id="serviceMapMoreReload" type="button" role="menuitem">Reload</button>
+                </div>
+              </details>
             </div>
             <div class="service-map-alert hidden" id="serviceMapAlert" role="status" aria-live="polite"></div>
             <div class="service-map-content" id="serviceMapContent">
               <section class="service-map-graph" aria-label="Captured service origins">
                 <div class="service-map-body-overlay hidden" id="serviceMapBodyOverlay" aria-label="Shown retained inspections" aria-live="polite"></div>
                 <div class="service-map-viewport" id="serviceMapViewport" tabindex="0" aria-label="Service map. Plus or minus to zoom, zero to reset, F to fit."><div class="service-map-canvas" id="serviceMapCanvas"></div></div>
-                <div class="service-map-legend"><span class="service-map-legend-lines"><span class="service-map-legend-item" data-line="redirect"><span class="service-map-line" aria-hidden="true"></span>Redirect</span><span class="service-map-legend-item" data-line="header-declaration"><span class="service-map-line dashed" aria-hidden="true"></span>Origin / Referer</span><span class="service-map-legend-item" data-line="body-reference"><span class="service-map-line dotted" aria-hidden="true"></span>Body URL</span><span class="service-map-legend-item" data-line="link-declaration"><span class="service-map-line link-declaration" aria-hidden="true"></span>Link</span><span class="service-map-legend-item" data-line="preconnect-hint"><span class="service-map-line preconnect-hint" aria-hidden="true"></span>Preconnect</span><span class="service-map-legend-item" data-line="peer-observation"><span class="service-map-line peer-observation" aria-hidden="true"></span>Same IP</span><span class="service-map-legend-item" data-line="client-request"><span class="service-map-line client-request" aria-hidden="true"></span>Direct</span></span><span class="service-map-legend-flow"><span class="service-map-legend-item"><span class="service-map-line flow-api" aria-hidden="true"></span>API</span><span class="service-map-legend-item"><span class="service-map-line flow-page" aria-hidden="true"></span>Page</span><span class="service-map-legend-item"><span class="service-map-line flow-static" aria-hidden="true"></span>Static</span><span class="service-map-legend-item"><span class="service-map-line flow-redirect" aria-hidden="true"></span>Redirect</span></span><span id="serviceMapLinkKinds" class="service-map-kinds" role="group" aria-label="Origin and Referer links by request kind"></span><span id="serviceMapSiteControls" class="service-map-kinds" role="group" aria-label="Site grouping and origins hidden from the map"></span><details class="service-map-bounds-details hidden" id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Details</summary><p class="service-map-status" id="serviceMapStatus"></p><p id="serviceMapGraphBounds"></p><p id="serviceMapGraphDiagnostics"></p></details><span class="service-map-view-actions"><button class="service-map-mode" id="serviceMapDirectRelations" type="button" aria-pressed="false" title="Pin the selected origin and show only its direct retained relations">Direct relations</button><button class="secondary-action hidden" id="serviceMapFocusSelection" type="button">Focus selection</button><button class="secondary-action hidden" id="serviceMapFlowMermaid" type="button" title="Copy this flow as a Mermaid sequence diagram">Copy Mermaid</button></span></div>
+                <div class="service-map-legend"><span class="service-map-legend-lines"><span class="service-map-legend-item" data-line="redirect"><span class="service-map-line" aria-hidden="true"></span>Redirect</span><span class="service-map-legend-item" data-line="header-declaration"><span class="service-map-line dashed" aria-hidden="true"></span>Origin / Referer</span><span class="service-map-legend-item" data-line="body-reference"><span class="service-map-line dotted" aria-hidden="true"></span>Body URL</span><span class="service-map-legend-item" data-line="link-declaration"><span class="service-map-line link-declaration" aria-hidden="true"></span>Link</span><span class="service-map-legend-item" data-line="preconnect-hint"><span class="service-map-line preconnect-hint" aria-hidden="true"></span>Preconnect</span><span class="service-map-legend-item" data-line="peer-observation"><span class="service-map-line peer-observation" aria-hidden="true"></span>Same IP</span><span class="service-map-legend-item" data-line="client-request"><span class="service-map-line client-request" aria-hidden="true"></span>Direct</span></span><span class="service-map-legend-flow"><span class="service-map-legend-item"><span class="service-map-line flow-api" aria-hidden="true"></span>API</span><span class="service-map-legend-item"><span class="service-map-line flow-page" aria-hidden="true"></span>Page</span><span class="service-map-legend-item"><span class="service-map-line flow-static" aria-hidden="true"></span>Static</span><span class="service-map-legend-item"><span class="service-map-line flow-redirect" aria-hidden="true"></span>Redirect</span></span><span id="serviceMapLinkKinds" class="service-map-kinds" role="group" aria-label="Origin and Referer links by request kind"></span><span id="serviceMapSiteControls" class="service-map-kinds" role="group" aria-label="Site grouping and origins hidden from the map"></span><details class="service-map-bounds-details hidden" id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits</summary><p class="service-map-status" id="serviceMapStatus"></p><p id="serviceMapGraphBounds"></p><p id="serviceMapGraphDiagnostics"></p></details><span class="service-map-view-actions"><button class="service-map-mode" id="serviceMapDirectRelations" type="button" aria-pressed="false" title="Pin the selected origin and show only its direct retained relations">Direct relations</button><button class="secondary-action hidden" id="serviceMapFocusSelection" type="button">Focus selection</button><button class="secondary-action hidden" id="serviceMapFlowMermaid" type="button" title="Copy this flow as a Mermaid sequence diagram">Copy Mermaid</button></span></div>
               </section>
               <div class="pane-resizer service-map-resizer" id="serviceMapResizer" role="separator" aria-orientation="vertical" aria-label="Resize the map and the inspector" tabindex="0" title="Drag to resize; double-click to reset"></div>
               <aside class="service-map-detail" id="serviceMapDetail" aria-label="Selected origin details"></aside>
@@ -1837,13 +1772,13 @@
         <section class="scan-shell hidden" id="scanShell" aria-label="Scan">
           <nav class="sub-tabs" aria-label="Scan tools">
             <button class="sub-tab" data-scan-tool="recon" type="button">Recon</button>
-            <button class="sub-tab" data-scan-tool="templates" type="button">Active Scan</button>
+            <button class="sub-tab" data-scan-tool="templates" type="button">Active scan</button>
+            <button class="sub-tab" data-scan-tool="access" type="button">Access</button>
           </nav>
         <section class="recon-shell hidden" id="reconShell" aria-labelledby="reconTitle">
           <section class="panel-card recon-setup">
             <header class="panel-toolbar">
               <h2 id="reconTitle">Discover endpoints</h2>
-              <button class="secondary-action" id="reconRefresh" type="button">Refresh</button>
             </header>
             <form id="reconForm" class="recon-form">
               <label class="recon-field recon-target-field" for="reconTarget">Target URL
@@ -1854,7 +1789,7 @@
                 <legend>Sources</legend>
                 <div class="recon-source-group" role="group" aria-label="Crawl">
                   <span class="recon-source-label">Crawl</span>
-                  <label class="recon-check" title="GET requests only, without a browser or forms"><input id="reconCrawler" type="checkbox" checked /> HTML / JavaScript</label>
+                  <label class="recon-check" title="GET requests only, without a browser, a sign-in or forms. A GET can still change something on the site."><input id="reconCrawler" type="checkbox" checked /> HTML / JavaScript</label>
                 </div>
                 <div class="recon-source-group" role="group" aria-label="Historical URLs">
                   <span class="recon-source-label">History</span>
@@ -1883,14 +1818,11 @@
               <button class="primary-action recon-start" id="reconStart" type="submit" disabled>Start discovery</button>
               <p class="recon-notice hidden" id="reconActionStatus" role="status" aria-live="polite"></p>
             </form>
-          </section>
-          <section class="panel-card recon-jobs-panel" aria-labelledby="reconJobsTitle">
-            <header class="panel-toolbar"><h2 id="reconJobsTitle">Jobs</h2><span id="reconJobsMeta" class="recon-help"></span></header>
-            <div id="reconJobs" class="recon-jobs"><p class="recon-empty">No jobs yet.</p></div>
+            <div class="recon-jobs" id="reconJobs" role="group" aria-label="Jobs"></div>
           </section>
           <section class="panel-card recon-inventory" aria-labelledby="reconInventoryTitle">
             <header class="panel-toolbar recon-inventory-toolbar">
-              <div><h2 id="reconInventoryTitle">Endpoint inventory</h2><p id="reconInventoryMeta" class="recon-help" role="status" aria-live="polite"></p></div>
+              <div><h2 id="reconInventoryTitle">Endpoints</h2><p id="reconInventoryMeta" class="recon-help" role="status" aria-live="polite"></p></div>
               <div class="recon-search-controls">
                 <label class="recon-sr-only" for="reconSearch">Search endpoints and evidence</label>
                 <input id="reconSearch" type="search" placeholder="Search URL, method, source or evidence" autocomplete="off" />
@@ -1899,7 +1831,10 @@
                 <button class="secondary-action" id="reconCopyJson" type="button" title="Copy the listed endpoints" disabled>Copy JSON</button>
               </div>
             </header>
-            <p id="reconLoadStatus" class="recon-notice hidden" role="status" aria-live="polite"></p>
+            <div class="recon-load-status">
+              <p id="reconLoadStatus" class="recon-notice hidden" role="status" aria-live="polite"></p>
+              <button class="secondary-action hidden" id="reconRefresh" type="button">Try again</button>
+            </div>
             <div class="recon-results">
               <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints">
                 <table class="mini-table recon-table">
@@ -1908,7 +1843,7 @@
                 </table>
               </div>
               <div class="pane-resizer list-detail-resizer" role="separator" aria-orientation="vertical" aria-label="Resize the list and its details" tabindex="0" title="Drag to resize; double-click to reset"></div>
-              <aside class="recon-detail" id="reconDetail" aria-labelledby="reconDetailTitle"><h3 id="reconDetailTitle">Endpoint details</h3><p class="recon-help">Select an endpoint.</p></aside>
+              <aside class="recon-detail" id="reconDetail" aria-labelledby="reconDetailTitle" hidden></aside>
             </div>
             <footer class="recon-pagination hidden" id="reconPagination">
               <span id="reconPageMeta"></span>
@@ -1917,9 +1852,46 @@
           </section>
         </section>
 
-        <section class="templates-shell hidden" id="templatesShell" aria-label="Active Scan">
+        <section class="access-shell hidden" id="accessShell" aria-label="Access">
+          <header class="panel-toolbar">
+            <div class="templates-views hidden" id="accessViews" role="tablist" aria-label="Endpoints">
+              <button class="sub-tab" type="button" role="tab" data-access-view="standing">Stands out</button>
+              <button class="sub-tab" type="button" role="tab" data-access-view="all">All</button>
+            </div>
+            <span class="recon-help" id="accessMeta" role="status"></span>
+            <div class="toolbar-actions">
+              <label class="select-box hidden" id="accessChecksBox"><select id="accessChecks" aria-label="Check"></select></label>
+              <button class="secondary-action hidden" id="accessStop" type="button">Stop</button>
+            </div>
+          </header>
+          <div class="stack-panel">
+            <div class="access-list">
+              <div class="recon-table-scroll" tabindex="0" aria-label="Endpoints">
+                <table class="mini-table recon-table access-table"><thead id="accessHead"></thead><tbody id="accessRows"></tbody></table>
+                <p class="recon-empty" id="accessEmpty"></p>
+              </div>
+              <p class="recon-help access-left-out" id="accessLeftOut" hidden></p>
+            </div>
+            <div class="stack-resizer" id="accessStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize endpoints and responses"></div>
+            <section class="access-detail" id="accessDetail" aria-label="Responses" hidden>
+              <div class="access-panes" id="accessPanes">
+                <section class="message-pane">
+                  <header class="pane-header"><strong id="accessOwnerTitle"></strong></header>
+                  <div class="editor-shell"><div class="cm-container" data-access-response="owner" data-editor-label="Response the owner got"></div></div>
+                </section>
+                <section class="message-pane">
+                  <header class="pane-header"><strong id="accessOtherTitle"></strong><span class="recon-help" id="accessDetailCount" role="status"></span></header>
+                  <div class="editor-shell"><div class="cm-container" data-access-response="other" data-editor-label="Response the account got"></div></div>
+                </section>
+              </div>
+              <button class="frame-detail-close" type="button" data-detail-close title="Close (Esc)" aria-label="Close responses">&times;</button>
+            </section>
+          </div>
+        </section>
+
+        <section class="templates-shell hidden" id="templatesShell" aria-label="Active scan">
           <div class="templates-side">
-          <section class="panel-card templates-scan" aria-labelledby="templatesScanTitle">
+          <section class="panel-card templates-scan" id="templatesScan" aria-labelledby="templatesScanTitle">
             <header class="panel-toolbar">
               <h2 id="templatesScanTitle">Manual scan</h2>
             </header>
@@ -1943,8 +1915,7 @@
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="bruteforce" /><span>bruteforce</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="token-spray" /><span>token-spray</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="credential-stuffing" /><span>credential-stuffing</span></label>
-                  <label class="templates-chip-toggle"><input type="checkbox" data-risk="fuzz" /><span>fuzz</span></label>
-                  <label class="templates-chip-toggle"><input type="checkbox" data-risk="fuzzing" /><span>fuzzing</span></label>
+                  <label class="templates-chip-toggle"><input type="checkbox" data-risk="fuzz fuzzing" /><span>fuzzing</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="dast" /><span>dast</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="osint" /><span>osint</span></label>
                   <label class="templates-chip-toggle"><input type="checkbox" data-risk="method:put" /><span>method:put</span></label>
@@ -1957,14 +1928,34 @@
                   <label class="recon-field" for="templatesScanConcurrency">Parallel<input id="templatesScanConcurrency" type="number" min="1" max="8" value="4" title="Templates sent at once" /></label>
                   <label class="recon-field" for="templatesScanMaxRequests">Max requests<input id="templatesScanMaxRequests" type="number" min="1" max="50000" value="10000" /></label>
                 </div>
-                <label class="recon-check"><input id="templatesScanMatchReplace" type="checkbox" /> Apply Match &amp; Replace</label>
-                <label class="recon-check"><input id="templatesScanKeepAll" type="checkbox" checked /> Save all requests to HTTP history</label>
+                <label class="recon-check"><input id="templatesScanMatchReplace" type="checkbox" /> Apply Replace rules</label>
+                <label class="recon-check"><input id="templatesScanKeepAll" type="checkbox" checked /> Save all requests to HTTP</label>
               </details>
               <p class="recon-help" id="templatesScanPlan" aria-live="polite"></p>
               <div class="templates-actions templates-run-actions"><button class="primary-action" id="templatesScanStart" type="button" disabled>Start scan</button></div>
               <p class="recon-notice hidden" id="templatesScanNotice" role="status" aria-live="polite"></p>
             </div>
             <div class="recon-jobs" id="templatesScanJobs"></div>
+          </section>
+          <section class="panel-card templates-auto" id="templatesAuto" aria-labelledby="templatesAutoTitle">
+            <header class="panel-toolbar">
+              <h2 id="templatesAutoTitle" title="Sends the Scan templates turned on in the list once to each new host in Scope or listed here">Auto scan</h2>
+              <div class="toolbar-actions"><button class="switch" id="templatesAutoToggle" type="button" role="switch" aria-checked="false" aria-label="Auto scan" disabled></button></div>
+            </header>
+            <div class="recon-form">
+              <p class="recon-help" id="templatesAutoSummary">Loading…</p>
+              <details class="recon-limits templates-options" id="templatesAutoOptions">
+                <summary>Options</summary>
+                <div class="templates-auto-fields">
+                  <label class="recon-field" for="templatesAutoHosts">Extra hosts
+                    <textarea id="templatesAutoHosts" rows="1" placeholder="*.example.com" autocomplete="off" spellcheck="false"></textarea>
+                    <small class="recon-help" data-port-note hidden>Every port of the host is covered.</small>
+                  </label>
+                  <label class="recon-field" for="templatesAutoRate">Requests/s<input id="templatesAutoRate" type="number" min="1" max="50" value="10" /></label>
+                </div>
+              </details>
+              <p class="recon-notice hidden" id="templatesAutoNotice" role="status" aria-live="polite"></p>
+            </div>
           </section>
           <section class="panel-card templates-library" aria-labelledby="templatesTitle">
             <header class="panel-toolbar">
@@ -1999,25 +1990,6 @@
               <p class="recon-notice hidden" id="templatesNotice" role="status"></p>
             </div>
           </section>
-          <section class="panel-card templates-auto" aria-labelledby="templatesAutoTitle">
-            <header class="panel-toolbar">
-              <h2 id="templatesAutoTitle" title="Sends the Scan templates turned on in the list once to each new host in Scope or listed here">Auto scan</h2>
-              <div class="toolbar-actions"><button class="switch" id="templatesAutoToggle" type="button" role="switch" aria-checked="false" aria-label="Auto scan" disabled></button></div>
-            </header>
-            <div class="recon-form">
-              <p class="recon-help" id="templatesAutoSummary">Loading…</p>
-              <details class="recon-limits templates-options" id="templatesAutoOptions">
-                <summary>Options</summary>
-                <div class="templates-auto-fields">
-                  <label class="recon-field" for="templatesAutoHosts">Extra hosts
-                    <textarea id="templatesAutoHosts" rows="1" placeholder="*.example.com" autocomplete="off" spellcheck="false"></textarea>
-                  </label>
-                  <label class="recon-field" for="templatesAutoRate">Requests/s<input id="templatesAutoRate" type="number" min="1" max="50" value="10" /></label>
-                </div>
-              </details>
-              <p class="recon-notice hidden" id="templatesAutoNotice" role="status" aria-live="polite"></p>
-            </div>
-          </section>
           </div>
           <section class="panel-card recon-inventory templates-list">
             <header class="panel-toolbar recon-inventory-toolbar">
@@ -2026,7 +1998,7 @@
                 <button class="sub-tab" type="button" role="tab" data-templates-view="results">Results</button>
               </div>
               <div class="recon-search-controls" id="templatesListControls">
-                <input id="templatesSearch" type="search" placeholder="Search id, name, tag, CVE or reference" aria-label="Search templates" />
+                <input id="templatesSearch" type="search" placeholder="Search" title="ID, name, tag, CVE or reference" aria-label="Search templates" />
                 <select id="templatesSeverity" aria-label="Severity">
                   <option value="">All severities</option>
                   <option value="critical">Critical</option>
@@ -2062,12 +2034,12 @@
                   <tbody id="templatesRows"></tbody>
                 </table>
                 <table class="mini-table recon-table templates-results-table hidden" id="templatesResultsTable">
-                  <thead id="templatesResultsHead"><tr><th class="table-sortable" data-result-sort="status" aria-sort="none">Status <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="method" aria-sort="none">Method <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="path" aria-sort="none">Request <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="template" aria-sort="none">Template <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="ms" aria-sort="none">Time <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="matched" aria-sort="none" title="Matched">✓ <span class="table-sort-indicator" aria-hidden="true">↕</span></th></tr></thead>
+                  <thead id="templatesResultsHead"><tr><th class="table-sortable" data-result-sort="matched" aria-sort="none" title="Matched">✓ <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="status" aria-sort="none">Status <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="method" aria-sort="none">Method <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="path" aria-sort="none">Request <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="template" aria-sort="none">Template <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th><th class="table-sortable" data-result-sort="ms" aria-sort="none">Time <span class="table-sort-indicator" aria-hidden="true">↕</span></th></tr></thead>
                   <tbody id="templatesResultsRows"></tbody>
                 </table>
               </div>
               <div class="pane-resizer list-detail-resizer" role="separator" aria-orientation="vertical" aria-label="Resize the list and its details" tabindex="0" title="Drag to resize; double-click to reset"></div>
-              <aside class="recon-detail" id="templatesDetail" aria-label="Template details"></aside>
+              <aside class="recon-detail" id="templatesDetail" aria-label="Template details" hidden></aside>
             </div>
             <footer class="recon-pagination" id="templatesPagination">
               <span id="templatesPageMeta"></span>
@@ -2079,33 +2051,16 @@
 
         <section class="logger-shell hidden" id="loggerShell">
           <section class="panel-card">
-            <header class="panel-toolbar">
-              <h2>Event log</h2>
-              <div class="toolbar-actions">
-                <button class="secondary-action" id="clearEventLogButton" type="button">Clear</button>
+            <section class="filter-bar">
+              <label class="search-box" aria-label="Search the log">
+                <input id="eventLogSearch" type="search" placeholder="Search" spellcheck="false" autocomplete="off" />
+              </label>
+              <div class="filter-actions">
+                <button class="scope-pill" id="eventLogProblems" type="button" aria-pressed="false" title="Show only warnings and errors">Problems</button>
+                <button class="secondary-action" id="clearEventLogButton" type="button" title="Remove every event of this session">Clear</button>
               </div>
-            </header>
-            <div class="history-table-shell">
-              <table class="mini-table event-log-table">
-                <colgroup>
-                  <col style="width: max(140px, calc(var(--font-xs) * 8.8 + 24px))" />
-                  <col style="width: 60px" />
-                  <col style="width: max(112px, calc(var(--font-xs) * 7.4 + 24px))" />
-                  <col style="width: max(160px, calc(var(--font-xs) * 12.5 + 24px))" />
-                  <col />
-                </colgroup>
-                <thead>
-                  <tr>
-                    <th>Time</th>
-                    <th>Level</th>
-                    <th>Source</th>
-                    <th>Title</th>
-                    <th>Message</th>
-                  </tr>
-                </thead>
-                <tbody id="eventLogTableBody"></tbody>
-              </table>
-            </div>
+            </section>
+            <div class="event-log" id="eventLogList" role="tree" aria-label="Event log" tabindex="0"></div>
           </section>
         </section>
 
@@ -2115,26 +2070,26 @@
         <header class="agent-head">
           <span class="agent-title">Agent</span>
           <button class="agent-quiet" id="agentMode" type="button" aria-haspopup="menu" title="What the agent may do">Ask before sending</button>
-          <button class="utility-button icon-button hidden" id="agentMore" type="button" aria-haspopup="menu" aria-label="More" title="More">
+          <button class="utility-button icon-button" id="agentMore" type="button" aria-haspopup="menu" aria-label="More" title="More">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false">
               <circle cx="6" cy="12" r="0.75" /><circle cx="12" cy="12" r="0.75" /><circle cx="18" cy="12" r="0.75" />
             </svg>
           </button>
         </header>
         <div class="agent-log" id="agentLog" role="log" aria-label="Conversation" tabindex="0">
-          <p class="agent-empty" id="agentEmpty">It reads this session's traffic, without the values of cookies and sign-in headers, and uses Sniper for you. It asks before it changes or sends something.</p>
-          <div class="agent-working hidden" id="agentWorking">Working…</div>
+          <div class="agent-start" id="agentStart" role="group" aria-label="What you can ask"></div>
+          <div class="agent-working hidden" id="agentWorking">Working… <span id="agentWorkingTime" aria-hidden="true"></span></div>
+          <div class="agent-unread hidden" id="agentUnread"></div>
           <div class="agent-next hidden" id="agentNext"></div>
         </div>
+        <button class="agent-end hidden" id="agentEnd" type="button"></button>
         <form class="agent-foot" id="agentForm">
-          <span class="agent-chip hidden" id="agentHeld">
-            <span id="agentHeldLabel"></span>
-            <button id="agentHeldRemove" type="button" aria-label="Take this message back" title="Take this message back">×</button>
-          </span>
           <span class="agent-chip hidden" id="agentAbout">
             <span id="agentAboutLabel"></span>
             <button id="agentAboutRemove" type="button" aria-label="Leave this request out" title="Leave this request out">×</button>
           </span>
+          <div class="agent-images hidden" id="agentImages" role="group" aria-label="Images to send"></div>
+          <input class="hidden" id="agentImageFile" type="file" accept="image/png,image/jpeg,image/gif,image/webp" multiple>
           <textarea id="agentText" rows="1" placeholder="Ask about this session" aria-label="Message to the agent"></textarea>
           <div class="agent-controls">
             <button class="agent-quiet" id="agentModel" type="button" aria-haspopup="dialog" title="Agent and model"></button>
@@ -2144,29 +2099,23 @@
         </form>
         <div class="agent-resizer" id="agentResizer" role="separator" aria-orientation="vertical" aria-label="Resize the agent panel" tabindex="0"></div>
       </aside>
-
-      <footer class="status-bar">
-        <div class="status-left">
-          <button class="status-link" id="openEventLogButton" type="button">Event log</button>
-          <span id="eventLogStatus">0 entries</span>
-        </div>
-      </footer>
     </div>
 
     <div class="modal-backdrop hidden" id="filterModal">
       <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="filterModalTitle">
         <header class="modal-header">
-          <h2 id="filterModalTitle">Filter settings</h2>
-          <button class="modal-close" id="closeFilterModalButton" type="button">Close</button>
+          <h2 id="filterModalTitle">Filter</h2>
+          <button class="modal-close" id="closeFilterModalButton" type="button" aria-label="Close">&times;</button>
         </header>
 
-        <div class="modal-body modal-grid">
+        <div class="modal-body">
           <section class="filter-group">
-            <h3>Request type</h3>
-            <label class="settings-toggle"><input id="filterInScopeOnly" type="checkbox" /><span>Show only in-scope items</span></label>
-            <label class="settings-toggle"><input id="filterHideWithoutResponses" type="checkbox" /><span>Hide items without responses</span></label>
-            <label class="settings-toggle"><input id="filterOnlyParameterized" type="checkbox" /><span>Show only requests with a query string</span></label>
-            <label class="settings-toggle"><input id="filterOnlyNotes" type="checkbox" /><span>Show only items with notes</span></label>
+            <h3>Show</h3>
+            <label class="settings-toggle"><input id="filterInScopeOnly" type="checkbox" /><span>In scope only</span></label>
+            <label class="settings-toggle"><input id="filterHideWithoutResponses" type="checkbox" /><span>With a response only</span></label>
+            <label class="settings-toggle"><input id="filterOnlyParameterized" type="checkbox" /><span>With a query string only</span></label>
+            <label class="settings-toggle"><input id="filterOnlyNotes" type="checkbox" /><span>With notes only</span></label>
+            <label class="settings-toggle"><input id="filterOnlyNew" type="checkbox" /><span id="filterOnlyNewLabel">New from now</span></label>
           </section>
 
           <section class="filter-group">
@@ -2174,7 +2123,7 @@
             <div class="settings-field"><input id="filterSearchTerm" type="text" aria-label="Search term" placeholder="Regex or plain text" /></div>
             <label class="settings-toggle"><input id="filterRegex" type="checkbox" /><span>Regex</span></label>
             <label class="settings-toggle"><input id="filterCaseSensitive" type="checkbox" /><span>Case sensitive</span></label>
-            <label class="settings-toggle"><input id="filterNegativeSearch" type="checkbox" /><span>Negative search</span></label>
+            <label class="settings-toggle"><input id="filterNegativeSearch" type="checkbox" /><span>Hide matches</span></label>
           </section>
 
           <section class="filter-group">
@@ -2197,8 +2146,8 @@
             <label class="settings-toggle"><input id="filterStatusOther" type="checkbox" checked /><span>Other / none</span></label>
           </section>
 
-          <section class="filter-group filter-group-wide">
-            <h3>Extensions and port</h3>
+          <section class="filter-group">
+            <h3>More</h3>
             <label class="settings-field">
               <span>Hide file extensions</span>
               <input id="filterHiddenExtensions" type="text" placeholder="png,ico,css,woff,woff2,ttf,svg" />
@@ -2207,6 +2156,7 @@
               <span>Port</span>
               <input id="filterPort" type="text" placeholder="443" />
             </label>
+            <label class="settings-toggle"><input id="filterHideBrowserRequests" type="checkbox" checked /><span>Hide browser requests</span></label>
           </section>
         </div>
 
@@ -2221,7 +2171,7 @@
       <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="displaySettingsTitle">
         <header class="modal-header">
           <h2 id="displaySettingsTitle">Settings</h2>
-          <button class="modal-close" id="closeDisplaySettingsButton" type="button">Close</button>
+          <button class="modal-close" id="closeDisplaySettingsButton" type="button" aria-label="Close">&times;</button>
         </header>
 
         <div class="modal-body">
@@ -2233,28 +2183,30 @@
 
           <div class="settings-panels">
           <div class="display-settings-grid" id="settingsRuntimePanel" data-settings-panel="runtime" role="tabpanel" aria-labelledby="settingsRuntimeTab">
-            <section class="filter-group">
-              <h3>Runtime</h3>
+            <section class="filter-group" aria-label="Runtime">
               <dl class="modal-list modal-list-compact">
+                <dt>Version</dt>
+                <dd id="appVersionLabel">Loading…</dd>
                 <dt>Proxy listener</dt>
                 <dd id="proxyAddr">Loading…</dd>
+                <dt>Next launch</dt>
+                <dd id="proxySettingsNextProxyAddr"></dd>
                 <dt>UI listener</dt>
                 <dd id="uiAddr">Loading…</dd>
-                <dt>Status</dt>
-                <dd><span class="status-pill settings-status online" id="liveStatus">Proxy live</span></dd>
-                <dt>Bootstrap host</dt>
-                <dd id="settingsSpecialHostHttp">http://sniper</dd>
+                <dt>Body preview cap</dt>
+                <dd id="proxySettingsCaptureCap">Loading…</dd>
+                <dt>Data directory</dt>
+                <dd id="dataDir">Loading…</dd>
+                <dt>Startup settings</dt>
+                <dd id="proxySettingsStartupPath">Loading…</dd>
               </dl>
             </section>
 <section class="filter-group">
               <h3>Command line</h3>
-              <p class="modal-copy" id="cliPathDescription">
-                Add bundled sniper-cli to your shell PATH.
-              </p>
+              <p class="modal-copy">Use sniper-cli in a terminal.</p>
               <p class="modal-copy cli-path-directory hidden" id="cliPathDirectory"></p>
               <div class="filter-group-actions">
-                <button class="secondary-action" id="installCliPathButton" type="button" disabled>Add sniper-cli to PATH</button>
-                <button class="secondary-action" id="refreshCliPathButton" type="button">Refresh status</button>
+                <button class="secondary-action" id="installCliPathButton" type="button" disabled>Add to PATH</button>
               </div>
               <p class="modal-copy settings-inline-status" id="installCliPathStatus" role="status" aria-live="polite" aria-atomic="true">Checking PATH…</p>
             </section>
@@ -2267,6 +2219,7 @@
                     <div class="context-menu more-menu-list" role="menu">
                       <button class="context-menu-item" id="vulndataUpdateNow" type="button" role="menuitem">Update now</button>
                       <button class="context-menu-item" id="vulndataImportMenu" type="button" role="menuitem">Import…</button>
+                      <button class="context-menu-item" id="vulndataLicenses" type="button" role="menuitem">Licenses…</button>
                     </div>
                   </details>
                 </div>
@@ -2276,7 +2229,7 @@
                 <button class="switch" id="vulndataAutoUpdate" type="button" role="switch" aria-checked="true" aria-labelledby="vulndataUpdateLabel"></button>
               </div>
               <ul class="vulndata-sources" id="vulndataSources"></ul>
-              <p class="modal-copy hidden" id="vulndataRescanNote">Run Rescan in Findings to check earlier traffic.</p>
+              <button class="secondary-action hidden" id="vulndataRescan" type="button">Rescan</button>
               <p class="modal-copy settings-inline-status" id="vulndataMessage" role="status" aria-live="polite"></p>
               <input class="hidden" id="vulndataImportFile" type="file" multiple accept=".json,.csv,.gz,application/json,text/csv,application/gzip" />
             </section>
@@ -2284,11 +2237,10 @@
               <div class="filter-group-header">
                 <h3>Certificate authority</h3>
                 <div class="filter-group-actions">
+                  <button class="secondary-action" id="openCertFolderButton" type="button">Open folder</button>
                 </div>
               </div>
-              <p class="modal-copy" id="certificateNote">
-                Trust this CA to read HTTPS traffic.
-              </p>
+              <p class="modal-copy">Trust this CA to read HTTPS traffic. A device that uses the proxy gets it from the certificate page.</p>
 
               <dl class="modal-list">
                 <dt>Common name</dt>
@@ -2299,10 +2251,8 @@
                 <dd id="certificatePemPath">Loading…</dd>
                 <dt>DER file</dt>
                 <dd id="certificateDerPath">Loading…</dd>
-                <dt>Data directory</dt>
-                <dd id="dataDir">Loading…</dd>
-                <dt>HTTPS bootstrap</dt>
-                <dd id="specialHostHttps">https://sniper</dd>
+                <dt>Certificate page</dt>
+                <dd id="certificatePage">Loading…</dd>
               </dl>
             </section>
           </div>
@@ -2311,7 +2261,7 @@
               <h3>Appearance</h3>
               <label class="settings-field">
                 <span>Theme</span>
-                <select id="displayThemeSelect">
+                <select id="displayThemeSelect" disabled>
                   <option value="charcoal">Charcoal</option>
                   <option value="black">Black</option>
                   <option value="graphite">Graphite</option>
@@ -2328,21 +2278,20 @@
               </label>
 
               <label class="settings-field">
-                <span>Text size (px)</span>
-                <input id="displaySizeInput" type="number" min="8" max="20" step="1" required aria-describedby="displaySizeHint" />
-                <small id="displaySizeHint">8–20 px (default 12)</small>
+                <span>Text size</span>
+                <span class="settings-inline-control"><input id="displaySizeInput" type="number" min="8" max="20" step="1" required disabled aria-describedby="displaySizeHint" /> px</span>
+                <small id="displaySizeHint">8–20</small>
               </label>
 
               <p class="modal-copy" id="displaySettingsLoadStatus" role="status" aria-live="polite">Loading settings…</p>
-              <button class="secondary-action" id="retryDisplaySettingsButton" type="button" disabled>Retry</button>
-
+              <button class="secondary-action" id="retryDisplaySettingsButton" type="button">Retry</button>
             </section>
 
             <section class="filter-group">
               <h3>Fonts</h3>
               <label class="settings-field">
                 <span>UI font</span>
-                <select id="displayUiFontSelect">
+                <select id="displayUiFontSelect" disabled>
                   <option value="plex">IBM Plex Sans</option>
                   <option value="system">System UI</option>
                   <option value="pretendard">Pretendard</option>
@@ -2354,7 +2303,7 @@
 
               <label class="settings-field">
                 <span>Code font</span>
-                <select id="displayMonoFontSelect">
+                <select id="displayMonoFontSelect" disabled>
                   <option value="jetbrains">JetBrains Mono</option>
                   <option value="sfmono">SF Mono</option>
                   <option value="plexmono">IBM Plex Mono</option>
@@ -2365,18 +2314,15 @@
               </label>
             </section>
             <section class="filter-group">
-              <h3>Render</h3>
-              <label class="settings-toggle">
-                <input id="displayRenderResourcesInput" type="checkbox" />
-                <span>Load images, styles and fonts</span>
+              <h3>Requests</h3>
+              <label class="settings-field settings-switch">
+                <span>Load images, styles and fonts in Render</span>
+                <input class="switch-input" id="displayRenderResourcesInput" type="checkbox" role="switch" disabled aria-describedby="displayRenderHint" />
+                <small id="displayRenderHint">Fetched through Sniper and not listed in HTTP. Scripts never run.</small>
               </label>
-              <p class="modal-copy">Fetched through Sniper and not listed in HTTP. Scripts never run.</p>
-            </section>
-            <section class="filter-group">
-              <h3>Findings in HTTP</h3>
               <label class="settings-field">
-                <span>Row color</span>
-                <select id="displayFindingsColorSelect">
+                <span>Color of rows with findings</span>
+                <select id="displayFindingsColorSelect" disabled>
                   <option value="severity">By severity</option>
                   <option value="red">Red</option>
                   <option value="orange">Orange</option>
@@ -2388,6 +2334,7 @@
                 </select>
               </label>
             </section>
+            <button class="secondary-action" id="resetDisplaySettingsButton" type="button" disabled>Restore defaults</button>
           </div>
           <div class="settings-panel-plain" id="settingsShortcutsPanel" data-settings-panel="shortcuts" role="tabpanel" aria-labelledby="settingsShortcutsTab" tabindex="0">
             <section class="filter-group filter-group-wide">
@@ -2397,10 +2344,6 @@
           </div>
         </div>
 
-        <div class="modal-actions">
-          <button class="secondary-action" id="resetDisplaySettingsButton" type="button">Reset</button>
-          <button class="primary-action" id="applyDisplaySettingsButton" type="button" aria-describedby="displaySettingsLoadStatus" disabled>Apply</button>
-        </div>
       </div>
     </div>
 
@@ -2412,17 +2355,32 @@
             <button class="sub-tab active" data-compare-tab="request" type="button">Request</button>
             <button class="sub-tab" data-compare-tab="response" type="button">Response</button>
           </div>
+          <button class="modal-close" id="closeCompareButton" type="button" aria-label="Close">&times;</button>
         </header>
         <div class="modal-body compare-body">
           <pre id="compareDiffView" class="simple-code-view compare-diff-view" tabindex="0"></pre>
         </div>
-        <footer class="modal-footer">
-          <button class="secondary-action" id="closeCompareButton" type="button">Close</button>
-        </footer>
       </div>
     </div>
 
     <div class="modal-backdrop hidden" id="serviceMapApiDocs"></div>
+
+    <div class="modal-backdrop hidden" id="accessModal">
+      <form class="modal-card access-form" id="accessForm" role="dialog" aria-modal="true" aria-labelledby="accessTitle">
+        <header class="modal-header">
+          <h2 id="accessTitle">Check access</h2>
+        </header>
+        <div class="modal-body">
+          <div class="access-choices" id="accessWhich" role="radiogroup" aria-label="Requests"></div>
+          <div class="access-choices" id="accessWhom" role="group" aria-label="Send as"></div>
+          <p class="recon-help" id="accessCounts" role="status"></p>
+        </div>
+        <footer class="modal-footer">
+          <button class="secondary-action" data-close type="button">Cancel</button>
+          <button class="primary-action" id="accessStart" type="submit" disabled>Check</button>
+        </footer>
+      </form>
+    </div>
 
     <div class="modal-backdrop hidden" id="curlImportModal">
       <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="curlImportTitle">
@@ -2440,6 +2398,16 @@
     </div>
 
     <div class="context-menu hidden" id="replayContextMenu">
+      <div class="context-menu-edits hidden">
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-edit-action="cut" data-shortcut="mod+x" type="button">Cut</button>
+          <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
+          <button class="context-menu-item" data-edit-action="paste" data-shortcut="mod+v" type="button">Paste</button>
+          <button class="context-menu-item" data-edit-action="oast" type="button">Insert OAST payload</button>
+          <button class="context-menu-item" data-edit-action="find" type="button">Find</button>
+        </div>
+        <div class="context-menu-divider"></div>
+      </div>
       <div class="context-menu-section">
         <span class="context-menu-label">Change method</span>
         <div class="context-menu-methods">
@@ -2469,7 +2437,10 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-replay-action="import-curl" type="button">Import cURL</button>
+        <button class="context-menu-item" data-replay-action="add-finding" type="button">Add finding…</button>
       </div>
+      <div class="context-menu-divider" id="replaySignInDivider"></div>
+      <div class="context-menu-section replay-sign-in-menu" id="replaySignInMenu"></div>
     </div>
 
     <div class="context-menu hidden" id="contextMenu">
@@ -2478,6 +2449,9 @@
         <button class="context-menu-item" data-action="send-to-fuzzer" data-shortcut="mod+i" type="button">Send to Fuzzer</button>
         <button class="context-menu-item" data-action="send-to-sequence" type="button">Send to Sequence</button>
         <button class="context-menu-item hidden" id="askAgentButton" data-action="ask-agent" type="button">Ask agent</button>
+        <button class="context-menu-item" data-action="save-sign-in" type="button">Save sign-in…</button>
+        <button class="context-menu-item" data-action="check-access" type="button">Check access…</button>
+        <button class="context-menu-item" data-action="add-finding" type="button">Add finding…</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2490,7 +2464,7 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-action="compare-set-base" type="button">Set as compare base</button>
-        <button class="context-menu-item" data-action="compare-with-base" type="button" id="compareWithBaseBtn" disabled>Compare with base</button>
+        <button class="context-menu-item hidden" data-action="compare-with-base" type="button" id="compareWithBaseBtn">Compare with base</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2507,7 +2481,7 @@
       </div>
       <div class="context-menu-divider hidden" id="contextMenuNotesDivider"></div>
       <div class="context-menu-section hidden" id="contextMenuNotesSection">
-        <span class="context-menu-label">Recorded notes</span>
+        <span class="context-menu-label">Notes</span>
         <div class="context-menu-notes" id="contextMenuNotes"></div>
       </div>
     </div>
@@ -2530,10 +2504,49 @@
       <button class="context-menu-item" id="wsFrameToReplayBtn" data-shortcut="mod+r" type="button">Send to Replay</button>
     </div>
 
+    <div class="context-menu hidden" id="fuzzerContextMenu">
+      <div class="context-menu-edits hidden">
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-edit-action="cut" data-shortcut="mod+x" type="button">Cut</button>
+          <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
+          <button class="context-menu-item" data-edit-action="paste" data-shortcut="mod+v" type="button">Paste</button>
+          <button class="context-menu-item" data-edit-action="oast" type="button">Insert OAST payload</button>
+          <button class="context-menu-item" data-edit-action="find" type="button">Find</button>
+        </div>
+      </div>
+    </div>
+
     <div class="context-menu hidden" id="paneContextMenu">
+      <div class="context-menu-edits hidden">
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-edit-action="copy" data-shortcut="mod+c" type="button">Copy</button>
+          <button class="context-menu-item" data-edit-action="find" type="button">Find</button>
+        </div>
+        <div class="context-menu-divider"></div>
+      </div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-pane-action="send-to-replay" data-shortcut="mod+r">Send to Replay</button>
         <button class="context-menu-item" data-pane-action="send-to-fuzzer" data-shortcut="mod+i">Send to Fuzzer</button>
+      </div>
+      <div class="hidden" id="paneCompareItems">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-pane-action="compare-set-base">Set as compare base</button>
+          <button class="context-menu-item" data-pane-action="compare-with-base">Compare with base</button>
+        </div>
+      </div>
+      <div class="hidden" id="paneReplaceItems">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item hidden" id="paneShowValue" data-pane-action="show-in-results">Show in results</button>
+          <button class="context-menu-item" data-pane-action="replace-in-response">Replace in this response…</button>
+        </div>
+      </div>
+      <div class="hidden" id="paneFindingItems">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-pane-action="hide-finding">Hide</button>
+        </div>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
@@ -2553,7 +2566,7 @@
 
     <details class="history-recovered-notes hidden" id="historyRecoveredNotes">
       <summary id="historyRecoveredNotesSummary">Recovered unsaved notes</summary>
-      <p role="status">The original record is no longer available. This unsaved text is only kept in this window, across tabs and sessions. Select and copy anything you need before discarding it or reloading. It will not be saved back to HTTP History.</p>
+      <p role="status">The original record is no longer available. This unsaved text is only kept in this window, across tabs and sessions. Select and copy anything you need before discarding it or reloading. It will not be saved back to its request.</p>
       <div id="historyRecoveredNotesList"></div>
     </details>
 
@@ -2570,9 +2583,14 @@
     <script src="/msgpack-editor.js" defer></script>
     <script src="/protobuf-wire.js" defer></script>
     <script src="/protobuf-edit.js" defer></script>
+    <script src="/graphql-query.js" defer></script>
     <script src="/protobuf-fields.js" defer></script>
     <script src="/tcp-capture.js" defer></script>
     <script src="/agent.js" defer></script>
+    <script src="/replay-changes.js" defer></script>
+    <script src="/sign-ins.js" defer></script>
+    <script src="/access.js" defer></script>
+    <script src="/at-once.js" defer></script>
     <script src="/app.js" defer></script>
   </body>
 </html>

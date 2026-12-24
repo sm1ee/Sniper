@@ -31,7 +31,7 @@ function fixture(cached = false, surface = 'requestView') {
   f.els.fuzzerResultsBody=element();f.els.findingsBody=element();f.els.sequenceRunResultsBody=element();
   const oldGetElement=f.document.getElementById;f.document.getElementById=id=>id==='paneContextMenu'?pane:id==='sequenceRunResultsBody'?f.els.sequenceRunResultsBody:oldGetElement(id);
   f.document.addEventListener=doc.addEventListener;
-  Object.assign(c,{URLSearchParams,window:{...c.window,innerWidth:1000,innerHeight:800},
+  Object.assign(c,{URLSearchParams,window:{...c.window,innerWidth:1000,innerHeight:800},findingsOfRow:id=>[id],
     clearReplaySendInFlight(){},retireFindingActionProgress(){},
     cleanupWsReplayTab(){assert.fail('No WebSocket path permitted');},
     createReplayTab(options){created.push({options,session:f.state.activeSession.id});return{id:'created-'+created.length,...options};},
@@ -113,6 +113,16 @@ for(const surface of ['findingsReqCM','findingsResCM'])test(`${surface} opens th
   let kept=0;g.els[surface].dispatch('contextmenu',{preventDefault(){kept++;}});
   assert.equal(kept,0);assert.equal(g.pane.classList.contains('hidden'),true);
 });
+// A comparison has two responses there: the control's and the attack's.
+for(const [surface,id] of [['findingsReqCM','control'],['findingsResCM','attack']])test(`${surface} opens the pane menu for the response it compares`,async()=>{
+  const f=fixture(false,surface),copy={dataset:{paneAction:'copy-request-body'}};
+  f.pane.querySelectorAll=()=>[copy];
+  f.state._findingCheck={compared:{records:['control','attack'].map(id=>({...record,id}))}};
+  f.open();
+  assert.equal(copy.textContent,'Copy response body');
+  f.click();await tick();
+  assert.equal(f.requests.length,0);assert.deepEqual(f.observed().sourceIds,[id]);
+});
 // So do a Fuzzer result, the response of a Replay tab and a captured handshake.
 // They hold the record they show, so the menu reads nothing: a Replay response
 // outlives its row in History.
@@ -146,6 +156,19 @@ for(const [surface,key] of [['fuzzerResultsBody','transactionId'],['findingsBody
   f.click();assert.equal(f.requests.length,1);assert.equal(f.requests[0].url,'/api/transactions/record-a?session_id=session-a');
   f.requests[0].resolve({ok:true,json:async()=>record});await tick();
   assert.equal(successful(f),true);
+});
+// The list can change under an open menu, when another window shows a finding again.
+for(const [hidden,label] of [[[],'Show again'],[null,'Hide']])test(`the finding's "${label}" does what it said when it was opened`,()=>{
+  const f=fixture(false,'findingsBody'),asked=[],item=element();
+  f.pane.querySelector=(what)=>what.includes('hide-finding')?item:null;
+  f.c.hideFindings=(ids,hide)=>asked.push([[...ids],hide]);
+  f.state._hiddenFindings=hidden;
+  const row={dataset:{recordId:record.id,findingId:'finding-a'},click(){}};
+  f.els.findingsBody.dispatch('contextmenu',{clientX:10,clientY:10,target:{closest:()=>row}});
+  assert.equal(item.textContent,label);
+  f.state._hiddenFindings=hidden?null:[];
+  f.click('hide-finding');
+  assert.deepEqual(asked,[[['finding-a'],label==='Hide']]);
 });
 test('a captured handshake opens the pane menu, and goes to a WebSocket tab in Replay',async()=>{
   const f=fixture(false,'websocketHandshakeCM'),opened=[];f.state.selectedId=null;f.state.selectedRecord=null;

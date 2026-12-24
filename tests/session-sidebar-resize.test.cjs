@@ -31,6 +31,7 @@ function fixture(width = 208) {
       removeEventListener: (type, handler) => { if (documentListeners[type] === handler) delete documentListeners[type]; },
     },
     scheduleUiSettingsSave: () => { saves += 1; },
+    toggleSessionSidebar: () => { state.sessionSidebarHidden = !state.sessionSidebarHidden; },
   });
   context.bindSessionSidebarResizer(handle);
   return { state, style, classes, bodyClasses, listeners, documentListeners, context, saves: () => saves };
@@ -63,7 +64,7 @@ test("dragging the handle follows the pointer and saves once, when it is let go"
   f.documentListeners.mousemove({ clientX: 300 });
   assert.equal(f.state.sessionSidebarWidth, 300);
   assert.equal(f.style.get("--session-sidebar-width"), "300px");
-  f.documentListeners.mousemove({ clientX: 40 });
+  f.documentListeners.mousemove({ clientX: 100 });
   assert.equal(f.state.sessionSidebarWidth, 160, "no narrower than its rows can be read");
   f.documentListeners.mousemove({ clientX: 900 });
   assert.equal(f.state.sessionSidebarWidth, 480);
@@ -72,6 +73,22 @@ test("dragging the handle follows the pointer and saves once, when it is let go"
   assert.equal(f.saves(), 1);
   assert.ok(!f.bodyClasses.has("pane-resizing-x") && !f.classes.has("active"));
   assert.deepEqual(Object.keys(f.documentListeners), [], "the drag is over");
+});
+
+test("dragging the edge all the way closes the list, and it opens again as wide as it was", () => {
+  const f = fixture(300);
+  f.listeners.mousedown({ clientX: 300, preventDefault() {} });
+  f.documentListeners.mousemove({ clientX: 80 });
+  assert.deepEqual([f.state.sessionSidebarHidden, f.state.sessionSidebarWidth], [undefined, 160]);
+  f.documentListeners.mousemove({ clientX: 79 });
+  f.documentListeners.mousemove({ clientX: 0 });
+  assert.deepEqual([f.state.sessionSidebarHidden, f.state.sessionSidebarWidth], [true, 300]);
+  // The same drag brings it back.
+  f.documentListeners.mousemove({ clientX: 200 });
+  assert.deepEqual([f.state.sessionSidebarHidden, f.state.sessionSidebarWidth], [false, 200]);
+  f.documentListeners.mousemove({ clientX: 0 });
+  f.documentListeners.mouseup();
+  assert.deepEqual([f.state.sessionSidebarHidden, f.state.sessionSidebarWidth, f.saves()], [true, 300, 1]);
 });
 
 test("the arrow keys move the edge, and a double-click puts the width back", () => {

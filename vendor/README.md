@@ -19,8 +19,13 @@ Changing escaping is not an equivalent fix.
 
 ## Local changes
 
-Only `src/async_impl/request.rs` and `src/async_impl/client.rs` differ from the
-published source. `RequestBuilder::raw_path_and_query` accepts a typed
+Four files differ from the published source, `src/as_written.rs` and
+`src/held.rs` are added, and each place is marked with `Sniper`: `src/async_impl/request.rs`,
+`src/async_impl/client.rs`, `src/connect.rs` and `src/lib.rs`.
+
+### The target
+
+`RequestBuilder::raw_path_and_query` accepts a typed
 `http::uri::PathAndQuery` whose path must start with `/`. It stores a private,
 cloneable extension together with the URL at configuration time. At execution,
 the URL must still match; changing URL/query afterwards fails before dialing.
@@ -34,24 +39,105 @@ connection pooling, timeout and response handling are unchanged. Response URL
 metadata remains normalized; Sniper's history retains its own raw target.
 Existing path validation still rejects controls, whitespace and fragments
 before constructing the URI. `//` is a valid origin path and cannot change the
-URI authority here. CONNECT handling is separate; unsupported `*` Replay
-requests remain rejected before reaching the hook.
+URI authority here. CONNECT handling is separate.
+
+`RequestBuilder::raw_authority` takes the URL's host with its port written out,
+where that is the scheme's own: a URL leaves `:443` out, and grpc-go sends it.
+Anything else, userinfo too, fails before dialing. Over HTTP/2 it goes out as
+`:authority`. The server that is dialed, its name in TLS and the `Host` that
+hyper writes over HTTP/1.1 stay as they were. Three things do change:
+
+- A DNS override with a port of its own loses it, because hyper-util takes a
+  port in the URI first. Replay leads a request to another target that way, so
+  only the relay sets the authority.
+- An HTTP proxy that is asked for an `http` request itself would get the port
+  in the request line. The relay leaves the authority alone there.
+- The pool keeps `host` and `host:443` apart, each with its own connections.
 
 Sniper opts in only in the two shared streaming/buffered HTTP send paths.
 Unrelated reqwest clients keep upstream behavior.
+
+### The whole request
+
+`ClientBuilder::http1_as_written(request, answer)` is for a client that sends
+one request a person wrote. hyper writes a request out of a map of valid names
+and values, and corrects its framing; a test of a server is often about what is
+not valid. So the connector wraps an HTTP/1 connection in `AsWrittenConn`
+(`src/as_written.rs`), which drops the bytes hyper writes and sends `request`
+in their place. Everything before and after stays reqwest's: DNS overrides,
+proxies and their CONNECT, TLS, timeouts, and reading the answer. `answer` gets
+the first 256 bytes that come back, for an answer hyper refuses to read. A
+connection that ALPN made HTTP/2 is not wrapped. A write that fails is no
+error, so that an answer sent before the end of the request is still read.
+
+Only Replay, the Fuzzer and Sequence set it, on a client they make for that one
+request.
+
+### The end of a request
+
+`ClientBuilder::hold_writes(holds)` wraps each connection of the client in
+`HeldConn` (`src/held.rs`), under `AsWrittenConn`. What hyper writes goes to a
+`Holds` of the caller, which says what goes on the wire by now, and sees what
+comes back. Sniper keeps the end of a request back with it, until the others that
+are to arrive at the same moment are there (`src/at_once.rs`). An error from a
+`Holds` ends the connection. A write that fails does not, so that an answer sent
+before the end of the request is still read. Only Replay's Send at once sets it.
+
+### The case of header names
+
+`RequestBuilder::header_case_of(extensions)` takes the extensions of a request
+that Sniper's own hyper server read with `preserve_header_case`. hyper keeps the
+names as they came there, in a private type, and writes them so when it finds
+that type on an outgoing request. reqwest makes a new request and would drop it.
+Only the relay sets it. Over HTTP/2 it changes nothing.
+
+### Trailers
+
+`Response::frame()` gives the next frame of a body, where `chunk()` passes over
+the trailers. In them a gRPC server says how a call went.
+
+### A request that its server reset
+
+`Error::reset_by_server()` gives the reset of an HTTP/2 server with its reason,
+and a `REFUSED_STREAM` where the server closed the connection and said that it
+did not look at a request, by the test that reqwest's own retry has. The relay
+passes it on, so that the client knows whether it can send the request again.
 
 ## Updating
 
 1. Check upstream security advisories and whether an equivalent supported API
    removes the need for this patch. Never remove the override without wire tests.
 2. Verify the new registry archive checksum, retain its licenses, and replace the
-   source from that archive. Reapply only these two documented changes (or adopt
+   source from that archive. Reapply only the documented changes (or adopt
    the upstream API). Do not modify URL internals or encode the user's target.
 3. Update the exact version in the root manifest and lockfile. Avoid unrelated
    dependency changes. Update this provenance and review the complete upstream
    source diff, including redirect/retry ordering.
-4. Run `cargo test --release --test raw_request_target_transport`, the normal
+4. Run `cargo test --release --test raw_request_target_transport --test
+   request_as_written --test at_once`, the normal
    release suite, and `python tests/raw_request_target_smoke.py target/release`
    against rebuilt binaries. The latter covers running-instance HTTP, HTTPS
    MITM, Replay, capture/wire equality, request bodies/headers, redirects and
    authenticated HTTP/SOCKS chains with bypass. No system trust is changed.
+
+# http request-target patch
+
+Sniper vendors the crates.io `http` **1.4.0** source package because its
+`PathAndQuery` refuses bytes that clients send and servers read: `<`, `>` and a
+backtick in a path, and `"`, `<` and `>` in a query. curl sends them as they are
+typed, so the proxy answered such a request with 400, and Replay refused it.
+`httparse`, which reads the request line, accepts every one of them.
+
+- Registry package: https://crates.io/crates/http/1.4.0
+- Upstream repository: https://github.com/hyperium/http
+- Original `.crate` SHA-256:
+  `e3ba2a386d7f85a81f119ad7498ebe444d2e22c2af0b86b069416ace48b3311a`
+- `.cargo_vcs_info.json`, licenses, README and `Cargo.toml.orig` are retained.
+
+Only the two byte ranges in `src/uri/path.rs` differ from the published source,
+marked with `Sniper:`. In `Cargo.toml` the test targets and dev-dependencies are
+left out, as the package's `tests/` is not here. Controls, spaces and fragments
+are refused as before, and the authority parser is unchanged.
+
+To update, replace the source from the new registry archive, apply the two ranges
+again, and run `cargo test --test request_target_as_written`.

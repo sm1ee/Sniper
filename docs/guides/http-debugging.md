@@ -15,7 +15,7 @@ For installation see [README.md](../../README.md); for design see
 the same server without the window. Both take proxy traffic on `127.0.0.1:8080`.
 `sniper` serves the UI and local API on `127.0.0.1:23001`. `sniper-desktop` takes
 a free port on each run unless `SNIPER_UI_ADDR` sets one, and shows it as
-**UI listener** under **Capture ▸ Settings ▸ Runtime details**.
+**UI listener** under **Settings ▸ Runtime**.
 
 Sniper locks its data directory, so a second instance on it exits with
 `another Sniper runtime is already using data dir ...`. Try the steps below on a
@@ -100,10 +100,11 @@ Sniper's proxy is on 8080. Move the proxy to another port to reach such a site.
 ### Or open a browser that is already wired
 
 Sniper can also open a browser with the proxy and certificate set up: click
-**Open browser** in the top bar or in an empty history. Its arrow lists every
-browser, marks the default, and has **Make default**. Two checkboxes apply to
-that opening only: **Let an agent drive it** (`--agent`) and
-**Throwaway profile (discard logins on quit)** (`--fresh`).
+**Open browser** in the top bar or in an empty history. Its arrow lists the
+installed browsers, marks the default, and has **Make default**; **More
+browsers…** shows the others, with a link to install them. Two checkboxes apply
+to that opening only: **Let an agent drive it** (`--agent`) and **Throwaway
+profile** (`--fresh`), which is deleted when the browser quits.
 
 From the CLI:
 
@@ -280,9 +281,12 @@ server has updated it. Use the persistent profile, which keeps the newer server.
 - A browser that fails to start or exits at once is reported in `warnings` (a
   toast in the UI) with the end of its output. A persistent profile keeps the
   full output in `sniper-launch.log`.
-- A new browser also talks to its vendor (updates, variations, crash reporting),
-  mostly on a new profile's first launch. Filter the history to your target's
-  host to hide that traffic.
+- A new browser also talks to its vendor (updates, its own sign-in state),
+  mostly on a new profile's first launch. Sniper starts it without most of that,
+  and the HTTP list hides the rest: untick **Hide browser requests** under
+  **Filter** to see it. Such a request says in its headers that no page made it.
+  Over plain HTTP a browser leaves those headers out, so a few still show. One to
+  a host that your Scope names always shows, and so does one of an Electron app.
 
 ## Sending traffic through another proxy
 
@@ -325,8 +329,8 @@ The result is a JSON array. In short, the two requests above are:
 ```
 
 `capture http list` also takes `--host`, `--method`, `--status`,
-`--status-range`, `--mime`, `--since` and `--query`, plus `--page` for
-pagination metadata. `--query` matches request metadata only: method, host,
+`--status-range`, `--mime`, `--since`, `--hide-browser-requests` and `--query`,
+plus `--page` for pagination metadata. `--query` matches request metadata only: method, host,
 path, status and MIME type. To find a value in headers or bodies, search:
 
 ```bash
@@ -341,6 +345,13 @@ ran out; the newest transactions are searched first. `unsearchable` counts the
 transactions whose bodies could not be read, and `partly_searched` those with a
 body that was cut at the capture limit or is still compressed. The `url` side is
 the whole URL, with scheme and host.
+
+In the UI, select a value of 4 to 200 characters in a request or a response and
+choose **Find "…"** from the right-click menu. It lists every request that has the
+value, bodies included, among those your filters let through. **First in #4**
+beside the count goes to the oldest of them, which tells you where the value came
+from. A body that was cut or could not be read is not searched, and the button's tooltip
+says so. When there are too many matches, the button is missing.
 
 ## Reading one transaction
 
@@ -361,11 +372,29 @@ rather than a partial result. `body_size` stays the wire size; a decoded body
 adds `decoded_body_size` and `content_decoded`. Captures made before this change
 keep their previews; capture the traffic again to see the rest.
 
+## Comparing two responses
+
+To see what differs between the responses of two transactions, name the earlier
+one first:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
+  capture http compare <transaction-id> <other-transaction-id>
+```
+
+`changes` lists the status, the headers by name, and the body: by field when both
+are JSON (`orders[2].owner`), by word when they are text, and by size when they
+are bytes. The headers that came after the body, such as `grpc-status`, are in it
+as `trailer`. `old` or `new` is absent when a value came or went. `real` counts the
+changes. A value that changes by itself, such as a moment, a UUID, a long random
+value or a `Date` header, is in the list with `"noise": true` and is not counted.
+`stopped` says why there may be more: `cut_body`, `long_body` or `many_changes`.
+
 ## Rendering a response
 
 The **Render** tab in HTTP history, Replay and the Fuzzer's results draws HTML
 and images in a sandboxed frame, with scripts, forms, links and network access
-off. **Settings ▸ Display ▸ Render ▸ Load images, styles and fonts** lets it fetch
+off. **Settings ▸ Display ▸ Load images, styles and fonts in Render** lets it fetch
 the images, stylesheets and fonts a page names, through Sniper and the proxy
 chain. Those requests go to the target and any other host the page names, and
 HTTP history does not record them. Scripts never run.
@@ -376,6 +405,19 @@ With **Findings** on in HTTP (or **Mark in HTTP** in Findings), requests with a
 finding get a severity badge in Notes, a row tint (Settings ▸ Display) that the
 colour filter can gather, and the highlighted evidence. A note or colour tag you
 set takes precedence.
+
+In the Findings list, one issue on one host is one row, however many paths it was
+found on: `×42` says how many. Press the count, or `→` on the selected row, to
+open them below it, and `←` to close it. The most severe one stands for the row,
+of those the newest. What the agent or you added is never put together.
+
+**Hide**, or `Delete`, takes a finding that means nothing here out of the list, the
+count and the marks in HTTP; on a closed row, all of them. **Rescan** does not bring
+it back. **⋯ ▸ Hidden** lists the hidden ones, with **Show again**. **Clear
+findings** forgets them.
+
+**Add finding…**, in the menu of a request in HTTP or in Replay, writes down one of
+your own.
 
 ## Trusting the CA, and what that means
 
@@ -391,7 +433,7 @@ openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 In a proxied browser, `http://sniper` (or `https://sniper`) has **Download PEM**
 and **Download DER** buttons. DER is also at `http://sniper/cert/root.der` and at
 `/api/certificates/root.der` on the local API. In the desktop UI,
-**Capture ▸ Settings ▸ Root CA** opens the folder that holds the files.
+**Settings ▸ Runtime ▸ Certificate authority ▸ Open folder** opens the folder that holds the files.
 
 A machine that trusts the root accepts a certificate for *any* host from whoever
 holds the private key, and the key sits unencrypted in your data directory.
@@ -402,6 +444,14 @@ A client that does not trust the root fails; curl reports
 `--cacert /tmp/sniper-doc-root-ca.pem` trusts the root for one curl command.
 Decrypted HTTPS requests appear in the history like any other, next to a
 `CONNECT` row for the tunnel.
+
+## Only what one click sends
+
+Press **⌘E** (Windows/Linux **Ctrl+E**) in HTTP history, or tick **New from
+now** under **Filter**, then click. The list shows only requests that started
+after that moment, beside **Since 21:40**; press again to start anew, and Esc or
+its × to end it. Each session keeps its own until the window closes. From the
+CLI, `capture http list --since` takes a time or `30s`.
 
 ## Filtering by scope
 
@@ -439,7 +489,9 @@ such flag; filter with `--host` instead.
 ## Replaying a request with a change
 
 In the UI, right-click a history row, choose **Send to Replay** (⌘R), edit the raw
-request in the Replay tab, and press **Send**. The CLI takes the same three steps:
+request in the Replay tab, and press **Send**. From the second send on, **Changes**
+over the response marks what differs from the response before it; its menu
+compares with the first one. The CLI takes the same three steps:
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 --output compact \
@@ -463,14 +515,20 @@ character per byte in Replay and Intercept, as Burp's Raw view shows it. Change
 **Import cURL**, in the empty Replay tab and the tab menu, reads `-F` forms. It
 does not read local files, so a part given as `@file` or `<file` stays empty.
 
+Text in a charset that `Content-Type` names, such as `text/plain; charset=euc-kr`,
+shows as text in Replay, Intercept, the Fuzzer and Sequence, and is sent in that
+charset. A character that the charset does not have is sent as UTF-8, and a
+message names it. A Fuzzer payload goes into such a body as UTF-8.
+
 `--host`, `--port` and `--scheme` on `replay open` and `replay update` change
 where the request goes without touching its `Host:` header. A request whose
 `Host:` is an IP address reaches another target over HTTP/1.1 only.
 
 A request read with `--request-file` or `--stdin` has no scheme of its own.
 `--scheme`, or the scheme of a URL given to `--host`, sets it and is not an
-override. Such a request can go to `127.0.0.1` over plain HTTP if `--host` and
-`--port` match its `Host:` header.
+override. Without either it goes over HTTPS, whatever the port. Such a request
+can go to `127.0.0.1` over plain HTTP if `--host` and `--port` match its `Host:`
+header.
 
 `--label` on `replay open` and `replay update` names the tab, so an agent sending
 several requests can mark what each one tests:
@@ -485,6 +543,100 @@ name starts one: `replay open --request-file login.txt --group "login" --yes`.
 tab to move it to a group, or drag it in, and click the group's name to fold it.
 Cmd-click (Ctrl-click on Windows and Linux) or Shift-click selects several tabs
 to move together.
+
+### Requests at the same moment
+
+A coupon that can be redeemed once may be redeemed twice when two requests meet
+between the check and the write. **Send at once…**, in the menu beside **Send**,
+sends the request of the tab 2 to 50 times, 20 unless you say otherwise. The same
+item in the menu of a tab group sends each of its tabs once. From the CLI:
+
+```bash
+sniper-cli replay at-once --tab-id <tab-id> --count 20 --dry-run
+sniper-cli replay at-once --group "checkout" --dry-run
+```
+
+Sniper holds back the end of each request until all the others are there, then
+lets the ends go: over HTTP/2 the last frames in one write on one connection,
+over HTTP/1.1 the last byte of each connection. A server that takes fewer HTTP/2
+requests at a time gets no more than that, and the result says so. The answers
+are counted by kind, such as `18 × 200, 2 × 409`; press one to open a row of it
+in HTTP. An end that waits 10 seconds goes without the others.
+
+### Sending as another user
+
+Sign in as user B in a browser of its own session, right-click one of those
+requests in HTTP history and choose **Save sign-in…**. The cookie and the sign-in
+headers of that request get a name, for the host it went to. Save the name again
+from a request to another host to add that host. A name belongs to the session it
+was saved from, and every session can use it.
+
+In Replay, right-click the request in Pretty or Raw: **Sign in as** lists the names
+saved for its host, and **Signed out** takes the cookie and the sign-in headers off.
+When `user B looks signed out` stands above a response, sign in again in that
+session's browser and press **Update**. Sniper puts a sign-in only on a request to a host it
+was saved for. The values are in the session's folder and go with the session.
+
+```bash
+sniper-cli sign-in save --request <id> --name "user B" --session-id <session-id> --yes
+sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --yes
+```
+
+`capture http replay`, `replay open`, `replay update` and `fuzzer set-template`
+take `--sign-in <name>` or `--signed-out`. `sign-in list` shows names, hosts and
+the names of the headers, never the values.
+
+### Checking who else gets the same
+
+Walk through a service as one user, then right-click a request in HTTP history and
+choose **Check access…**, for it alone or for all that is shown. Pick the sign-ins
+saved for its hosts, **Signed out**, or both. The line below counts what would go out;
+nothing does before **Check**.
+
+Each endpoint goes out once for each choice, and twice as it was captured. What
+differs between those two changes by itself and is not counted. **Scan ▸ Access**
+shows a column for each account:
+
+| Verdict | The answer |
+| --- | --- |
+| **Same** | The owner's, with the same status and nothing different that counts |
+| **Different** | A 2xx with other data, such as `/me` gives |
+| **Refused** | 401, 403, a sign-in page, or a 404 or 405 where the owner gets a 2xx |
+| **Unclear** | Everything else: no answer, one cut off, too large, or with nothing in it |
+
+A row stands out when an account gets **Same** and signed out is not given the data:
+**Refused**, **Different**, or any redirect or 4xx other than 429. It is a lead: the
+data may be meant for every user. Where signed out gets **Same** too, or **Unclear**
+as nearly the same, the page is public: the links in its head change when somebody
+signs in. Press a cell to see both responses with the changes marked.
+
+Only GET and HEAD go out, one request for each endpoint, the newest that was answered
+with a 2xx. Where saved accounts asked for it too, the newest of each goes out. A
+value such as that of `route=` or `action=` chooses a page, so each one is an
+endpoint. Left out are static files, WebSockets, paths that sign out, GraphQL
+mutations, URLs with a key or a one-time code, hosts outside Scope, requests without a
+sign-in and, with **Signed out** off, hosts that none of the accounts is saved for.
+When the owner looks signed out or gets no 2xx, the row says so and nobody else is
+asked. Each session keeps its last 20 checks, or fewer when they have more than 5,000
+endpoints in all. The requests are in HTTP history.
+
+```bash
+sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run
+sniper-cli access check --host app.example.com --as "user B" --signed-out --yes
+sniper-cli access show --id <check-id>
+```
+
+Here `--dry-run` asks Sniper for the counts, the hosts and the accounts that fit.
+
+### Finding the request that caused a callback
+
+While OAST is on (**Capture ▸ Settings ▸ OAST**), right-click the request in Replay
+or the Fuzzer and choose **Insert OAST payload**: a new one goes in at the caret, or
+in place of the selection. When a callback comes, select it in **Capture ▸ OAST**.
+Above its data stands the request that carried the payload, `Sent in #123 POST
+/api/import`; press it to open that request. A payload that was sent more than once
+has a line for each. BOAST gives a session one ID, so there every request with one
+of its payloads is listed.
 
 ## Where sessions live on disk
 
@@ -535,8 +687,12 @@ started. Pass `--api` when more than one instance is running.
   through unread. This holds for a client that connects to an address too, by
   the name it asks for in TLS. An address in the list passes every name on it,
   one in **Out of scope** too, because Sniper does not read that tunnel.
-- The MITM path speaks HTTP/1.1 to the client, so it is not the tool for an
-  HTTP/2-specific problem.
+  **hosts not read**, beside the number of requests in HTTP history, lists the
+  hosts whose app refused the certificate or hung up, with a button that passes
+  each through. `sniper-cli capture http unread` prints the same list.
+- The MITM path speaks HTTP/1.1 to the client, except to one that offers HTTP/2
+  alone, as gRPC clients do. So it is not the tool for an HTTP/2-specific problem
+  of a browser.
 - `sniper-cli manifest` lists what the CLI covers. The in-scope history toggle and
   the Tools tab are not in it.
 - Findings come from a passive scan of traffic that already flowed; nothing

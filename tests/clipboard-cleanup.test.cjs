@@ -7,91 +7,15 @@ const vm = require("node:vm");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-// Windows checkouts use CRLF; the rules below are matched line by line.
-const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
 
 test("OAST Copy uses visible text and an explicit purpose without changing its native action", () => {
   const buttons = [...html.matchAll(/<button\b([^>]*\bid="oastCopyPayloadButton"[^>]*)>([^]*?)<\/button>/g)];
   assert.equal(buttons.length, 1);
   const attrs = Object.fromEntries([...buttons[0][1].matchAll(/([\w:-]+)="([^"]*)"/g)].map(([, key, value]) => [key, value]));
-  assert.deepEqual(attrs, { class: "utility-button", id: "oastCopyPayloadButton", type: "button",
-    title: "Copy", "aria-label": "Copy OAST payload" });
+  assert.deepEqual(attrs, { class: "secondary-action hidden", id: "oastCopyPayloadButton", type: "button",
+    "aria-label": "Copy OAST payload" });
   assert.equal(buttons[0][2], "Copy");
   assert.doesNotMatch(buttons[0][2], /\p{Extended_Pictographic}|<svg/u);
-});
-
-function cssDeclarations(body) {
-  return Object.fromEntries(body.replace(/\/\*[^]*?\*\//g, "").split(";").filter(part => part.includes(":"))
-    .map(part => part.trim().split(/:\s*/)));
-}
-
-function mobileUtilityRule(maxWidth, selector) {
-  const marker = `@media (max-width: ${maxWidth}px)`;
-  const matches = [];
-  let start = css.indexOf(marker);
-  while (start >= 0) {
-    const open = css.indexOf("{", start);
-    let end = open + 1, depth = 1;
-    while (depth && end < css.length) {
-      if (css[end] === "{") depth++;
-      if (css[end] === "}") depth--;
-      end++;
-    }
-    assert.equal(depth, 0, "Media block must close");
-    const body = css.slice(open + 1, end - 1);
-    for (const [, selectors, declarations] of body.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
-      if (selectors.trim() === selector) matches.push(cssDeclarations(declarations));
-    }
-    start = css.indexOf(marker, end);
-  }
-  assert.equal(matches.length, 1, `${selector} at ${maxWidth}px`);
-  return matches[0];
-}
-
-test("OAST Copy keeps compact sizing while its input remains flexible", () => {
-  const row = css.match(/\.oast-payload-display\s*\{([^}]+)\}/)?.[1];
-  const button = css.match(/\.oast-payload-display \.utility-button\s*\{([^}]+)\}/)?.[1];
-  const input = css.match(/\.oast-payload-input\s*\{([^}]+)\}/)?.[1];
-  assert.match(row, /display:\s*flex;/);
-  assert.match(row, /gap:\s*10px;/);
-  assert.match(row, /padding:\s*10px 16px;/);
-  assert.match(button, /min-height:\s*var\(--control-h\);/);
-  assert.match(button, /padding:\s*0 10px;/);
-  assert.match(input, /flex:\s*1;/);
-  assert.match(input, /min-width:\s*0;/);
-});
-
-test("OAST Copy overrides both generic mobile utility rules without changing other utility buttons", () => {
-  const flexRule = mobileUtilityRule(760, ".utility-button,\n  .status-pill");
-  const widthRule = mobileUtilityRule(560, ".metric-pill,\n  .utility-button,\n  .status-pill");
-  assert.equal(flexRule.flex, "1 1 auto", "Keep the existing generic mobile behavior");
-  assert.equal(widthRule.width, "100%", "Keep the existing generic narrow behavior");
-  const local = cssDeclarations(css.match(/\.oast-payload-display \.utility-button\s*\{([^}]+)\}/)[1]);
-  assert.equal(local.flex, "0 0 auto");
-  assert.equal(local.width, "auto");
-  const markup = html.match(/<div id="oastPayloadDisplay"[^>]*>([^]*?)<\/div>/)[1];
-  const buttons = [...markup.matchAll(/<button\b[^>]*class="utility-button"[^>]*id="([^"]+)"/g)];
-  assert.deepEqual(buttons.map(match => match[1]), ["oastCopyPayloadButton"]);
-  // Resolve only the actual relevant width/flex declarations: each generic
-  // selector has one class; the OAST descendant selector has two. This tests
-  // the cascade conflict, not text measurement or browser pixel geometry.
-  const properties = (width, inOast) => {
-    const rules = [
-      { max: 760, specificity: 1, declarations: flexRule },
-      { max: 560, specificity: 1, declarations: widthRule },
-      ...(inOast ? [{ max: Infinity, specificity: 2, declarations: local }] : []),
-    ].filter(rule => width <= rule.max).sort((a, b) => a.specificity - b.specificity);
-    const resolved = { width: "auto", flex: "0 1 auto" };
-    for (const rule of rules) for (const key of ["width", "flex"])
-      if (Object.hasOwn(rule.declarations, key)) resolved[key] = rule.declarations[key];
-    return resolved;
-  };
-  for (const width of [900, 761, 760, 600, 561, 560, 500, 320]) {
-    assert.deepEqual(properties(width, true), { width: "auto", flex: "0 0 auto" }, `OAST at ${width}px`);
-    assert.deepEqual(properties(width, false), {
-      width: width <= 560 ? "100%" : "auto", flex: width <= 760 ? "1 1 auto" : "0 1 auto",
-    }, `unrelated utility at ${width}px`);
-  }
 });
 
 for (const value of ["", "synthetic.example.com"]) {
@@ -253,7 +177,7 @@ test("OAST copy handles pending modern refusal and failed fallback without any s
   const f = oastCopyFixture({ modern: () => pending.promise, copied: false });
   assert.equal(f.click(), undefined); assert.deepEqual(f.toasts, []); assert.equal(f.button.disabled, false);
   pending.reject(new Error("synthetic clipboard refusal")); await finishCopyTurn();
-  assert.deepEqual(f.toasts, [["Failed to copy OAST payload", "error"]]);
+  assert.deepEqual(f.toasts, [["Could not copy the OAST payload.", "error"]]);
   assert.deepEqual(f.calls, ["select", "copy", "remove"]); assert.equal(f.attached.size, 0);
 });
 
@@ -263,7 +187,7 @@ for (const failure of ["false", "select", "copy"]) test(`OAST copy handles ${fai
   const f = oastCopyFixture(options);
   assert.equal(f.click(), undefined); assert.deepEqual(f.toasts, []);
   await finishCopyTurn();
-  assert.deepEqual(f.toasts, [["Failed to copy OAST payload", "error"]]);
+  assert.deepEqual(f.toasts, [["Could not copy the OAST payload.", "error"]]);
   assert.equal(f.attached.size, 0);
   assert.deepEqual(f.calls, failure === "select" ? ["select", "remove"] : ["select", "copy", "remove"]);
 });
@@ -294,6 +218,7 @@ function replayCopyFixture(action, options = {}) {
     getReplayExportTarget: selected => {
       assert.equal(selected, tab); return { scheme: "https", host: "example.com", port: "" };
     },
+    deriveRepeaterRequest: () => ({ path: "/synthetic" }),
     buildUrlFromTarget: (...args) => { urls.push(args); return "https://example.com/synthetic"; },
     replayRequestToFormat: (format, selected) => {
       assert.equal(selected, tab); exports.push(format); return `synthetic ${format} export text`;
@@ -337,7 +262,7 @@ for (const action of ["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fet
       const success = outcome.endsWith("success");
       assert.deepEqual(f.toasts, [success
         ? [action === "copy-url" ? "Copied URL" : `Copied as ${action.replace("copy-as-", "")}`]
-        : ["Failed to copy", "error"]]);
+        : ["Could not copy.", "error"]]);
       assert.equal(f.attached.size, 0);
       assert.equal(f.closes(), 1);
       assert.equal(f.tab.requestText, original);
@@ -356,7 +281,7 @@ for (const action of ["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fet
     f.click(); await finishCopyTurn();
     f.click(); await finishCopyTurn();
     assert.deepEqual(f.toasts, [
-      ["Failed to copy", "error"],
+      ["Could not copy.", "error"],
       [action === "copy-url" ? "Copied URL" : `Copied as ${action.replace("copy-as-", "")}`],
     ]);
     assert.equal(f.closes(), 2); assert.equal(f.attached.size, 0);

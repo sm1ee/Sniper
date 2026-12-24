@@ -30,3 +30,11 @@ test("a count beside a search box keeps its own width, and Intercept's long text
   assert.match(only(".pane-footer > span:empty"), /display: none;/);
   assert.match(only(".pane-footer > #interceptMeta"), /flex: 0 1 auto;\s+white-space: normal;/);
 });
+
+test("the search at the foot of a pane is as high as other fields, with room around it", () => {
+  // Also in a window of the usual height: no rule for low ones takes it back.
+  const foot = rules(".pane-footer").filter(({ selector }) => selector === ".pane-footer");
+  assert.deepEqual(foot.map(({ body }) => /min-height: (.*);/.exec(body)?.[1]), ["calc(var(--control-h) + 14px)"]);
+  const [field] = rules(".pane-search input").filter(({ selector }) => selector === ".pane-search input");
+  assert.match(field.body, /min-height: var\(--control-h\);/);
+});

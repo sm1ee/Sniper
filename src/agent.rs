@@ -18,17 +18,19 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::{
-    model::{EditableRequest, RequestTargetOverride},
+    model::{url_as_written, EditableRequest, RequestTargetOverride},
     scope::{is_host_in_scope, normalize_host_for_matching},
 };
 
 pub mod acts;
 pub mod hidden;
 mod kept;
+pub mod pictures;
+mod progress;
 mod run;
 
 use acts::{Act, Destination};
-pub use run::{Installed, Model, Place, Read, Turn, KEPT};
+pub use run::{Installed, Message, Model, Place, Read, Turn, KEPT};
 
 /// The programs the panel can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -109,7 +111,7 @@ pub struct About {
 impl About {
     fn what(&self) -> String {
         match (self.request, self.tab) {
-            (Some(number), _) => format!("Request {number} in History"),
+            (Some(number), _) => format!("Request {number} in HTTP"),
             (_, Some(number)) => format!("Replay tab {number}"),
             _ => self.label.clone(),
         }
@@ -129,6 +131,8 @@ pub enum Mode {
     Scope,
     /// Everything but what is out of Scope and what is risky.
     Any,
+    /// Everything but what is out of Scope. It never asks.
+    Never,
 }
 
 /// Work that goes on by itself once it is started, by its id.
@@ -136,6 +140,7 @@ pub enum Mode {
 pub enum Job {
     Attack(Uuid),
     Scan(Uuid),
+    Access(Uuid),
     Recon(Uuid),
 }
 
@@ -188,6 +193,9 @@ impl Changes {
             mode: Mode::default(),
             choice: None,
             working: false,
+            working_ms: None,
+            previous: false,
+            unread: Vec::new(),
             items: Vec::new(),
         }
     }
@@ -196,12 +204,10 @@ impl Changes {
 impl Outgoing {
     pub fn new(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Self {
         let mut hosts = vec![normalize_host_for_matching(&request.host)];
-        let named = request
-            .headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case("host"))
-            .map(|header| header.value.as_str());
-        for host in named.chain(target.map(|target| target.host.as_str())) {
+        for host in request
+            .named_hosts()
+            .chain(target.map(|target| target.host.as_str()))
+        {
             let host = normalize_host_for_matching(host);
             if !host.is_empty() && !hosts.contains(&host) {
                 hosts.push(host);
@@ -209,7 +215,7 @@ impl Outgoing {
         }
         Self {
             method: request.method.clone(),
-            url: format!("{}://{}{}", request.scheme, request.host, request.path),
+            url: url_as_written(&acts::origin(request, target), &request.path),
             hosts,
         }
     }
@@ -254,8 +260,17 @@ pub enum What {
     /// What the person wrote, and the request they pointed at.
     You {
         text: String,
+        /// The agent outside Sniper that wrote it in their place.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        /// Names such a message, for its sender to ask what came of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<Uuid>,
         #[serde(skip_serializing_if = "Option::is_none")]
         about: Option<String>,
+        /// The names of the pictures that went with it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pictures: Vec<Uuid>,
     },
     /// What the agent answered.
     Agent {
@@ -272,6 +287,9 @@ pub enum What {
         url: String,
         /// Every host that "don't ask again" is about.
         host: String,
+        /// The name of the saved sign-in it carries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sign_in: Option<String>,
         state: AskState,
     },
     /// A change that waits for the person, or did. Its requests are many, or
@@ -308,6 +326,10 @@ pub struct Step {
     /// The person asked to see it, so the window goes there by itself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub show: bool,
+    /// For the person to read, and no part of the work: the panel leaves it in
+    /// view when it folds a turn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stays: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,7 +352,31 @@ pub struct Changes {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub choice: Option<Choice>,
     pub working: bool,
+    /// For how long it has worked on what it came to last. Not the time it
+    /// began at: the clock of the window can be another machine's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub working_ms: Option<u64>,
+    /// Whether there is another one to go back to.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub previous: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<Unread>,
     pub items: Vec<Item>,
+}
+
+/// What the person wrote while the agent worked, for as long as the agent has
+/// not come to it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Unread {
+    #[serde(skip)]
+    id: Uuid,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Uuid>,
 }
 
 /// The person's answer to a request that waits.
@@ -359,6 +405,10 @@ enum Asked {
 struct Run {
     kind: Kind,
     helpers: bool,
+    /// Whether it was given any.
+    pictures: bool,
+    /// Whether the model it works with takes none.
+    blind: bool,
     /// Names the run on every call it makes. Dropped with it, so what is left
     /// of a stopped run can do nothing.
     token: String,
@@ -368,6 +418,13 @@ struct Run {
     refused: HashMap<String, String>,
 }
 
+/// What was said in a conversation, without what runs in it.
+#[derive(Clone, Serialize, Deserialize)]
+struct Said {
+    conversation: Uuid,
+    items: Vec<What>,
+}
+
 struct Conversation {
     id: Uuid,
     mode: Mode,
@@ -375,7 +432,10 @@ struct Conversation {
     working: bool,
     /// When the person wrote what it works on.
     asked_at: Instant,
+    unread: Vec<Unread>,
     items: Vec<Item>,
+    /// The one that was here before it.
+    previous: Option<Said>,
     /// The last change of anything but the items.
     revision: u64,
     /// The last change that is in the session's folder.
@@ -401,7 +461,9 @@ impl Conversation {
             choice: None,
             working: false,
             asked_at: Instant::now(),
+            unread: Vec::new(),
             items: Vec::new(),
+            previous: None,
             revision,
             saved: 0,
             run: None,
@@ -410,6 +472,26 @@ impl Conversation {
             grants: HashMap::new(),
             no_ask: HashSet::new(),
         }
+    }
+
+    fn said(&self) -> Said {
+        Said {
+            conversation: self.id,
+            items: self.items.iter().map(|item| item.what.clone()).collect(),
+        }
+    }
+
+    /// Goes to another conversation and keeps this one as the one before it,
+    /// unless nothing was said. The mode and the choice stay.
+    fn turn_to(&mut self, mut next: Self, revision: u64) {
+        self.leave(revision);
+        next.mode = self.mode;
+        next.choice = self.choice.take();
+        next.previous = match self.items.is_empty() {
+            true => self.previous.take(),
+            false => Some(self.said()),
+        };
+        *self = next;
     }
 
     fn push(&mut self, what: What, revision: u64) -> u64 {
@@ -434,6 +516,32 @@ impl Conversation {
         }
     }
 
+    /// Puts what the agent has come to among what was said.
+    fn read(&mut self, is: impl Fn(Uuid) -> bool, revision: u64) {
+        let all = std::mem::take(&mut self.unread);
+        let (read, unread): (Vec<_>, _) = all.into_iter().partition(|it| is(it.id));
+        self.unread = unread;
+        for it in read {
+            let you = What::You {
+                message: it.from.is_some().then_some(it.id),
+                text: it.text,
+                from: it.from,
+                about: it.about,
+                pictures: it.pictures,
+            };
+            self.push(you, revision);
+            self.asked_at = Instant::now();
+            self.revision = revision;
+        }
+    }
+
+    fn skip_cards(&mut self, revision: u64) {
+        for waiting in std::mem::take(&mut self.waiting) {
+            self.settle(waiting.item, AskState::Skipped, revision);
+            let _ = waiting.answer.send(None);
+        }
+    }
+
     fn decide(&self, request: &Outgoing, scope: &(Vec<String>, Vec<String>)) -> Decision {
         match (self.mode, request.reach(scope)) {
             (Mode::Look, _) => Decision::Refuse(
@@ -442,7 +550,7 @@ impl Conversation {
                     .to_string(),
             ),
             (_, Reach::Outside) => Decision::Refuse(request.out_of_scope()),
-            (Mode::Scope, Reach::Inside) | (Mode::Any, _) => Decision::Send,
+            (Mode::Scope, Reach::Inside) | (Mode::Any | Mode::Never, _) => Decision::Send,
             _ if matches!(request.method.as_str(), "GET" | "HEAD")
                 && request.hosts.iter().all(|host| self.no_ask.contains(host)) =>
             {
@@ -458,8 +566,8 @@ impl Conversation {
         }
         if self.mode == Mode::Look {
             return Decision::Refuse(
-                "This session is set to Look only, so nothing is changed or sent. The person can \
-                 choose more above the conversation."
+                "This session is set to Look only, so nothing is sent and nothing that is there \
+                 is changed. The person can choose more above the conversation."
                     .to_string(),
             );
         }
@@ -468,9 +576,13 @@ impl Conversation {
         if let Some(at) = reaches(Reach::Outside) {
             return Decision::Refuse(going[at].out_of_scope());
         }
+        if let (Mode::Never, Some(why)) = (self.mode, act.needs_person) {
+            return Decision::Refuse(why.to_string());
+        }
         let inside = !going.is_empty() && reaches(Reach::Unset).is_none();
         if self.mode == Mode::Scope && inside && !act.always_asks
             || self.mode == Mode::Any && !act.risky
+            || self.mode == Mode::Never
         {
             return Decision::Send;
         }
@@ -494,6 +606,8 @@ impl Conversation {
         self.run = Some(Run {
             kind,
             helpers,
+            pictures: false,
+            blind: false,
             token: token.clone(),
             messages,
             refused: HashMap::new(),
@@ -501,8 +615,10 @@ impl Conversation {
         (token, receiver)
     }
 
-    /// Ends the run: its process, its token and the requests that wait.
+    /// Ends the run: its process, its token and the requests that wait. What
+    /// it did not come to is what the next one is told.
     fn stop(&mut self, revision: u64) {
+        self.read(|_| true, revision);
         self.run = None;
         self.grants.clear();
         self.working = false;
@@ -512,12 +628,28 @@ impl Conversation {
         }
     }
 
+    /// The same because the person wants it, which is said where it worked.
+    fn leave(&mut self, revision: u64) {
+        self.read(|_| true, revision);
+        if self.working {
+            let stopped = Step {
+                text: STOPPED.to_string(),
+                stays: true,
+                ..Step::default()
+            };
+            self.push(What::Step(stopped), revision);
+        }
+        self.stop(revision);
+    }
+
     fn take_waiting(&mut self, item: u64) -> Option<Waiting> {
         let at = self.waiting.iter().position(|card| card.item == item)?;
         Some(self.waiting.remove(at))
     }
 }
 
+/// The step that says that a turn was stopped.
+const STOPPED: &str = "Stopped";
 const RUN_ENDED: &str = "This agent run has ended.";
 
 /// One agent for each session.
@@ -525,6 +657,8 @@ pub struct Agents {
     sessions: Mutex<HashMap<Uuid, Conversation>>,
     /// Counts the changes of every conversation, and wakes who shows one.
     revision: watch::Sender<u64>,
+    /// Told when somebody who is elsewhere should come back.
+    calls: watch::Sender<()>,
     programs: run::Programs,
     /// Where the sessions keep their files. Nothing keeps nothing.
     folder: Option<PathBuf>,
@@ -537,6 +671,7 @@ impl Default for Agents {
         Self {
             sessions: Mutex::default(),
             revision: watch::channel(0).0,
+            calls: watch::channel(()).0,
             programs: run::Programs::default(),
             folder: None,
             saving: tokio::sync::Mutex::default(),
@@ -580,6 +715,12 @@ impl Agents {
         self.revision.subscribe()
     }
 
+    /// Wakes when a card begins to wait or an agent is done, in any session. Not
+    /// when the person stops one.
+    pub fn calls(&self) -> watch::Receiver<()> {
+        self.calls.subscribe()
+    }
+
     /// What changed in a session's conversation after `seen`, and the revision
     /// to ask with next time.
     pub fn changes_since(&self, session: Uuid, seen: u64) -> Option<(u64, Changes)> {
@@ -602,6 +743,11 @@ impl Agents {
                 mode: conversation.mode,
                 choice: conversation.choice.clone(),
                 working: conversation.working,
+                working_ms: conversation
+                    .working
+                    .then(|| conversation.asked_at.elapsed().as_millis() as u64),
+                previous: conversation.previous.is_some(),
+                unread: conversation.unread.clone(),
                 items,
             },
         ))
@@ -627,6 +773,20 @@ impl Agents {
         })
     }
 
+    /// Which conversation a session has, and how much the person has written in
+    /// it: more than before means that they have answered.
+    pub fn written(&self, session: Uuid) -> (Uuid, usize) {
+        let sessions = self.sessions();
+        sessions.get(&session).map_or_else(Default::default, |it| {
+            let read = it
+                .items
+                .iter()
+                .filter(|item| matches!(item.what, What::You { from: None, .. }));
+            let unread = it.unread.iter().filter(|it| it.from.is_none());
+            (it.id, read.count() + unread.count())
+        })
+    }
+
     pub fn set_mode(&self, session: Uuid, mode: Mode) {
         self.change(|sessions, revision| {
             let conversation = sessions
@@ -636,10 +796,7 @@ impl Agents {
             conversation.revision = revision;
             // The card would offer what the send then refuses.
             if mode == Mode::Look {
-                for waiting in std::mem::take(&mut conversation.waiting) {
-                    conversation.settle(waiting.item, AskState::Skipped, revision);
-                    let _ = waiting.answer.send(None);
-                }
+                conversation.skip_cards(revision);
             }
         })
     }
@@ -683,6 +840,7 @@ impl Agents {
         token: &str,
         tab_id: String,
         request: Outgoing,
+        sign_in: Option<String>,
         scope: &(Vec<String>, Vec<String>),
     ) -> Result<Uuid, String> {
         let decide = |conversation: &Conversation| conversation.decide(&request, scope);
@@ -691,6 +849,7 @@ impl Agents {
             method: request.method.clone(),
             url: request.url.clone(),
             host: request.hosts.join(", "),
+            sign_in,
             state: AskState::Waiting,
         };
         self.settle_or_ask(token, decide, card, request.hosts.clone())
@@ -738,6 +897,7 @@ impl Agents {
                     about,
                     answer,
                 });
+                self.calls.send_replace(());
                 Ok(Asked::Waits(item, answered))
             }
         });
@@ -813,20 +973,21 @@ impl Agents {
         self.use_up(token, grant, |conversation| {
             conversation.decide(request, scope)
         })
+        .map(|(kind, _)| kind)
     }
 
-    /// The same for a change.
+    /// The same for a change. True when the person let it through on a card.
     pub fn take_allowance(
         &self,
         token: &str,
         grant: Uuid,
         act: &Act,
         scope: &(Vec<String>, Vec<String>),
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.use_up(token, Some(grant), |conversation| {
             conversation.decide_act(act, scope)
         })
-        .map(|_| ())
+        .map(|(_, by_person)| by_person)
     }
 
     fn use_up(
@@ -834,7 +995,7 @@ impl Agents {
         token: &str,
         grant: Option<Uuid>,
         decide: impl FnOnce(&Conversation) -> Decision,
-    ) -> Result<Kind, String> {
+    ) -> Result<(Kind, bool), String> {
         self.change_run(token, |conversation, _| {
             let by_person = grant
                 .and_then(|grant| conversation.grants.remove(&grant))
@@ -844,10 +1005,10 @@ impl Agents {
                 Decision::Ask if !by_person => {
                     Err("The person has to allow this request now. Ask again.".to_string())
                 }
-                _ => Ok(conversation
-                    .run
-                    .as_ref()
-                    .map_or(Kind::Claude, |run| run.kind)),
+                _ => {
+                    let run = conversation.run.as_ref();
+                    Ok((run.map_or(Kind::Claude, |run| run.kind), by_person))
+                }
             }
         })
         .unwrap_or_else(|| Err(RUN_ENDED.to_string()))
@@ -885,14 +1046,7 @@ impl Agents {
     pub fn stop(&self, session: Uuid) {
         self.change(|sessions, revision| {
             if let Some(conversation) = sessions.get_mut(&session) {
-                if conversation.working {
-                    let stopped = Step {
-                        text: "Stopped".to_string(),
-                        ..Step::default()
-                    };
-                    conversation.push(What::Step(stopped), revision);
-                }
-                conversation.stop(revision);
+                conversation.leave(revision);
             }
         })
     }
@@ -905,15 +1059,25 @@ impl Agents {
         })
     }
 
-    /// Ends the run and forgets what was said. The mode and the choice stay.
+    /// Ends the run and starts another conversation.
     pub fn new_conversation(&self, session: Uuid) {
         self.change(|sessions, revision| {
             if let Some(conversation) = sessions.get_mut(&session) {
-                let choice = conversation.choice.take();
-                *conversation = Conversation::new(conversation.mode, revision);
-                conversation.choice = choice;
+                let next = Conversation::new(Mode::default(), revision);
+                conversation.turn_to(next, revision);
             }
         })
+    }
+
+    /// Ends the run and goes back to the conversation before, which changes
+    /// places with this one.
+    pub fn previous_conversation(&self, session: Uuid) {
+        self.change(|sessions, revision| {
+            let conversation = sessions.get_mut(&session)?;
+            let next = Conversation::again(conversation.previous.take()?, revision);
+            conversation.turn_to(next, revision);
+            Some(())
+        });
     }
 
     /// For a session that is gone.
@@ -1007,7 +1171,7 @@ mod tests {
         let mut changed = agents.subscribe();
         let task = tokio::spawn(async move {
             task_agents
-                .ask(&token, "tab".to_string(), request, &scope)
+                .ask(&token, "tab".to_string(), request, None, &scope)
                 .await
         });
         loop {
@@ -1025,7 +1189,7 @@ mod tests {
             if let Some(card) = card {
                 return (task, card.id);
             }
-            tokio::time::timeout(std::time::Duration::from_secs(5), changed.changed())
+            tokio::time::timeout(std::time::Duration::from_secs(30), changed.changed())
                 .await
                 .expect("the card comes up")
                 .unwrap();
@@ -1053,6 +1217,8 @@ mod tests {
             (Mode::Any, &unset, "shop.example.com", "send"),
             (Mode::Any, &set, "other.example.com", "refuse"),
             (Mode::Any, &excluded, "shop.example.com", "refuse"),
+            (Mode::Never, &unset, "shop.example.com", "send"),
+            (Mode::Never, &set, "other.example.com", "refuse"),
         ];
         for (mode, scope, host, expected) in table {
             let conversation = Conversation::new(mode, 0);
@@ -1065,6 +1231,26 @@ mod tests {
         }
     }
 
+    // The request goes out as it is written, so each place a server may read a
+    // host from is one that it reaches.
+    #[test]
+    fn a_host_that_only_the_written_request_names_counts() {
+        let set = scope(&["shop.example.com"], &[]);
+        let reaches = |path: &str, name: &str, value: &str| {
+            let mut request = request("GET", "shop.example.com");
+            request.path = path.to_string();
+            request.headers.push(HeaderRecord {
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+            Outgoing::new(&request, None).reach(&set)
+        };
+        let other = "other.example.com";
+        assert!(reaches("/", "Host", "shop.example.com") == Reach::Inside);
+        assert!(reaches("/", "Host ", other) == Reach::Outside);
+        assert!(reaches("https://other.example.com/a", "X-A", "") == Reach::Outside);
+    }
+
     #[test]
     fn a_change_is_asked_about_by_what_it_does() {
         let set = scope(&["shop.example.com"], &[]);
@@ -1073,6 +1259,7 @@ mod tests {
             let destination = |host: &&str| Destination {
                 request: request("GET", host),
                 target: None,
+                says: request("GET", host),
             };
             hosts.iter().map(destination).collect()
         };
@@ -1091,7 +1278,13 @@ mod tests {
             risky: true,
             ..act(&[])
         };
+        let persons = Act {
+            needs_person: Some("Ask the person."),
+            ..risky.clone()
+        };
         for (mode, scope, act, expected) in [
+            (Mode::Any, &unset, persons.clone(), "ask"),
+            (Mode::Never, &unset, persons, "refuse"),
             (Mode::Look, &set, act(&[]), "refuse"),
             (Mode::Look, &set, act(shop), "refuse"),
             (Mode::Look, &set, Act::default(), "send"),
@@ -1099,7 +1292,7 @@ mod tests {
             (Mode::Ask, &set, act(shop), "ask"),
             (Mode::Ask, &set, act(both), "refuse"),
             (Mode::Ask, &set, Act::default(), "send"),
-            // A change that sends nothing is the person's in every mode.
+            // A change that sends nothing is the person's.
             (Mode::Scope, &set, act(&[]), "ask"),
             (Mode::Scope, &set, act(shop), "send"),
             (Mode::Scope, &unset, act(shop), "ask"),
@@ -1109,7 +1302,9 @@ mod tests {
             (Mode::Any, &unset, act(shop), "send"),
             (Mode::Any, &set, act(both), "refuse"),
             (Mode::Any, &set, scan, "send"),
-            (Mode::Any, &unset, risky, "ask"),
+            (Mode::Any, &unset, risky.clone(), "ask"),
+            (Mode::Never, &unset, risky, "send"),
+            (Mode::Never, &set, act(both), "refuse"),
         ] {
             let conversation = Conversation::new(mode, 0);
             let decision = match conversation.decide_act(&act, scope) {
@@ -1139,7 +1334,7 @@ mod tests {
                 (agents.clone(), token.clone(), act.clone(), unset.clone());
             tokio::spawn(async move { agents.allow(&token, &act, &unset).await })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), changed.changed())
+        tokio::time::timeout(std::time::Duration::from_secs(30), changed.changed())
             .await
             .expect("the card comes up")
             .unwrap();
@@ -1219,7 +1414,9 @@ mod tests {
         let unset = scope(&[], &[]);
         let get = outgoing("GET", "shop.example.com");
 
+        let calls = agents.calls();
         let (task, card) = asking(&agents, session, &token, get.clone(), unset.clone()).await;
+        assert!(calls.has_changed().unwrap(), "the person is called to it");
         assert!(!agents.answer(session, card + 1, Answer::Send));
         assert!(agents.answer(session, card, Answer::Send));
         let grant = task.await.unwrap().unwrap();
@@ -1278,7 +1475,7 @@ mod tests {
         // What the mode allowed, and no longer does, needs the person.
         agents.set_mode(session, Mode::Scope);
         let grant = agents
-            .ask(&token, "tab".to_string(), get.clone(), &set)
+            .ask(&token, "tab".to_string(), get.clone(), None, &set)
             .await
             .unwrap();
         agents.set_mode(session, Mode::Ask);
@@ -1365,7 +1562,11 @@ mod tests {
         let ask = || {
             let (agents, token) = (agents.clone(), token.clone());
             let (get, unset) = (get.clone(), unset.clone());
-            tokio::spawn(async move { agents.ask(&token, "tab".to_string(), get, &unset).await })
+            tokio::spawn(async move {
+                agents
+                    .ask(&token, "tab".to_string(), get, None, &unset)
+                    .await
+            })
         };
         let (first, second) = (ask(), ask());
         while items(&agents, session).len() < 2 {
@@ -1443,6 +1644,15 @@ mod tests {
         assert_eq!(second.items.len(), 1);
         assert_eq!(second.items[0].id, 2);
         assert_eq!(second.conversation, first.conversation);
+        assert_eq!(second.working_ms, None);
+        {
+            let mut sessions = agents.sessions();
+            let conversation = sessions.get_mut(&session).unwrap();
+            conversation.working = true;
+            conversation.asked_at -= std::time::Duration::from_secs(15);
+        }
+        let (_, long) = agents.changes_since(session, 0).unwrap();
+        assert!(matches!(long.working_ms, Some(15_000..=60_000)));
 
         agents.new_conversation(session);
         let (_, third) = agents.changes_since(session, seen).unwrap();

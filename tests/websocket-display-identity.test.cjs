@@ -121,8 +121,8 @@ for (const [label, payload] of [["null", null], ["empty object", {}], ["array", 
   test(`${label} detail cannot masquerade as the selected saved connection and supports retry`, async () => {
     const f = fixture(); f.click("fixture-a"); f.succeed(0, payload); await tick();
     assert.equal(f.state.selectedWebsocketRecord, null);
-    assert.match(f.els.websocketHandshakeCM.textContent, /Failed to load selected WebSocket session/);
-    assert.match(f.els.websocketFramesBody.innerHTML, /Select the session again/);
+    assert.match(f.els.websocketHandshakeCM.textContent, /Could not load the WebSocket connection/);
+    assert.match(f.els.websocketFramesBody.innerHTML, /Select the connection again/);
     assert.equal(f.c._websocketDetailPendingPromise, null);
     f.click("fixture-a"); f.succeed(1, record("fixture-a")); await tick();
     assert.equal(f.state.selectedWebsocketRecord.id, "fixture-a");
@@ -142,7 +142,7 @@ for (const failure of ["network", "JSON", "HTTP"]) {
     assert.equal(f.state.selectedWebsocketRecord, null);
     assert.equal(f.state.selectedFrameIdx, null, "an unavailable record cannot keep a selected frame");
     assert.equal(f.els.frameDetailPanel.classList.contains("hidden"), true);
-    assert.match(f.els.websocketHandshakeCM.textContent, /Failed to load selected WebSocket session/);
+    assert.match(f.els.websocketHandshakeCM.textContent, /Could not load the WebSocket connection/);
     f.click("fixture-a"); f.succeed(2, record("fixture-a")); await tick(); f.clickFrame(0);
     assert.equal(f.state.selectedFrameIdx, 0); assert.equal(f.els.frameDetailPanel.classList.contains("hidden"), false);
   });
@@ -214,7 +214,7 @@ test("empty frames render a completed empty state instead of a loading or failur
 for (const trigger of ["row click", "keyboard selection", "scheduled refresh"]) {
   test(`${trigger} retry replaces the previous failure with a loading state immediately`, async () => {
     const f = fixture(); f.click("fixture-a"); f.requests[0].reject(new Error("Synthetic failure")); await tick();
-    assert.match(f.els.websocketHandshakeCM.textContent, /Failed to load/);
+    assert.match(f.els.websocketHandshakeCM.textContent, /Could not load/);
     let loading;
     if (trigger === "row click") f.click("fixture-a");
     if (trigger === "keyboard selection") loading = f.c.selectWebsocketSession("fixture-a");
@@ -222,7 +222,7 @@ for (const trigger of ["row click", "keyboard selection", "scheduled refresh"]) 
       f.c.scheduleSelectedWebsocketDetailRefresh("fixture-a", 1);
       const id = f.c._websocketDetailRefreshTimer, callback = f.timers.get(id); f.timers.delete(id); callback();
     }
-    assert.match(f.els.websocketHandshakeCM.textContent, /Loading selected WebSocket session/);
+    assert.match(f.els.websocketHandshakeCM.textContent, /Loading the connection/);
     assert.match(f.els.websocketFramesBody.innerHTML, /Loading captured frames/);
     assert.equal(f.requests.length, 2);
     f.succeed(1, record("fixture-a")); if (loading) await loading; await tick();
@@ -293,7 +293,7 @@ for (const failure of ["network", "HTTP", "JSON"]) {
     if (failure === "JSON") body.reject(new Error("Old fixture JSON failure"));
     await tick(); assert.equal(f.view(), before); assert.equal(f.timers.has(timer), true);
     const callback = f.timers.get(timer); f.timers.delete(timer); callback();
-    assert.match(f.els.websocketHandshakeCM.textContent, /Loading selected WebSocket session/);
+    assert.match(f.els.websocketHandshakeCM.textContent, /Loading the connection/);
     f.succeed(2, record("fixture-c")); await tick();
     assert.equal(f.state.selectedWebsocketRecord.id, "fixture-c");
     assert.equal(f.c._websocketDetailLoadingTimer, null);

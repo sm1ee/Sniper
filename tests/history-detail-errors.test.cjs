@@ -35,10 +35,10 @@ function fixture() {
     };
   };
   const els = {};
-  for (const name of ["historyTableBody", "trafficRegion", "detailTitle", "detailTags", "protocolStrip", "attributesCount",
+  for (const name of ["historyTableBody", "trafficRegion", "detailTitle", "detailTags", "notesPanel",
     "requestHeaderCount", "responseHeaderCount", "summaryList", "requestHeadersBody", "responseHeadersBody", "notesCard",
     "requestView", "requestLines", "responseView", "responseLines", "requestSearchInput", "responseSearchInput",
-    "requestSearchMeta", "responseSearchMeta", "requestMrToggle", "responseMrToggle", "historyMeta", "liveStatus"]) els[name] = node();
+    "requestSearchMeta", "responseSearchMeta", "requestMrToggle", "responseMrToggle", "historyMeta", "lowerWorkbench"]) els[name] = node();
   for (const id of ["fixture-a", "fixture-b", "fixture-c"]) {
     const row = node(); row.dataset.id = id; row.closest = selector => selector === ".history-row" ? row : null; rows.set(id, row);
   }
@@ -50,8 +50,8 @@ function fixture() {
     "selectHistoryTransaction", "loadTransactionDetail", "canReuseSelectedHistoryRecord", "historyRecordSummarySignature",
     "currentSessionId", "transactionPath", "sessionQueryPath", "getHistoryItem", "rebuildHistoryItemIndex", "updateHistorySelection",
     "cancelHistoryDetailLoading", "scheduleHistoryDetailLoading", "renderDetail", "renderEmptyDetail", "renderLoadingDetail",
-    "shownResponseView", "responseRenders", "renderMessagePanes", "renderViewTabs", "getHistoryPacketViewer", "createPacketViewerController", "normalizedHeaders", "renderSummaryRows", "renderHeaderList", "renderProtocolStrip",
-    "inferProtocolState", "formatTimestamp", "formatSize", "escapeHtml", "buildMessagePresentation", "buildRawRequest",
+    "shownResponseView", "responseRenders", "renderMessagePanes", "renderViewTabs", "getHistoryPacketViewer", "createPacketViewerController", "normalizedHeaders", "renderSummaryRows", "renderHeaderList", "recordProtocol",
+    "displayHost", "extractHostPort", "defaultSummaryPortForScheme", "formatTimestamp", "formatSize", "escapeHtml", "buildMessagePresentation", "buildRawRequest",
     "buildRawRequestHead", "buildRawResponse", "buildRawResponseHead", "renderBody", "safeDecodeBase64", "mergeHeaders", "headerNameEquals",
     "clearHttpHistorySelectionPreview", "clearHttpHistoryLoadedRowsForPendingQuery", "adjustHistoryPagingAfterLocalRemoval",
     "refreshHistoryPagingCursorFromItems", "isKnownCount", "canUseSequenceCursorForHistoryPaging",
@@ -100,6 +100,15 @@ function fixture() {
   return { c, state, els, requests, errors, timers, rows, previews, click, succeed, runTimers, view };
 }
 
+test("the panes are blank only while no request is chosen, never over what went wrong", async () => {
+  const f = fixture(), blank = () => f.els.lowerWorkbench.classList.contains("is-empty");
+  assert.equal(blank(), true);
+  f.click("fixture-a"); f.succeed(0, record("fixture-a")); await tick();
+  assert.equal(blank(), false);
+  f.click("fixture-b"); f.requests[1].reject(new Error("Synthetic transport failure")); await tick();
+  assert.equal(blank(), false, "the text of the failure stays in sight");
+});
+
 for (const priorDetail of [false, true]) {
   for (const failure of ["network", "abort", "JSON", "HTTP", "null record", "missing ID", "wrong ID"]) {
     test(`${failure} failure ${priorDetail ? "after a rendered row" : "from initial state"} ends loading and supports a same-row retry`, async () => {
@@ -117,16 +126,16 @@ for (const priorDetail of [false, true]) {
       await tick();
       assert.equal(f.state.loadingDetailId, null);
       assert.equal(f.timers.size, 0, "failure cancels the delayed loading placeholder");
-      assert.match(f.els.requestView.textContent, /Failed to load selected transaction/);
+      assert.match(f.els.requestView.textContent, /The request could not be loaded/);
       assert.match(f.els.responseView.textContent, /Select the row again to retry/);
-      assert.match(f.els.summaryList.innerHTML, /Failed to load selected transaction/);
+      assert.match(f.els.summaryList.innerHTML, /The request could not be loaded/);
       assert.doesNotMatch(f.view(), /x-fixture-(?:request|response)/, "previous row cannot masquerade as failed detail");
       const failedView = f.view(); f.runTimers(); assert.equal(f.view(), failedView);
       f.click("fixture-a"); f.succeed(f.requests.length - 1, record("fixture-a")); await tick();
       assert.equal(f.state.selectedRecord.id, "fixture-a");
       assert.match(f.els.requestView.textContent, /x-fixture-request: fixture-a/);
       assert.match(f.els.responseView.textContent, /x-fixture-response: fixture-a/);
-      assert.doesNotMatch(f.view(), /Failed to load/);
+      assert.doesNotMatch(f.view(), /Could not load/);
     });
   }
 }
@@ -185,12 +194,12 @@ test("an older success cannot erase the newest same-row failure or restore its r
   const before = f.view();
   f.succeed(0, record("fixture-a")); f.succeed(1, record("fixture-b")); await tick();
   assert.equal(f.view(), before);
-  assert.match(f.previews.at(-1).note, /Failed to load/);
+  assert.match(f.previews.at(-1).note, /could not be loaded/);
   f.state.messageViews.response = "render"; f.c.renderMessagePanes();
   assert.match(f.previews.at(-1).note, /Select the row again to retry/);
   f.c.clearHttpHistorySelectionPreview();
   assert.equal(f.state.historyDetailError || "", "");
-  assert.doesNotMatch(f.els.requestView.textContent, /Failed to load/);
+  assert.doesNotMatch(f.els.requestView.textContent, /could not be loaded/);
 });
 
 test("a confirmed 404 still removes only the selected missing row and loads its neighbor", async () => {

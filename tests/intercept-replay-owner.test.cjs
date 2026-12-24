@@ -23,7 +23,7 @@ function fixture(){
   copyTextToClipboard(){assert.fail('No clipboard operation permitted');},recordToFormat(){assert.fail('No export operation permitted');},
  });
  const inertFetch=c.fetch;c.fetch=(path,options)=>{assert.equal(options,undefined);assert.match(path,/^\/api\/(?:intercepts\/held-a|workspace-state)\?session_id=session-[ab]$/);return inertFetch(path,options);};
- for(const name of ['runInterceptMenuAction','loadInterceptForMenu','createRecordClipboardOwner','openInterceptContextMenu','closeInterceptContextMenu','closeContextMenu','requireOkResponse','readApiErrorMessage','formatStructuredApiErrorMessage','handleClipboardActionError','applyWorkspaceState']){
+ for(const name of ['runInterceptMenuAction','openHeldRequestInReplay','interceptDraftForReplay','loadInterceptForMenu','createRecordClipboardOwner','openInterceptContextMenu','closeInterceptContextMenu','closeContextMenu','requireOkResponse','readApiErrorMessage','formatStructuredApiErrorMessage','handleClipboardActionError','applyWorkspaceState']){
   const match=appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`,'m'));assert.ok(match,name);vm.runInContext(match[0],c);
  }
  vm.runInContext('let interceptContextMenuTargetId = null; let interceptContextMenuClipboardOwner = null;',c);

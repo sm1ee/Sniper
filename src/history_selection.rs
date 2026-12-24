@@ -1,13 +1,14 @@
 //! Strict, session-pinned selection for managing saved HTTP records.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use rsa::sha2::{Digest, Sha256};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    agent::hidden::Unseen,
     model::TransactionSummary,
-    store::{ListFilters, TransactionStore},
+    store::{extract_host_port, ListFilters, TransactionStore},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,6 +33,9 @@ pub struct HistorySelection {
     pub mime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_token: Option<String>,
+    /// What the agent that asks is not shown.
+    #[serde(skip)]
+    pub unseen: Option<Unseen>,
 }
 
 impl HistorySelection {
@@ -45,6 +49,7 @@ impl HistorySelection {
             since: self.since.clone(),
             mime: self.mime.clone(),
             limit: Some(0),
+            unseen: self.unseen.clone(),
             ..Default::default()
         }
     }
@@ -90,7 +95,7 @@ impl HistorySelection {
         &self,
         store: &TransactionStore,
     ) -> Result<Vec<TransactionSummary>, String> {
-        let filters = if self.ids.is_empty() {
+        let mut filters = if self.ids.is_empty() {
             self.filters()
         } else {
             ListFilters {
@@ -98,6 +103,14 @@ impl HistorySelection {
                 ..Default::default()
             }
         };
+        // The list takes a part of a name, which here would take the rows of
+        // another host with it. So the host is read as Scope reads one, and its
+        // port, which Scope leaves out, by the filter there is for that.
+        if let Some(host) = filters.host.take() {
+            filters.port = extract_host_port(&host).map(str::to_string);
+            filters.scope_patterns = vec![host];
+            filters.in_scope_only = true;
+        }
         let mut rows = store.list(&filters).await;
         if !self.ids.is_empty() {
             let ids: HashSet<_> = self.ids.iter().copied().collect();
@@ -109,6 +122,15 @@ impl HistorySelection {
         rows.sort_unstable_by_key(|row| row.id);
         Ok(rows)
     }
+}
+
+/// How many of the rows each host has, by the name History shows.
+pub fn host_counts(rows: &[TransactionSummary]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        *counts.entry(row.host.as_str()).or_default() += 1;
+    }
+    counts
 }
 
 pub fn selection_token(session_id: Uuid, rows: &[TransactionSummary]) -> String {

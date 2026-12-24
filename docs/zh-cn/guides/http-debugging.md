@@ -8,7 +8,7 @@ Sniper 是一个拦截代理。本指南说明如何查看客户端经由它发�
 
 ## 启动 Sniper
 
-`sniper-desktop` 是带窗口的桌面应用，代理在进程内运行；`sniper` 是无窗口的同一服务端。两者默认在 `127.0.0.1:8080` 接收代理流量。`sniper` 在 `127.0.0.1:23001` 提供 UI 和本地 API；`sniper-desktop` 每次启动默认选取空闲端口（除非设置了 `SNIPER_UI_ADDR`），可在 **Capture ▸ Settings ▸ Runtime details** 的 **UI listener** 处查看。
+`sniper-desktop` 是带窗口的桌面应用，代理在进程内运行；`sniper` 是无窗口的同一服务端。两者默认在 `127.0.0.1:8080` 接收代理流量。`sniper` 在 `127.0.0.1:23001` 提供 UI 和本地 API；`sniper-desktop` 每次启动默认选取空闲端口（除非设置了 `SNIPER_UI_ADDR`），可在 **Settings ▸ Runtime** 的 **UI listener** 处查看。
 
 Sniper 会锁定其数据目录，若在同一目录启动第二个实例，进程会退出并报错 `another Sniper runtime is already using data dir ...`。请使用独立的数据目录和端口启动临时实例来演练以下步骤，不要动你正在使用的会话。下面的临时实例 UI 位于 `http://127.0.0.1:18901`。
 
@@ -81,7 +81,7 @@ curl -s -x http://127.0.0.1:18902 -X POST http://127.0.0.1:18911/api/orders \
 <a id="or-open-a-browser-that-is-already-wired"></a>
 ### 或直接打开已配好代理的浏览器
 
-Sniper 也可以直接启动一个配好代理和证书的浏览器：点击顶栏或空历史记录中的 **Open browser**。旁边的下拉箭头列出所有已知浏览器、标出当前默认项，并提供 **Make default**。另有两项复选框仅对本次启动生效：**Let an agent drive it**（`--agent`）和 **Throwaway profile (discard logins on quit)**（`--fresh`）。
+Sniper 也可以直接启动一个配好代理和证书的浏览器：点击顶栏或空历史记录中的 **Open browser**。旁边的下拉箭头列出已安装的浏览器、标出当前默认项，并提供 **Make default**；**More browsers…** 显示其余浏览器及其安装链接。另有两项复选框仅对本次启动生效：**Let an agent drive it**（`--agent`）和 退出浏览器时即删除的 **Throwaway profile**（`--fresh`）。
 
 从 CLI 启动：
 
@@ -228,7 +228,7 @@ console.log(String(await page.snapshot()));
 
 ## 渲染响应
 
-HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 iframe 中渲染 HTML 和图片，默认禁用脚本、表单、链接和网络访问。打开 **Settings ▸ Display ▸ Render ▸ Load images, styles and fonts** 后，它会经由 Sniper 和代理链拉取页面引用的图片、样式表和字体。这些请求会发往目标站点及页面引用的任何其他主机，且不会记入 HTTP 历史。脚本始终不会执行。
+HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 iframe 中渲染 HTML 和图片，默认禁用脚本、表单、链接和网络访问。打开 **Settings ▸ Display ▸ Load images, styles and fonts in Render** 后，它会经由 Sniper 和代理链拉取页面引用的图片、样式表和字体。这些请求会发往目标站点及页面引用的任何其他主机，且不会记入 HTTP 历史。脚本始终不会执行。
 
 ## 在历史记录中查看 Findings
 
@@ -243,7 +243,7 @@ curl -s -x http://127.0.0.1:18902 http://sniper/cert/root.pem -o /tmp/sniper-doc
 openssl x509 -in /tmp/sniper-doc-root-ca.pem -noout -subject -issuer -dates
 ```
 
-在走代理的浏览器中打开 `http://sniper`（或 `https://sniper`），页面提供 **Download PEM** 和 **Download DER** 按钮。DER 格式也可从 `http://sniper/cert/root.der` 或本地 API 的 `/api/certificates/root.der` 下载。在桌面 UI 中，**Capture ▸ Settings ▸ Root CA** 可直接打开存放证书的目录。
+在走代理的浏览器中打开 `http://sniper`（或 `https://sniper`），页面提供 **Download PEM** 和 **Download DER** 按钮。DER 格式也可从 `http://sniper/cert/root.der` 或本地 API 的 `/api/certificates/root.der` 下载。在桌面 UI 中，**Settings ▸ Runtime ▸ Certificate authority ▸ Open folder** 可直接打开存放证书的目录。
 
 任何信任该根 CA 的设备都会接受持有其私钥者为*任意*主机签发的证书，而该私钥明文存放在你的数据目录中。只在测试机上信任它，测试结束后及时移除。
 
@@ -328,8 +328,8 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 ## 能力边界
 
 - Sniper 只能捕获走代理的客户端流量。
-- 启用证书固定（certificate pinning）的应用会拒绝 Sniper 的根 CA。在 **Capture ▸ Settings** 的 **TLS passthrough** 中加入其主机名，即可不解密直接透传。
-- MITM 路径面向客户端侧使用 HTTP/1.1，不适合排查 HTTP/2 专有问题。
+- 启用证书固定（certificate pinning）的应用会拒绝 Sniper 的根 CA。在 **Capture ▸ Settings** 的 **TLS passthrough** 中加入其主机名，即可不解密直接透传。HTTP 历史中请求数旁的 **hosts not read** 会列出应用拒绝证书或断开连接的主机，并可在那里直接透传。`sniper-cli capture http unread` 输出同一列表。
+- MITM 路径面向客户端侧使用 HTTP/1.1，只提供 HTTP/2 的客户端（如 gRPC 客户端）除外。因此不适合排查浏览器的 HTTP/2 专有问题。
 - `sniper-cli manifest` 列出 CLI 支持的全部操作；历史视图的 In scope 开关和 Tools 标签页不在其中。
 - Findings 仅来自对已捕获流量的被动扫描，不会自行爬取或探测目标。同一主机、端点或值的同类问题只列出一条，并链接到首次出现的请求。
 

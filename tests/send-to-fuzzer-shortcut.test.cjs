@@ -13,7 +13,7 @@ function fixture(state) {
   const run = (name) => (...args) => { sent.push([name, ...args]); return Promise.resolve(true); };
   const c = vm.createContext({
     state, els: { findingsDetailJump: { dataset: {} } }, sent, serviceMapPacketMenuTarget: null,
-    fuzzerSelectedTransactionId: () => state._fuzzerDetailRecord?.id || null,
+    fuzzerSelectedRecord: () => state._fuzzerDetailRecord || null,
     openFuzzerFromSelection: run("selection"), openFuzzerFromReplay: run("replay"), sendFindingToFuzzer: run("finding"),
     openFuzzerFromRecordLoader: (load) => run("record")(load()), runPacketMenuAction: run("packet"),
     handleSendActionError() {}, handleFindingActionError() {},

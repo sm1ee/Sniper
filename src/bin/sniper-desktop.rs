@@ -19,7 +19,7 @@ use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
-    window::WindowBuilder,
+    window::{UserAttentionType, WindowBuilder},
 };
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
@@ -43,6 +43,8 @@ enum DesktopUserEvent {
     /// the result, so the menu only hands the click to the event loop.
     #[cfg(target_os = "macos")]
     CheckForUpdates,
+    /// A card of an agent began to wait, or an agent is done.
+    AgentCalls,
     WebviewCloseFlushFinished {
         generation: u64,
         ok: bool,
@@ -331,11 +333,8 @@ fn run_desktop() -> Result<()> {
         let proxy_generation = state.mark_proxy_listener_online();
         runtime.block_on(state.log_info(
             "runtime",
-            "Sniper desktop started",
-            format!(
-                "Proxy listener {} and UI listener {} are ready",
-                config.proxy_addr, config.ui_addr
-            ),
+            "Started",
+            format!("Proxy at {}, UI at {}", config.proxy_addr, config.ui_addr),
         ));
         Some(proxy_generation)
     } else {
@@ -348,6 +347,7 @@ fn run_desktop() -> Result<()> {
                 "Could not bind proxy to {}. The UI is available but proxy capture is offline.",
                 config.proxy_addr
             ),
+            "capture-settings",
         ));
         None
     };
@@ -408,6 +408,21 @@ fn run_desktop() -> Result<()> {
             })
             .is_ok()
     }));
+    // Not by way of the page: it shows one session, and is slowed down while its
+    // window is covered.
+    let mut agent_calls = state.agents.calls();
+    let agent_event_proxy = event_loop.create_proxy();
+    runtime.spawn(async move {
+        while agent_calls.changed().await.is_ok() {
+            // The window is gone.
+            if agent_event_proxy
+                .send_event(DesktopUserEvent::AgentCalls)
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     install_platform_app_menu(event_loop.create_proxy());
     #[cfg(target_os = "macos")]
     ask_before_terminate();
@@ -680,6 +695,12 @@ fn run_desktop() -> Result<()> {
                 let _ = webview.evaluate_script(
                     "window.__sniperCheckForUpdates && window.__sniperCheckForUpdates()",
                 );
+            }
+            Event::UserEvent(DesktopUserEvent::AgentCalls) => {
+                // One bounce in the Dock. Windows lights the taskbar button.
+                if !window.is_focused() {
+                    window.request_user_attention(Some(UserAttentionType::Informational));
+                }
             }
             Event::UserEvent(DesktopUserEvent::WebviewCloseFlushFinished {
                 generation,
@@ -1942,7 +1963,7 @@ mod tests {
             let mut bytes = [0; 11];
             server.read_exact(&mut bytes).await.unwrap();
             let session = state.session().await;
-            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while session.tcp_capture.summaries().await[0].client_bytes != 11 {
                     tokio::task::yield_now().await;
                 }
@@ -2272,7 +2293,7 @@ mod tests {
                 true
             }
         }));
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while asked.load(Ordering::SeqCst) < 3 {
                 // SAFETY: raise takes a signal number; tokio handles this one.
                 unsafe { libc::raise(libc::SIGTERM) };

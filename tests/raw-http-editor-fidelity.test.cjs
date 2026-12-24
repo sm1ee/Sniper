@@ -197,3 +197,26 @@ test("exportableHeadersForUrl and fetchExportBlockedReason preserve duplicate Ho
   });
   assert.match(blocked, /custom Host/i);
 });
+
+test("a request that went out without a Host is shown and opened without one", () => {
+  const ctx = loadFunctions([
+    "buildRawRequestHead", "buildFindingsRawMessage", "findingsBodyPlaceholder", "mergeHeaders", "normalizedHeaders", "headerNameEquals",
+    "editableRequestFromRecord", "buildEditableRawRequest",
+  ], { renderBody: () => "" });
+  const shown = (http_version) => {
+    const record = {
+      scheme: "https", host: "shop.example.com", method: "GET", path: "/a", http_version,
+      request: { headers: [{ name: "X-Test", value: "1" }], body_preview: "" },
+    };
+    return [
+      ctx.buildRawRequestHead(record),
+      ctx.buildFindingsRawMessage(record, "request"),
+      ctx.buildEditableRawRequest(ctx.editableRequestFromRecord(record)),
+    ];
+  };
+  for (const version of ["HTTP/1.1", "HTTP/1.0"]) {
+    for (const text of shown(version)) assert.equal(text, `GET /a ${version}\nX-Test: 1`);
+  }
+  // HTTP/2 has it in :authority.
+  for (const text of shown("HTTP/2")) assert.equal(text, "GET /a HTTP/2\nhost: shop.example.com\nX-Test: 1");
+});

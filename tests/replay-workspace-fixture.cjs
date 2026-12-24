@@ -6,6 +6,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
 const functions = [
   "splitRawHttpMessage", "parseEditableRawRequest", "parseReplayHttpVersionToken", "headerValue", "editableRequestBodyLength", "decodedBase64Length", "validateRawHttpBodyFraming",
   "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit",
+  "followReplayRequestUrl", "urlTargetOfEdit", "requestUrlTarget",
   "adoptExternalWorkspace", "replayTabHasUncommittedEditorState", "adoptExternalReplayResult",
   "readFuzzerWorkspace", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "fuzzerWorkspaceChanged",
   "fuzzerWorkspaceAttackRecordId",
@@ -18,15 +19,15 @@ const functions = [
   "cloneEditableRequest", "normalizedHeaders", "cloneTransactionRecord", "createDefaultEditableRequest",
   "buildEditableRawRequest", "mergeHeaders", "headerNameEquals", "replayRequestTextsEquivalent",
   "replayRequestEditorText", "replayEditorShowsDraft", "prettyFormat", "prettyJsonText",
-  "getRepeaterTargetConfig", "getActiveReplayTab", "getReplayTabVisualOrder", "isReplayTabSending", "canNavigateReplayHistory", "sessionQueryPath",
+  "getRepeaterTargetConfig", "getActiveReplayTab", "getReplayTabVisualOrder", "isReplayTabSending", "canNavigateReplayHistory", "syncReplayHistoryButtons", "sessionQueryPath",
   "createReplayTab", "ensureRepeaterTab", "currentSessionId", "workspaceSnapshotMatchesActiveSession",
-  "closeRepeaterTab", "preserveActiveHttpReplayDraftBeforeNavigation", "preserveActiveHttpReplayDraftBeforeSessionChange",
+  "closeRepeaterTab", "keepClosedReplayTab", "lastClosedReplayTabs", "reopenClosedReplayTabs", "openReplayTab", "replayTabById", "preserveActiveHttpReplayDraftBeforeNavigation", "preserveActiveHttpReplayDraftBeforeSessionChange",
   "getRenderedHttpReplayDraftOwner", "isPreservedHttpReplayVersionSource",
   "canReloadWorkspaceAfterSessionAction", "reconcileSessionsAfterCompletedAction",
   "canLeaveSessionAfterDraftPreflight", "hasPendingWorkspaceStateSave",
   "validateManualRepeaterTargetInput", "isLikelyIpv6Literal",
   "persistReplayTabMetadataEdit",
-  "snapshotReplayTabsState", "cloneReplayTabState", "cloneRepeaterHistoryEntry", "restoreReplayTabsState",
+  "cloneReplayTabState", "cloneRepeaterHistoryEntry",
   "scheduleWorkspaceStateSave", "flushQueuedWorkspaceStateSave", "runQueuedWorkspaceStateSaves", "saveWorkspaceState",
   "flushWorkspaceState", "clearBypassableWorkspaceConflict", "isActiveSessionChangedConflict", "isTooManyReplayTabsError",
   "showWorkspaceConflictError", "reconcileWorkspaceConflict", "handleReplayWorkspaceRevisionConflict",
@@ -47,7 +48,7 @@ function fixture() {
   let uuid = 0, timer = 0, editor = null;
   const els = { replayRequestHighlight: { innerText: "" }, replayRequestEditor: { value: "" },
     replayHostInput: { value: "" }, replayPortInput: { value: "" }, replaySchemeSelect: { value: "https" },
-    replayBackButton: { disabled: true }, replayForwardButton: { disabled: true } };
+    replayBackButton: { disabled: true, hidden: true }, replayForwardButton: { disabled: true, hidden: true } };
   for (const input of [els.replayHostInput, els.replayPortInput]) {
     input.attributes = {};
     input.setAttribute = (name, value) => { input.attributes[name] = String(value); };
@@ -56,14 +57,15 @@ function fixture() {
   const document = { activeElement: els.replayRequestHighlight, getElementById: id => id === "replayHttpVersionSelect" ? versionSelect : null };
   const context = loadFunctions(functions, {
     state, els, document, URL, TextEncoder, Blob, Uint8Array,
-    workspacePendingReplayCloses: new Map(), workspaceReplayMetadataEdits: new WeakMap(), MAX_REPLAY_TABS: 512,
+    closedReplayTabs: [], CLOSED_REPLAY_TABS_KEPT: 20, workspacePendingReplayCloses: new Map(), workspaceReplayMetadataEdits: new WeakMap(), MAX_REPLAY_TABS: 512,
     workspaceLoaded: true, workspaceStateGeneration: 0, workspaceExternalLoadGeneration: 0, workspaceExternalAppliedGeneration: 0,
     renderedHttpReplayDraftOwner: null, sessionActivationIntent: null,
     workspaceSaveConflictPending: false, workspaceSaveConflictLatest: null, workspaceSaveCommittedSnapshot: null,
     workspaceClientId: "ui-client", workspaceSaveVersion: 0, workspaceSaveDirty: false, workspaceSaveTimer: null,
     workspaceSaveLastSnapshot: null, workspaceSaveInFlight: false, workspaceSaveLoopPromise: null,
     workspaceTabCapNoticeShown: false, workspaceResponseTrimNoticeShown: false,
-    wsTranscriptSaveTimer: null, wsTranscriptFirstDirtyAt: 0, _replaySendControllers: new Map(),
+    wsTranscriptSaveTimer: null, wsTranscriptFirstDirtyAt: 0, _replaySendControllers: new Map(), _replaySendsOut: new Set(), takeBackReplaySends() {},
+    syncReplaySendButton() {}, replayWaitText: () => "",
     WORKSPACE_UNLOAD_UNSAVED_MESSAGE: "Unsaved edits", WORKSPACE_UNLOAD_KEEPALIVE_MAX_BYTES: 60000,
     generateUuid: () => `00000000-0000-4000-8000-${String(++uuid).padStart(12, "0")}`,
     clamp: (n, low, high) => Math.min(high, Math.max(low, n)),

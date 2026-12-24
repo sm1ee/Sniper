@@ -44,7 +44,7 @@ function fixture() {
   }
   const context = loadFunctions(functions, {
     compareLoadGeneration: 0,
-    document, els, displaySettingsPreviewActive: false, displaySettingsEditedControls: new Set(), displaySettingsReturnFocus: null, activeConfirmDialog: null,
+    document, els, displaySizeTyped: false, displaySettingsReturnFocus: null, activeConfirmDialog: null,
     hydrateDisplaySettingsForm() {}, renderShortcutReference() {}, loadVulndataStatus() {}, selectSettingsTab() {},
     applyDisplaySettingsState: () => applied.push("saved"),
     saveDisplaySettingsFromForm: () => writes.push("settings"),
@@ -74,7 +74,7 @@ for (const control of ["Close", "Reset", "tab", "link", "select", "textarea"]) {
     const target = control === "Close" ? f.close : f.element({ link: "A", select: "SELECT", textarea: "TEXTAREA" }[control] || "BUTTON");
     f.display.children.push(target);
     const event = f.key("Enter", target);
-    assert.equal(f.writes.length, 0, "Close or another control must not become Apply");
+    assert.equal(f.writes.length, 0, "Close or another control must not become a save");
     assert.equal(event.defaultPrevented, false);
     if (control === "Close") assert.equal(f.display.classList.contains("hidden"), true);
   });
@@ -108,13 +108,11 @@ test("Settings opens inside the modal and Close restores the invoker", () => {
   assert.equal(f.document.activeElement, elsewhere, "closing an already hidden modal must not steal focus");
 });
 
-test("Settings Escape reverts its preview without saving and restores focus", () => {
+test("Settings Escape closes without saving and restores focus", () => {
   const f = fixture(); f.context.openDisplaySettingsModal();
-  f.context.displaySettingsPreviewActive = true;
   f.close.focus();
   f.key("Escape", f.close);
   assert.equal(f.display.classList.contains("hidden"), true);
-  assert.equal(f.context.displaySettingsPreviewActive, false);
   assert.equal(f.writes.length, 0);
   assert.equal(f.document.activeElement, f.opener);
 });
@@ -143,7 +141,8 @@ for (const action of ["Escape", "Cancel", "backdrop", "confirm"]) {
     assert.match(modal.innerHTML, /role="(?:alert)?dialog"/);
     assert.match(modal.innerHTML, /aria-modal="true"/);
     assert.match(modal.innerHTML, /aria-describedby="confirm-dialog-message"/);
-    assert.match(modal.innerHTML, /id="confirm-dialog-message"/);
+    // A path can have no place to break, and the card hides what runs out of it.
+    assert.match(modal.innerHTML, /id="confirm-dialog-message" style="[^"]*overflow-wrap: anywhere;/);
     if (action === "Escape") f.key("Escape");
     else if (action === "backdrop") modal.dispatch("click");
     else f.key("Enter", action === "confirm" ? ok : cancel);
@@ -210,19 +209,16 @@ for (const shiftKey of [false, true]) {
 
 test("composing Escape keeps Settings open until composition has ended", () => {
   const f = fixture(); f.context.openDisplaySettingsModal();
-  f.context.displaySettingsPreviewActive = true;
   const input = f.element("INPUT"); f.display.children.push(input); input.focus();
   const appliedBefore = f.applied.length;
   const composing = f.key("Escape", input, { isComposing: true });
   assert.equal(composing.defaultPrevented, false, "the IME keeps its Escape event");
   assert.equal(f.display.classList.contains("hidden"), false);
-  assert.equal(f.context.displaySettingsPreviewActive, true);
   assert.equal(f.document.activeElement, input);
   assert.equal(f.applied.length, appliedBefore); assert.equal(f.writes.length, 0);
   const ended = f.key("Escape", input, { isComposing: false });
   assert.equal(ended.defaultPrevented, true);
   assert.equal(f.display.classList.contains("hidden"), true);
-  assert.equal(f.context.displaySettingsPreviewActive, false);
   assert.equal(f.document.activeElement, f.opener);
   assert.equal(f.writes.length, 0);
 });

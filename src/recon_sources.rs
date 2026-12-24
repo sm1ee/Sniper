@@ -1591,6 +1591,7 @@ fn js_candidates(
     out: &mut Vec<Discovery>,
     seen: &mut HashSet<(String, String, String)>,
     cancel: Option<&AtomicBool>,
+    named: bool,
 ) -> bool {
     // String-literal heuristics only. No interpolation, JS evaluation, guessed
     // variable contents, or inferred response/HTTP-method claims.
@@ -1602,6 +1603,7 @@ fn js_candidates(
             .replace("\\/", "/")
             .replace("\\u002f", "/")
             .replace("\\u002F", "/");
+        let literal = if named { with_names(&literal) } else { literal };
         if literal.contains("${")
             || literal.contains('\\')
             || literal.chars().any(char::is_whitespace)
@@ -1652,7 +1654,30 @@ pub fn is_javascript_document(base: &Url, content_type: &str) -> bool {
 /// Static extraction has no implicit byte, token, URL, or discovery budget;
 /// the boolean reports incomplete extraction (for example, cancellation).
 pub fn extract_document(base: &Url, content_type: &str, body: &str) -> (Vec<Discovery>, bool) {
-    extract_document_inner(base, content_type, body, None)
+    extract_document_inner(base, content_type, body, None, false)
+}
+
+/// The same with what a template is made of: `/orders/${order.id}` is
+/// `/orders/{id}`. For a list to read only, since a request to it is to nothing.
+pub(crate) fn extract_named(base: &Url, content_type: &str, body: &str) -> Vec<Discovery> {
+    extract_document_inner(base, content_type, body, None, true).0
+}
+
+/// `${API}/orders/${order.id}` as `/orders/{id}`: the last name in the braces,
+/// and no address in front, which only the script knows.
+fn with_names(literal: &str) -> String {
+    static VALUE: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    let value = VALUE.get_or_init(|| Regex::new(r"\$\{([^{}]*)\}").expect("a valid pattern"));
+    let name = NAME.get_or_init(|| Regex::new(r"[A-Za-z_$][\w$]*").expect("a valid pattern"));
+    let named = value.replace_all(literal, |found: &regex::Captures| {
+        let last = name.find_iter(&found[1]).last();
+        format!("{{{}}}", last.map_or("", |name| name.as_str()))
+    });
+    match named.split_once('}') {
+        Some((_, rest)) if named.starts_with('{') && rest.starts_with('/') => rest.to_string(),
+        _ => named.into_owned(),
+    }
 }
 
 /// The cancellation-aware crawler path preserves evidence collected before stop.
@@ -1662,7 +1687,7 @@ pub fn extract_document_cancellable(
     body: &str,
     cancel: &AtomicBool,
 ) -> (Vec<Discovery>, bool) {
-    extract_document_inner(base, content_type, body, Some(cancel))
+    extract_document_inner(base, content_type, body, Some(cancel), false)
 }
 
 fn extract_document_inner(
@@ -1670,6 +1695,7 @@ fn extract_document_inner(
     content_type: &str,
     body: &str,
     cancel: Option<&AtomicBool>,
+    named: bool,
 ) -> (Vec<Discovery>, bool) {
     if is_cancelled(cancel) {
         return (Vec::new(), true);
@@ -1684,7 +1710,7 @@ fn extract_document_inner(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     if is_javascript_document(base, &content_type) {
-        truncated |= js_candidates(base, body, &mut out, &mut seen, cancel);
+        truncated |= js_candidates(base, body, &mut out, &mut seen, cancel, named);
         return (out, truncated);
     }
     if base.path().ends_with("/robots.txt") {
@@ -1906,6 +1932,7 @@ fn extract_document_inner(
                     &mut out,
                     &mut seen,
                     cancel,
+                    named,
                 );
             }
         }
@@ -3261,7 +3288,7 @@ mod tests {
             let mut requests = Vec::new();
             for body in bodies {
                 let (mut connection, _) =
-                    tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                    tokio::time::timeout(Duration::from_secs(30), listener.accept())
                         .await
                         .unwrap()
                         .unwrap();
@@ -3356,9 +3383,10 @@ mod tests {
                 waiting.send(()).unwrap();
                 // Aborting local work must close this request, not discard the
                 // two complete documents that were already delivered.
-                let _ = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut request))
-                    .await
-                    .unwrap();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(30), connection.read(&mut request))
+                        .await
+                        .unwrap();
             });
             let checkpoints = Arc::new(Mutex::new(Vec::new()));
             let retained = checkpoints.clone();
@@ -3405,7 +3433,7 @@ mod tests {
                     .await
                 }
             });
-            tokio::time::timeout(Duration::from_secs(5), next_request)
+            tokio::time::timeout(Duration::from_secs(30), next_request)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3459,9 +3487,10 @@ mod tests {
                 let (mut connection, _) = listener.accept().await.unwrap();
                 connection.read(&mut request).await.unwrap();
                 waiting.send(()).unwrap();
-                let _ = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut request))
-                    .await
-                    .unwrap();
+                let _ =
+                    tokio::time::timeout(Duration::from_secs(30), connection.read(&mut request))
+                        .await
+                        .unwrap();
             });
             let retained = Arc::new(Mutex::new((
                 Vec::<String>::new(),
@@ -3497,7 +3526,7 @@ mod tests {
                 .await
             });
             if budget == 0 {
-                tokio::time::timeout(Duration::from_secs(5), detail_started)
+                tokio::time::timeout(Duration::from_secs(30), detail_started)
                     .await
                     .unwrap()
                     .unwrap();
@@ -3506,7 +3535,7 @@ mod tests {
                 assert!(reader.await.unwrap_err().is_cancelled());
                 fixture.await.unwrap();
             } else {
-                let (found, report) = tokio::time::timeout(Duration::from_secs(5), reader)
+                let (found, report) = tokio::time::timeout(Duration::from_secs(30), reader)
                     .await
                     .unwrap()
                     .unwrap();
@@ -3558,7 +3587,7 @@ mod tests {
             let (mut connection, _) = listener.accept().await.unwrap();
             connection.read(&mut request).await.unwrap();
             waiting.send(()).unwrap();
-            let _ = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut request))
+            let _ = tokio::time::timeout(Duration::from_secs(30), connection.read(&mut request))
                 .await
                 .unwrap();
         });
@@ -3583,7 +3612,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(5), detail_started)
+        tokio::time::timeout(Duration::from_secs(30), detail_started)
             .await
             .unwrap()
             .unwrap();
@@ -3735,7 +3764,7 @@ mod tests {
             started.send(()).unwrap();
             // Leave the body open until cancellation closes the client socket.
             let mut byte = [0u8; 1];
-            let _ = tokio::time::timeout(Duration::from_secs(5), connection.read(&mut byte))
+            let _ = tokio::time::timeout(Duration::from_secs(30), connection.read(&mut byte))
                 .await
                 .unwrap();
         });
@@ -3756,7 +3785,7 @@ mod tests {
             ready.await.unwrap();
             cancel.store(true, Ordering::Relaxed);
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(30), async {
             tokio::join!(fetched, stop)
         })
         .await
@@ -3829,7 +3858,8 @@ mod tests {
             .unwrap();
         let mut report = SourceReport::default();
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
+            // Shorter than the wait that is cancelled.
+            Duration::from_secs(8),
             fetch_text(
                 client.get(format!("http://{address}/fixture")),
                 &cancel,

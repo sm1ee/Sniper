@@ -7,7 +7,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 const toasts = [];
 const copied = [];
 const c = loadFunctions([
-  "renderBody", "readableMessage", "prettyFormat", "prettyMarkup", "markupTagEnd", "prettyJsonText", "responseRenderModel", "copyResponseContentForRecord",
+  "renderBody", "readableMessage", "prettyFormat", "prettyMarkup", "markupTagEnd", "prettyJsonText", "responseRenderModel", "copyMessageContentForRecord",
   "binaryBodyPlaceholder", "safeDecodeBase64", "base64ToBytes", "formatSize", "buildRawResponse", "buildRawResponseHead",
   "normalizedHeaders", "headerNameEquals",
 ], {
@@ -32,7 +32,7 @@ test("or by the charset the page names itself, or else as UTF-8 with the bad byt
   assert.equal(c.renderBody(page("text/html", meta)), '<meta charset="euc-kr"><p>한글');
   assert.equal(c.renderBody(page("text/html; charset=no-such-set", ascii("한").concat(0xff))), "한\ufffd");
   const cut = page("text/html; charset=utf-8", [0xff].concat(ascii("한").slice(0, 2)), { preview_truncated: true });
-  assert.equal(c.renderBody(cut), "\ufffd\n\n[preview truncated]", "a character cut in two is not a bad one");
+  assert.equal(c.renderBody(cut), "\ufffd\n\n[body incomplete]", "a character cut in two is not a bad one");
 });
 
 test("Render and Pretty take such a page as they take any other", () => {
@@ -50,13 +50,13 @@ test("what is no text stays bytes", () => {
 });
 
 test("copying a body gives its text, and a binary one is refused", async () => {
-  await c.copyResponseContentForRecord({ status: 200, response: page("text/html; charset=euc-kr", KOREAN) }, "response-body");
+  await c.copyMessageContentForRecord({ status: 200, response: page("text/html; charset=euc-kr", KOREAN) }, "response-body");
   assert.deepEqual(copied.splice(0), ["한글"]);
   const pdf = { status: 200, response: page("application/pdf", [0x25, 0xe9]) };
   toasts.length = 0;
-  await c.copyResponseContentForRecord(pdf, "response-body");
-  await c.copyResponseContentForRecord(pdf, "response-raw");
+  await c.copyMessageContentForRecord(pdf, "response-body");
+  await c.copyMessageContentForRecord(pdf, "response-raw");
   assert.deepEqual([copied.length, toasts], [0, ["Binary body cannot be copied as text", "Binary body cannot be copied as text"]]);
-  await c.copyResponseContentForRecord(pdf, "response-headers");
+  await c.copyMessageContentForRecord(pdf, "response-headers");
   assert.equal(copied.length, 1);
 });

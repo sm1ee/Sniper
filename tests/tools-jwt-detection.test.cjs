@@ -46,7 +46,7 @@ test("a JWT opens the JWT tool once; going back sticks while the value stays a J
 test("Tools' categories carry the sliding line and the input follows a JWT", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
   const app = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
-  assert.match(html, /<ul id="tabs" class="tools-tool-list" data-tab-active="\.on">/);
-  assert.match(app, /wireTabIndicator\(document\.getElementById\("tabs"\)\)/);
+  assert.match(html, /<ul id="tabs" class="sub-tabs tools-tool-list" data-tab-active="\.on"/);
+  assert.match(app, /querySelectorAll\("\.sub-tabs[^"]*"\)\.forEach\(wireTabIndicator\)/);
   assert.match(app, /if \(!followDecoderInput\(/);
 });

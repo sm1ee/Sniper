@@ -43,7 +43,8 @@ function fixture() {
   const state = { activeTool: 'map', activeTargetView: 'service-map', replayTabs: [] };
   const els = Object.fromEntries(['dashboardShell', 'proxyShell', 'replayShell', 'toolsShell', 'fuzzerShell', 'sequenceShell', 'targetShell', 'mapShell', 'loggerShell', 'reconShell'].map(name => [name, node()]));
   const context = loadFunctions(['initializeTargetWorkspace', 'setActiveTargetView', 'retireFindingActionProgress', 'invalidateFindingNavigation', 'setActiveTool', 'renderToolPanels',
-    'loadTransactionRecordById', 'openTransactionRecordInReplay'], {
+    'loadTransactionRecordById', 'openTransactionRecordInReplay', 'openLikeRequestInReplay', 'appendUnsentReplayDraft'], {
+    MAX_REPLAY_TABS: 100, preserveActiveHttpReplayDraftBeforeSessionChange: () => true,
     window, document, URL, URLSearchParams, AbortController, state, els, mainTabs: [],
     packetViewerMarkup: null, mountServiceMapPacketViewer: null,
     workspaceStateGeneration: 1, compareLoadGeneration: 0, targetServiceMapController: null,
@@ -218,14 +219,27 @@ test('bridge preserves its successful void result instead of interpreting the op
   f.requests.at(-1).resolve(response(record()));
   assert.equal(await sending, undefined); assert.equal(f.state.replayTabs.length, 1); assert.deepEqual(f.toasts, []);
 });
+test('a request that nobody made has the headers of one to the same origin, without those of its body', async () => {
+  const f = fixture();
+  const sending = f.callbacks.sendToReplay(first, () => true, { method: 'POST', path: '/admin/{id}' });
+  const headers = [['Host', 'api.example.com'], ['Cookie', 'session=a'], ['Content-Type', 'text/plain'], ['content-length', '4'], ['If-None-Match', '"a"']]
+    .map(([name, value]) => ({ name, value }));
+  f.requests.at(-1).resolve(response({ ...record(), method: 'PUT', request: { headers, body: 'body' } }));
+  await sending;
+  assert.deepEqual(f.toasts, []);
+  const [tab] = f.state.replayTabs;
+  assert.equal(tab.sourceTransactionId, null, 'no captured answer is its own');
+  const { method, path: target, body, headers: kept } = tab.baseRequest;
+  assert.deepEqual([method, target, body], ['POST', '/admin/{id}', '']);
+  assert.equal(kept.map(({ name }) => name).join(' '), 'Host Cookie');
+});
 
 function attachSettings(f) {
   const context = f.context;
   context.els.displaySettingsModal = node(); context.els.displaySettingsModal.classList.add('hidden');
   context.els.closeDisplaySettingsButton = { focus() {} }; context.els.openDisplaySettingsButton = node();
-  Object.assign(context, { displaySettingsReturnFocus: null, displaySettingsPreviewActive: false,
-    displaySettingsEditedControls: new Set(), hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {},
-    renderShortcutReference() {}, loadVulndataStatus() {}, selectSettingsTab() {}, isModalVisible: element => !element.classList.contains('hidden') });
+  Object.assign(context, { displaySettingsReturnFocus: null, displaySizeTyped: false, hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {},
+    renderShortcutReference() {}, loadVulndataStatus() {}, loadCliPathStatus() {}, selectSettingsTab() {}, isModalVisible: element => !element.classList.contains('hidden') });
   for (const name of ['openDisplaySettingsModal', 'closeDisplaySettingsModal']) {
     const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, 'm'));
     assert.ok(match); vm.runInContext(match[0], context);

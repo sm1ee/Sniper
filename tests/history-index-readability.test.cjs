@@ -56,7 +56,8 @@ test("virtual rows keep the index cell treatment after column reordering", () =>
 test("only semantic index data cells gain horizontal room; headers and row height retain their padding", () => {
   const rule = css.match(/\.history-table td\.history-index-cell\s*\{([^}]+)\}/);
   assert.ok(rule, "Missing scoped index data-cell padding");
-  assert.equal(rule[1].trim(), "padding-inline: 4px;");
+  // The left edge is the one the other columns' text keeps to.
+  assert.equal(rule[1].trim(), "padding-inline: 12px 4px;");
   assert.match(css, /\.history-table th,\s*\.history-table td\s*\{\s*padding: 6px 12px;/);
   assert.equal((css.match(/history-index-cell/g) || []).length, 1);
 });
@@ -80,7 +81,7 @@ function layoutFixture() {
   handle.closest = () => ({ getBoundingClientRect: () => ({ width: state.historyColumnWidths.index }) });
   const c = loadFunctions([
     "clamp", "createDefaultHistoryColumnWidths", "sanitizeHistoryColumnWidths",
-    "bindHistoryColumnResizers", "applyHistoryColumnWidths",
+    "bindHistoryColumnResizers", "applyHistoryColumnWidths", "fittedHistoryColumnWidths",
   ], {
     state, document, window, historyColumnHandles: [handle],
     els: { historyTable: { querySelectorAll: () => [handle], style: { setProperty(key, value) { styles[key] = value; } } } },
@@ -97,7 +98,7 @@ test("frontend, CSS and backend index defaults and resize bounds remain unchange
   assert.equal(c.createDefaultHistoryColumnWidths().index, 48);
   assert.equal(c.sanitizeHistoryColumnWidths(undefined).index, 48);
   assert.equal(c.sanitizeHistoryColumnWidths({ host: 444 }).index, 48);
-  assert.match(css, /\.history-table \.col-index\s*\{[^}]*width: max\(var\(--history-col-index, 48px\), calc\(5ch \+ 12px\)\)/);
+  assert.match(css, /\.history-table \.col-index\s*\{[^}]*width: max\(var\(--history-col-index, 48px\), calc\(5ch \+ 20px\)\)/);
   const backendDefaults = settings.match(/fn default_history_column_widths\(\)[^]*?\n\}/)[0];
   assert.match(backendDefaults, /\("index"\.to_string\(\), 48\)/);
 });

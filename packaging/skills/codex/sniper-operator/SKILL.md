@@ -1,6 +1,6 @@
 ---
 name: sniper-operator
-description: Inspect captured HTTP/HTTPS traffic and debug APIs through a local Sniper proxy with sniper-cli. Covers captured requests and responses, replay with changes, holding and editing live traffic, TCP and UDP relay connections, scope, authorized Recon endpoint discovery, fuzzer runs, WebSocket frames, match-replace rules, tags and notes, session switching, and opening a browser wired to Sniper (ego lite, Aside, BrowserOS neo, Chrome): open it here first, then drive it with ego-browser. Not for routing LLM API calls or hosting a reverse proxy.
+description: Inspect captured HTTP/HTTPS traffic and debug APIs through a local Sniper proxy with sniper-cli. Covers captured requests and responses, replay with changes, holding and editing live traffic, TCP and UDP relay connections, scope, saved sign-ins, checking which other accounts get an endpoint's data, authorized Recon endpoint discovery, fuzzer runs, WebSocket frames, match-replace rules, tags and notes, session switching, and opening a browser wired to Sniper (ego lite, Aside, BrowserOS neo, Chrome): open it here first, then drive it with ego-browser. Not for routing LLM API calls or hosting a reverse proxy.
 ---
 
 # Sniper Operator
@@ -14,9 +14,11 @@ Drive Sniper with `sniper-cli`, not the desktop UI. Prefer `--output compact` JS
 3. For automation, use `sniper-cli call <operation> --input <json|@file|->` with names from `sniper-cli manifest`; check `schema input <operation>` and `examples <operation>` first. A successful `call` returns its result in the envelope's `data` field; legacy subcommands print raw JSON. On failure, read `error.code`, `error.retryable` and `error.hint`.
 4. For an operation with `side_effect: "write"`, run it with `--dry-run` first, review the plan, then run the same command with `--yes`. `--dry-run` does not contact Sniper, so it cannot show which records match.
 5. Do not retry a write automatically. After a failure or lost response, read the current state before another write.
-6. Send large raw requests with `--stdin` or `--request-file`. Replay target override fields set only the connection target; the raw `Host:` header stays in the request text.
+6. Send large raw requests with `--stdin` or `--request-file`. Replay target override fields set only the connection target; the raw `Host:` header stays in the request text. A request goes out as its text says, with the order and case of its headers. Sniper adds no `Host`: write it, or most servers answer 400.
 7. Captures keep cookies, authorization headers and other secrets. Summarize large or sensitive JSON responses instead of pasting them.
-8. To find where a value appears (a token, an ID, a field name), use `capture http search --value <text>`, not record-by-record reads; `capture http list --query` matches metadata only. An empty search means absence only when `complete` is `true`; otherwise `stopped_by` names the limit to raise, or `unsearchable` and `partly_searched` count the records whose bodies could not be read or are kept only in part.
+8. To find where a value appears (a token, an ID, a field name), use `capture http search --value <text>`, not record-by-record reads; `capture http list --query` matches metadata only. Its `--hide-browser-requests` leaves out what a browser sent by itself (updates, its own sign-in state) to a host that the Scope does not name. `--context 400` shows more around each place, which is enough to read client code by (`--mime javascript --value innerHTML`). An empty search means absence only when `complete` is `true`; otherwise `stopped_by` names the limit to raise, or `unsearchable` and `partly_searched` count the records whose bodies could not be read or are kept only in part.
+9. To see what a changed request changed in the response, use `capture http compare <before-uuid> <after-uuid>` instead of reading both. `real` counts the changes; entries with `noise` change by themselves. `stopped` means there may be more.
+10. Before you say that an app sends nothing to a host, read `capture http unread`: the hosts whose HTTPS Sniper could not read, and why, such as an app that refuses its certificate.
 
 ## Opening a browser
 
@@ -37,6 +39,17 @@ For a browser that sends its traffic through Sniper, run `sniper-cli capture bro
 - A browser already open on the profile with the same settings gives you another window (`"reused": true`). Different settings are refused with the reason. A DevTools port cannot be added to a running browser: quit it first, or add `--fresh` for a throwaway profile (up to eight).
 - Read every `warnings` entry and any `hint` before you rely on the browser. A browser that could not start still returns 200, and `control` is absent once it has ended.
 
+## Sign-ins, and who else gets the data
+
+- A saved sign-in is a name for the cookies and sign-in headers of a captured request (`sign-in save`), for the hosts it was saved for. `--sign-in <name>` puts it on a request and `--signed-out` takes any sign-in off: with `replay open` and `update`, `fuzzer set-template`, and `capture http replay` and `fuzzer`. What they print does not have the values. When answers look signed out, `sign-in update <name>` takes newer values from captured traffic; it sends nothing.
+- `access check` sends captured requests again as other accounts (`--as <name>`, repeated for several) and signed out (`--signed-out`): only GET and HEAD, one for each endpoint. `--dry-run` asks Sniper what would go out. Run it with `--yes` on an authorized target only, then read `access show`. A `verdict` is `same`, `different`, `refused` or `unclear`. `same` for another account where signed out is `refused` is a lead and no proof: the data may be meant for every user.
+- `findings retest` sends the requests of a finding again and says whether it is still there, for a finding of the panel's agent that has a control request. One that can change something, such as a POST, needs `--once` and goes out once: ask the user first.
+
+## Fuzzer runs
+
+- `fuzzer run` returns when the attack has ended. With `--async`, read `fuzzer results` until `status` is no longer `running`. `--sort odd` puts first the results that answered unlike the others.
+- Payloads are percent-encoded in a URL and in a form body; `--raw-payloads` sends them as they are. Everywhere else they always go in as they are.
+
 ## TCP and UDP relay
 
 Traffic that is not HTTP is under `sniper-cli tcp`. A listener relays each connection from a local port to one target and records it. CONNECT tunnels through the HTTP proxy that are neither TLS nor HTTP join the same history as `source: "connect"`, and passthrough hosts' tunnels as `source: "passthrough"`.
@@ -46,6 +59,20 @@ Traffic that is not HTTP is under `sniper-cli tcp`. A listener relays each conne
 - Intercept holds reads, not messages: `tcp intercept set --enabled true [--filter <text>]`, then `tcp pending --id <uuid>` and `tcp decide --id <uuid> --pending-id <uuid> --action forward|drop`. Turning it off forwards what is held. Passthrough tunnels are never held.
 - `tcp replay` opens a new connection and sends traffic. Use it only on an authorized target, after `--dry-run`.
 - Listeners belong to a session and run while traffic reaches it. In a session of your own pass `--session-id <session-uuid>`: a listener that starts there opens the session's port, and `session port close` stops the session's listeners until it receives again. `session port list` shows the local ports the other sessions' listeners hold (`tcp`); a port another one holds is reported as in use.
+
+## The agent in Sniper's panel
+
+Sniper's Agent panel has an agent of its own, which you can give work to. Do that when the user asks for it, or when that agent has what the task needs and you do not: a browser that is signed in, or what the user lets it send. Do not ask it what you can read in History yourself.
+
+```bash
+sniper-cli --output compact agent send 'Put a shirt in the cart on shop.example.com and say which request sets the price' --wait --yes
+sniper-cli --output compact agent read --after <id> --wait
+```
+
+- It knows the session's traffic and not your conversation, so say all that it has to know. `--request 12` points at a request in HTTP.
+- `status` is `done`, `working`, `waits_for_person` or `failed`, and `answer` is what it says. `working` means that the 100 seconds of `--wait` are over: go on with `agent read --after <id> --wait`, and do not send the message again.
+- With `waits_for_person` a card is up in the panel, and only the user can answer it. Tell them what `card` says, then go on with `agent read`.
+- The user reads along in the panel. `agent stop` also stops what they asked for, so use it for your own work only.
 
 ## Recon endpoint discovery
 
@@ -79,7 +106,7 @@ sniper-cli recon stop --session-id <session-uuid> --id <job-uuid> --dry-run
 
 - Pass `--session-id`; inactive sessions work without a switch. `origin` is an exact canonical HTTP(S) origin (no path, query, credentials or fragment), and `in_scope_only` applies the current scope rules.
 - `max_records` defaults to 10000 (cap 50000). The GUI map reads every row, so its counts can be higher; `--all-rows` (`all_rows: true`) reads every row too.
-- `mime_types`, `status_classes`, `hidden_extensions` (for example `["png","css","woff2"]` to drop static CDNs), `hide_without_responses` and `only_parameterized` hide rows as the HTTP history filter does; `snapshot.filtered_rows` counts them. Omitted filters hide nothing, and the GUI's saved map filter never applies. `only_parameterized` keeps rows whose URL has a query string; JSON, form and multipart body fields do not match it.
+- `mime_types`, `status_classes`, `hidden_extensions` (for example `["png","css","woff2"]` to drop static CDNs), `hide_without_responses` and `only_parameterized` hide rows as the HTTP history filter does; `snapshot.filtered_rows` counts them. Omitted filters hide nothing but what a browser sent by itself to a host that the Scope does not name, and the GUI's saved map filter never applies. `only_parameterized` keeps rows whose URL has a query string; JSON, form and multipart body fields do not match it.
 - The response-header technology catalog defaults to 2; `--technology-catalog-version 1` (`technology_catalog_version: 1`) selects 1. A response without a `technology_catalog_version` marker has catalog 1 coverage, and the CLI warns.
 - Before you claim coverage, check `snapshot.complete`, `stopped_by`, counts, limits, `unavailable`, `deferred` and `warnings`. Counts include duplicate-ID rows, and a complete map still covers retained captures only.
 
@@ -93,7 +120,7 @@ sniper-cli recon stop --session-id <session-uuid> --id <job-uuid> --dry-run
    - In `clients[]`, `entry_kinds` counts rows a client sent itself, with no Origin or Referer.
    - In `technology_observations`, only `version_status: "reported"` carries a `reported_version`; `not_reported`, `unsupported_format` and `non_product_version` (a connector's version) leave it `null`. Never invent or shorten a version, and report conflicting versions separately without picking one. A missing field means unavailable metadata and an empty array means no supported declarations; neither proves a product is absent.
 4. Judge `unnamed` (`Server` and `X-Powered-By` values, header names and cookie names that no rule names) yourself. `scope service-map unnamed` (`--kind banners|headers|cookies`, `--limit`) lists it across the map, most widespread first, with counts, sample origins, evidence tokens and `named_alongside`. Clues, strongest first: the carrying origins' own domain (a cookie only on one ad network's hosts is that network's), a product named alongside on every carrying origin (`cdn-pullzone` beside BunnyCDN), and a fixed value format in an evidence row (`HIT ord 2`). A name many vendors use (`uid`, `x-cache`, `x-trace-id`) names nothing alone. Say how sure you are and why, and name a product only on evidence.
-5. Group endpoints by `path_group` (IDs shown as `{number}`, `{uuid}` or `{hex}`) before you describe an API. `scope service-map openapi --session-id <uuid> --origin <origin>` returns that grouping as OpenAPI 3.1, without captured values; each operation's `x-sniper-newest-transaction` is its newest row, for `capture http get --id`. `scope service-map parameters --session-id <uuid> --origin <origin> --method <method> --path <path>` lists one endpoint's parameters. Both read a session that receives traffic now: the active one, or one with its own port open.
+5. Group endpoints by `path_group` (IDs shown as `{number}`, `{uuid}` or `{hex}`) before you describe an API. `scope service-map openapi --session-id <uuid> --origin <origin>` returns that grouping as OpenAPI 3.1, without captured values; each operation's `x-sniper-newest-transaction` is its newest row, for `capture http get --id`. `scope service-map parameters --session-id <uuid> --origin <origin> --method <method> --path <path>` lists one endpoint's parameters; for a POST, PUT or PATCH its `returned` has the fields that answers for the path have and no request sends (a server that keeps one that it should not has a mass assignment bug; trying it changes the object). Both read a session that receives traffic now: the active one, or one with its own port open. `scope service-map not-called` lists the endpoints that captured scripts, forms and API descriptions name and no request went to; it is what the code names, and no proof that the server has it.
 6. Roles are not in the JSON. An origin serving HTML pages and API data (JSON, XML) is both. One whose typed endpoints are mostly sign-in, token and logout paths (OAuth, OIDC, SAML, CAS), or that names an identity provider, is an authentication server.
 7. To see the order of requests around one origin (a sign-in, a checkout), read `scope service-map flow --origin <origin>` (`target.service_map.flow.get`). It lists the origin's requests and those of the origins it links to, in time order with one phase per page load; open a step with `capture http get --id <record_id>`.
 8. Record a conclusion on the row it rests on with `capture http annotate --id <transaction-uuid> --note "<what you concluded and why>"`, dry run first. The transaction UUID is the last part of the evidence token.
@@ -189,8 +216,8 @@ Use these when v1 does not cover the task or the installed Sniper lacks it. They
 - `session switch --id <session-uuid>` moves the proxy listener. It respects busy-session checks for the session it leaves; work started over the API in the session it moves to goes on. `session delete --id <session-uuid>` deletes the session's saved data and refuses the active session; switch away first. Do not bypass live-capture, proxy-work or pending-persistence safeguards.
 - Session writes are sent once, without following redirects. A lost or invalid response, or one naming a different UUID, leaves the outcome uncertain: check `session list` before another write.
 - Delete records by ID with `capture http delete --session-id <session-uuid> --id <record-uuid>`. Repeat `--id` or comma-separate UUIDs; in `call` JSON, use the `ids` array. One missing ID, including one from another session, rejects the whole request.
-- Delete by filter in two steps. Run `capture http select --session-id <session-uuid> --host example.com` and review its `count`, `ids` and `selection_token`. Then pass the same filters and `--selection-token <returned-token>` to `capture http delete`. A changed selection is rejected; select and review again.
-- Filters are `query` (metadata, not bodies), `host` and `mime` (case-insensitive substrings), `method`, `status` or `status_range` (not both), and `since`. All must match. IDs and filters cannot be mixed, and empty, unknown or invalid filters are rejected. `select` and `delete` require a session UUID.
+- Delete by filter in two steps. Run `capture http select --session-id <session-uuid> --host example.com` and review its `count`, `hosts`, `ids` and `selection_token`. Here `--host` is a whole host, not a part of one as in `list`: `example.com` for any of its ports, `example.com:8443`, or `*.example.com` for it and its subdomains. Then pass the same filters and `--selection-token <returned-token>` to `capture http delete`. A changed selection is rejected; select and review again.
+- Filters are `query` (metadata, not bodies) and `mime` (case-insensitive substrings), `host` (the whole host, as above), `method`, `status` or `status_range` (not both), and `since`. All must match. IDs and filters cannot be mixed, and empty, unknown or invalid filters are rejected. `select` and `delete` require a session UUID.
 - `capture http clear --session-id <session-uuid>` deletes every saved HTTP record in the session and takes no IDs or filters. WebSockets, findings and workspace tabs stay. Without a UUID it clears whichever session is active when it runs.
 - A deletion is durable before success is reported and cannot be undone through the CLI. Get the user's approval for the selected data.
 
@@ -223,6 +250,7 @@ sniper-cli call capture.http.clear --input '{"session_id":"<session-uuid>"}' --y
 - `capture.intercept_rule.update` patches a rule by UUID, and `capture.intercept_rule.set_enabled` sets its `enabled` boolean. Both accept `session_id`. Omitted fields keep their values. An empty `host_pattern` or `path_pattern` clears that matcher; `method_filter: []` or `--clear-methods` clears the methods, and repeated `--method` replaces them. A missing rule ID fails without creating a rule. Neither changes the runtime intercept switch or forwards queued traffic.
 - A label-only `replay.update` sets `custom_label` on a saved HTTP or WebSocket tab and changes no other input. `label: ""` clears it; whitespace collapses and the limit is 80 characters. Request and target inputs stay HTTP-only. It sends no traffic.
 - Give the Replay tabs of one task the same `group`, named after the task: the person sees them as one group they can fold. `replay.open` and `replay.update` take it, for HTTP tabs. `group: ""` takes a tab out.
+- `replay.at_once` sends the request of a tab `count` times (20 unless given, 50 at most), or each HTTP tab of a `group` once, so that all arrive at the same moment: for a race, where a check and the write after it meet twice. The result has how many went `together`, `server_takes` when the server's HTTP/2 stream limit cut the number, and the `answers` by kind with the `transaction_ids` of their rows. It can change data as often as it sends: use it on an authorized target alone, after `--dry-run`.
 - The person sees what you do in Replay. Tabs you open or duplicate sit on a blue row of their own under your name (`opened_by`), a group of them too, but not in a group that holds a tab of theirs; a change you make to a tab they opened sets `changed_by`, a blue dot until they select the tab. The name is `SNIPER_ACTOR` when set, else `Codex` or `Claude` when either runs the command, else `CLI`; any other agent runs `SNIPER_ACTOR=<its name> sniper-cli ...`.
 - Prefer an explicit session UUID, and reread the saved state after a conflict or uncertain response. They do not use `saved.v1` receipts.
 
@@ -235,7 +263,9 @@ sniper-cli --output compact manifest
 sniper-cli session switch --id <uuid> --dry-run
 sniper-cli --output compact capture http list --limit 20
 sniper-cli --output compact capture http get --id <uuid>
+sniper-cli --output compact capture http compare <before-uuid> <after-uuid>
 sniper-cli --output compact capture http search --value <text> --side response-body
+sniper-cli --output compact capture http unread
 sniper-cli --output compact capture browser list
 sniper-cli capture browser open --dry-run
 sniper-cli --output compact capture browser open --agent --dry-run
@@ -251,11 +281,28 @@ sniper-cli replay list
 sniper-cli replay open --transaction-id <uuid> --label "login: no password" --group "login" --dry-run
 sniper-cli replay update --tab-id <tab-id> --label "IDOR: other user's profile" --yes
 sniper-cli replay send --tab-id <tab-id> --dry-run
+sniper-cli replay at-once --tab-id <tab-id> --count 20 --dry-run
+sniper-cli --output compact sign-in list
+sniper-cli sign-in save --request <uuid> --name "user B" --session-id <session-uuid> --dry-run
+sniper-cli replay update --tab-id <tab-id> --sign-in "user B" --dry-run
+sniper-cli sign-in update "user B" --dry-run
+sniper-cli --output compact access check --host <host> --as "user B" --signed-out --dry-run
+sniper-cli access check --host <host> --as "user B" --signed-out --yes
+sniper-cli --output compact access show --id <check-id>
+sniper-cli access stop --id <check-id> --yes
+sniper-cli --output compact findings list --limit 20
+sniper-cli findings retest --id <uuid> --dry-run
+sniper-cli findings hide --id <uuid> --dry-run
+sniper-cli --output compact findings list --hidden
 sniper-cli fuzzer set-template --transaction-id <uuid> --dry-run
 sniper-cli fuzzer set-template --transaction-id <uuid> --body-position 120:128 --dry-run
 sniper-cli fuzzer set-payloads --file payloads.txt --dry-run
 sniper-cli fuzzer run --attack-type sniper --dry-run
+# Pairs: one file for each position; request N takes line N of each, until the shortest file ends
+sniper-cli fuzzer set-payloads --file users.txt --file passwords.txt --dry-run
+sniper-cli fuzzer run --attack-type pitchfork --dry-run
 sniper-cli fuzzer run --delay 200-800 --stop-on-match 'Welcome' --dry-run
+sniper-cli --output compact fuzzer results --id <uuid> --sort odd
 sniper-cli fuzzer stop --id <uuid> --dry-run
 sniper-cli capture intercept on --dry-run
 sniper-cli capture intercept list
@@ -297,6 +344,7 @@ On every launch the desktop app overwrites this skill in the default skill folde
 - Do not switch sessions silently before changing scope, Replay state or queued-request decisions.
 - Read `capture http get`, `replay list` or `capture web-socket get` before you assume anything about stored request state.
 - `capture web-socket get` gives the newest 1,000 frames. When `older_before_index` is in the answer there are older ones: pass it as `--before-index` before you say that a message is not there.
+- Give a match-replace rule a `host_pattern` (as in Scope) and a `path_pattern` (a part of the path) when it is for one place; without them it changes every site. Such a rule is listed with `enabled: false`, for older versions: `conditional_enabled` is whether it is on.
 - `templates library download` contacts GitHub; ask the user before you run it with `--yes`. `--main` takes main's newest commit: templates not released yet, with no checksum. A downloaded library then updates itself once a day; run `templates library auto-update --enabled false` only when the user asks. Turned-on templates check only captured traffic of in-scope hosts and never send requests; their findings appear under category `nuclei`.
 - Known-vulnerability findings (category `known_cve`) come from a library's version string alone. Report them as leads to confirm, never as confirmed vulnerabilities. Sniper fetches their data once a day; `vulndata update` contacts raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, so run it only when the user asks.
 - `templates scan start` sends requests to the targets. Run `templates scan preview` first, show the user what it will send, and start it with `--yes` only when they agree. Never add `--allow-risk` on your own. Its findings are `nuclei:<template-id>`. Every exchange joins HTTP history unless `--history matched`; `--on` sends the templates turned on.

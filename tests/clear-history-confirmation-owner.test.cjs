@@ -53,6 +53,7 @@ function fixture() {
     // What waits for a slide, which takes no time here, is not a timer left behind.
     setTimeout(callback, delay) { if (delay === 0) return callback(); timers.set(++nextTimer, callback); return nextTimer; }, clearTimeout: id => timers.delete(id),
     BUTTON_PROGRESS_DELAY_MS: 180, activeConfirmDialog: null, compareLoadGeneration: 0,
+    selectedFindingId: null, loadFindingDetail: id => paints.push(`finding ${id}`),
     workspaceLoaded: true, workspaceStateGeneration: 7, workspaceSaveDirty: false, workspaceSaveTimer: null,
     workspaceSaveInFlight: false, workspaceSaveLoopPromise: null, workspaceSaveConflictPending: false, wsTranscriptSaveTimer: null,
     sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0, refreshTimer: null,
@@ -193,7 +194,7 @@ test("Enter on the explicit Clear control confirms its current target", async ()
 
 test("current failure without a message preserves fallback feedback and cleanup", async () => {
   const f = fixture(), pending = f.confirm(f.open()); f.requests[0].reject(new Error("")); await pending;
-  assert.deepEqual(f.toasts, [["Failed to clear the history.", "error"]]); assertIdle(f);
+  assert.deepEqual(f.toasts, [["Could not clear the history.", "error"]]); assertIdle(f);
 });
 
 for (const removed of [1, 2]) test(`current confirmation targets A once, reports ${removed} removed, and releases progress`, async () => {
@@ -207,6 +208,13 @@ for (const removed of [1, 2]) test(`current confirmation targets A once, reports
   assert.equal(f.state.selectedId, null); assert.equal(f.state.selectedRecord, null);
   assert.deepEqual(f.paints, ["map", "selection", { resetScroll: true }]);
   assert.deepEqual(f.toasts, [[`Cleared ${removed} captured request${removed === 1 ? "" : "s"}.`, "info"]]); assertIdle(f);
+});
+
+// It showed the request that is gone, with its buttons on.
+test("the finding that is open is read again after the clear", async () => {
+  const f = fixture(); f.c.selectedFindingId = "f1";
+  const pending = f.confirm(f.open()); f.requests[0].resolve(response({ removed: 1 })); await pending;
+  assert.ok(f.paints.includes("finding f1"));
 });
 
 async function settleLater(request, kind) {
@@ -233,7 +241,7 @@ for (const kind of ["network", "HTTP", "HTTP body", "JSON", "success response", 
     const f = fixture(), pending = f.confirm(f.open()), finish = await settleLater(f.requests[0], kind);
     finish(); await pending;
     assert.equal(f.state.selectedId, "row-a"); assert.equal(f.state.selectedRecord.id, "row-a");
-    const message = kind === "HTTP body" ? "Failed to clear the history." : `Synthetic ${kind} failure`;
+    const message = kind === "HTTP body" ? "Could not clear the history." : `Synthetic ${kind} failure`;
     assert.deepEqual(f.toasts, [[message, "error"]]); assert.deepEqual(f.paints, []); assertIdle(f);
   });
 }

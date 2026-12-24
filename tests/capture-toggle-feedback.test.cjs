@@ -96,8 +96,7 @@ function assertIdle(f, capturing, { unconfirmed = false } = {}) {
   assert.equal(f.classes.has("active"), capturing && !unconfirmed);
   assert.equal(f.classes.has("paused"), !capturing && !unconfirmed);
   if (unconfirmed) {
-    assert.match(f.button.title, capturing ? /Last confirmed: Capturing/ : /Last confirmed: Paused/);
-    assert.match(f.button.title, capturing ? /Click to request capture off/ : /Click to request capture on/);
+    assert.equal(f.button.title, `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`);
   } else {
     assert.match(f.button.title, capturing ? /Click to pause/ : /Click to resume/);
   }
@@ -293,7 +292,7 @@ for (const capturing of [true, false]) {
         assertIdle(f, capturing, { unconfirmed: ["network", "JSON"].includes(failure) && !stale });
         const feedback = ["network", "JSON"].includes(failure)
           ? ["Capture may have changed, but its current state could not be confirmed.", "error", 7000]
-          : [failure === "HTTP body" ? "Failed to change capture." : `Fixture ${failure} failure`, "error"];
+          : [failure === "HTTP body" ? "Could not change capture." : `Fixture ${failure} failure`, "error"];
         assert.deepEqual(f.toasts, stale ? [] : [feedback]);
       });
     }

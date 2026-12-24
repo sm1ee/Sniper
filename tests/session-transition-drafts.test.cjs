@@ -36,7 +36,7 @@ function setup({ rendered = true } = {}) {
   for (const name of [
     'createHistoryPagingState', 'createWebsocketPagingState', 'closeContextMenu',
     'clearHistoryBackfill', 'cancelHistoryDetailLoading', 'invalidateVisibleEntriesCache',
-    'renderIntercepts', 'renderResponseIntercepts', 'renderInterceptRules', 'updateInterceptQueueBadges',
+    'renderIntercepts', 'renderResponseIntercepts', 'renderInterceptRules', 'updateInterceptQueueBadges', 'clearInterceptDrafts',
     'resetWebsocketFrameScroll', 'cancelWebsocketDetailLoading', 'clearWebsocketQueryBackfill',
     'clearFilteredWebsocketReload', 'clearWebsocketSearchReload', 'resetEventLogUiState',
     'resetOastUiState', 'resetScannerConfigUiState', 'resetFindingsUiState', 'clearFuzzerAttackRecord',
@@ -145,7 +145,7 @@ for (const operation of ['create','view']) {
   f.dashboard(); const before=take(f); const {pending}=await f.start(operation);
   assert.equal(f.requests.length,0,'unsafe draft must prevent session and workspace writes');
   assert.equal(await pending,undefined); assert.deepEqual(take(f),before); assert.deepEqual(f.log,[]);
-  assert.match(f.toasts.at(-1)[0],/draft is still here/);
+  assert.match(f.toasts.at(-1)[0],/Replay (target )?before/);
   if(hex) {assert.equal(hex.current(),hex.input);assert.equal(hex.input.value,'f');}
  });
  for (const kind of ['partial','empty','target','version']) test(`${operation}: captures and flushes supported DOM-only ${kind} before session mutation`,async()=>{
@@ -270,7 +270,7 @@ for (const operation of ['create', 'view']) {
     assert.equal(f.requests.length, 1); assert.equal(aborts, 0);
     assert.equal(f.context._replaySendControllers.get(f.old.id), controller);
     f.succeed(0, {}); assert.equal(await pending, undefined);
-    assert.equal(aborts, 1); assert.equal(f.context._replaySendControllers.size, 0);
+    assert.equal(aborts, 0, 'another session on screen does not stop a send'); assert.equal(f.context._replaySendControllers.size, 0);
   });
 
   test(`${operation}: WebSocket render clears HTTP ownership without blocking session controls`, async () => {
@@ -349,7 +349,7 @@ function setupCompletedAction() {
     f.succeed(next, f.rows(owner)); await tick();
     assert.equal(f.requests.length, next + 1, 'completed action may only refresh rows, never reload or retry');
     assert.equal(await action.pending, undefined);
-    assert.match(f.toasts.at(-1)[0], /action completed.*current workspace is still open/);
+    assert.match(f.toasts.at(-1)[0], /^Done\. This session is still open\.$/);
   };
   return f;
 }
@@ -427,7 +427,7 @@ for (const failure of ['network', 'HTTP', 'shape']) test(`completed action list-
   else if (failure === 'HTTP') f.requests[1].resolve({ ok: false });
   else f.succeed(1, { invalid: true });
   assert.equal(await action.pending, undefined); f.assertRetained(before);
-  assert.match(f.toasts.at(-1)[0], /action completed.*could not be refreshed.*Keep a copy.*Reload sessions/);
+  assert.match(f.toasts.at(-1)[0], /^Done, but the list is old\. Reload sessions\.$/);
   assert.equal(f.warnings.length, 1); assert.equal(f.requests.length, 2);
 });
 test('a newer workspace supersedes completed-action row refresh without stale feedback', async () => {
@@ -481,7 +481,7 @@ test('completed-action reconciliation cannot overwrite a newer accepted session 
   assert.equal(f.requests.length, 3);
   assert.equal(await action.pending, undefined);
   f.assertRetained(before); assert.equal(f.state.sessions.find(row => row.active).id, 'session-c');
-  assert.equal(f.requests.length, 3); assert.match(f.toasts.at(-1)[0], /action completed.*current workspace is still open/);
+  assert.equal(f.requests.length, 3); assert.match(f.toasts.at(-1)[0], /^Done\. This session is still open\.$/);
 });
 
 for (const operation of ['create', 'view']) test(`${operation}: a real post-dispatch pin save prevents the action from resetting its workspace`, async () => {
@@ -569,7 +569,8 @@ for (const operation of ['create', 'view']) {
 }
 
 function useActualScopePreflight(f) {
-  for (const name of ['flushTargetScopeDraft', 'saveTargetScope', 'postRuntimeSettings', 'formatScopePatternsText']) {
+  for (const name of ['flushTargetScopeDraft', 'saveTargetScope', 'postRuntimeSettings', 'formatScopePatternsText',
+    'scopePatternLines', 'scopeLists', 'savedOver', 'changedElsewhere']) {
     vm.runInContext(source(name), f.context);
   }
   Object.assign(f.context, { renderInterceptStatus() {}, renderProxySettings() {}, scheduleRefresh() {} });
@@ -633,12 +634,12 @@ for (const operation of ['create', 'view']) for (const editor of ['scope', 'rule
     const f = setupCompletedAction(); let edit;
     if (editor === 'scope') { edit = useActualScopePreflight(f); edit('example.com'); }
     else {
-      for (const name of ['flushMatchReplaceDraft', 'saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
+      for (const name of ['flushMatchReplaceDraft', 'saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'readMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
       f.context.URLSearchParams = URLSearchParams; f.context.TextEncoder = TextEncoder;
   f.context.HTTP_COLOR_TAG_OPTIONS = new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']);
       f.state.matchReplaceRules = [{ id: 'disabled-metadata', enabled: false, description: '', scope: 'request', target: 'any', search: '', replace: '', regex: false, case_sensitive: false }];
       f.state.selectedMatchReplaceRuleId = 'disabled-metadata'; f.state.matchReplaceEditorSessionId = 'session-a'; f.state.matchReplaceDirty = true;
-      for (const [key, value] of Object.entries({ Scope: 'request', Target: 'any', Search: '', Replace: '' })) f.els[`matchReplace${key}`] = { value };
+      for (const [key, value] of Object.entries({ Scope: 'request', Target: 'any', Search: '', Replace: '', Host: '', Path: '' })) f.els[`matchReplace${key}`] = { value };
       f.els.matchReplaceRegex = { checked: false }; f.els.matchReplaceCaseSensitive = { checked: false };
   f.els.matchReplaceReplaceEnabled = { checked: true }; f.els.matchReplaceAnnotationNote = { value: '' }; f.els.matchReplaceAnnotationColor = { value: '' };
       edit = () => { f.els.matchReplaceCaseSensitive.checked = true; f.context.syncMatchReplaceEditor(); };
@@ -659,8 +660,8 @@ function useLateMetadataEditor(f, editor) {
   if (editor === 'definition') {
     // Empty saved-definition metadata only. Use the actual existing draft marker
     // and acknowledgement helper without loading any execution/run functions.
-    for (const name of ['markSequenceDraftDirty', 'bumpSequenceDraftVersion', 'flushSequenceDraft', 'saveCurrentSequence', 'currentSequenceSessionId']) vm.runInContext(source(name), f.context);
-    f.context.syncSequenceStepFromDom = () => {};
+    for (const name of ['markSequenceDraftDirty', 'bumpSequenceDraftVersion', 'flushSequenceDraft', 'saveCurrentSequence', 'savedOver', 'changedElsewhere', 'currentSequenceSessionId']) vm.runInContext(source(name), f.context);
+    f.context.syncSequenceStepFromDom = f.context.syncSequenceSaveButton = () => {};
     f.state.editingSequence = { id: 'empty-late-definition', name: 'Stored A', steps: [] };
     f.state.sequenceDirty = false; f.state.sequenceDraftVersion = 1;
     return { edit: value => { f.state.editingSequence.name = value ? 'Updated A' : 'Stored A'; f.context.markSequenceDraftDirty(); },
@@ -675,16 +676,16 @@ function useLateMetadataEditor(f, editor) {
       save: () => f.context.saveTargetScope({ skipReload: true }),
       response: () => ({ scope_patterns: [f.state.targetScopeDraft], excluded_scope_patterns: [] }) };
   }
-  for (const name of ['flushMatchReplaceDraft', 'saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
+  for (const name of ['flushMatchReplaceDraft', 'saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'readMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
   f.context.URLSearchParams = URLSearchParams; f.context.TextEncoder = TextEncoder;
   f.context.HTTP_COLOR_TAG_OPTIONS = new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']);
   f.context.updateMatchReplaceSaveState = () => {}; // the Save button is not under test here
   f.state.matchReplaceRules = [{ id: 'disabled-late-metadata', enabled: false, description: '', scope: 'request', target: 'any', search: '', replace: '', regex: false, case_sensitive: false }];
   f.state.selectedMatchReplaceRuleId = 'disabled-late-metadata'; f.state.matchReplaceEditorSessionId = 'session-a'; f.state.matchReplaceDirty = false;
-  for (const [key, value] of Object.entries({ Scope: 'request', Target: 'any', Search: '', Replace: '' })) f.els[`matchReplace${key}`] = { value };
+  for (const [key, value] of Object.entries({ Scope: 'request', Target: 'any', Search: '', Replace: '', Host: '', Path: '' })) f.els[`matchReplace${key}`] = { value };
   f.els.matchReplaceRegex = { checked: false }; f.els.matchReplaceCaseSensitive = { checked: false };
   f.els.matchReplaceReplaceEnabled = { checked: true }; f.els.matchReplaceAnnotationNote = { value: '' }; f.els.matchReplaceAnnotationColor = { value: '' };
-  for (const key of ['Scope', 'Target', 'Search', 'Replace', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor', 'Regex', 'CaseSensitive']) {
+  for (const key of ['Scope', 'Target', 'Search', 'Replace', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor', 'Regex', 'CaseSensitive', 'Host', 'Path']) {
     const element = f.els[`matchReplace${key}`]; element.listeners = {};
     element.addEventListener = (name, handler) => { element.listeners[name] = handler; };
   }
@@ -776,7 +777,7 @@ for (const operation of ['create', 'view', 'external']) for (const editor of ['s
       'unsaved metadata must stop before session mutation or reconciliation');
     assert.equal(await action.pending, undefined); f.assertRetained(before);
     assert.deepEqual(field.snapshot(), metadata); assert.equal(metadata.dirty, true);
-    assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*draft|draft.*unsaved/i);
+    assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*(draft|edits)|draft.*unsaved/i);
   });
 }
 
@@ -806,7 +807,7 @@ for (const operation of ['create', 'view', 'external']) for (const draft of ['wo
       }
       assert.equal(f.requests.some(request => request.url.startsWith('/api/sessions')), false);
       assert.equal(await action.pending, undefined); f.assertRetained(before);
-      assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*draft|draft.*unsaved/i);
+      assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*(draft|edits)|draft.*unsaved/i);
       if (draft === 'workspace') assert.equal(f.context.workspaceSaveDirty, true);
       else {
         assert.equal(f.state._pendingAnnotations.get('synthetic-note').payload.user_note, 'Synthetic unsaved note');
@@ -904,10 +905,10 @@ for (const operation of ['create', 'view']) {
       assert.equal(await action.pending, undefined); f.assertRetained(before);
       if (draft === 'partial text') {
         assert.equal(f.old.requestText, 'GET /pending-action-draft HTT'); assert.equal(f.context.workspaceSaveDirty, true);
-        assert.match(f.toasts.at(-1)[0], /unsaved.*draft/i);
+        assert.match(f.toasts.at(-1)[0], /unsaved.*(draft|edits)/i);
       } else {
         assert.equal(f.old.targetPort, '443'); assert.equal(f.els.replayPortInput.value, '8x');
-        assert.match(f.toasts.at(-1)[0], /draft is still here/);
+        assert.match(f.toasts.at(-1)[0], /Replay (target )?before/);
       }
     });
   }
@@ -1002,7 +1003,7 @@ for (const visibility of ['visible', 'dashboard-hidden']) for (const kind of ['i
     if (visibility === 'dashboard-hidden') f.dashboard(); useExternalDraftTransition(f);
     const before = f.retained(), action = await startDraftTransition(f, 'external');
     assert.equal(await action.pending, undefined); assert.equal(f.requests.length, 0); assert.equal(f.reloads.length, 0);
-    assert.deepEqual(f.log, []); f.assertRetained(before); assert.match(f.toasts.at(-1)?.[0] || '', /draft is still here/);
+    assert.deepEqual(f.log, []); f.assertRetained(before); assert.match(f.toasts.at(-1)?.[0] || '', /Replay (target )?before/);
     assert.match(f.toasts.at(-1)[0], /active session changed/i);
     if (hex) { assert.equal(hex.current(), hex.input); assert.equal(hex.input.value, 'f'); }
   });
@@ -1080,7 +1081,7 @@ test('real session-changed event retains an invalid draft and explains the exter
   const marker = '  eventSource.addEventListener("session_changed", () => {', binding = appSource.slice(appSource.indexOf(marker));
   vm.runInContext(binding.slice(0, binding.indexOf('\n  });') + 6), f.context); callback(); await pending;
   f.assertRetained(before); assert.equal(f.requests.length, 0); assert.equal(f.reloads.length, 0);
-  assert.match(f.toasts.at(-1)[0], /active session changed.*draft is still here/i);
+  assert.match(f.toasts.at(-1)[0], /before.*active session changed/i);
 });
 
 for (const mismatch of ['source line endings', 'model text', 'model version', 'chosen version', 'request view', 'editor identity', 'version control']) {

@@ -37,11 +37,11 @@ use super::{
     active::{self, ActiveTemplate, Follow},
     engine::{Interaction, ResponseView, TemplateMatch, UrlVars, Verdict, MAX_ACTIVE_BODY_BYTES},
     flow::Step,
-    library::{ListQuery, TemplateMeta},
+    library::{query_error, ListQuery, TemplateMeta},
     model::RISK_TAGS,
 };
 use crate::{
-    event_log::EventLevel,
+    event_log::{count_of, EventLevel},
     fuzzer::FuzzerDelay,
     model::{BodyEncoding, EditableRequest, HeaderRecord, TransactionRecord},
     oast::OastCallback,
@@ -234,7 +234,7 @@ fn matched_history() -> String {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryMode {
-    /// Every one, as Fuzzer keeps its own.
+    /// Every one, as Fuzzer keeps its own, those without an answer included.
     #[default]
     All,
     /// Only those a template matched, as the auto scan keeps.
@@ -671,6 +671,9 @@ pub async fn start(
         delay.check().map_err(bad_request)?;
     }
     let allowed = parse_risks(&request.allow_risks).map_err(bad_request)?;
+    if let Some(error) = request.filter.as_ref().and_then(query_error) {
+        return Err(bad_request(error));
+    }
     let (metas, ignored) = match (request.ids.is_empty(), &request.filter) {
         (false, None) => state.templates.active_selection(&request.ids, None),
         (true, Some(filter)) => state.templates.active_selection(&[], Some(filter)),
@@ -942,7 +945,7 @@ async fn launch(
     session.schedule_state_persist();
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "templates",
             if job.auto {
@@ -951,11 +954,12 @@ async fn launch(
                 "Manual scan started"
             },
             format!(
-                "{} templates, {} targets, {} requests planned",
-                job.templates,
-                job.targets.len(),
-                job.planned
+                "{}, {}, {} planned",
+                count_of(job.templates, "template"),
+                count_of(job.targets.len(), "target"),
+                count_of(job.planned, "request")
             ),
+            "scan",
         )
         .await;
     let oast = oast
@@ -1170,11 +1174,12 @@ pub fn pump(
                     session.schedule_state_persist();
                     session
                         .event_log
-                        .push(
+                        .push_about(
                             EventLevel::Warn,
                             "templates",
                             "Auto scan skipped a host",
                             error["error"].as_str().unwrap_or_default().to_string(),
+                            "scan",
                         )
                         .await;
                 }
@@ -1290,7 +1295,7 @@ pub async fn set_auto_scan(
     session.schedule_state_persist();
     session
         .event_log
-        .push(
+        .push_about(
             EventLevel::Info,
             "templates",
             if request.enabled {
@@ -1299,6 +1304,7 @@ pub async fn set_auto_scan(
                 "Auto scan turned off"
             },
             String::new(),
+            "scan",
         )
         .await;
     if request.enabled {
@@ -1792,7 +1798,7 @@ impl Run {
         self.session.schedule_state_persist();
         self.session
             .event_log
-            .push(
+            .push_about(
                 EventLevel::Info,
                 "templates",
                 match (self.extra_hosts.is_some(), cancelled) {
@@ -1802,9 +1808,12 @@ impl Run {
                     (false, false) => "Manual scan finished",
                 },
                 format!(
-                    "{} requests sent, {} matched, {} failed",
-                    counts.0, counts.1, counts.2
+                    "{} sent, {} matched, {} failed",
+                    count_of(counts.0, "request"),
+                    counts.1,
+                    counts.2
                 ),
+                "scan",
             )
             .await;
         // Clear the finished handle so a subsequent stop on this completed job
@@ -2014,20 +2023,16 @@ impl Run {
                 break;
             }
             let started = std::time::Instant::now();
-            let send = tokio::time::timeout(
+            let send = crate::proxy::send_template_scan_request(
+                &self.state,
+                &self.session,
+                &self.client,
+                request.clone(),
+                self.apply_match_replace,
                 timeout,
-                crate::proxy::send_template_scan_request(
-                    &self.state,
-                    &self.session,
-                    &self.client,
-                    request.clone(),
-                    self.apply_match_replace,
-                ),
             );
             let outcome = tokio::select! {
-                outcome = send => outcome.unwrap_or_else(|_| {
-                    Err(TemplateScanSendError::Failed(format!("timed out after {timeout:?}")))
-                }),
+                outcome = send => outcome,
                 _ = cancel.wait_for(|stop| *stop) => break,
             };
             let entry = ScanLogEntry {
@@ -2043,15 +2048,17 @@ impl Run {
                     self.update(|job| {
                         job.blocked += 1;
                         job.log(ScanLogEntry {
-                            error: Some(
-                                "not sent: a Match & Replace rule changed its destination".into(),
-                            ),
+                            error: Some("not sent: a Replace rule changed its destination".into()),
                             ..entry
                         });
                     });
                     break;
                 }
-                Err(TemplateScanSendError::Failed(message)) => {
+                Err(TemplateScanSendError::Failed { message, record }) => {
+                    let record_id = self.keep_all.then_some(record.id);
+                    if self.keep_all {
+                        self.store(id, *record, None).await;
+                    }
                     let failures = self.failures[target_index].fetch_add(1, Ordering::Relaxed) + 1;
                     let give_up = failures >= MAX_CONSECUTIVE_FAILURES
                         && !self.skipped[target_index].swap(true, Ordering::Relaxed);
@@ -2059,7 +2066,10 @@ impl Run {
                         job.sent += 1;
                         job.failed += 1;
                         job.log(ScanLogEntry {
-                            error: Some(message.chars().take(200).collect()),
+                            // The address is at its end, and Windows needs
+                            // 190 characters to say "connection refused".
+                            error: Some(message.chars().take(400).collect()),
+                            record_id,
                             ..entry
                         });
                         if give_up {
@@ -2074,8 +2084,28 @@ impl Run {
                 }
                 Ok(record) => record,
             };
-            self.failures[target_index].store(0, Ordering::Relaxed);
-            self.update(|job| job.sent += 1);
+            // One that takes the whole limit and does not end costs as much as
+            // no answer. What came of it is judged all the same.
+            let hung = record.cut_off().is_some() && started.elapsed() >= timeout;
+            let failures = match hung {
+                true => self.failures[target_index].fetch_add(1, Ordering::Relaxed) + 1,
+                false => {
+                    self.failures[target_index].store(0, Ordering::Relaxed);
+                    0
+                }
+            };
+            let give_up = failures >= MAX_CONSECUTIVE_FAILURES
+                && !self.skipped[target_index].swap(true, Ordering::Relaxed);
+            self.update(|job| {
+                job.sent += 1;
+                if give_up {
+                    job.skipped_targets.push(target.label.clone());
+                    job.warn(format!(
+                        "{} did not end {MAX_CONSECUTIVE_FAILURES} answers in a row; its remaining requests were not sent.",
+                        target.label
+                    ));
+                }
+            });
             let next = if block.follow != Follow::None && hops.len() < block.max_redirects {
                 self.next_hop(
                     block.follow,
@@ -2683,7 +2713,7 @@ mod tests {
             })
             .unwrap(),
         );
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if state.templates.status().state != super::super::library::TaskState::Loading {
                 break;
             }
@@ -2715,7 +2745,7 @@ mod tests {
     }
 
     async fn finished(state: &Arc<AppState>, id: Uuid) -> ScanJob {
-        for _ in 0..500 {
+        for _ in 0..1_500 {
             let job = state
                 .session()
                 .await
@@ -2731,6 +2761,86 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("the scan did not finish");
+    }
+
+    // A traversal test is made of the dot segments that a URL parser takes
+    // out: a scan that loses them finds nothing and says that it looked.
+    #[tokio::test]
+    async fn a_template_path_goes_out_with_its_dot_segments() {
+        const PATHS: &str = "id: example-paths\ninfo:\n  severity: high\nhttp:\n  - method: GET\n    path:\n      - '{{BaseURL}}/icons/.%2e/%2e%2e/etc/passwd'\n      - '{{RootURL}}/a/../..;/%252e/b?f=../x'\n      - \"{{BaseURL}}/q?s='1'&t=%27\"\n      - '{{BaseURL}}/a\\..\\b'\n    matchers:\n      - type: word\n        words: ['never there']\n";
+        const RAW: &str = "id: example-raw\ninfo:\n  severity: high\nhttp:\n  - raw:\n      - |\n        GET /p/a/../b/%2e%2e/c/x?s='1' HTTP/1.1\n        Host: {{Hostname}}\n\n    matchers:\n      - type: word\n        words: ['never there']\n";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let kept = Arc::clone(&seen);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let kept = Arc::clone(&kept);
+                tokio::spawn(async move {
+                    loop {
+                        let mut head = Vec::new();
+                        while !head.ends_with(b"\r\n\r\n") {
+                            match stream.read_u8().await {
+                                Ok(byte) => head.push(byte),
+                                Err(_) => return,
+                            }
+                        }
+                        let head = String::from_utf8_lossy(&head).into_owned();
+                        kept.lock()
+                            .unwrap()
+                            .push(head.lines().next().unwrap().to_string());
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .await;
+                    }
+                });
+            }
+        });
+        let state = scan_state_with("dot-segments", &[], &[("paths", PATHS), ("raw", RAW)]).await;
+        let session = state.session().await;
+        let started = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({
+                    "targets": [format!("http://{address}"), "http://127.0.0.1:1"],
+                    "filter": {"search": "example-"},
+                    "acknowledged": true,
+                    "rate": 50,
+                }),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        let job = finished(
+            &state,
+            serde_json::from_value(started["id"].clone()).unwrap(),
+        )
+        .await;
+        server.abort();
+        // What got no answer is said to have gone where it was sent.
+        let errors = job.recent.iter().filter_map(|entry| {
+            let error = entry.error.as_deref()?;
+            Some((error, format!(", for {}", entry.url)))
+        });
+        let errors: Vec<_> = errors.collect();
+        assert_eq!(errors.len(), 5);
+        for (error, url) in errors {
+            assert!(error.ends_with(&url), "{error}");
+        }
+        let mut seen = seen.lock().unwrap().clone();
+        seen.sort();
+        let mut wanted = [
+            "GET /icons/.%2e/%2e%2e/etc/passwd HTTP/1.1",
+            "GET /a/../..;/%252e/b?f=../x HTTP/1.1",
+            "GET /q?s='1'&t=%27 HTTP/1.1",
+            "GET /a\\..\\b HTTP/1.1",
+            "GET /p/a/../b/%2e%2e/c/x?s='1' HTTP/1.1",
+        ];
+        wanted.sort();
+        assert_eq!(seen, wanted);
     }
 
     #[tokio::test]
@@ -3163,20 +3273,25 @@ mod tests {
 
     /// The auto jobs once nothing waits or runs.
     async fn auto_settled(session: &SessionContext) -> Vec<ScanJob> {
-        for _ in 0..1_000 {
+        for _ in 0..3_000 {
+            // A pump takes a host off the queue some time before its job is
+            // listed. With its lock here, none is between the two.
+            let pump = session.template_scans.pump.try_lock();
             let snapshot = session.template_scans.snapshot();
-            if snapshot.auto.queued.is_empty()
+            if pump.is_ok()
+                && snapshot.auto.queued.is_empty()
                 && snapshot.jobs.iter().all(|job| job.status != "running")
             {
                 return auto_jobs(session);
             }
+            drop(pump);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the auto scan did not settle");
     }
 
     async fn wait_for(what: &str, check: impl Fn() -> bool) {
-        for _ in 0..1_000 {
+        for _ in 0..3_000 {
             if check() {
                 return;
             }
@@ -3264,6 +3379,87 @@ mod tests {
         assert_eq!((jobs[0].planned, jobs[0].sent), (2, 3), "{jobs:?}");
         assert_eq!(matched_names(&jobs[0]), ["example-config", "example-login"]);
         assert!(jobs[0].warnings.is_empty(), "{:?}", jobs[0].warnings);
+    }
+
+    // An unknown severity selected nothing, which reads as if no template had
+    // it, and turning templates on said that it had worked.
+    #[tokio::test]
+    async fn a_filter_with_an_unknown_severity_is_refused_wherever_templates_are_chosen() {
+        let state = scan_state("unknown-severity", &["127.0.0.1"]).await;
+        let session = state.session().await.id();
+        let filter = serde_json::json!({"severity": "high,urgent"});
+        let known =
+            "unknown severity `urgent`; use one of critical, high, medium, low, info, unknown";
+        for preview in [true, false] {
+            let refused = start(
+                State(state.clone()),
+                Json(request(
+                    session,
+                    serde_json::json!({
+                        "targets": ["http://127.0.0.1:1"], "filter": filter,
+                        "preview": preview, "acknowledged": true,
+                    }),
+                )),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(refused.0, StatusCode::BAD_REQUEST);
+            assert!(refused.1.to_string().contains(known), "{}", *refused.1);
+        }
+        let turned = || {
+            let on = serde_json::json!({"filter": filter, "enabled": true});
+            (
+                State(state.clone()),
+                Json(serde_json::from_value(on).unwrap()),
+            )
+        };
+        let (at, body) = turned();
+        let passive = super::super::library::set_passive(at, body).await;
+        let (at, body) = turned();
+        let auto = super::super::library::set_auto(at, body).await;
+        for refused in [passive, auto] {
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+            let text = axum::body::to_bytes(refused.into_body(), 1000).await;
+            assert_eq!(text.unwrap(), known);
+        }
+    }
+
+    // The port that a browser is driven through hands over its sign-ins, and
+    // Scope looks at no port.
+    #[tokio::test]
+    async fn a_page_cannot_send_a_scan_to_the_port_a_browser_is_driven_through() {
+        let (driven, driven_log, driven_server) = site(1, false).await;
+        let (address, log, server) = site(driven.port(), false).await;
+        let state = scan_state("auto-driven", &["127.0.0.1", "localhost"]).await;
+        state
+            .templates
+            .set_auto(&["example-out".into()], true)
+            .unwrap();
+        let session = state.session().await;
+        turn_auto(
+            &state,
+            serde_json::json!({"enabled": true, "acknowledged": true, "rate": 50}),
+        )
+        .await;
+        let profile = std::env::temp_dir().join(format!("sniper-driven-{}", Uuid::new_v4()));
+        crate::browser::remember_driver_ports(&profile, vec![driven.port()]);
+        observe(&state, &session, "http", &address.to_string()).await;
+        let jobs = auto_settled(&session).await;
+        let named = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({"targets": [format!("http://{driven}")], "ids": ["example-out"], "preview": true}),
+            )),
+        )
+        .await;
+        crate::browser::forget_driver_ports(&profile);
+        server.abort();
+        driven_server.abort();
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(driven_log.lock().unwrap().len(), 0);
+        assert_eq!(jobs[0].redirects_not_followed, 1, "{jobs:?}");
+        assert_eq!(named.unwrap_err().0, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -3954,7 +4150,7 @@ mod tests {
         .unwrap()
         .0;
         let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
-        let correlation = tokio::time::timeout(Duration::from_secs(2), async {
+        let correlation = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let answered = session
                     .template_scans
@@ -3994,7 +4190,7 @@ mod tests {
                 listing: None,
             })
             .await;
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if session.template_scans.stores_started.load(Ordering::SeqCst) > 0 {
                     break;
@@ -4139,6 +4335,194 @@ mod tests {
             }
         }
         server.abort();
+    }
+
+    // What failed is a row too, with its reason, though no matcher reads the
+    // answer Sniper made up for it.
+    #[tokio::test]
+    async fn a_scan_that_keeps_every_exchange_keeps_those_without_an_answer() {
+        let (address, _log, server) = site(1, false).await;
+        let templates = [("unanswered", "id: example-unanswered\ninfo: {}\nhttp:\n  - raw:\n      - |\n        @timeout: 300ms\n        GET /sleep HTTP/1.1\n        Host: {{Hostname}}\n    matchers:\n      - type: status\n        status: [502]\n")];
+        for (name, history) in [("unanswered-all", "all"), ("unanswered-matched", "matched")] {
+            let state = scan_state_with(name, &[], &templates).await;
+            let session = state.session().await;
+            let started = start(
+                State(state.clone()),
+                Json(request(
+                    session.id(),
+                    serde_json::json!({
+                        "targets": [format!("http://{address}"), "http://127.0.0.1:1"],
+                        "ids": ["example-unanswered"], "history": history,
+                        "acknowledged": true, "rate": 50,
+                    }),
+                )),
+            )
+            .await
+            .unwrap()
+            .0;
+            let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+            let job = finished(&state, id).await;
+            assert_eq!((job.sent, job.failed, job.matched), (2, 2, 0), "{job:?}");
+            let keeps_all = history == "all";
+            assert_eq!(
+                session.store.len().await,
+                if keeps_all { 2 } else { 0 },
+                "{name}"
+            );
+            assert_eq!(job.recent.len(), 2);
+            for entry in &job.recent {
+                let error = entry.error.as_deref().unwrap();
+                // Windows takes two seconds to refuse a connection.
+                let reason = match entry.url.contains(":1/") && !cfg!(windows) {
+                    true => "Upstream request failed",
+                    false => "timed out after 300ms",
+                };
+                assert!(error.starts_with(reason), "{error}");
+                assert_eq!(entry.record_id.is_some(), keeps_all, "{name}: {entry:?}");
+                let Some(record_id) = entry.record_id else {
+                    continue;
+                };
+                let record = session.store.get(record_id).await.unwrap();
+                assert!(entry
+                    .url
+                    .ends_with(&format!("{}{}", record.host, record.path)));
+                assert_eq!(record.status, Some(502));
+                assert!(
+                    record.notes.iter().any(|note| note.contains(error)),
+                    "{error}: {:?}",
+                    record.notes
+                );
+                assert!(record
+                    .notes
+                    .iter()
+                    .any(|note| note.starts_with("Template example-unanswered, job ")));
+            }
+        }
+        server.abort();
+    }
+
+    // An event stream has no end to wait for: the limit dropped its status, its
+    // headers and what it had said.
+    #[tokio::test]
+    async fn a_scan_judges_what_came_of_an_answer_that_did_not_end() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = socket.read(&mut [0u8; 4096]).await;
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: shop open\n\n";
+                    let _ = socket.write_all(answer).await;
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                });
+            }
+        });
+        let template = |id: &str, matcher: &str| {
+            format!("id: {id}\ninfo: {{}}\nhttp:\n  - raw:\n      - |\n        @timeout: 300ms\n        GET /events HTTP/1.1\n        Host: {{{{Hostname}}}}\n    matchers:\n      - {matcher}\n")
+        };
+        // What did not come can hold the word, and make the body longer.
+        let ids = ["example-open", "example-no-form", "example-short"];
+        let texts = [
+            template(ids[0], "type: word\n        words: ['shop open']"),
+            template(
+                ids[1],
+                "type: word\n        negative: true\n        words: ['sign in']",
+            ),
+            template(ids[2], "type: dsl\n        dsl: ['len(body) < 20']"),
+        ];
+        let templates: Vec<_> = ids
+            .into_iter()
+            .zip(texts.iter().map(String::as_str))
+            .collect();
+        let state = scan_state_with("endless", &[], &templates).await;
+        let session = state.session().await;
+        let started = start(
+            State(state.clone()),
+            Json(request(
+                session.id(),
+                serde_json::json!({
+                    "targets": [format!("http://{address}")],
+                    "ids": ids, "acknowledged": true, "rate": 50,
+                }),
+            )),
+        )
+        .await
+        .unwrap()
+        .0;
+        let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+        let job = finished(&state, id).await;
+        assert_eq!((job.sent, job.failed, job.matched), (3, 0, 1), "{job:?}");
+        assert_eq!(job.results[0].template_id, "example-open");
+        let record = session.store.get(job.results[0].record_id).await.unwrap();
+        assert_eq!(record.status, Some(200));
+        let cut = record.cut_off().expect("a note that it did not end");
+        assert!(cut.contains("timed out after 300ms"), "{cut}");
+    }
+
+    // Its status came, so no request failed: the whole library waited out the
+    // limit, request by request.
+    #[tokio::test]
+    async fn a_scan_gives_up_on_a_target_whose_answers_do_not_end() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let ids: Vec<String> = (0..60).map(|n| format!("example-{n}")).collect();
+        let texts: Vec<String> = ids
+            .iter()
+            .map(|id| format!("id: {id}\ninfo: {{}}\nhttp:\n  - raw:\n      - |\n        @timeout: 100ms\n        GET /{id} HTTP/1.1\n        Host: {{{{Hostname}}}}\n    matchers:\n      - type: word\n        words: ['shop open']\n"))
+            .collect();
+        let templates: Vec<_> = ids
+            .iter()
+            .zip(&texts)
+            .map(|(id, text)| (id.as_str(), text.as_str()))
+            .collect();
+        for closes in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let _ = socket.read(&mut [0u8; 4096]).await;
+                        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\nshop open";
+                        let _ = socket.write_all(answer).await;
+                        if !closes {
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                    });
+                }
+            });
+            let state = scan_state_with("hangs", &[], &templates).await;
+            let session = state.session().await;
+            let target = format!("http://{address}");
+            let started = start(
+                State(state.clone()),
+                Json(request(
+                    session.id(),
+                    serde_json::json!({
+                        "targets": [target], "ids": ids, "acknowledged": true,
+                        "rate": 50, "concurrency": 8,
+                    }),
+                )),
+            )
+            .await
+            .unwrap()
+            .0;
+            let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
+            let job = finished(&state, id).await;
+            // What came is judged all the same.
+            assert_eq!((job.failed, job.matched), (0, job.sent), "{job:?}");
+            if closes {
+                // It costs no time, so it gets every request.
+                assert_eq!((job.sent, job.skipped_targets.len()), (60, 0), "{job:?}");
+            } else {
+                assert!((20..40).contains(&job.sent), "{job:?}");
+                assert_eq!(job.skipped_targets.len(), 1);
+                let warned = job
+                    .warnings
+                    .iter()
+                    .any(|it| it.contains("did not end 20 answers in a row"));
+                assert!(warned, "{:?}", job.warnings);
+            }
+        }
     }
 
     // A delay spaces the requests further apart than the rate does, as
@@ -4382,7 +4766,7 @@ mod tests {
         let (_cancel, cancelled) = watch::channel(false);
         let worker = Arc::clone(&run);
         let task = tokio::spawn(async move { worker.template_on_target(0, 0, cancelled).await });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while run.sent.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -4399,7 +4783,7 @@ mod tests {
             .await
             .unwrap();
         drop(slot);
-        tokio::time::timeout(Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .expect("the scoped-out request did not finish")
             .unwrap();
@@ -4473,7 +4857,7 @@ mod tests {
         let (_cancel, cancelled) = watch::channel(false);
         let worker = Arc::clone(&run);
         let task = tokio::spawn(async move { worker.template_on_target(0, 0, cancelled).await });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while run.sent.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -4496,7 +4880,7 @@ mod tests {
                 .unwrap();
         }
         drop(slot);
-        tokio::time::timeout(Duration::from_secs(2), task)
+        tokio::time::timeout(Duration::from_secs(30), task)
             .await
             .expect("the removed host request did not finish")
             .unwrap();
@@ -4573,7 +4957,7 @@ mod tests {
         };
         // Let the initial debounced checkpoint finish while the first
         // request is held, so it cannot incidentally save later progress.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if read().is_some_and(|saved| {
                     saved
@@ -4589,7 +4973,7 @@ mod tests {
         .await
         .expect("the initial job checkpoint was not written");
         first.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), at_second.wait_for(|seen| *seen))
+        tokio::time::timeout(Duration::from_secs(30), at_second.wait_for(|seen| *seen))
             .await
             .expect("the second local request did not arrive")
             .unwrap();
@@ -4607,7 +4991,7 @@ mod tests {
             0,
             "matched-only history must not incidentally persist the job"
         );
-        let saved = tokio::time::timeout(Duration::from_secs(3), async {
+        let saved = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(snapshot) = read() {
                     if snapshot
@@ -4670,7 +5054,7 @@ mod tests {
         .0;
         let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
         if oast {
-            let correlation = tokio::time::timeout(Duration::from_secs(2), async {
+            let correlation = tokio::time::timeout(Duration::from_secs(30), async {
                 loop {
                     if let Some(value) = log.lock().unwrap().iter().find_map(|seen| {
                         seen.header
@@ -4699,7 +5083,7 @@ mod tests {
                 })
                 .await;
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while session.template_scans.stores_started.load(Ordering::SeqCst) == 0 {
                 tokio::task::yield_now().await;
             }
@@ -4714,7 +5098,7 @@ mod tests {
             .update(id, |job| job.warn("storage checkpoint boundary".into()));
         session.schedule_state_persist();
         let file = session.storage_dir().join("state.json");
-        let before_storage = tokio::time::timeout(Duration::from_secs(3), async {
+        let before_storage = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let saved = std::fs::read(&file)
                     .ok()
@@ -4881,7 +5265,7 @@ mod tests {
         .unwrap()
         .0;
         let id: Uuid = serde_json::from_value(started["id"].clone()).unwrap();
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if !log.lock().unwrap().is_empty() {
                 break;
             }

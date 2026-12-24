@@ -6,12 +6,10 @@ const { appSource, loadFunctions } = require('./frontend-test-helpers.cjs');
 function fixture() {
   const streams = [], calls = [];
   let session = 'session-one';
-  const liveStatus = { textContent: 'Proxy live', classList: { remove(value) { calls.push(['remove', value]); } } };
   const context = loadFunctions(['connectEvents'], {
     eventSource: null, workspaceStateGeneration: 1, targetServiceMapEventStreamReady: () => false,
     currentSessionId: () => session,
     sessionQueryPath: (path, id) => `${path}?session_id=${id}`,
-    els: { liveStatus },
     targetServiceMapController: { disconnect() { calls.push(['disconnect']); } },
     EventSource: function (url) {
       this.url = url; this.readyState = 0; this.listeners = new Map();
@@ -20,34 +18,31 @@ function fixture() {
       streams.push(this);
     },
   });
-  return { context, streams, calls, liveStatus, setSession(value) { session = value; } };
+  return { context, streams, calls, setSession(value) { session = value; } };
 }
 
 test('owned SSE error drops temporary map evidence without starting a read', () => {
   const f = fixture(); f.context.connectEvents();
   f.streams[0].onerror();
-  assert.deepEqual(f.calls, [['disconnect'], ['remove', 'online']]);
-  assert.equal(f.liveStatus.textContent, 'Retrying');
+  assert.deepEqual(f.calls, [['disconnect']]);
   assert.equal(f.streams.length, 1);
 });
 
 for (const boundary of ['replacement', 'session', 'workspace']) {
-  test(`stale ${boundary} stream error cannot clear current map evidence or status`, () => {
+  test(`stale ${boundary} stream error cannot clear current map evidence`, () => {
     const f = fixture(); f.context.connectEvents(); const old = f.streams[0];
     if (boundary === 'replacement') f.context.connectEvents();
     if (boundary === 'session') f.setSession('session-two');
     if (boundary === 'workspace') f.context.workspaceStateGeneration += 1;
     old.onerror();
     assert.deepEqual(f.calls, []);
-    assert.equal(f.liveStatus.textContent, 'Proxy live');
   });
 }
 
-test('event error still updates live status before map controller initialization', () => {
+test('event error is survived before map controller initialization', () => {
   const f = fixture(); delete f.context.targetServiceMapController;
   f.context.connectEvents(); f.streams[0].onerror();
-  assert.deepEqual(f.calls, [['remove', 'online']]);
-  assert.equal(f.liveStatus.textContent, 'Retrying');
+  assert.deepEqual(f.calls, []);
 });
 
 test('temporary overlay status is wired into the production controller', () => {

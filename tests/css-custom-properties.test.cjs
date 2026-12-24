@@ -22,3 +22,22 @@ test("the stylesheet reads no custom property that nothing defines", () => {
   const missing = [...new Set(read.filter((name) => !defined.has(name)))].sort();
   assert.deepEqual(missing, []);
 });
+
+// Apple SD Gothic Neo is on every Mac and Malgun Gothic on every Windows, both
+// with Latin letters of many widths: before the system's own coding font they
+// took every code view, whatever font was chosen.
+test("a code font falls back to the system's coding font before a proportional one", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  const property = (name) => [...css.matchAll(new RegExp(`${name}:\\s*([^;]+);`, "g"))].map((match) => match[1]);
+  const [system] = property("--mono-system");
+  const stacks = property("--mono").map((stack) => stack.replace("var(--mono-system)", system).split(",").map((name) => name.trim().replaceAll('"', "")));
+  assert.equal(stacks.length, 6);
+  for (const stack of stacks) {
+    for (const proportional of ["Apple SD Gothic Neo", "Malgun Gothic"]) {
+      for (const coding of ["ui-monospace", "Menlo", "Consolas"]) {
+        assert.ok(stack.includes(coding) && stack.indexOf(coding) < stack.indexOf(proportional), `${coding} in ${stack.join(", ")}`);
+      }
+    }
+    assert.equal(stack.at(-1), "monospace");
+  }
+});

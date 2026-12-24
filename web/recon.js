@@ -2,9 +2,27 @@
   "use strict";
 
   const PAGE_SIZE = 50;
-  const SOURCE_NAMES = { crawler: "Static crawler", urlscan: "urlscan.io history", wayback: "Wayback history", urlscan_submit: "New urlscan.io scan" };
+  const SOURCE_NAMES = { crawler: "Crawler", urlscan: "urlscan.io history", wayback: "Wayback history", urlscan_submit: "New urlscan.io scan" };
   const KIND_NAMES = { live: "Live", observed: "Observed", history: "Historical", candidate: "Candidate" };
   const ACTIVE_STATUSES = new Set(["running", "queued", "stopping"]);
+  // The server's words that a job's row says already: "partial", or the tooltip
+  // of HTML / JavaScript. sniper-cli prints them, so they stay in the API.
+  const SAID_ALREADY = new Set(["Collection is partial; more evidence may exist.",
+    "Static extraction only: no JavaScript execution, login, form submission, or live validation of archive results. GET requests may still have site-specific side effects."]);
+  const NO_ANSWER = "No crawl response was received; check target connectivity and TLS.";
+
+  function sourceWarnings(source) {
+    const warnings = [...(Array.isArray(source.warnings) ? source.warnings : []), source.error].filter((warning) => warning && !SAID_ALREADY.has(warning));
+    if (!warnings.includes(NO_ANSWER)) return warnings;
+    return ["No answer from the target. Check the address and TLS.",
+      ...warnings.filter((warning) => warning !== NO_ANSWER && warning !== "A scoped crawl request failed (network/TLS/timeout).")];
+  }
+
+  // The origin that all endpoints share, so that a list can say it once.
+  function sharedOrigin(endpoints) {
+    const origin = String(endpoints[0]?.url || "").match(/^https?:\/\/[^/?#]+/i)?.[0];
+    return origin && endpoints.every((endpoint) => String(endpoint.url).startsWith(`${origin}/`)) ? origin : "";
+  }
 
   function parseTarget(value) {
     if (/[\u0000-\u001f\u007f-\u009f]/.test(value)) throw new Error("Remove control characters from the target URL.");
@@ -287,7 +305,7 @@
     const schedule = options.setTimeout || root.setTimeout.bind(root);
     const unschedule = options.clearTimeout || root.clearTimeout.bind(root);
     const guard = createSessionGuard(options.getSessionId, options.getSessionGeneration);
-    const ids = ["Form", "Target", "Subdomains", "Crawler", "Urlscan", "Wayback", "HistoryConsentRow", "HistoryConsent", "HistoryConsentText", "UrlscanSubmit", "ScanOptions", "ScanVisibility", "ScanConsent", "ScanConsentText", "MaxRequests", "MaxDepth", "MaxEndpoints", "MaxPages", "Start", "Refresh", "ActionStatus", "Jobs", "JobsMeta", "Search", "Kind", "InventoryMeta", "LoadStatus", "Head", "Endpoints", "Detail", "Pagination", "PageMeta", "Previous", "Next", "CopyJson"];
+    const ids = ["Form", "Target", "Subdomains", "Crawler", "Urlscan", "Wayback", "HistoryConsentRow", "HistoryConsent", "HistoryConsentText", "UrlscanSubmit", "ScanOptions", "ScanVisibility", "ScanConsent", "ScanConsentText", "MaxRequests", "MaxDepth", "MaxEndpoints", "MaxPages", "Start", "Refresh", "ActionStatus", "Jobs", "Search", "Kind", "InventoryMeta", "LoadStatus", "Head", "Endpoints", "Detail", "Pagination", "PageMeta", "Previous", "Next", "CopyJson"];
     const els = Object.fromEntries(ids.map((id) => [id, shell.querySelector(`#recon${id}`)]));
     let visible = false;
     let sessionId = null;
@@ -297,6 +315,7 @@
     let mutation = null;
     let jobs = [];
     let endpoints = [];
+    let origin = "";
     let loaded = false;
     let loadError = "";
     let actionMessage = "";
@@ -331,10 +350,15 @@
     }
     function date(value) {
       if (!value) return "—";
-      const parsed = new Date(value);
-      return Number.isNaN(parsed.getTime()) ? String(value) : parsed.toLocaleString();
+      // A provider may give a time in its own form.
+      return Number.isNaN(Date.parse(value)) ? String(value) : (options.formatTime || String)(value);
     }
     function number(value) { return Number.isFinite(Number(value)) ? Number(value).toLocaleString() : "0"; }
+    function plural(value, name) { return `${number(value)} ${name}${Number(value) === 1 ? "" : "s"}`; }
+    function shortUrl(value) {
+      const url = String(value ?? "");
+      return origin && url.startsWith(`${origin}/`) ? url.slice(origin.length) : url;
+    }
     function clearTimer() { if (timer !== null) unschedule(timer); timer = null; }
     function canUse(token) { return !disposed && guard.current(token) && sessionId === token.sessionId; }
     function setAction(message, error = false) {
@@ -385,13 +409,11 @@
     }
     function renderJobs() {
       const fragment = doc.createDocumentFragment();
-      els.JobsMeta.textContent = jobs.length ? `${number(jobs.length)} job${jobs.length === 1 ? "" : "s"}` : "";
-      if (!jobs.length) fragment.append(element("p", "recon-empty", loaded ? "No jobs yet." : "Loading jobs…"));
       for (const job of jobs) {
         const card = element("article", "recon-job");
         const header = element("div", "recon-job-header");
         const title = element("strong", "recon-job-target", job.target_url || "Discovery job");
-        const status = element("span", `recon-badge${job.status === "failed" ? " recon-badge-warning" : ""}`, job.status || "unknown");
+        const status = element("span", `detail-chip ${ACTIVE_STATUSES.has(job.status) ? "info" : job.status === "completed" ? "ok" : "warn"}`, job.status || "unknown");
         header.append(title, status);
         if (ACTIVE_STATUSES.has(job.status)) {
           const stop = element("button", "secondary-action", mutation?.id === job.id ? "Stopping…" : "Stop");
@@ -401,18 +423,19 @@
           stop.setAttribute("aria-label", `Stop discovery for ${job.target_url || job.id}`);
           header.append(stop);
         }
-        card.append(header, element("p", "recon-help", `Started ${date(job.started_at)}${job.finished_at ? ` · Finished ${date(job.finished_at)}` : ""}`));
-        const sources = element("div", "recon-job-sources");
-        for (const source of Array.isArray(job.sources) ? job.sources : []) {
-          const row = element("div", "recon-source-status");
-          row.append(element("span", "", `${SOURCE_NAMES[source.source] || source.source}: ${source.status || "unknown"} · ${number(source.requests)} requests · ${number(source.discovered)} discovered${source.truncated ? " · LIMIT REACHED / PARTIAL" : ""}`));
-          for (const warning of Array.isArray(source.warnings) ? source.warnings : []) row.append(element("p", "recon-warning", warning));
-          if (source.error) row.append(element("p", "recon-warning", source.error));
-          sources.append(row);
+        const seconds = Math.round((Date.parse(job.finished_at) - Date.parse(job.started_at)) / 1000);
+        card.append(header, element("p", "recon-help", [date(job.started_at),
+          seconds > 1 ? (seconds < 60 ? `${seconds} s` : `${Math.floor(seconds / 60)} min ${seconds % 60} s`) : ""].filter(Boolean).join(" · ")));
+        const sources = Array.isArray(job.sources) ? job.sources : [];
+        for (const source of sources) {
+          card.append(element("p", "recon-help", [SOURCE_NAMES[source.source] || source.source,
+            source.status === job.status ? "" : source.status || "unknown",
+            plural(source.requests, "request"), plural(source.discovered, "endpoint"),
+            source.truncated ? "partial" : ""].filter(Boolean).join(" · ")));
+          for (const warning of sourceWarnings(source)) card.append(element("p", "recon-warning", warning));
         }
-        card.append(sources);
-        if (job.error) card.append(element("p", "recon-warning", job.error));
-        if (["cancelled", "interrupted", "failed"].includes(job.status)) card.append(element("p", "recon-help", "Results so far are kept."));
+        // It only says that a source failed, which that source says with its cause.
+        if (job.error && !sources.some((source) => source.status === "failed")) card.append(element("p", "recon-warning", job.error));
         fragment.append(card);
       }
       els.Jobs.replaceChildren(fragment);
@@ -423,49 +446,55 @@
     function renderDetail() {
       copyEpoch += 1;
       const selected = endpoints.find((item) => endpointKey(item) === selectedKey);
-      const title = element("h3", "", "Endpoint details");
-      title.id = "reconDetailTitle";
-      const nodes = [title];
-      if (!selected) {
-        nodes.push(element("p", "recon-help", "Select an endpoint."));
-      } else {
+      const nodes = [];
+      if (selected) {
+        const title = element("h3", "", `${selected.method || "UNKNOWN"} ${shortUrl(selected.url)}`);
+        title.id = "reconDetailTitle";
+        const close = element("button", "frame-detail-close", "×");
+        close.type = "button";
+        close.title = "Close (Esc)";
+        close.dataset.detailClose = "";
+        close.setAttribute("aria-label", "Close endpoint details");
+        const head = element("div", "recon-detail-head");
+        head.append(title, close);
+        const actions = element("div", "toolbar-actions");
+        nodes.push(head, actions);
         if (options.copyText) {
           const copy = element("button", "secondary-action", "Copy URL");
           copy.type = "button";
           copy.dataset.copyEndpoint = selectedKey;
-          nodes.push(copy);
+          actions.append(copy);
         }
         if (options.openInReplay) {
           const open = element("button", "secondary-action", "Open in Replay");
           open.type = "button";
           open.dataset.openReplay = selectedKey;
           open.disabled = !canOpenReplay();
-          nodes.push(open);
+          actions.append(open);
         }
         const fields = element("dl", "recon-detail-fields");
-        addDetailField(fields, "Method", selected.method || "UNKNOWN");
-        addDetailField(fields, "Normalized URL", selected.url);
-        addDetailField(fields, "First seen", date(selected.first_seen));
-        addDetailField(fields, "Last seen", date(selected.last_seen));
-        nodes.push(fields, element("h4", "", "Raw URLs"));
-        const rawList = element("ul", "recon-raw-urls");
-        for (const url of selected.raw_urls || []) rawList.append(element("li", "", url));
-        if (!rawList.childNodes.length) rawList.append(element("li", "recon-help", "No raw URLs recorded."));
-        nodes.push(rawList, element("h4", "", "Provenance"));
-        const evidenceList = element("div", "recon-evidence");
-        for (const evidence of evidenceOf(selected)) {
-          const item = element("dl", "recon-detail-fields recon-evidence-item");
-          addDetailField(item, "Source", SOURCE_NAMES[evidence.source] || evidence.source || "Unknown");
-          addDetailField(item, "Evidence", KIND_NAMES[evidence.kind] || evidence.kind || "Candidate");
-          addDetailField(item, "Location", evidence.location);
-          if (evidence.timestamp) addDetailField(item, "Timestamp", date(evidence.timestamp));
-          if (evidence.status !== undefined && evidence.status !== null) addDetailField(item, "HTTP status", String(evidence.status));
-          evidenceList.append(item);
-        }
-        if (!evidenceList.childNodes.length) evidenceList.append(element("p", "recon-help", "No provenance recorded; live status is unknown."));
-        nodes.push(evidenceList);
+        addDetailField(fields, "URL", selected.url);
+        addDetailField(fields, "Seen", [...new Set([date(selected.first_seen), date(selected.last_seen)])].join(" – "));
+        const raw = (selected.raw_urls || []).filter((url) => url !== selected.url);
+        if (raw.length) addDetailField(fields, "Also written as", raw.join("\n"));
+        // A live one is the endpoint's own answer: it has no other place, and
+        // Seen gives its time.
+        const places = evidenceOf(selected).map((evidence) => [SOURCE_NAMES[evidence.source] || evidence.source || "Unknown",
+          (KIND_NAMES[evidence.kind] || evidence.kind || "Candidate").toLowerCase(), evidence.status,
+          ...(evidence.kind === "live" ? [] : [shortUrl(evidence.location),
+            evidence.timestamp && date(evidence.timestamp)])]
+          .filter((part) => part !== undefined && part !== null && part !== "").join(" · "));
+        if (places.length) addDetailField(fields, "Found in", places.join("\n"));
+        nodes.push(fields);
       }
       els.Detail.replaceChildren(...nodes);
+      els.Detail.hidden = !selected;
+    }
+    function selectEndpoint(key) {
+      selectedKey = key;
+      renderInventory();
+      // The details may have taken the row's place.
+      Array.from(els.Endpoints.children || []).find((row) => key && row.dataset.endpointKey === key)?.scrollIntoView?.({ block: "nearest" });
     }
     function renderInventory() {
       const filtered = matchingEndpoints();
@@ -479,10 +508,12 @@
         row.dataset.endpointKey = key;
         row.setAttribute("aria-selected", String(key === selectedKey));
         const method = element("td", "recon-method", endpoint.method || "UNKNOWN");
-        const url = element("td", "recon-url-cell", endpoint.url);
+        const url = element("td", "recon-url-cell", shortUrl(endpoint.url));
+        url.title = endpoint.url;
+        const sources = element("td", "", sourcesOf(endpoint).map((source) => SOURCE_NAMES[source] || source).join(", ") || "Unknown");
+        sources.title = sources.textContent;
         row.append(method, url,
-          element("td", "", kindsOf(endpoint).map((kind) => KIND_NAMES[kind] || kind).join(", ") || "Unknown"),
-          element("td", "", sourcesOf(endpoint).map((source) => SOURCE_NAMES[source] || source).join(", ") || "Unknown"));
+          element("td", "", kindsOf(endpoint).map((kind) => KIND_NAMES[kind] || kind).join(", ") || "Unknown"), sources);
         fragment.append(row);
       }
       if (!current.items.length) {
@@ -495,9 +526,10 @@
       els.Endpoints.replaceChildren(fragment);
       const running = jobs.some((job) => ACTIVE_STATUSES.has(job.status));
       els.InventoryMeta.textContent = [
-        endpoints.length ? `${number(endpoints.length)} endpoint${endpoints.length === 1 ? "" : "s"}` : "",
-        running ? "Discovery in progress" : "",
-        inventoryTruncated ? "Response truncated; inventory is partial" : "",
+        endpoints.length ? plural(endpoints.length, "endpoint") : "",
+        origin,
+        running ? "Running" : "",
+        inventoryTruncated ? "List cut: too many to show" : "",
       ].filter(Boolean).join(" · ");
       els.PageMeta.textContent = current.pages > 1 ? `${number(page * PAGE_SIZE + 1)}–${number(Math.min((page + 1) * PAGE_SIZE, filtered.length))} of ${number(filtered.length)}`
         : filtered.length && filtered.length < endpoints.length ? `${number(filtered.length)} matching` : "";
@@ -505,6 +537,7 @@
       els.Previous.disabled = page === 0;
       els.Next.disabled = page + 1 >= current.pages;
       showNotice(els.LoadStatus, loadError, true);
+      els.Refresh.classList.toggle("hidden", !loadError);
       renderDetail();
       renderCopyControl();
     }
@@ -536,10 +569,11 @@
         const snapshot = await jsonResponse(response, "Could not load Recon");
         if (!canUse(token) || read !== request) return;
         if (snapshot.session_id !== token.sessionId || !Array.isArray(snapshot.jobs) || !Array.isArray(snapshot.endpoints)) {
-          throw new Error("Recon returned an invalid session snapshot. Refresh to try again.");
+          throw new Error("Recon returned an invalid session snapshot.");
         }
         jobs = [...snapshot.jobs].sort((a, b) => String(b.started_at || "").localeCompare(String(a.started_at || "")));
         endpoints = snapshot.endpoints;
+        origin = sharedOrigin(endpoints);
         inventoryTruncated = !!snapshot.truncated;
         exportInventoryTruncated = typeof snapshot.truncated === "boolean" ? snapshot.truncated : null;
         loaded = true;
@@ -590,11 +624,11 @@
           if (!job || job.stopped !== true || job.session_id !== token.sessionId) throw new Error("The stop response could not be verified.");
           jobs = jobs.map((item) => item.id === id && ACTIVE_STATUSES.has(item.status) ? { ...item, status: "stopping" } : item);
         }
-        // A started job shows itself in Jobs.
+        // A started job shows itself below.
         setAction(type === "start" ? "" : "Stop requested.");
       } catch (error) {
         if (!canUse(token) || mutation !== request || error.name === "AbortError") return;
-        setAction(`${error.message || "The request failed."} Refresh jobs to confirm the current state before trying again.`, true);
+        setAction(`${error.message || "The request failed."} Look at the jobs below before you try again.`, true);
       } finally {
         if (canUse(token) && mutation === request) {
           mutation = null;
@@ -615,6 +649,7 @@
       sessionGeneration = null;
       jobs = [];
       endpoints = [];
+      origin = "";
       loaded = false;
       loadError = "";
       actionMessage = "";
@@ -662,11 +697,10 @@
     on(els.Next, "click", () => { page += 1; renderInventory(); });
     on(els.Endpoints, "click", (event) => {
       const row = event.target.closest("[data-endpoint-key]");
-      if (!row) return;
-      selectedKey = row.dataset.endpointKey;
-      renderInventory();
+      if (row) selectEndpoint(row.dataset.endpointKey);
     });
     on(els.Detail, "click", (event) => {
+      if (event.target.closest("[data-detail-close]")) { selectEndpoint(null); return; }
       const open = event.target.closest("[data-open-replay]");
       if (open) {
         if (open.disabled || !els.Detail.contains(open) || !canOpenReplay() || selectedKey !== open.dataset.openReplay) return;
@@ -738,9 +772,7 @@
       const next = current < 0 ? (step > 0 ? 0 : pageItems.length - 1) : current + step;
       if (next < 0 || next >= pageItems.length) return;
       event.preventDefault();
-      selectedKey = endpointKey(pageItems[next]);
-      renderInventory();
-      Array.from(els.Endpoints.children || []).find((row) => row.dataset.endpointKey === selectedKey)?.scrollIntoView?.({ block: "nearest" });
+      selectEndpoint(endpointKey(pageItems[next]));
     });
     on(els.Jobs, "click", (event) => {
       const button = event.target.closest("[data-stop-job]");

@@ -169,6 +169,8 @@ struct Config {
     tls_sni: bool,
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
+    as_written: Option<crate::as_written::AsWritten>,
+    holds: Option<crate::HoldsEach>,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
     tcp_keepalive: Option<Duration>,
@@ -298,6 +300,8 @@ impl ClientBuilder {
                 tls_sni: true,
                 connect_timeout: None,
                 connection_verbose: false,
+                as_written: None,
+                holds: None,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
                 tcp_keepalive: Some(Duration::from_secs(15)),
@@ -916,6 +920,8 @@ impl ClientBuilder {
 
         connector_builder.set_timeout(config.connect_timeout);
         connector_builder.set_verbose(config.connection_verbose);
+        connector_builder.set_as_written(config.as_written);
+        connector_builder.set_holds(config.holds);
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -1487,6 +1493,26 @@ impl ClientBuilder {
     /// [log]: https://crates.io/crates/log
     pub fn connection_verbose(mut self, verbose: bool) -> ClientBuilder {
         self.config.connection_verbose = verbose;
+        self
+    }
+
+    /// Sniper: every HTTP/1 connection carries `request`, whatever request the
+    /// client is given. That one must have the same method, by which the
+    /// answer is read. `answer` gets the first bytes that come back. A
+    /// connection over HTTP/2 carries the client's request as always.
+    pub fn http1_as_written(
+        mut self,
+        request: bytes::Bytes,
+        answer: Arc<std::sync::Mutex<Vec<u8>>>,
+    ) -> ClientBuilder {
+        self.config.as_written = Some(crate::as_written::AsWritten { request, answer });
+        self
+    }
+
+    /// Sniper: `holds` makes for every connection the one that says when what
+    /// is written on it goes out.
+    pub fn hold_writes(mut self, holds: crate::HoldsEach) -> ClientBuilder {
+        self.config.holds = Some(holds);
         self
     }
 
@@ -2628,6 +2654,24 @@ impl Client {
         } else {
             uri
         };
+        // Sniper: the same server, so it is dialed and named in TLS as before.
+        let uri = if let Some(raw) = extensions.get::<super::request::RawAuthority>() {
+            let server = url.host_str().zip(url.port_or_known_default());
+            if server.map(|(host, port)| format!("{host}:{port}")).as_deref() != Some(raw.0.as_str())
+            {
+                return Pending::new_err(error::builder(
+                    "raw authority is not the URL's host and port",
+                ));
+            }
+            let mut parts = uri.into_parts();
+            parts.authority = Some(raw.0.clone());
+            match http::Uri::from_parts(parts) {
+                Ok(uri) => uri,
+                Err(err) => return Pending::new_err(error::builder(err)),
+            }
+        } else {
+            uri
+        };
 
         let body = body.unwrap_or_else(Body::empty);
 
@@ -2650,6 +2694,10 @@ impl Client {
             _ => {
                 let mut req = builder.body(body).expect("valid request parts");
                 *req.headers_mut() = headers.clone();
+                // Sniper: hyper finds the case of the header names here.
+                if let Some(came) = extensions.get::<super::request::CameWith>() {
+                    *req.extensions_mut() = came.0.clone();
+                }
                 let mut hyper = self.inner.hyper.clone();
                 ResponseFuture::Default(hyper.call(req))
             }

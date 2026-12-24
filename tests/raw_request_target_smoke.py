@@ -129,6 +129,10 @@ def main():
                        {"name": "X-Synthetic", "value": "one"},
                        {"name": "X-Synthetic", "value": "two"}]
 
+            def named(host):
+                # Replay sends what is written: no Host unless a header says it.
+                return [{"name": "Host", "value": host}] + headers
+
             def check(result, target, host):
                 assert result["target"] == target, (target, result["target"])
                 assert result["method"] == "POST"
@@ -188,16 +192,17 @@ def main():
                 assert record["status"] == (302 if "redirect=1" in target else 200)
                 replay = api("/api/replay/send", {"session_id": session_id, "request": {
                     "scheme": scheme, "host": host, "method": "POST", "path": target,
-                    "headers": headers, "body": body}})
+                    "headers": named(host), "body": body}})
                 assert replay["path"] == target
                 assert replay["status"] == record["status"]
                 check(json.loads(replay["response"]["body_preview"]), target, host)
 
-            # Invalid Replay targets must fail before reaching either origin.
+            # A line break would start a header that nobody checked, so it must
+            # fail before reaching the origin.
             request = {"scheme": "http", "host": f"127.0.0.1:{origins['http']}",
-                       "method": "POST", "path": "/", "headers": headers, "body": body}
-            for invalid in ["/fragment#hidden", "/bad\r\nInjected: yes", "/bad\0path",
-                            "relative", "http://example.com/path"]:
+                       "method": "POST", "path": "/", "body": body}
+            request["headers"] = named(request["host"])
+            for invalid in ["", "/bad\r\nInjected: yes", "/bad\nInjected: yes"]:
                 try:
                     api("/api/replay/send", {"session_id": session_id,
                         "request": dict(request, path=invalid)})
@@ -205,6 +210,12 @@ def main():
                     assert error.code == 400
                 else:
                     raise AssertionError("Replay accepted an invalid request target")
+
+            # Any other target is the operator's to send, to the host of the tab.
+            for odd in ["/fragment#hidden", "relative", "http://example.com/path"]:
+                replay = api("/api/replay/send", {"session_id": session_id,
+                    "request": dict(request, path=odd)})
+                check(json.loads(replay["response"]["body_preview"]), odd, request["host"])
 
             # The raw path must not opt out of configured upstream TLS validation.
             api("/api/runtime", {"upstream_insecure": False})
@@ -220,11 +231,12 @@ def main():
 
             # DNS dial override retains the logical Host and the raw target.
             override = api("/api/replay/send", {"session_id": session_id,
-                "request": dict(request, host=f"example.com:{origins['http']}", path="/a/../override?x=%2f"),
+                "request": dict(request, host=f"example.com:{origins['http']}", path="/a/../override?x=%2f",
+                                headers=named(f"example.com:{origins['http']}")),
                 "target": {"scheme": "http", "host": "127.0.0.1", "port": str(origins["http"])}})
             check(json.loads(override["response"]["body_preview"]), "/a/../override?x=%2f",
                   f"example.com:{origins['http']}")
-            print("PASS: invalid Replay targets, strict TLS and DNS target override", flush=True)
+            print("PASS: invalid and odd Replay targets, strict TLS and DNS target override", flush=True)
 
             targets = ["/a/../b", "/a/%2e%2E/b?x=%2f&x=%2F+%20",
                        "/./a/.%2e/b/..;literal/%252e%252e",
@@ -295,11 +307,11 @@ def main():
             print("PASS: client still rejects an untrusted CA and a hostname mismatch", flush=True)
 
             # Exercise the real CLI raw-file entry point, not just its parser.
-            cli_target = "/cli/a/../%2e%2E/b?raw=%2f"
             cli_host = f"127.0.0.1:{origins['http']}"
+            cli_target = f"http://{cli_host}/cli/a/../%2e%2E/b?raw=%2f"
             raw_file = root / "synthetic-request.txt"
             raw_headers = "".join(header["name"] + ": " + header["value"] + "\r\n" for header in headers)
-            raw_file.write_bytes((f"POST http://{cli_host}{cli_target} HTTP/1.1\r\n"
+            raw_file.write_bytes((f"POST {cli_target} HTTP/1.1\r\n"
                 f"Host: {cli_host}\r\n" + raw_headers + f"Content-Length: {len(body)}\r\n\r\n" + body).encode())
 
             def cli(*arguments):

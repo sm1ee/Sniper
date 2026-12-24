@@ -1,7 +1,9 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    borrow::Cow,
+    collections::{HashMap, HashSet, VecDeque},
     error::Error as StdError,
     fmt,
+    ops::Range,
     sync::{Arc, LazyLock, Weak},
 };
 
@@ -13,8 +15,10 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::{
+    agent::hidden::Unseen,
     event_log::{count_of, EventLevel, EventLogEntry},
-    model::{EditableRequest, RequestTargetOverride},
+    fuzzer::response_text,
+    model::{percent_encode, BodyEncoding, EditableRequest, RequestTargetOverride},
     proxy,
     session::SessionContext,
     state::AppState,
@@ -30,6 +34,10 @@ const MAX_SEQUENCE_RESTORED_RUN_RECORD_BYTES: usize = 8 * 1024 * 1024;
 
 static SEQUENCE_VARIABLE_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\{\{([^{}]+)\}\}").expect("valid sequence variable regex"));
+
+/// What a step's card takes for a name: `{{7*7}}` can be what is tested.
+static SEQUENCE_VARIABLE_NAME_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][\w.-]*$").expect("valid variable name regex"));
 
 #[derive(Debug)]
 pub struct SequencePersistenceError {
@@ -139,6 +147,10 @@ pub struct SequenceRunRecord {
     pub status: SequenceRunStatus,
     #[serde(default)]
     pub step_results: Vec<StepResult>,
+    /// Steps the sequence had. A run ends at the first one that fails, so it
+    /// can have fewer results; records from before this was kept lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_steps: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -149,7 +161,13 @@ pub struct SequenceRunSummary {
     pub started_at: DateTime<Utc>,
     pub completed_at: DateTime<Utc>,
     pub status: SequenceRunStatus,
+    /// Steps that ran, the one that failed included.
     pub step_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_steps: Option<usize>,
+    /// Which step failed, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl SequenceRunRecord {
@@ -162,7 +180,36 @@ impl SequenceRunRecord {
             completed_at: self.completed_at,
             status: self.status.clone(),
             step_count: self.step_results.len(),
+            planned_steps: self.planned_steps,
+            error: self.failure(),
         }
+    }
+
+    /// The step that ended a failed run, and its reason.
+    pub fn failure(&self) -> Option<String> {
+        let (index, step) = self
+            .step_results
+            .iter()
+            .enumerate()
+            .find(|(_, step)| step.error.is_some())?;
+        let planned = self
+            .planned_steps
+            .map(|steps| format!(" of {steps}"))
+            .unwrap_or_default();
+        Some(format!(
+            "step {}{planned}{}: {}",
+            index + 1,
+            in_quotes(&step.label),
+            step.error.as_deref().unwrap_or_default()
+        ))
+    }
+}
+
+/// A step's label behind its number; a step can have none.
+fn in_quotes(label: &str) -> String {
+    match label.trim() {
+        "" => String::new(),
+        label => format!(" (\"{label}\")"),
     }
 }
 
@@ -170,6 +217,9 @@ pub struct SequenceStore {
     max_entries: usize,
     definitions: RwLock<Vec<SequenceDefinition>>,
     runs: RwLock<VecDeque<SequenceRunRecord>>,
+    /// What a save says of the runs at work, for the case that a crash makes
+    /// it the last word on them. The lists have a run when it ends.
+    cut_runs: RwLock<Vec<SequenceRunRecord>>,
 }
 
 impl SequenceStore {
@@ -178,6 +228,7 @@ impl SequenceStore {
             max_entries,
             definitions: RwLock::new(Vec::new()),
             runs: RwLock::new(VecDeque::new()),
+            cut_runs: RwLock::default(),
         }
     }
 
@@ -191,6 +242,7 @@ impl SequenceStore {
             max_entries,
             definitions: RwLock::new(bound_sequence_definitions(definitions, max_entries)),
             runs: RwLock::new(run_deque),
+            cut_runs: RwLock::default(),
         }
     }
 
@@ -230,8 +282,18 @@ impl SequenceStore {
         defs.len() < before
     }
 
+    async fn set_cut_run(&self, record: SequenceRunRecord) {
+        let mut cut = self.cut_runs.write().await;
+        cut.retain(|run| run.id != record.id);
+        cut.push(record);
+    }
+
     pub async fn insert_run(&self, record: SequenceRunRecord) -> Vec<SequenceRunRecord> {
         let mut runs = self.runs.write().await;
+        self.cut_runs
+            .write()
+            .await
+            .retain(|run| run.id != record.id);
         runs.push_front(record);
         let mut evicted = Vec::new();
         while runs.len() > self.max_entries {
@@ -277,10 +339,11 @@ impl SequenceStore {
     }
 
     pub async fn snapshot_runs(&self, limit: Option<usize>) -> Vec<SequenceRunRecord> {
-        self.runs
-            .read()
-            .await
-            .iter()
+        let runs = self.runs.read().await;
+        let cut = self.cut_runs.read().await;
+        cut.iter()
+            .rev()
+            .chain(runs.iter())
             .take(limit.unwrap_or(self.max_entries).min(self.max_entries))
             .cloned()
             .collect()
@@ -375,12 +438,103 @@ fn sanitize_sequence_step_result(mut result: StepResult) -> Option<StepResult> {
     Some(result)
 }
 
+/// What a `{{variable}}` stands in, which decides how its value is written.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The host, a header, or a body that is no form and no JSON.
+    AsItIs,
+    Target,
+    Form,
+    Json,
+}
+
+impl Place {
+    fn of_body(request: &EditableRequest) -> Self {
+        let json_type = || {
+            request
+                .content_type()
+                .is_some_and(|it| it.to_ascii_lowercase().contains("json"))
+        };
+        if request.body_encoding == BodyEncoding::Base64 {
+            Self::AsItIs
+        } else if request.has_form_body() {
+            Self::Form
+        } else if request.body_begins_as_json() || json_type() {
+            Self::Json
+        } else {
+            Self::AsItIs
+        }
+    }
+}
+
+/// Reads what is written of a request so far, to know if the next value is one
+/// of `name=value`, or the text of a JSON string. What stands for a whole link,
+/// a query or a JSON value is neither, and keeps its form.
+struct PlaceReader {
+    place: Place,
+    in_query: bool,
+    in_value: bool,
+    escaped: bool,
+}
+
+impl PlaceReader {
+    fn new(place: Place) -> Self {
+        Self {
+            place,
+            in_query: matches!(place, Place::Form),
+            in_value: false,
+            escaped: false,
+        }
+    }
+
+    fn read(&mut self, text: &str) {
+        for byte in text.bytes() {
+            match (self.place, byte) {
+                (Place::AsItIs, _) => return,
+                (Place::Json, _) if self.escaped => self.escaped = false,
+                (Place::Json, b'\\') => self.escaped = self.in_value,
+                (Place::Json, b'"') => self.in_value = !self.in_value,
+                (Place::Json, _) => {}
+                (_, b'?') if !self.in_query => self.in_query = true,
+                (_, b'=') => self.in_value = self.in_query,
+                (_, b'&') => self.in_value = false,
+                _ => {}
+            }
+        }
+    }
+
+    fn write<'a>(&self, value: &'a str, url_encoded: bool) -> Cow<'a, str> {
+        match self.place {
+            Place::Json if self.in_value => {
+                let quoted = serde_json::Value::from(value).to_string();
+                quoted[1..quoted.len() - 1].to_string().into()
+            }
+            Place::Target | Place::Form if self.in_value && !url_encoded => {
+                percent_encode(value, |byte| {
+                    byte.is_ascii_alphanumeric() || b"-._~".contains(&byte)
+                })
+                .into()
+            }
+            // What a request line cannot carry.
+            Place::Target => {
+                percent_encode(value, |byte| byte.is_ascii_graphic() && byte != b'#').into()
+            }
+            _ => value.into(),
+        }
+    }
+}
+
+/// `url_encoded` names the variables that were percent-encoded where they were
+/// taken.
 fn substitute_variables_bounded(
     text: &str,
+    place: Place,
     variables: &HashMap<String, String>,
+    url_encoded: &HashSet<String>,
     remaining: &mut usize,
 ) -> Result<String> {
     let mut output = String::with_capacity(text.len().min(*remaining));
+    let mut reader = PlaceReader::new(place);
     let mut last_end = 0usize;
     for captures in SEQUENCE_VARIABLE_REGEX.captures_iter(text) {
         let whole = captures.get(0).expect("full regex match");
@@ -392,18 +546,21 @@ fn substitute_variables_bounded(
         }
         *remaining -= literal.len();
         output.push_str(literal);
+        reader.read(literal);
 
-        let replacement = variables
-            .get(captures[1].trim())
-            .map(String::as_str)
-            .unwrap_or(whole.as_str());
+        let name = captures[1].trim();
+        let replacement = match variables.get(name) {
+            Some(value) => reader.write(value, url_encoded.contains(name)),
+            None => whole.as_str().into(),
+        };
         if replacement.len() > *remaining {
             anyhow::bail!(
                 "expanded request exceeds the {MAX_SEQUENCE_EXPANDED_REQUEST_BYTES} byte limit"
             );
         }
         *remaining -= replacement.len();
-        output.push_str(replacement);
+        output.push_str(&replacement);
+        reader.read(&replacement);
         last_end = whole.end();
     }
     let tail = &text[last_end..];
@@ -420,14 +577,19 @@ fn substitute_variables_bounded(
 #[cfg(test)]
 fn substitute_variables(text: &str, variables: &HashMap<String, String>) -> String {
     let mut remaining = MAX_SEQUENCE_EXPANDED_REQUEST_BYTES;
-    substitute_variables_bounded(text, variables, &mut remaining)
+    let none = HashSet::new();
+    substitute_variables_bounded(text, Place::AsItIs, variables, &none, &mut remaining)
         .expect("test substitution within budget")
 }
 
 fn apply_variables_to_request(
     request: &EditableRequest,
     variables: &HashMap<String, String>,
+    url_encoded: &HashSet<String>,
+    sets_length: bool,
 ) -> Result<EditableRequest> {
+    let in_charset = request.text_in_charset();
+    let request = in_charset.as_ref().map_or(request, |(text, _)| text);
     // Bound expansion while building strings so repeated large placeholders
     // cannot OOM before `validate_sequence_expanded_request_budget` runs.
     // Base64 bodies expand ~4/3 on the wire text before decoding, so scale the
@@ -457,16 +619,19 @@ fn apply_variables_to_request(
     }
     remaining -= fixed;
 
-    let host = substitute_variables_bounded(&request.host, variables, &mut remaining)?;
-    let path = substitute_variables_bounded(&request.path, variables, &mut remaining)?;
+    let mut fill = |text: &str, place: Place| {
+        substitute_variables_bounded(text, place, variables, url_encoded, &mut remaining)
+    };
+    let host = fill(&request.host, Place::AsItIs)?;
+    let path = fill(&request.path, Place::Target)?;
     let mut headers = Vec::with_capacity(request.headers.len());
     for h in &request.headers {
         headers.push(crate::model::HeaderRecord {
             name: h.name.clone(),
-            value: substitute_variables_bounded(&h.value, variables, &mut remaining)?,
+            value: fill(&h.value, Place::AsItIs)?,
         });
     }
-    let body = substitute_variables_bounded(&request.body, variables, &mut remaining)?;
+    let body = fill(&request.body, Place::of_body(request))?;
 
     let mut applied = EditableRequest {
         scheme: request.scheme.clone(),
@@ -482,11 +647,17 @@ fn apply_variables_to_request(
         .headers
         .iter()
         .find(|header| header.name.eq_ignore_ascii_case("host"))
-        .map(|header| header.value.clone())
+        .map(|header| header.value.trim())
+        .filter(|host| crate::api::names_a_server(host))
     {
-        applied.host = host;
+        applied.host = host.to_string();
     }
-    applied.normalize_content_length();
+    if let Some((_, charset)) = in_charset {
+        applied.put_in_charset(charset);
+    }
+    if sets_length {
+        applied.normalize_content_length();
+    }
     Ok(applied)
 }
 
@@ -546,11 +717,64 @@ fn validate_sequence_variable_budget(
     Ok(())
 }
 
-fn extract_from_response(
+/// Whether the text around a value shows that it is percent-encoded there: it
+/// is a parameter of a link or a form, such as `/reset?token=a%2Bb`.
+fn is_url_encoded(text: &str, value: Range<usize>) -> bool {
+    let ends = |c: char| c.is_whitespace() || "\"'<>".contains(c);
+    if text[value.clone()].contains(ends) {
+        return false;
+    }
+    let before = &text[text[..value.start].rfind(ends).map_or(0, |at| at + 1)..value.start];
+    match before.rfind(['?', '&', '#']) {
+        Some(at) => before[at + 1..].contains('='),
+        None => before.contains('=') && text[value.end..].starts_with('&'),
+    }
+}
+
+/// Whether a cookie's value is one a server percent-encoded, as many do.
+fn is_url_encoded_cookie(value: &str) -> bool {
+    let mut parts = value.split('%');
+    let plain = |part: &str| !part.contains(|c: char| c.is_whitespace() || "&#\"".contains(c));
+    let is_plain = parts.next().is_some_and(plain);
+    let mut escapes = parts.peekable();
+    is_plain
+        && escapes.peek().is_some()
+        && escapes.all(|part| {
+            plain(part)
+                && part
+                    .get(..2)
+                    .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        })
+}
+
+/// The value again of a JSON string's text, such as `a\/b`. In a page only
+/// what a quoted name stands before is one: `value="C:\temp"` is none.
+fn unescaped_json(text: &str, value: Range<usize>) -> Option<String> {
+    let taken = &text[value.clone()];
+    if !taken.contains('\\') {
+        return None;
+    }
+    let after_name = || {
+        let string = text[..value.start].rfind('"')?;
+        let name = text[..string].trim_end().strip_suffix(':')?;
+        name.trim_end().ends_with('"').then_some(())
+    };
+    if !text.trim_start().starts_with(['{', '[']) {
+        after_name()?;
+    }
+    serde_json::from_str(&format!("\"{taken}\"")).ok()
+}
+
+/// The value each rule takes, by its name. `url_encoded` is told which of them
+/// are percent-encoded. The agent, with what is `unseen` by it, takes no part of
+/// a hidden value: a later request would show it as any other text.
+fn extract_from_response<'a>(
     rules: &[ExtractionRule],
-    response_body: &str,
-    response_headers: &[crate::model::HeaderRecord],
+    response_body: &'a str,
+    response_headers: &'a [crate::model::HeaderRecord],
     response_preview_truncated: bool,
+    url_encoded: &mut HashSet<String>,
+    unseen: Option<&Unseen>,
 ) -> Result<HashMap<String, String>> {
     let mut extracted = HashMap::new();
     for rule in rules {
@@ -560,7 +784,7 @@ fn extract_from_response(
                 rule.variable_name
             ));
         }
-        let taken = |pattern: &str, texts: &[&str], from: &str| {
+        let taken = |pattern: &str, texts: &[&'a str], from: &str| {
             let regex = Regex::new(pattern).map_err(|error| {
                 anyhow!(
                     "Extraction {} has invalid regex {pattern}: {error}",
@@ -569,7 +793,7 @@ fn extract_from_response(
             })?;
             texts
                 .iter()
-                .find_map(|text| Some(regex.captures(text)?.get(rule.group)?.as_str().to_string()))
+                .find_map(|text| Some((*text, regex.captures(text)?.get(rule.group)?.range())))
                 .ok_or_else(|| {
                     anyhow!(
                         "Extraction {} did not match response {from}",
@@ -577,10 +801,12 @@ fn extract_from_response(
                     )
                 })
         };
-        let value = match rule.source {
+        let mut is_cookie = false;
+        let (text, range) = match rule.source {
             ExtractionSource::ResponseBody => taken(&rule.pattern, &[response_body], "body")?,
             ExtractionSource::ResponseHeader => {
                 let (name, regex) = header_pattern(&rule.pattern);
+                is_cookie = name.eq_ignore_ascii_case("set-cookie");
                 let values: Vec<_> = response_headers
                     .iter()
                     .filter(|header| header.name.eq_ignore_ascii_case(name))
@@ -593,12 +819,32 @@ fn extract_from_response(
                             rule.variable_name
                         ))
                     }
-                    (Some(value), None) => value.to_string(),
+                    (Some(value), None) => (*value, 0..value.len()),
                     // Each cookie comes in a Set-Cookie header of its own.
                     (_, Some(regex)) => taken(regex, &values, &format!("header {name}"))?,
                 }
             }
         };
+        let head = match rule.source {
+            ExtractionSource::ResponseBody => String::new(),
+            ExtractionSource::ResponseHeader => format!("{}: ", header_pattern(&rule.pattern).0),
+        };
+        let is_cut = |unseen: &Unseen| {
+            let (line, at) = (format!("{head}{text}"), head.len());
+            let head = if at > 0 { line.len() } else { 0 };
+            unseen.cuts(&line, head, at + range.start..at + range.end)
+        };
+        if unseen.is_some_and(is_cut) {
+            return Err(anyhow!(
+                "Extraction {} takes a part of a value that is hidden from the agent. Take the whole value.",
+                rule.variable_name
+            ));
+        }
+        let value = match rule.source {
+            ExtractionSource::ResponseBody => unescaped_json(text, range.clone()),
+            ExtractionSource::ResponseHeader => None,
+        }
+        .unwrap_or_else(|| text[range.clone()].to_string());
 
         if value.is_empty() {
             return Err(anyhow!(
@@ -606,33 +852,91 @@ fn extract_from_response(
                 rule.variable_name
             ));
         }
-        extracted.insert(rule.variable_name.trim().to_string(), value);
+        let name = rule.variable_name.trim().to_string();
+        if is_url_encoded(text, range) || is_cookie && is_url_encoded_cookie(&value) {
+            url_encoded.insert(name.clone());
+        } else {
+            url_encoded.remove(&name);
+        }
+        extracted.insert(name, value);
     }
     Ok(extracted)
 }
 
-/// A variable of this sequence that `request` uses and no step has set yet. A
-/// name that no step takes stays as written: `{{7*7}}` can be what is tested.
-fn unset_variable<'a>(
-    request: &'a EditableRequest,
-    definition: &SequenceDefinition,
-    variables: &HashMap<String, String>,
-) -> Option<&'a str> {
+/// What one rule takes out of a response, for the Fuzzer's column of values.
+/// None where the rule finds nothing.
+pub(crate) fn value_taken(
+    rule: &ExtractionRule,
+    response: &crate::model::MessageRecord,
+    unseen: Option<&Unseen>,
+) -> Option<String> {
+    let taken = extract_from_response(
+        std::slice::from_ref(rule),
+        &response.text_or_bytes(),
+        &response.headers,
+        response.preview_truncated,
+        &mut HashSet::new(),
+        unseen,
+    );
+    taken.ok()?.into_values().next()
+}
+
+/// The names in `{{…}}` in every part of `request` that variables go into.
+fn variables_used(request: &EditableRequest) -> Vec<String> {
+    let in_charset = request.text_in_charset();
+    let request = in_charset.as_ref().map_or(request, |(text, _)| text);
     let texts = [&request.host, &request.path, &request.body];
     let headers = request.headers.iter().map(|header| &header.value);
     texts
         .into_iter()
         .chain(headers)
         .flat_map(|text| SEQUENCE_VARIABLE_REGEX.captures_iter(text))
-        .filter_map(|captures| Some(captures.get(1)?.as_str().trim()))
-        .find(|name| {
-            !variables.contains_key(*name)
-                && definition
-                    .steps
-                    .iter()
-                    .flat_map(|step| &step.extractions)
-                    .any(|rule| rule.variable_name.trim() == *name)
-        })
+        .filter_map(|captures| Some(captures.get(1)?.as_str().trim().to_string()))
+        .collect()
+}
+
+/// What a save says of steps that use a variable no earlier step sets, as the
+/// step's card does. The sequence is saved all the same: a step may be meant to
+/// send `{{name}}` as written.
+pub fn unset_variable_warnings(definition: &SequenceDefinition) -> Vec<String> {
+    let mut known = HashSet::new();
+    let mut warnings = Vec::new();
+    for (index, step) in definition.steps.iter().enumerate() {
+        let mut told = HashSet::new();
+        let unset: Vec<_> = variables_used(&step.request)
+            .into_iter()
+            .filter(|name| SEQUENCE_VARIABLE_NAME_REGEX.is_match(name))
+            .filter(|name| !known.contains(name.as_str()) && told.insert(name.clone()))
+            .map(|name| format!("{{{{{name}}}}}"))
+            .collect();
+        if !unset.is_empty() {
+            warnings.push(format!(
+                "Step {}{}: no earlier step sets {}.",
+                index + 1,
+                in_quotes(&step.label),
+                unset.join(", ")
+            ));
+        }
+        known.extend(step.extractions.iter().map(|it| it.variable_name.trim()));
+    }
+    warnings
+}
+
+/// A variable of this sequence that `request` uses and no step has set yet. A
+/// name that no step takes stays as written: `{{7*7}}` can be what is tested.
+fn unset_variable(
+    request: &EditableRequest,
+    definition: &SequenceDefinition,
+    variables: &HashMap<String, String>,
+) -> Option<String> {
+    variables_used(request).into_iter().find(|name| {
+        !variables.contains_key(name)
+            && definition
+                .steps
+                .iter()
+                .flat_map(|step| &step.extractions)
+                .any(|rule| rule.variable_name.trim() == name)
+    })
 }
 
 /// `agent` is the token of the run that asked. Each request stays where the
@@ -649,22 +953,26 @@ pub async fn run_sequence(
     }
     ensure_sequence_requests_are_runnable(&definition)?;
 
+    let run_id = Uuid::new_v4();
     let started_at = Utc::now();
     let mut variables: HashMap<String, String> = HashMap::new();
+    let mut url_encoded = HashSet::new();
     let mut step_results = Vec::with_capacity(definition.steps.len());
     let mut failed = false;
+    let sets_length = state.ui_settings.snapshot().await.auto_content_length;
 
     let (started_event, started_evicted_events) = session
         .event_log
         .push_with_evicted(
             EventLevel::Info,
             "sequence",
-            "Sequence started",
+            "Started",
             format!(
-                "Running \"{}\" with {}",
+                "{} · {}",
                 definition.name,
                 count_of(definition.steps.len(), "step")
             ),
+            Some(("sequence", definition.id).into()),
         )
         .await;
 
@@ -690,7 +998,36 @@ pub async fn run_sequence(
             failed = true;
             break;
         }
-        let request = match apply_variables_to_request(&step.request, &variables) {
+        let mut cut_results = step_results.clone();
+        cut_results.push(StepResult {
+            step_id: step.id,
+            label: step.label.clone(),
+            transaction_id: None,
+            status: None,
+            duration_ms: None,
+            extracted: HashMap::new(),
+            error: Some("Sniper ended during this step. History has what was sent.".to_string()),
+        });
+        session
+            .sequence
+            .set_cut_run(SequenceRunRecord {
+                id: run_id,
+                sequence_id: definition.id,
+                sequence_name: definition.name.clone(),
+                started_at,
+                completed_at: Utc::now(),
+                status: SequenceRunStatus::Failed,
+                step_results: cut_results,
+                planned_steps: Some(definition.steps.len()),
+            })
+            .await;
+        session.schedule_state_persist();
+        let request = match apply_variables_to_request(
+            &step.request,
+            &variables,
+            &url_encoded,
+            sets_length,
+        ) {
             Ok(request) => request,
             Err(error) => {
                 let message = format!("Sequence step {} {error}", step.label);
@@ -707,7 +1044,14 @@ pub async fn run_sequence(
                 break;
             }
         };
-        if let Err(error) = crate::api::validate_runnable_editable_request(&request) {
+        // The person let the agent send to the hosts that the step names. A value
+        // can make its target a URL, which names another.
+        let elsewhere = agent.is_some() && request.named_hosts().ne(step.request.named_hosts());
+        let checked = match elsewhere {
+            true => Err("a value makes it go to another host".to_string()),
+            false => crate::api::validate_runnable_editable_request(&request),
+        };
+        if let Err(error) = checked {
             let message = format!(
                 "Sequence step {} produced an invalid request after variable substitution: {error}",
                 step.label
@@ -771,12 +1115,16 @@ pub async fn run_sequence(
             },
         )
         .await
-        {
+        // The next step must not send half a value.
+        .and_then(|record| match record.cut_off().map(str::to_string) {
+            Some(why) => Err(proxy::ReplaySendError::with_record(why, record)),
+            None => Ok(record),
+        }) {
             Ok(record) => {
                 let response_body = record
                     .response
                     .as_ref()
-                    .map(|r| String::from_utf8_lossy(&r.body_bytes()).into_owned())
+                    .map(|r| r.text_or_bytes().into_owned())
                     .unwrap_or_default();
                 let response_headers = record
                     .response
@@ -787,11 +1135,20 @@ pub async fn run_sequence(
                     .response
                     .as_ref()
                     .is_some_and(|r| r.preview_truncated);
+                let unseen = match (agent, &record.response) {
+                    (Some(_), Some(response)) if !step.extractions.is_empty() => {
+                        let (text, _) = response_text(response);
+                        Some(state.unseen_in(&session, &text).await)
+                    }
+                    _ => None,
+                };
                 match extract_from_response(
                     &step.extractions,
                     &response_body,
                     &response_headers,
                     response_preview_truncated,
+                    &mut url_encoded,
+                    unseen.as_ref(),
                 ) {
                     Ok(extracted) => {
                         if let Err(error) =
@@ -861,21 +1218,22 @@ pub async fn run_sequence(
     };
 
     let record = SequenceRunRecord {
-        id: Uuid::new_v4(),
+        id: run_id,
         sequence_id: definition.id,
         sequence_name: definition.name.clone(),
         started_at,
         completed_at,
         status,
         step_results,
+        planned_steps: Some(definition.steps.len()),
     };
 
     let (level, title, message) = if failed {
         (
             EventLevel::Warn,
-            "Sequence failed",
+            "Failed",
             format!(
-                "\"{}\" stopped at step {} of {}",
+                "{} · stopped at step {} of {}",
                 definition.name,
                 record.step_results.len(),
                 definition.steps.len()
@@ -884,9 +1242,9 @@ pub async fn run_sequence(
     } else {
         (
             EventLevel::Info,
-            "Sequence completed",
+            "Completed",
             format!(
-                "\"{}\" ran {}",
+                "{} · {}",
                 definition.name,
                 count_of(definition.steps.len(), "step")
             ),
@@ -895,7 +1253,13 @@ pub async fn run_sequence(
     let _mutation_guard = session.mutation_guard().await;
     let (completed_event, evicted_events) = session
         .event_log
-        .push_with_evicted(level, "sequence", title, message)
+        .push_with_evicted(
+            level,
+            "sequence",
+            title,
+            message,
+            Some(("sequence", definition.id).into()),
+        )
         .await;
     let evicted_runs = session.sequence.insert_run(record.clone()).await;
     if let Err(error) = state.persist_session_state_mutation_locked(&session).await {
@@ -981,6 +1345,7 @@ mod tests {
         config::AppConfig,
         model::{BodyEncoding, HeaderRecord},
     };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -1135,7 +1500,7 @@ mod tests {
             "x".repeat((MAX_SEQUENCE_EXPANDED_REQUEST_BYTES / 2) + 1),
         )]);
 
-        let error = apply_variables_to_request(&request, &variables)
+        let error = apply_variables_to_request(&request, &variables, &HashSet::new(), true)
             .and_then(|applied| validate_sequence_expanded_request_budget("send", &applied))
             .unwrap_err();
 
@@ -1159,7 +1524,7 @@ mod tests {
             "big".to_string(),
             "a".repeat(MAX_SEQUENCE_EXPANDED_REQUEST_BYTES / 2),
         )]);
-        let error = apply_variables_to_request(&request, &variables)
+        let error = apply_variables_to_request(&request, &variables, &HashSet::new(), true)
             .expect_err("bounded substitution must fail as soon as budget is exceeded");
         assert!(error.to_string().contains("expanded request"));
     }
@@ -1195,7 +1560,8 @@ mod tests {
         };
         let variables = HashMap::from([("host".to_string(), "new.example".to_string())]);
 
-        let applied = apply_variables_to_request(&request, &variables).unwrap();
+        let applied =
+            apply_variables_to_request(&request, &variables, &HashSet::new(), true).unwrap();
 
         assert_eq!(applied.host, "new.example");
         assert_eq!(
@@ -1216,6 +1582,206 @@ mod tests {
         assert_eq!(substituted, "Bearer {{secret}} / leaked");
     }
 
+    /// The request a later step sends with the `{{v}}` that `pattern` took out
+    /// of a response with these headers and this body.
+    fn sent_with(
+        pattern: &str,
+        response_headers: &[HeaderRecord],
+        response_body: &str,
+        path: &str,
+        content_type: &str,
+        body: &str,
+    ) -> EditableRequest {
+        let rule = ExtractionRule {
+            variable_name: "v".to_string(),
+            source: match pattern.starts_with("set-cookie:") || pattern.starts_with("location:") {
+                true => ExtractionSource::ResponseHeader,
+                false => ExtractionSource::ResponseBody,
+            },
+            pattern: pattern.to_string(),
+            group: 1,
+        };
+        let mut url_encoded = HashSet::new();
+        let variables = extract_from_response(
+            &[rule],
+            response_body,
+            response_headers,
+            false,
+            &mut url_encoded,
+            None,
+        )
+        .unwrap();
+        let header = |name: &str, value: &str| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let request = EditableRequest {
+            scheme: "http".to_string(),
+            host: "example.com".to_string(),
+            method: "POST".to_string(),
+            path: path.to_string(),
+            headers: vec![
+                header("Content-Type", content_type),
+                header("X-Token", "{{v}}"),
+            ],
+            body: body.to_string(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
+        let sent = apply_variables_to_request(&request, &variables, &url_encoded, true).unwrap();
+        crate::api::validate_runnable_editable_request(&sent).unwrap();
+        sent
+    }
+
+    /// The window shows such a step as text, so its variables have to work.
+    #[test]
+    fn a_variable_goes_into_a_body_in_the_charset_of_the_body() {
+        let korean = |text| encoding_rs::EUC_KR.encode(text).0.into_owned();
+        let mut step = sent_with("x(.*)", &[], "x-", "/", "text/plain; charset=euc-kr", "");
+        step.headers.push(HeaderRecord {
+            name: "Content-Length".to_string(),
+            value: "1".to_string(),
+        });
+        step.body_encoding = BodyEncoding::Base64;
+        step.body = STANDARD.encode(korean("이름={{name}}&{{7*7}}"));
+        assert_eq!(super::variables_used(&step), ["name", "7*7"]);
+        let filled = |value: &str, step: &EditableRequest| {
+            let variables = HashMap::from([("name".to_string(), value.to_string())]);
+            apply_variables_to_request(step, &variables, &HashSet::new(), true).unwrap()
+        };
+        let sent = filled("한글", &step);
+        assert_eq!(sent.body_bytes(), korean("이름=한글&{{7*7}}"));
+        assert_eq!(sent.headers.last().unwrap().value, "17");
+        // What the charset has not goes as UTF-8.
+        let odd = [korean("이름="), "😀".into(), korean("&{{7*7}}")].concat();
+        assert_eq!(filled("😀", &step).body_bytes(), odd);
+        // A file stays as it is, whatever its bytes spell.
+        step.headers[0].value = "image/png".to_string();
+        assert_eq!(filled("x", &step).body, step.body);
+        assert!(super::variables_used(&step).is_empty());
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded; charset=UTF-8";
+
+    #[test]
+    fn a_value_goes_into_a_request_in_the_form_of_its_place() {
+        let hidden = r#"value="([^"]+)""#;
+        let page = r#"<input name="token" value="Zk+9/aB+c1d==">"#;
+        let sent = |path: &str, content_type: &str, body: &str| {
+            sent_with(hidden, &[], page, path, content_type, body)
+        };
+        let form = sent(
+            "/edit?a=1&token={{v}}&b=2",
+            FORM,
+            "token={{v}}&mail=a&back={{v}}",
+        );
+        assert_eq!(
+            form.body,
+            "token=Zk%2B9%2FaB%2Bc1d%3D%3D&mail=a&back=Zk%2B9%2FaB%2Bc1d%3D%3D"
+        );
+        assert_eq!(form.path, "/edit?a=1&token=Zk%2B9%2FaB%2Bc1d%3D%3D&b=2");
+        assert_eq!(form.headers[1].value, "Zk+9/aB+c1d==");
+        // A body that is no form, and JSON that has nothing to escape.
+        assert_eq!(sent("/", "text/plain", "t={{v}}").body, "t=Zk+9/aB+c1d==");
+        assert_eq!(
+            sent("/", "application/json", r#"{"t":"{{v}}"}"#).body,
+            r#"{"t":"Zk+9/aB+c1d=="}"#
+        );
+
+        // What cannot stand in a URL, a form or a JSON string as it is.
+        let odd = r#"value=<a "b" \ 100% &한>"#;
+        let sent = |path: &str, content_type: &str, body: &str| {
+            sent_with("value=<([^>]+)>", &[], odd, path, content_type, body)
+        };
+        let encoded = "a%20%22b%22%20%5C%20100%25%20%26%ED%95%9C";
+        assert_eq!(
+            sent("/a?q={{v}}", FORM, "q={{v}}").body,
+            format!("q={encoded}")
+        );
+        assert_eq!(sent("/a?q={{v}}", "", "").path, format!("/a?q={encoded}"));
+        // In JSON: a string's text inside quotes, and outside them as it is.
+        for content_type in ["application/json", "application/vnd.api+json", FORM, ""] {
+            assert_eq!(
+                sent("/", content_type, r#"{"a\"":"x {{v}}","b":{{v}}}"#).body,
+                r#"{"a\"":"x a \"b\" \\ 100% &한","b":a "b" \ 100% &한}"#,
+                "{content_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_is_a_part_of_an_address_or_a_form_stays_one() {
+        // A link's end in the path, a whole query, a whole body.
+        let page = r#"<a href="/orders?id=5&amp;t=a%2Fb">next</a><i>x=1&y=a b</i>"#;
+        let link = sent_with(r#"href="/([^"]+)""#, &[], page, "/{{v}}", "", "");
+        assert_eq!(link.path, "/orders?id=5&amp;t=a%2Fb");
+        let pairs = sent_with("<i>([^<]+)", &[], page, "/a?{{v}}", FORM, "{{v}}");
+        assert_eq!(pairs.path, "/a?x=1&y=a%20b");
+        assert_eq!(pairs.body, "x=1&y=a b");
+    }
+
+    #[test]
+    fn a_value_that_was_encoded_where_it_was_taken_is_not_encoded_again() {
+        let header = |name: &str, value: &str| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let headers = [
+            header("Location", "https://example.com/cb?state=1&code=4%2F0Ab%3D"),
+            header("Set-Cookie", "XSRF-TOKEN=eyJ%2Bx%3D; Path=/"),
+            header("Set-Cookie", "raw=Zk+9/aB==; Path=/"),
+        ];
+        let body = |pattern: &str, response: &str| {
+            sent_with(pattern, &headers, response, "/?v={{v}}", FORM, "v={{v}}")
+        };
+        for (pattern, response, expected) in [
+            ("location: code=([^&]+)", "", "4%2F0Ab%3D"),
+            ("set-cookie: XSRF-TOKEN=([^;]+)", "", "eyJ%2Bx%3D"),
+            // A cookie's value without an escape is that value.
+            ("set-cookie: raw=([^;]+)", "", "Zk%2B9%2FaB%3D%3D"),
+            // In a link, in one of a JSON text, and in a form.
+            (
+                "token=([^\"&]+)",
+                r#"<a href="/x?a=1&amp;token=a%2Bb+c">"#,
+                "a%2Bb+c",
+            ),
+            (
+                "code=([^\"]+)",
+                r#"{"next":"https:\/\/example.com\/cb?code=a%2Bb"}"#,
+                "a%2Bb",
+            ),
+            (
+                "access_token=([^&]+)",
+                "access_token=a%2Bb&scope=all",
+                "a%2Bb",
+            ),
+            // A field that holds an escape: a browser encodes it again.
+            ("value=\"([^\"]+)", r#"<input value="a%2Bb">"#, "a%252Bb"),
+        ] {
+            let sent = body(pattern, response);
+            assert_eq!(sent.body, format!("v={expected}"), "{pattern}");
+            assert_eq!(sent.path, format!("/?v={expected}"), "{pattern}");
+        }
+
+        // What JSON escapes is the value again, wherever it goes.
+        let taken = |content_type: &str, body: &str| {
+            sent_with(
+                r#""t":"((?:[^"\\]|\\.)+)""#,
+                &[],
+                r#"{"t":"a\/b\"c\u002b"}"#,
+                "/",
+                content_type,
+                body,
+            )
+        };
+        assert_eq!(taken(FORM, "t={{v}}").body, "t=a%2Fb%22c%2B");
+        assert_eq!(taken(FORM, "").headers[1].value, r#"a/b"c+"#);
+        assert_eq!(
+            taken("application/json", r#"{"t":"{{v}}"}"#).body,
+            r#"{"t":"a/b\"c+"}"#
+        );
+    }
+
     #[test]
     fn spaces_around_a_variable_name_do_not_count() {
         let rule = ExtractionRule {
@@ -1224,7 +1790,9 @@ mod tests {
             pattern: "token=(.+)".to_string(),
             group: 1,
         };
-        let variables = extract_from_response(&[rule], "token=abc", &[], false).unwrap();
+        let variables =
+            extract_from_response(&[rule], "token=abc", &[], false, &mut HashSet::new(), None)
+                .unwrap();
         assert_eq!(
             substitute_variables("{{token}} {{ token }} {{7*7}}", &variables),
             "abc abc {{7*7}}"
@@ -1248,7 +1816,8 @@ mod tests {
         };
         let variables = HashMap::from([("token".to_string(), "abcd".to_string())]);
 
-        let applied = apply_variables_to_request(&request, &variables).unwrap();
+        let applied =
+            apply_variables_to_request(&request, &variables, &HashSet::new(), true).unwrap();
 
         assert_eq!(applied.body, "q=abcd");
         assert_eq!(
@@ -1307,6 +1876,7 @@ mod tests {
             completed_at: Utc::now(),
             status: SequenceRunStatus::Completed,
             step_results: Vec::new(),
+            planned_steps: None,
         };
         let mut restored_run = SequenceRunRecord {
             id: Uuid::new_v4(),
@@ -1318,6 +1888,7 @@ mod tests {
             step_results: (0..=MAX_SEQUENCE_RESTORED_RUN_STEP_RESULTS)
                 .map(|index| step_result(&format!("step-{index}")))
                 .collect(),
+            planned_steps: None,
         };
         restored_run.step_results[0].label = "x".repeat(MAX_SEQUENCE_RESTORED_RUN_FIELD_BYTES + 1);
         restored_run.step_results[1].status = Some(700);
@@ -1370,10 +1941,20 @@ mod tests {
             group: 1,
         }];
 
-        let extracted = extract_from_response(&rules, "csrf=abc", &[], false).unwrap();
+        let extracted =
+            extract_from_response(&rules, "csrf=abc", &[], false, &mut HashSet::new(), None)
+                .unwrap();
         assert_eq!(extracted.get("token").map(String::as_str), Some("abc"));
 
-        let error = extract_from_response(&rules, "no token here", &[], false).unwrap_err();
+        let error = extract_from_response(
+            &rules,
+            "no token here",
+            &[],
+            false,
+            &mut HashSet::new(),
+            None,
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("did not match response body"));
     }
 
@@ -1386,7 +1967,8 @@ mod tests {
             group: 1,
         }];
 
-        let error = extract_from_response(&rules, "csrf=abc", &[], true).unwrap_err();
+        let error = extract_from_response(&rules, "csrf=abc", &[], true, &mut HashSet::new(), None)
+            .unwrap_err();
 
         assert!(error.to_string().contains("response preview is truncated"));
     }
@@ -1404,10 +1986,12 @@ mod tests {
             value: "abc".to_string(),
         }];
 
-        let extracted = extract_from_response(&rules, "", &headers, false).unwrap();
+        let extracted =
+            extract_from_response(&rules, "", &headers, false, &mut HashSet::new(), None).unwrap();
         assert_eq!(extracted.get("session").map(String::as_str), Some("abc"));
 
-        let error = extract_from_response(&rules, "", &[], false).unwrap_err();
+        let error =
+            extract_from_response(&rules, "", &[], false, &mut HashSet::new(), None).unwrap_err();
         assert!(error.to_string().contains("could not find response header"));
     }
 
@@ -1427,14 +2011,79 @@ mod tests {
             cookie("theme=dark; Path=/"),
             cookie("sid=abc; HttpOnly; Path=/"),
         ];
-        let extracted = extract_from_response(&rules, "", &headers, false).unwrap();
+        let extracted =
+            extract_from_response(&rules, "", &headers, false, &mut HashSet::new(), None).unwrap();
         assert_eq!(extracted["sid"], "abc");
 
         rules[0].pattern = "set-cookie: token=([^;]+)".to_string();
-        let error = extract_from_response(&rules, "", &headers, false).unwrap_err();
+        let error = extract_from_response(&rules, "", &headers, false, &mut HashSet::new(), None)
+            .unwrap_err();
         assert!(error.to_string().contains("did not match"), "{error}");
         // What the header holds stays out of the error, which the log keeps.
         assert!(!error.to_string().contains("abc"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_value_is_taken_from_a_page_in_another_charset() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = upstream.accept().await.unwrap();
+            let _ = stream.read(&mut [0u8; 1024]).await.unwrap();
+            let (page, _, _) = encoding_rs::EUC_KR.encode("<b>주문번호: 가-1002</b>");
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=euc-kr\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                page.len()
+            );
+            let response = [head.as_bytes(), &page].concat();
+            stream.write_all(&response).await.unwrap();
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-sequence-charset-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let definition: SequenceDefinition = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(),
+            "name": "Charset",
+            "steps": [{
+                "id": Uuid::new_v4(),
+                "label": "extract",
+                "request": {
+                    "scheme": "http",
+                    "host": upstream_addr.to_string(),
+                    "method": "GET",
+                    "path": "/",
+                    "headers": [],
+                    "body": "",
+                    "body_encoding": "utf8",
+                },
+                "extractions": [{
+                    "variable_name": "order",
+                    "source": "response_body",
+                    "pattern": "주문번호: ([^<]+)",
+                    "group": 1,
+                }],
+            }],
+        }))
+        .unwrap();
+
+        let run = run_sequence(state, session, definition, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(run.status, SequenceRunStatus::Completed, "{run:?}");
+        assert_eq!(run.step_results[0].extracted["order"], "가-1002");
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -1604,13 +2253,85 @@ mod tests {
         assert!(session.store.snapshot(Some(10)).await.is_empty());
         let events = session.event_log.snapshot(None).await;
         assert!(
-            events.iter().any(|event| event.title == "Sequence failed"
-                && event.message == "\"Wrong order\" stopped at step 1 of 2"),
+            events.iter().any(|event| event.title == "Failed"
+                && event.message == "Wrong order · stopped at step 1 of 2"),
             "{events:?}"
         );
-        assert!(!events
-            .iter()
-            .any(|event| event.title == "Sequence completed"));
+        let about = serde_json::json!({ "screen": "sequence", "id": run.sequence_id });
+        for event in &events {
+            assert_eq!(serde_json::to_value(event).unwrap()["about"], about);
+        }
+        assert!(!events.iter().any(|event| event.title == "Completed"));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_value_does_not_send_an_agents_step_to_another_host() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = upstream.accept().await.unwrap();
+                let _ = stream.read(&mut [0u8; 1024]).await;
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 28\r\nConnection: close\r\n\r\nto=http://other.example.com/a";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let data_dir = std::env::temp_dir().join(format!("sniper-sequence-to-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let step = |path: &str, extractions: serde_json::Value| {
+            serde_json::json!({
+                "id": Uuid::new_v4(), "label": path, "extractions": extractions,
+                "request": {
+                    "scheme": "http", "host": address, "method": "GET", "path": path, "body": "",
+                    "headers": [{"name": "Host", "value": address}],
+                    "body_encoding": "utf8", "preview_truncated": false,
+                },
+            })
+        };
+        let takes = serde_json::json!([{
+            "variable_name": "to", "source": "response_body", "pattern": "to=(.+)", "group": 1,
+        }]);
+        let definition: SequenceDefinition = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "Follow",
+            "steps": [step("/", takes), step("{{to}}", serde_json::json!([]))],
+        }))
+        .unwrap();
+        let (token, _turns) = state.agents.begin(session.id(), crate::agent::Kind::Claude);
+        // The person may.
+        for (agent, sent) in [(Some(&*token), 1), (None, 3)] {
+            let run = run_sequence(
+                state.clone(),
+                session.clone(),
+                definition.clone(),
+                agent,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                session.store.snapshot(Some(10)).await.len(),
+                sent,
+                "{run:?}"
+            );
+            let error = run.step_results[1].error.as_deref().unwrap_or_default();
+            assert_eq!(
+                error.contains("to another host"),
+                agent.is_some(),
+                "{error}"
+            );
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -1715,7 +2436,7 @@ mod tests {
         assert_eq!(session.store.snapshot(Some(10)).await.len(), 2);
 
         let received = upstream_handle.await.unwrap();
-        assert!(received.contains("\r\nhost: 192.0.2.1\r\n"), "{received}");
+        assert!(received.contains("\r\nHost: 192.0.2.1\r\n"), "{received}");
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
@@ -1853,6 +2574,161 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // A value was taken from half an answer once what came of one is kept.
+    #[tokio::test]
+    async fn a_step_whose_answer_was_cut_off_ends_the_run_with_its_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0u8; 4096]).await;
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\ntoken=abc";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        let config = AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 32,
+            max_transaction_entries: 32,
+            body_preview_bytes: 4096,
+            data_dir: std::env::temp_dir().join(format!("sniper-sequence-cut-{}", Uuid::new_v4())),
+        };
+        let data_dir = config.data_dir.clone();
+        let state = Arc::new(AppState::new(config).unwrap());
+        let session = state.session().await;
+        let definition = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "Cut", "steps": [{
+                "id": Uuid::new_v4(), "label": "token",
+                "request": {
+                    "scheme": "http", "host": address.to_string(), "method": "GET", "path": "/",
+                    "headers": [], "body": "", "body_encoding": "utf8", "preview_truncated": false,
+                },
+                "extractions": [{
+                    "variable_name": "token", "source": "response_body", "pattern": "token=(\\w+)", "group": 1,
+                }],
+            }],
+        }))
+        .unwrap();
+        let run = run_sequence(state, session, definition, None, None)
+            .await
+            .unwrap();
+        assert_eq!(run.status, SequenceRunStatus::Failed);
+        let step = &run.step_results[0];
+        assert_eq!((step.status, step.extracted.len()), (Some(200), 0));
+        assert!(step.transaction_id.is_some());
+        let error = step.error.as_deref().unwrap();
+        assert!(error.contains("end of file"), "{error}");
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Killed during a run, Sniper had its requests in History and nothing that
+    // said they came from a sequence, or that it did not end.
+    #[tokio::test]
+    async fn a_run_that_a_crash_cuts_is_listed_with_where_it_was() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let upstream = tokio::spawn(async move {
+            let mut released = Some(released);
+            for answered in 0..2 {
+                let (mut socket, _) = upstream.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let _ = socket.read(&mut request).await.unwrap();
+                if answered == 1 {
+                    let _ = released.take().unwrap().await;
+                }
+                let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                socket.write_all(answer).await.unwrap();
+            }
+        });
+        let data_dir =
+            std::env::temp_dir().join(format!("sniper-sequence-cut-run-{}", Uuid::new_v4()));
+        let state = Arc::new(
+            AppState::new(AppConfig {
+                proxy_addr: "127.0.0.1:0".parse().unwrap(),
+                ui_addr: "127.0.0.1:0".parse().unwrap(),
+                max_entries: 32,
+                max_transaction_entries: 32,
+                body_preview_bytes: 4096,
+                data_dir: data_dir.clone(),
+            })
+            .unwrap(),
+        );
+        let session = state.session().await;
+        let step = |label: &str| SequenceStep {
+            id: Uuid::new_v4(),
+            label: label.to_string(),
+            request: EditableRequest {
+                scheme: "http".to_string(),
+                host: addr.to_string(),
+                method: "GET".to_string(),
+                path: "/".to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_encoding: BodyEncoding::Utf8,
+                preview_truncated: false,
+            },
+            source_transaction_id: None,
+            http_version: None,
+            target: None,
+            request_text: None,
+            request_parse_error: None,
+            extractions: Vec::new(),
+        };
+        let definition = SequenceDefinition {
+            id: Uuid::new_v4(),
+            name: "Checkout".to_string(),
+            steps: vec![step("cart"), step("pay"), step("receipt")],
+        };
+        let run = tokio::spawn(run_sequence(
+            state.clone(),
+            session.clone(),
+            definition,
+            None,
+            None,
+        ));
+
+        // What a crash would leave now.
+        let saved = || async {
+            let bytes = std::fs::read(session.storage_dir().join("state.json")).ok()?;
+            let state: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            let runs = serde_json::from_value(state["sequence_runs"].clone()).ok()?;
+            let runs = SequenceStore::from_data(32, Vec::new(), runs)
+                .list_runs(None)
+                .await;
+            runs.into_iter().find(|run| run.step_count == 2)
+        };
+        let mut cut = None;
+        for _ in 0..200 {
+            cut = saved().await;
+            if cut.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let cut = cut.expect("a run at work is saved as one that was cut");
+        assert_eq!(cut.status, SequenceRunStatus::Failed);
+        assert_eq!(cut.planned_steps, Some(3));
+        assert_eq!(
+            cut.error.as_deref(),
+            Some(
+                "step 2 of 3 (\"pay\"): Sniper ended during this step. History has what was sent."
+            )
+        );
+        // The run itself goes on, and is listed once, when it ends.
+        assert!(session.sequence.list_runs(None).await.is_empty());
+        let _ = release.send(());
+        // The third step finds nobody: the upstream took two.
+        let ended = run.await.unwrap().unwrap();
+        assert_eq!(ended.step_results.len(), 3);
+        let listed = session.sequence.snapshot_runs(None).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, ended.id);
+        upstream.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     #[tokio::test]
     async fn registry_metadata_failure_persists_rolled_back_sequence_snapshot() {
         let data_dir = std::env::temp_dir().join(format!(
@@ -1940,6 +2816,7 @@ mod tests {
                 completed_at: Utc::now(),
                 status: SequenceRunStatus::Completed,
                 step_results: Vec::new(),
+                planned_steps: None,
             }
         }
 

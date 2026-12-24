@@ -7,20 +7,25 @@
 use std::process::Stdio;
 
 use sniper::{
-    agent::acts,
+    agent::{acts, hidden::Unseen},
     sequence::{ExtractionRule, ExtractionSource, SequenceStep},
+    session::SessionListing,
 };
 
 use super::*;
 
 /// What is not offered: another tool does it, or it is for the person.
 const NOT_OFFERED: &[&str] = &[
+    // For another agent to write to this one. It would wait for itself.
+    "agent.",
     "manifest",
     "schema",
     "examples",
     "skills.",
     "saved.",
-    "findings.",
+    "findings.list",
+    "findings.get",
+    "findings.count",
     "session.reveal",
     "templates.library.download",
     "templates.library.import",
@@ -31,9 +36,12 @@ const NOT_OFFERED: &[&str] = &[
     "vulndata.set_auto_update",
     "capture.http.list",
     "capture.http.get",
+    "capture.http.compare",
     "capture.http.search",
     "capture.http.replay",
     "capture.http.fuzzer",
+    // One it opened could not be driven: browser_do opens its own.
+    "capture.browser.open",
     "replay.open",
     "replay.send",
     "fuzzer.set_",
@@ -41,6 +49,9 @@ const NOT_OFFERED: &[&str] = &[
     "fuzzer.status",
     "fuzzer.results",
     "sequence.create",
+    "sign_in.save",
+    "sign_in.update",
+    "sign_in.remove",
     "target.service_map.get",
     "tcp.raw",
 ];
@@ -49,12 +60,15 @@ const NOT_OFFERED: &[&str] = &[
 const NOT_TAKEN: &[&str] = &[
     "session_id",
     "file",
+    "files",
     "request_file",
     "response_file",
     "stdin",
     "token",
     "token_stdin",
     "agent",
+    // The server takes it from the person alone.
+    "once",
     "r#async",
 ];
 
@@ -66,7 +80,9 @@ const CONTENT: &[(&str, &str)] = &[
          {id: a new UUID, enabled: true, description, scope: request or response, target: path, \
          header_name, header_value, body or any, search, replace, regex, case_sensitive}. It changes \
          text that is there. To add a header: target header_name, an empty search, and \
-         “Name: value” as replace.",
+         “Name: value” as replace. For one place alone, add host_pattern (such as \
+         *.example.com) and path_pattern (a part of the path): such a rule is listed with \
+         enabled false, and conditional_enabled is whether it is on.",
     ),
     (
         "capture.proxy.configure",
@@ -79,6 +95,42 @@ const CONTENT: &[(&str, &str)] = &[
     (
         "capture.response_intercept.forward",
         "The whole response as raw HTTP, to pass it on changed. Without it the response goes on as it is.",
+    ),
+];
+
+/// Operations that print all they have, a tab with the bodies it holds. The
+/// agent reads them as rows, and `from` goes on.
+const LISTS: &[&str] = &["session.list", "replay.list"];
+/// Rows of a list in one answer.
+const LIST_ROWS: usize = 100;
+
+/// Words of the command line in what an operation says of itself, and what the
+/// agent reads instead.
+const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
+    (" Requires --yes.", ""),
+    (
+        "goes out once and only with once",
+        "is sent again by the person alone",
+    ),
+    (", separate from --yes", ""),
+    ("; repeat --id in the legacy command", ""),
+    ("`--page`", "`page`"),
+    ("--clear-color", "`clear_color`"),
+    ("`scope service-map --all-rows`", "the service_map tool"),
+    ("`capture http annotate`", "capture.http.annotate"),
+    (
+        "bytes as base64 chunks",
+        "chunks, as text or the first bytes as hex,",
+    ),
+    (
+        "the bytes as base64",
+        "the bytes as text or the first as hex",
+    ),
+    // The agent's answer has it beside the list.
+    (
+        "List the browsers Sniper knows on this platform:",
+        "Read whether browsers share their sign-ins (`share_sign_ins`) and which \
+         browsers Sniper knows on this platform:",
     ),
 ];
 
@@ -96,6 +148,7 @@ const SCREENS: &[(&str, &str)] = &[
     ("map", "Map"),
     ("scan", "Scan"),
     ("recon", "Recon"),
+    ("access", "Access"),
     ("replay", "Replay"),
     ("fuzzer", "Fuzzer"),
     ("sequence", "Sequence"),
@@ -111,6 +164,13 @@ const AREAS: &[(&str, &str, Option<&str>)] = &[
     ("capture.browser.", "the browsers", None),
     ("templates.", "Scan", Some("scan")),
     ("vulndata.", "the vulnerability data", None),
+    ("access.", "the checks of access", Some("access")),
+    ("sign_in.", "the saved sign-ins", None),
+    (
+        "capture.http.unread",
+        "which hosts were not read",
+        Some("http"),
+    ),
     (
         "capture.http.",
         "the Capture settings",
@@ -169,7 +229,7 @@ struct StepSave {
     url: Option<String>,
     method: Option<String>,
     #[serde(default)]
-    headers: BTreeMap<String, Option<String>>,
+    headers: BTreeMap<String, Option<HeaderTexts>>,
     body: Option<String>,
     extract: Option<Vec<Extract>>,
 }
@@ -191,6 +251,8 @@ pub(super) struct FuzzerRun {
     positions: Vec<String>,
     #[serde(default)]
     payloads: Vec<String>,
+    #[serde(default)]
+    payload_lists: Vec<Vec<String>>,
     #[serde(default)]
     one_at_a_time: bool,
     url_encode: Option<bool>,
@@ -226,12 +288,12 @@ pub(super) fn tool_list() -> Vec<Value> {
         tool(
             "show",
             true,
-            "Goes to a screen, a request in History, a Replay tab, a sequence or the results of an \
+            "Goes to a screen, a request in HTTP, a Replay tab, a sequence or the results of an \
              attack in the person's window. Use it when they ask to see or open something, and when you have made what \
              they asked for.",
             json!({
                 "screen": { "type": "string", "enum": screens },
-                "request": number("Select this request in History."),
+                "request": number("Select this request in HTTP."),
                 "tab": number("Open this Replay tab."),
                 "sequence": text("Open the sequence with this id."),
                 "attack": text("Open the results of the Fuzzer attack with this id."),
@@ -261,8 +323,8 @@ pub(super) fn tool_list() -> Vec<Value> {
                             "method": text("Such as POST."),
                             "headers": {
                                 "type": "object",
-                                "additionalProperties": { "type": ["string", "null"] },
-                                "description": "Headers to set, {{name}} included. null removes one.",
+                                "additionalProperties": { "type": ["string", "array", "null"], "items": { "type": "string" } },
+                                "description": "Headers to set, {{name}} included. A text sets the header once, a list as many times as it has texts, and null removes it.",
                             },
                             "body": text("The new body, {{name}} included."),
                             "extract": {
@@ -273,7 +335,7 @@ pub(super) fn tool_list() -> Vec<Value> {
                                     "additionalProperties": false,
                                     "required": ["name"],
                                     "properties": {
-                                        "name": text("Later steps write it as {{name}}."),
+                                        "name": text("Later steps write it as {{name}}. It goes in as its place needs it: percent-encoded in a URL or a form, escaped in a JSON string."),
                                         "header": text("The response header to take it from. The name alone takes the whole value, and a regex after it takes its first group: Set-Cookie: sid=([^;]+)."),
                                         "body": text("Or a regex on the body. Its first group is the value."),
                                     },
@@ -295,8 +357,9 @@ pub(super) fn tool_list() -> Vec<Value> {
                 "tab": number("Use the request in this Replay tab."),
                 "positions": texts("Text of the request with § around the value to replace, such as GET /orders/§1002§. Each must be in the request exactly once."),
                 "payloads": texts("The values to put in."),
+                "payload_lists": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "In place of payloads: a list for each position, in their order. The first request takes the first value of each list, and so on until the shortest list ends. For pairs, such as a user and the password that goes with it." },
                 "one_at_a_time": { "type": "boolean", "description": "With several positions, change one and leave the others as they are. Otherwise all take the same value." },
-                "url_encode": { "type": "boolean", "description": "Whether to encode values for the place they go to. On unless false." },
+                "url_encode": { "type": "boolean", "description": "Whether to percent-encode values that go into the URL or a form body. Elsewhere, JSON and headers too, they go in as they are. On unless false." },
                 "concurrency": number("Requests at the same time. 1 unless given."),
                 "delay_ms": number("Wait this long before each request."),
                 "stop_on": text("Stop when a response contains this text."),
@@ -329,7 +392,7 @@ pub(super) fn tool_list() -> Vec<Value> {
 fn action_text() -> String {
     let mut text = "Uses the rest of Sniper as the person could. Sniper asks the person before a \
          change, so do not ask in the chat first: call it when they want it done. It always works \
-         on this session. Where an id of a captured request goes, its number in History can stand, \
+         on this session. Where an id of a captured request goes, its number in HTTP can stand, \
          and a Replay tab goes by its number too. The operations, with their fields:\n"
         .to_string();
     for spec in manifest_operations() {
@@ -362,12 +425,18 @@ fn fields(spec: &CliOperationSpec) -> Vec<String> {
                 || ["tab_id", "label", "group"].contains(&name.as_str())
         })
         .cloned()
+        .chain(LISTS.contains(&spec.operation).then(|| "from".to_string()))
         .collect()
 }
 
 fn takes_content(operation: &str) -> Option<&'static str> {
     let found = CONTENT.iter().find(|(name, _)| *name == operation);
     found.map(|(_, what)| *what)
+}
+
+/// It is all that they change.
+fn needs_content(operation: &str) -> bool {
+    ["capture.auto_replace.set", "capture.proxy.configure"].contains(&operation)
 }
 
 /// What the command line says about the options of an operation, by field.
@@ -402,6 +471,10 @@ fn help_text(spec: &CliOperationSpec) -> String {
     let required = schema["required"].as_array();
     let mut text = format!("{}\n\nFields:\n", spec.description);
     for name in fields(spec) {
+        if name == "from" && LISTS.contains(&spec.operation) {
+            text += "- from: The row to read on from, as the last line of an answer says.\n";
+            continue;
+        }
         let property = &schema["properties"][&name];
         let own = property["description"].as_str().unwrap_or_default();
         // Most schemas name the field and say no more.
@@ -426,19 +499,55 @@ fn help_text(spec: &CliOperationSpec) -> String {
     if let Some(what) = takes_content(spec.operation) {
         text += &format!("`content`: {what}\n");
     }
+    let mut examples = Vec::new();
     for example in &spec.examples {
         let mut example = example.clone();
-        if let Some(example) = example.as_object_mut() {
-            example.retain(|name, _| !NOT_TAKEN.contains(&name.as_str()));
+        let Some(given) = example.as_object_mut() else {
+            continue;
+        };
+        given.retain(|name, _| !NOT_TAKEN.contains(&name.as_str()));
+        given
+            .iter_mut()
+            .for_each(|(name, value)| name_example_id(name, value));
+        // One about a field that is not offered shows nothing without it.
+        let can_be_made =
+            !needs_content(spec.operation) && given.keys().all(|name| fields(spec).contains(name));
+        if can_be_made && !examples.contains(&example) {
+            examples.push(example);
         }
+    }
+    for example in examples {
         text += &format!("Example `input`: {example}\n");
+    }
+    for (words, instead) in COMMAND_LINE_WORDS {
+        text = text.replace(words, instead);
     }
     text
 }
 
+/// Writes `<id>` for an id in an example. It is nobody's, and one that a
+/// header of the session has too would be hidden as what signs in.
+fn name_example_id(name: &str, value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            let name = name.trim_end_matches('s');
+            items
+                .iter_mut()
+                .for_each(|item| name_example_id(name, item));
+        }
+        Value::String(text)
+            if name == "tab_id" || text.split('.').any(|part| Uuid::parse_str(part).is_ok()) =>
+        {
+            *text = format!("<{name}>");
+        }
+        _ => {}
+    }
+}
+
 /// Puts the places to fill into a request: each is a text of it, with § around
-/// the value to replace.
-fn mark(text: &str, positions: &[String]) -> Result<String> {
+/// the value to replace. `shown` is the request with zeros for what the agent
+/// is not shown: a place that has some of it is as one that is not there.
+fn mark(text: &str, shown: &str, positions: &[String]) -> Result<String> {
     if text.contains('§') {
         bail!("this request holds a § of its own: start from another one");
     }
@@ -448,7 +557,10 @@ fn mark(text: &str, positions: &[String]) -> Result<String> {
             bail!("write § before and after the value: {position}");
         }
         let plain = position.replace('§', "");
-        let found: Vec<_> = text.match_indices(&plain).collect();
+        let found = text.match_indices(&plain);
+        let found: Vec<_> = found
+            .filter(|(at, _)| shown[*at..].starts_with(&plain))
+            .collect();
         match found.as_slice() {
             [] => bail!("the request has no `{plain}`"),
             [(at, _)] => places.push((*at, plain.len(), position)),
@@ -503,14 +615,12 @@ impl Tools {
                 json!({ "record_id": record.id }),
             )
         } else if let Some(number) = show.tab {
-            let (_, tab) = self
+            let (workspace, tab) = self
                 .tab(|tab| tab.sequence == number)
                 .await?
                 .with_context(|| format!("there is no Replay tab {number}"))?;
-            (
-                format!("Replay tab {}", replay_tab_label(&tab)),
-                json!({ "tab_id": tab.id }),
-            )
+            let label = replay_tab_label(&tab, &workspace.replay.tabs);
+            (format!("Replay tab {label}"), json!({ "tab_id": tab.id }))
         } else if let Some(id) = show.sequence {
             let sequence = self.sequence(id).await?;
             (
@@ -588,10 +698,14 @@ impl Tools {
         };
         let _alone = self.sending.lock().await;
         self.api.post_status("/api/sequences", &payload).await?;
-        Ok(format!(
+        let mut told = format!(
             "Saved. Its id is {}. Nothing is sent yet: action sequence.run runs it.",
             definition.id
-        ))
+        );
+        for warning in sniper::sequence::unset_variable_warnings(&definition) {
+            told += &format!("\n{warning}");
+        }
+        Ok(told)
     }
 
     async fn sequence(&self, id: Uuid) -> Result<SequenceDefinition> {
@@ -636,13 +750,15 @@ impl Tools {
             ..Default::default()
         };
         let host = made.request.host.clone();
-        change(&mut made.request, &open, None, &|value| {
-            self.stand_in(value)
-        })?;
+        change(&mut made.request, &open, None, &self.secrets)?;
         // A step whose target is not its host can name that host in the URL.
         let whole = open.url.as_deref().map(str::trim);
         if made.request.host != host || whole.is_some_and(is_absolute_http_url) {
             made.target = None;
+        }
+        // One that is given another `Host` still goes where it went.
+        if made.target.is_none() {
+            made.target = keep_captured_target(&mut made.request)?;
         }
         // It would win over the request that was just changed.
         made.request_text = None;
@@ -674,14 +790,17 @@ impl Tools {
         Ok(made)
     }
 
-    pub(super) async fn fuzzer_run(&self, run: FuzzerRun) -> Result<String> {
+    pub(super) async fn fuzzer_run(&self, mut run: FuzzerRun) -> Result<String> {
         if let Some(id) = run.attack {
             let record = self.attack(id).await?;
             self.step_at("Read the Fuzzer", Some("fuzzer")).await;
             return self.attack_text(&record, run.from.unwrap_or(0)).await;
         }
-        if run.positions.is_empty() || run.payloads.is_empty() {
-            bail!("give `positions` and `payloads`");
+        if run.positions.is_empty() || run.payloads.is_empty() == run.payload_lists.is_empty() {
+            bail!("give `positions`, and `payloads` or `payload_lists`");
+        }
+        if !run.payload_lists.is_empty() && run.payload_lists.len() != run.positions.len() {
+            bail!("give `payload_lists` one list for each of `positions`");
         }
         if run.positions.iter().any(|text| text.contains(HIDDEN)) {
             bail!("a hidden value cannot be a position");
@@ -690,7 +809,14 @@ impl Tools {
         let (going, source) = self.start(run.request, run.tab).await?;
         let version = going.http_version.as_deref();
         let text = build_editable_raw_request_with_version(&going.request, version);
-        let text = mark(&text, &run.positions)?;
+        let mut unseen = Unseen(self.values_in(&text).await?);
+        unseen.0.extend(self.secrets.lock().unwrap().known());
+        let head = text.find("\n\n").unwrap_or(text.len());
+        let text = mark(&text, &unseen.blank(&text, head), &run.positions)?;
+        // The server counts positions from the start of the request.
+        let mut lists: Vec<_> = run.positions.iter().zip(run.payload_lists).collect();
+        lists.sort_by_key(|(position, _)| text.find(position.as_str()));
+        run.payload_lists = lists.into_iter().map(|(_, list)| list).collect();
         let template = parse_fuzzer_template(&text, Some(&going.request))?;
         let payload = FuzzerRunPayload {
             session_id: Some(self.session),
@@ -698,6 +824,7 @@ impl Tools {
             expected_workspace_revision: None,
             template: template.request.clone(),
             payloads: run.payloads.clone(),
+            payload_lists: run.payload_lists.clone(),
             source_transaction_id: source,
             http_version: template.http_version,
             target: going.target.clone(),
@@ -720,6 +847,7 @@ impl Tools {
                 true => sniper::fuzzer::FuzzerAttackType::Sniper,
                 false => sniper::fuzzer::FuzzerAttackType::BatteringRam,
             },
+            pitchfork: !run.payload_lists.is_empty(),
             url_encode: payload.url_encode,
             concurrency: payload.concurrency.into(),
             delay: run.delay_ms.map_or(String::new(), |ms| ms.to_string()),
@@ -753,7 +881,15 @@ impl Tools {
                     .as_ref()
                     .map(|_| fuzzer_target_request_authority_for_request(&going.request));
                 fuzzer.request_text = text.clone();
-                fuzzer.payloads_text = run.payloads.join("\n");
+                let lists: Vec<_> = run
+                    .payload_lists
+                    .iter()
+                    .map(|it| payload_text(it))
+                    .collect();
+                fuzzer.payloads_text = match lists.is_empty() {
+                    true => payload_text(&run.payloads),
+                    false => sniper::fuzzer::join_payload_lists(&lists),
+                };
                 fuzzer.options = Some(options.clone());
                 fuzzer.notice.clear();
                 fuzzer.attack_record_id = Some(record.id);
@@ -779,7 +915,18 @@ impl Tools {
 
     async fn attack_text(&self, record: &FuzzerAttackRecord, from: usize) -> Result<String> {
         let total = record.results.len();
-        let shown = &record.results[from.min(total)..(from + RESULTS).min(total)];
+        // More than one answer holds begins with those that matter. Not while it
+        // runs: each result that comes in would put `from` elsewhere.
+        let mut odd = None;
+        if total > RESULTS && !record.running {
+            let path = format!("/api/fuzzer/attacks/{}?odd=true", record.id);
+            let path = session_query_path(&path, Some(self.session));
+            odd = Some(self.get::<FuzzerAttackView>(&path).await?);
+        }
+        let odd = odd.as_ref().and_then(FuzzerAttackView::oddest_first);
+        let is_sorted = odd.is_some();
+        let results = odd.unwrap_or_else(|| record.results.iter().map(|it| (0, it)).collect());
+        let shown = &results[from.min(total)..(from + RESULTS).min(total)];
         let args = HistoryListArgs {
             limit: Some((total + 500).min(5_000)),
             page: true,
@@ -787,14 +934,19 @@ impl Tools {
         };
         let rows = self.rows(&args).await?;
         let numbers: HashMap<_, _> = rows.iter().map(|row| (row.id, row.sequence)).collect();
-        let state = fuzzer_attack_state(record);
+        let state = fuzzer_attack_shown(json!(record.summary()));
         let mut text = format!(
-            "Attack {}: {}, {total} of {} requests sent.\n",
+            "Attack {}: {}, {}{}.\n",
             record.id,
-            state.as_str().unwrap_or_default(),
-            record.planned.max(total)
+            state["status"].as_str().unwrap_or_default(),
+            record.requests_sent(),
+            if is_sorted {
+                ", those that answered unlike the others first"
+            } else {
+                ""
+            }
         );
-        for result in shown {
+        for (odd, result) in shown {
             // Its number is known only among the newest requests; request_read
             // takes the id as well.
             let request = result.transaction_id.map(|id| match numbers.get(&id) {
@@ -803,21 +955,26 @@ impl Tools {
             });
             let status = result.status.map(|status| status.to_string());
             text += &format!(
-                "{} {} → {} {} B {} ms{}{}\n",
+                "{} {} → {} {} B {} ms{}{}{}\n",
                 request.as_deref().unwrap_or("-"),
                 match result.position {
                     Some(at) => format!("position {}: {}", at + 1, cut(&result.payload, 200)),
+                    None if record.pitchfork => cut(&result.payload.replace('\n', " + "), 200),
                     None => cut(&result.payload, 200),
                 },
                 status.as_deref().unwrap_or("no response"),
                 result.response_bytes,
                 result.duration_ms.unwrap_or_default(),
+                match odd {
+                    0 => String::new(),
+                    odd => format!(" odd {odd}"),
+                },
                 if result.matched {
                     " (stopped here)"
                 } else {
                     ""
                 },
-                match &result.note {
+                match result.note.as_ref().or(result.cut_off.as_ref()) {
                     Some(note) => format!(" {}", cut(note, 200)),
                     None => String::new(),
                 }
@@ -825,7 +982,11 @@ impl Tools {
         }
         let end = from + shown.len();
         if record.running || end < total {
-            text += &format!("`attack` with `from`: {end} reads on.\n");
+            text += &format!("`attack` with `from`: {end} reads on.");
+            if record.running && record.planned > RESULTS {
+                text += " Once it ends, read it from the start: the odd ones are first then.";
+            }
+            text += "\n";
         }
         Ok(text)
     }
@@ -868,17 +1029,35 @@ impl Tools {
                 }
                 Some(self.put_back(operation, &input, content).await?)
             }
-            None if ["capture.auto_replace.set", "capture.proxy.configure"]
-                .contains(&operation) =>
-            {
+            None if needs_content(operation) => {
                 bail!("{operation} needs `content`: action_help says what it is")
             }
             None => None,
         };
-        let mut data = self
-            .operate(operation, &Value::Object(input), content)
-            .await?;
-        self.mask_all(&mut data);
+        let mut data = match LISTS.contains(&operation) {
+            true => json!(self.list(operation, input.get("from")).await?),
+            false => {
+                self.operate(operation, &Value::Object(input), content)
+                    .await?
+            }
+        };
+        if operation == "capture.browser.list" {
+            let shared: Value = self.get("/api/browser/share-sign-ins").await?;
+            data = json!({ "share_sign_ins": shared["enabled"], "browsers": data });
+        }
+        let mut binary = Vec::new();
+        self.mask_all(&mut data, &mut binary);
+        let bytes: Vec<_> = binary
+            .iter()
+            .map(|text| STANDARD.decode(&**text).unwrap_or_default())
+            .collect();
+        if !bytes.is_empty() {
+            let shown = self.bytes_text(&bytes, 0).await?;
+            binary
+                .into_iter()
+                .zip(shown)
+                .for_each(|(text, shown)| *text = shown);
+        }
         // The server says what a write did.
         if !writes {
             let area = AREAS
@@ -892,6 +1071,50 @@ impl Tools {
             Value::Null => "Done.".to_string(),
             Value::String(text) => text,
             data => data.to_string(),
+        })
+    }
+
+    /// The Replay tabs or the sessions, one line each.
+    async fn list(&self, operation: &str, from: Option<&Value>) -> Result<String> {
+        let from = match from {
+            Some(from) => from.as_u64().context("`from` is a number")? as usize,
+            None => 0,
+        };
+        let rows: Vec<String> = if operation == "session.list" {
+            let mut sessions: Vec<SessionListing> = self.get("/api/sessions").await?;
+            let doing: Vec<Value> = self.get("/api/sessions/activity").await?;
+            // What captured last, as the list in the window sorts by use.
+            sessions.sort_by_key(|session| {
+                Reverse((
+                    session.overview.last_captured_at,
+                    session.summary.created_at,
+                ))
+            });
+            let row = |session: &SessionListing| {
+                let id = json!(session.summary.id);
+                let doing = doing.iter().find(|doing| doing["id"] == id);
+                session_text(session, doing.unwrap_or(&Value::Null), self.session)
+            };
+            sessions.iter().map(row).collect()
+        } else {
+            let mut tabs = load_workspace_state(&self.api, Some(self.session))
+                .await?
+                .replay
+                .tabs;
+            tabs.sort_by_key(|tab| Reverse(tab.sequence));
+            tabs.iter().map(tab_text).collect()
+        };
+        let total = rows.len();
+        let shown: Vec<_> = rows.into_iter().skip(from).take(LIST_ROWS).collect();
+        let end = from + shown.len();
+        Ok(match (total, shown.len()) {
+            (0, _) => "There is none.".to_string(),
+            (_, 0) => format!("There are {total}."),
+            _ if end < total => format!(
+                "{}\n{end} of {total}. `from`: {end} reads on.",
+                shown.join("\n")
+            ),
+            _ => shown.join("\n"),
         })
     }
 
@@ -1022,10 +1245,15 @@ impl Tools {
     }
 
     /// Hides what signs in where the shape of an answer shows it. The rest is
-    /// found by its value, as in every answer.
-    fn mask_all(&self, value: &mut Value) {
+    /// found by its value, as in every answer. `binary` gets the base64 of what
+    /// is no text.
+    fn mask_all<'a>(&self, value: &'a mut Value, binary: &mut Vec<&'a mut String>) {
         let fields = match value {
-            Value::Array(items) => return items.iter_mut().for_each(|item| self.mask_all(item)),
+            Value::Array(items) => {
+                return items
+                    .iter_mut()
+                    .for_each(|item| self.mask_all(item, binary))
+            }
             Value::Object(fields) => fields,
             _ => return,
         };
@@ -1036,11 +1264,21 @@ impl Tools {
             let shown = mask(name, header, &|value| self.stand_in(value));
             fields.insert("value".to_string(), json!(shown));
         }
+        // A parameter, with a few of the values it was sent with.
+        if let Some(name) = fields.get("name").and_then(Value::as_str) {
+            let name = name.to_string();
+            let sent = fields.get_mut("examples").and_then(Value::as_array_mut);
+            for value in sent.into_iter().flatten() {
+                if let Some(text) = value.as_str() {
+                    *value = json!(mask(&name, text, &|value| self.stand_in(value)));
+                }
+            }
+        }
         leave_out_taken(fields);
-        let binary = fields.get("body_encoding").is_some_and(|it| it == "base64");
+        let encoded = fields.get("body_encoding").is_some_and(|it| it == "base64");
         for (name, value) in fields.iter_mut() {
             let Value::String(text) = value else {
-                self.mask_all(value);
+                self.mask_all(value, binary);
                 continue;
             };
             if text.is_empty() {
@@ -1048,15 +1286,15 @@ impl Tools {
             }
             if acts::secret(name) {
                 *text = self.stand_in(text);
-            } else if binary && matches!(name.as_str(), "body" | "body_preview") {
-                *text = format!("(binary, {} bytes)", text.len() / 4 * 3);
+            } else if encoded && matches!(name.as_str(), "body" | "body_preview") {
+                binary.push(text);
             } else if name.ends_with("base64") {
                 let bytes = STANDARD.decode(&*text).unwrap_or_default();
-                *text = match String::from_utf8(bytes) {
-                    Ok(text) => self.raw_text(&text, true),
-                    Err(error) => format!("(binary, {} bytes)", error.as_bytes().len()),
-                };
-            } else if matches!(name.as_str(), "request_text" | "raw_data") {
+                match String::from_utf8(bytes) {
+                    Ok(plain) => *text = self.raw_text(&plain, true),
+                    Err(_) => binary.push(text),
+                }
+            } else if matches!(name.as_str(), "request_text" | "raw_data" | "replace") {
                 *text = self.raw_text(text, name == "raw_data");
             }
         }
@@ -1065,7 +1303,7 @@ impl Tools {
     /// A raw request with its headers as the agent sees them. In a `stream`
     /// a head can begin at any line: what came on a connection is cut into
     /// reads, not into requests.
-    fn raw_text(&self, text: &str, stream: bool) -> String {
+    pub(super) fn raw_text(&self, text: &str, stream: bool) -> String {
         let mut head = true;
         let lines = text.split('\n').map(|line| {
             head &= stream || !line.trim_end().is_empty();
@@ -1082,6 +1320,103 @@ impl Tools {
         });
         lines.collect::<Vec<_>>().join("\n")
     }
+}
+
+/// A Replay tab in a list: what it sends, what came back, and whose it is.
+fn tab_text(tab: &ReplayTabState) -> String {
+    let mut text = tab.sequence.to_string();
+    if !tab.custom_label.trim().is_empty() {
+        text += &format!(" “{}”", cut(tab.custom_label.trim(), 80));
+    }
+    if let Some(group) = tab.group.as_deref().filter(|group| !group.is_empty()) {
+        text += &format!(" [{group}]");
+    }
+    if tab.tab_type == "websocket" {
+        let port = tab.ws_port.to_string();
+        let port = match port.trim_matches('"') {
+            "" | "null" => String::new(),
+            port => format!(":{port}"),
+        };
+        let authority = format!("{}{port}", tab.ws_host.trim());
+        let origin = origin_text(&tab.ws_scheme, &authority);
+        text += &format!(" WS {origin}{}", cut(&tab.ws_path, 200));
+    } else {
+        let mut line = tab.request_text.split_whitespace();
+        let (method, target) = (line.next().unwrap_or("-"), line.next().unwrap_or_default());
+        let origin = match target.contains("://") {
+            true => String::new(),
+            false => origin_text(&tab.target_scheme, &replay_tab_authority(tab)),
+        };
+        text += &format!(" {} {origin}{}", cut(method, 20), cut(target, 200));
+        text += &match &tab.response_record {
+            None => ", not sent".to_string(),
+            Some(record) => match record.status {
+                Some(status) => format!(" → {status}"),
+                None => " → no response".to_string(),
+            },
+        };
+    }
+    for (did, who) in [("opened", &tab.opened_by), ("changed", &tab.changed_by)] {
+        if let Some(who) = who {
+            text += &format!(", {did} by {who}");
+        }
+    }
+    if tab.pinned {
+        text += ", pinned";
+    }
+    text
+}
+
+/// An origin as History writes it, with no default port.
+fn origin_text(scheme: &str, authority: &str) -> String {
+    let authority = without_usual_port(scheme, authority);
+    match scheme {
+        "" => authority.to_string(),
+        scheme => format!("{scheme}://{authority}"),
+    }
+}
+
+/// A session in a list, with what the list in the window shows of it.
+fn session_text(session: &SessionListing, doing: &Value, this: Uuid) -> String {
+    let of = &session.summary;
+    let mut text = format!("“{}”", cut(&of.name, 80));
+    if let Some(group) = &session.group {
+        text += &format!(" [{group}]");
+    }
+    let mut facts = Vec::new();
+    if of.id == this {
+        facts.push("this session".to_string());
+    }
+    let port = doing["proxy_port"].as_u64();
+    let port = port.filter(|_| doing["proxy_port_open"] == true);
+    if of.active {
+        facts.push("active".to_string());
+    }
+    if let Some(port) = port {
+        facts.push(format!("receives on port {port}"));
+    }
+    if !of.active && port.is_none() {
+        facts.push("not receiving".to_string());
+    }
+    let running = doing["running"].as_array().into_iter().flatten();
+    facts.extend(
+        running
+            .flat_map(Value::as_str)
+            .map(|job| format!("{job} runs")),
+    );
+    facts.push(match of.request_count {
+        1 => "1 request".to_string(),
+        count => format!("{count} requests"),
+    });
+    let time = |time: chrono::DateTime<chrono::Utc>| time.format("%Y-%m-%d %H:%M UTC").to_string();
+    facts.push(match session.overview.last_captured_at {
+        Some(last) => format!("last captured {}", time(last)),
+        None => format!("made {}", time(of.created_at)),
+    });
+    if let Some(who) = &session.created_by {
+        facts.push(format!("made by {who}"));
+    }
+    format!("{text}: {}, id {}", facts.join(", "), of.id)
 }
 
 /// What a custom rule shows of its match, and what a check shows of a token.
@@ -1139,7 +1474,7 @@ mod tests {
         let text = "GET /orders/1002?of=1002 HTTP/1.1\nHost: shop.example.com\n\n";
         let mark = |positions: &[&str]| {
             let positions: Vec<_> = positions.iter().map(ToString::to_string).collect();
-            super::mark(text, &positions).map_err(|error| error.to_string())
+            super::mark(text, text, &positions).map_err(|error| error.to_string())
         };
         assert_eq!(
             mark(&["of=§1002§", "orders/§1002§"]).unwrap(),
@@ -1161,19 +1496,94 @@ mod tests {
         }
     }
 
+    // An example is what an agent copies: it has to be a call it can make.
+    #[test]
+    fn the_help_of_an_operation_is_written_for_the_agent() {
+        let option = regex::Regex::new("--[a-z]").unwrap();
+        let mut wrong = Vec::new();
+        for spec in manifest_operations() {
+            if !is_offered(spec.operation) {
+                continue;
+            }
+            let (operation, help, taken) = (spec.operation, help_text(&spec), fields(&spec));
+            let needed = spec.input_schema["required"].as_array();
+            let needed: Vec<_> = needed
+                .into_iter()
+                .flatten()
+                .flat_map(Value::as_str)
+                .collect();
+            if let Some(found) = option.find(&help) {
+                wrong.push(format!(
+                    "{operation}: {}",
+                    &help[found.start()..].lines().next().unwrap()
+                ));
+            }
+            let examples = help
+                .lines()
+                .filter_map(|line| line.strip_prefix("Example `input`: "));
+            let mut seen = Vec::new();
+            for text in examples {
+                let example: Value = serde_json::from_str(text).unwrap();
+                let example = example.as_object().unwrap();
+                let its = |name: &str| example.contains_key(name) || name == "session_id";
+                if !example.keys().all(|name| taken.contains(name))
+                    || !needed.iter().all(|name| its(name))
+                    || seen.contains(&text)
+                    || needs_content(operation)
+                {
+                    wrong.push(format!("{operation}: {text}"));
+                }
+                // The zeros of an example stood in a header of the session,
+                // and were hidden as what signs in.
+                if text.contains("tab-1")
+                    || text
+                        .split(['"', '.'])
+                        .any(|part| part.parse::<Uuid>().is_ok())
+                {
+                    wrong.push(format!("{operation}: {text}"));
+                }
+                seen.push(text);
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} are wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+        let help = |operation| help_text(&offered(operation).unwrap());
+        let update = help("replay.update");
+        assert_eq!(update.matches("Example").count(), 1, "{update}");
+        // It gets the bytes as text or as hex, not as the command line prints them.
+        for operation in ["tcp.get", "tcp.pending"] {
+            let text = help(operation);
+            assert!(!text.contains("base64"), "{text}");
+        }
+        let delete = help("capture.http.delete");
+        assert!(delete.contains(r#"{"ids":["<id>"]}"#), "{delete}");
+        let evidence = help("target.service_map.packet.get");
+        assert!(evidence.contains(r#"{"evidence_id":"<evidence_id>","variant":"current"}"#));
+    }
+
     #[test]
     fn what_is_offered_leads_to_no_file_and_no_other_session() {
         let text = action_text();
         for operation in [
             "scope.set(",
             "capture.intercept.on(",
-            "capture.browser.open(",
+            "capture.http.unread(",
             "sequence.run(",
             "session.create(",
         ] {
             assert!(text.contains(operation), "{operation}");
         }
-        for operation in ["replay.send", "skills.install", "saved.v1", "schema"] {
+        for operation in [
+            "replay.send",
+            "capture.browser.open",
+            "skills.install",
+            "saved.v1",
+            "schema",
+        ] {
             assert!(offered(operation).is_err(), "{operation}");
         }
         for spec in manifest_operations() {

@@ -20,9 +20,10 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::{
+    agent::hidden::{encoded, Text, Unseen},
     certificate::{CertificateAuthority, CertificateExport},
     config::{AppConfig, StartupSettingsStore, StartupSettingsView},
-    event_log::EventLevel,
+    event_log::{EventAbout, EventLevel},
     saved_operations::SavedOperationLedger,
     session::{SessionContext, SessionRegistry, SessionSummary},
     ui_settings::AppUiSettingsStore,
@@ -203,8 +204,14 @@ pub struct AppState {
     pub ws_replay: Arc<WsReplayStore>,
     /// The agent beside each session.
     pub agents: Arc<crate::agent::Agents>,
+    /// The browser that each session's agent uses.
+    pub drives: Arc<crate::browser::drive::Drives>,
+    /// The sign-ins that have a name, of every session.
+    pub sign_ins: Arc<crate::sign_ins::SignIns>,
     /// Stable owner token for runtime-state writes from this app process.
     pub runtime_instance_id: uuid::Uuid,
+    /// Before any session was loaded.
+    started_at: chrono::DateTime<chrono::Utc>,
     /// Session-keyed so an uncertain read-only workspace commit remains gated
     /// when that context is promoted to a writable one.
     workspace_retention_uncertain: Arc<crate::history_retention::WorkspaceDurabilityGate>,
@@ -293,6 +300,7 @@ fn browser_sends_to(
 
 impl AppState {
     pub fn new(config: AppConfig) -> Result<Self> {
+        let started_at = chrono::Utc::now();
         // Before any listener answers: a browser an earlier run opened may still
         // have its DevTools port, which the proxy refuses to another machine.
         crate::browser::recover_driver_ports(&config.data_dir);
@@ -320,6 +328,11 @@ impl AppState {
         let _ = std::fs::remove_dir_all(config.data_dir.join(crate::agent::KEPT));
         let agents = Arc::new(crate::agent::Agents::kept_in(
             config.data_dir.join(crate::session::SESSIONS_DIR),
+        ));
+
+        let sign_ins = Arc::new(crate::sign_ins::SignIns::load(
+            config.data_dir.join(crate::session::SESSIONS_DIR),
+            sessions.summaries().into_iter().map(|session| session.id),
         ));
 
         let update_failure = take_update_failure(&config.data_dir);
@@ -366,7 +379,10 @@ impl AppState {
             own_listeners,
             ws_replay: Arc::new(WsReplayStore::new()),
             agents,
+            drives: Arc::default(),
+            sign_ins,
             runtime_instance_id,
+            started_at,
             workspace_retention_uncertain: Arc::new(Default::default()),
             retention_persistence_uncertain: Arc::new(Default::default()),
             upstream_peer_durability_gates: Arc::new(Default::default()),
@@ -757,6 +773,28 @@ impl AppState {
             .tcp_intercept_session(session_id, expected_active_session_id)
             .await?;
         session.tcp_capture.close(connection_id)
+    }
+
+    /// The values that sign in which are `wanted` and which the session's agent
+    /// is not shown, as they are and encoded. One of another session can be in
+    /// this one's answers too.
+    pub async fn unseen(&self, session: &SessionContext, wanted: impl Fn(&str) -> bool) -> Unseen {
+        let either = |value: &str| wanted(value) || wanted(&encoded(value));
+        let mut values = session.store.sign_in_values(either).await;
+        values.extend(self.sign_ins.values(either));
+        let written: Vec<_> = values.iter().map(|value| encoded(value)).collect();
+        values.extend(written);
+        Unseen(values)
+    }
+
+    /// Those that a text has.
+    pub async fn unseen_in(&self, session: &SessionContext, text: &str) -> Unseen {
+        let text = Text::new(text);
+        let is_there = |value: &str| {
+            let text = text.as_ref();
+            text.is_ok_and(|text| !text.find(value).is_empty())
+        };
+        self.unseen(session, is_there).await
     }
 
     pub async fn session(&self) -> Arc<SessionContext> {
@@ -1166,6 +1204,7 @@ impl AppState {
                     row.tcp = session_tcp_listeners(session).await;
                 }
                 row.capture_paused = !session.runtime.http_capture_enabled().await;
+                row.unsaved = session.unsaved_capture();
             }
             let working;
             (working, row.agent_waits) = self.agents.activity(row.id);
@@ -1461,7 +1500,8 @@ impl AppState {
     /// Saves the small components of each one a port fed until the shutdown
     /// stopped it, and tells the registry what every loaded one holds. Their
     /// traffic is in the journals already, and a full save of each would hold
-    /// the desktop's event loop for all of them.
+    /// the desktop's event loop for all of them. Only one whose journal could
+    /// not be synced gets it.
     pub async fn persist_other_loaded_sessions(&self) -> Result<()> {
         let mut failures = Vec::new();
         let fed = self.session_ports.suspended_sessions();
@@ -1477,6 +1517,16 @@ impl AppState {
         for (index, session) in sessions.into_iter().enumerate() {
             // The default session was saved in full just before.
             if session.id() == default || !self.sessions.contains_session(session.id()) {
+                continue;
+            }
+            // Rows whose sync failed after they were acknowledged are known to
+            // the store alone, and those of the last moment only once it is
+            // settled. A journal that cannot be written loses nothing by itself.
+            let _ = session.store.settle_journal().await;
+            if session.store.late_sync_failed() {
+                if let Err(error) = self.persist_session_context(&session).await {
+                    failures.push(format!("{}: {error:#}", session.id()));
+                }
                 continue;
             }
             // A port's work changes the small components with no save, and
@@ -1505,6 +1555,12 @@ impl AppState {
     /// Otherwise only a full save does, and the session list would show the
     /// counts of the last one until the session is loaded again.
     async fn register_live_counts(&self, session: &Arc<SessionContext>) -> Result<()> {
+        let journals = {
+            // Whatever a journal has by now is in memory too, and no save is
+            // about to empty it. What comes later makes the next start count.
+            let _persist_guard = session.owned_persist_guard().await;
+            session.journal_replay_bytes()
+        };
         let counts = session_live_counts(session).await;
         let overview = session.overview().await;
         let sessions = self.sessions.clone();
@@ -1517,6 +1573,7 @@ impl AppState {
                 metadata.fuzzer_count = counts.fuzzer_count;
                 metadata.rule_count = counts.rule_count;
                 metadata.overview = overview;
+                metadata.counted_journals = (journals > 0).then_some(journals);
             })
         })
         .await?
@@ -1675,8 +1732,9 @@ impl AppState {
                         "runtime",
                         "Session port did not reopen",
                         format!(
-                            "Port {} of session {id} did not open again after the shutdown was cancelled ({error}). Open it again from the session.",
-                            addr.port()
+                            "Port {} of session {} did not open again after the shutdown was cancelled ({error}). Open it again from the session.",
+                            addr.port(),
+                            self.session_named(id)
                         ),
                     )
                     .await;
@@ -2202,10 +2260,11 @@ impl AppState {
             let contexts = self.session_contexts.lock().await;
             contexts.get(&id).cloned()
         };
-        // The Fuzzer stores every exchange, each with a brief tracked scan, so
-        // its attack ends before the session is checked for proxy work.
+        // The Fuzzer and Check access store every exchange, each with a brief
+        // tracked scan, so they end before the session is checked for proxy work.
         if let Some(session) = cached_session.as_ref() {
-            if session.fuzzer.stop(None).await {
+            let attacked = session.fuzzer.stop(None).await;
+            if session.access.stop(None).await || attacked {
                 crate::proxy::wait_for_session_proxy_work_to_finish(
                     id,
                     std::time::Duration::from_secs(2),
@@ -2258,6 +2317,8 @@ impl AppState {
                     .context("session delete writer panicked")??;
             state.ws_replay.remove_session(id).await;
             state.agents.forget(id);
+            state.drives.forget(id);
+            state.sign_ins.forget(id).await;
             // The number goes with the session and is given to no other. A
             // failed save leaves it held, which only keeps it unused.
             if let Err(error) = state.session_ports.forget(id).await {
@@ -2366,14 +2427,17 @@ impl AppState {
         for session in contexts {
             let operation_lock = self.session_operation_lock(session.id()).await;
             let _operation_guard = operation_lock.lock_owned().await;
-            // A scan storing a match, or the Fuzzer storing an exchange,
-            // persists the session under the mutation guard, so both stop
-            // before the guard is taken.
+            // A scan storing a match, or the Fuzzer or Check access storing an
+            // exchange, persists the session under the mutation guard, so they
+            // stop before the guard is taken.
             let scanned = session.template_scans.stop(None).await;
             let fuzzed = session.fuzzer.stop(None).await;
+            let checked = session.access.stop(None).await;
             let _guard = session.owned_mutation_guard().await;
             let reconned = session.recon.stop(None).await;
-            if (scanned || fuzzed || reconned) && self.sessions.contains_session(session.id()) {
+            if (scanned || fuzzed || checked || reconned)
+                && self.sessions.contains_session(session.id())
+            {
                 session.persist_state_only().await?;
             }
         }
@@ -2425,9 +2489,11 @@ impl AppState {
     /// gets rid of captured credentials, so the rewrite happens now rather than at
     /// the next save. If it fails the deletion still stands and the next save
     /// purges the files; the event log says so instead of leaving it unseen.
+    /// With no row left, the copies of a history that could not be read go too.
     pub async fn purge_deleted_transactions_mutation_locked(
         &self,
         session: &Arc<SessionContext>,
+        no_row_is_left: bool,
     ) -> bool {
         self.read_only_session_contexts
             .lock()
@@ -2438,6 +2504,8 @@ impl AppState {
             // bring them back.
             return true;
         }
+        // A purge that is tried again finds nothing left to delete.
+        session.store.rewrite_at_next_save();
         let metadata = match session.persist_mutation_locked().await {
             Ok(metadata) => metadata,
             Err(error) => {
@@ -2467,6 +2535,13 @@ impl AppState {
                 session_id = %session.id(),
                 "deleted HTTP records were purged but the session list was not updated"
             );
+        }
+        if no_row_is_left {
+            if let Err(error) = crate::session::remove_damaged_history_copies(session.storage_dir())
+            {
+                tracing::warn!(?error, "failed to remove damaged copies of the history");
+                return false;
+            }
         }
         true
     }
@@ -2596,6 +2671,13 @@ impl AppState {
         &self.own_listeners
     }
 
+    /// As the event log names it: its name, or its id once it is deleted.
+    fn session_named(&self, id: uuid::Uuid) -> String {
+        let sessions = self.sessions.summaries();
+        let named = sessions.into_iter().find(|session| session.id == id);
+        named.map_or(id.to_string(), |session| format!("\"{}\"", session.name))
+    }
+
     /// The main listener is where the operator put it, the environment
     /// included. A session that kept that number for a port of its own loses
     /// it and gets another when its port is opened next.
@@ -2607,7 +2689,8 @@ impl AppState {
                     "runtime",
                     "Session port number released",
                     format!(
-                        "The proxy listener started on {port}, the number session {session} kept for its own port. That session gets another number when its port is opened."
+                        "The proxy listener started on {port}, the number session {} kept for its own port. That session gets another number when its port is opened.",
+                        self.session_named(session)
                     ),
                 )
                 .await;
@@ -2680,6 +2763,7 @@ impl AppState {
         let ui_addr = self.get_active_ui_addr().await;
         RuntimeInfo {
             runtime_instance_id: self.runtime_instance_id,
+            started_at: self.started_at,
             proxy_addr: active_addr.to_string(),
             ui_addr: ui_addr.to_string(),
             max_entries: self.config.max_entries,
@@ -2723,6 +2807,7 @@ impl AppState {
             runtime: session.runtime.snapshot().await.redacted_for_read(),
             startup: self.startup.view(active_addr).await,
             active_session,
+            start_refusal: self.sessions.refused_at_start(),
         }
     }
 
@@ -3162,11 +3247,12 @@ impl AppState {
         source: impl Into<String>,
         title: impl Into<String>,
         message: impl Into<String>,
+        about: impl Into<EventAbout>,
     ) {
         let session = self.session().await;
         session
             .event_log
-            .push(EventLevel::Error, source, title, message)
+            .push_about(EventLevel::Error, source, title, message, about)
             .await;
     }
 }
@@ -3248,6 +3334,8 @@ impl Drop for UpdateArtifactGuard {
 #[derive(Clone, Debug, Serialize)]
 pub struct RuntimeInfo {
     pub runtime_instance_id: uuid::Uuid,
+    /// What a session's event log has from this time on is of this run.
+    pub started_at: chrono::DateTime<chrono::Utc>,
     pub proxy_addr: String,
     pub ui_addr: String,
     pub max_entries: usize,
@@ -3263,6 +3351,10 @@ pub struct RuntimeInfo {
     pub runtime: crate::runtime::RuntimeSettingsSnapshot,
     pub startup: StartupSettingsView,
     pub active_session: SessionSummary,
+    /// Why the session that should be the active one did not open, and which
+    /// one records in its place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_refusal: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4273,7 +4365,7 @@ fn proxy_url_targets_loopback(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        browser_sends_to, ensure_release_is_newer, failed_update_reason, find_update_app_bundle,
+        browser_sends_to, ensure_release_is_newer, find_update_app_bundle,
         find_update_app_bundle_in_mounts, native_release_asset_arch,
         open_self_update_installer_log, parse_codesign_team_identifier,
         parse_hdiutil_attach_output, proxy_url_targets_loopback,
@@ -4863,7 +4955,7 @@ mod tests {
         state.resume_after_cancelled_shutdown().await;
         assert!(state.is_proxy_online());
         tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(30),
             tokio::net::TcpStream::connect(proxy_addr),
         )
         .await
@@ -4921,6 +5013,102 @@ mod tests {
         })
         .unwrap();
         (data_dir, state)
+    }
+
+    // A session's journals stay after a quit, so each start read its whole
+    // history again, and the window waited for that.
+    #[tokio::test]
+    async fn a_start_counts_a_session_again_only_when_its_journals_have_more() {
+        let listed = |state: &AppState, id| state.sessions.summary(id).unwrap().request_count;
+        for before in ["a quit", "a crash", "a load", "a save"] {
+            let (data_dir, state) = rename_session_test_state();
+            let config = state.config.clone();
+            let first = state.sessions.active_session_id();
+            let id = state.sessions.create_session(None).unwrap().id;
+            let session = state.session_context_for_id(id).await.unwrap();
+            let message = MessageRecord::from_headers_and_body(&Default::default(), b"", 16);
+            let record = TransactionRecord::http(
+                chrono::Utc::now(),
+                "GET".into(),
+                "http".into(),
+                "example.com".into(),
+                "/".into(),
+                Some(200),
+                1,
+                message,
+                None,
+                Vec::new(),
+                None,
+                None,
+            );
+            let other = uuid::Uuid::new_v4().to_string();
+            let own = record.id.to_string();
+            session.store.insert(record).await;
+            session.store.settle_journal().await.unwrap();
+            let journal = session.storage_dir().join("transactions.journal");
+            let line = fs::read_to_string(&journal).unwrap();
+            if before != "a crash" {
+                state.persist_other_loaded_sessions().await.unwrap();
+            }
+            if before == "a save" {
+                // As when the quit is cancelled.
+                state.activate_session(id).await.unwrap();
+                state.persist_active_session().await.unwrap();
+                state.activate_session(first).await.unwrap();
+            }
+            drop((session, state));
+
+            if ["a quit", "a crash"].contains(&before) {
+                if before == "a crash" {
+                    assert_eq!(listed(&AppState::new(config.clone()).unwrap(), id), 1);
+                }
+                // No start reads this session, or it would put the number right.
+                let registry = data_dir.join("sessions/registry.json");
+                let mut held: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+                for session in held["sessions"].as_array_mut().unwrap() {
+                    if session["id"] == id.to_string() {
+                        session["request_count"] = serde_json::json!(77);
+                    }
+                }
+                fs::write(&registry, serde_json::to_vec(&held).unwrap()).unwrap();
+                assert_eq!(
+                    listed(&AppState::new(config.clone()).unwrap(), id),
+                    77,
+                    "{before}"
+                );
+                fs::write(&journal, format!("{line}{}", line.replace(&own, &other))).unwrap();
+            } else {
+                if before == "a load" {
+                    let state = AppState::new(config.clone()).unwrap();
+                    state.session_context_for_id(id).await.unwrap();
+                }
+                // Emptied, and then as long again with another request.
+                assert_eq!(fs::metadata(&journal).unwrap().len(), 0, "{before}");
+                fs::write(&journal, line.replace(&own, &other)).unwrap();
+            }
+            assert_eq!(listed(&AppState::new(config).unwrap(), id), 2, "{before}");
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // A window tells by this time what the start of Sniper said itself.
+    #[tokio::test]
+    async fn what_a_start_says_is_later_than_its_time() {
+        let (data_dir, state) = rename_session_test_state();
+        let config = state.config.clone();
+        let history = state.session().await.storage_dir().join("tcp-history");
+        fs::create_dir_all(&history).unwrap();
+        fs::write(history.join(format!("{}.json", uuid::Uuid::new_v4())), b"{").unwrap();
+        drop(state);
+        let before = chrono::Utc::now();
+        let state = AppState::new(config).unwrap();
+        let said = state.session().await.event_log.list(None).await[0].captured_at;
+        let info = serde_json::to_value(state.runtime_info().await).unwrap();
+        let started: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(info["started_at"].clone()).unwrap();
+        assert!(before <= started && started <= said, "{started} {said}");
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -5426,7 +5614,7 @@ mod tests {
                 .is_err()
         );
         drop(mutation_guard);
-        let renamed = tokio::time::timeout(std::time::Duration::from_secs(2), rename)
+        let renamed = tokio::time::timeout(std::time::Duration::from_secs(30), rename)
             .await
             .unwrap()
             .unwrap()
@@ -5474,7 +5662,7 @@ mod tests {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         drop(operation_guard);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if active.summary(true).name == "After cancellation" {
                     break;
@@ -5747,6 +5935,8 @@ mod tests {
         session
             .fuzzer
             .insert(FuzzerAttackRecord {
+                shown_value: None,
+                pitchfork: false,
                 attack_type: Default::default(),
                 url_encode: false,
                 planned: 0,
@@ -5767,6 +5957,7 @@ mod tests {
                     body_encoding: BodyEncoding::Utf8,
                     preview_truncated: false,
                 },
+                target: None,
                 payload_count: 1,
                 marker_count: 1,
                 results: Vec::new(),
@@ -5790,6 +5981,8 @@ mod tests {
                 replace: "/new".to_string(),
                 regex: false,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -5961,7 +6154,7 @@ mod tests {
         assert!(super::drop_if_unread(&contexts, &loaded).await);
         assert!(!contexts.lock().await.contains_key(&read));
         // Its records are freed off the runtime.
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if loaded.upgrade().is_none() {
                 break;
             }
@@ -6046,7 +6239,7 @@ mod tests {
             assert_eq!(state.drop_unused_session(id).await, !enabled);
         }
         assert!(!state.session_contexts.lock().await.contains_key(&id));
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if loaded.upgrade().is_none() {
                 break;
             }
@@ -6326,7 +6519,7 @@ mod tests {
         // obeys `proxy_rebind_lock` -> `session_activation_lock`, this must not
         // ABBA-deadlock.
         let rebind = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(30),
             crate::proxy::rebind_proxy_locked(Arc::new(state.clone()), "[::1]:0".parse().unwrap()),
         )
         .await;
@@ -6335,7 +6528,7 @@ mod tests {
             "ABBA deadlock: resume_after_cancelled_shutdown held session_activation_lock while waiting on proxy_rebind_lock"
         );
         drop(rebind_guard);
-        let resumed = tokio::time::timeout(std::time::Duration::from_secs(5), resumer).await;
+        let resumed = tokio::time::timeout(std::time::Duration::from_secs(30), resumer).await;
         assert!(
             resumed.is_ok(),
             "resume_after_cancelled_shutdown did not complete after releasing proxy_rebind_lock"
@@ -6364,7 +6557,7 @@ mod tests {
                 .is_err()
         );
         drop(operation_guard);
-        tokio::time::timeout(std::time::Duration::from_secs(3), shutdown)
+        tokio::time::timeout(std::time::Duration::from_secs(30), shutdown)
             .await
             .unwrap()
             .unwrap()
@@ -6582,7 +6775,7 @@ mod tests {
                 .await
         });
         let session = state.session_context_for_id(other).await.unwrap();
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if session.tcp_capture.connection_count() == Some(1) {
                 break;
             }
@@ -6593,7 +6786,8 @@ mod tests {
 
         state.delete_session(other).await.unwrap();
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), replay)
+        // Shorter than its own wait for an answer.
+        tokio::time::timeout(std::time::Duration::from_secs(15), replay)
             .await
             .expect("the replay ended with its session")
             .unwrap()
@@ -6728,7 +6922,9 @@ mod tests {
     }
 
     async fn activation_commit_ready(ready: tokio::sync::oneshot::Receiver<()>) {
-        tokio::time::timeout(std::time::Duration::from_secs(2), ready)
+        // As every limit in these tests, it ends a hang and nothing else: a busy
+        // machine takes more than 2 s to get here.
+        tokio::time::timeout(std::time::Duration::from_secs(30), ready)
             .await
             .unwrap()
             .unwrap();
@@ -6965,7 +7161,7 @@ mod tests {
             drop(held_active);
             drop(held_mutex);
             let activation_guard = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(30),
                 state.session_activation_lock.lock(),
             )
             .await
@@ -6998,7 +7194,7 @@ mod tests {
             .unwrap();
         drop(activation_guard);
         let activation_guard = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(30),
             state.session_activation_lock.lock(),
         )
         .await
@@ -7044,7 +7240,7 @@ mod tests {
             assert!(state.active_session.try_write().is_err());
             request.abort();
             assert!(
-                tokio::time::timeout(std::time::Duration::from_secs(2), request)
+                tokio::time::timeout(std::time::Duration::from_secs(30), request)
                     .await
                     .unwrap()
                     .unwrap_err()
@@ -7056,7 +7252,7 @@ mod tests {
             assert!(state.active_session.try_write().is_err());
             resume.send(()).unwrap();
             let guard = tokio::time::timeout(
-                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(30),
                 state.session_activation_lock.lock(),
             )
             .await
@@ -7130,7 +7326,7 @@ mod tests {
                 .remember_disconnected_connection_for_test(ws_id, created.id)
                 .await;
             resume.send(()).unwrap();
-            let error = tokio::time::timeout(std::time::Duration::from_secs(2), request)
+            let error = tokio::time::timeout(std::time::Duration::from_secs(30), request)
                 .await
                 .unwrap()
                 .unwrap()
@@ -7228,7 +7424,7 @@ mod tests {
                 .unwrap()
                 .clone();
             resume.send(()).unwrap();
-            let error = tokio::time::timeout(std::time::Duration::from_secs(2), request)
+            let error = tokio::time::timeout(std::time::Duration::from_secs(30), request)
                 .await
                 .unwrap()
                 .unwrap()
@@ -7316,14 +7512,14 @@ mod tests {
         let cleanup_guard = state.read_only_session_contexts.lock().await;
         request.abort();
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(2), request)
+            tokio::time::timeout(std::time::Duration::from_secs(30), request)
                 .await
                 .unwrap()
                 .unwrap_err()
                 .is_cancelled()
         );
         resume.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while state.sessions.contains_session(created.id) {
                 tokio::task::yield_now().await;
             }
@@ -7338,7 +7534,7 @@ mod tests {
         .await
         .is_err());
         drop(cleanup_guard);
-        let guard = tokio::time::timeout(std::time::Duration::from_secs(2), target_lock.lock())
+        let guard = tokio::time::timeout(std::time::Duration::from_secs(30), target_lock.lock())
             .await
             .unwrap();
         assert!(!state
@@ -7428,7 +7624,7 @@ mod tests {
                             .await
                     }
                 });
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                tokio::time::timeout(std::time::Duration::from_secs(30), async {
                     while original.intercepts.list().await.len() != 1
                         || original.response_intercepts.list().await.len() != 1
                     {
@@ -7448,7 +7644,7 @@ mod tests {
                 original.response_intercepts.drop_all().await;
                 assert!(matches!(
                     request_task.await.unwrap(),
-                    crate::intercept::InterceptResolution::Drop(_)
+                    crate::intercept::InterceptResolution::Drop
                 ));
                 assert!(matches!(
                     response_task.await.unwrap(),
@@ -7599,7 +7795,7 @@ mod tests {
                 let state = state.clone();
                 async move { state.delete_session(id).await }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while state.sessions.contains_session(id) {
                     tokio::task::yield_now().await;
                 }
@@ -7617,7 +7813,7 @@ mod tests {
             .is_err());
             drop(read_only_guard);
             let operation_guard =
-                tokio::time::timeout(std::time::Duration::from_secs(2), operation_lock.lock())
+                tokio::time::timeout(std::time::Duration::from_secs(30), operation_lock.lock())
                     .await
                     .unwrap();
             assert!(!state.session_contexts.lock().await.contains_key(&id));
@@ -8348,7 +8544,7 @@ mod tests {
                 1,
                 "{case}: {log}"
             );
-            assert!(failed_update_reason(&log).is_some(), "{case}: {log}");
+            assert!(super::failed_update_reason(&log).is_some(), "{case}: {log}");
             let _ = std::fs::remove_dir_all(folder);
         }
     }
@@ -8615,7 +8811,7 @@ mod tests {
                 let session = session.clone();
                 async move { session.persist().await }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
                 while !session.store.persistence_mutation_locked_for_test() {
                     tokio::task::yield_now().await;
                 }

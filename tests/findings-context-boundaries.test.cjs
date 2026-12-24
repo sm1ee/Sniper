@@ -55,7 +55,7 @@ function fixture() {
   const selectedRow = element({ classes: ["selected"] });
   const els = {
     findingsDetailJump: element(), findingsBody: element({ innerHTML: "<tr>Old finding</tr>" }),
-    findingsDetailContent: element(), findingsDetailPlaceholder: element({ classes: ["hidden"] }),
+    findingsDetailContent: element(),
     findingsDetailTitle: element({ textContent: finding.title }),
     findingsDetailCategory: element({ textContent: finding.category }),
     findingsDetailDesc: element({ textContent: "Old description" }),
@@ -70,9 +70,9 @@ function fixture() {
   els.findingsDetailJump.dataset.recordId = record.id;
   els.findingsBody.querySelector = selector =>
     selector === ".history-row.selected" && selectedRow.classes.has("selected") ? selectedRow : null;
-  for (const name of ["proxyAddr", "uiAddr", "settingsSpecialHostHttp",
+  for (const name of ["proxyAddr", "uiAddr", 
     "certificateName", "certificateExpiry", "certificatePemPath", "certificateDerPath",
-    "specialHostHttps", "dataDir", "certificateNote"]) els[name] = element();
+    "certificatePage", "dataDir"]) els[name] = element();
   const interceptPill = element();
   const c = loadFunctions([
     "applyWorkspaceState", "readFuzzerWorkspace", "applyFuzzerWorkspace", "workspaceSnapshotMatchesActiveSession", "_applySettings", "loadSessions",
@@ -201,7 +201,6 @@ function assertCleared(f) {
   assert.equal(f.selectedRow.classes.has("selected"), false);
   assert.match(f.els.findingsBody.innerHTML, /No findings yet/);
   assert.equal(f.els.findingsDetailContent.classes.has("hidden"), true);
-  assert.equal(f.els.findingsDetailPlaceholder.classes.has("hidden"), false);
   for (const name of ["findingsDetailTitle", "findingsDetailCategory", "findingsDetailDesc",
     "findingsBadge"]) assert.equal(f.els[name].textContent, "", name);
   for (const name of ["findingsReqView", "findingsResView"]) assert.equal(f.els[name].innerHTML, "", name);

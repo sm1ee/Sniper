@@ -126,16 +126,36 @@ test('an override for an old host is also retired rather than carried into a new
   assert.equal(f.model().effectiveTarget, 'http://other.example.com:8080');
 });
 
+test('an override stays, and is shown with its ×, when another Host is typed', () => {
+  const f = fixture(['updateFuzzerRequestText']);
+  // The server of a captured request, which its Host names too.
+  f.override({ scheme: 'https', host: 'example.com', port: '8080' }); f.c.renderFuzzerTransport();
+  const hidden = () => f.nodes.fuzzerClearTargetButton.classList.contains('hidden');
+  assert.equal(hidden(), true);
+  f.c.updateFuzzerRequestText(f.state.fuzzerRequestText.replace('Host: example.com', 'Host: other.example.com'), { userEdit: true });
+  f.c.renderFuzzerTransport();
+  assert.equal(hidden(), false);
+  assert.equal(f.model().effectiveTarget, 'https://example.com:8080');
+  f.override(); f.c.setFuzzerTransport('http');
+  assert.deepEqual(plain(f.state.fuzzerTarget), { scheme: 'http', host: '127.0.0.1', port: '8443' });
+  assert.equal(f.state.fuzzerTargetRequestText, 'https://other.example.com:8080');
+  assert.equal(f.model().effectiveTarget, 'http://127.0.0.1:8443');
+});
+
 test('marking the Host value keeps the connection target chosen in Replay', () => {
-  const f = fixture(); f.override();
+  const f = fixture(['updateFuzzerRequestText']); f.override();
   const chosen = plain(f.c.activeFuzzerTargetForRequest(f.state.fuzzerRequestText));
   assert.ok(chosen);
   const marked = f.state.fuzzerRequestText.replace(/Host: ([^\r\n]+)/, 'Host: §$1§');
   assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(marked)), chosen);
   // What a run saves beside the target is the host itself, marks or not.
   assert.equal(f.c.fuzzerTargetAuthorityFromRequestText(marked), f.c.fuzzerTargetAuthorityFromRequestText(f.state.fuzzerRequestText));
-  // Another host is still another host.
-  assert.equal(f.c.activeFuzzerTargetForRequest(marked.replace('example.com', 'other.example.com')), null);
+  // Another Host that is typed is asked of the same server. One that comes with
+  // a loaded draft is still another host.
+  const other = marked.replace('example.com', 'other.example.com');
+  assert.equal(f.c.activeFuzzerTargetForRequest(other), null);
+  f.c.updateFuzzerRequestText(other, { userEdit: true });
+  assert.deepEqual(plain(f.c.activeFuzzerTargetForRequest(other)), chosen);
 });
 
 for (const condition of ['loading', 'empty', 'invalid', 'oversized', 'invalid-choice']) test(`${condition} guards both displayed transport and direct handler`, () => {
@@ -164,14 +184,14 @@ for (const payloads of ['', 'a'.repeat(65537)]) test(`actual setup render keeps 
   const f = fixture(['renderFuzzerSetup', 'renderFuzzerPayloadImportStatus', 'fuzzerSetupPreflight','fuzzerRunControls',
     'fuzzerPayloadCount', 'splitFuzzerPayloadLines', 'replayHttpVersionFromText', 'escapeHtml']);
   for (const id of ['fuzzerPreflightSummary', 'fuzzerPreflightNotice', 'fuzzerTargetSummary', 'startFuzzerButton']) f.nodes[id] = control();
-  f.c.renderFuzzerRemoveMarkerControl = () => {};
+  f.c.renderFuzzerMarkerControl = () => {};
   f.state.fuzzerRequestText = rawRequest().replace('§x§', 'x'); f.state.fuzzerPayloadsText = payloads;
   f.c.renderFuzzerSetup();
   assert.equal(f.nodes.startFuzzerButton.disabled, true);
   assert.equal(f.nodes.fuzzerTransportSelect.disabled, false);
   assert.equal(f.c.setFuzzerTransport('http'), true); f.c.renderFuzzerSetup();
   assert.equal(f.nodes.fuzzerTransportSelect.value, 'http');
-  assert.match(f.nodes.fuzzerTargetSummary.textContent, /^http:\/\/example.com:8080/);
+  assert.match(f.nodes.fuzzerTargetSummary.textContent, /^example\.com:8080 · /);
 });
 
 test('handler rechecks a request changed to absolute-form since its last render', () => {
@@ -191,7 +211,6 @@ for (const phase of ['pending-start', 'running', 'restored-running']) test(`${ph
   if (phase === 'restored-running') f.state.fuzzerRestoredRun = { id: 'active-run' };
   const token = f.state.fuzzerRunToken, running = f.state.fuzzerRunning, restored = f.state.fuzzerRestoredRun;
   f.c.renderFuzzerTransport(); assert.equal(f.nodes.fuzzerTransportSelect.disabled, false);
-  assert.match(f.nodes.fuzzerTransportHelp.textContent, /next/i);
   f.c.setFuzzerTransport('http');
   assert.equal(f.state.fuzzerRunToken, token); assert.equal(f.state.fuzzerRunning, running);
   assert.equal(f.state.fuzzerRestoredRun, restored);
@@ -249,7 +268,7 @@ test('restored-run transport edit retains the real poll and Stop ownership until
   const token = f.state.fuzzerRunToken; f.c.setFuzzerTransport('http');
   assert.equal(f.state.fuzzerRunToken, token); assert.equal(f.state.fuzzerRunningAttackId, 'restored-run');
   timers.shift()(); await tick();
-  const poll = requests.shift(); assert.match(poll.url, /\/restored-run\?after=0&session_id=session-a$/);
+  const poll = requests.shift(); assert.match(poll.url, /\/restored-run\?odd=true&after=0&session_id=session-a$/);
   const stop = f.c.stopFuzzerAttack(), stopRequest = requests.shift();
   assert.match(stopRequest.url, /\/restored-run\/stop$/); assert.equal(stopRequest.options.method, 'POST');
   stopRequest.resolve({ ok: true, status: 200 }); await stop;
@@ -262,8 +281,8 @@ test('restored-run transport edit retains the real poll and Stop ownership until
 
 test('native selector change is wired to transport edit and guarded after loading changes', () => {
   const f = fixture(['initFuzzerSetupControls']);
-  for (const name of ['markFuzzerEditorSelection', 'removeFuzzerEditorPosition', 'renderFuzzerRemoveMarkerControl',
-    'undoFuzzerMarker', 'clearFuzzerMarkers']) f.c[name] = () => {};
+  for (const name of ['markFuzzerEditorSelection', 'removeFuzzerEditorPosition', 'renderFuzzerMarkerControl',
+    'clearFuzzerMarkers']) f.c[name] = () => {};
   f.c.initFuzzerSetupControls();
   const select = f.nodes.fuzzerTransportSelect;
   select.value = 'http'; select.listeners.change({ target: select });
@@ -295,4 +314,24 @@ test('a target of its own can be taken off, so that the request goes to its host
   assert.equal(hidden(), true);
   assert.equal(f.model().effectiveTarget, 'https://example.com:8080');
   assert.equal(f.state.fuzzerDraftVersion, 1); assert.equal(f.saves, 1);
+});
+
+test('the URL in the request line decides the transport only where the request goes to it', () => {
+  const f = fixture();
+  const line = (scheme, host) => { f.state.fuzzerRequestText = `GET ${scheme}://internal.example.com/a?x=§1§ HTTP/1.1\n${host}\n\n`; };
+  for (const scheme of ['http', 'https']) {
+    line(scheme, 'Host: shop.example.com');
+    f.c.renderFuzzerTransport();
+    assert.equal(f.nodes.fuzzerTransportSelect.disabled, false, scheme);
+    assert.equal(f.nodes.fuzzerTransportHelp.textContent, '', scheme);
+    for (const host of ['Host: internal.example.com', 'X-A: 1']) {
+      line(scheme, host);
+      f.c.renderFuzzerTransport();
+      assert.equal(f.nodes.fuzzerTransportSelect.disabled, true, `${scheme} ${host}`);
+      assert.equal(f.nodes.fuzzerTransportSelect.value, scheme);
+    }
+  }
+  line('https', 'Host: shop.example.com');
+  assert.equal(f.c.setFuzzerTransport('http'), true);
+  assert.equal(f.c.parseFuzzerRequestTemplate(f.state.fuzzerRequestText).scheme, 'http');
 });

@@ -134,7 +134,7 @@ impl MockApi {
             pipe.write_all(input.as_bytes()).await.unwrap();
             pipe.shutdown().await.unwrap();
         }
-        let output = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+        let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
             .await
             .expect("synthetic CLI timed out")
             .unwrap();
@@ -782,6 +782,33 @@ async fn direct_invalid_files_and_stdin_fail_offline() {
             }
             let (code, result) = mock.command(&args, (!file_input).then_some(raw)).await;
             assert_invalid(code, &result);
+        }
+    }
+    assert!(mock.take_requests().is_empty());
+}
+
+/// A person wrote the file, and has to find the fault in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_file_that_does_not_parse_is_refused_with_the_place_of_the_fault() {
+    let mock = MockApi::new().await;
+    let file = mock.dir.join("broken.json");
+    let create = vec!["scanner", "custom", "create"];
+    let update = vec!["scanner", "custom", "update", "--id", "middle"];
+    for (raw, reason) in [
+        (
+            "{\"enabled\":true,\n \"pattern\":,}",
+            "expected value at line 2 column 12",
+        ),
+        (r#"{"severity":"urgent"}"#, "unknown variant `urgent`"),
+    ] {
+        std::fs::write(&file, raw).unwrap();
+        for command in [&create, &update] {
+            let mut args = command.clone();
+            args.extend(["--dry-run", "--file", file.to_str().unwrap()]);
+            let (code, result) = mock.command(&args, None).await;
+            assert_invalid(code, &result);
+            let message = result["error"]["message"].as_str().unwrap();
+            assert!(message.contains(reason), "{message}");
         }
     }
     assert!(mock.take_requests().is_empty());

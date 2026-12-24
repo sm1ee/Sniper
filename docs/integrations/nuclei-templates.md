@@ -3,7 +3,7 @@
 Sniper runs the community templates of
 [projectdiscovery/nuclei-templates](https://github.com/projectdiscovery/nuclei-templates)
 (MIT license) with its own engine, which implements a subset of the template
-language. It does not need the `nuclei` program. In **Scan ▸ Active Scan**,
+language. It does not need the `nuclei` program. In **Scan ▸ Active scan**,
 download the latest release or main's newest commit, or import a release
 archive. Templates then run in two ways:
 
@@ -24,7 +24,7 @@ Two kinds of template can run passively:
   template had sent that request.
 
 A turned-on template checks a captured response only when the session's
-**Passive Scan** is on and the response's host matches a Scope include
+**Passive scan** is on and the response's host matches a Scope include
 pattern. Templates skip images, fonts, audio and video. With no Scope include
 patterns, templates check nothing.
 
@@ -145,7 +145,7 @@ session's Interactsh server, set up in **Capture ▸ OAST**.
   and the job counts it as `redirects_not_followed`. Hops follow Go's HTTP
   client, as in Nuclei. `Authorization` and `Cookie` headers stay with their
   host.
-- With **Apply Match & Replace rules** on (off by default), the session's
+- With **Apply Replace rules** on (off by default), the session's
   request rules apply. A request that a rule would send to another scheme or
   host is not sent and counts as `blocked`.
 
@@ -174,7 +174,8 @@ Templates tagged `dos` are never sent.
 - `max_requests` caps a scan at 1 to 50,000 requests, default 10,000, redirect
   hops included. A scan whose planned requests already exceed it does not
   start.
-- A target that fails 20 requests in a row is dropped for the rest of the scan.
+- A target that fails 20 requests in a row, or does not end 20 answers in a row
+  within the timeout, is dropped for the rest of the scan.
 - One scan runs at a time per session, and it keeps running when you switch
   sessions. **Stop** drops the requests in flight. Quitting or updating
   Sniper, or deleting the session, stops the scan. A scan that was running
@@ -182,7 +183,8 @@ Templates tagged `dos` are never sent.
 
 ### What it keeps
 
-- HTTP history keeps every exchange of a manual scan, as it does Fuzzer's.
+- HTTP history keeps every exchange of a manual scan, as it does Fuzzer's. A
+  request that got no answer is a `502` row with the reason, as in Replay.
   Each is noted `Sent by Active Scan.` with the template and scan id. Turning
   off Options ▸ **Keep every request in HTTP history** (`"history": "matched"`,
   `--history matched`) keeps only the matched ones, as the auto scan always
@@ -202,7 +204,7 @@ Templates tagged `dos` are never sent.
 The auto scan needs no target list. Each new origin the proxy captures gets
 the templates turned on for it, once, as Burp's live audit does with proxied
 traffic. Turn templates on in the list's On column, then turn on
-**Scan ▸ Active Scan ▸ Auto scan**.
+**Scan ▸ Active scan ▸ Auto scan**.
 
 - **On** means *use automatically*. A template that can judge captured
   traffic checks it as a passive template does. One that must send its own
@@ -262,14 +264,14 @@ is left for whoever runs it (`username: '{{username}}'`) is not sent.
   fields, not a Go layout. `generate_java_gadget` is not supported.
 - `header` holds the status line and Go-canonical header names. Header values
   are also available by lower snake name (`content_type`). Matchers see the
-  response the server sent, even when a Match & Replace rule rewrote it.
+  response the server sent, even when a Replace rule rewrote it.
 - `{{Hostname}}` includes the port only when the URL names one; `{{Host}}` is
   the bare host.
 
 A passive matcher reads at most 2 MiB of a body, a scan's at most 10 MiB. If a
-body was truncated, a template whose result the missing bytes could change (a
-negated body matcher, a size, an expression that reads the body) skips that
-response.
+body was truncated or broke off, a template whose result the missing bytes could
+change (a negated body matcher, a size, an expression that reads the body) skips
+that response.
 
 On release v10.5.0, 2,086 of 11,698 HTTP templates can run passively and 9,784
 can be sent by a manual or auto scan, 446 of them out-of-band.

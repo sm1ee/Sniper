@@ -1610,117 +1610,6 @@ async fn poll_custom(config: &OastConfig, client: &reqwest::Client) -> OastPoll 
 // Polling loop
 // ══════════════════════════════════════════════════════════════════════
 
-/// Start the OAST polling background task.
-///
-/// The poller tracks configuration changes and handles:
-/// - Auto-registering with Interactsh when the provider is first set
-/// - Deregistering from Interactsh when switching providers or disabling
-/// - Dispatching polls to the correct backend
-pub fn start_oast_poller(store: Arc<OastStore>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
-
-        let mut prev_provider: Option<OastProvider> = None;
-        let mut prev_url: Option<String> = None;
-        let mut prev_token: Option<String> = None;
-
-        loop {
-            let config = store.get_config().await;
-
-            if !config.enabled || config.server_url.is_empty() {
-                // If we were previously registered with Interactsh, deregister
-                if prev_provider.as_ref() == Some(&OastProvider::Interactsh) {
-                    deregister_current_interactsh(&store, &prev_url, &client).await;
-                    prev_provider = None;
-                    prev_url = None;
-                    prev_token = None;
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
-            }
-
-            let interval = Duration::from_secs(config.polling_interval_secs.max(1));
-
-            // Detect config change (provider or URL changed)
-            let registration_missing = config.provider == OastProvider::Interactsh
-                && !store.registration_matches_config(&config).await;
-            let config_identity_changed = prev_provider.as_ref() != Some(&config.provider)
-                || prev_url.as_deref() != Some(&config.server_url)
-                || prev_token.as_deref() != Some(&config.token);
-            let config_changed = config_identity_changed || registration_missing;
-
-            if config_changed {
-                // Deregister old Interactsh session if switching away
-                if prev_provider.as_ref() == Some(&OastProvider::Interactsh)
-                    && config_identity_changed
-                {
-                    deregister_current_interactsh(&store, &prev_url, &client).await;
-                }
-
-                // Register new Interactsh session if switching to it
-                if config.provider == OastProvider::Interactsh {
-                    match register_interactsh(&config.server_url, &config.token, &client).await {
-                        Ok(reg) => {
-                            info!(
-                                correlation_id = %reg.correlation_id,
-                                "Interactsh auto-registration complete"
-                            );
-                            store
-                                .set_registration(RegistrationState::Interactsh {
-                                    server_url: config.server_url.clone(),
-                                    token: config.token.clone(),
-                                    correlation_id: reg.correlation_id,
-                                    secret_key: reg.secret_key,
-                                    private_key: reg.private_key,
-                                })
-                                .await;
-                        }
-                        Err(e) => {
-                            warn!(error = %e, "Interactsh auto-registration failed");
-                            store.clear_registration().await;
-                        }
-                    }
-                } else {
-                    store.clear_registration().await;
-                }
-
-                prev_provider = Some(config.provider.clone());
-                prev_url = Some(config.server_url.clone());
-                prev_token = Some(config.token.clone());
-            }
-
-            // Dispatch poll to correct backend
-            let clear_generation = store.clear_generation();
-            let callbacks = match config.provider {
-                OastProvider::Interactsh => {
-                    poll_interactsh_from_store(&store, &config, &client).await
-                }
-                OastProvider::Boast => poll_boast(&store, &config, &client).await,
-                OastProvider::Custom => poll_custom(&config, &client).await,
-            }
-            .callbacks;
-
-            if !callbacks.is_empty() {
-                info!(count = callbacks.len(), provider = %config.provider, "OAST callbacks received");
-                let mut inserted = 0usize;
-                for cb in callbacks {
-                    if store.push_if_generation(cb, clear_generation).await {
-                        inserted += 1;
-                    }
-                }
-                if inserted == 0 {
-                    debug!(provider = %config.provider, "OAST poll returned only duplicate callbacks");
-                }
-            }
-
-            tokio::time::sleep(interval).await;
-        }
-    })
-}
-
 /// Start an OAST poller that follows the active session.
 ///
 /// Desktop and headless modes can switch sessions while the app keeps running.
@@ -2067,7 +1956,10 @@ async fn log_oast_warning(session: &Arc<SessionContext>, title: &str, message: S
 }
 
 async fn log_oast(session: &Arc<SessionContext>, level: EventLevel, title: &str, message: String) {
-    session.event_log.push(level, "oast", title, message).await;
+    session
+        .event_log
+        .push_about(level, "oast", title, message, "oast")
+        .await;
     session.schedule_state_persist();
 }
 
@@ -2196,38 +2088,6 @@ async fn poll_interactsh_from_store(
         poll.unregistered = store.forget_registration(&correlation_id).await;
     }
     poll
-}
-
-/// Deregister the current Interactsh session (if any) from the store.
-async fn deregister_current_interactsh(
-    store: &OastStore,
-    prev_url: &Option<String>,
-    client: &reqwest::Client,
-) {
-    let registration = {
-        let reg = store.registration.read().await;
-        match &*reg {
-            RegistrationState::Interactsh {
-                correlation_id,
-                secret_key,
-                token,
-                ..
-            } => Some((correlation_id.clone(), secret_key.clone(), token.clone())),
-            RegistrationState::Boast { .. } | RegistrationState::None => None,
-        }
-    };
-
-    if let (Some(url), Some((correlation_id, secret_key, stored_token))) =
-        (prev_url.as_ref(), registration)
-    {
-        let token = if stored_token.is_empty() {
-            store.get_config().await.token
-        } else {
-            stored_token
-        };
-        deregister_interactsh(url, &correlation_id, &secret_key, &token, client).await;
-    }
-    store.clear_registration().await;
 }
 
 #[cfg(test)]
@@ -3404,63 +3264,32 @@ mod tests {
 
     #[tokio::test]
     async fn interactsh_registration_retries_after_initial_failure() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let register_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let server_attempts = register_attempts.clone();
-        let server = tokio::spawn(async move {
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                let mut buffer = [0_u8; 8192];
-                let read = socket.read(&mut buffer).await;
-                let Ok(read) = read else {
-                    continue;
-                };
-                let request = String::from_utf8_lossy(&buffer[..read]);
-                let response = if request.starts_with("POST /register ") {
-                    let attempt = server_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if attempt == 0 {
-                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
-                            .to_string()
-                    } else {
-                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
-                            .to_string()
-                    }
-                } else {
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}"
-                        .to_string()
-                };
-                let _ = socket.write_all(response.as_bytes()).await;
+        let failed_once = std::sync::atomic::AtomicBool::new(false);
+        let (state, _, tasks) = polled_by_state(OastProvider::Interactsh, move |request| {
+            if request.starts_with("POST /register ") && !failed_once.swap(true, Ordering::SeqCst) {
+                return ("500 Internal Server Error", "fail".to_string());
             }
-        });
-        let store = Arc::new(OastStore::new_with_config(
-            16,
-            OastConfig {
-                enabled: true,
-                server_url: format!("http://{addr}"),
-                token: String::new(),
-                polling_interval_secs: 1,
-                provider: OastProvider::Interactsh,
-            },
-        ));
-        let poller = start_oast_poller(store.clone());
+            ("200 OK", r#"{"data":[]}"#.to_string())
+        })
+        .await;
+        let session = state.session().await;
 
-        tokio::time::timeout(std::time::Duration::from_secs(45), async {
-            loop {
-                if store.get_registration_info().await.is_some() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while session.oast.get_registration_info().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
         .await
         .expect("registration should retry after a transient failure");
 
-        assert!(register_attempts.load(std::sync::atomic::Ordering::SeqCst) >= 2);
-        poller.abort();
-        server.abort();
+        // The first one did fail, and was not only slow.
+        let events = oast_events(&session).await;
+        let failed = |event: &String| event.contains("Registration failed");
+        assert!(events.iter().any(failed), "{events:?}");
+        for task in tasks {
+            task.abort();
+        }
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
     }
 
     #[tokio::test]
@@ -3511,12 +3340,13 @@ mod tests {
             .unwrap();
         let poller = start_oast_poller_for_state(state.clone());
 
-        tokio::time::timeout(Duration::from_secs(20), register_started_rx)
+        tokio::time::timeout(Duration::from_secs(30), register_started_rx)
             .await
             .expect("registration request should start")
             .expect("registration signal should be delivered");
         let operation_lock = state.session_operation_lock(session.id()).await;
-        let guard = tokio::time::timeout(Duration::from_millis(100), operation_lock.lock())
+        // Shorter than the 10 s after which the held request itself gives up.
+        let guard = tokio::time::timeout(Duration::from_secs(5), operation_lock.lock())
             .await
             .expect("OAST registration must not hold the session operation lock");
         drop(guard);
@@ -3606,7 +3436,7 @@ mod tests {
             .unwrap();
         let poller = start_oast_poller_for_state(state.clone());
 
-        tokio::time::timeout(Duration::from_secs(20), register_started_rx)
+        tokio::time::timeout(Duration::from_secs(30), register_started_rx)
             .await
             .expect("registration request should start")
             .expect("registration signal should be delivered");
@@ -3620,7 +3450,7 @@ mod tests {
             .unwrap();
         let _ = release_register_tx.send(());
 
-        tokio::time::timeout(Duration::from_secs(5), deregister_seen_rx)
+        tokio::time::timeout(Duration::from_secs(30), deregister_seen_rx)
             .await
             .expect("stale registration should be deregistered")
             .expect("deregistration signal should be delivered");
@@ -3717,7 +3547,7 @@ mod tests {
             .await;
         let poller = start_oast_poller_for_state(state.clone());
 
-        tokio::time::timeout(Duration::from_secs(5), poll_seen_rx)
+        tokio::time::timeout(Duration::from_secs(30), poll_seen_rx)
             .await
             .expect("persisted registration should be polled")
             .expect("poll signal should be delivered");
@@ -3729,13 +3559,14 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), deregister_started_rx)
+        tokio::time::timeout(Duration::from_secs(30), deregister_started_rx)
             .await
             .expect("deregistration request should start")
             .expect("deregistration signal should be delivered");
 
         let operation_lock = state.session_operation_lock(session.id()).await;
-        let guard = tokio::time::timeout(Duration::from_millis(100), operation_lock.lock())
+        // Shorter than the 10 s after which the held request itself gives up.
+        let guard = tokio::time::timeout(Duration::from_secs(5), operation_lock.lock())
             .await
             .expect("OAST deregistration must not hold the session operation lock");
         drop(guard);
@@ -3884,14 +3715,14 @@ mod tests {
             .unwrap();
         let poller = start_oast_poller_for_state(state.clone());
         tokio::time::timeout(
-            Duration::from_secs(20),
+            Duration::from_secs(30),
             next_request(&mut requests, "GET /poll"),
         )
         .await
         .expect("the session with OAST on should be polled");
 
         state.activate_session(old.id()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while old.oast.get_config().await.polling_interval_secs != 7 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }

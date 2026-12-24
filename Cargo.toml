@@ -1,6 +1,6 @@
 [package]
 name = "sniper"
-version = "0.4.11"
+version = "0.5.0"
 license = "MIT"
 edition = "2021"
 
@@ -17,8 +17,10 @@ brotli = "8.0.2"
 bytes = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
+# Reads a page in EUC-KR or Shift_JIS as text; already in the tree through
+# serde-saphyr.
+encoding_rs = "0.8"
 flate2 = "1.1.9"
-futures-core = "0.3"
 futures-util = "0.3"
 http = "1.3"
 http-body-util = "0.1"
@@ -78,6 +80,8 @@ embed-resource = "3.0"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_Environment", "Win32_Security", "Win32_Globalization", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_WindowsAndMessaging"] }
 
-# Keep raw proxy request targets out of WHATWG URL normalization.
+# Keep raw proxy request targets out of WHATWG URL normalization, and let one
+# hold the `"`, `<` and `>` that a client writes. vendor/README.md has the changes.
 [patch.crates-io]
+http = { path = "vendor/http" }
 reqwest = { path = "vendor/reqwest" }

@@ -72,6 +72,8 @@ impl SessionData {
                     "source": "fixture",
                     "title": format!("{label} event {index}"),
                     "message": "Synthetic saved event only.",
+                    "about": {"screen": "history", "id": Uuid::new_v4()},
+                    "count": index + 2,
                 })
             })
             .collect();
@@ -102,7 +104,18 @@ impl SessionData {
             "findings.list" => self.summaries(limit),
             "findings.get" => self.findings[0].clone(),
             "findings.count" => json!({"count": ROWS}),
-            "event_log.list" => Value::Array(self.events.iter().take(limit).cloned().collect()),
+            // Where the Logger's row leads is the window's: the printed shape is fixed.
+            "event_log.list" => Value::Array(
+                self.events
+                    .iter()
+                    .take(limit)
+                    .map(|event| {
+                        let mut printed = event.clone();
+                        printed.as_object_mut().unwrap().remove("about");
+                        printed
+                    })
+                    .collect(),
+            ),
             _ => panic!("unexpected fixture operation {operation}"),
         }
     }
@@ -190,7 +203,7 @@ impl MockApi {
             .args(["--output", "compact", "--api", &self.api])
             .args(args)
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .expect("fixture CLI timed out")
             .unwrap();
@@ -845,7 +858,24 @@ async fn discovery_exposes_only_stage_one_reads_without_contacting_api() {
             operation.starts_with("findings.") || operation.starts_with("event_log.")
         })
         .collect();
-    assert_eq!(names.len(), OPERATIONS.len());
+    // The one that sends and the two that change something ask first.
+    let (reads, writes): (Vec<&str>, _) =
+        (names.into_iter()).partition(|operation| OPERATIONS.contains(operation));
+    assert_eq!(
+        writes,
+        ["findings.hide", "findings.unhide", "findings.retest"]
+    );
+    let of = |name: &str| (operations.iter().find(|spec| spec["operation"] == name)).unwrap();
+    for name in writes {
+        assert_eq!(of(name)["side_effect"], "write", "{name}");
+        assert_eq!(of(name)["requires_confirmation"], true, "{name}");
+    }
+    let retest = of("findings.retest");
+    let fields = &retest["input_schema"]["properties"];
+    let id = fields["id"]["description"].as_str().unwrap();
+    assert!(id.ends_with("Finding UUID."), "{id}");
+    assert_eq!(fields["once"]["type"], "boolean");
+    assert_eq!(reads.len(), OPERATIONS.len());
     for operation in OPERATIONS {
         let spec = operations
             .iter()

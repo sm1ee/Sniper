@@ -109,20 +109,20 @@ function unchanged(f, snapshot) {
 }
 
 for (const name of ['New sequence', 'Login flow']) test(`successful New clears ${name} current results but preserves history`, async () => {
-  const f = fixture({ name }); const priorHistory = f.historyHtml(); await f.click(); await f.post();
+  const f = fixture({ name }); const runs = JSON.stringify(f.state.sequencePastRuns); await f.click(); await f.post();
   assert.equal(await f.finish(), true); assert.equal(f.state.selectedSequenceId, 'new-1');
   assert.equal(f.state.editingSequence.name, 'New sequence'); assert.equal(f.state.editingSequence.steps.length, 0);
   assert.equal(f.state.sequenceRunResult, null); assert.equal(f.meta(), '');
   assert.doesNotMatch(f.document.getElementById('sequenceRunResultsBody').innerHTML, /Old step|synthetic-old-value/);
-  assert.equal(f.historyHtml(), priorHistory); assert.equal(f.document.getElementById('runSequenceButton').disabled, true);
+  assert.match(f.historyHtml(), /No past runs/); assert.equal(JSON.stringify(f.state.sequencePastRuns), runs); assert.equal(f.document.getElementById('runSequenceButton').disabled, true);
 });
 
 test('repeated successful default-name creation keeps empty current results and retained history', async () => {
-  const f = fixture(); const history = f.historyHtml();
+  const f = fixture(); const runs = JSON.stringify(f.state.sequencePastRuns);
   for (let index = 0; index < 2; index++) {
     await f.click(); await f.post(index); assert.equal(await f.finish(index), true);
     assert.equal(f.state.selectedSequenceId, `new-${index + 1}`); assert.equal(f.state.editingSequence.name, 'New sequence');
-    assert.equal(f.state.sequenceRunResult, null); assert.equal(f.historyHtml(), history);
+    assert.equal(f.state.sequenceRunResult, null); assert.equal(JSON.stringify(f.state.sequencePastRuns), runs);
   }
 });
 
@@ -130,7 +130,7 @@ test('pending POST and list reload preserve the original result until final adop
   const f = fixture({ delayLoad: true }); const snapshot = before(f);
   await f.click(); unchanged(f, snapshot); await f.post(); unchanged(f, snapshot);
   assert.equal(f.loads.length, 2); await f.load(); assert.equal(await f.finish(), true);
-  assert.equal(f.state.sequenceRunResult, null); assert.equal(f.historyHtml(), snapshot.historyHtml);
+  assert.equal(f.state.sequenceRunResult, null); assert.equal(JSON.stringify(f.state.sequencePastRuns), JSON.stringify(snapshot.history));
 });
 
 for (const outcome of ['api-error', 'network']) test(`failed create ${outcome} preserves original selection/result/history`, async () => {
@@ -162,8 +162,8 @@ for (const phase of ['post', 'reload']) test(`stale session during ${phase} pres
 });
 
 test('ordinary row selection uses the same current-result reset without discarding history', async () => {
-  const f = fixture(); const history = f.historyHtml(); await f.selectOther();
-  assert.equal(f.state.sequenceRunResult, null); assert.equal(f.meta(), ''); assert.equal(f.historyHtml(), history);
+  const f = fixture(); const history = f.state.sequencePastRuns; await f.selectOther();
+  assert.equal(f.state.sequenceRunResult, null); assert.equal(f.meta(), ''); assert.equal(f.state.sequencePastRuns, history);
 });
 
 test('empty-state New binding still creates a fresh empty selection', async () => {

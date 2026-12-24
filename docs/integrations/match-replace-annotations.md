@@ -1,4 +1,4 @@
-# Match & Replace annotations
+# Notes and colors from Replace rules
 
 A rule can replace traffic, mark matching captures with a note and color, or do
 both. For example, to flag CTF flags in responses: **Response / Body**, regex
@@ -9,7 +9,7 @@ note `flag 탐지` and yellow.
 - A rule that only annotates never changes the bytes sent or received, and does
   not mark the capture as modified.
 - Rule notes are system notes, kept apart from your own note on a capture, which
-  rules never overwrite. Colors work with the History color filter and the
+  rules never overwrite. Colors work with the HTTP color filter and the
   marked-request count.
 - Rules apply to new traffic. Editing a rule does not revisit old captures.
 
@@ -34,6 +34,22 @@ To add a header, use the target `header_name`, an empty `search`, and the whole
 header as `replace`, for example `X-Test: 1`. In the editor this is the target
 **New header**. A message that already has that header with that value stays as
 it is.
+
+## One host or path
+
+**Host and path** in the editor limits a rule to the requests that go there, and
+to their responses. The host is a pattern as in Scope, such as `*.example.com`,
+and the path is a part of the path, such as `/api/me`. The query counts only for a
+path with a `?` in it. A response from another place is not held for the rule.
+
+**Replace in this response…** in the menu of a response opens a new rule for its
+host and path. On a JSON value it looks for that name and value, and `true` and
+`false` are turned round. Change what you want and save it.
+
+In rule JSON these are `host_pattern` and `path_pattern`. A rule with either is
+written with `enabled` and `annotation_only_enabled` off, because an older
+Sniper would run it everywhere, and `conditional_enabled` says whether it is on.
+To turn one off, set `conditional_enabled` to `false`.
 
 ## Order
 

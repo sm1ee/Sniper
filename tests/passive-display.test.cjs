@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const vm = require('node:vm');
 const { loadFunctions } = require('./frontend-test-helpers.cjs');
 const noop = () => {};
 const element = () => ({ innerHTML: '', classList: { remove: noop, add: noop } });
@@ -196,6 +197,26 @@ test('large ordinary JSON formats consistently without modifying its source', ()
   assert.equal(c.prettyJsonText(body), JSON.stringify(value, null, 2));
 });
 
+// WebKit's regular expressions give up on a very long string without an error,
+// and the match ends there. Its limit is per step of a repeated group.
+test('Pretty gives back all of a body when a pattern gives up inside it', () => {
+  const body = `{"image":"${'A'.repeat(3000)}","amount":1000, "to":"b o b"}`;
+  const text = vm.runInContext('String.prototype', c);
+  const { match } = text;
+  text.match = function (pattern) {
+    const tokens = Reflect.apply(match, this, [pattern]);
+    const lost = tokens.findIndex(token => token.length > 2000);
+    return lost === -1 ? tokens : tokens.slice(0, lost);
+  };
+  try {
+    assert.equal(c.prettyJsonText(body), body);
+    assert.equal(c.prettyFormat(`POST / HTTP/1.1\n\n${body}`, {}, { jsonLines: false }), `POST / HTTP/1.1\n\n${body}`);
+  } finally {
+    text.match = match;
+  }
+  assert.equal(c.prettyJsonText(body), `{\n  "image": "${'A'.repeat(3000)}",\n  "amount": 1000,\n  "to": "b o b"\n}`);
+});
+
 function bytesFromHex(text) {
   return text.split('\n').filter(line => /^[0-9a-f]{8}  /i.test(line))
     .flatMap(line => (line.slice(10, 59).match(/[0-9a-f]{2}/g) || []).map(hex => parseInt(hex, 16)));
@@ -216,15 +237,15 @@ test('request and response Hex keep truncation notices outside both text and bin
         const head = target === 'request' ? c.buildRawRequestHead(r) : c.buildRawResponseHead(r);
         const expected = Buffer.concat([Buffer.from(head), ...(bytes.length ? [Buffer.from('\n\n'), bytes] : [])]);
         assert.deepEqual(bytesFromHex(view), Array.from(expected));
-        assert.equal(view.match(/\[preview truncated\]/g)?.length, 1);
-        assert.ok(visibleText(c.renderHexHtml(view)).endsWith('[preview truncated]'));
+        assert.equal(view.match(/\[body incomplete\]/g)?.length, 1);
+        assert.ok(visibleText(c.renderHexHtml(view)).endsWith('[body incomplete]'));
       } finally { state.messageViews[target] = 'pretty'; }
     }
   }
 });
 test('complete Hex does not acquire a truncation notice', () => {
   const r = record('abc', { content_type: 'text/plain' });
-  assert.doesNotMatch(c.buildMessageHexPresentation('response', r, c.buildRawResponse(r)), /preview truncated/);
+  assert.doesNotMatch(c.buildMessageHexPresentation('response', r, c.buildRawResponse(r)), /body incomplete/);
 });
 test('CodeMirror Hex decorations leave the standalone notice untouched', () => {
   const h = loadFunctions(['buildHexDecorations'], { CM: { Decoration: {
@@ -232,8 +253,12 @@ test('CodeMirror Hex decorations leave the standalone notice untouched', () => {
     mark: () => ({ range: (from, to) => ({ from, to }) }),
   } } });
   const dump = c.toHexDump('abc');
-  const text = `${dump}\n\n[preview truncated]`;
-  const ranges = h.buildHexDecorations({ state: { doc: { toString: () => text } } });
+  const text = `${dump}\n\n[body incomplete]`;
+  const lineAt = at => {
+    const from = text.lastIndexOf('\n', at - 1) + 1, next = text.indexOf('\n', at), to = next < 0 ? text.length : next;
+    return { from, to, text: text.slice(from, to) };
+  };
+  const ranges = h.buildHexDecorations({ state: { doc: { lineAt } }, visibleRanges: [{ from: 0, to: text.length }] });
   assert.ok(ranges.length > 0);
   assert.ok(ranges.every(range => range.to <= dump.length));
 });

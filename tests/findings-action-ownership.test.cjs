@@ -77,21 +77,21 @@ function fixture() {
 function wireSettingsSnapshot(f) {
   for (const name of [
     "updateUiSettingsServerRevision", "sanitizeDisplaySettings", "sanitizeHistoryColumnWidths",
-    "sanitizeHistoryColumnOrder", "sanitizeHttpQuery", "sanitizeHttpMethod", "sanitizeHttpSortKey",
+    "sanitizeHistoryColumnOrder", "sanitizeHistoryHiddenColumns", "sanitizeHttpQuery", "sanitizeHttpMethod", "sanitizeHttpSortKey",
     "sanitizeHttpSortDirection", "sanitizeHttpFilterSettings", "sanitizeWorkbenchHeight",
     "sanitizeWorkbenchPaneWidths", "sanitizeWebsocketPaneWidth", "sanitizeServiceMapDetailWidth", "sanitizeSessionSidebarWidth", "applySessionSidebarWidth",
-    "applyServiceMapDetailWidth", "sanitizeWebsocketQuery", "sanitizeWebsocketSortKey",
+    "applyServiceMapDetailWidth", "sanitizeReplayRequestPercent", "applyReplayArrangement", "sanitizeWebsocketQuery", "sanitizeWebsocketSortKey",
     "sanitizeWebsocketSortDirection", "sanitizeWebsocketStackHeight", "sanitizeWsReplayLeftWidth",
     "sanitizeWsReplayFrameDetailHeight", "hydrateFilterForm", "syncColorTagFilterUI",
     "syncHttpInScopePill", "syncHttpCapturePill", "hydrateDisplaySettingsForm",
-    "previewDisplaySettingsFromForm", "applyDisplaySettingsState", "renderHistoryHeader",
+    "markDisplaySize", "applyDisplaySettingsState", "renderHistoryHeader",
     "applyHistoryColumnWidths", "applyWsColumnWidths", "updateWebsocketSortIndicators",
     "applySavedWorkbenchPaneWidths", "applySavedWebsocketPaneWidth", "applySavedWebsocketStackHeight",
     "applySavedWsReplayLayout", "applyWorkbenchStackHeight",
   ]) f.c[name] = value => value;
   f.c.isModalVisible = () => false;
   f.c.displaySettingsReady = false;
-  f.c.displaySettingsPreviewActive = false;
+  f.c.displaySizeTyped = false;
   vm.runInContext(appSource.match(/^function applyUiSettingsSnapshot\([^]*?^\}/m)[0], f.c);
 }
 

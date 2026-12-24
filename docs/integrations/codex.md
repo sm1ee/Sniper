@@ -43,10 +43,11 @@ hits most is `CONFIRMATION_REQUIRED`, a write run with neither `--dry-run` nor
 `--yes`.
 
 When a subcommand such as `session list` gets an HTTP error, it reports
-`HTTP_STATUS_ERROR` with the status in `error.details.status`. A read is
-`retryable` only on a 5xx. `session create`, `rename`, `switch` and `delete` are
-never `retryable` and report `outcome: "unknown"`. The status does not show
-whether the change applied, so check `session list` before you write again.
+`HTTP_STATUS_ERROR` with the status in `error.details.status`. When Sniper
+refuses a read, `error.message` ends with its reason. A read is `retryable` only
+on a 5xx. `session create`, `rename`, `switch` and `delete` give the reason too,
+but are never `retryable` and report `outcome: "unknown"`. The status does not
+show whether the change applied, so check `session list` before you write again.
 
 ## What to ask for
 
@@ -80,10 +81,10 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 tab `id` for `replay send`. A target override changes only the connection
 target, not the `Host:` header in the request text.
 
-Findings and event logs are read-only: `findings list`,
-`findings get --id <uuid>`, `findings count` and `event-log list` need no
-`--yes`. Lists return the newest 100 entries by default, and `--session-id`
-reads another session without switching to it.
+`findings list`, `findings get --id <uuid>`, `findings count` and `event-log list`
+only read and need no `--yes`. Lists return the newest 100 entries by default, and
+`--session-id` reads another session without switching to it. `findings retest`
+sends requests and needs `--yes`.
 
 For anything else, `sniper-cli manifest` lists every operation,
 `sniper-cli schema input <operation>` gives its JSON Schema and

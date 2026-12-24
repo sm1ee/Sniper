@@ -140,13 +140,13 @@ test('response pages retain truncated and malformed notices and reset on replace
   const f = fixture(), bytes = Buffer.alloc(14000, 0xfe);
   f.tab.responseRecord = { status: 200, response_http_version: 'HTTP/2', response: { headers: [], body_encoding: 'base64', body_preview: bytes.toString('base64'), preview_truncated: true } };
   const original = JSON.stringify(f.tab.responseRecord);
-  const first = f.c.replayHexPageText('response', f.tab); assert.match(first, /\[preview truncated\]/);
+  const first = f.c.replayHexPageText('response', f.tab); assert.match(first, /\[body incomplete\]/);
   assert.match(f.roots.replayResponseHexPager.nodes['[data-hex-range]'].textContent, /available$/);
   const page = f.c.replayHexPageText.pages.response; page.index = 3;
-  const tail = f.c.replayHexPageText('response', f.tab); assert.match(tail, /\[preview truncated\]/);
+  const tail = f.c.replayHexPageText('response', f.tab); assert.match(tail, /\[body incomplete\]/);
   assert.equal(JSON.stringify(f.tab.responseRecord), original);
   f.tab.responseRecord.response = { ...f.tab.responseRecord.response, body_preview: 'AAAA'.repeat(4000) + '!', preview_truncated: false };
-  const bad = f.c.replayHexPageText('response', f.tab); assert.match(bad, /Invalid base64 preview/); assert.doesNotMatch(bad, /preview truncated/);
+  const bad = f.c.replayHexPageText('response', f.tab); assert.match(bad, /Invalid base64 preview/); assert.doesNotMatch(bad, /body incomplete/);
   assert.equal(f.c.replayHexPageText.pages.response.index, 0); assert.equal(f.roots.replayResponseHexPager.hidden, true);
 });
 

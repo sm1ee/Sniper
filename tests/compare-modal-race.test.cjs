@@ -16,7 +16,8 @@ function createFixture() {
     remove: (name) => classes.delete(name),
     contains: (name) => classes.has(name),
   } };
-  const button = { disabled: false, textContent: "Compare with #1", focus() {} };
+  const button = { hidden: false, textContent: "Compare with #1", focus() {},
+    classList: { add() { button.hidden = true; }, remove() { button.hidden = false; } } };
   const context = loadFunctions([
     "openCompareModal", "closeCompareModal", "clearCompareState", "setCompareBase", "isModalVisible",
   ], {
@@ -185,7 +186,7 @@ test("clearing comparison state prevents an in-flight request from restoring its
   assert.equal(context.compareBaseSessionId, null);
   assert.equal(context.compareBaseRecord, null);
   assert.equal(context.compareTargetRecord, null);
-  assert.equal(button.disabled, true);
+  assert.equal(button.hidden, true);
   assert.equal(button.textContent, "Compare with base");
   assert.equal(hidden(), true);
   assert.deepEqual(rendered, []);
@@ -305,7 +306,7 @@ for (const side of ['base', 'target']) for (const status of [404, 500]) {
     assert.equal(toasts.length, 1);
     assert.match(toasts[0], status === 404 ? /no longer available/ : /HTTP 500.*Try again/);
     assert.equal(context.compareBaseId, side === 'base' && status === 404 ? null : 'base');
-    assert.equal(button.disabled, side === 'base' && status === 404);
+    assert.equal(button.hidden, side === 'base' && status === 404);
     assert.equal(hidden(), true);
     assert.equal(pending.length, 2);
   });

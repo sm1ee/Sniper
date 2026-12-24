@@ -1,5 +1,5 @@
 // What a sequence run gave: each step leads to its request in HTTP, and a past
-// run comes back into Run results. In-memory replies only; nothing is sent.
+// run comes back into Results. In-memory replies only; nothing is sent.
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
@@ -27,7 +27,7 @@ function fixture({ definitions = [definition("a"), definition("b")] } = {}) {
   };
   const replies = [];
   const c = loadFunctions([
-    "renderSequencePanel", "renderSequenceRuns", "renderSequenceList", "openFirstSequence", "showPastSequenceRun",
+    "renderSequencePanel", "renderSequenceRuns", "renderSequenceList", "openFirstSequence", "openLastSequenceRun", "showPastSequenceRun",
     "normalizeSequenceRunResult", "sequenceDisplayName", "sequenceNameInputValue", "syncSequenceRunButton",
     "sequenceExtractionGuidance", "bumpSequenceDraftVersion", "currentSequenceSessionId", "isCurrentSequenceSession",
     "sequenceSessionPath", "requireOkResponse", "escapeHtml",
@@ -45,7 +45,9 @@ test("a step's result leads to its request, and an unsent step does not", () => 
   f.c.renderSequenceRuns();
   assert.match(f.html("sequenceRunResultsBody"), /<tr class="history-row" data-transaction-id="tx-1">/);
   assert.match(f.html("sequenceRunResultsBody"), /<button type="button" class="seq-select">GET \/a<\/button>/);
-  assert.equal(f.text("sequenceRunMeta"), "Login <1> · Completed");
+  assert.equal(f.text("sequenceRunMeta"), "Login <1> · Completed", "a run of another sequence says which");
+  f.state.selectedSequenceId = "a"; f.c.renderSequenceRuns();
+  assert.equal(f.text("sequenceRunMeta"), "Completed");
 
   f.state.sequenceRunResult = run("run-2", { transaction_id: null, status: null, error: "Host <b> is missing" });
   f.c.renderSequenceRuns();
@@ -60,9 +62,9 @@ test("what a step saved stands under its name", () => {
   assert.match(f.html("sequenceRunResultsBody"), /<p class="sequence-step-values">sid = x&lt;y<\/p><p class="sequence-step-values">token = 1<\/p>/);
 });
 
-test("a past run comes back into Run results", async () => {
+test("a past run comes back into Results", async () => {
   const f = fixture();
-  f.state.sequencePastRuns = [{ id: "run-1", sequence_name: "Login", status: "failed", step_count: 1, started_at: "then" }];
+  f.state.sequencePastRuns = [{ id: "run-1", sequence_id: "gone", sequence_name: "Login", status: "failed", step_count: 1, started_at: "then" }];
   const shown = f.c.showPastSequenceRun("run-1");
   assert.equal(f.replies[0].url, "/api/sequence-runs/run-1?session_id=session-a");
   f.replies[0].answer(run("run-1"));
@@ -111,4 +113,43 @@ test("the first sequence is open when none was picked", () => {
   const empty = fixture({ definitions: [] });
   empty.c.openFirstSequence();
   assert.equal(empty.state.editingSequence, null);
+});
+
+const past = (id, sequence) => ({ id, sequence_id: sequence, sequence_name: `Named ${sequence}`, status: "completed", started_at: `at ${id}` });
+
+test("a sequence opens with its newest run, and says there are none only when it never ran", async () => {
+  const f = fixture();
+  f.state.sequencePastRuns = [past("b2", "b"), past("a2", "a"), past("a1", "a")];
+  f.c.openFirstSequence();
+  f.c.renderSequencePanel();
+  assert.equal(f.html("sequenceRunResultsBody"), "", "not \"No results yet.\" while the run is read");
+  f.c.openLastSequenceRun();
+  assert.match(f.replies[0].url, /sequence-runs\/a2\?/);
+  f.replies[0].answer(run("a2"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.state.sequenceRunResult.id, "a2");
+  f.c.openLastSequenceRun();
+  assert.equal(f.replies.length, 1, "a run on screen stays");
+
+  const never = fixture();
+  never.state.sequencePastRuns = [past("b2", "b")];
+  never.c.openFirstSequence();
+  never.c.renderSequencePanel();
+  never.c.openLastSequenceRun();
+  assert.equal(never.replies.length, 0);
+  assert.match(never.html("sequenceRunResultsBody"), /No results yet\./);
+});
+
+test("Past runs are those of the open sequence; a run without its sequence keeps its name", () => {
+  const f = fixture(), ids = () => [...f.html("sequencePastRunsBody").matchAll(/data-run-id="([^"]+)"/g)].map(([, id]) => id).join();
+  f.state.sequencePastRuns = [past("gone1", "gone"), past("b2", "b"), past("a2", "a"), past("a1", "a")];
+  f.c.openFirstSequence();
+  f.c.renderSequenceRuns();
+  assert.equal(ids(), "a2,a1,gone1");
+  assert.match(f.html("sequencePastRunsBody"), />at a2<\/button><\/td>/);
+  assert.doesNotMatch(f.html("sequencePastRunsBody"), /Named a/);
+  assert.match(f.html("sequencePastRunsBody"), />at gone1<\/button><p class="sequence-step-values">Named gone<\/p>/);
+  f.state.selectedSequenceId = null;
+  f.c.renderSequenceRuns();
+  assert.equal(ids(), "gone1,b2,a2,a1", "with none open there is nothing to choose by");
 });

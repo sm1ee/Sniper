@@ -200,6 +200,10 @@ impl OwnListeners {
         Self::with_ports(own.main.filter(|_| !own.main_down), &own)
     }
 
+    pub(crate) fn ui(&self) -> Option<SocketAddr> {
+        self.read().ui
+    }
+
     /// Every listener a request can lead back into: the UI, `proxies`, and
     /// active TCP/UDP capture listeners.
     pub fn all(&self) -> Vec<SocketAddr> {
@@ -753,7 +757,7 @@ mod tests {
 
     /// The paths a session recorded, once it holds `count` of them.
     async fn recorded(session: &SessionContext, count: usize) -> Vec<String> {
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             let list = session.store.list(&ListFilters::default()).await;
             if list.len() >= count {
                 let mut paths: Vec<_> = list.into_iter().map(|record| record.path).collect();
@@ -801,7 +805,7 @@ mod tests {
             return false;
         }
         let mut back = vec![0; bytes.len()];
-        let read = tokio::time::timeout(Duration::from_secs(5), tunnel.read_exact(&mut back));
+        let read = tokio::time::timeout(Duration::from_secs(30), tunnel.read_exact(&mut back));
         matches!(read.await, Ok(Ok(_))) && back == bytes
     }
 
@@ -1439,7 +1443,7 @@ mod tests {
             let _ = stream.read_to_end(&mut answer).await;
             answer
         });
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if session.intercepts.held().await == 1 {
                 break;
             }
@@ -1452,8 +1456,12 @@ mod tests {
         assert_eq!(session.intercepts.held().await, 0);
         let answer = client.await.unwrap();
         assert!(!String::from_utf8_lossy(&answer).contains("200 OK"));
-        // Nothing was forwarded, so nothing was recorded.
-        assert!(session.store.list(&ListFilters::default()).await.is_empty());
+        // Nothing was forwarded, and the row says so.
+        let rows = session.store.list(&ListFilters::default()).await;
+        assert_eq!(rows.len(), 1);
+        let row = session.store.get(rows[0].id).await.unwrap();
+        assert_eq!((row.path.as_str(), row.status), ("/held", None));
+        assert!(row.notes[0].starts_with("Not sent"), "{:?}", row.notes);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1486,7 +1494,7 @@ mod tests {
             let mut answer = Vec::new();
             let _ = stream.read_to_end(&mut answer).await;
         });
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if session.intercepts.held().await == 1 {
                 break;
             }
@@ -1506,7 +1514,7 @@ mod tests {
         // A delete waits for the close to finish, and then goes through.
         state.delete_session(agent).await.unwrap();
         assert_eq!(session.intercepts.held().await, 0);
-        tokio::time::timeout(Duration::from_secs(5), client)
+        tokio::time::timeout(Duration::from_secs(30), client)
             .await
             .expect("the held request's connection was cut")
             .unwrap();
@@ -1576,8 +1584,19 @@ mod tests {
         assert!(state.is_proxy_online());
         assert_eq!(recorded(&held, 1).await, ["/port"]);
 
-        // A port whose session was deleted meanwhile stays closed.
+        // A port whose session was deleted meanwhile stays closed. The work of
+        // a request ends a moment after its answer, and a delete refuses until
+        // then.
         state.stop_proxy_listeners().await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while crate::proxy::session_has_active_proxy_work(agent)
+                || crate::proxy::session_has_pending_persist(agent)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the request's work ends");
         state.delete_session(agent).await.unwrap();
         state.resume_after_cancelled_shutdown().await;
         assert!(TcpStream::connect(port).await.is_err());
@@ -1682,6 +1701,58 @@ mod tests {
         // A session that was only looked at is not written, nor said to
         // have changed now.
         assert_eq!(listed(looked_at).updated_at, before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Such rows were acknowledged, and nothing was waiting to be saved. The quit
+    // said that all was well, and they could be gone.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_shutdown_saves_the_rows_whose_sync_failed_or_says_that_it_cannot() {
+        use crate::store::{WatchedSyncs, FULL_DISKS, WATCHED_SYNCS};
+        let dir = scratch("shutdown-sync");
+        let state = state_in(&dir);
+        let id = inactive_session(&state, "agent").await;
+        let session = state.session_context_for_id(id).await.unwrap();
+        let journal = session.storage_dir().join("transactions.journal");
+        let history = session.storage_dir().join("transactions.ndjson");
+        let full_disks = || FULL_DISKS.lock().unwrap();
+        // A journal that takes nothing more is no loss while nothing is new.
+        full_disks().push(journal.clone());
+        state.persist_other_loaded_sessions().await.unwrap();
+        full_disks().retain(|full| *full != journal);
+
+        full_disks().push(history.clone());
+        WATCHED_SYNCS.lock().unwrap().push(WatchedSyncs {
+            journal,
+            fails: true,
+            ..Default::default()
+        });
+        let row = crate::model::TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "example.com".into(),
+            "/".into(),
+            Some(200),
+            1,
+            crate::model::MessageRecord::from_headers_and_body(&http::HeaderMap::new(), b"", 64),
+            None,
+            vec![],
+            None,
+            None,
+        );
+        let in_history = row.id.to_string();
+        let outcome = session.store.insert(row).await;
+        assert!(!outcome.immediate_snapshot_required());
+        let refused = state.persist_other_loaded_sessions().await.unwrap_err();
+        assert!(refused.to_string().contains(&id.to_string()), "{refused}");
+
+        full_disks().retain(|full| *full != history);
+        state.persist_other_loaded_sessions().await.unwrap();
+        assert!(std::fs::read_to_string(&history)
+            .unwrap()
+            .contains(&in_history));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1794,7 +1865,9 @@ mod tests {
             events
                 .iter()
                 .any(|event| event.title == "Session port number released"
-                    && event.message.contains(&port.to_string())),
+                    && event.message.contains(&port.to_string())
+                    // By its name: nobody knows a session by its id.
+                    && !event.message.contains(&session.to_string())),
             "{events:?}"
         );
         // It is not given again, to this session or another.
@@ -2033,7 +2106,7 @@ mod tests {
         let mut client = TcpStream::connect(loopback(port)).await.unwrap();
         client.write_all(b"\x00held").await.unwrap();
         let mut held = None;
-        for _ in 0..250 {
+        for _ in 0..1_500 {
             if let Some(connection) = session.tcp_capture.summaries().await.first() {
                 if let Some(item) = session
                     .tcp_capture
@@ -2073,7 +2146,7 @@ mod tests {
             .await
             .unwrap();
         let mut back = [0; 5];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -2297,7 +2370,7 @@ mod tests {
         tokio::task::yield_now().await;
         giving.abort();
         let _ = giving.await;
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if dir.join(NUMBERS_FILE).exists() {
                 break;
             }

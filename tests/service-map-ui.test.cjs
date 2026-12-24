@@ -37,10 +37,11 @@ function node() {
     get replacements() { return replacements; },
   };
 }
-function fixture(options = {}) {
+function fixture(options = {}, more = {}) {
   let session = 'session-one';
   const requests = [];
   const els = Object.fromEntries(['panel', 'apiDocs', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'flow', 'flowMermaid', 'linkKinds', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(name => [name, node()]));
+  Object.assign(els, more);
   els.viewport.clientWidth = 620; els.viewport.clientHeight = 500;
   const document = { activeElement: null, body: {}, documentElement: node(), querySelector: () => null };
   document.documentElement.style.setProperty("--ui-root-size", "12px");
@@ -55,16 +56,17 @@ function fixture(options = {}) {
 test('every map toolbar control uses the standard compact toolbar sizing, and Reload a fixed label', () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
   const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
-  assert.match(html, /<button class="secondary-action service-map-reload" id="serviceMapRefresh"[^>]*>Reload<\/button>/);
+  assert.match(html, /<button class="secondary-action service-map-reload hidden" id="serviceMapRefresh"[^>]*>Reload<\/button>/);
   assert.match(html, /<button class="scope-pill" id="serviceMapScopeOnly" type="button" aria-pressed="false"[^>]*>In scope<\/button>/);
   assert.ok(html.indexOf('id="serviceMapSearch"') < html.indexOf('id="serviceMapScopeOnly"') && html.indexOf('id="serviceMapScopeOnly"') < html.indexOf('id="serviceMapFilterButton"'), 'search, scope and filter sit together, as in HTTP history');
   const [, selectors, compact] = css.match(/\.service-map-toolbar :is\(([^)]+)\) \{([^}]+)\}/) || [];
   const standard = css.match(/\.toolbar-actions \.secondary-action \{([^}]+)\}/)?.[1];
   assert.ok(compact); assert.ok(standard);
   for (const control of ['.secondary-action', '.scope-pill', '.service-map-mode', '.service-map-search', '.service-map-product-filters > summary']) assert.ok(selectors.split(', ').includes(control), control);
-  for (const declaration of ['min-height: var(--control-h);', 'padding: 4px 14px;', 'font-size: var(--font-xs);', 'border-radius: 6px;']) {
+  for (const declaration of ['min-height: var(--control-h);', 'padding: 4px 14px;', 'font-size: var(--font-xs);']) {
     assert.ok(compact.includes(declaration)); assert.ok(standard.includes(declaration));
   }
+  assert.match(compact, /border-radius: var\(--radius-md\);/, 'as round as the toolbar of HTTP');
   const reload = css.match(/\.service-map-reload \{([^}]+)\}/)?.[1];
   assert.match(reload, /flex: 0 0 auto;/); assert.match(reload, /white-space: nowrap;/);
   assert.match(css, /\.service-map-reload\.service-map-background-refresh:disabled \{[^}]*opacity: 1;/);
@@ -122,7 +124,7 @@ test('late map JSON parse cannot resurrect old session data', async () => {
 test('removal/gap invalidation clears counts and evidence immediately, rejects old map response', async () => {
   const f = fixture(); await f.load(); const old = f.controller.refresh();
   const current = f.controller.invalidate();
-  assert.equal(f.state.snapshot, null); assert.doesNotMatch(f.els.status.textContent, /4 rows considered/);
+  assert.equal(f.state.snapshot, null); assert.doesNotMatch(f.els.status.textContent, /4 requests considered/);
   f.requests[1].resolve(response(snapshot())); await old;
   assert.equal(f.state.snapshot, null);
   f.requests[2].resolve(response(snapshot([]))); await current;
@@ -267,7 +269,7 @@ test('refresh progress change preserves initial loading, stale summary and failu
   assert.equal(f.els.status.textContent, 'Loading retained HTTP metadata…');
   f.requests.at(-1).resolve(response(snapshot())); await initial;
   f.controller.markDirty(); const stale = f.els.status.textContent;
-  assert.match(stale, /History changed: counts are from the previous snapshot/);
+  assert.match(stale, /HTTP changed: counts are from the previous snapshot/);
   const pending = f.controller.refresh(); assert.equal(f.els.status.textContent, stale);
   f.requests.at(-1).reject(new Error('Synthetic refresh failure')); await pending;
   assert.match(f.els.status.textContent, /Reload failed.*previous snapshot/);
@@ -278,7 +280,7 @@ test('refresh progress change preserves initial loading, stale summary and failu
 test('network errors keep prior map explicitly labelled; no payload text leaks', async () => {
   const f = fixture(); await f.load(); const pending = f.controller.refresh();
   f.requests.at(-1).reject(new Error('secret header body')); await pending;
-  assert.match(f.els.status.textContent, /previous snapshot/); assert.match(f.els.status.textContent, /4 rows considered/);
+  assert.match(f.els.status.textContent, /previous snapshot/); assert.match(f.els.status.textContent, /4 requests considered/);
   assert.doesNotMatch(f.els.status.textContent, /secret/); assert.equal(f.els.refresh.disabled, false);
 });
 test('incomplete bounds and latest window are visible, graph capped independently of snapshot', async () => {
@@ -294,7 +296,7 @@ test('reference-only nodes carry no captured counts, no invented relationships; 
   await f.load(snapshot([target]));
   assert.match(f.els.canvas.innerHTML, /Referenced only in this snapshot/);
   assert.match(f.els.canvas.innerHTML, /app.example.com.*→.*api.example.com.*Origin header/s);
-  f.controller.selectOrigin(originA); assert.match(f.els.detail.innerHTML, /No captured rows are shown/);
+  f.controller.selectOrigin(originA); assert.match(f.els.detail.innerHTML, /No captured requests are shown/);
   assert.equal(f.requests.length, 1);
 });
 test('markup escapes captured strings and omits query/fragment/userinfo; no external links emitted', async () => {
@@ -325,9 +327,9 @@ test('graph layout has an explicit edge cap and only supported metadata relation
 
 test('stable focus keys use exact origin/method/path rather than a mutable row index', async () => {
   const f = fixture(); await f.load(snapshot([origin(originA, [endpoint('/a'), endpoint('/z', 'get')])]));
-  const before = f.els.catalog.innerHTML.match(/data-service-focus="([^"]+)"[^>]*><span class="service-map-method get"[^>]*>get/)[1];
+  const before = f.els.catalog.innerHTML.match(/data-service-focus="([^"]+)"[^>]*><span class="service-map-method method-pill [^"]*"[^>]*>get/)[1];
   await f.load(snapshot([origin(originA, [endpoint('/new'), endpoint('/a'), endpoint('/z', 'get')])]));
-  const after = f.els.catalog.innerHTML.match(/data-service-focus="([^"]+)"[^>]*><span class="service-map-method get"[^>]*>get/)[1];
+  const after = f.els.catalog.innerHTML.match(/data-service-focus="([^"]+)"[^>]*><span class="service-map-method method-pill [^"]*"[^>]*>get/)[1];
   assert.equal(before, after); assert.match(after, /\/z/);
 });
 test('filtered/bounded referenced cards do not assert the origin was never captured', async () => {
@@ -568,8 +570,7 @@ test('long captured and reference-only origins retain full identities behind bou
     const f = fixture(), owner = origin(captured ? fullOrigin : originA);
     if (!captured) owner.header_links = [{ source_origin: fullOrigin, relationship: 'origin_header', source: 'request_header_declaration', evidence: [] }];
     await f.load(snapshot([owner])); f.controller.selectOrigin(fullOrigin);
-    assert.ok(f.els.detail.innerHTML.includes(`<h3 title="${host}">${host}</h3>`));
-    assert.ok(f.els.detail.innerHTML.includes(`<p title="${fullOrigin}">${fullOrigin}</p>`));
+    assert.ok(f.els.detail.innerHTML.includes(`<h3 title="${fullOrigin}">${fullOrigin}</h3>`));
   }
 });
 
@@ -598,7 +599,7 @@ test('map preview styles bound headers and long method/path rows without removin
   const pathPreview = styles.match(/\.service-map-api-copy > span\s*\{([^}]+)\}/)[1];
   assert.match(pathPreview, /-webkit-line-clamp:\s*2/);
   assert.match(pathPreview, /max-height:\s*2\.8em/);
-  assert.match(styles, /\.service-map-detail-header p, \.service-map-api-copy > small\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap/);
+  assert.match(styles, /\.service-map-detail-header p\s*\{[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap/);
 });
 
 function redirect(target, target_path = '/', id = 'evidence-one') { return { target_origin: target, target_path, relationship: 'redirect_instruction', evidence: [id] }; }
@@ -905,7 +906,7 @@ test('a current empty snapshot clears anchor mode and its count notices', async 
   assert.equal(f.state.anchorOrigin, null);
   assert.equal(f.state.neighborhood, null);
   assert.equal(f.els.directRelations.disabled, true);
-  assert.match(f.els.canvas.innerHTML, /No retained HTTP origins/);
+  assert.match(f.els.canvas.innerHTML, /No requests yet/);
   assert.match(boundsText(f), /pinned origin is absent/);
   assert.doesNotMatch(boundsText(f), /known direct neighbors/);
 });
@@ -952,7 +953,7 @@ test('direct primary summary stays compact while native disclosure retains all c
   assert.equal(f.els.boundsDetails.classList.contains('hidden'), false);
   assert.match(f.els.graphDiagnostics.textContent, /2 loaded origins · 0 query-hidden · 0 product\/version-hidden · 2 matching/);
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  assert.match(html, /<details[^>]*id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Details<\/summary><p class="service-map-status" id="serviceMapStatus"><\/p><p id="serviceMapGraphBounds"><\/p><p id="serviceMapGraphDiagnostics"><\/p><\/details>/, 'counts and coverage sit under Details');
+  assert.match(html, /<details[^>]*id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits<\/summary><p class="service-map-status" id="serviceMapStatus"><\/p><p id="serviceMapGraphBounds"><\/p><p id="serviceMapGraphDiagnostics"><\/p><\/details>/, 'counts and coverage sit under Limits');
 });
 
 test('primary direct summary keeps meaningful omissions visible without opening details', async () => {
@@ -1157,7 +1158,7 @@ test('partial output exposes truncation, omissions, long origins and full indepe
   assert.match(f.els.detail.innerHTML, /100 referenced origins · 700 literal URL occurrences/);
   assert.match(f.els.detail.innerHTML, /Partial retained-preview scan/);
   assert.match(f.els.detail.innerHTML, /30 reference occurrences omitted/);
-  assert.match(f.els.detail.innerHTML, /Scan: 262,144 bytes · Serialized row read: 2,097,152 bytes · Origins: 100 · URL candidates: 4,096 · Candidate: 4,096 bytes · Offsets per origin: 5/);
+  assert.match(f.els.detail.innerHTML, /Scan: 262,144 bytes · Serialized request read: 2,097,152 bytes · Origins: 100 · URL candidates: 4,096 · Candidate: 4,096 bytes · Offsets per origin: 5/);
   assert.ok(f.els.detail.innerHTML.includes(longOrigin));
   assert.equal((f.els.detail.innerHTML.match(/class="service-map-body-reference-origin"/g) || []).length, 100);
   assert.equal(f.state.snapshot.origins.length, 2);
@@ -1960,7 +1961,7 @@ test('Apache plus PHP remains two source observations and no inferred stack rela
   const apache = technologyRow(technologyProducts[1], '2.4.62'), php = technologyRow(technologyProducts[6], '8.3.12', { product_span: { start: 14, end: 17 }, version_span: { start: 18, end: 24 } });
   const f = await technologyFixture(technologySnapshot([technologyAggregate(apache), technologyAggregate(php)]));
   assert.match(f.els.detail.innerHTML, /<strong>Apache 2\.4\.62<\/strong>/); assert.match(f.els.detail.innerHTML, /<strong>PHP 8\.3\.12<\/strong>/);
-  assert.match(f.els.detail.innerHTML, /Web server · server header · 1 row/); assert.match(f.els.detail.innerHTML, /Language runtime · /);
+  assert.match(f.els.detail.innerHTML, /Web server · server header · 1 request/); assert.match(f.els.detail.innerHTML, /Language runtime · /);
   assert.equal(f.requests.length, 1); assert.equal(await resolveTechnologySource(f, technologyEvidence([apache, php])), true);
   assert.deepEqual(JSON.parse(JSON.stringify(f.state.evidence.technology_observations)), [apache, php], 'both exact observations remain separate for the packet span adapter');
   assert.doesNotMatch(f.els.detail.innerHTML, /service-map-verified/);
@@ -1974,7 +1975,7 @@ test('conflicting versions stay separate, each with exact View source navigation
   const f = await technologyFixture(technologySnapshot([first, second]));
   assert.equal(f.state.snapshot.origins[0].technology_observations.length, 2);
   assert.match(f.els.detail.innerHTML, /<strong>nginx 1\.24\.0<\/strong>/); assert.match(f.els.detail.innerHTML, /<strong>nginx 1\.26\.2<\/strong>/);
-  assert.match(f.els.detail.innerHTML, /Web server · server header · 1 row/);
+  assert.match(f.els.detail.innerHTML, /Web server · server header · 1 request/);
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceRelationOrigin: originA, serviceRelationEvidence: technologyToken('2') } }) } });
   assert.equal(f.requests.length, 2); assert.equal(new URL(f.requests.at(-1).url, originA).searchParams.get('evidence_id'), technologyToken('2'));
   f.requests.at(-1).resolve(response(technologyEvidence([technologyRow()], technologyToken('2')))); await new Promise(resolve => setImmediate(resolve));
@@ -2287,6 +2288,18 @@ test('Fit is safe for empty, one-origin, and dense maps and never changes displa
   assert.equal(f.els.canvas.innerHTML, html); assert.match(f.els.graphBounds.textContent, /24 \/ 30.*40 \/ /);
 });
 
+test('a map without an origin shows no zoom controls and no legend', async () => {
+  const f = fixture(); f.els.linkKinds.parentElement = node();
+  const hidden = () => [f.els.zoomControls, f.els.linkKinds.parentElement].map(element => element.classList.contains('hidden'));
+  await f.load(snapshot([])); assert.deepEqual(hidden(), [true, true]);
+  await f.load(); assert.deepEqual(hidden(), [false, false]);
+});
+test('Reload in the menu of the toolbar reads the map again and closes the menu', async () => {
+  const more = Object.assign(node(), { open: true }), moreReload = node();
+  const f = fixture({}, { more, moreReload }); await f.load();
+  const before = f.requests.length; moreReload.dispatch('click');
+  assert.equal(f.requests.length, before + 1); assert.equal(more.open, false);
+});
 test('zero-size, hidden, and API views cannot change zoom; resize and polling never refit', async () => {
   const f = fixture(); await f.load(); f.controller.setZoom(0.7);
   const observer = resizeObservers.at(-1); assert.equal(observer.element, f.els.viewport);
@@ -3172,7 +3185,7 @@ for (const boundary of ['visibility', 'apis', 'force-only navigation', 'unchange
   assert.equal(f.els.refresh.disabled, false);
   if (boundary === 'history invalidation' || boundary === 'disconnect/reconnect') {
     assert.equal(f.state.snapshot, null);
-    assert.doesNotMatch(f.els.status.textContent, /Showing the previous snapshot|rows considered/);
+    assert.doesNotMatch(f.els.status.textContent, /Showing the previous snapshot|requests considered/);
     assert.match(f.els.status.textContent, /Automatic refresh paused\. Use Reload to retry\./);
   }
 });
@@ -3239,11 +3252,11 @@ const items = () => origin(originB, [endpoint('/v1/items/12'), endpoint('/v1/ite
 test('API docs read the selected origin and lay out its OpenAPI document, escaped', async () => {
   const { f, copies, replays } = apiDocsFixture();
   await f.load(snapshot([origin(originA), items()])); f.controller.selectOrigin(originB);
-  assert.match(f.els.detail.innerHTML, /data-service-api-docs="https:\/\/api\.example\.com"[^>]*>API docs</);
+  assert.match(f.els.detail.innerHTML, /data-service-api-docs="https:\/\/api\.example\.com"[^>]*>OpenAPI</);
   assert.equal(f.els.apiDocs.classList.contains('hidden'), true, 'closed until asked for');
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceApiDocs: originB } }) } });
   assert.equal(f.els.apiDocs.classList.contains('hidden'), false);
-  assert.match(f.els.apiDocs.innerHTML, /Reading retained rows/);
+  assert.match(f.els.apiDocs.innerHTML, /Reading retained requests/);
   const read = f.requests.at(-1);
   assert.equal(read.url, '/api/target/service-map/openapi?session_id=session-one&origin=https%3A%2F%2Fapi.example.com');
   assert.equal(read.options.redirect, 'error');
@@ -3251,14 +3264,14 @@ test('API docs read the selected origin and lay out its OpenAPI document, escape
   const html = f.els.apiDocs.innerHTML;
   assert.match(html, /<h2 id="serviceMapApiDocsTitle"[^>]*>https:\/\/api\.example\.com<\/h2>/);
   // The origin is the title; what the dialog is goes to its accessible name.
-  assert.match(html, /role="dialog" aria-modal="true" aria-label="API docs for https:\/\/api\.example\.com"/);
+  assert.match(html, /role="dialog" aria-modal="true" aria-label="OpenAPI for https:\/\/api\.example\.com"/);
   assert.doesNotMatch(html, /placeholder-kicker/);
   assert.match(html, /Observed by Sniper in 3 captured requests/);
   assert.match(html, /<code>bearer_jwt<\/code><\/td><td>HTTP bearer \(JWT\)/);
   assert.match(html, /Operations · 2/);
-  assert.match(html, /class="service-map-method post">POST<\/span><code title="\/v1\/items">\/v1\/items<\/code>[^]*?1 row</);
+  assert.match(html, /class="service-map-method method-pill [^"]*">POST<\/span><code title="\/v1\/items">\/v1\/items<\/code>[^]*?1 request</);
   assert.match(html, /<code>name<\/code><\/td><td>string/);
-  assert.match(html, /class="service-map-method get">GET<\/span><code title="\/v1\/items\/\{number\}">/);
+  assert.match(html, /class="service-map-method method-pill [^"]*">GET<\/span><code title="\/v1\/items\/\{number\}">/);
   assert.match(html, /<code>number<\/code> <span class="service-map-muted">required<\/span><\/td><td>path<\/td><td>integer/);
   assert.match(html, /<code>&lt;q&gt;<\/code><\/td><td>query/, 'escaped');
   assert.doesNotMatch(html, /<q>/);
@@ -3277,7 +3290,7 @@ test('API docs close on Escape and name an inactive session, and only API origin
   await f.load(snapshot([items()])); f.controller.selectOrigin(originB);
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceApiDocs: originB } }) } });
   f.requests.at(-1).resolve(response({}, 409)); await new Promise(resolve => setImmediate(resolve));
-  assert.match(f.els.apiDocs.innerHTML, /API docs are read only in the session the proxy records into\./);
+  assert.match(f.els.apiDocs.innerHTML, /OpenAPI is read only in the session the proxy records into\./);
   assert.match(f.els.apiDocs.innerHTML, /data-api-docs-copy disabled/);
   f.els.apiDocs.dispatch('keydown', { key: 'Escape' });
   assert.equal(f.els.apiDocs.classList.contains('hidden'), true);
@@ -3286,4 +3299,84 @@ test('API docs close on Escape and name an inactive session, and only API origin
   await f.load(snapshot([page])); f.controller.selectOrigin('https://www.example.com');
   assert.match(f.els.detail.innerHTML, /Hide from map/);
   assert.doesNotMatch(f.els.detail.innerHTML, /data-service-api-docs/);
+});
+
+const flush = () => new Promise((done) => setImmediate(done));
+test('APIs lists what a script names and nobody called, and a row opens in Replay', async () => {
+  const sent = [];
+  const f = fixture({ sendToReplay: (...args) => sent.push(args) }, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  assert.equal(f.els.callControls.classList.contains('hidden'), true, 'the map has no such choice');
+  f.controller.setVisible(true, 'apis');
+  assert.equal(f.els.callControls.classList.contains('hidden'), false);
+  assert.equal(f.els.called.attributes['aria-pressed'], 'true');
+  const calledRows = f.els.catalog.innerHTML;
+  assert.equal(f.requests.length, 1, 'nothing is read before it is asked for');
+
+  f.els.notCalled.dispatch('click');
+  assert.equal(f.els.notCalled.attributes['aria-pressed'], 'true');
+  assert.equal(f.requests.at(-1).url, '/api/target/service-map/not-called?session_id=session-one');
+  const row = (path, more = {}) => ({ origin: originA, path, named_in: 'source', named_in_sequence: 3, named_in_url: `${originA}/js/app.js?v=2`, like: 'newest', ...more });
+  const answer = (rows, session = 'session-one') => response({ schema_version: 1, session_id: session, endpoints: rows });
+  f.requests.at(-1).resolve(answer([row('/admin/{id}?x=<img src=x>'), row('/refund', { method: 'POST' })]));
+  await flush();
+  const html = f.els.catalog.innerHTML;
+  assert.match(html, /\/admin\/<span class="service-map-path-id">\{id\}<\/span>\?x=&lt;img src=x&gt;/);
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, />POST</);
+  assert.match(html, /<small[^>]*>app\.js<\/small>/, 'where it is named');
+
+  const click = (index) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceNotCalled: String(index) } }) } });
+  click(0); click(1);
+  assert.equal(JSON.stringify(sent.map(([id, , change]) => [id, change])), JSON.stringify([
+    ['newest', { method: 'GET', path: '/admin/{id}?x=<img src=x>' }],
+    ['newest', { method: 'POST', path: '/refund' }],
+  ]));
+
+  // It is read again when the person comes back, since they may have called one.
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  f.requests.findLast((it) => it.url.includes('not-called')).resolve(answer([row('/refund', { method: 'POST' })]));
+  await flush();
+  assert.doesNotMatch(f.els.catalog.innerHTML, /admin/);
+
+  f.els.called.dispatch('click');
+  assert.equal(f.els.catalog.innerHTML, calledRows);
+});
+
+test('an answer for the session before is not shown', async () => {
+  const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.els.notCalled.dispatch('click');
+  const old = f.requests.at(-1);
+  f.setSession('session-two'); f.controller.reset();
+  old.resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [{ origin: originA, path: '/old', named_in_url: originA, like: 'x' }] }));
+  await flush();
+  assert.doesNotMatch(f.els.catalog.innerHTML, /\/old/);
+});
+
+test('what the server returns and no request sends is one line, and what is chosen of it goes to Replay', async () => {
+  const sent = [];
+  const f = fixture({ sendToReplay: (...args) => sent.push(args) });
+  await f.load(snapshot([origin(originA, [endpoint('/me', 'PATCH')])]));
+  f.controller.selectOrigin(originA, 0);
+  const answer = { schema_version: 1, session_id: 'session-one', available: true, origin: originA, method: 'PATCH', path: '/me', rows: 1, more_rows: false, omitted_parameters: 0,
+    parameters: [{ name: 'name', location: 'json', rows: 1, examples: ['A'] }], newest: 'newest',
+    returned: [{ name: 'is_admin', rows: 2, value: false, beside_wrapper: true }, { name: '<b>role', rows: 1, value: 'member' }] };
+  f.parameterRequests.at(-1).resolve(response(answer));
+  await flush();
+  const click = (dataset) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset }) } });
+  click({ serviceDetailTab: 'apis' });
+  const line = () => f.els.detail.innerHTML.match(/Returned, never sent:[^]*?<\/p>/)?.[0] || '';
+  assert.match(line(), /is_admin[^]*&lt;b&gt;role/);
+  assert.doesNotMatch(line(), /Open in Replay/, 'nothing is chosen');
+  click({ serviceReturned: 'is_admin' });
+  assert.match(line(), /data-service-returned="is_admin"[^>]*aria-pressed="true"/);
+  assert.match(line(), /Open in Replay/);
+  click({ serviceReturned: '<b>role' });
+  click({ serviceReturnedReplay: '' });
+  assert.equal(JSON.stringify([sent[0][0], sent[0][2]]), JSON.stringify(['newest', { fields: [['is_admin', false, true], ['<b>role', 'member', false]] }]));
+  click({ serviceReturned: '<b>role' });
+  click({ serviceReturned: 'is_admin' });
+  assert.doesNotMatch(line(), /Open in Replay/);
 });

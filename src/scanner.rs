@@ -15,12 +15,22 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
-use crate::model::{BodyEncoding, MessageRecord, TransactionRecord};
+use crate::{
+    model::{BodyEncoding, MessageRecord, TransactionRecord},
+    recheck::{Checked, FindingCheck, Outcome},
+};
+
+pub(crate) mod jwt_secrets;
+pub(crate) mod returned_input;
+pub(crate) mod sent_links;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
 pub const AGENT_RULE_PREFIX: &str = "agent:";
 pub const AGENT_CATEGORY: &str = "agent";
+/// Who wrote a finding of the person, in its rule and as its category. An older
+/// version takes the rule for an agent's, and so keeps it over a rescan.
+pub const YOU: &str = "you";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
@@ -40,6 +50,7 @@ pub const BUILTIN_RULES: &[(&str, &str)] = &[
     ("info", "Information disclosure"),
     ("auth", "Authentication issues"),
     ("known_cve", "Known vulnerabilities"),
+    ("input", "Unescaped input"),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -276,6 +287,13 @@ pub struct ScannerFinding {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<FindingLocation>,
+    /// How it is looked at again. The agent gives it, and a rule has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<FindingCheck>,
+    /// The person has put it away. It stays in the store, so that the next scan
+    /// does not list its issue again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -344,6 +362,8 @@ pub struct ScannerStore {
     cleared_through: AtomicU64,
     revision: AtomicU64,
     rescanning: AtomicBool,
+    /// Whose JWTs were tried with the known secrets.
+    pub(crate) jwt_secrets: jwt_secrets::Tried,
 }
 
 /// A number no list of findings had before, not even in an earlier run: a
@@ -376,6 +396,7 @@ impl ScannerStore {
             cleared_through: AtomicU64::new(0),
             revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
+            jwt_secrets: Default::default(),
         }
     }
 
@@ -434,6 +455,19 @@ impl ScannerStore {
         true
     }
 
+    /// Whether the same issue is listed, with a request that is still kept.
+    /// Blocks.
+    pub(crate) fn is_listed(
+        &self,
+        finding: &ScannerFinding,
+        store: &crate::store::TransactionStore,
+    ) -> bool {
+        let seen = self.seen.blocking_read();
+        let request = seen.get(&finding_dedup_key(finding)).copied();
+        drop(seen);
+        request.is_some_and(|request| store.holds(request))
+    }
+
     /// The request that the listed finding of the same issue points at.
     pub async fn listed_request(&self, finding: &ScannerFinding) -> Option<Uuid> {
         let seen = self.seen.read().await;
@@ -459,7 +493,8 @@ impl ScannerStore {
         let index = entries.iter().position(|listed| {
             listed.record_id == gone && finding_dedup_key(listed) == dedup_key
         })?;
-        finding.id = entries.remove(index)?.id;
+        let listed = entries.remove(index)?;
+        (finding.id, finding.hidden) = (listed.id, listed.hidden);
         let id = finding.id;
         seen.insert(dedup_key, finding.record_id);
         entries.push_front(finding);
@@ -468,12 +503,37 @@ impl ScannerStore {
     }
 
     pub async fn list(&self, limit: Option<usize>) -> Vec<FindingSummary> {
+        self.summaries(limit, false).await
+    }
+
+    /// What the person has put away.
+    pub async fn list_hidden(&self, limit: Option<usize>) -> Vec<FindingSummary> {
+        self.summaries(limit, true).await
+    }
+
+    async fn summaries(&self, limit: Option<usize>, hidden: bool) -> Vec<FindingSummary> {
         let entries = self.entries.read().await;
         entries
             .iter()
+            .filter(|finding| finding.hidden == hidden)
             .take(limit.unwrap_or(self.max_entries).min(self.max_entries))
             .map(ScannerFinding::summary)
             .collect()
+    }
+
+    /// Hides findings or shows them again, and returns those that changed.
+    pub async fn set_hidden(&self, ids: &[Uuid], hidden: bool) -> Vec<Uuid> {
+        let mut entries = self.entries.write().await;
+        let changed: Vec<Uuid> = entries
+            .iter_mut()
+            .filter(|finding| finding.hidden != hidden && ids.contains(&finding.id))
+            .map(|finding| {
+                finding.hidden = hidden;
+                finding.id
+            })
+            .collect();
+        self.revision.store(next_revision(), Ordering::Relaxed);
+        changed
     }
 
     pub async fn get(&self, id: Uuid) -> Option<ScannerFinding> {
@@ -481,11 +541,37 @@ impl ScannerStore {
         entries.iter().find(|f| f.id == id).cloned()
     }
 
+    /// Keeps what a check of `finding` has shown. False when the finding is gone
+    /// or is about another request now.
+    pub async fn set_checked(&self, finding: &ScannerFinding, checked: Checked) -> bool {
+        let mut entries = self.entries.write().await;
+        let mut listed = entries.iter_mut();
+        let listed = listed.find(|it| it.id == finding.id && it.record_id == finding.record_id);
+        let Some(check) = listed.and_then(|it| it.check.as_mut()) else {
+            return false;
+        };
+        check.was_there |= checked.reproduced == checked.sent || checked.result == Outcome::Gone;
+        check.last = Some(checked);
+        self.revision.store(next_revision(), Ordering::Relaxed);
+        true
+    }
+
+    /// The requests that the findings with a check are sent and compared by.
+    pub async fn checked_requests(&self) -> HashSet<Uuid> {
+        let entries = self.entries.read().await;
+        let with_check = entries
+            .iter()
+            .filter_map(|it| Some((it, it.check.as_ref()?)));
+        with_check
+            .flat_map(|(it, check)| std::iter::once(it.record_id).chain(check.requests()))
+            .collect()
+    }
+
     /// Each record's most severe finding, which is what HTTP history tints it by.
     pub async fn worst_severity_by_record(&self) -> HashMap<Uuid, Severity> {
         let entries = self.entries.read().await;
         let mut worst: HashMap<Uuid, Severity> = HashMap::new();
-        for finding in entries.iter() {
+        for finding in entries.iter().filter(|finding| !finding.hidden) {
             worst
                 .entry(finding.record_id)
                 .and_modify(|severity| {
@@ -523,13 +609,39 @@ impl ScannerStore {
     }
 
     pub async fn count(&self) -> usize {
-        self.entries.read().await.len()
+        self.count_and_revision().await.0
+    }
+
+    pub async fn hidden_count(&self) -> usize {
+        let entries = self.entries.read().await;
+        entries.iter().filter(|finding| finding.hidden).count()
     }
 
     /// The count, and a number that changes whenever the list does.
     pub async fn count_and_revision(&self) -> (usize, u64) {
         let entries = self.entries.read().await;
-        (entries.len(), self.revision.load(Ordering::Relaxed))
+        let count = entries.iter().filter(|finding| !finding.hidden).count();
+        (count, self.revision.load(Ordering::Relaxed))
+    }
+
+    pub async fn severe_count(&self) -> usize {
+        let entries = self.entries.read().await;
+        entries
+            .iter()
+            .filter(|finding| {
+                !finding.hidden && matches!(finding.severity, Severity::Critical | Severity::High)
+            })
+            .count()
+    }
+
+    /// The request of each finding that a rescan makes again from that request.
+    pub async fn rescannable_requests(&self) -> Vec<Uuid> {
+        let entries = self.entries.read().await;
+        entries
+            .iter()
+            .filter(|finding| !finding.hidden && !finding.outlives_rescan())
+            .map(|finding| finding.record_id)
+            .collect()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<FindingSummary> {
@@ -573,6 +685,7 @@ impl ScannerStore {
             cleared_through: AtomicU64::new(0),
             revision: AtomicU64::new(next_revision()),
             rescanning: AtomicBool::new(false),
+            jwt_secrets: Default::default(),
         }
     }
 
@@ -637,7 +750,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // policy may trust more than one origin, and a site may leave more
         // than one comment.
         ("server", title) if title.ends_with("version disclosure") => finding.evidence.clone(),
-        ("cors", _) => finding.evidence.clone(),
+        ("cors", _) | ("auth", sent_links::TITLE) => finding.evidence.clone(),
         ("info", title) if title.starts_with("HTML comment") || is_comment_finding(title) => {
             finding.evidence.clone()
         }
@@ -646,15 +759,17 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("error", title) if not_found_stack_trace(title, &finding.detail) => String::new(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
-        ("auth", "Possible open redirect") => endpoint(),
+        ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
         // A public policy is an endpoint's own mistake. A missing one is the
         // host's, as a missing security header is: an API has hundreds of
         // endpoints and one cache policy.
         ("misconfig", title) if title.starts_with("Cache-Control: public") => endpoint(),
         ("info", title) if ENDPOINT_INFO_TITLES.contains(&title) => endpoint(),
-        // A page the map names as exposed carries no evidence; one named from
-        // a header or a cookie is on every answer of the host.
-        ("info", title) if title.ends_with(" exposed") && finding.evidence.is_empty() => endpoint(),
+        // A page the map names as exposed is at its path; what it names from a
+        // header or a cookie is on every answer of the host.
+        ("info", title) if title.ends_with(" exposed") && !title.ends_with("header exposed") => {
+            endpoint()
+        }
         _ => String::new(),
     }
 }
@@ -705,6 +820,9 @@ pub struct Rescan {
     scanned: HashSet<Uuid>,
     templates: Option<RescanTemplates>,
     known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
+    jwt_secrets: jwt_secrets::Tried,
+    history: Option<std::sync::Arc<crate::store::TransactionStore>>,
+    scope: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// The passive Nuclei templates a rescan runs, with the scope they apply to,
@@ -724,6 +842,9 @@ impl Rescan {
             scanned: HashSet::new(),
             templates: None,
             known: None,
+            jwt_secrets: Default::default(),
+            history: None,
+            scope: None,
         }
     }
 
@@ -748,8 +869,30 @@ impl Rescan {
         self
     }
 
+    /// Where the records are from, for what only their neighbours can tell.
+    pub fn with_history(
+        mut self,
+        history: Option<std::sync::Arc<crate::store::TransactionStore>>,
+    ) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// What is in Scope and what is excluded from it.
+    pub fn with_scope(mut self, scope: (Vec<String>, Vec<String>)) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
     pub fn scan(&mut self, record: &TransactionRecord) {
         self.scanned.insert(record.id);
+        let own = match &self.scope {
+            Some((include, exclude)) => record.is_the_browsers_own(include, exclude),
+            None => record.is_a_browser_request(),
+        };
+        if own {
+            return;
+        }
         // A rule that panics on one row must not end the rescan; that row just
         // gets no findings.
         let Ok(mut found) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -772,6 +915,35 @@ impl Rescan {
         }) {
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::vulndata::findings::for_record(index, record)
+            })) {
+                found.extend(more);
+            }
+        }
+        if self.config.is_rule_enabled("jwt") && jwt_secrets::may_have_a_token(record) {
+            if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.jwt_secrets.findings(record)
+            })) {
+                found.extend(more);
+            }
+        }
+        if let Some(history) = self.history.as_ref().filter(|_| {
+            self.config.is_rule_enabled(returned_input::CATEGORY)
+                && returned_input::may_come_back(record)
+        }) {
+            let listed = |finding: &ScannerFinding| self.seen.contains(&finding_dedup_key(finding));
+            if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                returned_input::findings(history, record, listed)
+            })) {
+                found.extend(more);
+            }
+        }
+        if let Some((include, exclude)) = self
+            .scope
+            .as_ref()
+            .filter(|_| self.config.is_rule_enabled("auth"))
+        {
+            if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sent_links::finding(record, include, exclude)
             })) {
                 found.extend(more);
             }
@@ -821,28 +993,19 @@ pub(crate) fn is_text_mime(essence: &str) -> bool {
 }
 
 /// A text answer that is kept as Base64 because it is not UTF-8, such as a
-/// page in EUC-KR, as text: its bytes read lossily, as the Service Map reads
-/// them. Every rule looks for ASCII, which those encodings keep. None for a
-/// body that is UTF-8 already, for one whose type is not text (an image, a
-/// download, an Office file, gRPC's framed JSON), and for one that is still
-/// compressed.
+/// page in EUC-KR, as text in its charset, or read lossily when it has a NUL.
+/// None for a body that is UTF-8 already, for one whose type is not text (an
+/// image, a download, an Office file, gRPC's framed JSON), and for one that is
+/// still compressed.
 fn non_utf8_text_response(response: &MessageRecord) -> Option<MessageRecord> {
     if response.body_encoding != BodyEncoding::Base64 {
         return None;
     }
-    let essence = response_mime_essence(response);
-    let compressed = !response.content_decoded
-        && response
-            .header_value("content-encoding")
-            .is_some_and(|coding| !coding.trim().eq_ignore_ascii_case("identity"));
-    if compressed || !is_text_mime(&essence) {
+    if response.is_still_compressed() || !is_text_mime(&response_mime_essence(response)) {
         return None;
     }
     let mut text = response.clone();
-    text.body_preview = crate::service_map_libraries::scan_text(
-        std::mem::take(&mut text.body_preview),
-        BodyEncoding::Base64,
-    )?;
+    text.body_preview = response.text_or_bytes().into_owned();
     text.body_encoding = BodyEncoding::Utf8;
     Some(text)
 }
@@ -885,7 +1048,7 @@ fn is_base64_char(b: u8) -> bool {
 /// it is the target's. One record in twenty of thirteen sessions of real use
 /// was such an answer, read as a server with an internal address, a key and no
 /// cache policy.
-pub(crate) fn response_is_snipers_own(record: &TransactionRecord) -> bool {
+pub fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     let Some(response) = &record.response else {
         return false;
     };
@@ -985,6 +1148,7 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         check_source_code_disclosure(record, &mut findings);
         check_exposed_data_files(record, &mut findings);
         check_exposures(record, &mut findings);
+        check_actuator(record, &mut findings);
     }
     if config.is_rule_enabled("auth") {
         check_auth_issues(record, &mut findings);
@@ -1139,6 +1303,8 @@ fn make_finding(
         host: record.host.clone(),
         path: record.path.clone(),
         location: None,
+        check: None,
+        hidden: false,
     }
 }
 
@@ -1527,10 +1693,20 @@ fn finding_location_keywords(finding: &ScannerFinding) -> Vec<&'static str> {
 // ── Rule 1: JWT Analysis ──
 
 fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+    for (source, token) in jwt_tokens(Some(&record.request), record.response.as_ref()) {
+        analyze_jwt(record, findings, source, &token);
+    }
+}
+
+/// The JWTs of a request and its response, with where each stands.
+fn jwt_tokens(
+    request: Option<&MessageRecord>,
+    response: Option<&MessageRecord>,
+) -> Vec<(&'static str, String)> {
     let mut jwt_sources: Vec<(&str, String)> = Vec::new();
 
     // Check Authorization header in request
-    if let Some(auth) = record.request.header_value("authorization") {
+    if let Some(auth) = request.and_then(|request| request.header_value("authorization")) {
         if let Some(token) = authorization_bearer_token(auth) {
             let token = normalize_jwt_token_candidate(token);
             if looks_like_jwt(&token) {
@@ -1540,7 +1716,7 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     }
 
     // Check cookies for JWTs
-    for header in &record.request.headers {
+    for header in request.iter().flat_map(|request| &request.headers) {
         if header.name.eq_ignore_ascii_case("cookie") {
             for part in header.value.split(';') {
                 let part = part.trim();
@@ -1555,7 +1731,7 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     }
 
     // Check response Set-Cookie for JWTs
-    if let Some(response) = &record.response {
+    if let Some(response) = response {
         for header in &response.headers {
             if header.name.eq_ignore_ascii_case("set-cookie") {
                 if let Some(value) = header.value.split(';').next() {
@@ -1571,7 +1747,7 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     }
 
     // Check response body for JWTs (skip binary bodies)
-    if let Some(response) = &record.response {
+    if let Some(response) = response {
         if !is_binary_body(response) {
             let body = &response.body_preview;
             for token in extract_jwt_from_text(body) {
@@ -1580,9 +1756,7 @@ fn check_jwt(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
         }
     }
 
-    for (source, token) in jwt_sources {
-        analyze_jwt(record, findings, source, &token);
-    }
+    jwt_sources
 }
 
 fn looks_like_jwt(value: &str) -> bool {
@@ -1713,7 +1887,7 @@ fn analyze_jwt(
             Severity::Medium,
             "jwt",
             "JWT without expiration",
-            format!("JWT token in {source} has no 'exp' claim, so it does not declare an expiration time. Server-side session expiry, revocation, or other validation may still limit its lifetime; this capture does not establish indefinite reuse."),
+            format!("The token in {source} has no exp claim. The server may still end it itself."),
             truncate_evidence(token, 120),
         ));
     }
@@ -3051,6 +3225,7 @@ fn password_response_matches(
             spans.push(head.start()..end);
         }
     }
+    spans.retain(|span| !password_is_a_label_among_labels(body, span));
     // The sort is stable, so a legacy match goes before the literal at the same
     // key. A key inside a value that is listed is a part of that value.
     spans.sort_by_key(|span| span.start);
@@ -3063,6 +3238,48 @@ fn password_response_matches(
         apart
     });
     spans
+}
+
+/// Whether the value is one word, `"password":"Passwort"`, in an object of
+/// labels: at least three more, each beginning as a word that is shown does,
+/// and nothing that a record of a user has, such as a number or an address.
+fn password_is_a_label_among_labels(body: &str, span: &std::ops::Range<usize>) -> bool {
+    static PAIR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#""[^"\\]{1,80}"\s*:\s*(?:"((?:[^"\\]|\\.)*)"|[^\s"])"#)
+            .expect("valid label pattern")
+    });
+    // The labels next to it are enough: a table can have thousands.
+    const AROUND: usize = 1000;
+    let value = body[span.clone()].trim_end_matches('"');
+    let word = value.rsplit('"').next().unwrap_or(value);
+    let mut letters = word.chars();
+    if !letters
+        .next()
+        .is_some_and(|first| first.is_ascii_uppercase())
+        || !letters.all(|letter| letter.is_ascii_lowercase())
+    {
+        return false;
+    }
+    let is_label = |label: &str| {
+        let shown = |first: char| first.is_uppercase() || !first.is_ascii() || first == '\\';
+        label.starts_with(shown)
+            && !label.contains('@')
+            && (label.contains('\\') || !label.contains(|letter: char| letter.is_ascii_digit()))
+    };
+    let from = previous_char_boundary(body, span.start.saturating_sub(AROUND));
+    let to = next_char_boundary(body, (span.end + AROUND).min(body.len()));
+    let before = &body[from..span.start];
+    let before = &before[before.rfind(['{', '}']).map_or(0, |at| at + 1)..];
+    let after = &body[span.end..to];
+    let after = &after[..after.find(['{', '}']).unwrap_or(after.len())];
+    let mut labels = 0;
+    for pair in PAIR.captures_iter(before).chain(PAIR.captures_iter(after)) {
+        match pair.get(1) {
+            Some(label) if is_label(label.as_str()) => labels += 1,
+            _ => return false,
+        }
+    }
+    labels >= 3
 }
 
 // ASCII quote/backslash offsets are always UTF-8 boundaries. Each discovered
@@ -3213,7 +3430,7 @@ fn password_value_looks_like_secret(value: &str, quoted: bool, script: bool) -> 
 /// Whether a value spells letters of another script as JSON does: a backslash,
 /// `u` and four hex digits. A translation file names its fields, and the word
 /// for a password written in escapes is ASCII, as a password is.
-fn spells_letters_of_another_script(value: &str) -> bool {
+pub(crate) fn spells_letters_of_another_script(value: &str) -> bool {
     let bytes = value.as_bytes();
     (0..bytes.len().saturating_sub(5)).any(|at| {
         bytes[at] == b'\\'
@@ -3537,7 +3754,7 @@ fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
                 Severity::Low,
                 "cors",
                 "CORS: another site allowed with credentials",
-                format!("Response headers allow credentialed CORS access for {origin}, another site, if the browser's other checks pass. This capture does not establish that credentials were sent, sensitive data was returned, or another site actually read the response. One answer cannot distinguish an intentional allowlist from unrestricted origin reflection."),
+                format!("{origin} may read this answer with credentials, if the browser agrees. Not tested from another site, and it may be allowed on purpose."),
                 format!("ACAO: {origin}, ACAC: true"),
             ));
         }
@@ -3568,7 +3785,7 @@ fn is_serialized_cors_origin(origin: &str) -> bool {
 /// it for cookies: the same scheme and registrable domain. `www.example.com`
 /// and `api.example.com` are one site; an `http:` page on it is not, since
 /// anyone on the network can write into it.
-fn origin_is_same_site(origin: &str, request_scheme: &str, request_host: &str) -> bool {
+pub(crate) fn origin_is_same_site(origin: &str, request_scheme: &str, request_host: &str) -> bool {
     let parse = |url: &str| {
         let url = url::Url::parse(url).ok()?;
         Some((
@@ -3653,7 +3870,7 @@ fn check_server_disclosure(record: &TransactionRecord, findings: &mut Vec<Scanne
                     Severity::Info,
                     "server",
                     format!("{label} version disclosure"),
-                    format!("{label} header reveals server technology/version. This helps attackers fingerprint the stack."),
+                    format!("The {label} header names the server software."),
                     format!("{header_name}: {value}"),
                 ));
             }
@@ -3915,7 +4132,7 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 severity.clone(),
                 "error",
                 format!("{label} in error response"),
-                format!("HTTP {status} response contains {label}. Detailed error messages help attackers understand the backend stack."),
+                format!("HTTP {status} shows {label}."),
                 evidence,
             );
             if pattern == "ora-" || corroborator.is_some() {
@@ -4424,7 +4641,7 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
             Severity::Low,
             "misconfig",
             "Missing Cache-Control with session or authorization indicators",
-            "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. The response lacks Cache-Control, so any sensitive content may be cached by browsers or proxies.",
+            "A session cookie or Authorization was seen, and the answer has no Cache-Control. A browser or proxy may keep it.",
             "",
         ));
     }
@@ -4455,7 +4672,7 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
                 Severity::Medium,
                 "misconfig",
                 "Cache-Control: public with session or authorization indicators",
-                "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. Cache-Control: public may allow shared caching of any sensitive content in this response.",
+                "A session cookie or Authorization was seen, and the answer has Cache-Control: public. A shared cache may keep it.",
                 format!("Cache-Control: {}", cache_control.join(", ")),
             ));
         }
@@ -4748,6 +4965,31 @@ fn is_auth_cookie_name(name: &str) -> bool {
 
 // ── Rule 9: Information Disclosure ──
 
+/// Whether a page is a listing that a server made of a directory. Each has the
+/// path in its title or its heading, and then what that server alone writes: an
+/// article that speaks of "Index of /" has one of the two at most.
+fn is_directory_listing(body: &str) -> bool {
+    static HEADING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)<(?:title|h[1-6])>\s*(?:index of|directory listing for)\s*\[?/").unwrap()
+    });
+    // Python's list, and IIS's, whose heading is the host and the path.
+    static WHOLE: LazyLock<Regex> = LazyLock::new(|| {
+        let python = r"directory listing for /[^<]*</h1>\s*<hr>\s*<ul>";
+        let iis = r"[^<]* - /[^<]*</h1><hr>\s*<pre>";
+        Regex::new(&format!("(?i)<h1>(?:{python}|{iis})")).unwrap()
+    });
+    // nginx has only the link in place of Apache's words.
+    [
+        "parent directory",
+        "last modified",
+        r#"<a href="../">../</a>"#,
+    ]
+    .iter()
+    .any(|row| contains_ascii_ci(body, row))
+        && HEADING.is_match(body)
+        || WHOLE.is_match(body)
+}
+
 fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
     let response = match &record.response {
         Some(r) => r,
@@ -4772,6 +5014,8 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
             .build([
                 "index of /",
                 "directory listing for",
+                // IIS names neither.
+                "</h1><hr>",
                 "<wsdl:definitions",
                 "<definitions",
             ])
@@ -4781,7 +5025,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
     let mut may_wsdl = false;
     if INFO_MARKERS.is_match(body) {
         for m in INFO_MARKERS.find_iter(body) {
-            if m.pattern().as_usize() < 2 {
+            if m.pattern().as_usize() < 3 {
                 may_dir_listing = true;
             } else {
                 may_wsdl = true;
@@ -4792,10 +5036,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         }
     }
 
-    // Directory listing detection (zero-alloc ASCII-CI search)
-    if may_dir_listing
-        && (contains_ascii_ci(body, "parent directory") || contains_ascii_ci(body, "last modified"))
-    {
+    if may_dir_listing && is_directory_listing(body) {
         findings.push(make_finding(
             record,
             Severity::Medium,
@@ -4818,7 +5059,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
                 Severity::Low,
                 "info",
                 "JavaScript source map reference",
-                "Source map file referenced in response. Source maps can expose original source code, making it easier for attackers to understand application logic.",
+                "The answer names a source map, which can hold the original source code.",
                 truncate_evidence(m.as_str(), 120),
             ));
         }
@@ -4850,7 +5091,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
             Severity::Medium,
             "info",
             "GraphQL introspection enabled",
-            "GraphQL introspection query response detected. Introspection exposes the entire API schema to attackers.",
+            "The server answers GraphQL introspection.",
             "__schema { queryType { ... } }",
         ));
     }
@@ -4911,13 +5152,14 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
         && parsed_json
             .as_ref()
             .is_some_and(openapi_spec_value_detected)
+        || openapi_yaml_detected(body)
     {
         findings.push(make_finding(
             record,
             Severity::Low,
             "info",
             "Swagger/OpenAPI spec exposed",
-            "Swagger or OpenAPI specification found in response. This reveals the full API structure to potential attackers.",
+            "The server gives out its API description.",
             "",
         ));
     }
@@ -4991,6 +5233,16 @@ fn json_value_looks_like_git_commit(value: &serde_json::Value) -> bool {
             .get("commit")
             .is_some_and(|commit| commit.is_object())
         && (object.get("author").is_some() || value.pointer("/commit/author").is_some())
+}
+
+/// A specification in YAML begins with its version, after comments at most; a
+/// manual that quotes one does not.
+fn openapi_yaml_detected(body: &str) -> bool {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\A(?:\s*(?:#|---)[^\n]*\n)*\s*(?:openapi|swagger)\s*:\s*["']?[23]\."#)
+            .expect("valid specification pattern")
+    });
+    VERSION.is_match(body) && body.contains("\ninfo:") && body.contains("\npaths:")
 }
 
 fn openapi_spec_value_detected(value: &serde_json::Value) -> bool {
@@ -5802,7 +6054,9 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
     let Some(response) = &record.response else {
         return;
     };
-    let mut push = |detection: &crate::service_map_libraries::Detection, evidence: String| {
+    let mut push = |detection: &crate::service_map_libraries::Detection,
+                    evidence: String,
+                    in_body: bool| {
         let Some(severity) = map_exposure_severity(&detection.product_id) else {
             return;
         };
@@ -5814,7 +6068,7 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
         if findings.iter().any(|finding| finding.title == title) {
             return;
         }
-        let detail = if evidence.is_empty() {
+        let detail = if in_body {
             format!("Found {} at this path. It shows how the server is run or configured, and should not be reachable from outside.", detection.name)
         } else {
             format!("{evidence} gives away the name or address of a server behind the one that answered.")
@@ -5837,10 +6091,13 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
         for detection in crate::service_map_servers::detect_body(head) {
             // A page about a project quotes these files in its code blocks; the
             // files themselves are served as text.
-            if html && matches!(detection.product_id.as_str(), "git_config" | "dotenv") {
+            if html && matches!(detection.product_id.as_str(), "git_config" | "dotenv")
+                || record.status != Some(200) && detection.product_id == "spring_actuator"
+            {
                 continue;
             }
-            push(&detection, String::new());
+            let shown = crate::service_map_servers::shown_in_body(&detection.product_id, head);
+            push(&detection, truncate_evidence(shown, 120), true);
         }
     }
     for header in &response.headers {
@@ -5859,9 +6116,121 @@ fn check_exposures(record: &TransactionRecord, findings: &mut Vec<ScannerFinding
                 ),
                 _ => header.name.clone(),
             };
-            push(&detection, evidence);
+            push(&detection, evidence, false);
         }
     }
+}
+
+/// Spring Boot Actuator's endpoints by how their answers begin, how much each
+/// gives away, and what. The server chooses the path (`/shop/manage/env`), so
+/// a path tells nothing.
+static ACTUATOR_ENDPOINTS: LazyLock<Vec<(&str, Severity, Regex, &str)>> = LazyLock::new(|| {
+    let first_bean =
+        r#""contexts"\s*:\s*\{\s*"[^"]*"\s*:\s*\{\s*"beans"\s*:\s*\{\s*"[^"]*"\s*:\s*\{\s*"#;
+    [
+        (
+            "env",
+            Severity::High,
+            r#""activeProfiles"\s*:\s*\[[^\]]*\]\s*,\s*(?:"defaultProfiles"\s*:\s*\[[^\]]*\]\s*,\s*)?"propertySources"\s*:\s*\["#.into(),
+            "the server's properties and environment, which can hold passwords and keys",
+        ),
+        (
+            "configprops",
+            Severity::High,
+            format!(r#"{first_bean}"prefix"\s*:"#),
+            "the application's settings, which can hold passwords and keys",
+        ),
+        (
+            "beans",
+            Severity::Medium,
+            format!(r#"{first_bean}"aliases"\s*:"#),
+            "the classes the application is made of",
+        ),
+        (
+            "mappings",
+            Severity::Medium,
+            r#""contexts"\s*:\s*\{\s*"[^"]*"\s*:\s*\{\s*"mappings"\s*:\s*\{"#.into(),
+            "every route of the application",
+        ),
+        (
+            "threaddump",
+            Severity::Medium,
+            r#""threads"\s*:\s*\[\s*\{\s*"threadName"\s*:"#.into(),
+            "what each thread of the application is doing",
+        ),
+        (
+            "loggers",
+            Severity::Low,
+            r#""levels"\s*:\s*\[[^\]]*\]\s*,\s*"loggers"\s*:\s*\{"#.into(),
+            "the application's packages and their log levels",
+        ),
+        (
+            "health",
+            Severity::Low,
+            r#""status"\s*:\s*"[A-Z_]+"\s*,\s*"(?:components|details)"\s*:\s*\{\s*"[^"]*"\s*:\s*\{\s*"status"\s*:"#.into(),
+            "the services the application depends on",
+        ),
+        // The index at a path of its own; at `/actuator` the map names it.
+        (
+            "",
+            Severity::Medium,
+            r#""_links"\s*:\s*\{\s*"self"\s*:\s*\{\s*"href"\s*:\s*"[^"]*"\s*,\s*"templated"\s*:\s*false\s*\}\s*,\s*"(?:auditevents|beans|caches|conditions|configprops|env|flyway|health|heapdump|httpexchanges|httptrace|info|integrationgraph|liquibase|logfile|loggers|mappings|metrics|prometheus|quartz|sbom|scheduledtasks|shutdown|startup|threaddump)(?:-[^"]*)?"\s*:"#.into(),
+            "which of its endpoints answer",
+        ),
+    ]
+    .map(|(name, severity, body, shows)| {
+        let body = Regex::new(&format!(r"\A\s*\{{\s*{body}")).expect("valid actuator pattern");
+        (name, severity, body, shows)
+    })
+    .into()
+});
+
+fn check_actuator(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+    let Some(response) = &record.response else {
+        return;
+    };
+    if record.status != Some(200) {
+        return;
+    }
+    let body = &response.body_preview;
+    if is_binary_body(response) {
+        // `JAVA PROFILE 1.`, which a heap dump begins with, in Base64.
+        if body.starts_with("SkFWQSBQUk9GSUxFIDEu") {
+            findings.push(make_finding(
+                record,
+                Severity::High,
+                "info",
+                "Java heap dump exposed",
+                "The memory of a Java application is served at this path. It holds what the application had in memory: passwords, keys, sessions and users' data.",
+                "JAVA PROFILE 1.",
+            ));
+        }
+        return;
+    }
+    if is_html_page_response(response) || javascript_or_css_response(record, response) {
+        return;
+    }
+    let head = &body[..previous_char_boundary(body, body.len().min(EXPOSURE_BODY_BYTES))];
+    let found = ACTUATOR_ENDPOINTS
+        .iter()
+        .find_map(|(name, severity, begins, shows)| {
+            Some((name, severity, begins.find(head)?, shows))
+        });
+    let Some((name, severity, shown, shows)) = found else {
+        return;
+    };
+    let title = format!("Spring Boot Actuator {name} exposed").replace("  ", " ");
+    if findings.iter().any(|finding| finding.title == title) {
+        return;
+    }
+    findings.push(make_finding(
+        record,
+        severity.clone(),
+        "info",
+        title,
+        format!("Spring Boot Actuator answers at this path. It shows {shows}, and should not be reachable from outside."),
+        truncate_evidence(shown.as_str().trim_start(), 120),
+    ));
 }
 
 const EXPOSURE_BODY_BYTES: usize = 64 * 1024;
@@ -6215,7 +6584,7 @@ fn redirect_parameter_controls_location(
 
 // ── Utilities ──
 
-fn percent_decode(value: &str) -> String {
+pub(crate) fn percent_decode(value: &str) -> String {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -6631,6 +7000,8 @@ mod tests {
             host: "example.com".to_string(),
             path: "/".to_string(),
             location: None,
+            check: None,
+            hidden: false,
         }
     }
 
@@ -8876,7 +9247,7 @@ mod tests {
                 let (title, detail, severity, evidence, section, line) = if public {
                     (
                         "Cache-Control: public with session or authorization indicators",
-                        "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. Cache-Control: public may allow shared caching of any sensitive content in this response.",
+                        "A session cookie or Authorization was seen, and the answer has Cache-Control: public. A shared cache may keep it.",
                         Severity::Medium,
                         "Cache-Control: public, max-age=60",
                         "header",
@@ -8885,7 +9256,7 @@ mod tests {
                 } else {
                     (
                         "Missing Cache-Control with session or authorization indicators",
-                        "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. The response lacks Cache-Control, so any sensitive content may be cached by browsers or proxies.",
+                        "A session cookie or Authorization was seen, and the answer has no Cache-Control. A browser or proxy may keep it.",
                         Severity::Low,
                         "",
                         "headers",
@@ -10289,6 +10660,78 @@ mod tests {
         );
     }
 
+    // nginx writes no "Parent Directory", and Python and IIS have headings of
+    // their own: only Apache's listing was found.
+    #[test]
+    fn a_directory_listing_is_told_by_what_its_server_writes() {
+        let is_listing = |body: &str| {
+            let record = make_record(vec![], vec![("content-type", "text/html")], body, 200);
+            findings_for_rule(&record, "info")
+                .iter()
+                .any(|found| found.title == "Directory listing enabled")
+        };
+        for (server, body) in [
+            (
+                "nginx",
+                "<html>\r\n<head><title>Index of /files/</title></head>\r\n<body>\r\n<h1>Index of /files/</h1><hr><pre><a href=\"../\">../</a>\r\n<a href=\"a.txt\">a.txt</a>      01-Jan-2026 00:00      12\r\n</pre><hr></body>\r\n</html>",
+            ),
+            (
+                "Apache",
+                "<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">\n<html>\n <head>\n  <title>Index of /files</title>\n </head>\n <body>\n<h1>Index of /files</h1>\n  <table>\n   <tr><th><a href=\"?C=N;O=D\">Name</a></th><th><a href=\"?C=M;O=A\">Last modified</a></th></tr>\n",
+            ),
+            (
+                "Apache without FancyIndexing",
+                "<html>\n <head>\n  <title>Index of /files</title>\n </head>\n <body>\n<h1>Index of /files</h1>\n<ul><li><a href=\"/\"> Parent Directory</a></li>\n<li><a href=\"a.txt\"> a.txt</a></li>\n</ul>",
+            ),
+            (
+                "lighttpd",
+                "<title>Index of /files/</title>\n</head>\n<body>\n<h2>Index of /files/</h2>\n<div class=\"list\">\n<table><thead><tr><th class=\"n\">Name</th><th class=\"m\">Last Modified</th>",
+            ),
+            (
+                "Tomcat",
+                "<html><head><title>Directory Listing For [/files/]</title></head><body><h1>Directory Listing For [/files/]</h1><td><strong>Last Modified</strong></td>",
+            ),
+            (
+                "Python",
+                "<!DOCTYPE HTML>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Directory listing for /files/</title>\n</head>\n<body>\n<h1>Directory listing for /files/</h1>\n<hr>\n<ul>\n<li><a href=\"a.txt\">a.txt</a></li>\n</ul>\n<hr>\n</body>\n</html>\n",
+            ),
+            (
+                "IIS",
+                "<html><head><title>shop.example.com - /files/</title></head><body><H1>shop.example.com - /files/</H1><hr>\r\n\r\n<pre><A HREF=\"/\">[To Parent Directory]</A><br><br> 1/1/2026 10:00 AM &lt;dir&gt; <A HREF=\"/files/old/\">old</A><br></pre><hr></body></html>",
+            ),
+            (
+                "IIS at the root",
+                "<html><head><title>shop.example.com - /</title></head><body><H1>shop.example.com - /</H1><hr>\r\n\r\n<pre> 1/1/2026 10:00 AM 12 <A HREF=\"/a.txt\">a.txt</A><br></pre><hr></body></html>",
+            ),
+        ] {
+            assert!(is_listing(body), "{server}");
+        }
+        for (page, body) in [
+            (
+                "an article on listings",
+                "<title>Turn off directory listings</title><h1>Turn off directory listings</h1><p>A page that says \"Index of /files\" with a link to the Parent Directory shows your files.</p><footer>Last modified: 2026-01-01</footer>",
+            ),
+            (
+                "an article that quotes one",
+                "<h1>nginx autoindex</h1><pre>&lt;h1&gt;Index of /files/&lt;/h1&gt;&lt;hr&gt;&lt;pre&gt;&lt;a href=\"../\"&gt;../&lt;/a&gt;</pre><p>Last modified 1 January</p><a href=\"../\">Up</a>",
+            ),
+            (
+                "the index of a book",
+                "<title>Index of terms</title><h1>Index of terms</h1><hr><ul><li><a href=\"a.html\">A</a></li></ul><a href=\"../\">Parent directory</a>",
+            ),
+            (
+                "a manual of a command",
+                "<h1>ls</h1><hr><p>Prints a directory listing for /var/www, for one.</p><ul><li><a href=\"-l\">-l</a> shows when a file was last modified</li></ul>",
+            ),
+            (
+                "a heading with a dash",
+                "<h1>Prices - /month</h1><hr><p>Last modified today</p><pre>12</pre>",
+            ),
+        ] {
+            assert!(!is_listing(body), "{page}");
+        }
+    }
+
     #[test]
     fn directory_listing_evidence_prefix_does_not_split_utf8() {
         let body = format!(
@@ -11351,6 +11794,37 @@ mod tests {
         );
     }
 
+    // Only the JSON form was found.
+    #[test]
+    fn a_specification_in_yaml_is_found() {
+        let spec = "openapi: 3.0.1\ninfo:\n  title: Shop\npaths:\n  /orders:\n    get: {}\n";
+        let title = "Swagger/OpenAPI spec exposed".to_string();
+        for (kind, body) in [
+            ("application/yaml", spec.to_string()),
+            ("text/plain", format!("# Shop\n---\n{spec}")),
+            (
+                "text/plain",
+                spec.replace("openapi: 3.0.1", "swagger: \"2.0\"")
+                    .replace('\n', "\r\n"),
+            ),
+        ] {
+            assert!(titles_for("/docs", kind, &body).contains(&title), "{body}");
+        }
+        for (kind, body) in [
+            (
+                "text/markdown",
+                format!("# Write one\n\nBegin with:\n\n{spec}"),
+            ),
+            ("text/html", format!("<pre>\n{spec}</pre>")),
+            (
+                "text/plain",
+                "openapi: 3.0.1\nSee paths: and info: in it.\n".into(),
+            ),
+        ] {
+            assert!(!titles_for("/docs", kind, &body).contains(&title), "{body}");
+        }
+    }
+
     #[test]
     fn swagger_words_without_spec_shape_are_ignored() {
         let record = make_record(
@@ -11606,6 +12080,52 @@ mod tests {
             r#"<script>if("password"===e.type||x)</script>"#,
         );
         assert!(!page.contains(&password), "a comparison in a page's script");
+    }
+
+    // `"password":"Passwort"` in a table of labels was a high finding.
+    #[test]
+    fn a_word_in_a_table_of_labels_is_not_a_password() {
+        let found = |body: &str| -> Vec<String> {
+            let record = make_record(
+                vec![],
+                vec![("content-type", "application/json")],
+                body,
+                200,
+            );
+            findings_for_rule(&record, "disclosure")
+                .into_iter()
+                .map(|finding| finding.evidence)
+                .collect()
+        };
+        for body in [
+            r#"{"login":"Anmelden","username":"Benutzername","password":"Passwort","remember":"Angemeldet bleiben"}"#,
+            r#"{"de":{"hello":"Hallo {name}","password":"Passwort","send":"Senden","back":"Zurück","close":"Schließen"}}"#,
+        ] {
+            assert_eq!(found(body), Vec::<String>::new(), "{body}");
+        }
+        // The secret beside the labels, and a word that nothing tells to be one.
+        for (body, evidence) in [
+            (
+                concat!(
+                    r#"{"login":"Anmelden","user":"Name","password":"Passwort","send":"Senden","#,
+                    r#""db_password":"Tr0ub4dor9Horse"}"#
+                ),
+                r#"password":"Tr0ub4dor9Horse""#,
+            ),
+            (r#"{"password":"Passwort"}"#, r#"password":"Passwort""#),
+            (
+                r#"{"id":7,"name":"Alice","city":"Berlin","country":"Germany","password":"Sunshine"}"#,
+                r#"password":"Sunshine""#,
+            ),
+            (
+                r#"{"name":"Alice","mail":"alice@example.com","city":"Berlin","country":"Germany","password":"Sunshine"}"#,
+                r#"password":"Sunshine""#,
+            ),
+        ] {
+            let found = found(body);
+            let listed = found.iter().any(|shown| shown.ends_with(evidence));
+            assert!(listed, "{body}: {found:?}");
+        }
     }
 
     fn password_match_for_test(body: &str, script: bool, corrected: bool) -> Option<String> {
@@ -12011,6 +12531,166 @@ mod tests {
             !findings.iter().any(|finding| finding.category == "cookie"),
             "the map names this cookie as Adobe Advertising's"
         );
+    }
+
+    // The finding said only that something was there.
+    #[test]
+    fn an_exposed_page_is_shown_by_its_own_words() {
+        for (path, kind, body, title, evidence) in [
+            (
+                "/actuator",
+                "application/json",
+                r#"{"_links":{"self":{"href":"https://example.com/actuator","templated":false}}}"#,
+                "Spring Boot Actuator exposed",
+                r#""_links":{"self":{"href":"https://example.com/actuator""#,
+            ),
+            (
+                "/.env",
+                "text/plain",
+                "APP_NAME=Shop\nDB_PASSWORD=x\n",
+                ".env file exposed",
+                "DB_PASSWORD=",
+            ),
+        ] {
+            let scan = |path: &str| {
+                let mut record = make_record(vec![], vec![("content-type", kind)], body, 200);
+                record.path = path.into();
+                scan_transaction(&record, &ScannerConfig::default())
+                    .into_iter()
+                    .find(|finding| finding.title == title)
+                    .unwrap_or_else(|| panic!("{title}"))
+            };
+            let finding = scan(path);
+            assert_eq!(finding.evidence, evidence);
+            assert!(finding.detail.starts_with("Found "), "{}", finding.detail);
+            // Two services behind one host are two findings, as before.
+            assert_ne!(
+                finding_dedup_key(&finding),
+                finding_dedup_key(&scan(&format!("/shop{path}")))
+            );
+        }
+    }
+
+    // Only `/actuator` itself was found. The server chooses its path, so
+    // `/shop/manage/env` is told by its answer.
+    #[test]
+    fn actuator_endpoints_are_told_by_their_answers() {
+        let scan = |status: u16, kind: &str, body: &str| -> Vec<(String, Severity, String)> {
+            let mut record = make_record(vec![], vec![("content-type", kind)], body, status);
+            record.path = "/shop/manage/x".into();
+            scan_transaction(&record, &ScannerConfig::default())
+                .into_iter()
+                .filter(|finding| finding.title.ends_with(" exposed"))
+                .map(|finding| (finding.title, finding.severity, finding.evidence))
+                .collect()
+        };
+        let json = "application/vnd.spring-boot.actuator.v3+json";
+        let env = r#"{"activeProfiles":["prod"],"propertySources":[{"name":"server.ports","properties":{}}]}"#;
+        for (endpoint, severity, body) in [
+            ("env", Severity::High, env),
+            (
+                "env",
+                Severity::High,
+                "{\n  \"activeProfiles\" : [ ],\n  \"defaultProfiles\" : [ \"default\" ],\n  \"propertySources\" : [ ]\n}",
+            ),
+            (
+                "configprops",
+                Severity::High,
+                r#"{"contexts":{"shop":{"beans":{"a.b-c":{"prefix":"spring.mail","properties":{}}}}}}"#,
+            ),
+            (
+                "beans",
+                Severity::Medium,
+                r#"{"contexts":{"shop":{"beans":{"orders":{"aliases":[],"scope":"singleton"}}}}}"#,
+            ),
+            (
+                "mappings",
+                Severity::Medium,
+                r#"{"contexts":{"shop":{"mappings":{"dispatcherServlets":{}}}}}"#,
+            ),
+            (
+                "threaddump",
+                Severity::Medium,
+                r#"{"threads":[{"threadName":"main","threadId":1}]}"#,
+            ),
+            (
+                "loggers",
+                Severity::Low,
+                r#"{"levels":["OFF","INFO"],"loggers":{"ROOT":{"effectiveLevel":"INFO"}}}"#,
+            ),
+            (
+                "health",
+                Severity::Low,
+                r#"{"status":"UP","components":{"db":{"status":"UP","details":{"database":"H2"}}}}"#,
+            ),
+        ] {
+            let found = scan(200, json, body);
+            assert_eq!(found.len(), 1, "{endpoint}: {found:?}");
+            let (title, how_bad, evidence) = &found[0];
+            assert_eq!(title, &format!("Spring Boot Actuator {endpoint} exposed"));
+            assert_eq!(how_bad, &severity, "{endpoint}");
+            assert!(!evidence.is_empty(), "{endpoint}");
+            assert!(body.contains(evidence.trim_end_matches("...")), "{evidence}");
+        }
+        let index = r#"{"_links":{"self":{"href":"https://example.com/shop/manage","templated":false},"health-path":{"href":"https://example.com/shop/manage/health/{*path}","templated":true}}}"#;
+        let found = scan(200, json, index);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "Spring Boot Actuator exposed");
+        let index = index.replace("/shop/manage", "/actuator");
+        assert_eq!(scan(200, json, &index).len(), 1, "named once");
+
+        let mut headers = http::HeaderMap::new();
+        let kind = http::header::CONTENT_TYPE;
+        headers.insert(kind, "application/octet-stream".parse().unwrap());
+        let dump = b"JAVA PROFILE 1.0.2\0\0\0\0\x08\0\0\x01\x9a\xff\xfe\x01";
+        let mut record = make_record(vec![], vec![], "", 200);
+        record.response = Some(MessageRecord::from_headers_and_body(&headers, dump, 1024));
+        let found = scan_transaction(&record, &ScannerConfig::default());
+        let dump = found
+            .iter()
+            .find(|finding| finding.title == "Java heap dump exposed")
+            .unwrap_or_else(|| panic!("{found:?}"));
+        assert_eq!(dump.severity, Severity::High);
+
+        for (status, kind, body) in [
+            (404, json, env),
+            (503, json, index.as_str()),
+            (200, "text/html", env),
+            (200, "application/javascript", env),
+            (200, json, r#"{"status":"UP"}"#),
+            (
+                200,
+                json,
+                r#"{"status":"UP","groups":["liveness","readiness"]}"#,
+            ),
+            // A page that quotes one, its schema, and answers that are like one.
+            (
+                200,
+                json,
+                r#"{"text":"{\"activeProfiles\":[],\"propertySources\":[]}"}"#,
+            ),
+            (
+                200,
+                json,
+                r#"{"activeProfiles":{"type":"array"},"propertySources":{"type":"array"}}"#,
+            ),
+            (
+                200,
+                json,
+                r#"{"name":"shop","profiles":["prod"],"propertySources":[]}"#,
+            ),
+            (200, json, r#"{"levels":["easy","hard"],"scores":{}}"#),
+            (200, json, r#"{"contexts":{"shop":{"title":"Orders"}}}"#),
+            (200, json, r#"{"threads":[{"id":1,"title":"Hello"}]}"#),
+            (200, json, r#"{"status":"UP","details":{"count":3}}"#),
+            (
+                200,
+                json,
+                r#"{"_links":{"self":{"href":"https://example.com/api","templated":false},"orders":{"href":"https://example.com/api/orders","templated":false}}}"#,
+            ),
+        ] {
+            assert_eq!(scan(status, kind, body), vec![], "{status} {kind} {body}");
+        }
     }
 
     #[test]
@@ -13262,8 +13942,7 @@ mod tests {
             .find(|f| f.title == "JWT without expiration")
             .unwrap();
         assert_eq!(jwt.severity, Severity::Medium);
-        assert!(jwt.detail.contains("Server-side session expiry"));
-        assert!(jwt.detail.contains("does not establish indefinite reuse"));
+        assert!(jwt.detail.contains("may still end it"));
         assert!(!jwt.detail.contains("never expire"));
 
         let record = cors_value_fixture("https://example.com", "true");
@@ -13274,10 +13953,8 @@ mod tests {
             "CORS: another site allowed with credentials"
         );
         assert_eq!(found[0].severity, Severity::Low);
-        assert!(found[0]
-            .detail
-            .contains("does not establish that credentials were sent"));
-        assert!(found[0].detail.contains("intentional allowlist"));
+        assert!(found[0].detail.contains("Not tested from another site"));
+        assert!(found[0].detail.contains("allowed on purpose"));
         assert!(!found[0].detail.contains("read it with credentials"));
     }
 
@@ -13788,6 +14465,20 @@ mod tests {
                 "{content_type}: {found:?}"
             );
         }
+        // A person's own rule is in the language of the page.
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-type", "text/html; charset=euc-kr".parse().unwrap());
+        let (page, _, _) = encoding_rs::EUC_KR.encode("<p>주민등록번호 900101</p>");
+        let mut record = make_record(vec![], vec![], "", 200);
+        record.response = Some(MessageRecord::from_headers_and_body(&headers, &page, 1024));
+        let mut rule = custom_rule("korean".to_string());
+        rule.pattern = r"주민등록번호 \d+".to_string();
+        let config = ScannerConfig {
+            custom_rules: vec![rule],
+            ..Default::default()
+        };
+        let found = scan_transaction(&record, &config);
+        assert!(found.iter().any(|it| it.category == "custom"), "{found:?}");
         // The same bytes as an image, a download, an Office file or a gRPC
         // frame are not text, and neither is a body that is still compressed.
         for (content_type, coding) in [

@@ -71,6 +71,26 @@ test("header advanced search honors case, regex, and negative matching across bo
   assert.equal(c.summaryMatchesAdvancedSearch(row(), filters), false, "invalid-regex behavior is unchanged");
 });
 
+// The same cases as the server's in src/store.rs.
+test("a filter regex finds the ends of the host, the request line, the path and a header", () => {
+  const { c, state } = fixture();
+  const filters = state.filterSettings;
+  const item = row({ path: "/api/orders/1" });
+  const other = row({ path: "/v1/api/orders/1?page=2" });
+  const found = (term, regex = true) => {
+    Object.assign(filters, { searchTerm: term, regex });
+    return [item, other].map(shown => c.summaryMatchesAdvancedSearch(shown, filters));
+  };
+  for (const term of ["/api/orders/\\d+$", "^/api/orders", "^GET /api", "^GET /api/orders/\\d+$"]) {
+    assert.deepEqual(found(term), [true, false], term);
+  }
+  for (const term of ["example\\.com$", "^example", "^server: exampleserver", "^set-cookie: first=one$", "example\\.com GET /"]) {
+    assert.deepEqual(found(term), [true, true], term);
+  }
+  assert.deepEqual(found("com GET /api", false), [true, false]);
+  assert.deepEqual(found("^GET", false), [false, false]);
+});
+
 test("plain header search folds ASCII without folding Unicode differently from the server", () => {
   const { c, state } = fixture();
   const item = row({ header_search_text: "X-Example: ÄBC" });

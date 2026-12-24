@@ -26,9 +26,9 @@ function fixture({ shown = false } = {}) {
   c.TextDecoder = class SyntheticStringReader {
     decode(value) { assert.equal(value.synthetic, true); effects.syntheticConversions++; return value.text; }
   };
-  c.SniperFuzzerWorkflow = { validatePayloads: () => ({ valid: true }), payloadText: values => values.join('\n') };
+  c.SniperFuzzerWorkflow = { ...require('../web/fuzzer-workflow.js'), validatePayloads: () => ({ valid: true }), payloadText: values => values.join('\n') };
   c.fuzzerPayloadTextWithinLimits = text => text.split('\n');
-  for (const name of ['renderFuzzerPayloadImportStatus', 'fuzzerSetupNode', 'importFuzzerPayloadFile', 'applyFuzzerPayloadList', 'updateFuzzerPayloadsText', 'updateFuzzerRequestText', 'markFuzzerDraftChanged',
+  for (const name of ['shownFuzzerPayloadList', 'fuzzerPayloadListText', 'fuzzerPayloadsThatFit', 'fuzzerPayloadCount', 'fuzzerPayloadsTextWith', 'renderFuzzerPayloadImportStatus', 'fuzzerSetupNode', 'importFuzzerPayloadFile', 'applyFuzzerPayloadList', 'updateFuzzerPayloadsText', 'updateFuzzerRequestText', 'markFuzzerDraftChanged',
     'normalizeFuzzerTargetOverride', 'normalizeFuzzerTargetAuthority', 'fuzzerAuthorityFromSavedValue']) {
     const source = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, 'm'));
     assert.ok(source, name); vm.runInContext(source[0], c);

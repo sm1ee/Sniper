@@ -186,6 +186,24 @@ impl Error {
         matches!(self.inner.kind, Kind::Upgrade)
     }
 
+    /// Sniper patch: the reset that tells an HTTP/2 client what the server said
+    /// of its request: the reason of the server's own reset, or that the request
+    /// was not looked at where the server closed the connection before it.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "http2"))]
+    pub fn reset_by_server(&self) -> Option<BoxError> {
+        let mut cause = self.source();
+        while let Some(error) = cause {
+            if let Some(reset) = error.downcast_ref::<h2::Error>() {
+                if reset.is_reset() && reset.is_remote() {
+                    return reset.reason().map(|reason| h2::Error::from(reason).into());
+                }
+            }
+            cause = error.source();
+        }
+        crate::retry::is_retryable_error(self)
+            .then(|| h2::Error::from(h2::Reason::REFUSED_STREAM).into())
+    }
+
     // private
 
     #[allow(unused)]

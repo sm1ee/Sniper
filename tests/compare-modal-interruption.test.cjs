@@ -78,6 +78,7 @@ function fixture() {
   for (const id of ["opener", "mainTab", "openDisplaySettingsButton", "openFilterSettingsButton"]) new Element(id, "BUTTON", document.body);
   new Element("trafficRegion", "SECTION", nodes.proxyShell).tabIndex = 0;
   new Element("findingsSettingsButton", "BUTTON", nodes.proxyShell);
+  new Element("findingsMoreButton", "BUTTON", nodes.proxyShell);
   for (const id of ["colorTagFilter", "filterBar", "historyWorkbenchResizer", "lowerWorkbench", "interceptPanel", "websocketPanel",
     "matchReplacePanel", "findingsPanel", "oastPanel", "proxySettingsPanel"]) new Element(id, "DIV", document.body);
   for (const [id, parent] of [
@@ -110,8 +111,8 @@ function fixture() {
     sessionId: "session-a", transactionPath: id => id,
     proxyTabs: [], mainTabs: [], sanitizeActiveTool: value => value, sanitizeActiveProxyTab: value => value, loadFindings() {},
     scheduleUiSettingsSave() {}, renderReplay() {}, duplicateActiveReplayTab: action("duplicate replay"),
-    activeConfirmDialog: null, displaySettingsPreviewActive: false, displaySettingsReturnFocus: null, filterSettingsReturnFocus: null,
-    displaySettingsEditedControls: new Set(), filterSettingsEditedControls: new Set(),
+    activeConfirmDialog: null, displaySettingsReturnFocus: null, filterSettingsReturnFocus: null,
+    displaySizeTyped: false, filterSettingsEditedControls: new Set(),
     hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {}, renderShortcutReference() {}, loadVulndataStatus() {}, selectSettingsTab() {}, hydrateFilterForm() {},
     saveDisplaySettingsFromForm: action("settings apply"), applyFilterSettings: action("filter apply"),
     scannerSettingsBaseline: null, scannerSettingsSessionId: null, scannerSettingsGeneration: 0,
@@ -449,7 +450,7 @@ for (const unavailable of ["hidden", "disabled", "detached"]) {
     if (unavailable === "hidden") f.nodes.opener.classList.add("hidden");
     if (unavailable === "disabled") f.nodes.opener.disabled = true;
     if (unavailable === "detached") f.nodes.opener.remove();
-    f.key("Escape"); assert.equal(f.document.activeElement, f.nodes.findingsSettingsButton);
+    f.key("Escape"); assert.equal(f.document.activeElement, f.nodes.findingsMoreButton);
   });
 }
 
@@ -474,8 +475,8 @@ test("typing after scanner reveal cannot edit the background Findings search", a
   assert.equal(f.document.activeElement, f.nodes.scannerSettingsClose);
 });
 
-test("scanner Close uses the active main tab when neither original focus nor its gear is available", async () => {
+test("scanner Close uses the active main tab when neither original focus nor its menu is available", async () => {
   const f = fixture(); await f.openDialog("scanner");
-  f.nodes.opener.remove(); f.nodes.findingsSettingsButton.disabled = true;
+  f.nodes.opener.remove(); f.nodes.findingsMoreButton.disabled = true;
   f.key("Escape"); assert.equal(f.document.activeElement, f.nodes.mainTab);
 });

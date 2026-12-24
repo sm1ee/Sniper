@@ -234,6 +234,30 @@ impl HistoryDirectory {
         }
     }
 
+    /// Renames one record within the pinned root.
+    pub(super) fn rename_file(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        let (from_path, to_path) = (self.child_path(from)?, self.child_path(to)?);
+        self.check_current()?;
+        #[cfg(unix)]
+        {
+            use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+            let name =
+                |name: &OsStr| std::ffi::CString::new(name.as_bytes()).map_err(|_| invalid());
+            let (from, to) = (name(from)?, name(to)?);
+            let _ = (from_path, to_path);
+            let root = self.handle.as_raw_fd();
+            // SAFETY: the directory descriptor and NUL-terminated names stay alive.
+            if unsafe { libc::renameat(root, from.as_ptr(), root, to.as_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::rename(from_path, to_path)
+        }
+    }
+
     #[cfg(unix)]
     fn open_at(&self, name: &OsStr, flags: i32, mode: libc::mode_t) -> io::Result<File> {
         use std::os::{

@@ -79,7 +79,7 @@ function fixture() {
     requestAnimationFrame: callback => { callback(); return 1; },
     fetch(url, options) {
       assert.equal(options, undefined, 'Only mocked read-only saved-record requests are permitted');
-      assert.match(url, /^\/api\/(transactions|fuzzer\/attacks)\/[^?]+\?session_id=/);
+      assert.match(url, /^\/api\/(transactions|fuzzer\/attacks)\/[^?]+\?(?:odd=true&)?session_id=/);
       const request = { url, ...deferred() }; requests.push(request); return request.promise;
     },
   });
@@ -151,7 +151,7 @@ for (const stage of ['fetch', 'json']) test(`new session rejects an old ${stage}
   f.state.activeSession = { id: 'session-b' };
   (stage === 'json' ? body : old).reject(new Error('Old session failure'));
   await tick();
-  assert.equal(f.panes.get('fuzzerDetailReq'), 'Loading transaction…');
+  assert.equal(f.panes.get('fuzzerDetailReq'), 'Loading the request…');
   assert.equal(f.state._fuzzerDetailRecord, null);
 });
 for (const boundary of ['reset', 'no-transaction', 'empty-results', 'hide-detail']) test(`${boundary} drops late detail work`, async () => {
@@ -167,7 +167,7 @@ for (const boundary of ['reset', 'no-transaction', 'empty-results', 'hide-detail
 });
 for (const status of ['completed', 'failed']) test(`saved ${status} job keeps its terminal status and enabled controls`, () => {
   const f = fixture(); f.c.setFuzzerAttackRecord(job('saved-job-a', status)); f.c.renderFuzzer();
-  assert.equal(f.els.fuzzerMeta.textContent, `3 payloads · 1 position · ${status}`);
+  assert.equal(f.els.fuzzerMeta.textContent, `3 payloads · ${status === 'completed' ? '' : `${status} · `}2 sent, 1 failed`);
   assert.equal(f.els.startFuzzerButton.disabled, false); assert.equal(f.els.resetFuzzerButton.disabled, false);
   assert.equal(f.requests.length, 0);
 });
@@ -179,7 +179,7 @@ test('switching tools keeps a selected saved result without revealing the hidden
 });
 test('current read errors stay visible and a later selection clears their pending state', async () => {
   const f = fixture(); f.click(0).resolve(response(null, 404)); await tick();
-  assert.equal(f.panes.get('fuzzerDetailReq'), 'Failed to load transaction: 404');
+  assert.equal(f.panes.get('fuzzerDetailReq'), 'Could not load the request: 404');
   assert.equal(f.panes.get('fuzzerDetailRes'), '');
   f.click(0).resolve(response(record())); await tick(); assertCurrent(f);
 });

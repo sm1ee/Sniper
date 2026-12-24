@@ -38,7 +38,7 @@ const nondefault = { size_px: 16, theme: "paper", ui_font: "notokr", mono_font: 
 
 function fixture() {
   const requests = [], timers = new Map(), errors = [], notices = [], styles = new Map();
-  let timerId = 0, redraws = 0;
+  let timerId = 0, redraws = 0, undo = null;
   const document = {
     activeElement: null, getElementById: () => null,
     body: { dataset: {} }, documentElement: { style: { setProperty: (key, value) => styles.set(key, value) } },
@@ -47,7 +47,8 @@ function fixture() {
     const handlers = new Map(), classes = new Set();
     const control = {
       tagName, type: "button", checked: false, value: "", disabled: false, textContent: "",
-      children: [], tabIndex: 0, isConnected: true,
+      children: [], tabIndex: 0, isConnected: true, attributes: {},
+      setAttribute: (name, value) => { control.attributes[name] = value; },
       classList: {
         add: value => classes.add(value), remove: value => classes.delete(value), contains: value => classes.has(value),
         toggle(value, force = !classes.has(value)) { if (force) classes.add(value); else classes.delete(value); },
@@ -64,10 +65,10 @@ function fixture() {
     return control;
   }
   const els = {};
-  for (const name of ["openDisplaySettingsButton", "closeDisplaySettingsButton", "applyDisplaySettingsButton", "resetDisplaySettingsButton", "retryDisplaySettingsButton", "displaySettingsLoadStatus"]) els[name] = node();
+  for (const name of ["openDisplaySettingsButton", "closeDisplaySettingsButton", "resetDisplaySettingsButton", "retryDisplaySettingsButton", "displaySettingsLoadStatus", "displaySizeHint"]) els[name] = node();
   for (const name of ["displayThemeSelect", "displayUiFontSelect", "displayMonoFontSelect", "displayFindingsColorSelect"]) els[name] = node("SELECT");
   els.displaySizeInput = node("INPUT"); els.displaySizeInput.type = "number";
-  els.displaySizeInput.reportValidity = () => true;
+  els.displaySizeInput.checkValidity = () => /^\d+$/.test(els.displaySizeInput.value) && els.displaySizeInput.value >= 8 && els.displaySizeInput.value <= 20;
   els.displayRenderResourcesInput = node("INPUT"); els.displayRenderResourcesInput.type = "checkbox";
   for (const name of ["displaySettingsModal", "filterModal", "curlImportModal"]) {
     els[name] = node("DIV"); els[name].classList.add("hidden");
@@ -79,8 +80,8 @@ function fixture() {
     historyColumnWidths: {}, historyColumnOrder: [], wsColumnWidths: {}, workbenchPaneWidths: {},
   };
   const globals = {
-    state, els, document, closeScannerSettings() {}, displaySettingsPreviewActive: false, compareLoadGeneration: 0, displaySettingsReturnFocus: null,
-    displaySettingsEditedControls: new Set(), displaySettingsReady: false, pendingDisplaySettingsApply: null,
+    state, els, document, closeScannerSettings() {}, compareLoadGeneration: 0, displaySettingsReturnFocus: null,
+    displaySizeTyped: false, displaySettingsReady: false, pendingDisplaySettingsApply: null,
     uiSettingsLoadState: "loading", uiSettingsLoadPromise: null,
     uiSettingsInitialPostGeneration: 0, uiSettingsInitialPostRevision: 0,
     uiSettingsClientId: "fixture-local", uiSettingsSaveVersion: 0, uiSettingsServerRevision: 0,
@@ -88,6 +89,7 @@ function fixture() {
     uiSettingsSavePromise: null, lastUiSettingsPayload: null, activeConfirmDialog: null,
     WS_COLUMN_RULES: {}, console: { error: error => errors.push(error) },
     showToast: (...notice) => notices.push(notice),
+    showActionToast: (message, label, action) => { undo = { message, label, action }; },
     DISPLAY_THEME_OPTIONS: new Set(["charcoal", "paper", "ivory"]),
     DISPLAY_UI_FONT_OPTIONS: new Set(["plex", "system", "notokr"]),
     DISPLAY_MONO_FONT_OPTIONS: new Set(["jetbrains", "sfmono", "plexmono"]),
@@ -101,7 +103,7 @@ function fixture() {
       assert.ok(!options || options.method === "POST");
       const request = { ...deferred(), options }; requests.push(request); return request.promise;
     },
-    restoreModalFocus: target => target?.focus(), renderShortcutReference() {}, loadVulndataStatus() {}, selectSettingsTab() {},
+    restoreModalFocus: target => target?.focus(), renderShortcutReference() {}, remeasureEditors() {}, loadVulndataStatus() {}, selectSettingsTab() {},
     redrawResponsePreviews: () => redraws++,
     serializeHttpFilterSettings: () => state.filterSettings || {},
     serializeWorkbenchPaneWidths: () => state.workbenchPaneWidths,
@@ -124,15 +126,15 @@ function fixture() {
   ]) globals[name] = () => {};
   const names = [
     "createDefaultDisplaySettings", "sanitizeDisplaySettings", "openDisplaySettingsModal", "closeDisplaySettingsModal",
-    "hydrateDisplaySettingsForm", "collectDisplaySettingsFormValues", "previewDisplaySettingsFromForm",
-    "saveDisplaySettingsFromForm", "applyDisplaySettingsState", "retireFindingActionProgress", "invalidateFindingNavigation", "applyUiSettingsSnapshot", "loadUiSettings",
+    "hydrateDisplaySettingsForm", "markDisplaySize", "saveDisplaySettingsFromForm", "saveDisplaySettings",
+    "applyDisplaySettingsState", "retireFindingActionProgress", "invalidateFindingNavigation", "applyUiSettingsSnapshot", "loadUiSettings",
     "updateUiSettingsServerRevision", "isModalVisible", "getActiveModalAction", "persistUiSettings",
     "setActiveTool", "setActiveProxyTab",
     "snapshotUiSettings", "nextUiSettingsSnapshot", "scheduleUiSettingsSave", "scheduleUiSettingsRetry",
   ];
   names.push("displaySettingsFormControls", "updateDisplaySettingsReadiness", "isUiSettingsLoadSnapshot");
   const context = loadFunctions(names, globals);
-  const start = appSource.indexOf('  els.applyDisplaySettingsButton.addEventListener("click",');
+  const start = appSource.indexOf('  els.retryDisplaySettingsButton.addEventListener("click",');
   const end = appSource.indexOf('\n  onClickWithProgress(els.openCertFolderButton', start);
   assert.ok(start >= 0 && end > start);
   vm.runInContext(appSource.slice(start, end), context);
@@ -148,48 +150,46 @@ function fixture() {
   const respond = (index, body) => requests[index].resolve({ ok: true, json: async () => body });
   const succeed = (index, revision = 8) => respond(index, { ...payload(index), server_revision: revision });
   function edit(name, value, event = "change") {
-    const control = els[name]; control[name === "displayRenderResourcesInput" ? "checked" : "value"] = value; control.dispatch(event);
+    const control = els[name];
+    // A control the browser shows as disabled takes nothing.
+    if (control.disabled) return;
+    control[name === "displayRenderResourcesInput" ? "checked" : "value"] = value; control.dispatch(event);
   }
   function runTimers() { for (const [id, timer] of [...timers]) { timers.delete(id); timer.callback(); } }
   async function ready(body = snapshot(7, nondefault)) { const loading = context.loadUiSettings(); respond(requests.length - 1, body); await loading; }
-  return { context, state, els, document, requests, timers, errors, notices, styles, key, payload, respond, succeed, edit, runTimers, ready, get redraws() { return redraws; } };
+  return { context, state, els, document, requests, timers, errors, notices, styles, key, payload, respond, succeed, edit, runTimers, ready, get redraws() { return redraws; }, get undo() { return undo; } };
 }
 
 for (const [label, initial] of [
   ["omitted-zero defaults", snapshot(undefined)], ["existing revision", snapshot(7, nondefault)],
   ["nondefault legacy revision zero", snapshot(undefined, nondefault)],
 ]) {
-  for (const action of ["click", "keyboard", "handler"]) {
-    test(`${label}: pending GET blocks ${action} Apply without changing committed settings`, async () => {
-      const f = fixture(), loading = f.context.loadUiSettings();
-      f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "ivory");
-      const before = plain(f.state.displaySettings);
-      if (action === "click") f.els.applyDisplaySettingsButton.click();
-      if (action === "keyboard") f.key("Enter");
-      if (action === "handler") f.context.saveDisplaySettingsFromForm();
-      assert.equal(f.requests.length, 1, "Only the initial GET may run");
-      assert.equal(f.context.uiSettingsSaveVersion, 0);
-      assert.equal(f.context.uiSettingsDirty, false);
-      assert.deepEqual(plain(f.state.displaySettings), before);
-      assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), true);
-      assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
-      f.respond(0, initial); await loading;
-      assert.equal(f.els.applyDisplaySettingsButton.disabled, false);
-      assert.equal(f.els.displayThemeSelect.value, "ivory");
-      assert.equal(f.els.displaySizeInput.value, String(initial.display_settings.size_px));
-      assert.equal(f.els.displayUiFontSelect.value, initial.display_settings.ui_font);
-      assert.equal(f.els.displayMonoFontSelect.value, initial.display_settings.mono_font);
-      assert.equal(f.els.displayRenderResourcesInput.checked, initial.display_settings.render_resources);
-      f.els.applyDisplaySettingsButton.click();
-      assert.equal(f.requests.length, 2); assert.equal(f.context.uiSettingsSaveVersion, 1);
-      assert.deepEqual(f.payload(1).display_settings, { ...initial.display_settings, theme: "ivory" });
-      assert.equal(f.payload(1).server_revision, initial.server_revision || 0);
-      assert.deepEqual(f.payload(1).history_column_widths, initial.history_column_widths);
-      assert.deepEqual(f.payload(1).http_filter_settings, initial.http_filter_settings);
-      assert.equal(f.payload(1).workbench_height, 550);
-      f.succeed(1); await nextTurn();
-    });
-  }
+  test(`${label}: no control can be changed before the saved values are here`, async () => {
+    const f = fixture(), loading = f.context.loadUiSettings();
+    f.context.openDisplaySettingsModal();
+    for (const control of [...f.context.displaySettingsFormControls(), f.els.resetDisplaySettingsButton]) assert.equal(control.disabled, true);
+    const before = plain(f.state.displaySettings);
+    f.els.resetDisplaySettingsButton.click(); f.key("Enter"); f.context.saveDisplaySettingsFromForm();
+    assert.equal(f.requests.length, 1, "Only the initial GET may run");
+    assert.equal(f.context.uiSettingsSaveVersion, 0);
+    assert.equal(f.context.uiSettingsDirty, false);
+    assert.deepEqual(plain(f.state.displaySettings), before);
+    f.respond(0, initial); await loading;
+    for (const control of [...f.context.displaySettingsFormControls(), f.els.resetDisplaySettingsButton]) assert.equal(control.disabled, false);
+    assert.equal(f.els.displayThemeSelect.value, initial.display_settings.theme);
+    assert.equal(f.els.displaySizeInput.value, String(initial.display_settings.size_px));
+    assert.equal(f.els.displayUiFontSelect.value, initial.display_settings.ui_font);
+    assert.equal(f.els.displayMonoFontSelect.value, initial.display_settings.mono_font);
+    assert.equal(f.els.displayRenderResourcesInput.checked, initial.display_settings.render_resources);
+    f.edit("displayThemeSelect", "ivory");
+    assert.equal(f.requests.length, 2); assert.equal(f.context.uiSettingsSaveVersion, 1);
+    assert.deepEqual(f.payload(1).display_settings, { ...initial.display_settings, theme: "ivory" });
+    assert.equal(f.payload(1).server_revision, initial.server_revision || 0);
+    assert.deepEqual(f.payload(1).history_column_widths, initial.history_column_widths);
+    assert.deepEqual(f.payload(1).http_filter_settings, initial.http_filter_settings);
+    assert.equal(f.payload(1).workbench_height, 550);
+    f.succeed(1); await nextTurn();
+  });
 }
 
 test("omitted optional layout fields and sanitized legacy Display fields remain compatible", async () => {
@@ -198,77 +198,80 @@ test("omitted optional layout fields and sanitized legacy Display fields remain 
   // JSON-safe unknown Display values still use the existing sanitization.
   initial.display_settings = { theme: "old-theme", ui_font: "old-font", size_px: 25 };
   await f.ready(initial); f.context.openDisplaySettingsModal();
-  assert.equal(f.els.applyDisplaySettingsButton.disabled, false);
+  assert.equal(f.els.displayThemeSelect.disabled, false);
   assert.equal(f.els.displayThemeSelect.value, "charcoal"); assert.equal(f.els.displaySizeInput.value, "20");
   assert.equal(f.els.displayUiFontSelect.value, "plex"); assert.equal(f.els.displayMonoFontSelect.value, "jetbrains");
   assert.equal(f.els.displayRenderResourcesInput.checked, false); assert.equal(f.requests.length, 1);
 });
 
-for (const [control, away, back, field] of [
-  ["displayThemeSelect", "ivory", "charcoal", "theme"], ["displaySizeInput", "18", "12", "size_px"],
-  ["displayUiFontSelect", "system", "plex", "ui_font"], ["displayMonoFontSelect", "sfmono", "jetbrains", "mono_font"],
-  ["displayRenderResourcesInput", true, false, "render_resources"],
+for (const [control, value, field, wire] of [
+  ["displayThemeSelect", "ivory", "theme", "ivory"], ["displaySizeInput", "18", "size_px", 18],
+  ["displayUiFontSelect", "system", "ui_font", "system"], ["displayMonoFontSelect", "sfmono", "mono_font", "sfmono"],
+  ["displayRenderResourcesInput", false, "render_resources", false], ["displayFindingsColorSelect", "none", "findings_color", "none"],
 ]) {
-  test(`initial hydration preserves an explicit ${control} edit back to default`, async () => {
-    const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal();
-    f.edit(control, away, "input"); f.edit(control, back, "change");
-    f.respond(0, snapshot(7, nondefault)); await loading;
-    const values = plain(f.context.collectDisplaySettingsFormValues());
-    const wire = { size_px: values.sizePx, theme: values.theme, ui_font: values.uiFont, mono_font: values.monoFont, render_resources: values.renderResources, findings_color: values.findingsColor };
-    assert.deepEqual(wire, { ...nondefault, [field]: defaults[field] });
-    assert.equal(f.requests.length, 1); assert.equal(f.redraws, 0);
+  test(`${control} saves when it changes, and the window stays open`, async () => {
+    const f = fixture(); await f.ready(); f.context.openDisplaySettingsModal();
+    f.edit(control, value);
+    assert.deepEqual(f.payload(1).display_settings, { ...nondefault, [field]: wire });
+    assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), true);
+    assert.equal(f.redraws, field === "render_resources" ? 1 : 0);
+    f.succeed(1); await nextTurn();
+    f.edit(control, value);
+    assert.equal(f.requests.length, 2, "the same value is not written again");
   });
 }
 
-test("Reset marks all Display fields without applying or loading resources", async () => {
-  const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal();
+test("Restore defaults saves them all, and Undo puts the earlier values back", async () => {
+  const f = fixture(); await f.ready(); f.context.openDisplaySettingsModal();
+  f.edit("displaySizeInput", "40", "input"); f.edit("displaySizeInput", "40");
   f.els.resetDisplaySettingsButton.click();
-  f.respond(0, snapshot(7, nondefault)); await loading;
-  assert.deepEqual(plain(f.context.collectDisplaySettingsFormValues()), { sizePx: 12, theme: "charcoal", uiFont: "plex", monoFont: "jetbrains", renderResources: false, findingsColor: "severity" });
-  assert.equal(f.document.body.dataset.theme, "charcoal"); assert.equal(f.styles.get("--ui-root-size"), "16px");
-  assert.equal(f.requests.length, 1); assert.equal(f.redraws, 0);
-  f.key("Escape");
-  assert.equal(f.context.displaySettingsEditedControls.size, 0);
-  assert.equal(f.document.body.dataset.theme, "paper");
-  f.context.openDisplaySettingsModal(); assert.equal(f.els.displayRenderResourcesInput.checked, true);
+  assert.deepEqual(f.payload(1).display_settings, { size_px: 12, theme: "charcoal", ui_font: "plex", mono_font: "jetbrains", render_resources: false, findings_color: "severity" });
+  assert.equal(f.els.displayThemeSelect.value, "charcoal"); assert.equal(f.els.displaySizeInput.value, "12");
+  assert.equal(f.document.body.dataset.theme, "charcoal"); assert.equal(f.styles.get("--ui-root-size"), "12px");
+  assert.equal(f.undo.label, "Undo");
+  f.succeed(1); await nextTurn();
+  f.undo.action();
+  assert.deepEqual(f.payload(2).display_settings, nondefault);
+  assert.equal(f.els.displayThemeSelect.value, "paper"); assert.equal(f.styles.get("--ui-root-size"), "16px");
+  f.succeed(2, 9); await nextTurn();
 });
 
-for (const action of ["Apply", "Enter"]) {
-  test(`${action} leaves an invalid text size and the rest of the draft open for correction`, async () => {
-    const f = fixture();
-    await f.ready();
-    f.context.openDisplaySettingsModal();
-    f.edit("displayThemeSelect", "ivory");
-    f.edit("displaySizeInput", "", "input");
-    f.els.displaySizeInput.reportValidity = () => false;
-    if (action === "Enter") f.key("Enter");
-    else f.els.applyDisplaySettingsButton.click();
-    assert.equal(f.requests.length, 1);
-    assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), true);
-    assert.equal(f.els.displaySizeInput.value, "");
-    assert.equal(f.state.displaySettings.sizePx, 16);
-    assert.equal(f.state.displaySettings.theme, "paper");
-    assert.equal(f.document.body.dataset.theme, "ivory");
-    f.els.displaySizeInput.reportValidity = () => true;
-    f.edit("displaySizeInput", "14", "input");
-    f.key("Enter");
-    assert.deepEqual(f.payload(1).display_settings, { ...nondefault, theme: "ivory", size_px: 14 });
-    f.succeed(1);
-    await nextTurn();
-  });
-}
+test("a size on the way to another is not applied until it is taken", async () => {
+  const f = fixture(); await f.ready(); f.context.openDisplaySettingsModal();
+  f.els.displaySizeInput.focus();
+  f.edit("displaySizeInput", "1", "input");
+  assert.equal(f.requests.length, 1); assert.equal(f.styles.get("--ui-root-size"), "16px");
+  f.context.applyUiSettingsSnapshot(snapshot(8, { ...nondefault, theme: "ivory" }));
+  assert.equal(f.els.displaySizeInput.value, "1", "what is typed outlasts settings from another window");
+  assert.equal(f.els.displayThemeSelect.value, "ivory");
+  f.edit("displaySizeInput", "14", "input"); f.key("Enter");
+  assert.equal(f.payload(1).display_settings.size_px, 14); assert.equal(f.styles.get("--ui-root-size"), "14px");
+  f.succeed(1, 9); await nextTurn();
+});
 
-test("applying an unchanged preview closes Settings without writing it again", async () => {
-  const f = fixture();
-  await f.ready();
-  f.context.openDisplaySettingsModal();
+test("a size that cannot be read is not saved, the field says so, and the rest saves", async () => {
+  const f = fixture(); await f.ready(); f.context.openDisplaySettingsModal();
+  assert.equal(f.els.displaySizeHint.textContent, "8–20");
+  f.edit("displaySizeInput", "40", "input"); f.edit("displaySizeInput", "40");
+  assert.equal(f.requests.length, 1); assert.equal(f.state.displaySettings.sizePx, 16);
+  assert.equal(f.els.displaySizeInput.value, "40");
+  assert.equal(f.els.displaySizeInput.attributes["aria-invalid"], "true");
+  assert.match(f.els.displaySizeHint.textContent, /^Not saved/);
   f.edit("displayThemeSelect", "ivory");
-  f.edit("displayThemeSelect", "paper");
-  f.els.applyDisplaySettingsButton.click();
-  assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), false);
+  assert.deepEqual(f.payload(1).display_settings, { ...nondefault, theme: "ivory" });
+  assert.equal(f.els.displaySizeInput.value, "40");
+  f.succeed(1); await nextTurn();
+  f.key("Escape"); f.context.openDisplaySettingsModal();
+  assert.equal(f.els.displaySizeInput.value, "16"); assert.equal(f.els.displaySizeInput.attributes["aria-invalid"], "false");
+  assert.equal(f.els.displaySizeHint.textContent, "8–20"); assert.equal(f.requests.length, 2);
+});
+
+test("closing takes a size that was typed and not left", async () => {
+  const f = fixture(); await f.ready(); f.context.openDisplaySettingsModal();
+  f.edit("displaySizeInput", "18", "input"); f.context.closeDisplaySettingsModal();
+  assert.equal(f.payload(1).display_settings.size_px, 18);
   assert.equal(f.document.activeElement, f.els.openDisplaySettingsButton);
-  assert.equal(f.requests.length, 1);
-  assert.equal(f.context.pendingDisplaySettingsApply, null);
+  f.succeed(1); await nextTurn();
 });
 
 test("Retry keeps keyboard focus in Settings without stealing it on completion", async () => {
@@ -278,31 +281,12 @@ test("Retry keeps keyboard focus in Settings without stealing it on completion",
   await first;
   f.els.retryDisplaySettingsButton.focus();
   f.els.retryDisplaySettingsButton.click();
-  assert.equal(f.document.activeElement, f.els.displayThemeSelect);
-  f.els.displaySizeInput.focus();
+  assert.equal(f.document.activeElement, f.els.retryDisplaySettingsButton);
   f.respond(1, snapshot(1));
   await nextTurn();
+  assert.equal(f.document.activeElement, f.els.displayThemeSelect, "the button is gone; its page is not");
+  f.els.displaySizeInput.focus(); f.context.updateDisplaySettingsReadiness();
   assert.equal(f.document.activeElement, f.els.displaySizeInput);
-});
-
-test("size-only draft remains unpreviewed through hydration and redundant open", async () => {
-  const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal();
-  f.edit("displaySizeInput", "1", "input"); f.els.displaySizeInput.focus();
-  f.context.openDisplaySettingsModal();
-  assert.equal(f.document.activeElement, f.els.displaySizeInput);
-  f.respond(0, snapshot(7, nondefault)); await loading;
-  assert.equal(f.els.displaySizeInput.value, "1"); assert.equal(f.context.displaySettingsPreviewActive, false);
-  assert.equal(f.styles.get("--ui-root-size"), "16px"); assert.equal(f.document.body.dataset.theme, "paper");
-  f.context.closeDisplaySettingsModal(); f.context.openDisplaySettingsModal();
-  assert.equal(f.els.displaySizeInput.value, "16"); assert.equal(f.context.displaySettingsEditedControls.size, 0);
-});
-
-test("Cancel before hydration clears edits; a reopened untouched form receives saved values", async () => {
-  const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal();
-  f.edit("displayThemeSelect", "ivory"); f.context.closeDisplaySettingsModal();
-  f.context.openDisplaySettingsModal(); f.respond(0, snapshot(7, nondefault)); await loading;
-  assert.equal(f.els.displayThemeSelect.value, "paper"); assert.equal(f.els.displaySizeInput.value, "16");
-  assert.equal(f.context.displaySettingsEditedControls.size, 0); assert.equal(f.requests.length, 1);
 });
 
 const failures = [
@@ -313,9 +297,8 @@ const failures = [
     { client_version: Number.MAX_SAFE_INTEGER + 1 }, { client_id: null }, { client_id: 42 }].map((meta, i) => [`metadata ${i}`, { ...snapshot(7), ...meta }]),
 ];
 for (const [kind, body] of failures) {
-  test(`initial ${kind} failure retains the draft and offers a single-flight, read-only Retry`, async () => {
+  test(`initial ${kind} failure changes nothing and offers a single-flight, read-only Retry`, async () => {
     const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal();
-    f.edit("displayThemeSelect", "ivory");
     const before = plain(f.state);
     if (kind === "network") f.requests[0].reject(new Error("synthetic unavailable"));
     else if (kind === "HTTP") f.requests[0].resolve({ ok: false, text: async () => "synthetic unavailable" });
@@ -323,63 +306,51 @@ for (const [kind, body] of failures) {
     else f.respond(0, body);
     await loading;
     assert.deepEqual(plain(f.state), before, "An invalid GET must not change committed preferences");
-    assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
-    assert.match(f.els.displaySettingsLoadStatus.textContent, /load|retry/i);
-    assert.equal(f.els.retryDisplaySettingsButton.disabled, false);
+    assert.equal(f.els.displayThemeSelect.disabled, true);
+    assert.equal(f.els.displaySettingsLoadStatus.textContent, "Could not load settings.");
     assert.equal(f.els.retryDisplaySettingsButton.classList.contains("hidden"), false);
     f.key("Enter"); assert.equal(f.requests.length, 1);
     f.els.retryDisplaySettingsButton.click(); f.els.retryDisplaySettingsButton.click();
     const retry = f.context.loadUiSettings();
-    assert.equal(f.requests.length, 2); assert.equal(f.els.retryDisplaySettingsButton.disabled, true);
-    assert.equal(f.els.displayThemeSelect.value, "ivory");
+    assert.equal(f.requests.length, 2);
     f.respond(1, snapshot(undefined, nondefault)); await retry;
-    assert.equal(f.els.applyDisplaySettingsButton.disabled, false);
-    assert.equal(f.els.displayThemeSelect.value, "ivory"); assert.equal(f.els.displayUiFontSelect.value, "notokr");
-    assert.equal(f.requests.length, 2, "Retry must never submit the draft");
+    assert.equal(f.els.displayThemeSelect.disabled, false);
+    assert.equal(f.els.displayThemeSelect.value, "paper"); assert.equal(f.els.displayUiFontSelect.value, "notokr");
+    assert.equal(f.els.retryDisplaySettingsButton.classList.contains("hidden"), true);
+    assert.equal(f.requests.length, 2, "Retry must never save");
     assert.equal(f.context.uiSettingsSaveVersion, 0); assert.equal(f.context.uiSettingsDirty, false);
   });
 }
 
-test("repeated initial reads share one pending request; repeated failures preserve the draft", async () => {
-  const f = fixture(), first = f.context.loadUiSettings(), second = f.context.loadUiSettings();
-  assert.equal(f.requests.length, 1); f.context.openDisplaySettingsModal(); f.edit("displaySizeInput", "18", "input");
-  f.requests[0].reject(new Error("synthetic first failure")); await Promise.all([first, second]);
-  f.els.retryDisplaySettingsButton.click(); f.requests[1].reject(new Error("synthetic second failure")); await nextTurn();
-  assert.equal(f.els.displaySizeInput.value, "18"); assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
-  f.els.retryDisplaySettingsButton.click(); f.respond(2, snapshot(7, nondefault)); await nextTurn();
-  assert.equal(f.els.displaySizeInput.value, "18"); assert.equal(f.requests.length, 3);
-});
-
 for (const response of ["accepted", "conflict"]) {
   for (const first of ["GET", "POST"]) {
-    test(`preexisting ${response} POST finishing ${first === "POST" ? "before" : "after"} GET cannot consume a Display Apply`, async () => {
-      const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "ivory");
+    test(`preexisting ${response} POST finishing ${first === "POST" ? "before" : "after"} GET cannot consume a Display change`, async () => {
+      const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal();
       f.state.workbenchHeight = 600; f.context.uiSettingsDirty = true;
       const saving = f.context.persistUiSettings();
       const winner = response === "accepted" ? { ...f.payload(1), server_revision: 8 } : { ...snapshot(8, nondefault), client_id: "fixture-other", client_version: 3 };
       if (first === "GET") {
         f.respond(0, snapshot(7, nondefault)); await nextTurn();
-        assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
+        assert.equal(f.els.displayThemeSelect.disabled, true);
         assert.equal(f.context.uiSettingsLoadState, "waiting");
         f.key("Enter"); assert.equal(f.requests.length, 2); assert.equal(f.context.uiSettingsSaveVersion, 1);
         assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), true);
         f.respond(1, winner); await saving; await loading;
       } else {
         f.respond(1, winner); await saving;
-        assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
+        assert.equal(f.els.displayThemeSelect.disabled, true);
         // Real default responses omit revision 0, rather than encoding it.
         f.respond(0, snapshot(undefined)); await loading;
         assert.equal(f.context.uiSettingsServerRevision, 8);
         assert.equal(f.state.workbenchHeight, winner.workbench_height);
       }
       assert.equal(f.context.uiSettingsLoadState, "failed");
-      assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
-      assert.equal(f.els.displayThemeSelect.value, "ivory");
+      assert.equal(f.els.displayThemeSelect.disabled, true);
       const retry = f.context.loadUiSettings(); f.respond(2, winner); await retry;
-      assert.equal(f.requests.length, 3, "A fresh read must not submit the draft");
-      assert.equal(f.els.applyDisplaySettingsButton.disabled, false);
-      assert.equal(f.els.displayThemeSelect.value, "ivory");
-      f.context.saveDisplaySettingsFromForm();
+      assert.equal(f.requests.length, 3, "A fresh read must not save");
+      assert.equal(f.els.displayThemeSelect.disabled, false);
+      assert.equal(f.els.displayThemeSelect.value, winner.display_settings.theme);
+      f.edit("displayThemeSelect", "ivory");
       assert.equal(f.payload(3).display_settings.theme, "ivory");
       assert.equal(f.payload(3).server_revision, 8);
       assert.equal(f.payload(3).display_settings.ui_font, winner.display_settings.ui_font);
@@ -390,40 +361,40 @@ for (const response of ["accepted", "conflict"]) {
 
 for (const getFirst of [false, true]) {
   test(`preexisting POST failure ${getFirst ? "after" : "before"} GET requires a fresh read before Display can replace its retry`, async () => {
-    const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "ivory");
+    const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal();
     f.context.uiSettingsDirty = true; const saving = f.context.persistUiSettings();
     const rejected = assert.rejects(saving, /synthetic/);
-    if (getFirst) { f.respond(0, snapshot(7, nondefault)); await nextTurn(); assert.equal(f.els.applyDisplaySettingsButton.disabled, true); }
+    if (getFirst) { f.respond(0, snapshot(7, nondefault)); await nextTurn(); assert.equal(f.els.displayThemeSelect.disabled, true); }
     f.requests[1].reject(new Error("synthetic unavailable")); await rejected;
     if (!getFirst) f.respond(0, snapshot(7, nondefault));
     await loading;
-    assert.equal(f.timers.size, 1); assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
+    assert.equal(f.timers.size, 1); assert.equal(f.els.displayThemeSelect.disabled, true);
     assert.equal(f.context.uiSettingsLoadState, "failed");
     const retry = f.context.loadUiSettings(); f.respond(2, snapshot(7, nondefault)); await retry;
-    assert.equal(f.els.applyDisplaySettingsButton.disabled, false);
-    f.context.saveDisplaySettingsFromForm(); assert.equal(f.timers.size, 0);
+    assert.equal(f.els.displayThemeSelect.disabled, false);
+    f.edit("displayThemeSelect", "ivory"); assert.equal(f.timers.size, 0);
     assert.equal(f.payload(3).display_settings.theme, "ivory"); assert.equal(f.payload(3).display_settings.ui_font, "notokr");
     f.succeed(3); await nextTurn(); assert.equal(f.context.uiSettingsDirty, false);
   });
 }
 
 test("an already-running retry also holds the initialization gate until its conflict settles", async () => {
-  const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "ivory");
+  const f = fixture(), loading = f.context.loadUiSettings(); f.context.openDisplaySettingsModal();
   f.context.uiSettingsDirty = true; const saving = f.context.persistUiSettings(); const rejected = assert.rejects(saving);
   f.requests[1].reject(new Error("synthetic unavailable")); await rejected; f.runTimers();
   f.respond(0, snapshot(7, nondefault)); await nextTurn();
-  assert.equal(f.els.applyDisplaySettingsButton.disabled, true); f.key("Enter"); assert.equal(f.requests.length, 3);
+  assert.equal(f.els.displayThemeSelect.disabled, true); f.key("Enter"); assert.equal(f.requests.length, 3);
   f.respond(2, { ...snapshot(8, nondefault), client_id: "fixture-other", client_version: 4 }); await loading;
-  assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
+  assert.equal(f.els.displayThemeSelect.disabled, true);
   const retry = f.context.loadUiSettings(); f.respond(3, snapshot(8, nondefault)); await retry;
-  assert.equal(f.els.applyDisplaySettingsButton.disabled, false); assert.equal(f.els.displayThemeSelect.value, "ivory");
+  assert.equal(f.els.displayThemeSelect.disabled, false); assert.equal(f.els.displayThemeSelect.value, "paper");
   assert.equal(f.els.displayMonoFontSelect.value, "plexmono");
 });
 
 for (const failure of ["HTTP", "JSON", "shape", "metadata"]) {
   test(`a pre-initialization POST ${failure} failure makes the overlapping GET ambiguous`, async () => {
     const f = fixture(), loading = f.context.loadUiSettings();
-    f.context.openDisplaySettingsModal(); f.edit("displaySizeInput", "18", "input");
+    f.context.openDisplaySettingsModal();
     f.context.uiSettingsDirty = true; const saving = f.context.persistUiSettings();
     const rejected = assert.rejects(saving);
     if (failure === "HTTP") f.requests[1].resolve({ ok: false, text: async () => "synthetic unavailable" });
@@ -432,12 +403,11 @@ for (const failure of ["HTTP", "JSON", "shape", "metadata"]) {
     if (failure === "metadata") f.respond(1, { server_revision: "8" });
     await rejected; f.respond(0, snapshot(undefined)); await loading;
     assert.equal(f.context.uiSettingsLoadState, "failed");
-    assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
+    assert.equal(f.els.displayThemeSelect.disabled, true);
     assert.equal(f.context.uiSettingsInitialPostRevision, 0);
-    assert.equal(f.els.displaySizeInput.value, "18");
     const retry = f.context.loadUiSettings(); f.respond(2, snapshot(8, nondefault)); await retry;
-    assert.equal(f.els.applyDisplaySettingsButton.disabled, false);
-    assert.equal(f.els.displaySizeInput.value, "18");
+    assert.equal(f.els.displayThemeSelect.disabled, false);
+    assert.equal(f.els.displaySizeInput.value, "16");
     assert.equal(f.els.displayUiFontSelect.value, "notokr"); assert.equal(f.requests.length, 3);
   });
 }
@@ -445,7 +415,7 @@ for (const failure of ["HTTP", "JSON", "shape", "metadata"]) {
 for (const shape of ["compatible", "incompatible", "partial"]) {
   test(`an equal-revision ${shape} POST overlap also requires a clean GET`, async () => {
     const f = fixture(), loading = f.context.loadUiSettings();
-    f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "ivory");
+    f.context.openDisplaySettingsModal();
     f.context.uiSettingsDirty = true; const saving = f.context.persistUiSettings();
     const response = shape === "partial" ? { server_revision: 0 }
       : { ...snapshot(0, shape === "incompatible" ? nondefault : {}), client_id: "fixture-other", client_version: 1 };
@@ -455,8 +425,8 @@ for (const shape of ["compatible", "incompatible", "partial"]) {
     assert.equal(f.context.uiSettingsLoadState, "failed");
     assert.deepEqual(plain(f.state), before, "An ambiguous GET must not mutate any committed baseline");
     const retry = f.context.loadUiSettings(); f.respond(2, snapshot(undefined, nondefault)); await retry;
-    assert.equal(f.els.applyDisplaySettingsButton.disabled, false);
-    assert.equal(f.els.displayThemeSelect.value, "ivory"); assert.equal(f.els.displayUiFontSelect.value, "notokr");
+    assert.equal(f.els.displayThemeSelect.disabled, false);
+    assert.equal(f.els.displayThemeSelect.value, "paper"); assert.equal(f.els.displayUiFontSelect.value, "notokr");
     assert.equal(f.state.workbenchHeight, 550); assert.equal(f.requests.length, 3);
   });
 }
@@ -466,11 +436,11 @@ test("the valid POST revision floor survives failed reads and retries", async ()
   f.succeed(0, 8); await saving;
   for (const revision of [undefined, 7]) {
     const loading = f.context.loadUiSettings(); f.respond(f.requests.length - 1, snapshot(revision, nondefault)); await loading;
-    assert.equal(f.context.uiSettingsLoadState, "failed"); assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
+    assert.equal(f.context.uiSettingsLoadState, "failed"); assert.equal(f.els.displayThemeSelect.disabled, true);
     assert.equal(f.context.uiSettingsInitialPostRevision, 8);
   }
   const retry = f.context.loadUiSettings(); f.respond(3, snapshot(8, nondefault)); await retry;
-  assert.equal(f.els.applyDisplaySettingsButton.disabled, false); assert.equal(f.context.uiSettingsServerRevision, 8);
+  assert.equal(f.els.displayThemeSelect.disabled, false); assert.equal(f.context.uiSettingsServerRevision, 8);
   assert.equal(f.context.uiSettingsSaveVersion, 1); assert.equal(f.requests.length, 4);
 });
 
@@ -490,14 +460,13 @@ test("POST completion during GET JSON parsing is also detected", async () => {
   f.requests[0].resolve({ ok: true, json: () => body.promise }); await nextTurn();
   f.context.uiSettingsDirty = true; const saving = f.context.persistUiSettings(); f.succeed(1, 8); await saving;
   body.resolve(snapshot(7, nondefault)); await loading;
-  assert.equal(f.context.uiSettingsLoadState, "failed"); assert.equal(f.els.applyDisplaySettingsButton.disabled, true);
+  assert.equal(f.context.uiSettingsLoadState, "failed"); assert.equal(f.els.displayThemeSelect.disabled, true);
 });
 
-test("ready Display still queues repeated Apply in order and preserves normal server-wins conflicts", async () => {
+test("ready Display queues repeated changes in order and preserves normal server-wins conflicts", async () => {
   const f = fixture(); await f.ready(); f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "ivory");
-  f.context.saveDisplaySettingsFromForm(); assert.equal(f.context.displaySettingsEditedControls.size, 0);
-  f.context.openDisplaySettingsModal(); f.edit("displaySizeInput", "18", "input"); f.context.saveDisplaySettingsFromForm();
-  assert.equal(f.requests.length, 2); assert.equal(f.els.applyDisplaySettingsButton.disabled, false);
+  f.edit("displaySizeInput", "18");
+  assert.equal(f.requests.length, 2); assert.equal(f.els.displayThemeSelect.disabled, false);
   f.succeed(1, 8); await nextTurn();
   assert.equal(f.payload(2).display_settings.theme, "ivory"); assert.equal(f.payload(2).display_settings.size_px, 18);
   assert.equal(f.payload(2).client_version, 2); assert.equal(f.payload(2).server_revision, 8);
@@ -515,20 +484,23 @@ test("Display requires a whole text size from 8 to 20 px", () => {
   }
 });
 
-test("Display loading and Retry are accessible, and Apply starts disabled in markup", () => {
+test("Display loading and Retry are accessible, and the controls start disabled in markup", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
   assert.match(html, /<[^>]+id="displaySettingsLoadStatus"[^>]+role="status"/);
   assert.match(html, /<button[^>]+id="retryDisplaySettingsButton"[^>]+type="button"/);
-  assert.match(html, /<button[^>]+id="applyDisplaySettingsButton"[^>]+disabled/);
+  for (const id of ["displayThemeSelect", "displaySizeInput", "displayUiFontSelect", "displayMonoFontSelect",
+    "displayRenderResourcesInput", "displayFindingsColorSelect", "resetDisplaySettingsButton"]) {
+    assert.match(html, new RegExp(`<[^>]+id="${id}"[^>]*disabled`));
+  }
 });
 
-// Explicit Apply feedback must follow each acknowledged Display payload rather
+// Feedback on a change must follow each acknowledged Display payload rather
 // than the whole settings loop, which can also contain unrelated layout saves.
 const displaySaveWarning = "Display settings not confirmed. Retrying…";
 function applyDisplay(f, theme = "ivory") {
   f.context.openDisplaySettingsModal();
   f.edit("displayThemeSelect", theme);
-  f.context.saveDisplaySettingsFromForm();
+  f.context.closeDisplaySettingsModal();
 }
 function failDisplaySave(f, index, failure = "network") {
   const privateDetail = "synthetic private /example/settings.json response detail";
@@ -547,9 +519,9 @@ function assertDisplayWarning(f, count = 1) {
 }
 
 for (const failure of ["network", "HTTP", "malformed JSON", "invalid shape", "invalid metadata"]) {
-  test(`explicit Display Apply warns after ${failure} failure without undoing appearance or retry`, async () => {
+  test(`a Display change warns after ${failure} failure without undoing appearance or retry`, async () => {
     const f = fixture(); await f.ready(); applyDisplay(f);
-    assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), false, "Apply closes normally before its response");
+    assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), false);
     failDisplaySave(f, 1, failure); await nextTurn();
     assertDisplayWarning(f);
     assert.equal(f.state.displaySettings.theme, "ivory");
@@ -562,25 +534,12 @@ for (const failure of ["network", "HTTP", "malformed JSON", "invalid shape", "in
   });
 }
 
-test("late acknowledged Display Apply stays silent and does not disturb a reopened draft", async () => {
-  const f = fixture(); await f.ready(); applyDisplay(f);
-  f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "charcoal");
-  f.succeed(1); await nextTurn();
-  assert.equal(f.notices.length, 0);
-  assert.equal(f.els.displayThemeSelect.value, "charcoal");
-  assert.equal(f.document.body.dataset.theme, "charcoal");
-  assert.equal(f.state.displaySettings.theme, "ivory");
-  assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), true);
-  assert.equal(f.context.pendingDisplaySettingsApply, null);
-});
-
-test("late Display failure preserves a reopened preview and cannot reopen a dismissed dialog", async () => {
-  const f = fixture(); await f.ready(); applyDisplay(f);
-  f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "charcoal");
+test("a late failure leaves the open window and what was chosen in it alone", async () => {
+  const f = fixture(); await f.ready(); f.context.openDisplaySettingsModal(); f.edit("displayThemeSelect", "ivory");
   failDisplaySave(f, 1); await nextTurn();
   assertDisplayWarning(f);
-  assert.equal(f.els.displayThemeSelect.value, "charcoal");
-  assert.equal(f.document.body.dataset.theme, "charcoal");
+  assert.equal(f.els.displayThemeSelect.value, "ivory");
+  assert.equal(f.document.body.dataset.theme, "ivory");
   assert.equal(f.context.isModalVisible(f.els.displaySettingsModal), true);
   f.context.closeDisplaySettingsModal();
   assert.equal(f.document.body.dataset.theme, "ivory");
@@ -720,7 +679,7 @@ for (const [field, value, payloadField] of [
 ]) {
   test(`newer ${field} Apply remains pending after an older appearance acknowledgement`, async () => {
     const f = fixture(); await f.ready(); applyDisplay(f);
-    f.context.openDisplaySettingsModal(); f.edit(field, value); f.context.saveDisplaySettingsFromForm();
+    f.edit(field, value);
     f.succeed(1); await nextTurn();
     assert.equal(f.payload(2).display_settings[payloadField], field === "displaySizeInput" ? 18 : value);
     failDisplaySave(f, 2); await nextTurn(); assertDisplayWarning(f);
@@ -762,20 +721,16 @@ test("a sidebar save keeps the other window's width and edits made during the re
   assert.equal(f.requests.length, 3);
 });
 
-test("a conflicting theme save preserves the other window's font and the new draft", async () => {
+test("a conflicting theme save preserves the other window's font and shows it", async () => {
   const f = fixture();
   await f.ready(windowSettings(7));
   f.context.openDisplaySettingsModal();
   f.edit("displayThemeSelect", "ivory");
-  f.edit("displayRenderResourcesInput", true);
-  f.context.saveDisplaySettingsFromForm();
-  f.context.openDisplaySettingsModal();
-  f.edit("displayThemeSelect", "paper");
   f.respond(1, windowSettings(8, { display_settings: { ...defaults, size_px: 16 } }));
   await nextTurn();
   assert.equal(f.state.displaySettings.theme, "ivory");
-  assert.equal(f.els.displayThemeSelect.value, "paper");
-  assert.equal(f.document.body.dataset.theme, "paper");
+  assert.equal(f.els.displayThemeSelect.value, "ivory");
+  assert.equal(f.document.body.dataset.theme, "ivory");
   assert.equal(f.els.displaySizeInput.value, "16");
   assert.deepEqual(f.payload(2).display_settings, { ...defaults, theme: "ivory", size_px: 16 });
   failDisplaySave(f, 2);

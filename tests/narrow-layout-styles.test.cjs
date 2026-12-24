@@ -1,0 +1,39 @@
+// What only a look at a narrow window shows, kept as rules of the sheet.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+
+const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8")
+  .replace(/\r\n/g, "\n").replace(/\/\*[^]*?\*\//g, "");
+const rules = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+  .map(([, selectors, body]) => ({ selectors: selectors.split(",").map((one) => one.trim()), body }));
+const bodies = (selector) => rules.filter((rule) => rule.selectors.includes(selector)).map((rule) => rule.body);
+
+test("no width of the window stretches a button such as the + of Replay's strip", () => {
+  for (const body of bodies(".utility-button")) assert.doesNotMatch(body, /(?:^|\s)(?:width|flex):/);
+  assert.deepEqual(bodies(".replay-tab-strip").filter((body) => /stretch/.test(body)), []);
+});
+
+test("the launcher's right half has all its edges where the left half is given up", () => {
+  const [alone] = bodies('.top-strip[data-fit="4"] .browser-launch-caret');
+  assert.match(alone || "", /border-left: 1px solid/);
+  assert.match(alone, /border-radius: var\(--radius-md\)/);
+});
+
+test("the names of the Fuzzer's columns keep apart in a narrow centre", () => {
+  assert.match(css, /@container workspace \(max-width: 640px\) \{[^@]*\.fuzzer-results-table \{ min-width: 480px; \}/);
+});
+
+test("a pane's head without a button is as tall as one with it", () => {
+  const heads = bodies(".panel-toolbar").filter((body) => /min-height/.test(body));
+  assert.deepEqual(heads.map((body) => body.match(/min-height: ([^;]*)/)[1]), ["calc(var(--control-h) + 19px)"]);
+  // Its own padding, line and button, which the height above counts.
+  assert.match(bodies(".panel-toolbar")[0], /padding: 10px 14px 8px;\s*border-bottom: 1px/);
+  assert.equal(bodies(".panel-toolbar").filter((body) => /padding/.test(body)).length, 1, "a short window has the same");
+  assert.match(bodies(".sequence-name-field input")[0], /min-height: var\(--control-h\)/);
+});
+
+test("the empty Sequence screen lies flat, as the other empty screens do", () => {
+  assert.doesNotMatch(bodies(".sequence-empty").join(), /border|margin|background/);
+});

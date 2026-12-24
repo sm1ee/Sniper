@@ -499,6 +499,10 @@ pub struct ServiceMapRow {
     /// it: a request someone chose, whose answer is read whatever its status.
     #[serde(skip)]
     pub sent_from_replay: bool,
+    /// Its path is a guess of the Fuzzer or a scan, so it makes no endpoint and
+    /// counts for none.
+    #[serde(skip)]
+    pub is_a_guess: bool,
     /// The address the client connected to the proxy from, when kept.
     #[serde(skip)]
     pub client_address: Option<std::net::IpAddr>,
@@ -906,13 +910,8 @@ pub(crate) fn project_record_for_catalog(
         libraries: Vec::new(),
         client: None,
         unnamed: Vec::new(),
-        sent_from_replay: record.notes.iter().any(|note| {
-            note == crate::model::REPLAY_NOTE
-                || note == crate::model::TEMPLATE_SCAN_NOTE
-                || note == crate::model::LEGACY_TEMPLATE_SCAN_NOTE
-                || note == crate::model::FUZZER_NOTE
-                || note == crate::model::AGENT_NOTE
-        }),
+        sent_from_replay: record.is_sent_by_sniper(),
+        is_a_guess: record.is_a_guess(),
         client_address: record.client_address,
         initiated: false,
         auth: Vec::new(),
@@ -1643,7 +1642,9 @@ impl MapBuilder {
             }
         }
         let key = (row.origin.clone(), row.method.clone(), row.path.clone());
-        let endpoint_index = if row.path.len() > MAX_PATH_BYTES {
+        let endpoint_index = if row.is_a_guess {
+            None
+        } else if row.path.len() > MAX_PATH_BYTES {
             // The row still counts for its origin; only its endpoint is left out.
             self.stopped_by.insert("path_limit".into());
             None
@@ -2316,6 +2317,43 @@ mod tests {
         );
         assert_eq!(result.snapshot.included_rows, 1);
         assert_eq!(result.snapshot.origin_count, 1);
+    }
+
+    // A list of a hundred words sent a hundred paths that the site does not
+    // have, and each of them was an API.
+    #[tokio::test]
+    async fn a_path_that_only_the_fuzzer_or_a_scan_tried_is_no_endpoint() {
+        let sent = |path: &str, status, note: Option<&str>| {
+            let mut row = record(path);
+            row.status = Some(status);
+            row.notes = note.into_iter().map(str::to_string).collect();
+            row
+        };
+        let result = map(vec![
+            sent("/api/admin1", 404, Some(crate::model::FUZZER_NOTE)),
+            sent("/api/orders", 500, Some(crate::model::FUZZER_NOTE)),
+            sent("/api/orders", 200, None),
+            sent("/.env", 200, Some(crate::model::TEMPLATE_SCAN_NOTE)),
+            sent("/.git", 200, Some(crate::model::LEGACY_TEMPLATE_SCAN_NOTE)),
+            sent("/api/replayed", 200, Some(crate::model::REPLAY_NOTE)),
+            sent("/api/asked", 200, Some(crate::model::AGENT_NOTE)),
+        ])
+        .await;
+        let origin = &result.origins[0];
+        assert_eq!(origin.request_count, 7);
+        let endpoints: Vec<_> = origin
+            .endpoints
+            .iter()
+            .map(|it| (it.path.as_str(), it.request_count, it.statuses.as_slice()))
+            .collect();
+        assert_eq!(
+            endpoints,
+            [
+                ("/api/asked", 1, &[200][..]),
+                ("/api/orders", 1, &[200]),
+                ("/api/replayed", 1, &[200]),
+            ]
+        );
     }
 
     #[tokio::test]

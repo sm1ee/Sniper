@@ -1,8 +1,8 @@
 # HTTP history retention
 
-Each session has one saved retention policy, shared by Capture → Settings →
-HTTP History and the CLI: keep the newest N rows, or Off. It stays **Off** until
-you set it, including in older sessions.
+Each session has one saved retention policy, shared by **Delete old HTTP
+history** in Capture ▸ Settings and the CLI: keep the newest N rows, or Off. It
+stays **Off** until you set it, including in older sessions.
 
 ```bash
 sniper-cli capture http retention get --session-id <session-uuid>
@@ -19,7 +19,8 @@ integer) or `off: true`, and optionally `session_id`. Writes need `--yes`.
 ## What gets deleted
 
 N counts the whole history; cleanup deletes the oldest unprotected rows first.
-Rows in progress and originals referenced by Replay tabs saved before cleanup
+Rows in progress, originals referenced by Replay tabs saved before cleanup, and
+the requests of findings that can be [checked](agent-panel.md#checking-a-finding)
 are protected, so the total can stay above N. Saving a tab later does not bring
 back a deleted original. If workspace durability is uncertain, nothing is
 deleted. Turning retention Off stops deletion but restores nothing.

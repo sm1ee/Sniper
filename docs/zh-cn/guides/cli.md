@@ -32,7 +32,7 @@ TCP 与 UDP 中继位于 `sniper-cli tcp` 子命令下，详见 [TCP 与 UDP 中
 
 ## 阻止 Scope 外的请求
 
-`scope set-scope --block-out-of-scope true` 对应 Scope 页面的 **Block out-of-scope requests** 开关。默认关闭，按会话保存；未设置 Scope 时不阻止任何请求。开启后，浏览器、Replay、Fuzzer、扫描、Recon 以及 TCP 与 UDP 中继都不会连接 Scope 外的主机，被排除的主机同样视为 Scope 外。被阻止的请求返回 403 并说明原因，每个主机的第一条记入 History；被阻止的隧道记入 Event log。开启前已建立的连接不会断开。
+`scope set-scope --block-out-of-scope true` 对应 Scope 页面的 **Block out-of-scope requests** 开关。默认关闭，按会话保存；未设置 Scope 时不阻止任何请求。开启后，浏览器、Replay、Fuzzer、扫描、Recon 以及 TCP 与 UDP 中继都不会连接 Scope 外的主机，被排除的主机同样视为 Scope 外。被阻止的请求返回 403 并说明原因，每个主机的第一条记入 HTTP；被阻止的隧道记入 Logger。开启前已建立的连接不会断开。
 
 ## 为每个会话分配独立代理端口
 
@@ -92,7 +92,7 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findings 与事件日志
 
-`findings` 和 `event-log` 均为只读命令，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
+除 `findings retest`、`hide` 和 `unhide` 外，`findings` 和 `event-log` 命令只读取数据，不需要 `--yes`。默认读取当前活动会话，传入 `--session-id <uuid>` 可在不切换的前提下读取其他会话；`call` 会在 `meta.session_id` 中返回实际使用的会话 ID。列表默认返回最新的 100 条，`--limit` 必须为正整数，不支持分页。`findings get` 原样返回已捕获的证据且不脱敏，交给 Agent 或保存前请先审阅。
 
 ## Agent 技能
 

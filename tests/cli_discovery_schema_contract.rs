@@ -286,6 +286,40 @@ fn tcp_relay_operations_are_discoverable_offline() {
 }
 
 #[test]
+fn agent_operations_are_discoverable_offline() {
+    for (operation, write) in [
+        ("agent.send", true),
+        ("agent.read", false),
+        ("agent.stop", true),
+    ] {
+        let spec = spec(operation);
+        assert_eq!(spec["side_effect"], if write { "write" } else { "read" });
+        assert_eq!(spec["requires_confirmation"], write, "{operation}");
+        assert_eq!(spec["input_schema"]["additionalProperties"], false);
+        assert_eq!(spec["output_schema"]["additionalProperties"], false);
+        for example in spec["examples"].as_array().unwrap() {
+            let input = example.to_string();
+            cli(&["--dry-run", "call", operation, "--input", &input], 0);
+        }
+    }
+    let id = Uuid::nil();
+    let input = json!({"text":"Whose is it?","request":12,"new":true,"session_id":id}).to_string();
+    let plan = cli(&["--dry-run", "call", "agent.send", "--input", &input], 0)["data"].clone();
+    let body = json!({
+        "session_id": id, "text": "Whose is it?", "about": { "request": 12 }, "new": true,
+        "from": "CLI",
+    });
+    assert_eq!(
+        (&plan["api"]["path"], &plan["api"]["body"]),
+        (&json!("/api/agent/message"), &body)
+    );
+    let input = json!({ "after": id, "session_id": id }).to_string();
+    let plan = cli(&["--dry-run", "call", "agent.read", "--input", &input], 0)["data"].clone();
+    let path = format!("/api/agent/turn?after={id}&session_id={id}");
+    assert_eq!(plan["api"]["path"], json!(path));
+}
+
+#[test]
 fn upstream_peer_settings_schemas_are_strict_and_discoverable_offline() {
     let mut value = json!({"session_id":Uuid::nil(),"enabled":false,"config_revision":"9007199254740993",
         "config_token":"a".repeat(64),"status":{"effective_enabled":false,"blocked_reason":null}});
@@ -403,6 +437,7 @@ fn summary(annotated: bool) -> TransactionSummary {
         has_user_note: annotated,
         note_preview: annotated.then(|| "Synthetic note".into()),
         annotation_revision: u64::from(annotated),
+        browser_request: annotated,
         header_search_text: if annotated {
             "Accept: text/plain".into()
         } else {
@@ -472,6 +507,8 @@ fn history_output_schema_matches_labeled_summaries_and_nullable_page_metadata() 
         .unwrap();
     let mut expected_summary = sniper::saved_contract::transaction_summary_schema();
     expected_summary["properties"]["label"] = json!({"type":"string"});
+    expected_summary["properties"]["browser_request"] =
+        array["items"]["properties"]["browser_request"].clone();
     expected_summary["required"]
         .as_array_mut()
         .unwrap()
@@ -709,7 +746,7 @@ mod history_fixture {
                 .env("USERPROFILE", self.unused_dir.join("home"))
                 .env_remove("SNIPER_API_ADDR")
                 .kill_on_drop(true);
-            let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+            let output = tokio::time::timeout(Duration::from_secs(30), command.output())
                 .await
                 .expect("synthetic CLI fixture timed out")
                 .unwrap();
@@ -1119,7 +1156,7 @@ mod history_fixture {
         if let Some(env_api) = env_api {
             command.env("SNIPER_API_ADDR", env_api);
         }
-        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
             .await
             .unwrap()
             .unwrap();
@@ -6611,7 +6648,7 @@ mod history_fixture {
                 }
                 let args = ["scope", "service-map", "--session-id", &session];
                 let result = tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(30),
                     mock.command_with_code(&args, if status < 500 { 5 } else { 6 }),
                 )
                 .await

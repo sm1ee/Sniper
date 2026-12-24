@@ -110,8 +110,10 @@ fn sample_transaction(seq: u64, host: &str, ct: &str, body: String) -> Transacti
         original_status: None,
         http_version: Some("HTTP/1.1".into()),
         response_http_version: Some("HTTP/1.1".into()),
+        response_trailers: Vec::new(),
         observed_socket_peer: None,
         client_address: None,
+        unread: None,
     }
 }
 
@@ -140,6 +142,8 @@ async fn bench_all_hot_paths() {
                 replace: "replaced".into(),
                 regex: i % 2 == 0,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             })
             .collect();
         let store = MatchReplaceStore::from_rules(rules);

@@ -35,7 +35,7 @@ function fixture() {
     "findingsFilterCategory", "findingsFilterSearch", "findingsInScopeOnly", "findingsBadge",
     "findingsDetailPanel", "findingsDetailClose", "findingsDetailJump", "findingsDetailTitle",
     "findingsDetailSeverity", "findingsDetailCategory", "findingsDetailDesc", "findingsDetailContent",
-    "findingsDetailPlaceholder", "findingsReqView", "findingsResView",
+    "findingsReqView", "findingsResView",
   ].map(name => [name, element()]));
   els.findingsFilterCategory.options = ["", "header"].map(value => ({ value, dataset: {} }));
   const rows = new Map();
@@ -59,7 +59,7 @@ function fixture() {
     "displayHost", "extractHostPort", "defaultSummaryPortForScheme",
     "getFindingsRowHeight", "measuredRowPitch", "severityClass", "severityLabel", "escapeHtml", "updateFindingsBadge",
     "retainedEntriesCap", "formatCappedCount", "clearFindingDetail", "updateFindingsSelection", "loadFindingDetail",
-    "renderFindingDetailLoading", "setFindingDetailActionsEnabled", "showFindingDetail", "resetFindingsSearchUi",
+    "renderFindingDetailLoading", "setFindingDetailActionsEnabled", "showFindingDetail", "resetFindingsSearchUi", "rescanFindings",
   ], { refreshHistoryFindings() {},
     state, els, URLSearchParams, BUTTON_PROGRESS_DELAY_MS: 180,
     findingsData: [], findingsBadgeCount: 0, findingsLoadPromise: null, findingsLoadSessionId: null,
@@ -71,6 +71,7 @@ function fixture() {
     BUILTIN_FINDING_CATEGORIES: new Set(["header"]), BUILTIN_RULE_LABELS: { header: "Headers" },
     document: { getElementById: () => null, createElement() { assert.fail("Unexpected category creation"); } },
     console: { error: (...args) => errors.push(args) }, showToast: (...args) => toasts.push(args),
+    workspaceStateGeneration: 0, showConfirmDialog: (_message, onConfirm) => onConfirm(),
     getCMView: () => null, clearSearchHighlights() {}, isInScopeHost: host => host === "example.com", formatTimestamp: value => value,
     renderFindingDescription(item) { els.findingsDetailDesc.textContent = item.detail; },
     buildFindingsRawMessage: (record, side) => `${record.label} ${side}`,
@@ -110,7 +111,7 @@ function fixture() {
   const click = (name = "findingsRescanButton") => { els[name].listeners.click({}); return works.at(-1); };
   function select(id) {
     const selected = row(id);
-    els.findingsBody.listeners.click({ target: { closest: () => selected } });
+    els.findingsBody.listeners.click({ target: { closest: selector => selector.startsWith("tr") ? selected : null } });
     return reads.at(-1);
   }
   async function loadDetail(id) {
@@ -154,8 +155,9 @@ async function replace(f, transition) {
     f.state.activeSession = { id: "session-a" }; f.c.resetFindingsUiState();
   } else if (transition === "same-session reset") f.c.resetFindingsUiState();
   else {
-    const clearing = f.click("findingsClearButton");
-    f.requests.at(-1).resolve(response({})); await clearing;
+    f.click("findingsClearButton");
+    f.requests.at(-1).resolve(response({ count: 1, beyond_rescan: 0 })); await tick();
+    f.requests.at(-1).resolve(response({})); await f.works.at(-1);
   }
   f.prime("newest"); await f.loadDetail("newest");
 }
@@ -237,7 +239,7 @@ for (const outcome of ["plain error", "empty error", "error-body rejection"]) {
     else body.resolve(outcome === "plain error" ? "Synthetic disabled scan" : "");
     await pending;
     assert.equal(f.snapshot(), before); assert.equal(f.errors.length, 1);
-    assert.deepEqual(f.toasts, [[outcome === "plain error" ? "Synthetic disabled scan" : "Failed to rescan findings.", "error"]]);
+    assert.deepEqual(f.toasts, [[outcome === "plain error" ? "Synthetic disabled scan" : "Could not rescan the findings.", "error"]]);
     assert.equal(f.els.findingsRescanButton.disabled, false); assert.equal(f.timers.size, 0);
   });
 }
@@ -329,7 +331,7 @@ test("same-owner structured Rescan error retains its server feedback and precise
   assert.equal(f.snapshot(), before); assert.equal(f.els.findingsRescanButton.disabled, false);
 });
 
-const refreshFailureMessage = "Rescan completed, but findings could not be refreshed. Reopen the Findings tab to retry.";
+const refreshFailureMessage = "Rescan done, but the list is old. Open Findings again.";
 async function failList(request, outcome) {
   if (outcome === "HTTP error") request.resolve({ ok: false });
   else if (outcome === "fetch rejection") request.reject(new Error("Synthetic findings refresh failure"));

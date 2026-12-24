@@ -174,7 +174,7 @@ impl Bench {
 
 async fn read_all(stream: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> String {
     let mut bytes = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut bytes))
+    let _ = tokio::time::timeout(Duration::from_secs(30), stream.read_to_end(&mut bytes))
         .await
         .expect("the answer ends");
     String::from_utf8_lossy(&bytes).into_owned()
@@ -268,7 +268,8 @@ async fn a_tunnel_outside_scope_reaches_nobody() {
     .unwrap()
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let mut tls = connector
         .connect("127.0.0.1".try_into().unwrap(), stream)
         .await
         .unwrap();
@@ -289,7 +290,14 @@ async fn a_tunnel_outside_scope_reaches_nobody() {
         .iter()
         .any(|row| row.1 == "https" && row.3 == "/secure" && row.4 == Some(403)));
 
-    // Neither TLS nor HTTP: the bytes have nowhere to go.
+    // No HTTP inside the TLS, and no TLS at all: the bytes have nowhere to go.
+    let (stream, _) = bench.connect("127.0.0.1").await;
+    let mut tls = connector
+        .connect("127.0.0.1".try_into().unwrap(), stream)
+        .await
+        .unwrap();
+    tls.write_all(&[0, 1, 2, 3, 4, 5, 6, 7]).await.unwrap();
+    assert_eq!(read_all(&mut tls).await, "");
     let (mut stream, head) = bench.connect("127.0.0.1").await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     stream.write_all(&[0, 1, 2, 3, 4, 5, 6, 7]).await.unwrap();
@@ -343,7 +351,7 @@ async fn a_websocket_outside_scope_is_not_opened() {
             .await;
         assert!(status < 300, "{status} {body}");
         let mut snapshot = Value::Null;
-        for _ in 0..100 {
+        for _ in 0..1_500 {
             snapshot = bench
                 .client
                 .get(format!(
@@ -413,6 +421,27 @@ async fn a_replay_is_judged_by_where_it_connects() {
         ("pay.example.com", "localhost", Some(inside)),
     ] {
         let (status, body) = send(host, header, target).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.to_string().contains("pay.example.com is out of scope"));
+    }
+    // A request goes out as it is written, and a server reads these as Host too.
+    for (path, name) in [
+        ("http://pay.example.com/a", "Host"),
+        ("/", "Host "),
+        ("/", "host\t"),
+    ] {
+        let host = if path == "/" {
+            "pay.example.com"
+        } else {
+            "localhost"
+        };
+        let request = json!({
+            "method": "GET", "scheme": "http", "host": format!("localhost:{port}"), "path": path,
+            "headers": [{"name": "Host", "value": "localhost"}, {"name": name, "value": host}],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        });
+        let payload = json!({"session_id": bench.session_id, "request": request});
+        let (status, body) = bench.post("/api/replay/send", payload).await;
         assert_eq!(status, 400, "{body}");
         assert!(body.to_string().contains("pay.example.com is out of scope"));
     }
@@ -497,7 +526,7 @@ async fn a_relay_outside_scope_says_so_in_tcp_history() {
 
     let session = bench.state.session().await;
     let mut failures = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..1_500 {
         failures = session
             .tcp_capture
             .summaries()

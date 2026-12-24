@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const session = (id, active = false) => ({ id, name: `Session ${id}`, created_at: "2026-11-24T09:00:00Z", active });
 
@@ -139,10 +139,37 @@ test("Capture says a session that records but receives nothing is not receiving"
 });
 
 test("an empty history says where the proxy records and where to point a client", () => {
-  const message = shown => fixture(["emptySessionMessage"], { shown }).context.emptySessionMessage();
-  assert.match(message("main"), /point any client at 127\.0\.0\.1:8080/);
-  assert.match(message("agent"), /point any client at 127\.0\.0\.1:18081/);
-  assert.equal(message("idle"), "No traffic reaches this session. The proxy on 127.0.0.1:8080 records into Session main.");
+  const shown = id => {
+    const { context } = fixture(["emptySessionMessage", "emptySessionActions"], { shown: id });
+    return [context.emptySessionMessage(), context.emptySessionActions()];
+  };
+  assert.equal(shown("main")[0], "No traffic yet");
+  assert.match(shown("main")[1], /or use the proxy <button type="button" data-copy-proxy="127\.0\.0\.1:8080"/);
+  assert.match(shown("agent")[1], /data-copy-proxy="127\.0\.0\.1:18081"/);
+  assert.equal(shown("idle")[0], "No traffic reaches this session. The proxy on 127.0.0.1:8080 records into Session main.");
+  assert.doesNotMatch(shown("idle")[1], /data-copy-proxy/, "no address leads here");
+});
+
+// It told the person to send traffic, which they had done, and kept none of it.
+test("an empty history says that capture is paused and offers to go on", () => {
+  const drawn = [];
+  const f = fixture(["emptySessionMessage", "emptySessionActions", "syncHttpCapturePill"], { shown: "agent", extra: {
+    document: { getElementById: () => element() }, renderSessionSidebar() {}, renderHistory: () => drawn.push("history"),
+  } });
+  const row = () => [f.context.emptySessionMessage(), f.context.emptySessionActions()];
+  f.state.runtime.http_capture_enabled = false;
+  assert.equal(row()[0], "Capture is paused.");
+  assert.match(row()[1], /^<button class="secondary-action" type="button" data-resume-capture>Resume<\/button>$/);
+  f.state._historyEntries = [];
+  f.context.syncHttpCapturePill();
+  assert.deepEqual(drawn, ["history"], "the row follows the state");
+  f.state.runtime.http_capture_enabled = true;
+  assert.equal(row()[0], "No traffic yet");
+  assert.match(row()[1], /^<span data-browser-launcher><\/span>/);
+  // Nothing reaches a session without a feed, paused or not.
+  const idle = fixture(["emptySessionMessage"], { shown: "idle" });
+  idle.state.runtime.http_capture_enabled = false;
+  assert.match(idle.context.emptySessionMessage(), /^No traffic reaches this session\./);
 });
 
 test("the activity read says where the listener records and which ports are open", () => {
@@ -179,6 +206,30 @@ test("the activity read says where the listener records and which ports are open
   assert.deepEqual(drawn, [], "a quiet poll leaves the sidebar alone too");
 });
 
+test("the window says that capture is not saved for as long as it is not", () => {
+  const f = fixture(["applySessionActivity", "updateProxyStatusIndicator"], {
+    extra: { sessionListRefresh: null, loadSessions: () => new Promise(() => {}), renderSessionSidebar() {}, renderSessionFeed() {} },
+  });
+  const notice = f.els.captureUnsaved = element();
+  const poll = unsaved => f.context.applySessionActivity([
+    { id: "main", name: "Session main", running: [], held: 0, active: true, ...unsaved.main && { unsaved: unsaved.main } },
+    { id: "agent", name: "Session agent", running: [], held: 0, active: false, proxy_port: 18081, proxy_port_open: true, ...unsaved.agent && { unsaved: unsaved.agent } },
+    { id: "idle", name: "Session idle", running: [], held: 0, active: false, proxy_port: 18082, proxy_port_open: false },
+  ]);
+  poll({ main: "the disk is full" });
+  assert.equal(notice.textContent, "Capture is not being saved: the disk is full");
+  assert.equal(notice.classes.has("hidden"), false);
+  poll({});
+  assert.equal(notice.classes.has("hidden"), true, "a write works again");
+  // Another session's trouble is said where that session is shown.
+  poll({ agent: "the disk is full" });
+  assert.equal(notice.classes.has("hidden"), true);
+  f.state.activeSession = f.sessions[1];
+  f.state.viewedSessionId = "agent";
+  f.context.updateProxyStatusIndicator();
+  assert.equal(notice.classes.has("hidden"), false);
+});
+
 test("the table of all sessions marks the session on screen and offers only what can be done", () => {
   const f = fixture(["renderDashboard", "sessionFindingCount", "formatSize"], {
     shown: "idle",
@@ -193,11 +244,16 @@ test("the table of all sessions marks the session on screen and offers only what
   f.context.els = new Proxy({ dashboardSessionsBody: body }, { get: (target, key) => target[key] ||= element() });
   f.state.selectedSessionId = null;
   f.context.renderDashboard();
-  const rows = Object.fromEntries([...body.innerHTML.matchAll(/<tr class="([^"]*)" data-id="([^"]+)">([^]*?)<\/tr>/g)]
+  const rows = Object.fromEntries([...body.innerHTML.matchAll(/<tr class="([^"]*)" data-id="([^"]+)"[^>]*>([^]*?)<\/tr>/g)]
     .map(match => [match[2], { classes: match[1], html: match[3] }]));
   assert.equal(f.state.selectedSessionId, "idle", "the selection starts on the session on screen");
   assert.match(rows.idle.classes, /session-active/);
   assert.doesNotMatch(rows.main.classes, /session-active/);
+  // The dot is the one of the session list: green where traffic arrives.
+  assert.deepEqual(Object.entries(rows).filter(([, row]) => /session-receiving/.test(row.classes)).map(([id]) => id), ["main", "agent"]);
+  f.context.state.sessionActivity.get("agent").capturePaused = true;
+  f.context.renderDashboard();
+  assert.match(body.innerHTML, /session-paused" data-id="agent"/);
   assert.match(rows.main.html, /<span class="session-sidebar-port in-table"[^>]*>:8080<\/span>/);
   assert.match(rows.agent.html, /<span class="session-sidebar-port in-table"[^>]*>:18081<\/span>/);
   // The session on screen needs no Open. A fed session is not deleted.
@@ -208,10 +264,16 @@ test("the table of all sessions marks the session on screen and offers only what
   assert.doesNotMatch(rows.agent.html, /session-delete-button/);
 });
 
-test("the session list runs the full height, with the tabs and the status bar beside it", () => {
+test("the session list and the agent panel reach the window's bottom", () => {
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
   const rule = selector => css.match(new RegExp(`^${selector.replace(".", "\\.")} \\{[^}]*\\}`, "m"))[0];
   assert.match(rule(".session-sidebar"), /grid-row: 1 \/ -1;/);
   assert.match(rule(".top-strip"), /grid-column: 2 \/ -1;/);
-  assert.match(rule(".status-bar"), /grid-column: 2 \/ -1;/);
+  // The tabs and what is below them: no third row, so nothing is under the panel.
+  assert.match(rule(".app-shell"), /grid-template-rows: auto minmax\(0, 1fr\);/);
+  assert.match(rule(".agent-panel"), /grid-row: 2;/);
+  assert.doesNotMatch(html, /class="status-bar"|openEventLogButton|eventLogStatus/);
+  assert.doesNotMatch(css, /^\s*\.status-(bar|left|link)\b/m);
+  assert.doesNotMatch(appSource, /openEventLogButton|eventLogStatus/);
 });

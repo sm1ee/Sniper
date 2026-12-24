@@ -7,6 +7,7 @@ use sniper::{
     config::AppConfig,
     model::{MessageRecord, TransactionRecord},
     state::AppState,
+    unread::{UnreadReason, UnreadTls},
 };
 use uuid::Uuid;
 
@@ -202,4 +203,72 @@ async fn saved_data_cli_confirms_selection_and_survives_restart() {
     assert_eq!(reopened.list_sessions().await[0].name, "Archive");
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+// The list of the UI, for a client that has no screen. It stays without the
+// hosts that the session passes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_tells_which_hosts_were_not_read() {
+    let dir = std::env::temp_dir().join(format!("sniper-unread-cli-{}", Uuid::new_v4()));
+    let state = Arc::new(
+        AppState::new(AppConfig {
+            data_dir: dir.clone(),
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 1024,
+        })
+        .unwrap(),
+    );
+    let session = state.session().await;
+    for host in ["pay.example.com", "api.example.com", "api.example.com"] {
+        let message = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
+        let mut row = TransactionRecord::tunnel(
+            chrono::Utc::now(),
+            format!("{host}:443"),
+            Some(200),
+            1,
+            message,
+            Vec::new(),
+        );
+        row.client_address = Some("192.0.2.7".parse().unwrap());
+        row.unread = Some(UnreadTls {
+            host: host.into(),
+            reason: UnreadReason::CertificateRefused,
+        });
+        session.store.insert(row).await;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let app = sniper::api::router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (ok, output) = call(&api, &dir, "capture.http.unread", json!({}), &[]).await;
+    assert!(ok, "{output}");
+    assert_eq!(output["meta"]["session_id"], json!(session.id()));
+    let mut hosts = output["data"]["hosts"].clone();
+    for host in hosts.as_array_mut().unwrap() {
+        assert!(host.as_object_mut().unwrap().remove("last_at").is_some());
+    }
+    assert_eq!(
+        hosts,
+        json!([
+            {"host":"api.example.com","connections":2,"reason":"certificate_refused"},
+            {"host":"pay.example.com","connections":1,"reason":"certificate_refused"},
+        ])
+    );
+    assert_eq!(output["data"]["likely_cause"], "ca_not_trusted");
+
+    let mut settings = session.runtime.snapshot().await;
+    settings.passthrough_hosts = vec!["api.example.com".into()];
+    session.runtime.replace_snapshot(settings).await;
+    let input = json!({"session_id":session.id()});
+    let (ok, output) = call(&api, &dir, "capture.http.unread", input, &[]).await;
+    assert!(ok, "{output}");
+    assert_eq!(output["data"]["hosts"].as_array().unwrap().len(), 1);
+    assert_eq!(output["data"]["hosts"][0]["host"], "pay.example.com");
+    assert_eq!(output["data"]["likely_cause"], Value::Null);
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
 }

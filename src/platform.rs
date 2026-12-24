@@ -22,8 +22,10 @@ pub fn default_data_dir() -> PathBuf {
 /// and its response while each capture waits for the one before it. That was
 /// most of what the proxy added to a request. `F_BARRIERFSYNC` hands the write
 /// to the drive and orders it before every later one, as Apple advises for
-/// write-ahead logs: a crash of the app or of the system leaves the journal
-/// whole, and a power cut can lose its last lines but never one before them.
+/// write-ahead logs. A crash or a kill of the app loses nothing that was written.
+/// Captured rows share a sync (`SYNC_WITHIN` in `store.rs`), so a crash of the
+/// system or a power cut can lose the last 50 ms of them, and a power cut what
+/// the drive still held of the lines synced last too, but never one before them.
 /// A full sync written later, as every snapshot is, flushes them too.
 pub fn sync_journal(file: &fs::File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
@@ -131,7 +133,49 @@ pub(crate) fn open_private_append_file(path: &Path, sync_new_parent: bool) -> io
     Ok(file)
 }
 
+/// Directories whose files are copied each time one of them is about to be
+/// replaced, and where the copies go: what a crash at that moment leaves.
+#[cfg(test)]
+pub(crate) static CRASHES_DURING: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A load goes by which file is newer, and only macOS keeps that in a copy.
+#[cfg(test)]
+pub(crate) fn copy_with_its_time(from: &Path, to: &Path) {
+    fs::write(to, fs::read(from).unwrap()).unwrap();
+    let written = fs::metadata(from).unwrap().modified().unwrap();
+    let copy = fs::File::options().write(true).open(to).unwrap();
+    copy.set_modified(written).unwrap();
+}
+
+#[cfg(test)]
+fn copy_for_a_crash(to: &Path) {
+    for (dir, copies) in CRASHES_DURING.lock().unwrap().iter() {
+        if to.parent() != Some(dir) {
+            continue;
+        }
+        let number = fs::read_dir(copies).map_or(0, |made| made.count());
+        let copy = copies.join(format!(
+            "{number}-{}",
+            to.file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir_all(&copy).unwrap();
+        for file in fs::read_dir(dir).unwrap().map(Result::unwrap) {
+            if file.file_type().unwrap().is_file() {
+                copy_with_its_time(&file.path(), &copy.join(file.file_name()));
+            }
+        }
+    }
+}
+
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        if (crate::store::FULL_DISKS.lock().unwrap().iter()).any(|full| full == to.as_ref()) {
+            return Err(io::ErrorKind::StorageFull.into());
+        }
+        copy_for_a_crash(to.as_ref());
+    }
     #[cfg(not(windows))]
     {
         fs::rename(from, to)

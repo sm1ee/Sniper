@@ -18,7 +18,7 @@ function fixture() {
   const state = { activeSession: { id: "session-a" }, activeTool: "proxy", activeProxyTab: "http-history", settings: {} };
   const els = { findingsBadge: { textContent: "", title: "", classList: {
     toggle(name, enabled) { if (enabled) hidden.add(name); else hidden.delete(name); },
-  } }, findingsClearButton: {} };
+  } }, findingsClearButton: { addEventListener(_name, callback) { this.click = callback; } } };
   const names = ["currentSessionId", "sessionQueryPath", "jsonArray", "loadFindings", "updateFindingsBadgeOnly",
     "fetchFindingsCount", "updateFindingsBadge", "formatCappedCount", "retainedEntriesCap", "handleFindingEvent",
     "scheduleFindingsBadgeRefresh", "scheduleFindingsListRefresh", "resetFindingsUiState"];
@@ -74,16 +74,20 @@ function fixture() {
     assert.ok(start >= 0 && end > start);
     const reads = context.fetch;
     context.fetch = (url, options) => {
+      if (url.startsWith("/api/findings/count") && !options) return Promise.resolve(response({ count: 9, beyond_rescan: 0 }));
       if (!options) return reads(url);
       assert.equal(url, "/api/findings/clear"); assert.deepEqual({ ...options }, { method: "POST" });
       return Promise.resolve(response({}));
     };
     context.sessionWritePath = path => path;
     context.requireOkResponse = async result => assert.equal(result.ok, true);
-    context.onClickWithProgress = (button, callback) => { button.click = callback; };
+    context.withButtonProgress = (_button, work) => work();
+    context.workspaceStateGeneration = 0;
+    let cleared;
+    context.showConfirmDialog = (_message, onConfirm) => { cleared = onConfirm(); };
     context.showToast = () => assert.fail("The mocked acknowledgement must succeed");
     vm.runInContext(appSource.slice(start, end), context);
-    return els.findingsClearButton.click;
+    return async () => { await els.findingsClearButton.click(); context.fetch = reads; await cleared; };
   }
   return { context, state, els, requests, rendered, errors, timers, badgeWrites, read, setBadge,
     standalone, list, event, runTimers, snapshot, bindMockAcknowledgedClear };
@@ -269,7 +273,7 @@ test("count remains session-global and capped display remains unchanged", async 
   const f = fixture(); f.state.settings.max_entries = 3;
   f.els.findingsFilterSearch = { value: "hidden locally" }; f.els.findingsFilterSeverity = { value: "info" };
   await complete(f.list(), 3, rows(1));
-  assert.equal(f.snapshot().text, "3+"); assert.match(f.snapshot().title, /^3 findings retained/);
+  assert.equal(f.snapshot().text, "3+"); assert.match(f.snapshot().title, /^The newest 3\. Older ones were dropped\.$/);
   assert.equal(f.requests.length, 2);
   for (const request of f.requests) assert.doesNotMatch(request.url, /severity|category|search|scope/);
 });

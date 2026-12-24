@@ -22,6 +22,13 @@ pub const MAX_EXAMPLE_CHARS: usize = 80;
 /// Body bytes parsed per row; a longer body is parsed from its start.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
+/// Newest rows of the endpoint's path whose answers are read for what no
+/// request sends.
+pub const MAX_ANSWERS: usize = 50;
+pub const MAX_RETURNED: usize = 50;
+/// A longer value is a part of the page's data, and no field to set.
+const MAX_RETURNED_VALUE_BYTES: usize = 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EndpointParameter {
     pub name: String,
@@ -62,6 +69,20 @@ pub(crate) fn wider_type(a: &'static str, b: &'static str) -> &'static str {
     }
 }
 
+/// A field that the JSON answers for a path have and no request to it sent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ReturnedField {
+    pub name: String,
+    /// Answers that had it.
+    pub rows: usize,
+    /// As the newest of them had it.
+    pub value: serde_json::Value,
+    /// It stood beside an object that the requests send, as `user` in
+    /// `{"user": {…}}`, and not in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beside_wrapper: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EndpointParameters {
     pub schema_version: u32,
@@ -82,6 +103,13 @@ pub struct EndpointParameters {
     /// their query strings still count.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unread_bodies: usize,
+    /// For a POST, PUT or PATCH: what its server may take although no request
+    /// of the session sends it, the most often returned first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<ReturnedField>,
+    /// The newest request to the endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<Uuid>,
 }
 
 fn is_zero(value: &usize) -> bool {
@@ -103,6 +131,8 @@ impl EndpointParameters {
             parameters: Vec::new(),
             omitted_parameters: 0,
             unread_bodies: 0,
+            returned: Vec::new(),
+            newest: None,
         }
     }
 
@@ -133,6 +163,15 @@ struct DiskRequestRow {
     id: Uuid,
     #[serde(default)]
     request: Option<DiskRequest>,
+}
+
+#[derive(Deserialize)]
+struct DiskRow {
+    id: Uuid,
+    #[serde(default)]
+    request: Option<DiskRequest>,
+    #[serde(default)]
+    response: Option<DiskRequest>,
 }
 
 #[derive(Deserialize)]
@@ -206,14 +245,7 @@ pub(crate) fn read_request_body(
     locator: BodyLocator,
     record_id: Uuid,
 ) -> Option<String> {
-    let len = locator.len as usize;
-    if len == 0 || len > MAX_ROW_BYTES {
-        return None;
-    }
-    file.seek(SeekFrom::Start(locator.offset)).ok()?;
-    let mut bytes = vec![0u8; len];
-    file.read_exact(&mut bytes).ok()?;
-    let row: DiskRequestRow = serde_json::from_slice(&bytes).ok()?;
+    let row: DiskRequestRow = read_row(file, locator)?;
     let request = row.request?;
     if row.id != record_id {
         return None;
@@ -226,6 +258,34 @@ pub(crate) fn read_request_body(
         )
         .unwrap_or_default(),
     )
+}
+
+fn read_row<T: serde::de::DeserializeOwned>(file: &mut File, locator: BodyLocator) -> Option<T> {
+    let len = locator.len as usize;
+    if len == 0 || len > MAX_ROW_BYTES {
+        return None;
+    }
+    file.seek(SeekFrom::Start(locator.offset)).ok()?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// One retained row's request body, and its response body as it is.
+pub(crate) fn read_bodies(
+    file: &mut File,
+    locator: BodyLocator,
+    record_id: Uuid,
+) -> Option<(String, String)> {
+    let row: DiskRow = read_row(file, locator)?;
+    let request = row.request.filter(|_| row.id == record_id)?;
+    let sent = decode_parameter_body(
+        &request.body_preview,
+        &request.body_encoding,
+        request.content_type.as_deref(),
+    );
+    let answered = row.response.map(|response| response.body_preview);
+    Some((sent.unwrap_or_default(), answered.unwrap_or_default()))
 }
 
 /// One matching row: its query, and its body or where to read it.
@@ -374,6 +434,105 @@ impl ParameterTally {
         let omitted = parameters.len().saturating_sub(MAX_PARAMETERS);
         parameters.truncate(MAX_PARAMETERS);
         (parameters, omitted)
+    }
+}
+
+/// The names that the requests to a path sent, and its JSON answers.
+#[derive(Default)]
+pub(crate) struct ReturnedTally {
+    sent: BTreeSet<String>,
+    /// Those of them that were sent with an object.
+    wrappers: BTreeSet<String>,
+    answers: Vec<serde_json::Value>,
+}
+
+impl ReturnedTally {
+    pub(crate) fn sent(&mut self, query: Option<&str>, content_type: Option<&str>, body: &str) {
+        let mut tally = ParameterTally::default();
+        tally.add_row(query, content_type, body);
+        self.sent.extend(tally.by_key.into_keys().map(|key| key.1));
+        // `{"user": {"name": …}}` sends the name too.
+        if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(body) {
+            for (name, value) in fields {
+                if let serde_json::Value::Object(fields) = value {
+                    self.sent.extend(fields.into_iter().map(|field| field.0));
+                    self.wrappers.insert(name);
+                }
+            }
+        }
+    }
+
+    /// The newest first.
+    pub(crate) fn answered(&mut self, body: &str) {
+        self.answers.extend(serde_json::from_str(body));
+    }
+
+    pub(crate) fn finish(self) -> Vec<ReturnedField> {
+        use serde_json::{Map, Value};
+        fn objects(value: &Value) -> Vec<&Map<String, Value>> {
+            match value {
+                Value::Object(fields) => vec![fields],
+                Value::Array(items) => items.iter().take(20).filter_map(Value::as_object).collect(),
+                _ => Vec::new(),
+            }
+        }
+        let read = |value| {
+            let mut fields: BTreeMap<&str, &Value> = BTreeMap::new();
+            for object in objects(value) {
+                for (name, value) in object {
+                    fields.entry(name).or_insert(value);
+                }
+            }
+            let known = fields.keys().filter(|name| self.sent.contains(**name));
+            (known.count(), fields)
+        };
+        let is_wrapper = |name: &str| self.wrappers.contains(name);
+        let mut found: BTreeMap<&str, (usize, &Value, bool)> = BTreeMap::new();
+        for answer in &self.answers {
+            // What was asked about is the object with the most of the names
+            // that were sent: the answer, or what a wrapper of it has.
+            let whole = read(answer);
+            let parts: Vec<_> = (answer.as_object().into_iter().flatten())
+                .map(|(name, value)| (name, read(value)))
+                .collect();
+            let most = (parts.iter().map(|part| part.1 .0)).fold(whole.0, usize::max);
+            if most == 0 {
+                continue;
+            }
+            // `{"user": {"name": …}}` has one name of each. That is about the
+            // user, and about what stands beside it.
+            let mut known = whole.1.keys().filter(|name| self.sent.contains(**name));
+            let both = known.all(|name| is_wrapper(name));
+            let part = (parts.into_iter()).find(|(name, (known, _))| {
+                *known == most && (whole.0 < most || both && is_wrapper(name))
+            });
+            let about = part.map(|part| part.1).into_iter().chain([whole]);
+            let mut fields = BTreeMap::new();
+            for (_, object) in about.filter(|it| it.0 == most) {
+                let beside = object.keys().any(|name| is_wrapper(name));
+                for (name, value) in object {
+                    fields.entry(name).or_insert((value, beside));
+                }
+            }
+            for (name, (value, beside)) in fields {
+                found.entry(name).or_insert((0, value, beside)).0 += 1;
+            }
+        }
+        let mut returned: Vec<_> = found
+            .into_iter()
+            .filter(|(name, (_, value, _))| {
+                !self.sent.contains(*name) && value.to_string().len() <= MAX_RETURNED_VALUE_BYTES
+            })
+            .map(|(name, (rows, value, beside_wrapper))| ReturnedField {
+                name: name.into(),
+                rows,
+                value: value.clone(),
+                beside_wrapper,
+            })
+            .collect();
+        returned.sort_by_key(|field| std::cmp::Reverse(field.rows));
+        returned.truncate(MAX_RETURNED);
+        returned
     }
 }
 
@@ -565,6 +724,126 @@ mod tests {
             3,
             "the panel still lists them"
         );
+    }
+
+    // A server that binds what it gets to the object it answers with takes
+    // more than the page sends.
+    #[test]
+    fn a_field_that_is_returned_and_never_sent_is_found() {
+        let json = Some("application/json");
+        let form = Some("application/x-www-form-urlencoded");
+        for (why, sent, answers, expected) in [
+            (
+                "the object itself",
+                vec![(json, r#"{"name":"A","email":"a@example.com"}"#)],
+                vec![r#"{"name":"A","email":"a@example.com","role":"member","is_admin":false}"#],
+                r#"is_admin=false role="member""#,
+            ),
+            (
+                "in a wrapper, beside something else",
+                vec![(json, r#"{"name":"A"}"#)],
+                vec![r#"{"ok":true,"user":{"name":"A","credit":0},"links":{"self":"/me"}}"#],
+                "credit=0",
+            ),
+            (
+                "in a list",
+                vec![(json, r#"{"item":7,"count":1}"#)],
+                vec![r#"{"orders":[{"item":7,"count":1,"total":4200},{"item":8,"paid":true}]}"#],
+                "paid=true total=4200",
+            ),
+            (
+                "the most often returned first, as the newest had it",
+                vec![(form, "name=A")],
+                vec![
+                    r#"{"name":"A","plan":"pro"}"#,
+                    r#"{"name":"A","plan":"free","beta":true}"#,
+                ],
+                r#"plan="pro" beta=true"#,
+            ),
+            (
+                "one request sent it",
+                vec![
+                    (json, r#"{"name":"A"}"#),
+                    (json, r#"{"name":"A","plan":"pro"}"#),
+                ],
+                vec![r#"{"name":"A","plan":"pro"}"#],
+                "",
+            ),
+            (
+                "sent in a wrapper",
+                vec![(json, r#"{"user":{"name":"A","plan":"pro"}}"#)],
+                vec![r#"{"user":{"name":"A","plan":"pro","role":"member"}}"#],
+                r#"role="member""#,
+            ),
+            (
+                "the one field of a wrapper",
+                vec![(json, r#"{"user":{"name":"B"}}"#)],
+                vec![r#"{"user":{"id":7,"name":"B","admin":false}}"#],
+                "admin=false id=7",
+            ),
+            (
+                "beside an object that was sent, and in it",
+                vec![(json, r#"{"preferences":{"theme":"dark"}}"#)],
+                vec![r#"{"name":"A","preferences":{"theme":"dark","beta":1},"role":"member"}"#],
+                r#"beta=1 +name="A" +role="member""#,
+            ),
+            (
+                "that object is one name of many",
+                vec![
+                    (json, r#"{"preferences":{"theme":"dark"}}"#),
+                    (json, r#"{"name":"A"}"#),
+                ],
+                vec![r#"{"name":"A","preferences":{"theme":"dark"},"role":"member"}"#],
+                r#"+role="member""#,
+            ),
+            // The server takes `{"user": {…}}` and answers with the user.
+            (
+                "without the wrapper",
+                vec![(json, r#"{"user":{"name":"B"}}"#)],
+                vec![r#"{"id":7,"name":"B","admin":false}"#],
+                "admin=false id=7",
+            ),
+            (
+                "one name in both, and another object with the name that was sent",
+                vec![(json, r#"{"user":{"name":"B"}}"#)],
+                vec![r#"{"id":1,"team":{"name":"C","size":3},"user":{"id":7,"name":"B"}}"#],
+                r#"id=7 +team={"name":"C","size":3}"#,
+            ),
+            // The answer is about something else than what was sent.
+            (
+                "a sign-in",
+                vec![(json, r#"{"user":"a","password":"b"}"#)],
+                vec![r#"{"token":"c","expires":3600}"#],
+                "",
+            ),
+            (
+                "no JSON",
+                vec![(json, r#"{"name":"A"}"#)],
+                vec!["<p>name</p>", "", r#""name""#, r#"["name"]"#],
+                "",
+            ),
+        ] {
+            let mut tally = ReturnedTally::default();
+            for (kind, body) in sent {
+                tally.sent(None, kind, body);
+            }
+            for answer in answers {
+                tally.answered(answer);
+            }
+            let found: Vec<_> = (tally.finish().iter())
+                .map(|it| {
+                    let beside = if it.beside_wrapper { "+" } else { "" };
+                    format!("{beside}{}={}", it.name, it.value)
+                })
+                .collect();
+            assert_eq!(found.join(" "), expected, "{why}");
+        }
+        // A list of the account's orders is no field that a request would set.
+        let mut tally = ReturnedTally::default();
+        tally.sent(Some("name=A"), None, "");
+        let orders = vec![1; 2_000];
+        tally.answered(&serde_json::json!({"name": "A", "orders": orders}).to_string());
+        assert!(tally.finish().is_empty());
     }
 
     #[test]

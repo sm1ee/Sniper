@@ -1,10 +1,11 @@
 # Passive scanner configuration
 
 The `scanner` commands manage the passive checks on captured response body
-previews and on request and response headers. They send no traffic. A change
-applies to traffic processed afterwards and keeps existing findings. **Rescan**
-in Findings applies the current rules to retained history and replaces the
-session's findings.
+previews and on request and response headers. They send no traffic, and pass
+over what a browser sent by itself, such as a request for an update, unless the
+Scope names its host. A change applies to traffic processed afterwards and keeps
+existing findings. **Rescan** in Findings applies the current rules to retained
+history and replaces the session's findings.
 
 ## CLI
 
@@ -58,6 +59,44 @@ blank IDs, names or patterns, and empty patches are rejected. `get`, `update`
 and `delete` match the exact ID, and `create` rejects a duplicate ID. Writes
 keep custom rule order and unrelated settings. Stored patterns and text can hold
 sensitive values, so review `list` and `get` output before you share it.
+
+## JWTs signed with a known secret
+
+The `jwt` rule also tries a list of secrets on the HS256, HS384 and HS512 tokens
+it sees: the empty secret, the examples of jwt.io and of common libraries and
+frameworks, defaults that servers ship with, and plain words. Each is tried as
+text and as Base64. Nothing is sent. A match is one **High** finding for each host
+and secret, with the secret in it. To use one, paste the token into **Tools ▸
+JWT**, edit it, and enter the secret as the **Signing key**: **Sign** gives the
+token with a new signature.
+
+The list is tried once for a host, algorithm, key ID and issuer until Sniper
+restarts, and **Rescan** tries it again. Of the requests you send from Sniper only
+the response counts, since a token in them can be one you signed.
+
+## Input that comes back unescaped
+
+The `input` rule compares what a request sent with the HTML it got. Send `x"<b>`
+in a field, a Replay tab or a Fuzzer list, and a **Medium** finding such as
+`q comes back unescaped` names each parameter that the page has as it was sent,
+where a browser reads the `<` as markup or the quote ends the attribute or the
+script string around it. There is one for each endpoint and parameter. Values are
+read from the query, a form or JSON.
+
+A value that comes back harmless is no finding, nor is text that an earlier page
+of the endpoint had without the parameter. A quote sent alone, as each page has
+some, counts only against such an earlier page. A field that is meant to take HTML,
+as a page editor's is, gives one too. Pages over 1 MiB are not read.
+
+## Sign-in links sent to another site
+
+An analytics script sends the address of the page it is on. On the way back from
+a sign-in, or on the page of a reset mail, that address has a code or a token in
+it. The `auth` rule reads the query, the `Referer`, and the form or JSON of each
+request to another site, and `Sign-in link sent to another site` is a **Medium**
+finding for the site that gets such an address of a host in Scope. The evidence
+names the parameter and the page, without the value. The identity provider, hosts
+in a Scope that you set, and requests you send from Sniper do not count.
 
 ## `call` operations
 

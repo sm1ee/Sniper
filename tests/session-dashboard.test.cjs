@@ -16,7 +16,7 @@ function fixture() {
     // No workspace is loaded, as at start-up, unless a test says otherwise.
     workspaceLoaded: false,
     fetch: async () => response([]),
-    requireOkResponse: async res => { if (!res.ok) throw new Error("Failed to load sessions."); },
+    requireOkResponse: async res => { if (!res.ok) throw new Error("Could not load the sessions."); },
     renderDashboard: () => rendered.push([...state.sessions]),
     handleWorkspaceActionError: error => errors.push(error),
     console: { error() {} },
@@ -82,42 +82,42 @@ function dashboardFixture(sessions, selectedSessionId) {
 test("refreshing away a selected saved session selects the displayed active session", () => {
   const f = dashboardFixture([session("fixture-active", true)], "fixture-removed");
   f.context.renderDashboard();
-  assert.equal(f.state.selectedSessionId, "fixture-active", "Open storage must target the session that is displayed");
-  assert.equal(f.els.dashboardCurrentSessionPath.textContent, "/fixture/sessions/fixture-active");
+  assert.equal(f.state.selectedSessionId, "fixture-active", "the detail is of a session that is displayed");
+  assert.match(f.els.dashboardDetail.innerHTML, /<h3>[^<]*fixture-active/);
 });
 
 test("refresh preserves a selected saved session that still exists", () => {
   const f = dashboardFixture([session("fixture-active", true), session("fixture-stored")], "fixture-stored");
   f.context.renderDashboard();
   assert.equal(f.state.selectedSessionId, "fixture-stored");
-  assert.equal(f.els.dashboardCurrentSessionPath.textContent, "/fixture/sessions/fixture-stored");
+  assert.match(f.els.dashboardDetail.innerHTML, /<h3>[^<]*fixture-stored/);
 });
 
 test("an empty refreshed list clears an obsolete selection", () => {
   const f = dashboardFixture([], "fixture-removed");
   f.context.renderDashboard();
   assert.equal(f.state.selectedSessionId, null);
-  assert.equal(f.els.dashboardCurrentSessionStorage.hidden, true, "no session, so no storage line");
+  assert.equal(f.els.dashboardDetail.innerHTML, "");
 });
 
-// The session in use carries a dot; only the others can be opened or deleted.
+// The session in use has its name in bold; only the others can be opened or deleted.
 test("only the sessions not in use offer Open and Delete", () => {
   const f = dashboardFixture([session("fixture-active", true), session("fixture-stored")], "fixture-active");
   f.context.renderDashboard();
   const [active, stored] = f.els.dashboardSessionsBody.innerHTML.split("</tr>");
-  assert.match(active, /class="history-row selected session-active"/);
+  assert.match(active, /class="history-row selected session-active session-receiving" data-id="fixture-active" aria-current="true"/);
   assert.doesNotMatch(active, /session-open-button|session-delete-button|>Active</);
   assert.match(stored, /session-open-button[^]*session-delete-button/);
-  assert.equal(f.els.dashboardCurrentSessionStorage.hidden, false);
 });
 
 // A session is made with the list's +, so the page has no New session of its own.
-test("All sessions is one list with its actions in the header", () => {
+test("All sessions starts with its numbers; what is done to the list is beside its tab", () => {
   const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
-  const shell = html.slice(html.indexOf('id="sessionAllPanel"'), html.indexOf('id="proxyShell"'));
-  assert.match(shell, /<h2>Sessions<\/h2>/);
+  const page = html.slice(html.indexOf('id="dashboardShell"'), html.indexOf('id="proxyShell"'));
+  const shell = page.slice(page.indexOf('id="sessionAllPanel"')), head = page.slice(0, page.indexOf('class="dashboard-shell"'));
+  assert.match(shell, /^id="sessionAllPanel">\s*<div class="dashboard-tiles" id="dashboardTiles">/);
   // Reload stays reachable: the recovery messages tell people to use it.
-  assert.match(shell, /<details class="more-menu"[^]*id="dashboardReloadSessionsButton"[^>]*>Reload sessions<\/button>/);
+  assert.match(head, /<details class="more-menu hidden" id="dashboardSessionsMore"[^]*id="dashboardReloadSessionsButton"[^>]*>Reload sessions<\/button>/);
   for (const gone of ["Status", "Requests", "Websockets", "Events", "Fuzzer", "Rules", "Created", "Opened"]) {
     assert.doesNotMatch(shell, new RegExp(`id="dashboardCurrentSession${gone}"`), gone);
   }
@@ -129,12 +129,12 @@ test("a refreshed dashboard never restores a removed selection from a stale work
   f.state.activeSession = session("fixture-old-active", true);
   f.context.renderDashboard();
   assert.equal(f.state.selectedSessionId, "fixture-new-active");
-  assert.equal(f.els.dashboardCurrentSessionPath.textContent, "/fixture/sessions/fixture-new-active");
+  assert.match(f.els.dashboardDetail.innerHTML, /<h3>[^<]*fixture-new-active/);
   assert.equal(f.state.activeSession.id, "fixture-old-active", "render must not change workspace write ownership");
 });
 
-// The mark is the session on screen. Where the proxy listener records is the
-// port beside a name, and the two can be different sessions.
+// The bold name is the session on screen. Where the proxy listener records has
+// the dot and the port, and the two can be different sessions.
 test("the dashboard marks the session on screen and names the port where the proxy records", () => {
   const f = dashboardFixture([session("fixture-new-active", true), session("fixture-old-active")], "fixture-old-active");
   f.state.activeSession = session("fixture-old-active");
@@ -142,9 +142,9 @@ test("the dashboard marks the session on screen and names the port where the pro
   f.context.renderDashboard();
   assert.equal(f.state.selectedSessionId, "fixture-old-active");
   const html = f.els.dashboardSessionsBody.innerHTML;
-  assert.match(html, /session-active" data-id="fixture-old-active"/);
-  assert.doesNotMatch(html, /session-active" data-id="fixture-new-active"/);
-  const row = id => html.match(new RegExp(`data-id="${id}">([^]*?)</tr>`))[1];
+  assert.match(html, /session-active" data-id="fixture-old-active" aria-current="true"/);
+  assert.match(html, /class="history-row session-receiving" data-id="fixture-new-active">/);
+  const row = id => html.match(new RegExp(`data-id="${id}"[^>]*>([^]*?)</tr>`))[1];
   assert.match(row("fixture-new-active"), /<span class="session-sidebar-port in-table"[^>]*>:8080<\/span>/);
   assert.doesNotMatch(row("fixture-old-active"), /session-sidebar-port/);
 });
@@ -341,15 +341,6 @@ test("errors from leaving a deleted session are not swallowed by a newer list", 
   const rejected = assert.rejects(first, /Fixture transition error/);
   change.reject(new Error("Fixture transition error"));
   await rejected;
-});
-
-// The header line was "<name> is stored in <path>"; the selected row and the
-// detail below already name the session.
-test("the storage line is the selected session's path and Open", () => {
-  const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
-  const line = html.match(/<p class="dashboard-storage" id="dashboardCurrentSessionStorage">([^]*?)<\/p>/)[1];
-  assert.doesNotMatch(line, /stored in|dashboardCurrentSessionName/);
-  assert.match(line, /^<span class="dashboard-storage-path" id="dashboardCurrentSessionPath">Loading…<\/span> <button class="session-path-open-btn" id="dashboardOpenStorageBtn" type="button">Open<\/button>$/);
 });
 
 // Double-click a name (or Rename in its menu) edits it in place; Enter or

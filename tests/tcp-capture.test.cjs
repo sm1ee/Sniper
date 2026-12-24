@@ -120,7 +120,7 @@ test("old detail errors are ignored and current detail failure does not erase li
   f.requests[2].resolve([{id:"x",target:"127.0.0.1",status:"open"}]);await tick();
   f.requests[3].resolve({},404);await poll;
   assert.match(f.get("tcpHistoryError").textContent,/404/);
-  assert.match(f.get("tcpListenerStatus").textContent,/1 listening/);
+  assert.equal(f.get("tcpListenerStatus").textContent,"");
   f.requests[0].resolve({},500);await old;
   assert.match(f.get("tcpHistoryError").textContent,/404/);
   assert.doesNotMatch(f.get("tcpHistoryError").textContent,/500/);
@@ -177,7 +177,7 @@ test("full history distinguishes listener on from new accepts and retains pendin
 test("normal listener, stopped full history and storage recovery have truthful status", async () => {
   const f = fixture();
   await pollStatus(f, {...runningStatus,history_count:255});
-  assert.equal(f.get("tcpListenerStatus").textContent,"1 listening");
+  assert.equal(f.get("tcpListenerStatus").textContent,"");
   assert.equal(f.get("tcpSettingsError").textContent,"");
   await pollStatus(f, {...status,history_count:256});
   assert.equal(f.get("tcpListenerStatus").textContent,"History full (256/256)");
@@ -200,7 +200,7 @@ test("session switch clears cap and pending counts and ignores stale full respon
   assert.doesNotMatch(f.get("tcpHistoryStatus").textContent,/blocked|pending|Listener off/);
   await pollStatus(f,status);
   f.requests[index].resolve({...runningStatus,history_count:256}); f.requests[index+1].resolve([{id:"old",pending_count:9}]); await stale;
-  assert.equal(f.get("tcpListenerStatus").textContent,"No listeners");
+  assert.equal(f.get("tcpListenerStatus").textContent,"");
   assert.equal(f.get("tcpSettingsError").textContent,"");
   assert.doesNotMatch(f.get("tcpHistoryStatus").textContent,/blocked|pending/);
 });
@@ -261,7 +261,7 @@ test("a listener that is on in a session nothing reaches says so, and is not sho
   // The section says the same, not "Off" beside a switch that is on.
   assert.equal(idle.get("tcpListenerStatus").textContent, "Not receiving");
   await pollStatus(idle, {...status, listeners:[listener("l1", 9000, {enabled:false, running:false})]});
-  assert.equal(idle.get("tcpListenerStatus").textContent, "Off");
+  assert.equal(idle.get("tcpListenerStatus").textContent, "");
   await pollStatus(idle, waiting);
   // One that did not start says why, whatever the session receives.
   await pollStatus(idle, twoListeners);
@@ -347,17 +347,17 @@ test('active cap shows waiting admission, preserves controls and clears after sl
   assert.equal(f.get('tcpSettingsError').textContent,'');
   assert.ok(f.requests.every(r=>!r.options));
   await pollStatus(f,{...runningStatus,active_count:31,active_limit:32});
-  assert.equal(f.get('tcpListenerStatus').textContent,'1 listening');
+  assert.equal(f.get('tcpListenerStatus').textContent,"");
   await pollStatus(f,{...runningStatus,active_count:32,active_limit:32,history_count:256});
   assert.match(f.get('tcpListenerStatus').textContent,/History full/);
   assert.doesNotMatch(f.get('tcpListenerStatus').textContent,/new ones wait/);
   await pollStatus(f,{...status,active_count:32,active_limit:32});
-  assert.equal(f.get('tcpListenerStatus').textContent,'No listeners');
+  assert.equal(f.get('tcpListenerStatus').textContent,"");
 });
 test('a UDP listener at its cap makes no client wait', async()=>{
   const f=fixture(), udp={...runningStatus.listeners[0],settings:{...runningStatus.listeners[0].settings,protocol:"udp"}};
   await pollStatus(f,{...runningStatus,listeners:[udp],active_count:32,active_limit:32});
-  assert.equal(f.get('tcpListenerStatus').textContent,'1 listening');
+  assert.equal(f.get('tcpListenerStatus').textContent,"");
   await pollStatus(f,{...runningStatus,listeners:[udp,...runningStatus.listeners],active_count:64,active_limit:64});
   assert.equal(f.get('tcpListenerStatus').textContent,'64 of 64 connections; new ones wait');
 });
@@ -366,7 +366,7 @@ test('session switch clears active cap and rejects late status', async()=>{
   const poll=f.controller.refresh(),index=f.requests.length-2;
   f.session('b');f.controller.reset();await pollStatus(f,status);
   f.requests[index].resolve({...runningStatus,active_count:32,active_limit:32});f.requests[index+1].resolve([]);await poll;
-  assert.equal(f.get('tcpListenerStatus').textContent,'No listeners');
+  assert.equal(f.get('tcpListenerStatus').textContent,"");
   assert.doesNotMatch(f.get('tcpHistoryStatus').textContent,/new ones wait/);
 });
 
@@ -471,9 +471,10 @@ test("listener rows show where they listen, where they go and why one is not run
     ["127.0.0.1:9001", "127.0.0.1:9100", "Local port 9001 is already in use. Choose another Local port or stop the listener using it."],
     ["127.0.0.1:9002", "127.0.0.1:9100", "Off"]]);
   assert.equal(f.get("tcpListenerRows").children[1].children[3].className, "tcp-listener-error");
-  assert.equal(f.get("tcpListenerStatus").textContent, "1 listening");
+  assert.equal(f.get("tcpListenerStatus").textContent, "");
   await pollStatus(f, status);
-  assert.equal(f.get("tcpListenerRows").children[0].children[0].textContent, "No listeners");
+  // Without a listener there is the head and "Add".
+  assert.equal(f.get("tcpListenerShell").hidden, true);
 });
 test("a row click edits a listener; Save keeps it on or off; Remove deletes it", async () => {
   const f = fixture();
@@ -535,8 +536,14 @@ test("Clear asks first, then removes ended connections; unrecorded ones are coun
   asked[0].run();
   assert.match(f.requests[2].path, /^\/api\/tcp\/connections\?session_id=a&expected_active_session_id=a$/);
   assert.equal(f.requests[2].options.method, "DELETE");
+});
+test("Clear is off while every connection is live, and on when none is listed", async () => {
+  const f = fixture();
   await pollStatus(f, runningStatus, [{id:"b", status:"open"}]);
   assert.equal(f.get("tcpClearHistory").disabled, true, "live connections are not cleared");
+  // A record that could not be read is not listed, and a clear removes it.
+  await pollStatus(f, runningStatus, []);
+  assert.equal(f.get("tcpClearHistory").disabled, false, "a record that was set aside can be cleared");
 });
 test("detail says when a connection went through the proxy, and what a self-target means", async () => {
   const f = fixture(); f.get("tcpDirection").value = "both";

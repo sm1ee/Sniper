@@ -8,7 +8,7 @@ function fixture({ ready = true, sizePx = 12 } = {}) {
     state: { displaySettings: { sizePx, theme: "graphite" } },
     displaySettingsReady: ready,
     applyDisplaySettingsState: () => calls.push("apply"),
-    hydrateDisplaySettingsForm: (options) => calls.push(["form", options.preserveDraft]),
+    hydrateDisplaySettingsForm: () => calls.push("form"),
     scheduleUiSettingsSave: () => calls.push("save"),
   });
   return { calls, context };
@@ -30,7 +30,7 @@ test("a step is shown at once and saved, and stops at the sizes Settings takes",
   const f = fixture();
   f.context.changeTextSize(1);
   assert.equal(f.context.state.displaySettings.sizePx, 13);
-  assert.deepEqual(f.calls, ["apply", ["form", true], "save"]);
+  assert.deepEqual(f.calls, ["apply", "form", "save"]);
   assert.equal(f.context.state.displaySettings.theme, "graphite");
   for (const [sizePx, step] of [[20, 1], [8, -1]]) {
     const end = fixture({ sizePx });
@@ -45,4 +45,17 @@ test("a step waits for the saved settings, which it would write over", () => {
   f.context.changeTextSize(1);
   assert.equal(f.context.state.displaySettings.sizePx, 12);
   assert.deepEqual(f.calls, []);
+});
+
+test("every editor measures its lines again after a change of the text", () => {
+  // Its line numbers stood where the old lines had been.
+  const asked = [];
+  const editors = ["request", "response"].map((name) => ({ viewState: {}, requestMeasure() { asked.push([name, this.viewState.mustMeasureContent]); } }));
+  const c = loadFunctions(["applyDisplaySettingsState", "remeasureEditors"], {
+    state: { displaySettings: { sizePx: 10, theme: "charcoal", uiFont: "plex", monoFont: "jetbrains" } },
+    document: { documentElement: { style: { setProperty() {} } }, body: { dataset: {} }, querySelectorAll: () => editors },
+    CM: { EditorView: { findFromDOM: (editor) => editor } },
+  });
+  c.applyDisplaySettingsState();
+  assert.deepEqual(asked, [["request", "refresh"], ["response", "refresh"]]);
 });

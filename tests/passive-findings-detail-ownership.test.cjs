@@ -20,7 +20,7 @@ function fixture() {
   const requests = [], reads = [], errors = [];
   const rows = ["a", "b"].map(id => ({ ...element(), dataset: { findingId: id, recordId: `saved-${id}` } }));
   const els = Object.fromEntries([
-    "findingsBody", "findingsDetailPanel", "findingsDetailPlaceholder", "findingsDetailContent",
+    "findingsBody", "findingsDetailPanel", "findingsDetailContent",
     "findingsDetailTitle", "findingsDetailCategory", "findingsDetailSeverity", "findingsDetailDesc",
     "findingsDetailJump", "findingsDetailClose", "findingsReqView", "findingsResView",
   ].map(name => [name, element()]));
@@ -76,8 +76,7 @@ function fixture() {
       category: els.findingsDetailCategory.textContent, detail: els.findingsDetailDesc.textContent,
       recordId: els.findingsDetailJump.dataset.recordId, disabled: els.findingsDetailJump.disabled,
       request: els.findingsReqView.innerHTML, response: els.findingsResView.innerHTML,
-      contentHidden: els.findingsDetailContent.classList.contains("hidden"),
-      placeholderHidden: els.findingsDetailPlaceholder.classList.contains("hidden") };
+      contentHidden: els.findingsDetailContent.classList.contains("hidden") };
   }
   return { context, state, els, rows, requests, reads, errors, click, finding, response, finishLatest, snapshot,
     close: () => els.findingsDetailClose.listeners.click() };
@@ -169,10 +168,33 @@ for (const transaction of ["available", "non-OK", "fetch rejection", "JSON rejec
     assert.equal(f.els.findingsDetailJump.dataset.recordId, "saved-ordinary");
     assert.equal(f.els.findingsDetailJump.disabled, false);
     for (const side of ["Req", "Res"]) assert.match(f.els[`findings${side}View`].innerHTML,
-      transaction === "available" ? /ordinary/ : /Transaction not available\./);
+      transaction === "available" ? /ordinary/ : /Could not read this request\./);
     assert.equal(f.errors.length, 0); assert.equal(f.requests.length, 2);
   });
 }
+
+// The buttons of a finding whose request was cleared stayed on: Jump opened an
+// empty list and said nothing.
+test("a finding whose request was cleared says so once and offers nothing that needs it", async () => {
+  const f = fixture(), jumps = [];
+  f.context.jumpToTransaction = id => jumps.push(id);
+  const start = appSource.indexOf('    els.findingsBody.addEventListener("dblclick"');
+  vm.runInContext(appSource.slice(start, appSource.indexOf("    });\n", start) + 8), f.context);
+  const twice = id => f.els.findingsBody.listeners.dblclick({ target: { closest: selector => selector === "tr[data-finding-id]"
+    ? f.rows.find(row => row.dataset.findingId === id) : null } });
+  const reading = f.click();
+  f.requests[0].resolve(f.response(f.finding("a"))); await tick();
+  f.requests[1].resolve({ ok: false, status: 404 }); await reading;
+  assert.equal(f.els.findingsDetailTitle.textContent, "a", "the finding stays");
+  assert.equal(f.els.findingsDetailJump.disabled, true);
+  assert.equal(f.els.findingsDetailJump.dataset.recordId, undefined, "the shortcuts and the pane's menu read it");
+  assert.match(f.els.findingsReqView.innerHTML, /This request is no longer in HTTP\./);
+  assert.doesNotMatch(f.els.findingsResView.innerHTML, /\w+\./);
+  twice("a"); assert.deepEqual(jumps, []);
+  twice("b"); assert.deepEqual(jumps, ["saved-b"]);
+  f.click("b"); await f.finishLatest("b");
+  assert.equal(f.els.findingsDetailJump.disabled, false);
+});
 
 for (const outcome of ["non-OK", "fetch rejection", "JSON rejection"]) {
   test(`actual row click keeps current finding ${outcome} failure behavior`, async () => {
@@ -186,7 +208,6 @@ for (const outcome of ["non-OK", "fetch rejection", "JSON rejection"]) {
     assert.deepEqual(f.snapshot().highlighted, [], "a failed detail read must not leave a selected row");
     assert.equal(f.els.findingsDetailJump.dataset.recordId, undefined); assert.equal(f.els.findingsDetailJump.disabled, true);
     assert.equal(f.els.findingsDetailContent.classList.contains("hidden"), true);
-    assert.equal(f.els.findingsDetailPlaceholder.classList.contains("hidden"), false);
     assert.equal(f.errors.length, outcome === "non-OK" ? 0 : 1);
   });
 }

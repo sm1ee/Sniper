@@ -218,10 +218,10 @@ test("a marker in a header name can create Host after literal expansion", () => 
   assert.match(workflow.preflight(template, ["Host"]).warnings.join(" "), /Header-name markers/);
 });
 
-test("Content-Length normalization matches Rust UTF-8 sizing, deduplication and ordering", () => {
+test("Content-Length normalization matches Rust UTF-8 sizing, each where it stands", () => {
   const template = request({ body: "q=$payload$", headers: [{ name: "content-length", value: "0" }, { name: "X-Keep", value: "yes" }, { name: "CONTENT-LENGTH", value: "20" }] });
   const expanded = workflow.expandTemplate(template, "é😀");
-  assert.deepEqual(expanded.headers, [{ name: "X-Keep", value: "yes" }, { name: "Content-Length", value: "8" }]);
+  assert.deepEqual(expanded.headers, [{ name: "content-length", value: "8" }, { name: "X-Keep", value: "yes" }, { name: "CONTENT-LENGTH", value: "8" }]);
   assert.deepEqual(workflow.expandTemplate(request({ body: "$payload$", headers: [] }), "x").headers, []);
   assert.equal(workflow.expandTemplate(template, "").headers.at(-1).value, "2");
 });
@@ -229,7 +229,7 @@ test("Content-Length normalization matches Rust UTF-8 sizing, deduplication and 
 test("base64 Content-Length uses decoded length only for canonical Rust STANDARD input", () => {
   for (const [body, length] of [["", "0"], ["YQ==", "1"], ["YWI=", "2"], ["YWJj", "3"], ["8J+YgA==", "4"]]) {
     const expanded = workflow.expandTemplate(request({ body, body_encoding: "base64", headers: [{ name: "content-length", value: "99" }] }), "x");
-    assert.deepEqual(expanded.headers, [{ name: "Content-Length", value: length }]);
+    assert.deepEqual(expanded.headers, [{ name: "content-length", value: length }]);
   }
   for (const body of ["YQ", "YR==", "YWJ=", "YQ==\n", "====", "A===", "-w=="]) {
     const expanded = workflow.expandTemplate(request({ body, body_encoding: "base64", headers: [{ name: "content-length", value: "99" }] }), "!");
@@ -297,7 +297,8 @@ test("preflight reports one planned request per payload, repeated markers, exact
   assert.equal(checked.samples[1].payload, "é");
   assert.equal(checked.samples[1].request.path, "/items?q=é");
   assert.equal(checked.samples[1].request.body, "é");
-  assert.match(checked.warnings.join(" "), /Match and Replace/);
+  assert.deepEqual([...checked.warnings], []);
+  assert.match(workflow.preflight(template, ["a"], { replaceRules: true }).warnings.join(" "), /Replace rules apply/);
   const sniper = workflow.preflight(template, ["", "é\r", "😀", "extra"], { attackType: "sniper" });
   assert.equal(sniper.requestCount, 8, "each of the two positions takes every payload");
   assert.deepEqual(sniper.samples.map(sample => sample.position), [0, 0, 0]);
@@ -325,6 +326,33 @@ test("URL encoding keeps a payload one value and touches only the URL, as src/fu
   assert.equal(workflow.expandTemplate(template, "a b").path, "/p?q=a b&n=1");
 });
 
+test("URL encoding keeps a payload one value in a form too, as src/fuzzer.rs does", () => {
+  const headers = [{ name: "content-type", value: "Application/X-WWW-Form-Urlencoded; charset=utf-8" }];
+  const template = request({ method: "POST", path: "/login", headers, body: "user=§admin§&password=§x§&go=1" });
+  const btoa = text => Buffer.from(text).toString("base64");
+  const bytes = { ...template, body_encoding: "base64", body: `${btoa("user=")}§${btoa("admin")}§${btoa("&password=")}§${btoa("x")}§${btoa("&go=1")}` };
+  const options = { position: 1, urlEncode: true };
+  for (const [payload, sent] of [
+    ["sun shine&1", "sun%20shine%261"],
+    ["a+b=c é", "a%2Bb%3Dc%20%C3%A9"],
+    ["%27%20or", "%27%20or"],
+    ["100%", "100%25"],
+    ["50%off%4", "50%25off%254"],
+  ]) {
+    const expected = `user=admin&password=${sent}&go=1`;
+    assert.equal(workflow.expandTemplate(template, payload, options).body, expected);
+    assert.equal(Buffer.from(workflow.expandTemplate(bytes, payload, options).body, "base64").toString(), expected);
+    assert.equal(workflow.expandTemplate(template, payload, { position: 1 }).body, `user=admin&password=${payload}&go=1`);
+    for (const each of [template, bytes]) {
+      const large = payload.repeat(300);
+      const checked = workflow.preflight(each, [large], { attackType: "sniper", urlEncode: true });
+      assert.ok(checked.maxExpandedRequestBytes >= workflow.expandTemplate(each, large, options).body.length);
+    }
+  }
+  const json = { ...template, body: '{"user":"§admin§","password":"§x§"}' };
+  assert.equal(workflow.expandTemplate(json, "a b&c", options).body, '{"user":"admin","password":"a b&c"}');
+});
+
 test("an attack sends at most the backend's request limit", () => {
   const template = request({ path: "/" + "§a§".repeat(20) });
   const checked = workflow.preflight(template, Array(5000).fill("x"), { attackType: "sniper" });
@@ -334,7 +362,8 @@ test("an attack sends at most the backend's request limit", () => {
 });
 
 test("effective targets preserve overrides, explicit ports, IPv6 and payload-dependent Host", () => {
-  const template = request({ host: "logical.example.com:8080", headers: [{ name: "Host", value: "$payload$.example.com:8080" }] });
+  const host = "$payload$.example.com:8080";
+  const template = request({ host, headers: [{ name: "Host", value: host }] });
   const checked = workflow.preflight(template, ["one", "two"]);
   assert.equal(checked.effectiveTarget, "https://$payload$.example.com:8080");
   assert.equal(checked.samples[0].effectiveTarget, "https://one.example.com:8080");
@@ -375,7 +404,7 @@ test("preflight samples are bounded and never silently truncate generated reques
   assert.ok(checked.samples.length < 3);
   assert.equal(checked.samples.length + checked.samplesOmitted, 3);
   assert.ok(checked.samples.every(sample => sample.request.body === "a".repeat(800 * 32)));
-  assert.match(checked.warnings.join(" "), /omitted/);
+  assert.match(checked.warnings.join(" "), /too large to preview/);
   const oversizedSample = workflow.preflight(request(), ["a".repeat(65536)]);
   assert.equal(oversizedSample.valid, true);
   assert.equal(oversizedSample.samples.length, 0);
@@ -459,4 +488,188 @@ test('targeted legacy removal cannot join payload-token fragments into a new pos
   const raw = 'POST / HTTP/1.1\r\nHost: example.com\r\n\r\n$pay$payload$load$';
   const at = raw.indexOf('$payload$');
   assert.throws(() => workflow.removeRequestSelection(raw, at, at + 9), /expose another position/);
+});
+
+// What build_request_with in src/fuzzer.rs does.
+test("a sample is the request that the engine sends, and goes where that goes", () => {
+  const length = (value, options) => workflow.expandTemplate(
+    request({ path: "/", body: "§hello§", headers: [{ name: "Content-Length", value }, { name: "X-Keep", value: "yes" }] }), "+5", options).headers;
+  assert.equal(length("3")[0].value, "2");
+  assert.equal(length("§3§")[0].value, "+5", "a marked length is the payload's");
+  assert.equal(length("§3§", { position: 1 })[0].value, "3");
+  assert.equal(length("3", { setsLength: false })[0].value, "3");
+
+  const namesAServer = (host) => !/[\s/]/.test(host);
+  const marked = request({ host: "§a.example.com§", path: "/", headers: [{ name: "Host", value: "§a.example.com§" }] });
+  const goesTo = (payload, target) => workflow.preflight(marked, [payload], { namesAServer, target }).samples[0].effectiveTarget;
+  assert.equal(goesTo("b.example.com:81"), "https://b.example.com:81");
+  assert.equal(goesTo("a.example.com/x"), "https://a.example.com:443", "no server has that name");
+  assert.equal(goesTo("a.example.com/x", { scheme: "http", host: "127.0.0.1", port: "8080" }), "http://127.0.0.1:8080");
+  const kept = workflow.preflight(request({ path: "/§a§", body: "ab", headers: [{ name: "Content-Length", value: "9" }] }), ["b"], { setsLength: false });
+  assert.equal(kept.samples[0].request.headers[0].value, "9");
+});
+
+test("a target with a space can be marked, and its marks taken away", () => {
+  const raw = "GET /?q=a b HTTP/1.1\nHost: example.com";
+  const at = raw.indexOf("a b");
+  const marked = workflow.markRequestSelection(raw, at, at + 3);
+  const text = typeof marked === "string" ? marked : marked.text;
+  assert.equal(text, "GET /?q=§a b§ HTTP/1.1\nHost: example.com");
+  assert.equal(workflow.clearRequestPositions(text), raw);
+  assert.equal(workflow.removeRequestSelection(text, at + 2, at + 2).text, raw);
+  assert.equal(workflow.clearRequestPositions("GET /?q=§a§ b&z=§c§ d HTTP/1.1\n"), "GET /?q=a b&z=c d HTTP/1.1\n");
+  assert.throws(() => workflow.markRequestSelection(raw, at, raw.indexOf("HTTP") + 2), /one request field/);
+  assert.deepEqual(workflow.candidates(raw).map(({ start, end }) => raw.slice(start, end)), ["a b"]);
+});
+
+test("the rule for a selected value finds the same place in the other responses, or nothing", () => {
+  const head = "HTTP/1.1 200\nContent-Type: application/json\nSet-Cookie: xsid=no; Path=/\nSet-Cookie: sid=abc; Path=/\nX-User: Ann Lee\n\n";
+  const rule = (body, value, nth = 1) => {
+    const text = head + body;
+    let at = -1;
+    for (let i = 0; i < nth; i += 1) at = text.indexOf(value, at + 1);
+    return workflow.valueRule(text, at, at + value.length);
+  };
+  const taken = (found, ...bodies) => bodies.map(body => new RegExp(found.pattern).exec(body)?.[found.group]);
+  const answer = (id, email, more = [{ email: "b@example.com" }]) => ({ id, owner: { id: id + 6, email }, more });
+  const [ann, ben, none, renamed] = [answer(1, "ann@example.com"), answer(2, 'b"en@example.com'), answer(3, null), answer(4, 12)]
+    .map(value => JSON.stringify(value));
+  const pane = JSON.stringify(JSON.parse(ann), null, 2);
+  // The pane lays JSON out anew. What stands at that place in another response
+  // counts, and never a value of the same name further on.
+  for (const text of [pane, ann]) {
+    const email = rule(text, "ann@example.com");
+    assert.equal(email.variable_name, "email");
+    assert.deepEqual(taken(email, ann, ben, none, renamed), ["ann@example.com", 'b\\"en@example.com', undefined, undefined]);
+    assert.deepEqual(taken(rule(text, '"ann@example.com"'), ben), ['b\\"en@example.com']);
+    assert.deepEqual(taken(rule(text, "7"), ann, ben), ["7", "8"], "the second id, not the first");
+    assert.deepEqual(taken(rule(text, "b@example.com"), ann, none), ["b@example.com", "b@example.com"]);
+    assert.deepEqual(taken(rule(text, "ann"), ann), ["ann"], "a part ends where it ended");
+  }
+  const page = (user, sum) => `<table><tr><td>1</td><td>${user}</td></tr></table>\r\n<p>Balance: ${sum} EUR</p><input name="csrf" value="${sum}x">`;
+  const shown = page("Ann & Co", "12.50").replace("\r\n", "\n");
+  assert.deepEqual(taken(rule(shown, "Ann & Co"), page("Ben", 7)), ["Ben"]);
+  assert.deepEqual(taken(rule(shown, "12.50"), page("Ben", 7)), ["7"]);
+  assert.deepEqual(taken(rule(shown, "12.50x"), page("Ben", 7)), ["7x"]);
+
+  const plain = ({ variable_name, source, pattern }) => [variable_name, source, pattern];
+  assert.deepEqual(plain(rule("", "Ann Lee")), ["X-User", "response_header", "X-User"]);
+  const cookie = rule("", "abc");
+  assert.deepEqual([cookie.variable_name, cookie.source], ["sid", "response_header"]);
+  assert.match(cookie.pattern, /^Set-Cookie: /);
+  assert.deepEqual(["xsid=no; Path=/", "sid=q1; Path=/"].map(value => new RegExp(cookie.pattern.slice(12)).exec(value)?.[1]), [undefined, "q1"]);
+
+  assert.throws(() => rule("", "200"), /in a header or in the body/);
+  assert.throws(() => rule("", "Content-Type"), /in a header or in the body/);
+  assert.throws(() => rule("one\ntwo", "one\ntwo"), /one value on one line/);
+  assert.throws(() => rule("one", " \n"), /one value on one line/);
+  assert.throws(() => workflow.valueRule(head, -1, -1), /one value on one line/);
+  // Each one before it costs the server time on every response it reads.
+  assert.throws(() => rule(`${'"a":1,'.repeat(101)}"a":77`, "77"), /Too many/);
+  assert.deepEqual(taken(rule(`${'"a":1,'.repeat(100)}"a":77`, "77"), `${'"a":1,'.repeat(100)}"a":78`), ["78"]);
+  // In a class, Rust reads a bare [ as the start of another.
+  assert.match(rule("item: foo[1]", "foo").pattern, /\[\^[^[]*\\\[\]\+/);
+});
+
+// Pretty shows a page by its tags and JSON by its fields. The rule once counted
+// the lines of that, which the response does not have: Chrome's engine tried
+// every way to find them, and a page with enough lines gave another value.
+test("a value picked in Pretty is the one of the response as it came", () => {
+  const { prettyFormat } = loadFunctions(["prettyFormat", "prettyMarkup", "prettyJsonText", "markupTagEnd"], { readableMessage: message => message });
+  let rule = null, said = "";
+  const { showFuzzerSelection } = loadFunctions(["showFuzzerSelection"], {
+    window: { SniperFuzzerWorkflow: workflow }, buildRawResponse: record => record.raw,
+    setFuzzerShownValue: found => { rule = found; }, showToast: text => { said = text; },
+  });
+  const pick = (type, body, value, { nth = 1, raw = false, head = "" } = {}) => {
+    const whole = `HTTP/1.1 200\nContent-Type: ${type}${head}\n\n${body}`;
+    // The editor has no carriage returns.
+    const text = (raw ? whole : prettyFormat(whole, { content_type: type })).replace(/\r/g, "");
+    let at = -1;
+    for (let i = 0; i < nth; i += 1) at = text.indexOf(value, at + 1);
+    assert.ok(at > 0, `${value} in ${text}`);
+    [rule, said] = [null, ""];
+    showFuzzerSelection({ raw: whole }, { text, from: at, to: at + value.length });
+    return body => (rule ? new RegExp(rule.pattern).exec(body)?.[1] : said);
+  };
+  const html = "text/html; charset=utf-8";
+  const list = (lines, end = "\n") => user => `${`<li>Item</li>${end}`.repeat(lines)}<p>Owner: <b>${user}</b></p>`;
+  assert.equal(pick(html, list(24)("ann"), "ann")(list(24)("ben")), "ben");
+
+  const page = user => `<table><tr><th>User</th><td>${user}</td></tr></table>\r\n<script>\r\n  var a = 1;\r\n${"  go(a);\r\n".repeat(9)}  var user = "${user}";\r\n</script>`;
+  for (const raw of [false, true]) {
+    assert.equal(pick(html, page("ann"), "ann", { raw })(page("ben")), "ben");
+    const inScript = pick(html, page("ann"), "ann", { raw, nth: 2 });
+    assert.equal(rule.variable_name, "user");
+    assert.equal(inScript(page("ben")), "ben");
+    const json = user => JSON.stringify({ list: ["ann", { note: "a \\/ \u00e9 \"ann\"" }, 3], user });
+    assert.equal(pick("application/json", json("ann"), "ann", { raw, nth: 3 })(json("ben")), "ben");
+    assert.equal(pick("application/json", json("ann"), "3", { raw })(json("ben").replace("3", "4")), "4");
+  }
+
+  for (const end of ["\n", ""]) {
+    const long = list(2000, end), began = performance.now();
+    assert.equal(pick(html, long("ann"), "ann")(long("ben")), "ben");
+    const rows = `<i>${"</i><i>".repeat(100)}`;
+    assert.equal(pick(html, `${rows}ann</i>${long("")}`, "ann")(`${rows}ben</i>${long("")}`), "ben");
+    assert.ok(performance.now() - began < 30_000, "no way to match is tried twice");
+  }
+
+  // The server takes the first header that the rule fits.
+  const cookies = "\nset-cookie: lang=en; Path=/x\nset-cookie: user=ann; Path=/y";
+  for (const value of ["user=ann; Path=/y", "/y"]) {
+    assert.equal(pick(html, "", value, { head: cookies })(""), "The column would show an earlier set-cookie.");
+  }
+  // One that only begins like the selected value has another.
+  for (const [earlier, its, value, nth] of [
+    ["set-cookie: a=1; Path=/app", "set-cookie: b=2; Path=/", "/", 3],
+    ["set-cookie: a=1; Max-Age=36000", "set-cookie: b=2; Max-Age=3600", "3600", 2],
+    ["vary: Accept-Encoding", "vary: Accept", "Accept", 2],
+  ]) {
+    const head = `\n${earlier}\n${its}`, name = its.split(":")[0];
+    assert.equal(pick("x", "", value, { head, nth })(""), `The column would show an earlier ${name}.`);
+    pick("x", "", value, { head: `\n${its}\n${earlier}`, nth: nth - 1 });
+    assert.ok(rule, "and as the first it is taken");
+  }
+  const lists = `\nx-list: ${"a; ".repeat(40)}b\nx-list: ${"a; ".repeat(42)}ann`, began = performance.now();
+  pick(html, "", "ann", { head: lists });
+  assert.equal(new RegExp(rule.pattern.slice("x-list: ".length)).exec(`${"a; ".repeat(42)}ben`)[1], "ben");
+  assert.ok(performance.now() - began < 30_000, "nor in an earlier header that has too few");
+  assert.equal(pick(html, "", "ann", { head: cookies })(""), undefined);
+  assert.equal(rule.pattern.split(":")[0], "set-cookie");
+  assert.equal(pick(html, "", "/x", { head: cookies }) && rule.variable_name, "Path");
+});
+
+test("Pitchfork sends line N of every position's list, and says which list ends first", () => {
+  const template = { scheme: "https", host: "example.com", method: "POST", path: "/login?next=§/§", headers: [
+    { name: "Host", value: "example.com" }, { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+    { name: "Content-Length", value: "1" }], body: "user=§a§&password=$payload$", body_encoding: "utf8", preview_truncated: false };
+  const lists = [["/x y", "/2", "/3"], ["ann", "ben"], ["p&w", "100%", "z"], ["of a position that was taken away"]];
+  const sent = workflow.preflight(template, lists, { attackType: "pitchfork", urlEncode: true });
+  assert.deepEqual([sent.valid, sent.requestCount, sent.shortest, sent.payloadLists.length], [true, 2, 1, 3]);
+  assert.deepEqual(sent.samples.map(({ request }) => [request.path, request.body]), [
+    ["/login?next=/x%20y", "user=ann&password=p%26w"], ["/login?next=/2", "user=ben&password=100%25"]]);
+  assert.equal(sent.samples[0].request.headers[2].value, String("user=ann&password=p%26w".length));
+  assert.equal(workflow.preflight(template, lists.map(list => list.slice(0, 1)), { attackType: "pitchfork" }).shortest, null);
+
+  const lacks = workflow.preflight(template, [["x"], []], { attackType: "pitchfork" });
+  assert.deepEqual([lacks.requestCount, lacks.errors], [0, ["Position 2 has no payloads."]]);
+  assert.deepEqual(workflow.preflight(template, [], { attackType: "pitchfork" }).errors, ["Fuzzer needs at least one payload."]);
+  // Each payload counts once, in its own position.
+  const large = "x".repeat(workflow.limits.payloadBytes);
+  const many = { ...template, headers: template.headers.slice(0, 1), path: "/", body: "$payload$".repeat(65) };
+  assert.equal(workflow.preflight(many, [[large], ...Array(64).fill(["x"])], { attackType: "pitchfork" }).valid, true);
+  assert.equal(workflow.preflight(many, Array(65).fill([large]), { attackType: "pitchfork" }).valid, false);
+});
+
+test("the draft's text keeps the list of each position", () => {
+  const rust = fs.readFileSync(path.join(__dirname, "../src/fuzzer.rs"), "utf8");
+  assert.ok(rust.includes(`pub const NEXT_LIST: &str = "${workflow.NEXT_LIST}";`));
+  assert.deepEqual(workflow.payloadLists("a\nb\n"), ["a\nb\n"], "one list is the text as it was");
+  let text = "a\n\n";
+  for (const [at, list] of [[2, "x"], [1, "\n"], [2, ""], [0, "b"]]) {
+    text = workflow.withPayloadList(text, at, list);
+    assert.equal(workflow.payloadLists(text)[at], list);
+  }
+  assert.deepEqual(workflow.payloadLists(text), ["b", "\n", ""]);
 });

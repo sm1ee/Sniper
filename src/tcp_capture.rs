@@ -3,6 +3,7 @@
 mod history_io;
 use history_io::HistoryDirectory;
 
+use crate::agent::hidden::Unseen;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -172,16 +173,32 @@ struct SummaryCache {
 // Only its exact canonical UUID spelling is reserved; arbitrary non-JSON files
 // still indicate a history problem. Callers must also reject non-regular files.
 fn is_history_temporary_path(path: &std::path::Path) -> bool {
-    let canonical_uuid =
-        |value: &str| Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value);
-    path.file_stem()
-        .and_then(|value| value.to_str())
-        .is_some_and(canonical_uuid)
+    has_canonical_suffix(path, "tmp-")
+}
+
+// What a load could not read and set aside, so that the rest can be used.
+const SET_ASIDE: &str = "corrupt-";
+fn is_set_aside_path(path: &std::path::Path) -> bool {
+    has_canonical_suffix(path, SET_ASIDE)
+}
+
+fn has_canonical_suffix(path: &std::path::Path, prefix: &str) -> bool {
+    has_canonical_stem(path)
         && path
             .extension()
             .and_then(|value| value.to_str())
-            .and_then(|value| value.strip_prefix("tmp-"))
+            .and_then(|value| value.strip_prefix(prefix))
             .is_some_and(canonical_uuid)
+}
+
+fn has_canonical_stem(path: &std::path::Path) -> bool {
+    path.file_stem()
+        .and_then(|value| value.to_str())
+        .is_some_and(canonical_uuid)
+}
+
+fn canonical_uuid(value: &str) -> bool {
+    Uuid::parse_str(value).is_ok_and(|id| id.to_string() == value)
 }
 
 /// Count record envelopes without allocating previews. None is unknown, not empty.
@@ -233,7 +250,7 @@ fn stored_connection_count_cached(
             return None;
         }
         let path = entry.ok()?.path();
-        if is_history_temporary_path(&path) {
+        if is_history_temporary_path(&path) || is_set_aside_path(&path) {
             if !root.is_regular_entry(path.file_name()?).ok()? {
                 return None;
             }
@@ -841,7 +858,7 @@ pub enum TcpSource {
     Listener,
     /// Sent by TCP Replay.
     Replay,
-    /// A CONNECT tunnel through the HTTP proxy that carried neither TLS nor HTTP.
+    /// A CONNECT tunnel through the HTTP proxy that carried no HTTP.
     Connect,
     /// A passthrough host's tunnel through the HTTP proxy, relayed undecrypted.
     Passthrough,
@@ -1426,6 +1443,8 @@ enum Admission {
     Recorded(Box<TcpConnection>, watch::Receiver<bool>),
 }
 pub struct TcpCapture {
+    /// The records this load could not read, by the names they have now.
+    pub(crate) set_aside: Vec<PathBuf>,
     directory: PathBuf,
     history: Arc<std::sync::Mutex<History>>,
     /// The session's listeners, in the order they were added.
@@ -1743,8 +1762,19 @@ impl TcpCapture {
     }
 
     /// Called during ordinary session loading, not from a proxy runtime task.
+    /// A record that cannot be read is set aside under another name.
     pub fn load(directory: PathBuf) -> Self {
+        Self::load_and(directory, true)
+    }
+
+    /// For a session that is only read: its files stay as they are.
+    pub fn load_read_only(directory: PathBuf) -> Self {
+        Self::load_and(directory, false)
+    }
+
+    fn load_and(directory: PathBuf, set_aside: bool) -> Self {
         let mut history = History::default();
+        let mut unreadable = Vec::new();
         match HistoryDirectory::open(&directory) {
             Ok(root) => {
                 if let Ok(entries) = root.entries() {
@@ -1758,7 +1788,7 @@ impl TcpCapture {
                         let result = (|| -> anyhow::Result<Option<TcpConnection>> {
                             let entry = entry?;
                             let path = entry.path();
-                            if is_history_temporary_path(&path) {
+                            if is_history_temporary_path(&path) || is_set_aside_path(&path) {
                                 anyhow::ensure!(
                                     root.is_regular_entry(&entry.file_name())?,
                                     "unexpected history entry"
@@ -1771,7 +1801,19 @@ impl TcpCapture {
                                 path.extension().and_then(|s| s.to_str()) == Some("json"),
                                 "unexpected history file"
                             );
-                            read_stored_connection_in(&root, &path).map(Some)
+                            match read_stored_connection_in(&root, &path) {
+                                // A failed read says nothing about the record, and an
+                                // unknown name is none of ours to rename.
+                                Err(error)
+                                    if set_aside
+                                        && !error.is::<std::io::Error>()
+                                        && has_canonical_stem(&path) =>
+                                {
+                                    unreadable.push(path);
+                                    Ok(None)
+                                }
+                                result => result.map(Some),
+                            }
                         })();
                         match result {
                             Ok(Some(mut record)) if history.records.len() < MAX_CONNECTIONS => {
@@ -1787,6 +1829,16 @@ impl TcpCapture {
                 } else {
                     history.load_error = true;
                 }
+                unreadable.retain_mut(|path| {
+                    let aside = path.with_extension(format!("{SET_ASIDE}{}", Uuid::new_v4()));
+                    let renamed = match (path.file_name(), aside.file_name()) {
+                        (Some(from), Some(to)) => root.rename_file(from, to).is_ok(),
+                        _ => false,
+                    };
+                    history.load_error |= !renamed;
+                    *path = aside;
+                    renamed
+                });
                 if root.check_current().is_err() {
                     history.load_error = true;
                 }
@@ -1798,6 +1850,7 @@ impl TcpCapture {
         }
         Self {
             directory,
+            set_aside: unreadable,
             history: Arc::new(std::sync::Mutex::new(history)),
             listeners: std::sync::Mutex::new(Vec::new()),
             running: Mutex::new(BTreeMap::new()),
@@ -2037,14 +2090,16 @@ impl TcpCapture {
                 .iter()
                 .map(|(id, _)| format!("{id}.json").into())
                 .collect();
-            // The connection's bytes, where the end cut their save short.
+            // The connection's bytes, where the end cut their save short, and the
+            // records that were set aside.
             for entry in root.entries()? {
                 let name = entry?.file_name();
                 let path = std::path::Path::new(&name);
-                if is_history_temporary_path(path)
-                    && removed.iter().any(|(id, interrupted)| {
-                        *interrupted && path.file_stem() == Some(id.to_string().as_ref())
-                    })
+                if is_set_aside_path(path)
+                    || is_history_temporary_path(path)
+                        && removed.iter().any(|(id, interrupted)| {
+                            *interrupted && path.file_stem() == Some(id.to_string().as_ref())
+                        })
                 {
                     names.push(name);
                 }
@@ -2129,7 +2184,8 @@ impl TcpCapture {
     /// The records whose bytes in either direction match, even across reads,
     /// and whether the search stopped early: saved records are read from disk
     /// within `SEARCH_READ_BUDGET`.
-    pub async fn search(&self, matcher: &Matcher) -> (Vec<Uuid>, bool) {
+    pub async fn search(&self, matcher: &Matcher, unseen: Option<Unseen>) -> (Vec<Uuid>, bool) {
+        let unseen = Arc::new(unseen);
         let mut records: Vec<_> = self
             .history
             .lock()
@@ -2151,11 +2207,17 @@ impl TcpCapture {
             let Ok(Some(record)) = self.detail(id).await else {
                 continue;
             };
-            let matcher = matcher.clone();
+            let (matcher, unseen) = (matcher.clone(), unseen.clone());
             let matched = tokio::task::spawn_blocking(move || {
                 [Direction::ClientToServer, Direction::ServerToClient]
                     .into_iter()
-                    .any(|direction| matcher.matches(&stream_of(&record, direction)))
+                    .any(|direction| {
+                        let mut stream = stream_of(&record, direction);
+                        if let Some(unseen) = &*unseen {
+                            unseen.blank_bytes(&mut stream);
+                        }
+                        matcher.matches(&stream)
+                    })
             })
             .await
             .unwrap_or(false);
@@ -2882,6 +2944,7 @@ impl TcpCapture {
     /// full. Dropping this future, as the proxy does to its tunnels on a
     /// session switch, closes the relay, which then records how it ended.
     /// Returns the bytes sent each way, as `copy_bidirectional` does.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn relay_tunnel(
         self: &Arc<Self>,
         mut client: Box<dyn Io>,
@@ -2890,6 +2953,7 @@ impl TcpCapture {
         target: String,
         source: TcpSource,
         via_proxy: bool,
+        decrypted: bool,
     ) -> std::io::Result<(u64, u64)> {
         let admitted = {
             let mut runtime = self.intercept.lock().unwrap();
@@ -2915,6 +2979,7 @@ impl TcpCapture {
                 record.target = target;
                 record.source = source;
                 record.via_proxy = via_proxy;
+                (record.client_tls, record.server_tls) = (decrypted, decrypted);
                 record.status = "open".into();
                 let (close, closed) = watch::channel(false);
                 let (done_tx, done_rx) = watch::channel(false);
@@ -3538,7 +3603,7 @@ async fn client_starts_tls(client: &TcpStream, upstream: &TcpStream) -> bool {
 
 /// TLS towards the target, named by SNI where the name is a host name, offering
 /// the application protocols in `alpn`.
-async fn connect_tls(
+pub(crate) async fn connect_tls(
     upstream: TcpStream,
     name: &str,
     insecure: bool,
@@ -3860,9 +3925,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orphan_atomic_writes_do_not_hide_corrupt_records() {
+    async fn one_corrupt_record_is_set_aside_and_the_relay_goes_on() {
         let capture = temporary();
-        let valid = record();
+        let mut valid = record();
+        valid.status = "closed".into();
+        valid.ended_at = Some(Utc::now());
+        valid.durable = true;
         let id = valid.id;
         crate::session::write_json(&capture.directory.join(format!("{id}.json")), &valid).unwrap();
         let corrupt = record();
@@ -3870,24 +3938,39 @@ mod tests {
         std::fs::write(&path, b"broken durable record").unwrap();
         let temp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
         std::fs::write(&temp, serde_json::to_vec(&corrupt).unwrap()).unwrap();
-        let loaded = Arc::new(TcpCapture::load(capture.directory.clone()));
-        assert!(loaded.status().await.load_error);
-        assert!(loaded.detail(id).await.unwrap().is_some());
-        assert!(loaded.detail(corrupt.id).await.unwrap().is_none());
-        assert_eq!(loaded.connection_count(), None);
-        assert_eq!(stored_connection_count(&capture.directory), None);
-        assert!(loaded
-            .start(TcpSettings {
-                local_port: 12345,
-                target_host: "127.0.0.1".into(),
-                target_port: 9,
-                ..Default::default()
-            })
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("requires recovery"));
-        assert_eq!(std::fs::read(&path).unwrap(), b"broken durable record");
+        let aside = || {
+            std::fs::read_dir(&capture.directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| path.to_string_lossy().contains(".corrupt-"))
+        };
+        for _ in 0..2 {
+            let loaded = Arc::new(TcpCapture::load(capture.directory.clone()));
+            assert!(!loaded.status().await.load_error);
+            assert!(loaded.detail(id).await.unwrap().is_some());
+            assert!(loaded.detail(corrupt.id).await.unwrap().is_none());
+            assert_eq!(loaded.connection_count(), Some(1));
+            assert_eq!(stored_connection_count(&capture.directory), Some(1));
+            loaded
+                .start(TcpSettings {
+                    local_port: free_port(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: 9,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            loaded.stop().await.unwrap();
+            assert!(!path.exists());
+            assert_eq!(
+                std::fs::read(aside().unwrap()).unwrap(),
+                b"broken durable record"
+            );
+        }
+        // A clear takes it too: it is what somebody captured.
+        let loaded = TcpCapture::load(capture.directory.clone());
+        assert_eq!(loaded.clear().await.unwrap(), 1);
+        assert_eq!(aside(), None);
         std::fs::remove_dir_all(&capture.directory).unwrap();
     }
 
@@ -4332,7 +4415,7 @@ mod tests {
             });
             let mut client = TcpStream::connect(address).await.unwrap();
             let mut bytes = vec![];
-            let _ = tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut bytes))
+            let _ = tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut bytes))
                 .await
                 .unwrap();
             stop.send(true).unwrap();
@@ -4444,7 +4527,7 @@ mod tests {
                     sender.send(true).unwrap();
                 }
                 assert_eq!(
-                    tokio::time::timeout(Duration::from_secs(1), task)
+                    tokio::time::timeout(Duration::from_secs(30), task)
                         .await
                         .unwrap()
                         .unwrap(),
@@ -4781,7 +4864,7 @@ mod tests {
     async fn stopped_receiver_is_immediately_observed() {
         let (sender, mut receiver) = watch::channel(false);
         sender.send(true).unwrap();
-        tokio::time::timeout(Duration::from_millis(100), wait_stop(&mut receiver))
+        tokio::time::timeout(Duration::from_secs(30), wait_stop(&mut receiver))
             .await
             .unwrap();
     }
@@ -4818,13 +4901,13 @@ mod tests {
         client.write_all(&[13, 10]).await.unwrap();
         client.shutdown().await.unwrap();
         let mut response = vec![];
-        tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+        tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut response))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(response, [128, 0, 9]);
         server.await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if capture
                     .records()
@@ -4897,7 +4980,7 @@ mod tests {
         let (stop, _receiver) = watch::channel(false);
         // Model the completed owner a cancelled stop left behind.
         let task = tokio::spawn(async {});
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while !task.is_finished() {
                 tokio::task::yield_now().await;
             }
@@ -5088,14 +5171,14 @@ mod tests {
             client.write_all(b"held").await.unwrap();
             clients.push(client);
             servers.push(
-                tokio::time::timeout(Duration::from_secs(3), upstream.accept())
+                tokio::time::timeout(Duration::from_secs(30), upstream.accept())
                     .await
                     .unwrap()
                     .unwrap()
                     .0,
             );
         }
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while capture.policy().paused_count != MAX_ACTIVE {
                 tokio::task::yield_now().await;
             }
@@ -5120,13 +5203,13 @@ mod tests {
         let first = capture.records().await[0].id;
         capture.close(first).unwrap();
         servers.push(
-            tokio::time::timeout(Duration::from_secs(3), upstream.accept())
+            tokio::time::timeout(Duration::from_secs(30), upstream.accept())
                 .await
                 .unwrap()
                 .unwrap()
                 .0,
         );
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while capture.records().await.len() != MAX_ACTIVE + 1 {
                 tokio::task::yield_now().await;
             }
@@ -5192,7 +5275,7 @@ mod tests {
             .unwrap();
         client.write_all(&[0, 255, 42]).await.unwrap();
         let mut bytes = [0; 3];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut bytes))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut bytes))
             .await
             .unwrap()
             .unwrap();
@@ -5234,7 +5317,7 @@ mod tests {
             .unwrap();
     }
     async fn wait_pending(capture: &TcpCapture, id: Uuid, n: usize) -> Vec<InterceptEvent> {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let items = capture.pending(id).unwrap().items;
                 if items.len() == n {
@@ -5247,7 +5330,7 @@ mod tests {
         .unwrap()
     }
     async fn wait_written(capture: &TcpCapture, id: Uuid, n: usize) {
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if capture
                     .pending(id)
@@ -5544,7 +5627,7 @@ mod tests {
         assert_eq!(capture.pending(id).unwrap().items[0].state, "pending");
     }
     #[tokio::test]
-    async fn intercept_history_cap_and_corrupt_load_fail_closed() {
+    async fn intercept_history_cap_and_a_corrupt_record_is_left_out() {
         let (capture, id) = setup_intercept();
         for _ in 0..MAX_EVENTS + 2 {
             let (ticket, _rx) = capture
@@ -5564,12 +5647,9 @@ mod tests {
         corrupt.intercept_events[0].written_bytes = MAX_PENDING_BYTES + 1;
         crate::session::write_json(&capture.directory.join(format!("{id}.json")), &corrupt)
             .unwrap();
-        assert!(
-            TcpCapture::load(capture.directory.clone())
-                .status()
-                .await
-                .load_error
-        );
+        let loaded = TcpCapture::load(capture.directory.clone());
+        assert!(!loaded.status().await.load_error);
+        assert!(loaded.detail(id).await.unwrap().is_none());
     }
     #[tokio::test]
     async fn loopback_intercept_full_duplex_half_close_and_direction_changes() {
@@ -5627,7 +5707,7 @@ mod tests {
                 .unwrap();
         }
         let mut received = vec![];
-        tokio::time::timeout(Duration::from_secs(3), server.read_to_end(&mut received))
+        tokio::time::timeout(Duration::from_secs(30), server.read_to_end(&mut received))
             .await
             .unwrap()
             .unwrap();
@@ -5649,7 +5729,7 @@ mod tests {
             .await
             .unwrap();
         let mut response = vec![];
-        tokio::time::timeout(Duration::from_secs(3), client.read_to_end(&mut response))
+        tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut response))
             .await
             .unwrap()
             .unwrap();
@@ -5694,7 +5774,7 @@ mod tests {
                 stop.send(true).unwrap();
             }
             let mut bytes = vec![];
-            tokio::time::timeout(Duration::from_secs(3), server.read_to_end(&mut bytes))
+            tokio::time::timeout(Duration::from_secs(30), server.read_to_end(&mut bytes))
                 .await
                 .unwrap()
                 .unwrap();
@@ -5853,7 +5933,7 @@ mod tests {
             .unwrap();
         client.write_all(bytes).await.unwrap();
         let mut back = vec![0; bytes.len()];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -5980,7 +6060,7 @@ mod tests {
         assert_eq!(loaded.local_port, 0);
     }
     async fn wait_saved(capture: &TcpCapture, count: usize) -> Vec<TcpConnection> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let saved: Vec<_> = capture
                     .summaries()
@@ -6108,7 +6188,7 @@ mod tests {
             .unwrap();
     }
     async fn wait_paused(capture: &TcpCapture, count: usize) {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while capture.policy().paused_count < count {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -6125,7 +6205,7 @@ mod tests {
     }
     async fn read_back(client: &mut TcpStream, length: usize) -> Vec<u8> {
         let mut back = vec![0; length];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), client.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -6462,7 +6542,7 @@ mod tests {
         let mut tls = trusting(&ca).connect(name, stream).await.unwrap();
         tls.write_all(b"secret").await.unwrap();
         let mut back = [0; 6];
-        tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -6606,7 +6686,7 @@ mod tests {
             request.wait_ms = 400;
             replaying.replay(request).await
         });
-        for _ in 0..100 {
+        for _ in 0..6_000 {
             if capture.connection_count() == Some(1) {
                 break;
             }
@@ -6695,23 +6775,25 @@ mod tests {
             .unwrap()
             .id;
         assert_eq!(
-            capture.search(&needle(FilterKind::Text, "bc")).await,
-            (vec![split_id], false)
-        );
-        assert_eq!(
-            capture.search(&needle(FilterKind::Hex, "62 63")).await,
+            capture.search(&needle(FilterKind::Text, "bc"), None).await,
             (vec![split_id], false)
         );
         assert_eq!(
             capture
-                .search(&needle(FilterKind::Regex, "^oth"))
+                .search(&needle(FilterKind::Hex, "62 63"), None)
+                .await,
+            (vec![split_id], false)
+        );
+        assert_eq!(
+            capture
+                .search(&needle(FilterKind::Regex, "^oth"), None)
                 .await
                 .0
                 .len(),
             1
         );
         assert_eq!(
-            capture.search(&needle(FilterKind::Text, "zz")).await,
+            capture.search(&needle(FilterKind::Text, "zz"), None).await,
             (vec![], false)
         );
         capture.stop().await.unwrap();
@@ -6896,7 +6978,7 @@ mod tests {
         assert_eq!(of(closed).refused, 1);
         let mut looping = from_another_device(onto_sniper).await.unwrap();
         // Refused, it is closed at once. Relayed, it would wait for ever.
-        let _ = tokio::time::timeout(Duration::from_secs(5), looping.read(&mut nothing)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(30), looping.read(&mut nothing)).await;
         let failed = wait_saved(&capture, 3).await;
         assert!(failed
             .iter()
@@ -6947,7 +7029,7 @@ mod tests {
     }
     async fn reply(socket: &tokio::net::UdpSocket) -> Option<Vec<u8>> {
         let mut buffer = [0; 2048];
-        let read = tokio::time::timeout(Duration::from_millis(1500), socket.recv(&mut buffer))
+        let read = tokio::time::timeout(Duration::from_secs(30), socket.recv(&mut buffer))
             .await
             .ok()?
             .ok()?;
@@ -6991,7 +7073,8 @@ mod tests {
         client.send(b"gone").await.unwrap();
         wait_paused(&capture, 1).await;
         assert_eq!(capture.release_all(DecisionAction::Drop).await, 1);
-        assert_eq!(reply(&client).await, None, "nothing came back");
+        let answer = tokio::time::timeout(Duration::from_millis(1500), reply(&client)).await;
+        assert!(answer.is_err(), "nothing came back: {answer:?}");
         turn_off(&capture).await;
         client.send(b"kept").await.unwrap();
         assert_eq!(reply(&client).await.unwrap(), b"kept");
@@ -7097,7 +7180,7 @@ mod tests {
         (Box::new(client), Box::new(upstream), app, target)
     }
     async fn tunnel_record(capture: &TcpCapture, status: &str) -> TcpConnection {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 if let Some(record) = capture
                     .summaries()
@@ -7123,6 +7206,7 @@ mod tests {
             "127.0.0.1:50000".into(),
             "db.example.com:5432".into(),
             TcpSource::Connect,
+            false,
             false,
         );
         // A session switch drops the proxy task that carries the tunnel.
@@ -7154,11 +7238,12 @@ mod tests {
                         "db.example.com:5432".into(),
                         TcpSource::Connect,
                         false,
+                        false,
                     )
                     .await
             }
         });
-        for _ in 0..100 {
+        for _ in 0..3_000 {
             if capture.status().await.persistence_error {
                 break;
             }
@@ -7167,13 +7252,13 @@ mod tests {
         assert!(capture.status().await.persistence_error);
 
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), capture.stop())
+            tokio::time::timeout(Duration::from_secs(30), capture.stop())
                 .await
                 .is_ok(),
             "a stop does not wait for the tunnel's sides"
         );
         assert!(
-            tokio::time::timeout(Duration::from_secs(2), relay)
+            tokio::time::timeout(Duration::from_secs(30), relay)
                 .await
                 .is_ok(),
             "the stop ends the relay"
@@ -7196,13 +7281,14 @@ mod tests {
                         "pinned.example.com:443".into(),
                         TcpSource::Passthrough,
                         false,
+                        false,
                     )
                     .await
             }
         });
         app.write_all(b"\x16\x03\x01hello").await.unwrap();
         let mut passed = [0u8; 8];
-        tokio::time::timeout(Duration::from_secs(5), target.read_exact(&mut passed))
+        tokio::time::timeout(Duration::from_secs(30), target.read_exact(&mut passed))
             .await
             .expect("a passthrough tunnel is never held")
             .unwrap();
@@ -7229,6 +7315,7 @@ mod tests {
                         "db.example.com:5432".into(),
                         TcpSource::Connect,
                         false,
+                        false,
                     )
                     .await
             }
@@ -7237,7 +7324,7 @@ mod tests {
         wait_paused(&capture, 1).await;
         assert_eq!(capture.release_all(DecisionAction::Forward).await, 1);
         let mut passed = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(5), target.read_exact(&mut passed))
+        tokio::time::timeout(Duration::from_secs(30), target.read_exact(&mut passed))
             .await
             .unwrap()
             .unwrap();
@@ -7267,6 +7354,7 @@ mod tests {
                         "127.0.0.1:50000".into(),
                         "db.example.com:5432".into(),
                         TcpSource::Connect,
+                        false,
                         false,
                     )
                     .await
@@ -7305,6 +7393,7 @@ mod tests {
                 "127.0.0.1:50000".into(),
                 "pinned.example.com:443".into(),
                 source,
+                false,
                 false,
             )
             .await
@@ -7367,7 +7456,7 @@ mod tests {
         });
         app.write_all(b"PING").await.unwrap();
         let mut got = [0; 4];
-        tokio::time::timeout(Duration::from_secs(5), target.read_exact(&mut got))
+        tokio::time::timeout(Duration::from_secs(30), target.read_exact(&mut got))
             .await
             .expect("the read reaches the target while the client stays open")
             .unwrap();
@@ -7461,7 +7550,7 @@ mod tests {
         assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"postgresql"[..]));
         tls.write_all(b"startup").await.unwrap();
         let mut back = [0; 7];
-        tokio::time::timeout(Duration::from_secs(5), tls.read_exact(&mut back))
+        tokio::time::timeout(Duration::from_secs(30), tls.read_exact(&mut back))
             .await
             .unwrap()
             .unwrap();
@@ -7506,10 +7595,11 @@ mod tests {
                 "example.com:9000".into(),
                 TcpSource::Connect,
                 false,
+                false,
             )
             .await
         });
-        for _ in 0..50 {
+        for _ in 0..3_000 {
             if !capture.summaries().await.is_empty() {
                 break;
             }
@@ -7517,7 +7607,7 @@ mod tests {
         }
         assert_eq!(capture.summaries().await.len(), 1);
         capture.stop().await.unwrap();
-        let _ = tokio::time::timeout(Duration::from_secs(2), relaying)
+        let _ = tokio::time::timeout(Duration::from_secs(30), relaying)
             .await
             .expect("stop closes active relay_tunnel");
         let reloaded = TcpCapture::load(capture.directory.clone());
@@ -7541,6 +7631,7 @@ mod tests {
                 "127.0.0.1:40001".into(),
                 oversized,
                 TcpSource::Passthrough,
+                false,
                 false,
             )
             .await

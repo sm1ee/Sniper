@@ -1409,8 +1409,6 @@ dependencies = [
 [[package]]
 name = "http"
 version = "1.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3ba2a386d7f85a81f119ad7498ebe444d2e22c2af0b86b069416ace48b3311a"
 dependencies = [
  "bytes",
  "itoa 1.0.17",
@@ -3200,7 +3198,7 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 
 [[package]]
 name = "sniper"
-version = "0.4.11"
+version = "0.5.0"
 dependencies = [
  "aes",
  "aho-corasick",
@@ -3216,8 +3214,8 @@ dependencies = [
  "clap",
  "cocoa",
  "embed-resource",
+ "encoding_rs",
  "flate2",
- "futures-core",
  "futures-util",
  "http",
  "http-body-util",

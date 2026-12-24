@@ -56,7 +56,7 @@ function fixture() {
   const c = loadFunctions(['sequenceExtractionGuidance', 'renderSequencePanel', 'renderSequenceList', 'sequenceDisplayName', 'sequenceNameInputValue', 'syncSequenceRunButton', 'addExtractionRule', 'removeExtractionRule', 'removeSequenceStep',
     'markSequenceDraftDirty', 'bumpSequenceDraftVersion', 'syncSequenceStepFromDom', 'escapeHtml'], {
     state, document, replayHttpVersionFromText: () => '', parseEditableRawRequest() { throw new Error('Invalid request'); }, formatTimestamp: String, normalizeReplayHttpVersion: () => '',
-    normalizeSequenceRunResult: () => null, jsonArray: value => Array.isArray(value) ? value : [],
+    showActionToast() {}, normalizeSequenceRunResult: () => null, jsonArray: value => Array.isArray(value) ? value : [],
   });
   c.renderSequencePanel();
   return { c, state, document, container, cards: () => cards };
@@ -139,9 +139,8 @@ test('Extraction controls have persistent visible associated labels and themed n
     const labels = [...html.matchAll(/<label class="extraction-field">([^]*?)<\/label>/g)].map(match => match[1]);
     assert.ok(labels.some(label => new RegExp(`<span[^>]*>${caption}</span>`).test(label) && label.includes(`class="${control}"`)), caption);
   }
-  assert.match(html, /class="secondary-action ext-add"[^>]*aria-label="Add extraction to step 1"/);
+  assert.match(html, /class="ext-add"[^>]*aria-label="Save a value from the response of step 1"/);
   assert.match(html, /class="secondary-action ext-remove"[^>]*aria-label="Remove extraction 1 from step 1"/);
-  assert.doesNotMatch(html, /class="ext-(?:add|remove)"/);
 });
 
 function assertStepControlNames(card, number) {
@@ -185,7 +184,7 @@ test('Actual local Remove handler reindexes surviving control names and retains 
   assert.equal(f.state.editingSequence.steps[0].request_text, 'unsaved invalid request');
   assert.equal(f.state.sequenceDirty, true);
   assert.match(f.cards()[0].markup, /data-remove-step="0"/);
-  assert.match(f.cards()[0].markup, /aria-label="Add extraction to step 1"/);
+  assert.match(f.cards()[0].markup, /aria-label="Save a value from the response of step 1"/);
   assert.match(f.cards()[0].markup, /aria-label="Remove extraction 1 from step 1"/);
   assert.doesNotMatch(f.cards()[0].markup, /aria-label="[^"]*step 2"/i);
 });
@@ -198,7 +197,7 @@ test('Renderer numbers controls by new position after synthetic draft reorder, w
   assert.deepEqual(f.cards().map(card => card.dataset.stepId), ['second', 'first']);
   f.cards().forEach((card, idx) => {
     assertStepControlNames(card, idx + 1);
-    assert.match(card.markup, new RegExp(`aria-label="Add extraction to step ${idx + 1}"`));
+    assert.match(card.markup, new RegExp(`aria-label="Save a value from the response of step ${idx + 1}"`));
     assert.match(card.markup, new RegExp(`aria-label="Remove extraction 1 from step ${idx + 1}"`));
   });
   assert.equal(JSON.stringify(f.state.editingSequence), before);

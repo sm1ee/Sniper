@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Agents, AskState, Choice, Conversation, Item, Mode, What};
+use super::{pictures, Agents, AskState, Choice, Conversation, Item, Mode, Said, What};
 
 const FILE: &str = "agent.json";
 
@@ -14,15 +14,19 @@ const FILE: &str = "agent.json";
 /// out: after a restart the agent asks before it sends.
 #[derive(Serialize, Deserialize)]
 struct Kept {
-    conversation: Uuid,
+    #[serde(flatten)]
+    said: Said,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     choice: Option<Choice>,
-    items: Vec<What>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Said>,
 }
 
 impl Conversation {
-    fn from_kept(kept: Kept, revision: u64) -> Self {
-        let items = kept.items.into_iter().zip(1..).map(|(mut what, id)| {
+    /// One that goes on from what was said. The program that answers next is
+    /// told it: none keeps a conversation of its own.
+    pub(super) fn again(said: Said, revision: u64) -> Self {
+        let items = said.items.into_iter().zip(1..).map(|(mut what, id)| {
             if let What::Ask { state, .. } | What::Allow { state, .. } = &mut what {
                 if *state == AskState::Waiting {
                     *state = AskState::Ended;
@@ -31,11 +35,18 @@ impl Conversation {
             Item { id, revision, what }
         });
         Self {
-            id: kept.conversation,
-            choice: kept.choice,
+            id: said.conversation,
             items: items.collect(),
-            saved: revision,
             ..Self::new(Mode::default(), revision)
+        }
+    }
+
+    fn from_kept(kept: Kept, revision: u64) -> Self {
+        Self {
+            choice: kept.choice,
+            previous: kept.previous,
+            saved: revision,
+            ..Self::again(kept.said, revision)
         }
     }
 
@@ -86,20 +97,26 @@ impl Agents {
             }
             it.saved = changed_at;
             let kept = Kept {
-                conversation: it.id,
+                said: it.said(),
                 choice: it.choice.clone(),
-                items: it.items.iter().map(|item| item.what.clone()).collect(),
+                previous: it.previous.clone(),
             };
             due.push((folder.join(session.to_string()).join(FILE), kept));
         }
         let written = tokio::task::spawn_blocking(move || {
             for (path, kept) in due {
                 // The session was deleted meanwhile, and gets no folder again.
-                if !path.parent().is_some_and(Path::is_dir) {
+                let Some(session) = path.parent().filter(|folder| folder.is_dir()) else {
                     continue;
-                }
-                if let Err(error) = crate::session::write_json(&path, &kept) {
-                    tracing::warn!(?error, "failed to keep what was said to an agent");
+                };
+                match crate::session::write_json(&path, &kept) {
+                    Ok(()) => {
+                        let kept = std::iter::once(&kept.said).chain(&kept.previous);
+                        pictures::sweep(session, kept);
+                    }
+                    Err(error) => {
+                        tracing::warn!(?error, "failed to keep what was said to an agent")
+                    }
                 }
             }
         });

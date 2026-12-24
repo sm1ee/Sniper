@@ -9,8 +9,9 @@ Traffic gets in two ways:
 - **A listener.** Sniper listens on a local port and relays every connection to
   one target. Point the app at the local port.
 - **The HTTP proxy.** A client that tunnels with `CONNECT` and then speaks
-  neither TLS nor HTTP is relayed and recorded too, as is every tunnel to a
-  passthrough host. Nothing needs setting up.
+  something other than HTTP is relayed and recorded too, decrypted where it is
+  in TLS. A tunnel to a passthrough host is recorded undecrypted. Nothing needs
+  setting up.
 
 ## Listeners
 
@@ -74,7 +75,8 @@ relaying and counts what it did not record until you **Clear** it.
 Intercept holds **reads**, not messages: a read is whatever arrived at once.
 Hold one direction or both, every read or only those matching a filter. A held
 read can be edited, forwarded or dropped; **Forward all** and **Drop all** act on
-everything held, and turning Intercept off forwards it.
+everything held, and turning Intercept off forwards it. An edited read is
+forwarded as edited.
 
 ## Replay
 

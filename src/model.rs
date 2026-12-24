@@ -1,11 +1,14 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use http::HeaderMap;
+use regex::{bytes, Regex};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io::Read,
     net::{IpAddr, SocketAddr},
+    sync::LazyLock,
 };
 use uuid::Uuid;
 
@@ -112,7 +115,7 @@ impl EditableResponse {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestTargetOverride {
     pub scheme: String,
     pub host: String,
@@ -211,36 +214,100 @@ impl EditableRequest {
             .map(|header| header.value.clone())
     }
 
-    pub fn normalize_content_length(&mut self) {
-        if !self
+    /// The request with its body as the text that it is in the charset its type
+    /// names, which the editors of web/app.js show it in (`bodyCharset`). None
+    /// for UTF-8, and for what would not come back byte for byte.
+    pub(crate) fn text_in_charset(&self) -> Option<(Self, &'static encoding_rs::Encoding)> {
+        let kind = self.content_type().unwrap_or_default();
+        if self.body_encoding == BodyEncoding::Utf8 || !is_text_content_type(&kind) {
+            return None;
+        }
+        let bytes = self.try_body_bytes().ok()?;
+        let charset = charset_of(&kind, &bytes);
+        let text = charset.decode_without_bom_handling_and_without_replacement(&bytes)?;
+        if charset == encoding_rs::UTF_8 || bytes_in_charset(&text, charset) != bytes {
+            return None;
+        }
+        let mut request = self.clone();
+        request.body = text.into_owned();
+        request.body_encoding = BodyEncoding::Utf8;
+        Some((request, charset))
+    }
+
+    /// The inverse of `text_in_charset`.
+    pub(crate) fn put_in_charset(&mut self, charset: &'static encoding_rs::Encoding) {
+        self.body = STANDARD.encode(bytes_in_charset(&self.body, charset));
+        self.body_encoding = BodyEncoding::Base64;
+    }
+
+    /// Whether the body is a form's `name=value` pairs. `curl -d` gives any body
+    /// a form's type, and JSON is what it is given then as often.
+    pub(crate) fn has_form_body(&self) -> bool {
+        self.content_type().is_some_and(|content_type| {
+            let media = content_type.split(';').next().unwrap_or_default();
+            media
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        }) && !self.body_begins_as_json()
+    }
+
+    /// `{{name}}` is a variable of a Sequence.
+    pub(crate) fn body_begins_as_json(&self) -> bool {
+        let body = self.body_bytes();
+        let body = body.trim_ascii_start();
+        body.starts_with(b"[") || body.starts_with(b"{") && !body.starts_with(b"{{")
+    }
+
+    /// Each host a request names to the server: in `Host`, which some servers
+    /// read with a space before the colon too, and in a target that is a URL.
+    pub(crate) fn named_hosts(&self) -> impl Iterator<Item = &str> {
+        let in_headers = self
             .headers
             .iter()
-            .any(|header| header.name.eq_ignore_ascii_case("content-length"))
-        {
-            return;
+            .filter(|header| header.name.trim().eq_ignore_ascii_case("host"))
+            .map(|header| header.value.trim());
+        let target = self.path.trim_start();
+        let in_target = target
+            .split_once("://")
+            .filter(|_| !target.starts_with('/'))
+            .and_then(|(_, rest)| rest.split(['/', '\\', '?', '#']).next())
+            .and_then(|authority| authority.rsplit('@').next());
+        in_headers.chain(in_target)
+    }
+
+    pub fn normalize_content_length(&mut self) {
+        if let Ok(body) = self.try_body_bytes() {
+            normalize_content_length_records(&mut self.headers, body.len());
         }
-        let Ok(body) = self.try_body_bytes() else {
-            return;
-        };
-        normalize_content_length_records(&mut self.headers, body.len());
     }
 }
 
-fn normalize_content_length_records(headers: &mut Vec<HeaderRecord>, body_len: usize) {
-    let mut had_content_length = false;
-    headers.retain(|header| {
-        if header.name.eq_ignore_ascii_case("content-length") {
-            had_content_length = true;
-            false
+/// `text` with `%XX` for each byte that `keep` does not take.
+pub(crate) fn percent_encode(text: &str, keep: impl Fn(u8) -> bool) -> String {
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii() && keep(byte) {
+            encoded.push(char::from(byte));
         } else {
-            true
+            encoded.push_str(&format!("%{byte:02X}"));
         }
-    });
-    if had_content_length {
-        headers.push(HeaderRecord {
-            name: "Content-Length".to_string(),
-            value: body_len.to_string(),
-        });
+    }
+    encoded
+}
+
+/// A URL whose target is as it is written. One that is no path stands apart.
+pub(crate) fn url_as_written(server: &str, target: &str) -> String {
+    let apart = if target.starts_with('/') { "" } else { " " };
+    format!("{server}{apart}{target}")
+}
+
+/// Sets each length where it stands: the order and the case of the headers are
+/// part of what a tester writes.
+pub(crate) fn normalize_content_length_records(headers: &mut [HeaderRecord], body_len: usize) {
+    for header in headers {
+        if header.name.eq_ignore_ascii_case("content-length") {
+            header.value = body_len.to_string();
+        }
     }
 }
 
@@ -342,6 +409,43 @@ impl MessageRecord {
                 .decode(self.body_preview.as_bytes())
                 .unwrap_or_default(),
         }
+    }
+
+    /// The body as text, in the charset that `readableMessage` in web/app.js
+    /// shows it in: the one its type names, or else the page itself, or else
+    /// UTF-8 with the bad bytes marked. None for what is no text by its type,
+    /// what has a NUL, and what is still compressed.
+    pub fn text(&self) -> Option<Cow<'_, str>> {
+        if self.body_encoding == BodyEncoding::Utf8 {
+            return Some(Cow::Borrowed(&self.body_preview));
+        }
+        let kind = self.content_type.as_deref().unwrap_or_default();
+        if self.is_still_compressed()
+            || is_binary_body_content_type(Some(kind))
+            || !is_text_content_type(kind)
+        {
+            return None;
+        }
+        let bytes = self.body_bytes();
+        let (text, _) = charset_of(kind, &bytes).decode_with_bom_removal(&bytes);
+        (!text.contains('\0')).then(|| Cow::Owned(text.into_owned()))
+    }
+
+    /// The body to look for a text in. What is no text is read as UTF-8 as far
+    /// as it is that.
+    pub(crate) fn text_or_bytes(&self) -> Cow<'_, str> {
+        self.text()
+            .unwrap_or_else(|| Cow::Owned(String::from_utf8_lossy(&self.body_bytes()).into_owned()))
+    }
+
+    /// Whether the body is kept as it came because it could not be inflated.
+    pub(crate) fn is_still_compressed(&self) -> bool {
+        self.body_encoding == BodyEncoding::Base64
+            && !self.content_decoded
+            && self.headers.iter().any(|header| {
+                header.name.eq_ignore_ascii_case("content-encoding")
+                    && !header.value.trim().eq_ignore_ascii_case("identity")
+            })
     }
 
     pub fn header_value(&self, name: &str) -> Option<&str> {
@@ -495,6 +599,10 @@ pub struct TransactionRecord {
     pub http_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_http_version: Option<String>,
+    /// The headers that came after the response's body: the status of a gRPC
+    /// call, for one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_trailers: Vec<HeaderRecord>,
     /// Fixed when the record is first inserted; never refreshed from settings or
     /// a later network request when the record is read or its body completes.
     #[serde(
@@ -509,10 +617,16 @@ pub struct TransactionRecord {
     /// from before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_address: Option<std::net::IpAddr>,
+    /// Why Sniper could not read this CONNECT tunnel's TLS, where it was to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread: Option<crate::unread::UnreadTls>,
 }
 
 /// The note a row sent from Replay carries.
 pub const REPLAY_NOTE: &str = "Sent from Replay.";
+
+/// What a row says as well that went out at the same moment as others.
+pub const AT_ONCE_NOTE: &str = "Sent at the same moment as others.";
 
 /// The note a row Active Scan sent carries; only matched ones are kept.
 pub const TEMPLATE_SCAN_NOTE: &str = "Sent by Active Scan.";
@@ -522,11 +636,83 @@ pub const LEGACY_TEMPLATE_SCAN_NOTE: &str = "Sent by Template Scan.";
 /// The note a row a Fuzzer attack sent carries.
 pub const FUZZER_NOTE: &str = "Sent from Fuzzer.";
 
+/// The note a row that Check access sent carries.
+pub const ACCESS_NOTE: &str = "Sent by Check access.";
+
 /// The note a row the agent beside the session sent carries. The event log
 /// says which agent.
 pub const AGENT_NOTE: &str = "Sent by the agent.";
 
+/// How the note begins of a response that did not come whole: it was cut off,
+/// or did not end in time. Its status, its headers and its part are the site's.
+pub const CUT_OFF_NOTE: &str = "Failed to read upstream response body:";
+
+/// The note of a CONNECT tunnel whose TLS was read and held no HTTP.
+pub const DECRYPTED_TCP_NOTE: &str =
+    "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.";
+
 impl TransactionRecord {
+    /// Whether a Fuzzer attack, a scan or Check access sent it: its path is a
+    /// guess, or one of another row, and no sign that the site has it.
+    pub(crate) fn is_a_guess(&self) -> bool {
+        self.notes.iter().any(|note| {
+            [
+                FUZZER_NOTE,
+                TEMPLATE_SCAN_NOTE,
+                LEGACY_TEMPLATE_SCAN_NOTE,
+                ACCESS_NOTE,
+            ]
+            .contains(&note.as_str())
+        })
+    }
+
+    /// Whether a browser sent it by itself: for an update, its own sign-in
+    /// state or autofill. A page cannot send these three together, nor set one
+    /// of them: its requests name a site, and an address that a person typed is
+    /// a navigation. A browser leaves them out over plain HTTP, so there it is
+    /// not told. A copy that is sent from Sniper is somebody's, and so is what
+    /// an Electron app sends: its own calls have the three as well.
+    pub(crate) fn is_a_browser_request(&self) -> bool {
+        let sent = self.original_request.as_ref().unwrap_or(&self.request);
+        [
+            ("sec-fetch-dest", "empty"),
+            ("sec-fetch-site", "none"),
+            ("sec-fetch-mode", "no-cors"),
+        ]
+        .iter()
+        .all(|(name, value)| sent.header_value(name) == Some(value))
+            && !(sent.header_value("user-agent")).is_some_and(|it| it.contains("Electron/"))
+            && !self.is_sent_by_sniper()
+    }
+
+    /// Whether it is left out as such a request, in a session with this Scope.
+    pub(crate) fn is_the_browsers_own(&self, include: &[String], exclude: &[String]) -> bool {
+        crate::scope::is_the_browsers_own(self.is_a_browser_request(), include, || {
+            crate::scope::is_host_in_scope(&self.host, include, exclude)
+        })
+    }
+
+    /// Why the response did not come whole, if it did not.
+    pub fn cut_off(&self) -> Option<&str> {
+        let mut notes = self.notes.iter().map(String::as_str);
+        notes.find(|note| note.starts_with(CUT_OFF_NOTE))
+    }
+
+    /// Whether Sniper made this request, and no client of the proxy.
+    pub(crate) fn is_sent_by_sniper(&self) -> bool {
+        self.notes.iter().any(|note| {
+            [
+                REPLAY_NOTE,
+                TEMPLATE_SCAN_NOTE,
+                LEGACY_TEMPLATE_SCAN_NOTE,
+                FUZZER_NOTE,
+                ACCESS_NOTE,
+                AGENT_NOTE,
+            ]
+            .contains(&note.as_str())
+        })
+    }
+
     pub fn http(
         started_at: DateTime<Utc>,
         method: String,
@@ -574,8 +760,10 @@ impl TransactionRecord {
             original_status: None,
             http_version: None,
             response_http_version: None,
+            response_trailers: Vec::new(),
             observed_socket_peer: None,
             client_address: None,
+            unread: None,
         }
     }
 
@@ -596,6 +784,11 @@ impl TransactionRecord {
 
     pub fn with_response_http_version(mut self, version: http::Version) -> Self {
         self.response_http_version = Some(format_http_version(version));
+        self
+    }
+
+    pub fn with_response_trailers(mut self, trailers: &HeaderMap) -> Self {
+        self.response_trailers = header_records(trailers);
         self
     }
 
@@ -643,8 +836,10 @@ impl TransactionRecord {
             original_status: None,
             http_version: None,
             response_http_version: None,
+            response_trailers: Vec::new(),
             observed_socket_peer: None,
             client_address: None,
+            unread: None,
         }
     }
 
@@ -678,6 +873,7 @@ impl TransactionRecord {
             has_user_note: self.user_note.is_some(),
             note_preview: note_preview(self.user_note.as_ref(), &self.notes),
             annotation_revision: self.annotation_revision,
+            browser_request: self.is_a_browser_request(),
             header_search_text: self.header_search_text(),
         }
     }
@@ -764,6 +960,9 @@ pub struct TransactionSummary {
     pub note_preview: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub annotation_revision: u64,
+    /// See `TransactionRecord::is_the_browsers_own`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub browser_request: bool,
     /// Complete current request/response header lines for history filtering.
     /// This is derived from the record, never persisted as a second header copy.
     /// A preview cap would silently hide matches in long or later headers.
@@ -1079,6 +1278,53 @@ impl std::io::Write for LimitedVecWriter {
     }
 }
 
+fn is_text_content_type(kind: &str) -> bool {
+    static TEXT: LazyLock<Regex> = LazyLock::new(|| {
+        let kinds = r"json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded";
+        let text = format!(r"(?i)^\s*(?:text/|application/(?:[\w.-]+\+)?(?:{kinds})\b)");
+        Regex::new(&text).expect("a valid pattern")
+    });
+    TEXT.is_match(kind)
+}
+
+/// `text` in `charset`. A character that it has not goes as UTF-8, as in the
+/// editors of web/app.js.
+fn bytes_in_charset(text: &str, charset: &'static encoding_rs::Encoding) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut buffer = [0; 4];
+    for character in text.chars() {
+        let character = &*character.encode_utf8(&mut buffer);
+        match charset.encode(character) {
+            (encoded, _, false) => bytes.extend_from_slice(&encoded),
+            _ => bytes.extend_from_slice(character.as_bytes()),
+        }
+    }
+    bytes
+}
+
+/// The charset that a type names, or that an HTML or XML text names of itself
+/// at its start.
+fn charset_of(content_type: &str, body: &[u8]) -> &'static encoding_rs::Encoding {
+    static NAMED: LazyLock<bytes::Regex> = LazyLock::new(|| {
+        bytes::Regex::new(r#"(?i-u)charset\s*=\s*["']?([\w.:-]+)"#).expect("a valid pattern")
+    });
+    static XML: LazyLock<bytes::Regex> = LazyLock::new(|| {
+        bytes::Regex::new(r#"(?i-u)^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)"#)
+            .expect("a valid pattern")
+    });
+    let kind = content_type.to_ascii_lowercase();
+    let head = match kind.contains("html") || kind.contains("xml") {
+        true => &body[..body.len().min(1024)],
+        false => &[],
+    };
+    NAMED
+        .captures(content_type.as_bytes())
+        .or_else(|| NAMED.captures(head))
+        .or_else(|| XML.captures(head))
+        .and_then(|named| encoding_rs::Encoding::for_label(&named[1]))
+        .unwrap_or(encoding_rs::UTF_8)
+}
+
 /// Formats whose small messages are often valid UTF-8 yet never text. Not
 /// `application/octet-stream`: nginx's default type, it is how a `.env`, a
 /// `.git/config` or a dump comes back, and only a text body is scanned. The
@@ -1144,6 +1390,145 @@ fn utf8_preview_len(sample: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_is_the_browsers_own_by_three_headers_together() {
+        let row = |headers: &[(&str, &str)]| -> TransactionRecord {
+            let headers: Vec<_> = headers
+                .iter()
+                .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "id": Uuid::from_u128(1), "started_at": "2026-01-01T00:00:00Z",
+                "method": "POST", "scheme": "https", "host": "example.com", "path": "/",
+                "request": {"headers": headers},
+            }))
+            .unwrap()
+        };
+        let of = |site, mode, dest| {
+            row(&[
+                ("sec-fetch-site", site),
+                ("sec-fetch-mode", mode),
+                ("sec-fetch-dest", dest),
+            ])
+        };
+        let own = of("none", "no-cors", "empty");
+        assert!(own.is_a_browser_request() && own.summary().browser_request);
+        assert!(row(&[
+            ("Sec-Fetch-Site", "none"),
+            ("SEC-FETCH-MODE", "no-cors"),
+            ("Sec-Fetch-Dest", "empty"),
+        ])
+        .is_a_browser_request());
+        for (what, other) in [
+            ("a fetch of a page", of("same-origin", "cors", "empty")),
+            (
+                "a beacon to another site",
+                of("cross-site", "no-cors", "empty"),
+            ),
+            ("a typed address", of("none", "navigate", "document")),
+            ("an extension's fetch", of("none", "cors", "empty")),
+            ("the icon of a tab", of("none", "no-cors", "image")),
+            (
+                "two of the three",
+                row(&[("sec-fetch-site", "none"), ("sec-fetch-mode", "no-cors")]),
+            ),
+            ("plain HTTP, and any other client", row(&[])),
+            (
+                "an Electron app, whose calls and downloads send the three too",
+                row(&[
+                    ("sec-fetch-site", "none"),
+                    ("sec-fetch-mode", "no-cors"),
+                    ("sec-fetch-dest", "empty"),
+                    (
+                        "User-Agent",
+                        "Mozilla/5.0 ExampleApp/1.0 Chrome/140.0.0.0 Electron/38.0.0",
+                    ),
+                ]),
+            ),
+        ] {
+            assert!(!other.is_a_browser_request(), "{what}");
+            assert!(serde_json::to_value(other.summary())
+                .unwrap()
+                .get("browser_request")
+                .is_none());
+        }
+
+        // What the browser sent, not what a rule or Intercept made of it.
+        let mut changed = row(&[]);
+        changed.original_request = Some(own.request.clone());
+        assert!(changed.is_a_browser_request());
+        // Somebody sent this copy, and looks for it in the list.
+        let mut again = own.clone();
+        again.notes = vec![REPLAY_NOTE.into()];
+        assert!(!again.is_a_browser_request());
+        // An answer cannot hide its own row.
+        let mut answered = row(&[]);
+        answered.response = Some(own.request);
+        assert!(!answered.is_a_browser_request());
+    }
+
+    #[test]
+    fn a_text_is_read_in_the_charset_that_its_type_or_the_page_names() {
+        let korean = encoding_rs::EUC_KR.encode("한글").0;
+        let read = |headers: &[(&'static str, &str)], body: &[u8]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+                .collect();
+            let message = MessageRecord::from_headers_and_body(&headers, body, 1 << 20);
+            message.text().map(Cow::into_owned)
+        };
+        let lossy = String::from_utf8_lossy(&korean);
+        for (kind, before, text) in [
+            ("text/html; charset=euc-kr", "", "한글"),
+            ("text/html;charset=\"KS_C_5601-1987\"", "", "한글"),
+            (
+                "application/x-www-form-urlencoded; charset=EUC-KR",
+                "q=",
+                "한글",
+            ),
+            ("text/html", "<meta charset='euc-kr'>", "한글"),
+            (
+                "text/html",
+                "<meta http-equiv=content-type content=\"text/html; charset=euc-kr\">",
+                "한글",
+            ),
+            (
+                "text/xml",
+                "<?xml version=\"1.0\" encoding=\"euc-kr\"?>",
+                "한글",
+            ),
+            // One that names none, a name that is none, and a script that only
+            // speaks of one.
+            ("text/plain", "", &lossy),
+            ("text/html; charset=none", "", &lossy),
+            ("text/javascript", "// charset=euc-kr ", &lossy),
+        ] {
+            let body = [before.as_bytes(), &korean].concat();
+            assert_eq!(
+                read(&[("content-type", kind)], &body),
+                Some(format!("{before}{text}")),
+                "{kind}"
+            );
+        }
+        let utf16: Vec<u8> = "한글".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(
+            read(&[("content-type", "text/plain; charset=utf-16")], &utf16).as_deref(),
+            Some("한글")
+        );
+        let html = ("content-type", "text/html; charset=euc-kr");
+        for headers in [
+            &[("content-type", "image/png")][..],
+            &[("content-type", "application/grpc-web+json")],
+            &[],
+            &[html, ("content-encoding", "gzip")],
+        ] {
+            assert_eq!(read(headers, &korean), None, "{headers:?}");
+        }
+        assert_eq!(read(&[html], &[&korean[..], b"\0"].concat()), None);
+    }
+
     #[test]
     fn binary_mime_never_uses_text_even_for_valid_utf8() {
         for mime in [

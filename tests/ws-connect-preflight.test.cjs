@@ -20,6 +20,7 @@ function setup() {
     flushWorkspaceStateForReplayAction: () => { const d = deferred(); f.preflights.push(d); return d.promise; },
     flushWorkspaceState: async () => {},
     setWsReplayTargetInputValidity() {},
+    keepClosedReplayTab() {},
     cloneReplayTabState: tab => plain(tab),
     scheduleWorkspaceStateSave: () => f.effects.push("save"),
     renderWsStatus: () => f.effects.push("status"), renderWsSetupQueue: () => f.effects.push("setup"),

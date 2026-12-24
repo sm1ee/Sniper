@@ -128,7 +128,7 @@ test('defensive save refuses invalid request without POST, retry timer, baseline
   await assert.rejects(f.context.flushWorkspaceState(),/request text exceeds 2 MiB/);
   assert.equal(f.requests.length,0);assert.equal(f.timers.size,0);assert.equal(f.context.workspaceSaveDirty,true);
   assert.equal(f.context.workspaceSaveCommittedSnapshot,baseline);
-  assert.match(f.toasts.at(-1)[0],/Workspace was not saved/);
+  assert.match(f.toasts.at(-1)[0],/^Not saved: .* Correct it before you close Sniper\.$/);
   const event={type:'beforeunload',preventDefault(){this.prevented=true;}};
   f.context.flushWorkspaceStateOnUnload(event);assert.equal(event.prevented,true);
   a.requestText=raw('small');f.context.scheduleWorkspaceStateSave();
@@ -143,7 +143,7 @@ for(const status of [400,413,422])test(`server validation ${status} is visible a
   f.requests[0].resolve({ok:false,status,text:async()=> 'synthetic workspace limit'});
   await assert.rejects(saving,/synthetic workspace limit/);
   assert.equal(f.context.workspaceSaveDirty,true);assert.equal(f.timers.size,0);
-  assert.equal(f.context.workspaceSaveConflictPending,false);assert.match(f.toasts.at(-1)[0],/Workspace was not saved/);
+  assert.equal(f.context.workspaceSaveConflictPending,false);assert.match(f.toasts.at(-1)[0],/^Not saved: .* Correct it before you close Sniper\.$/);
   assert.equal(f.requests.length,1);
 });
 
@@ -201,7 +201,7 @@ test('aggregate request/history overflow refuses without silently removing histo
   Object.assign(f.context,{WORKSPACE_SAVE_SAFE_BYTES:1024,WORKSPACE_SAVE_RECORD_SAFE_BYTES:512});
   const snapshot={replay:{tabs:[{request_text:'a'.repeat(700),base_request:request(),response_record:{body:'b'.repeat(700)},history_entries:[{request_text:'c'.repeat(700),request:request()}],history_index:0}]}};
   const before=JSON.stringify(snapshot);
-  assert.throws(()=>f.context.boundWorkspaceSnapshotForSave(snapshot),error=>error.workspaceValidation&&/history was not removed/.test(error.message));
+  assert.throws(()=>f.context.boundWorkspaceSnapshotForSave(snapshot),error=>error.workspaceValidation&&/No history was removed/.test(error.message));
   assert.equal(JSON.stringify(snapshot),before);assert.equal(f.toasts.length,0);
 });
 

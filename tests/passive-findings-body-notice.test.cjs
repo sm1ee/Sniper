@@ -20,7 +20,7 @@ function savedRecord(side, message) {
 
 function expectedHead(side) {
   return side === "request"
-    ? "POST /saved HTTP/1.1\nhost: example.com\nx-example: saved  "
+    ? "POST /saved HTTP/1.1\nx-example: saved  "
     : "HTTP/2 200\nx-example: saved  ";
 }
 
@@ -38,7 +38,7 @@ for (const side of ["request", "response"]) {
       const record = savedRecord(side, { ...preview, preview_truncated: true });
       const original = JSON.stringify(record);
       assert.equal(c.buildFindingsRawMessage(record, side),
-        `${expectedHead(side)}\n\n${body}${body ? "\n\n" : ""}[preview truncated]`);
+        `${expectedHead(side)}\n\n${body}${body ? "\n\n" : ""}[body incomplete]`);
       assert.equal(JSON.stringify(record), original);
     });
   }
@@ -56,7 +56,7 @@ for (const side of ["request", "response"]) {
 test("a finding's request keeps the Cookie lines of HTTP/1.1 and joins the cookie fields of HTTP/2", () => {
   const cookies = { headers: [{ name: "Cookie", value: "role=user" }, { name: "Cookie", value: "role=admin" }] };
   assert.equal(c.buildFindingsRawMessage(savedRecord("request", cookies), "request"),
-    "POST /saved HTTP/1.1\nhost: example.com\nCookie: role=user\nCookie: role=admin");
+    "POST /saved HTTP/1.1\nCookie: role=user\nCookie: role=admin");
   assert.equal(c.buildFindingsRawMessage({ ...savedRecord("request", cookies), http_version: "HTTP/2" }, "request"),
     "POST /saved HTTP/2\nhost: example.com\ncookie: role=user; role=admin");
 });
@@ -71,15 +71,15 @@ test("missing saved messages keep existing empty and unavailable presentations",
 for (const useCodeMirror of [false, true]) {
   test(`saved finding detail passes truncation notices to ${useCodeMirror ? "CodeMirror" : "legacy"} panes`, () => {
     const noop = () => {};
-    const element = () => ({ classList: { add: noop, remove: noop }, dataset: {} });
+    const element = () => ({ classList: { add: noop, remove: noop, contains: noop }, dataset: {} });
     const els = {
-      findingsDetailPanel: element(), findingsDetailPlaceholder: element(), findingsDetailContent: element(),
+      findingsDetailPanel: element(), findingsDetailContent: element(),
       findingsDetailSeverity: element(), findingsDetailCategory: element(), findingsDetailTitle: element(),
       findingsDetailJump: element(), findingsReqView: element(), findingsResView: element(),
       findingsReqCM: useCodeMirror ? element() : null, findingsResCM: useCodeMirror ? element() : null,
     };
     const rendered = [];
-    const view = loadFunctions([...functions, "showFindingDetail"], { atob,
+    const view = loadFunctions([...functions, "showFindingDetail"], { atob, state: {},
       els, setFindingDetailActionsEnabled: noop, severityClass: () => "info", severityLabel: () => "Info",
       renderFindingDescription: noop, fallbackFindingLocationFromPaneResults: noop, scrollFindingLocationIntoView: noop,
       updateFindingsCodePaneCM(key, container, text) { rendered.push(text); },
@@ -90,8 +90,8 @@ for (const useCodeMirror of [false, true]) {
     const original = JSON.stringify(record);
     view.showFindingDetail({ record_id: "synthetic-record", severity: "info", category: "saved", title: "Saved entry" }, record);
     assert.equal(rendered.length, 2);
-    assert.equal(rendered[0], `${expectedHead("request")}\n\n[preview truncated]`);
-    assert.equal(rendered[1], "HTTP/2 200\n\n\u0000\u0001\u0002\n\n[preview truncated]");
+    assert.equal(rendered[0], `${expectedHead("request")}\n\n[body incomplete]`);
+    assert.equal(rendered[1], "HTTP/2 200\n\n\u0000\u0001\u0002\n\n[body incomplete]");
     assert.equal(JSON.stringify(record), original);
   });
 }

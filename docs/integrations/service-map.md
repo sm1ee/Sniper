@@ -8,7 +8,7 @@ the active session.
 
 ## The map
 
-The Map tool has two views, Service Map and APIs. Service Map shows one card per
+The Map tool has two views, Service map and APIs. Service map shows one card per
 origin, with origin search, an **In scope** toggle and an APIs/Details
 inspector. Each card leads with what its origin serves:
 
@@ -27,7 +27,7 @@ inspector. Each card leads with what its origin serves:
   [Sites and hidden origins](#sites-and-hidden-origins)).
 
 A card's icon is the origin's captured favicon, or else a declared product's
-logo. Snapshot counts, coverage and the row window are under **Details** below
+logo. Snapshot counts, coverage and the row window are under **Limits** below
 the map.
 
 The graph shows at most 24 cards and 40 arrows. Cards are ordered by
@@ -57,11 +57,12 @@ While Service Map or APIs is open and visible, the GUI reads the map again five
 seconds after each read finishes. The server reuses its last whole-history map
 while history is unchanged, or while that map is younger than four times its
 build time (at least 1.2 seconds). A poll can therefore show rows removed since.
-After a new capture the GUI sends `fresh=true` to skip that age rule. **Reload**
-reads at once and clears shown inspections.
+After a new capture the GUI sends `fresh=true` to skip that age rule. **Reload**,
+in the toolbar's **⋯** menu, reads at once and clears shown inspections. It is a
+button in the toolbar when a read failed or an opened request is gone.
 
 Automatic retention marks the map stale and triggers one follow-up read. The
-selection stays, but opened evidence, parameters, API docs and inspections are
+selection stays, but opened evidence, parameters, OpenAPI and inspections are
 cleared. If a read fails, polling stops until **Reload** or a real scope or
 session change.
 
@@ -86,13 +87,18 @@ read fails with `scope_work_limit`; narrow the rules or lower the row window.
 ## Service Map filter
 
 **Filter** on the map toolbar opens the HTTP history filter dialog. The map
-keeps its own settings, saved apart from History's: MIME type, status class,
+keeps its own settings, saved apart from HTTP's: MIME type, status class,
 hidden extensions, responses only, URL query only, notes only, port and advanced
 search. The default hides `png,ico,css,woff,woff2,ttf,svg,jpg,jpeg,gif`, so a
 page's image and style CDN drops out. Each condition hides the same rows as in
-History. Anything seen only in hidden rows disappears with them, and
+HTTP. Anything seen only in hidden rows disappears with them, and
 `snapshot.filtered_rows` counts those rows. The CLI takes the same conditions as
 flags but hides nothing unless asked.
+
+The map leaves out what a browser sent by itself, such as a request for an
+update, and counts it in `snapshot.filtered_rows`. One to a host that the Scope
+names stays. To see the others, untick **Hide browser requests** in the HTTP
+history filter.
 
 **Show only requests with a query string** (`only_parameterized`) matches a
 `?` in the captured URL, including an empty query.
@@ -189,7 +195,7 @@ origins.
 
 A card shows up to two products declared in its response headers, with `+N` for
 the rest. The inspector gives each one's literal version, header, time and
-evidence. The **Products / versions** toolbar filter narrows origins by exact
+evidence. The **Products** toolbar filter narrows origins by exact
 product and version string (`1`, `01` and `1.0` differ), by **Multiple reported
 versions**, or by an unknown-version state. It also narrows the API catalog's
 origins, makes no reads, and is cleared by a session change.
@@ -277,6 +283,10 @@ differ only in an ID share one row under a template, carried as `path_group`
 128 hex digits mixing digits and letters. Both lists filter the loaded snapshot
 by method and path substring, case-sensitive, without new reads.
 
+A request that the Fuzzer or Active scan sent counts for its origin and for no
+endpoint, here and in the OpenAPI document: its path is a guess. A path is
+listed once another request has used it.
+
 Opening an endpoint lists its parameters from its newest 200 rows: name, place
 (`query`, `form`, top-level `json` or `multipart`), row count, and up to three
 values as captured. A value over 80 characters is cut there and ends with an
@@ -287,9 +297,33 @@ session, up to 64 KiB each; multipart gives names only.
 sniper-cli scope service-map parameters --session-id <active-session-uuid> --origin https://example.com --method GET --path /search
 ```
 
+For a POST, PUT or PATCH, **Returned, never sent** names the fields that JSON
+answers for the same path have (`is_admin`, `plan`) and no request to it sends,
+from its newest 50 rows and the parameters above, the most often returned first.
+A server that takes one of them lets its caller set what only it should. Click
+the ones to try, then **Open in Replay**: the newest such request, with those
+fields at the values that were returned, in the `user` of `{"user": {…}}` or
+beside it as the answer has them. Nothing is sent. The names stand only beside an
+answer that shares a field with the requests, so a sign-in's token is not among
+them.
+
+**Not called** lists what the app names and no request went to: paths in captured
+scripts and in the scripts of pages, forms, and the operations of captured OpenAPI
+documents, for the hosts in Scope. `{id}` is where a script puts a value. A row
+opens in Replay with the headers of the newest request to that origin; nothing is
+sent. A script names strings, not endpoints, so Sniper leaves out static files,
+other sites, routes such as `/orders/:id`, a path that is the end of a called one
+(`/me` of `/api/v2/me`) and one that called paths only start with (`/api/v2`). A
+page address of the app's own router, or the half of a path that a script puts
+together, can still be in the list.
+
+```bash
+sniper-cli scope service-map not-called
+```
+
 ## OpenAPI
 
-**API docs**, in the inspector of an API or sign-in origin, opens an OpenAPI 3.1
+**OpenAPI**, in the inspector of an API or sign-in origin, opens an OpenAPI 3.1
 description of its retained rows. It holds path templates, parameter and body
 field names with their types, and response statuses and media types. The
 credentials seen appear as alternative security schemes. No captured value is
@@ -478,6 +512,7 @@ Entries are removed when their source can no longer be verified:
 - `GET /api/target/service-map?session_id=<uuid>&in_scope_only=false&all_rows=true&fresh=true`
 - `GET /api/target/service-map/parameters?session_id=<active-uuid>&origin=<origin>&method=<method>&path=<path>`
 - `GET /api/target/service-map/openapi?session_id=<active-uuid>&origin=<origin>`
+- `GET /api/target/service-map/not-called?session_id=<uuid>`
 - `GET /api/target/service-map/favicon?session_id=<active-uuid>&evidence_id=<origin-favicon-token>`
 - `GET /api/target/service-map/evidence?session_id=<uuid>&evidence_id=<opaque-token>`
 - `GET /api/target/service-map/socket-peer-matches?session_id=<active-uuid>&evidence_id=<opaque-token>`

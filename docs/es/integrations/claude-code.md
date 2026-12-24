@@ -125,8 +125,8 @@ forma independiente a la cabecera `Host:` del texto de la petición.
 `replay send` devuelve el registro completo de la transacción, etiquetado con
 `"notes": ["Sent from Replay."]`.
 
-Los hallazgos y registros de eventos son de solo lectura: `findings list`,
-`findings get --id <uuid>`, `findings count` y `event-log list` no requieren
+`findings list`, `findings get --id <uuid>`, `findings count` y `event-log list`
+solo leen y no requieren `--yes`. `findings retest` envía peticiones y requiere
 `--yes`. Las listas devuelven las 100 entradas más recientes por defecto, y
 `--session-id` lee otra sesión sin cambiar a ella. Ver el
 [contrato de la CLI](../guides/cli.md#reads-writes-and-the-manifest).

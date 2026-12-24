@@ -12,7 +12,8 @@ use sniper::{config::AppConfig, state::AppState};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-/// What the window saves once a request has gone out, before the CLI hears of it.
+/// What the window saves once a request has gone out, before the CLI hears of
+/// it, or while the CLI reads the request it opens a tab with.
 type Meanwhile = Arc<Mutex<Option<fn(&mut Value)>>>;
 
 const LARGE: usize = 4 * 1024 * 1024;
@@ -81,7 +82,8 @@ impl Fixture {
                 async move {
                     let sends = ["/api/replay/send", "/api/fuzzer/attacks"]
                         .contains(&request.uri().path())
-                        && request.method() == "POST";
+                        && request.method() == "POST"
+                        || request.uri().path().starts_with("/api/transactions/");
                     let host = request.headers()["host"].to_str().unwrap().to_string();
                     let response = next.run(request).await;
                     let change = sends.then(|| hook.lock().unwrap().take()).flatten();
@@ -180,6 +182,34 @@ async fn a_response_reaches_its_tab_though_the_window_saved_meanwhile() {
     assert_eq!(sent["history_entries"].as_array().unwrap().len(), 1);
     let edited = fixture.tab("edited").await;
     assert_eq!(edited["request_text"], "GET /after HTTP/1.1\r\n\r\n");
+}
+
+// Several opened at once each read the workspace and saved it, and all but one
+// failed with a conflict, though a new tab touches nobody else's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tab_opens_though_the_window_saved_meanwhile() {
+    let fixture = Fixture::start().await;
+    fixture.open("sent", "/sent").await;
+    let id = fixture.send("sent").await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    *fixture.meanwhile.lock().unwrap() = Some(|workspace| {
+        let mut tab = workspace["replay"]["tabs"][0].clone();
+        tab["id"] = json!("theirs");
+        tab["sequence"] = json!(2);
+        workspace["replay"]["tab_sequence"] = json!(2);
+        let tabs = workspace["replay"]["tabs"].as_array_mut().unwrap();
+        tabs.push(tab);
+    });
+    let opened = fixture
+        .command(&["replay", "open", "--transaction-id", &id, "--yes"])
+        .await;
+    assert!(fixture.meanwhile.lock().unwrap().is_none());
+    assert_eq!(opened["sequence"], 3);
+    let tabs = workspace(&fixture.api).await["replay"]["tabs"].clone();
+    let ids: Vec<_> = tabs.as_array().unwrap().iter().map(|t| &t["id"]).collect();
+    assert_eq!(ids, [&json!("sent"), &json!("theirs"), &opened["id"]]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

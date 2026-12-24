@@ -122,12 +122,11 @@ test("Replay cards fit their assigned rows instead of overlapping the next searc
   assert.match(card, /grid-template-rows:\s*auto minmax\(0, 1fr\) auto\s*;/);
 });
 
-test("stacked Replay rows shrink with available height while the desktop split and proportions remain unchanged", () => {
+test("stacked Replay rows shrink with available height, side by side they share the width", () => {
   const desktop = css.match(/\.replay-workbench\s*\{([^]*?)\}/)[1];
-  assert.match(desktop, /grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)\s*;/);
+  assert.match(desktop, /grid-template-columns:\s*minmax\(0, var\(--replay-request-share, 1fr\)\) 1px minmax\(0, var\(--replay-response-share, 1fr\)\)\s*;/);
   assert.match(desktop, /grid-auto-rows:\s*minmax\(0, 1fr\)\s*;/);
-  const narrow = css.slice(css.indexOf("@media (max-width: 1240px)"), css.indexOf("@media (max-width: 760px)"));
-  const stacked = narrow.match(/\.replay-workbench\s*\{([^]*?)\}/)[1];
-  assert.match(stacked, /grid-template-columns:\s*1fr\s*;/);
-  assert.match(stacked, /grid-template-rows:\s*minmax\(0, 0\.9fr\) minmax\(0, 1\.1fr\)\s*;/);
+  const stacked = css.match(/\.replay-workbench\.stacked\s*\{([^]*?)\}/)[1];
+  assert.match(stacked, /grid-template-columns:\s*minmax\(0, 1fr\)\s*;/);
+  assert.match(stacked, /grid-template-rows:\s*minmax\(0, var\(--replay-request-share, 0\.9fr\)\) 1px minmax\(0, var\(--replay-response-share, 1\.1fr\)\)\s*;/);
 });

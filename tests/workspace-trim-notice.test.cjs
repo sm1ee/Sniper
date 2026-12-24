@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const { appSource } = require("./frontend-test-helpers.cjs");
 const { fixture } = require("./replay-workspace-fixture.cjs");
 
-const WARNING = "A large replay response was not saved to keep the workspace under its size limit.";
+const WARNING = "A response too large to keep was left out of the saved tabs.";
 
 test("the large-response warning shows once while the response stays, and again only after it went", async () => {
   const f = fixture();

@@ -5,11 +5,14 @@
 > coding agent can work on the same captured traffic. It is a forward proxy and a
 > traffic-inspection layer, not an LLM API gateway or a reverse proxy.
 
-Sniper captures HTTP, HTTPS and WebSocket traffic from any client configured to
-use it, holds requests for editing, replays them, and stores sessions on disk.
+Sniper captures HTTP, HTTPS, gRPC and WebSocket traffic from any client configured
+to use it, holds requests for editing, replays them, checks them as other accounts,
+and stores sessions on disk.
 The desktop app, `sniper-cli` and an agent all reach the same records through one
 local HTTP API. Capture preserves cookies and authorization headers, so anything
-reading a capture, an agent included, receives them.
+reading a capture through `sniper-cli` or the API, an agent included, receives them.
+The Agent panel runs Claude Code, Codex, OMP or OpenCode beside a session, and hides
+sign-in values from it.
 
 ## Docs
 
@@ -17,6 +20,7 @@ reading a capture, an agent included, receives them.
 - [Sniper in an agent harness](https://smlee.io/Sniper/guides/agent-harness.md): which part of a harness this is, a worked capture-and-query example, data boundaries, and when you do not need it
 - [Using Sniper from Claude Code](https://smlee.io/Sniper/integrations/claude-code.md): installing the bundled skill, confirming it loaded, what to ask for, and the failure modes
 - [Using Sniper from Codex](https://smlee.io/Sniper/integrations/codex.md): the same for Codex, including where the two skills differ
+- [Agent panel](https://smlee.io/Sniper/integrations/agent-panel.md): the agent beside a session: what it may send, its cards, the browser, and what leaves your computer
 - [Recon endpoint discovery](https://smlee.io/Sniper/integrations/recon.md): explicit target scope, provider disclosures, collection budgets, CLI operations and cancellation limits
 - [Saved-data contract](https://smlee.io/Sniper/integrations/saved-data-v1.md): session-pinned reads, pagination, metadata mutations, and uncertain-outcome receipts
 - [Architecture](https://smlee.io/Sniper/architecture.md): why it is built this way

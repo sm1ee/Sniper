@@ -15,13 +15,15 @@ function fixture() {
   const state = { eventLog: [entry("fixture-saved")] };
   const requests = [], rendered = [], timers = new Map();
   let nextTimer = 0;
-  const els = { eventLogStatus: {}, eventLogTableBody: {} };
+  const els = { eventLogSearch: { value: "" } };
   const context = loadFunctions([
     "loadEventLog", "resetEventLogUiState", "applyEventLogEntry", "clearEventLog", "mergeEventLogEntries",
-    "jsonArray", "requireOkResponse", "renderEventLog", "escapeHtml", "withButtonProgress",
+    "jsonArray", "requireOkResponse", "renderEventLog", "withButtonProgress",
   ], {
-    state, els, session: "fixture-session-a", workspaceStateGeneration: 0, EVENT_LOG_LIMIT: 500,
-    _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 0, _eventLogClearGeneration: 0,
+    state, els, session: "fixture-session-a", workspaceStateGeneration: 0, EVENT_LOG_LIMIT: 500, EVENT_LOG_PAGE: 500, _eventLogIsWhole: false, _eventLogFrame: 0,
+    eventLogView: {}, newEventLogView: () => ({}), setToggleButton() {}, drawEventLog() {},
+    requestAnimationFrame: draw => draw(),
+    renderEventLogNews() {}, _eventLogSeen: new Map(), _eventLogLoadGeneration: 0, _eventLogMutationGeneration: 0, _eventLogClearGeneration: 0,
     BUTTON_PROGRESS_DELAY_MS: 180,
     fetch(path, options) { const request = { path, options, ...deferred() }; requests.push(request); return request.promise; },
     sessionQueryPath: (path, session) => `${session}:${path}`,
@@ -49,7 +51,6 @@ test("an older event-log read cannot replace a newer displayed snapshot", async 
   f.resolve(0, [entry("fixture-old")]);
   await older;
   assert.deepEqual(ids(f), ["fixture-new", "fixture-old"]);
-  assert.equal(f.els.eventLogStatus.textContent, "2 entries");
   assert.equal(f.rendered.length, 2);
 });
 
@@ -77,6 +78,31 @@ test("event-log parsing completed after a newer read stays stale", async () => {
   await older;
   assert.deepEqual(ids(f), ["fixture-new"]);
   assert.equal(f.rendered.length, 2);
+});
+
+test("an entry that goes on while the log is read keeps its place and its count", async () => {
+  const f = fixture();
+  const loading = f.context.loadEventLog();
+  // Said twice more, then something else, which goes on too.
+  for (const [id, count] of [["fixture-saved", 2], ["fixture-saved", 3], ["fixture-new", undefined], ["fixture-new", 2]]) {
+    f.context.applyEventLogEntry({ ...entry(id), count });
+  }
+  // The answer is from before that, and has one that was missed.
+  f.resolve(0, [entry("fixture-saved"), entry("fixture-missed"), entry("fixture-old")]);
+  await loading;
+  assert.deepEqual(ids(f), ["fixture-new", "fixture-saved", "fixture-missed", "fixture-old"]);
+  assert.deepEqual(Array.from(f.state.eventLog.slice(0, 2), item => item.count), [2, 3]);
+});
+
+test("an entry of the log that only went on does not push missed ones down", async () => {
+  const f = fixture();
+  f.state.eventLog = [entry("fixture-saved"), entry("fixture-old")];
+  const loading = f.context.loadEventLog();
+  for (const count of [2, 3, 4]) f.context.applyEventLogEntry({ ...entry("fixture-saved"), count });
+  f.resolve(0, [{ ...entry("fixture-saved"), count: 2 }, entry("fixture-missed"), entry("fixture-old")]);
+  await loading;
+  assert.deepEqual(ids(f), ["fixture-saved", "fixture-missed", "fixture-old"]);
+  assert.equal(f.state.eventLog[0].count, 4);
 });
 
 for (const duringParsing of [false, true]) {
@@ -123,7 +149,6 @@ for (const failure of ["network", "HTTP", "JSON"]) {
     await rejected;
     assert.deepEqual(ids(f), ["fixture-saved"]);
     assert.equal(f.rendered.length, 1);
-    assert.equal(f.els.eventLogStatus.textContent, "1 entry");
     const retry = f.context.loadEventLog();
     f.resolve(1, [entry("fixture-retry")]);
     await retry;
@@ -153,14 +178,13 @@ for (const failure of ["network", "HTTP", "JSON"]) {
         f.requests[1].resolve({ ok: true });
         await clearing;
       }
-      const before = ids(f), renderedCount = f.rendered.length, status = f.els.eventLogStatus.textContent;
+      const before = ids(f), renderedCount = f.rendered.length;
       if (failure === "network") f.requests[0].reject(new Error("Old network failure"));
       if (failure === "HTTP") delayed.resolve("Old HTTP failure");
       if (failure === "JSON") delayed.reject(new Error("Old JSON failure"));
       await assert.doesNotReject(older);
       assert.deepEqual(ids(f), before);
       assert.equal(f.rendered.length, renderedCount);
-      assert.equal(f.els.eventLogStatus.textContent, status);
     });
   }
 }
@@ -189,7 +213,6 @@ test("an acknowledged clear cannot be undone by a pending read", async () => {
   body.resolve([entry("fixture-old")]);
   await loading;
   assert.deepEqual(ids(f), []);
-  assert.equal(f.els.eventLogStatus.textContent, "0 entries");
   assert.equal(f.rendered.length, 2);
 });
 
@@ -201,7 +224,6 @@ test("live entries received during the current read keep precedence and remain d
   await loading;
   assert.deepEqual(ids(f), ["fixture-live", "fixture-saved", "fixture-older"]);
   assert.equal(f.state.eventLog[0].message, "Latest display text");
-  assert.equal(f.els.eventLogStatus.textContent, "3 entries");
 });
 
 test("an empty current snapshot and the retained-entry limit still apply", async () => {
@@ -215,7 +237,25 @@ test("an empty current snapshot and the retained-entry limit still apply", async
   f.resolve(1, []);
   await empty;
   assert.deepEqual(ids(f), []);
-  assert.equal(f.els.eventLogStatus.textContent, "0 entries");
+});
+
+test("the whole log is read once, for the screen that shows it", async () => {
+  const f = fixture(), limits = () => f.requests.map(request => Number(/limit=(\d+)/.exec(request.path)[1]));
+  Object.assign(f.context, { EVENT_LOG_LIMIT: 100, EVENT_LOG_PAGE: 2 });
+  const read = async (...names) => {
+    const loading = f.context.loadEventLog();
+    f.resolve(f.requests.length - 1, names.map(entry));
+    await loading;
+    return ids(f).join();
+  };
+  assert.equal(await read("d", "c"), "d,c", "on another screen the newest are enough");
+  f.state.activeTool = "logger";
+  assert.equal(await read("d", "c", "b", "a"), "d,c,b,a");
+  assert.equal(await read("e", "d"), "e,d,c,b,a", "what is held stays below the newest");
+  assert.equal(await read("h", "g"), "h,g", "events were missed between");
+  assert.equal(await read("h", "g", "f", "e"), "h,g,f,e", "so the whole is read again");
+  assert.equal(await read("i"), "i", "cleared elsewhere");
+  assert.deepEqual(limits(), [2, 100, 2, 2, 100, 2]);
 });
 
 function button() {
@@ -235,13 +275,11 @@ test("a stale read cannot end the newer button load's progress or overwrite its 
   await older;
   assert.equal(control.disabled, true);
   assert.equal(control.classes.has("is-working-shown"), true);
-  assert.equal(f.els.eventLogStatus.textContent, "1 entry");
   f.resolve(1, [entry("fixture-new"), entry("fixture-new-2")]);
   await newer;
   assert.equal(control.disabled, false);
   assert.equal(control.classes.size, 0);
   assert.equal(f.timers.size, 0);
-  assert.equal(f.els.eventLogStatus.textContent, "2 entries");
 });
 
 test("a current failed button load clears its progress without clearing saved events", async () => {

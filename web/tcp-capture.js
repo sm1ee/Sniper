@@ -236,7 +236,7 @@
       document.body?.appendChild?.(link);
       try { link.click?.(); } finally { link.remove?.(); }
     },
-    copy = text => globalThis.navigator?.clipboard?.writeText(text), intercept = false, arrowStep = () => 0, formatTime = clock, formatSize = byteSize,
+    copy = text => globalThis.navigator?.clipboard?.writeText(text), intercept = false, arrowStep = () => 0, formatTime = clock, formatRowTime = formatTime, formatSize = byteSize,
     // Whether traffic reaches the session on screen, and what to tell when a
     // listener change went through: it can have opened the session's port.
     receiving = () => true, changed = () => {} }) {
@@ -283,8 +283,7 @@
         : full ? "History full (" + count + "/" + status.history_limit + ")"
         : atLimit ? status.active_count + " of " + status.active_limit + " connections; new ones wait" : "";
       text("tcpListenerStatus", !status ? "Unavailable"
-        : blocked || (running.length ? running.length + " listening"
-          : !receiving() && all.some(listener => listener.enabled) ? "Not receiving" : all.length ? "Off" : "No listeners"));
+        : blocked || (!running.length && !receiving() && all.some(listener => listener.enabled) ? "Not receiving" : ""));
       el("tcpAddListener").disabled = unavailable || all.length >= MAX_LISTENERS;
       text("tcpOpenSettings", running.length === 1 ? listenerRoute(running[0])
         : running.length ? running.length + " listeners" : "Listener off");
@@ -310,7 +309,8 @@
         search ? matches + (matches === 1 ? " match" : " matches") : "",
         search?.truncated ? "search stopped early" : ""
       ].filter(Boolean).join(" · "));
-      el("tcpClearHistory").disabled = unavailable || records.length === live;
+      // An empty list can still have records that were set aside unread.
+      el("tcpClearHistory").disabled = unavailable || live > 0 && records.length === live;
     }
     const LISTENER_SORT = {
       local_port: listener => Number(listener.settings?.local_port) || 0,
@@ -329,6 +329,7 @@
       const drawn = JSON.stringify([shownListeners, unavailable, editing, receiving()]);
       if (drawn === listenersDrawn) return;
       listenersDrawn = drawn;
+      el("tcpListenerShell").hidden = !shownListeners.length;
       body.replaceChildren();
       for (const listener of shownListeners) {
         const row = document.createElement("tr"), selected = listener.id === editing;
@@ -352,11 +353,6 @@
           row.append(cell);
         }
         body.append(row);
-      }
-      if (!shownListeners.length) {
-        const row = document.createElement("tr"), cell = document.createElement("td");
-        cell.colSpan = 4; cell.className = "tcp-empty"; cell.textContent = "No listeners";
-        row.append(cell); body.append(row);
       }
     }
     function nextPort() {
@@ -427,13 +423,15 @@
       body.replaceChildren();
       for (const record of shown) {
         const row = document.createElement("tr");
+        row.className = "history-row";
         row.dataset.tcpId = record.id;
         row.classList.toggle("selected", record.id === selectedId);
         row.setAttribute("aria-selected", String(record.id === selectedId));
-        const values = [indexById.get(record.id), record.local_port || SOURCE_LABELS.get(record.source) || "—", record.target, record.peer, statusText(record), formatSize(record.client_bytes), formatSize(record.server_bytes), duration(record), formatTime(record.started_at)];
+        const values = [indexById.get(record.id), record.local_port || SOURCE_LABELS.get(record.source) || "—", record.target, record.peer, statusText(record), formatSize(record.client_bytes), formatSize(record.server_bytes), duration(record), formatRowTime(record.started_at)];
         values.forEach((value, column) => {
           const cell = document.createElement("td");
           if (column === 4) cell.className = "tcp-status tcp-status-" + record.status;
+          if (column === 8) cell.title = formatTime(record.started_at);
           cell.textContent = String(value);
           row.append(cell);
         });
@@ -477,10 +475,11 @@
       el("tcpStreamMore").hidden = !detail;
       text("tcpStreamTitle", detail ? detail.target : "");
       const surface = el("tcpStreamBytes");
+      surface.classList.toggle("is-empty", !detail && !selectedId);
       if (!detail) {
         streamView = null;
         surface.replaceChildren();
-        surface.textContent = selectedId ? "Loading…" : "Select a connection.";
+        surface.textContent = selectedId ? "Loading…" : "Select a connection";
         text("tcpStreamMeta", "");
         return;
       }
@@ -912,7 +911,7 @@
           : EDIT_NOT_KEPT + " too many unsent edits. Forward, drop or reset one first.");
         return;
       }
-      drafts.set(key, {connectionId: connection.id, pendingId: item.pending_id, text: value, mode: pendingMode});
+      drafts.set(key, {connectionId: connection.id, target: connection.target, pendingId: item.pending_id, text: value, mode: pendingMode});
       if (actionError.startsWith(EDIT_NOT_KEPT)) showError("");
     }
     let readError = "", actionError = "", closeWait = null, connectionEpoch = 0;
@@ -1146,8 +1145,29 @@
       render(); renderHistory();
       if (changed) void refresh();
     }
+    // Forward all and Off let every held read go, and the server knows nothing
+    // of an edit that was not sent, whichever connection it is on.
+    async function draftDecisions(token) {
+      const decisions = [];
+      for (const id of new Set([...drafts.values()].map(draft => draft.connectionId))) {
+        const path = "/api/tcp/connections/" + encodeURIComponent(id) + "/pending";
+        const held = await json(readPath(path, token.session)).catch(error => { if (error.status === 404) return {items: []}; throw error; });
+        for (const item of held.items) {
+          const key = draftKey(id, item.pending_id), draft = drafts.get(key);
+          if (!draft || item.state !== "pending") continue;
+          let bytes;
+          try { bytes = readAs(draft.text, draft.mode); }
+          catch (error) { throw new Error("Nothing was sent: the edit of a read for " + draft.target + " is not valid. " + error.message); }
+          decisions.push({key, path: path + "/" + encodeURIComponent(item.pending_id) + "/decision",
+            body: {action: "forward", expected_revision: item.revision, replacement_base64: btoa(String.fromCharCode(...bytes))}});
+        }
+      }
+      return decisions;
+    }
     async function mutate(action) {
       if (busy || !policy) return;
+      // True until the first edit is on its way.
+      let unsent = drafts.size > 0 && (action === "forward-all" || (action === "toggle" && policy.enabled));
       const item = chosen(), id = connection?.id;
       let path = "/api/tcp/intercept", method = "PUT", body;
       if (action === "policy" || action === "toggle") {
@@ -1181,6 +1201,16 @@
       actionFocus = document.activeElement === trigger ? {element: trigger, action, token, owner, id, pendingId: item?.pending_id} : null;
       closeWait = null; showError(""); text("tcpInterceptNotice", ""); render();
       try {
+        if (unsent) {
+          const decisions = await draftDecisions(token);
+          unsent = false;
+          for (const decision of decisions) {
+            if (!current(token)) return;
+            await json(writePath(decision.path, token.session), {method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify(decision.body)});
+            drafts.delete(decision.key);
+          }
+          if (!current(token)) return;
+        }
         await json(writePath(path, token.session), {method, headers:{"content-type":"application/json"}, ...(body ? {body:JSON.stringify(body)} : {})});
         if (current(token) && (action === "forward" || action === "drop")) {
           drafts.delete(draftKey(id, item.pending_id));
@@ -1194,7 +1224,7 @@
         // Only a conflict says the decision was refused; any other failure may
         // have reached the socket, and the bytes are not sent again.
         if (current(token) && (action === "policy" || action === "toggle") && error.status === 400) showError("The hold filter was not accepted. Check it.");
-        else if (current(token) && owner === connectionEpoch && id === connection?.id) showError(error.status === 409 ? error.message : error.message + " Outcome unknown; not retried.");
+        else if (current(token) && owner === connectionEpoch && id === connection?.id) showError(error.status === 409 || unsent ? error.message : error.message + " Outcome unknown; not retried.");
       } finally {
         if (current(token)) { busy = false; render(); await refresh(); onChanged(); }
       }
@@ -1313,7 +1343,10 @@
         }
         const record = await response.json();
         if (!owns()) return;
-        busy = false; dirty = false; render();
+        // A refused one holds no bytes to show, so the form keeps its messages.
+        busy = false; dirty = record.status === "failed";
+        if (dirty) source = record.id;
+        render();
         await onSent(record);
       } catch (error) {
         if (!owns()) return;

@@ -55,7 +55,7 @@ function fixture(kind) {
   document.getElementById = () => table;
   const c = loadFunctions([
     "bindHistoryColumnResizers", "bindWsColumnResizers", "bindFindingsColumnResizers",
-    "applyHistoryColumnWidths", "applyWsColumnWidths", "applyFindingsColumnWidths", "renderHistoryHeader", "clamp",
+    "applyHistoryColumnWidths", "fittedHistoryColumnWidths", "applyWsColumnWidths", "applyFindingsColumnWidths", "renderHistoryHeader", "clamp",
   ], {
     document, window, state, findingsColWidths: widths, historyColumnHandles: handles,
     els: { historyTable: table },

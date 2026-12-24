@@ -44,9 +44,9 @@ function assertUncertain(error) {
   assert.equal(error?.name, "WorkspaceStateConflictError");
   assert.equal(error.commitUncertain, true);
   assert.deepEqual(JSON.parse(JSON.stringify(error.latest)), uncertain);
-  assert.match(error.message, /could not be confirmed/i);
-  assert.match(error.message, /copy of newer edits/i);
-  assert.match(error.message, /reload the app before retrying/i);
+  assert.match(error.message, /could not tell whether your tabs were saved/i);
+  assert.match(error.message, /copy newer edits/i);
+  assert.match(error.message, /restart Sniper/);
 }
 
 test("typed postcommit 500 retains drafts and committed baseline behind the reload barrier", async () => {
@@ -76,7 +76,7 @@ test("typed postcommit 500 retains drafts and committed baseline behind the relo
   assert.equal(f.timers.size, 0);
   assert.equal(f.delays.includes(1000), false);
   assert.equal(f.notices.length, 1);
-  assert.match(f.notices[0].message, /reload the app before retrying/i);
+  assert.match(f.notices[0].message, /restart Sniper/);
   assert.equal(f.notices[0].reload, false, "only reloading the app can tell whether it committed");
 });
 
@@ -123,7 +123,7 @@ test("every flush waiter retains typed uncertainty and refresh guidance", async 
   const pending = await f.context.flushWorkspaceState().then(() => null, error => error);
   assertUncertain(pending);
   f.context.handleWorkspaceActionError(pending);
-  assert.match(f.notices.at(-1).message, /reload the app before retrying/i);
+  assert.match(f.notices.at(-1).message, /restart Sniper/);
   assert.doesNotMatch(f.notices.at(-1).message, /changed elsewhere/i);
   assert.equal(f.requests.length, 1);
 });
@@ -308,7 +308,7 @@ function setupPreflight(action) {
     snapshotWsReplaySelectedFrameIndex: () => -1,
     snapshotWsReplayFrameWindowStart: () => null,
   });
-  for (const name of [action, "flushWorkspaceStateForReplayAction", "isWsReplayTabAlive", "isReplayTabStillCurrent",
+  for (const name of [action, "replayTargetFieldsAreValid", "flushWorkspaceStateForReplayAction", "isWsReplayTabAlive", "isReplayTabStillCurrent",
     "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme", "isRedirectRequestBodyHeader",
     "parseWsHandshakeHeaders", "wsReplayHostHeaderValue", "defaultWsPortForScheme"]) {
     vm.runInContext(appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"))[0], f.context);
@@ -357,7 +357,7 @@ for (const action of ["sendReplay", "followRedirect", "wsConnect"]) {
         assert.equal(f.a.customLabel, "newer metadata");
         assert.equal(f.a.wsEditorText, "newer websocket editor");
         assert.equal(f.els.replayRequestHighlight.innerText, "newer uncommitted DOM");
-        assert.match(f.notices.at(-1).message, /reload the app before retrying/i);
+        assert.match(f.notices.at(-1).message, /restart Sniper/);
       }
       assert.equal(f.context.workspaceSaveConflictPending, true);
       assert.equal(f.context.workspaceSaveDirty, true);

@@ -1,0 +1,161 @@
+// Hiding what means nothing here, seeing it again, and a finding the person
+// writes down. What the server keeps of them is tested in src/api.rs.
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
+
+const element = () => ({
+  textContent: "", classes: new Set(["hidden"]),
+  get classList() {
+    const { classes } = this;
+    return { toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)), contains: (name) => classes.has(name) };
+  },
+  get shown() { return !this.classes.has("hidden"); },
+});
+
+const finding = (id, title = id) => ({
+  id, title, record_id: `r-${id}`, rule_id: title, category: "header", severity: "low",
+  host: "example.com", path: `/${id}`, found_at: "2026-12-24T07:12:00Z",
+});
+
+function fixture(findings) {
+  const f = { session: "session-a", shown: findings, hidden: [], posts: [], toasts: [], read: [], failed: [] };
+  const els = {
+    findingsBody: null, findingsBadge: element(), findingsHiddenButton: element(), findingsHiddenPill: element(), findingsDetailHide: element(),
+  };
+  const state = {};
+  const c = loadFunctions([
+    "loadFindings", "fetchFindingsCount", "commitFindingsBadgeCount", "updateFindingsBadge", "isSevereFinding", "groupFindings",
+    "findingsOfRow", "hideFindings", "showHiddenFindings", "renderFindings", "getFilteredFindings", "sessionQueryPath", "sessionWritePath",
+    "expectedActiveSessionIdForWrite", "requireOkResponse", "handleFindingActionError", "jsonArray",
+  ], {
+    els, state, URLSearchParams, console: { error() {} },
+    findingsData: [], findingsBadgeCount: 0, findingsBadgeSevere: false, findingsLoadPromise: null, findingsLoadSessionId: null,
+    findingsStateGeneration: 0, findingsLoadGeneration: 0, findingsCountReadGeneration: 0, findingsCountAcceptedGeneration: 0, findingsEventEpoch: 0,
+    findingsSortKey: "path", findingsSortDir: "asc", findingsHiding: false, selectedFindingId: null,
+    FINDINGS_LIST_LIMIT: 5000, SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 },
+    currentSessionId: () => f.session,
+    displayHost: (host) => host, findingCategoryName: (name) => name, formatCappedCount: (count) => String(count), retainedEntriesCap: () => null,
+    updateFindingsLimitNote() {}, refreshHistoryFindings() { f.marked = c.findingsData.map((it) => it.id); }, updateCategoryFilter() {},
+    renderFindingsVirtual() {}, writeRows() {}, updateFindingsSelection() {},
+    clearFindingDetail() { c.selectedFindingId = null; },
+    loadFindingDetail(id) { f.read.push(id); },
+    showToast: (message) => f.failed.push(message),
+    showActionToast(message, label, action) { f.toasts.push({ message, label, action }); },
+    async fetch(url, options) {
+      const json = (value) => ({ ok: true, json: async () => value });
+      if (url === "/api/findings/hide?session_id=session-a") {
+        const { ids, hidden } = JSON.parse(options.body);
+        f.posts.push([ids.length, hidden]);
+        const [from, to] = hidden ? ["shown", "hidden"] : ["hidden", "shown"];
+        const moved = f[from].filter((it) => ids.includes(it.id));
+        f[from] = f[from].filter((it) => !ids.includes(it.id));
+        f[to] = [...f[to], ...moved];
+        return json({ ids: moved.map((it) => it.id) });
+      }
+      if (url.startsWith("/api/findings/count")) return json({ count: f.shown.length, severe: 0, hidden: f.hidden.length });
+      return json(url.includes("hidden=true") ? f.hidden : f.shown);
+    },
+  });
+  // The rows are drawn into this; the drawing itself is stubbed.
+  els.findingsBody = {};
+  f.rows = () => state._findingsEntries.map((it) => it.id).join();
+  return Object.assign(f, { c, els, state });
+}
+
+test("Hide takes the finding from the list, the badge and the marks, and reads the next", async () => {
+  const f = fixture([finding("a"), finding("b"), finding("c")]);
+  await f.c.loadFindings();
+  assert.equal(f.els.findingsHiddenButton.shown, false);
+  f.c.selectedFindingId = "b";
+  await f.c.hideFindings(["b"]);
+  assert.deepEqual([f.rows(), f.els.findingsBadge.textContent, f.marked.join()], ["a,c", "2", "a,c"]);
+  assert.deepEqual([f.c.selectedFindingId, f.read.join()], ["c", "c"]);
+  assert.deepEqual([f.els.findingsHiddenButton.shown, f.els.findingsHiddenButton.textContent], [true, "Hidden (1)…"]);
+  assert.deepEqual([f.toasts[0].message, f.toasts[0].label], ["Finding hidden", "Undo"]);
+  await f.toasts[0].action();
+  assert.deepEqual([f.rows(), f.els.findingsHiddenButton.shown], ["a,b,c", false]);
+  assert.equal(f.toasts.length, 1);
+  // At the end of the list the one before it is read.
+  f.c.selectedFindingId = "c";
+  await f.c.hideFindings(["c"]);
+  assert.equal(f.c.selectedFindingId, "b");
+});
+
+test("a closed row stands for all its findings, an open one for itself", async () => {
+  const same = ["a", "b", "c"].map((id) => finding(id, "Missing header"));
+  const f = fixture([...same, finding("d")]);
+  await f.c.loadFindings();
+  assert.deepEqual([...f.c.findingsOfRow("a")], ["a", "b", "c"]);
+  await f.c.hideFindings(f.c.findingsOfRow("a"));
+  assert.deepEqual([f.rows(), f.toasts[0].message], ["d", "3 findings hidden"]);
+  await f.toasts[0].action();
+  f.state._findingsOpenGroups.add(f.state._findingsGroups.get("a").key);
+  assert.deepEqual([...f.c.findingsOfRow("b")], ["b"]);
+  f.state._findingsOpenGroups.clear();
+  // The one that is read goes, and its row stays with the next of them.
+  f.c.selectedFindingId = "a";
+  await f.c.hideFindings(["a"]);
+  assert.deepEqual([f.c.selectedFindingId, f.rows()], ["b", "b,d"]);
+});
+
+test("the hidden ones are in the same list until the last is shown again", async () => {
+  const f = fixture([finding("a"), finding("b"), finding("c")]);
+  await f.c.loadFindings();
+  await f.c.hideFindings(["a"]);
+  await f.c.hideFindings(["b"]);
+  await f.c.showHiddenFindings(true);
+  assert.deepEqual([f.rows(), f.els.findingsBadge.textContent, f.marked.join()], ["a,b", "1", "c"]);
+  assert.deepEqual([f.els.findingsHiddenPill.shown, f.els.findingsHiddenButton.shown], [true, false]);
+  assert.equal(f.els.findingsDetailHide.textContent, "Show again");
+  await f.c.hideFindings(["a"], false);
+  assert.equal(f.rows(), "b");
+  assert.equal(f.toasts.length, 2);
+  await f.c.hideFindings(["b"], false);
+  assert.deepEqual([f.rows(), f.els.findingsHiddenPill.shown], ["a,b,c", false]);
+  assert.equal(f.els.findingsDetailHide.textContent, "Hide");
+});
+
+test("Undo goes to the session it was hidden in, and leaves the list on screen alone", async () => {
+  const f = fixture([finding("a")]);
+  await f.c.loadFindings();
+  await f.c.hideFindings(["a"]);
+  f.session = "session-b";
+  f.c.findingsData = [];
+  await f.toasts[0].action();
+  assert.deepEqual(f.posts, [[1, true], [1, false]]);
+  assert.equal(f.c.findingsData.length, 0);
+});
+
+test("Add finding… sends what was written, once, and stays open when it was refused", async () => {
+  const control = (value = "") => ({ value, focused: 0, focus() { this.focused += 1; } });
+  const elements = { title: control(), severity: control("medium"), note: control(" No owner check. ") };
+  const button = { classList: { add() {}, remove() {} } }, cancel = { addEventListener() {} };
+  const form = { elements, querySelector: () => button, addEventListener(_name, run) { this.submit = () => run({ preventDefault() {} }); } };
+  const backdrop = { querySelector: (what) => (what === "form" ? form : cancel) };
+  const f = { sent: [], told: [], failed: [], closed: 0, refuse: "Findings already has this one for this endpoint, shown or hidden." };
+  const c = loadFunctions(["askForFinding", "withButtonProgress", "requireOkResponse", "readApiErrorMessage", "handleFindingActionError", "severityLabel"], {
+    BUTTON_PROGRESS_DELAY_MS: 180, setTimeout, clearTimeout, console: { error() {} },
+    SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 },
+    document: { createElement: () => backdrop }, currentSessionId: () => "session-a",
+    openOneUseDialog(_backdrop, apply) { f.apply = apply; return () => { f.closed += 1; }; },
+    showToast: (message, kind) => (kind === "error" ? f.failed : f.told).push(message),
+    async fetch(url, options) {
+      f.sent.push([url, JSON.parse(options.body)]);
+      return f.refuse ? { ok: false, headers: new Map(), text: async () => f.refuse } : { ok: true };
+    },
+  });
+  c.askForFinding("record");
+  assert.equal(elements.title.focused, 1);
+  await f.apply();
+  assert.deepEqual([f.sent.length, elements.title.focused], [0, 2]);
+  elements.title.value = " Any order can be read ";
+  await Promise.all([f.apply(), form.submit()]);
+  assert.deepEqual([f.sent.length, f.failed, f.closed], [1, [f.refuse], 0]);
+  f.refuse = "";
+  await f.apply();
+  assert.deepEqual(f.sent[1], ["/api/findings", {
+    session_id: "session-a", record_id: "record", title: "Any order can be read", severity: "medium", detail: "No owner check.",
+  }]);
+  assert.deepEqual([f.told, f.closed], [["Finding added"], 1]);
+});

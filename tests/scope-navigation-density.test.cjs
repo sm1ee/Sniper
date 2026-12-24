@@ -54,7 +54,7 @@ test('Map strip omits the duplicate title and keeps accessible navigation labels
   assert.doesNotMatch(header, /<h[1-6]\b[^>]*>\s*(?:Scope|Map)\s*<\/h[1-6]>/);
   assert.match(header, /role="tablist" aria-label="Map views"/);
   assert.deepEqual([...header.matchAll(/data-target-view="([^"]+)"[^>]*>([^<]+)</g)].map(match => [match[1], match[2]]),
-    [['service-map', 'Service Map'], ['apis', 'APIs']]);
+    [['service-map', 'Service map'], ['apis', 'APIs']]);
   assert.match(html, /<section class="map-shell hidden" id="mapShell">\s*<header class="target-workspace-header">/);
   assert.match(html, /id="targetServiceMapPanel" role="tabpanel" aria-labelledby="targetServiceMapTab"/);
 });
@@ -79,7 +79,7 @@ test('every tab strip uses one medium tab size and marks the active tab with a t
   assert.match(indicator, /background: transparent;/);
   assert.doesNotMatch(indicator, /transition:[^;]*\b(?:left|top)\b/);
   // The Pretty / Raw / Hex views of a message pane are tabs like any other.
-  const tabs = (state) => ['main-tab', 'sub-tab', 'view-tab', 'replay-view-tab']
+  const tabs = (state) => ['main-tab', 'sub-tab', 'view-tab', 'replay-view-tab', 'replay-fields-tab']
     .map((name) => `\\.${name}${state}`).join(',\\n');
   for (const line of [css.match(/\n\.tab-indicator::after \{([^}]+)\}/)?.[1] || '',
     css.match(new RegExp(`\\n${tabs('\\.active::after')} \\{([^}]+)\\}`))?.[1] || '']) {

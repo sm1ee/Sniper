@@ -5,22 +5,39 @@
 //! run. A call that is not here is refused, so a new route is closed to the
 //! agent until somebody has decided what it needs.
 
+use std::collections::BTreeSet;
+
 use axum::http::Method;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::Outgoing;
+use super::{hidden, Outgoing};
 use crate::{
+    access::StartCheck,
+    api::{keep_held_destination, names_a_server},
+    at_once::{AtOncePayload, AtOnceRequest},
+    browser::{
+        drive::{self, Drive, Found, Page},
+        BrowserKind, Driver,
+    },
+    event_log::count_of,
     fuzzer::{plan_attack, FuzzerAttackOptions, FuzzerAttackPayload},
     intercept::{InterceptRule, InterceptScope},
     match_replace::MatchReplaceRule,
-    model::{BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, RequestTargetOverride},
+    model::{
+        url_as_written, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
+        RequestTargetOverride,
+    },
+    proxy::{check_agent_ask, goes_to, leads_to_this_machine},
+    recheck::Plan,
     recon::StartRecon,
     runtime::RuntimeSettingsSnapshot,
+    scanner::ScannerFinding,
     sequence::{SequenceDefinition, SequenceStep},
     session::SessionContext,
+    sign_ins::{self, SignIns},
     state::AppState,
     tcp_capture::{Direction, Protocol, TcpListenerInput},
     templates::scan::StartScan,
@@ -51,55 +68,88 @@ pub struct Act {
     pub screen: Option<&'static str>,
     pub record_id: Option<Uuid>,
     pub item_id: Option<Uuid>,
+    /// What the browser calls the page and the tabs that a round is about. Two
+    /// of one site can have the same names in them.
+    pub pages: Vec<String>,
     /// Where its requests go. None for a change that sends nothing itself.
     pub sends: Vec<Destination>,
-    /// Asks in "Send in Scope" too: a scan sends thousands of requests, and
-    /// Recon can tell others the name of the target.
+    /// What every request goes through from now on. Kept from Sniper itself
+    /// like `sends`, and not held to Scope: a proxy is no target.
+    pub through: Vec<Destination>,
+    /// The saved sign-ins that Sniper itself puts on its requests. One that has
+    /// a value more by now is not known by what they carry.
+    pub signed_in: BTreeSet<String>,
+    /// Asks in "Send in Scope" too: a scan sends thousands of requests, Recon
+    /// can tell others the name of the target, and a relay sends what comes
+    /// to it later without a card.
     pub always_asks: bool,
-    /// Asks in every mode: it moves traffic to another place, or deletes. What
-    /// the agent reads comes from the servers it tests, and could talk it into
-    /// either.
+    /// Asks in every mode but "Never ask": it moves traffic to another place,
+    /// or deletes. What the agent reads comes from the servers it tests, and
+    /// could talk it into either.
     pub risky: bool,
+    /// Why it is refused in "Never ask", where no person would see it.
+    pub needs_person: Option<&'static str>,
+    /// Sends bytes in which Sniper reads no request.
+    pub bytes: bool,
 }
 
-/// Where a request goes, without what it says there.
+/// They may ask a proxy on this machine for Sniper's own API, or for any other
+/// place, and nothing but a person sees that they do.
+pub const BYTES_HERE: &str = "This goes to this machine, where a proxy may listen, so the person \
+                              has to allow it. Name the machine by its address, 127.0.0.1, to \
+                              ask them. In Never ask they have to send it themselves.";
+
+/// Where a request goes.
 #[derive(Clone, Debug)]
 pub struct Destination {
+    /// Its address alone.
     pub request: EditableRequest,
     pub target: Option<RequestTargetOverride>,
+    /// All that goes there, as far as it is known now. It can have a position
+    /// of an attack in it, and be no request yet.
+    pub says: EditableRequest,
 }
 
 impl Destination {
     fn new(scheme: &str, host: &str, target: Option<RequestTargetOverride>) -> Self {
+        let request = EditableRequest {
+            scheme: scheme.to_string(),
+            host: host.to_string(),
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            headers: Vec::new(),
+            body: String::new(),
+            body_encoding: BodyEncoding::Utf8,
+            preview_truncated: false,
+        };
         Self {
-            request: EditableRequest {
-                scheme: scheme.to_string(),
-                host: host.to_string(),
-                method: "GET".to_string(),
-                path: "/".to_string(),
-                headers: Vec::new(),
-                body: String::new(),
-                body_encoding: BodyEncoding::Utf8,
-                preview_truncated: false,
-            },
+            says: request.clone(),
+            request,
             target,
         }
     }
 
-    /// Every place `request` names: a Host header can lead elsewhere than the
-    /// address does.
+    /// Where bytes go that are no HTTP request.
+    fn port(host: &str, port: impl std::fmt::Display) -> Self {
+        let host = match host.contains(':') && !host.starts_with('[') {
+            true => format!("[{host}]"),
+            false => host.to_string(),
+        };
+        Self::new("http", &format!("{host}:{port}"), None)
+    }
+
+    /// Every place `request` names: a Host header, or a target that is a URL,
+    /// can lead elsewhere than the address does.
     fn all(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Vec<Self> {
-        let named = request
-            .headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case("host"))
-            .map(|header| header.value.trim());
+        let named = request.named_hosts();
         let mut hosts = vec![request.host.trim()];
         hosts.extend(named.filter(|host| !host.eq_ignore_ascii_case(request.host.trim())));
-        hosts
-            .into_iter()
-            .map(|host| Self::new(&request.scheme, host, target.cloned()))
-            .collect()
+        let to = |host| {
+            let mut to = Self::new(&request.scheme, host, target.cloned());
+            to.says = request.clone();
+            to
+        };
+        hosts.into_iter().map(to).collect()
     }
 
     /// Whether a host is known only once the requests go out. Nobody has
@@ -116,7 +166,7 @@ impl Destination {
             })
     }
 
-    pub(super) fn url(url: &str) -> Result<Self, String> {
+    pub fn url(url: &str) -> Result<Self, String> {
         let parsed = url::Url::parse(url).map_err(|_| format!("{url} is not a URL"))?;
         let host = parsed
             .host_str()
@@ -125,7 +175,14 @@ impl Destination {
             Some(port) => format!("{host}:{port}"),
             None => host.to_string(),
         };
-        Ok(Self::new(parsed.scheme(), &host, None))
+        let mut to = Self::new(parsed.scheme(), &host, None);
+        to.says.path = url.to_string();
+        Ok(to)
+    }
+
+    /// The origin of it, as `drive::origin` writes one.
+    fn origin(&self) -> String {
+        format!("{}://{}", self.request.scheme, self.request.host)
     }
 
     pub(super) fn outgoing(&self) -> Outgoing {
@@ -136,7 +193,7 @@ impl Destination {
 /// The same question, for the look at it after the person has answered.
 impl PartialEq for Act {
     fn eq(&self, other: &Self) -> bool {
-        self.title == other.title && self.detail == other.detail
+        self.title == other.title && self.detail == other.detail && self.pages == other.pages
     }
 }
 
@@ -154,6 +211,21 @@ impl Act {
         Self {
             done: done.into(),
             ..Self::default()
+        }
+    }
+
+    /// Says on the card as whom its requests go out. The detail is within
+    /// `DETAIL`, and another cut would take its end off.
+    pub fn sent_as(&mut self, sign_ins: &SignIns) {
+        let whom = |to: &Destination| {
+            let place = sign_ins::place(&to.request, to.target.as_ref()).ok()?;
+            sign_ins.carried(&to.says.headers, &place)
+        };
+        let mut names = self.signed_in.clone();
+        names.extend(self.sends.iter().filter_map(whom));
+        if !names.is_empty() {
+            let names: Vec<_> = names.into_iter().collect();
+            self.detail = format!("As {}\n{}", names.join(", "), self.detail);
         }
     }
 
@@ -180,6 +252,25 @@ impl Act {
     fn sending(mut self, sends: Vec<Destination>) -> Self {
         self.sends = sends;
         self
+    }
+
+    /// Sends bytes of the agent's own to `to`.
+    async fn sending_bytes(mut self, session: &SessionContext, to: Destination) -> Self {
+        let proxy = session.runtime.upstream_proxy().await;
+        // Not an address: refused later, where all that is sent is looked at.
+        let here = leads_to_this_machine(&proxy, &to.request, None, false).await;
+        if here.unwrap_or(true) {
+            self.always_asks = true;
+            self.risky = true;
+            self.needs_person = Some(BYTES_HERE);
+        }
+        self.bytes = true;
+        self.sending(vec![to])
+    }
+
+    /// The origins that a round in the browser may act on.
+    pub fn origins(&self) -> Vec<String> {
+        self.sends.iter().map(Destination::origin).collect()
     }
 
     /// Whether the person has to let it through where the mode does not.
@@ -388,6 +479,14 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot, holds: bool) -> Act {
         }
     };
     act.risky = risky;
+    // The address of a chain can be `socks5h`, which no request goes to.
+    let chain = body["upstream_proxy"]["url"].as_str();
+    let chain = chain.and_then(|url| url::Url::parse(url).ok());
+    act.through = chain
+        .iter()
+        .filter_map(|url| Some((url.host_str()?, url.port_or_known_default()?)))
+        .map(|(host, port)| Destination::port(host, port))
+        .collect();
     act
 }
 
@@ -402,8 +501,13 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
         },
     ]
     .join(" ");
+    let at = address(&rule.host_pattern, &rule.path_pattern).join(", ");
+    let at = match rule.has_address() {
+        true => format!(" at {at}"),
+        false => String::new(),
+    };
     let mut line = format!(
-        "{}{place}: {}{}",
+        "{}{place}{at}: {}{}",
         match rule.description.trim() {
             "" => String::new(),
             description => format!("{description}, "),
@@ -435,21 +539,32 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
     line
 }
 
+/// The host and the path that a rule is for.
+fn address(host: &str, path: &str) -> Vec<String> {
+    let mut parts = vec![match host {
+        "" => "any host".to_string(),
+        host => host.to_string(),
+    }];
+    if !path.is_empty() {
+        parts.push(format!("path with {path}"));
+    }
+    parts
+}
+
 fn intercept_rule_line(rule: &InterceptRule) -> String {
-    let some = |text: &str, none: &str| match text {
-        "" => none.to_string(),
-        text => cut(text, VALUE),
-    };
     let mut parts = vec![match rule.scope {
         InterceptScope::Request => "Requests".to_string(),
         InterceptScope::Response => "Responses".to_string(),
         InterceptScope::Both => "Requests and responses".to_string(),
     }];
-    parts.push(some(&rule.method_filter.join(" "), "any method"));
-    parts.push(some(&rule.host_pattern, "any host"));
-    if !rule.path_pattern.is_empty() {
-        parts.push(format!("path with {}", cut(&rule.path_pattern, VALUE)));
-    }
+    parts.push(match rule.method_filter.join(" ") {
+        methods if methods.is_empty() => "any method".to_string(),
+        methods => cut(&methods, VALUE),
+    });
+    parts.extend(address(
+        &cut(&rule.host_pattern, VALUE),
+        &cut(&rule.path_pattern, VALUE),
+    ));
     let off = if rule.enabled { "" } else { " (off)" };
     format!("{}{off}", parts.join(", "))
 }
@@ -477,17 +592,51 @@ fn marked(request: &EditableRequest) -> String {
         .collect()
 }
 
-fn origin(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
-    match target {
-        Some(target) if !target.host.is_empty() => {
-            format!("{}://{}:{}", target.scheme, target.host, target.port)
-        }
-        _ => format!("{}://{}", request.scheme, request.host),
+/// Where a request goes. Its `Host` can name another place.
+pub(crate) fn origin(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
+    let to = Destination::new(&request.scheme, request.host.trim(), target.cloned());
+    // One that has no address is not sent.
+    goes_to(&to.request, to.target.as_ref())
+        .unwrap_or_else(|_| format!("{}://{}", request.scheme, request.host))
+}
+
+/// The `Host` a request is sent with, where that is not the place it goes to.
+fn other_host(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> Option<String> {
+    let place = origin(request, target);
+    let scheme = place.split("://").next().unwrap_or_default();
+    let named = request
+        .headers
+        .iter()
+        .filter(|header| header.name.trim().eq_ignore_ascii_case("host"))
+        .map(|header| header.value.trim())
+        .filter(|host| origin(&Destination::new(scheme, host, None).request, None) != place);
+    let named = named.collect::<Vec<_>>().join(", ");
+    (!named.is_empty()).then(|| format!("Host: {}", cut(&named, 200)))
+}
+
+/// A request in one line.
+pub(crate) fn line(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
+    let place = origin(request, target);
+    let host = other_host(request, target).map_or(String::new(), |host| format!(" ({host})"));
+    let url = url_as_written(&place, &request.path);
+    format!("{} {url}{host}", request.method)
+}
+
+/// An attack and a sequence read the address of a request from its `Host`, if
+/// that names a server.
+fn as_run(request: &EditableRequest) -> EditableRequest {
+    let mut request = request.clone();
+    let mut headers = request.headers.iter();
+    let host = headers.find(|header| header.name.eq_ignore_ascii_case("host"));
+    if let Some(host) = host.filter(|host| names_a_server(host.value.trim())) {
+        request.host = host.value.trim().to_string();
     }
+    request
 }
 
 fn attack(body: &Value) -> Result<Act, String> {
-    let attack: FuzzerAttackPayload = read(body)?;
+    let mut attack: FuzzerAttackPayload = read(body)?;
+    let payloads = attack.take_payloads()?;
     let options = FuzzerAttackOptions {
         attack_type: attack.attack_type,
         url_encode: attack.url_encode,
@@ -496,23 +645,31 @@ fn attack(body: &Value) -> Result<Act, String> {
         stop_match: attack.stop_match,
         by_agent: true,
     };
-    let plan = plan_attack(&attack.template, attack.payloads, &options)
-        .map_err(|error| error.to_string())?;
+    let plan =
+        plan_attack(&attack.template, payloads, &options).map_err(|error| error.to_string())?;
     let (request, target) = (&attack.template, attack.target.as_ref());
     let sends = Destination::all(request, target);
     if sends.iter().any(Destination::is_filled_in) {
         return Err("A payload would choose the host. Only the person can run that.".to_string());
     }
+    let request = &as_run(request);
     let (count, origin) = (plan.requests.len(), origin(request, target));
     let requests = if count == 1 { "request" } else { "requests" };
-    let payloads: Vec<_> = plan.payloads.iter().map(|value| cut(value, 60)).collect();
+    // Pitchfork's go together, one for each position.
+    let payloads = plan.payloads.iter().map(|payloads| {
+        let each: Vec<_> = payloads.iter().map(|value| cut(value, 60)).collect();
+        each.join(" + ")
+    });
+    let payloads: Vec<_> = payloads.collect();
     let detail = format!(
-        "{} {}\n{}\nPayloads ({}): {}\n{} at a time",
+        "{} {}\n{}{}\nPayloads ({}): {}\n{}{} at a time",
         request.method,
         cut(&request.path, VALUE),
+        other_host(request, target).map_or(String::new(), |host| format!("{host}\n")),
         marked(request),
         payloads.len(),
         cut(&payloads.join(", "), VALUE),
+        plan.shortest.map_or(String::new(), |words| words + "\n"),
         options.concurrency,
     );
     Ok(Act::asks(
@@ -526,13 +683,8 @@ fn attack(body: &Value) -> Result<Act, String> {
 }
 
 fn step_line(at: usize, step: &SequenceStep) -> String {
-    format!(
-        "{}. {} {}{}",
-        at + 1,
-        step.request.method,
-        origin(&step.request, step.target.as_ref()),
-        step.request.path
-    )
+    let request = as_run(&step.request);
+    format!("{}. {}", at + 1, line(&request, step.target.as_ref()))
 }
 
 /// What is different in a sequence, step by step.
@@ -610,6 +762,40 @@ fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
     .sending(sends))
 }
 
+/// The requests of a finding, sent again to look whether it is still there.
+fn recheck(plan: &Plan) -> Result<Act, String> {
+    if let Some(why) = plan.refuses(true) {
+        return Err(why);
+    }
+    let attack = (&plan.attack.request, plan.times, "");
+    let control = plan
+        .control
+        .iter()
+        .map(|it| (&it.request, 1, ", the control"));
+    let (mut detail, mut sends) = (String::new(), Vec::new());
+    for (request, times, what) in std::iter::once(attack).chain(control) {
+        let line = cut(&line(request, None), LINE);
+        detail += &format!("{times} × {line}{what}\n");
+        if !request.body.is_empty() {
+            detail += &format!("{}\n", cut(&request.body, VALUE));
+        }
+        sends.extend(Destination::all(request, None));
+    }
+    let (title, count) = (cut(&plan.finding.title, 80), plan.times + 1);
+    let mut act = Act::asks(
+        format!("Send {count} requests to check “{title}”?"),
+        "Send",
+        format!("Checked the finding “{title}”"),
+    )
+    .detail(detail.trim_end())
+    .on("findings")
+    .sending(sends);
+    act.record_id = Some(plan.finding.record_id);
+    let going = std::iter::once(&plan.attack).chain(&plan.control);
+    act.signed_in = going.filter_map(|it| it.sign_in.clone()).collect();
+    Ok(act)
+}
+
 fn scan(body: &Value) -> Result<Act, String> {
     let scan: StartScan = read(body)?;
     if scan.preview {
@@ -641,6 +827,107 @@ fn scan(body: &Value) -> Result<Act, String> {
     )
     .detail(detail)
     .on("scan")
+    .sending(sends);
+    act.always_asks = true;
+    Ok(act)
+}
+
+/// Where requests that go out at the same moment go.
+pub(crate) fn origins(requests: &[AtOnceRequest]) -> String {
+    let to = requests.iter();
+    let to = to.map(|it| origin(&it.request, it.target.as_ref()));
+    let to: BTreeSet<_> = to.collect();
+    to.into_iter().collect::<Vec<_>>().join(", ")
+}
+
+/// One card for requests that go out at the same moment.
+fn at_once(body: &Value) -> Result<Act, String> {
+    let asked: AtOncePayload = read(body)?;
+    let count = asked.sends()?.len();
+    let to = origins(&asked.requests);
+    let many = asked.requests.len();
+    let mut detail = match many {
+        1 => format!("{count} × "),
+        _ => String::new(),
+    };
+    for AtOnceRequest {
+        request, target, ..
+    } in &asked.requests
+    {
+        detail += &format!("{}\n", line(request, target.as_ref()));
+        // Two that look alike may still be different requests. The value can
+        // be what signs one in, and a card is saved.
+        let differs = |header: &&HeaderRecord| {
+            let shown = ["host", "content-length"];
+            let has = |other: &AtOnceRequest| other.request.headers.contains(header);
+            !shown.contains(&&*header.name.to_lowercase()) && !asked.requests.iter().all(has)
+        };
+        let differs = request.headers.iter().filter(differs);
+        let differs: Vec<_> = differs.map(|it| format!("{}: …", it.name)).collect();
+        if !differs.is_empty() {
+            detail += &format!("{}\n", differs.join(", "));
+        }
+        if !request.body.is_empty() {
+            let longest = VALUE.min(DETAIL / 2 / many);
+            detail += &format!("{}\n", cut(&request.body, longest));
+        }
+    }
+    // One that is cut out could be of any kind.
+    if many > 1 && detail.chars().count() > DETAIL {
+        return Err("These are more than a card can show. Send fewer.".to_string());
+    }
+    let sends = asked.requests.iter();
+    let sends = sends.flat_map(|sent| Destination::all(&sent.request, sent.target.as_ref()));
+    Ok(Act::asks(
+        format!("Send {count} requests at the same moment to {to}?"),
+        "Send",
+        // How many went is known when they went: the route says it.
+        String::new(),
+    )
+    .detail(detail.trim_end())
+    .on("replay")
+    .sending(sends.collect()))
+}
+
+/// One card for all that a check of access sends.
+async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
+    let check: StartCheck = read(body)?;
+    if check.preview {
+        return Ok(Act::free(""));
+    }
+    // What is outside Scope is not in it.
+    let plan = check.plan(session, state).await?;
+    let places = plan.places();
+    let sends = places.iter().map(|place| Destination::url(place));
+    let sends = sends.collect::<Result<Vec<_>, _>>()?;
+    let hosts = match &*places {
+        [place] => place.clone(),
+        many => count_of(many.len(), "host"),
+    };
+    let mut whom = plan.accounts();
+    whom.extend(check.signed_out.then(|| "signed out".to_string()));
+    let mut detail = format!(
+        "{} in all, GET and HEAD only: {} as captured, and as {}",
+        count_of(plan.sends(check.signed_out), "request"),
+        count_of(plan.endpoints.len(), "endpoint"),
+        whom.join(", "),
+    );
+    if places.len() > 1 {
+        detail += &format!("\n{}", places.join("\n"));
+    }
+    // A filter picks them, so the person may know none of those that are cut.
+    if detail.chars().count() > DETAIL {
+        return Err(format!(
+            "These are {hosts}, more than a card can name. Choose fewer hosts."
+        ));
+    }
+    let mut act = Act::asks(
+        format!("Check access at {hosts}?"),
+        "Check",
+        format!("Started a check of access at {hosts}"),
+    )
+    .detail(detail)
+    .on("access")
     .sending(sends);
     act.always_asks = true;
     Ok(act)
@@ -764,7 +1051,271 @@ async fn of_a_session(
 }
 
 /// The answer to a call no line here is about.
-const NOT_FOR_THE_AGENT: &str = "The agent cannot do this. The person can, in the app.";
+pub const NOT_FOR_THE_AGENT: &str = "The agent cannot do this. The person can, in the app.";
+
+/// What a round in the browser does, and the browser for it.
+pub async fn in_the_browser(
+    state: &AppState,
+    session: &SessionContext,
+    drive: &Drive,
+    steps: &[drive::Step],
+) -> Result<(Act, Found), String> {
+    if drive.with_person == Some(state.agents.written(session.id())) {
+        return Err(drive::WITH_PERSON.to_string());
+    }
+    let found = drive::find(state, session.id(), drive.browser).await?;
+    let opens = found.control.is_none().then_some(found.kind);
+    let page = drive.page.as_ref();
+    let names = steps.iter().filter_map(|step| page?.marked(step.target()?));
+    let names = names.map(|marked| marked.name).collect::<Vec<_>>();
+    let names = names.join("\n");
+    let text = hidden::Text::new(&names).map_err(|error| error.to_string())?;
+    let is_there = |value: &str| !text.find(value).is_empty();
+    let values = state.unseen(session, is_there).await.0;
+    // A name can be cut in the middle of a value.
+    let has = |name: hidden::Text| values.iter().any(|value| !name.find(value).is_empty());
+    let secret =
+        |name: &str| !hidden::named(name).is_empty() || hidden::Text::new(name).map_or(true, has);
+    Ok((round(steps, page, opens, secret)?, found))
+}
+
+/// The steps of a round in the words of its card. What a target is called comes
+/// from the page the server read last, and not from what the agent says.
+/// The next program is told these words too, so a name that is `secret` is left
+/// out of them.
+fn round(
+    steps: &[drive::Step],
+    page: Option<&Page>,
+    opens: Option<BrowserKind>,
+    secret: impl Fn(&str) -> bool,
+) -> Result<Act, String> {
+    use drive::Step;
+
+    let page = page.filter(|_| opens.is_none());
+    if opens.is_some() && !matches!(steps.first(), Some(Step::Goto { .. })) {
+        return Err("No browser is open. Open a page first: begin with goto.".to_string());
+    }
+    // A step that is long leaves the others their place on the card.
+    let longest = LINE.min(DETAIL / steps.len().max(1)) - 1;
+    let mut at = page.and_then(|page| drive::origin(&page.url));
+    let mut sends: Vec<Destination> = Vec::new();
+    let mut pages = Vec::new();
+    let mut left = false;
+    let mut unsaid = false;
+    let mut site = None;
+    let mut lines = Vec::new();
+    let mut last = (String::new(), String::new());
+    for step in steps {
+        let marked = match step.target() {
+            None => None,
+            Some(target) => Some(page.and_then(|page| page.marked(target)).ok_or(format!(
+                "@{target} is not on the page you read last. Read it again."
+            ))?),
+        };
+        let mut goes = Vec::new();
+        // What the line has to add to the step's own words.
+        let mut goes_to = None;
+        match step {
+            Step::Goto { url } => {
+                at = drive::origin(url);
+                goes.push(url.clone());
+            }
+            Step::Tab { number } => {
+                let tab = page.and_then(|page| page.tab(*number));
+                let tab = tab.ok_or(format!("There is no tab {number} in the last answer."))?;
+                at = drive::origin(&tab.url);
+                goes_to = at.as_deref().map(|site| host_of(site).to_string());
+                pages.push(tab.id.clone());
+            }
+            Step::Close => at = None,
+            step if step.acts() => {
+                let here = at.clone().ok_or(
+                    "The page you read last is not one of a site. Read the page, or open one \
+                     with goto.",
+                )?;
+                if let Some(marked) = &marked {
+                    if marked.role.eq_ignore_ascii_case("iframe") {
+                        let target = step.target().unwrap_or_default();
+                        return Err(format!(
+                            "@{target} is a frame. What is in it can be used only by marks of \
+                             its own."
+                        ));
+                    }
+                }
+                goes.push(here);
+                pages.extend(page.filter(|_| !left).map(|page| page.document.clone()));
+                if let Some(marked) = marked.as_ref().filter(|it| step.follows(&it.role)) {
+                    goes.extend(marked.leads_to.clone());
+                }
+            }
+            _ => {}
+        }
+        left |= step.acts() || matches!(step, Step::Goto { .. } | Step::Tab { .. } | Step::Close);
+        if site.is_none() && !goes.is_empty() {
+            site = at.clone();
+        }
+        for url in goes {
+            let mut to = Destination::url(&url)?;
+            if let Step::Type { text, .. } | Step::Select { text, .. } = step {
+                to.says.body = text.clone();
+            }
+            // One place gets all that the steps say there.
+            match sends.iter_mut().find(|it| it.origin() == to.origin()) {
+                Some(known) => {
+                    known.says.body += &format!("\n{}\n{}", to.says.path, to.says.body);
+                }
+                None => sends.push(to),
+            }
+        }
+        let what = marked.as_ref().map(|marked| match marked.name.as_str() {
+            name if name.is_empty() || secret(name) => format!("the {}", marked.role),
+            name => format!("“{}”", cut(name, 80)),
+        });
+        let what = what.unwrap_or_default();
+        let password = marked.as_ref().is_some_and(|marked| marked.password);
+        let words = step_words(step, &what, password, longest.saturating_sub(100));
+        if let Some(marked) = marked.filter(|it| step.follows(&it.role)) {
+            let hides = page.is_some_and(|page| page.hides_links);
+            goes_to = marked.leads_to;
+            if goes_to.is_none() && marked.role == "link" && hides {
+                unsaid = true;
+                goes_to = Some("its address is not shown".to_string());
+            }
+        }
+        lines.push(cut(
+            &match goes_to {
+                Some(place) => format!("{} ({place})", words.0),
+                None => words.0.clone(),
+            },
+            longest,
+        ));
+        last = words;
+    }
+
+    // One step names what it leads to itself.
+    let others = steps.len() > 1 && sends.len() > 1;
+    let on = site.map_or(String::new(), |site| {
+        let others = if others { " and others" } else { "" };
+        format!(" on {}{others}", host_of(&site))
+    });
+    // The address itself says where that is.
+    let on_it = match steps {
+        [Step::Goto { .. }] => "",
+        _ => &on,
+    };
+    let done = match steps.len() {
+        1 => format!("{}{on_it}", last.1),
+        steps => format!("{steps} steps{on}"),
+    };
+    if sends.is_empty() {
+        let given = steps.contains(&Step::HandOver);
+        return Ok(Act::free(if given { &done } else { "" }));
+    }
+    let (title, button) = match (opens, steps.len()) {
+        (Some(_), _) => ("Open the browser?".to_string(), "Open"),
+        (None, 1) => (format!("{}{on_it}?", cut(&last.0, 200)), "Do it"),
+        (None, _) => (format!("Do this{on}?"), "Do it"),
+    };
+    // One step that the title says in full needs no line of its own.
+    if opens.is_none() && lines.len() == 1 && title.starts_with(&lines[0]) {
+        lines.clear();
+    }
+    if opens.is_some_and(|kind| kind.driver() == Driver::Cdp) {
+        lines.push(
+            "Programs on this computer can control this browser while it is open.".to_string(),
+        );
+    }
+    let mut act = Act::asks(title, button, done);
+    // It says more than a card for a step does, so an answer to one of those
+    // does not cover it.
+    if opens.is_none() {
+        act = act.again("the browser");
+    }
+    // Not through `detail`, which would cut the last line.
+    act.detail = lines.join("\n");
+    act.always_asks = opens.is_some() || unsaid;
+    act.pages = pages;
+    Ok(act.sending(sends))
+}
+
+fn host_of(origin: &str) -> &str {
+    origin.split_once("://").map_or(origin, |(_, host)| host)
+}
+
+/// What a step does, and what it did.
+fn step_words(step: &drive::Step, what: &str, password: bool, longest: usize) -> (String, String) {
+    use drive::Step;
+
+    let typed = |text: &str| cut(&text.replace(['\r', '\n'], "⏎"), longest);
+    let ok = |accept: bool| {
+        if accept {
+            ", and OK to what it asks"
+        } else {
+            ""
+        }
+    };
+    let both = |now: String, past: String| (now, past);
+    match step {
+        Step::Goto { url } => both(format!("Open {url}"), format!("Opened {}", cut(url, 200))),
+        Step::Back => both("Go back".to_string(), "Went back".to_string()),
+        Step::Reload => both(
+            "Reload the page".to_string(),
+            "Reloaded the page".to_string(),
+        ),
+        Step::Click { accept, .. } => both(
+            format!("Click {what}{}", ok(*accept)),
+            format!("Clicked {what}"),
+        ),
+        Step::Type { text, .. } => both(
+            match (text.as_str(), password) {
+                ("", _) => format!("Empty {what}"),
+                (text, true) => format!("Type {} characters into {what}", text.chars().count()),
+                (text, false) => format!("Type “{}” into {what}", typed(text)),
+            },
+            format!("Typed into {what}"),
+        ),
+        Step::Select { text, .. } => both(
+            format!("Choose “{}” in {what}", typed(text)),
+            format!("Chose “{}” in {what}", cut(&typed(text), 80)),
+        ),
+        Step::Press {
+            key,
+            target,
+            accept,
+        } => {
+            let into = target.map_or(String::new(), |_| format!(" in {what}"));
+            both(
+                format!("Press {key}{into}{}", ok(*accept)),
+                format!("Pressed {key}{into}"),
+            )
+        }
+        Step::Hover { .. } => both(format!("Point at {what}"), format!("Pointed at {what}")),
+        Step::Scroll { target, up } => {
+            let to = match (target, up) {
+                (Some(_), _) => format!("to {what}"),
+                (None, true) => "up".to_string(),
+                (None, false) => "down".to_string(),
+            };
+            both(format!("Scroll {to}"), format!("Scrolled {to}"))
+        }
+        Step::Wait { text } => match text {
+            Some(text) => both(
+                format!("Wait until it shows “{}”", typed(text)),
+                "Waited".to_string(),
+            ),
+            None => both("Wait".to_string(), "Waited".to_string()),
+        },
+        Step::Tab { number } => both(
+            format!("Go to tab {number}"),
+            format!("Went to tab {number}"),
+        ),
+        Step::Close => both("Close the tab".to_string(), "Closed the tab".to_string()),
+        Step::HandOver => both(
+            "Give you the browser".to_string(),
+            "Gave you the browser".to_string(),
+        ),
+    }
+}
 
 fn held_id(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id).map_err(|_| "This is not the id of a held message.".to_string())
@@ -805,6 +1356,7 @@ async fn held(session: &SessionContext, response: bool, id: &str) -> Result<Stri
 }
 
 async fn of_a_held(
+    state: &AppState,
     session: &SessionContext,
     response: bool,
     rest: &[&str],
@@ -852,14 +1404,18 @@ async fn of_a_held(
                 return Ok(act.detail(detail).on("intercept"));
             } else {
                 // It can go elsewhere now, so it is a send like any other.
-                let request: EditableRequest = read(&body["request"])?;
+                let mut request: EditableRequest = read(&body["request"])?;
                 let now = session.intercepts.get(held_id(id)?).await;
+                if let Some(held) = &now {
+                    keep_held_destination(&held.request, &mut request);
+                }
+                check_agent_ask(state, session, &request, None)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 let now = now.map_or(Vec::new(), |held| held.request.headers);
                 let detail = format!(
-                    "{} {}{}\n{}\n{}",
-                    request.method,
-                    origin(&request, None),
-                    request.path,
+                    "{}\n{}\n{}",
+                    line(&request, None),
                     changed_headers(&now, &request.headers),
                     request.body
                 );
@@ -939,22 +1495,37 @@ async fn of_the_relay(
                 format!("Add a {kind} listener?"),
                 format!("Added a {kind} listener"),
             );
-            Act::asks(title, "Add", done)
-                .detail(detail)
-                .on("tcp")
-                .risky()
+            Act {
+                always_asks: true,
+                ..Act::asks(title, "Add", done)
+            }
+            .detail(detail)
+            .on("tcp")
+            .risky()
+            .sending(vec![Destination::port(to, settings.target_port)])
         }
         ("PUT", ["listeners", id]) => {
             // As it is kept, so that what it leaves out does not show as a change.
             let next: TcpListenerInput = read(body)?;
+            let to = Destination::port(&next.settings.target_host, next.settings.target_port);
             let next = json!({ "enabled": next.enabled, "settings": next.settings });
             let (now, next) = (listener(id), listener_lines(&next));
             // The port says which one it is, also when it stays.
             let port = now.iter().find(|line| line.starts_with("Local port"));
             let port = port.map(|line| format!("{line}\n")).unwrap_or_default();
-            plain("Change a TCP listener?", "Apply", "Changed a TCP listener")
-                .detail(port + &difference(&now, &Value::from(next), ""))
-                .risky()
+            let changes = difference(&now, &Value::from(next), "");
+            // One that is only turned off sends nowhere, in Scope or not.
+            let sends = match changes == "− Enabled: on\n+ Enabled: off\n" {
+                true => Vec::new(),
+                false => vec![to],
+            };
+            Act {
+                always_asks: true,
+                ..plain("Change a TCP listener?", "Apply", "Changed a TCP listener")
+            }
+            .detail(port + &changes)
+            .risky()
+            .sending(sends)
         }
         ("DELETE", ["listeners", id]) => {
             plain("Remove a TCP listener?", "Remove", "Removed a TCP listener")
@@ -1038,7 +1609,10 @@ async fn of_the_relay(
             .on("tcp");
             match changed.is_some() && from_client {
                 // Bytes of its own: a send like any other.
-                true => act.sending(vec![Destination::new("http", &to, None)]),
+                true => {
+                    let to = Destination::new("http", &to, None);
+                    act.sending_bytes(session, to).await
+                }
                 false => act,
             }
         }
@@ -1067,7 +1641,8 @@ async fn of_the_relay(
             )
             .detail(detail.concat())
             .on("tcp")
-            .sending(vec![Destination::new("http", &to, None)])
+            .sending_bytes(session, Destination::port(host, port))
+            .await
         }
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
     })
@@ -1104,31 +1679,50 @@ pub async fn read_act(
             if detail.is_empty() {
                 detail = "The same rules in another order".to_string();
             }
-            Act::asks(
+            let mut act = Act::asks(
                 "Change the Replace rules?",
                 "Apply",
                 "Changed the Replace rules",
             )
             .detail(detail)
             .on("replace")
-            .risky()
+            .risky();
+            // A rule can leave a piece of what is hidden from the agent, or put
+            // something into the middle of it, and that reads as any other text.
+            let had: Vec<_> = now.iter().map(|rule| json!(rule)).collect();
+            let replaces = next
+                .iter()
+                .any(|rule| rule.replacement_enabled() && !had.contains(&json!(rule)));
+            act.needs_person = replaces.then_some(
+                "In Never ask no rule may replace anything: ask the person to make the rule.",
+            );
+            act
         }
 
         ("PATCH", ["transactions", id, "annotations"]) => {
             let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a request.")?;
             let record = session.store.get(id).await;
-            let had = record.and_then(|record| record.user_note);
-            // Nothing keeps the note that was there.
-            let mut act = match had.filter(|had| !had.is_empty()) {
-                Some(had) if body.get("user_note").is_some_and(|note| *note != had) => Act::asks(
-                    "Replace the note of a request?",
-                    "Apply",
-                    "Changed the note of a request",
-                )
-                .detail(format!("− {had}\n+ {}", text(body, "user_note")))
-                .again("notes")
-                .risky(),
-                _ => Act::free("Marked a request"),
+            let had = record.map(|record| (record.user_note, record.color_tag));
+            let (note, color) = had.unwrap_or_default();
+            // Nothing keeps what was there.
+            let lost = |field: &str, had: Option<String>| {
+                had.filter(|had| !had.is_empty() && body.get(field).is_some_and(|it| it != had))
+                    .map(|had| format!("− {had}\n+ {}", text(body, field)))
+            };
+            let lost = (lost("user_note", note), lost("color_tag", color));
+            let replace = |what: &str, detail: String| {
+                let title = format!("Replace the {what} of a request?");
+                Act::asks(title, "Apply", format!("Changed the {what} of a request"))
+                    .detail(detail)
+                    .risky()
+            };
+            let mut act = match lost {
+                (Some(note), None) => replace("note", note).again("notes"),
+                (None, Some(color)) => replace("color", color).again("colors"),
+                (Some(note), Some(color)) => {
+                    replace("note and the color", format!("{note}\n{color}"))
+                }
+                (None, None) => Act::free("Marked a request"),
             };
             act.record_id = Some(id);
             act
@@ -1137,9 +1731,9 @@ pub async fn read_act(
         ("DELETE", ["transactions", "selected"]) => {
             let ids = body["ids"].as_array().map_or(0, Vec::len);
             let title = match ids {
-                0 => "Delete these requests from History?".to_string(),
-                1 => "Delete 1 request from History?".to_string(),
-                ids => format!("Delete {ids} requests from History?"),
+                0 => "Delete these requests from HTTP?".to_string(),
+                1 => "Delete 1 request from HTTP?".to_string(),
+                ids => format!("Delete {ids} requests from HTTP?"),
             };
             let mut filter = body.clone();
             if let Some(fields) = filter.as_object_mut() {
@@ -1150,7 +1744,7 @@ pub async fn read_act(
                 1 => "It cannot be brought back.",
                 _ => "They cannot be brought back.",
             };
-            Act::asks(title, "Delete", "Deleted requests from History")
+            Act::asks(title, "Delete", "Deleted requests from HTTP")
                 .detail(fields(&filter) + gone)
                 .on("history")
         }
@@ -1162,9 +1756,9 @@ pub async fn read_act(
         .detail("They cannot be brought back.")
         .on("history"),
         ("POST", ["transactions", "retention"]) => plain(
-            "Change how many requests History keeps?",
+            "Change how many requests HTTP keeps?",
             "Apply",
-            "Changed how many requests History keeps",
+            "Changed how many requests HTTP keeps",
         )
         .detail(match &body["policy"]["max_entries"] {
             Value::Null => "All".to_string(),
@@ -1220,9 +1814,9 @@ pub async fn read_act(
                 .on("intercept")
                 .again("Intercept")
         }
-        ("POST", ["intercepts", rest @ ..]) => of_a_held(session, false, rest, body).await?,
+        ("POST", ["intercepts", rest @ ..]) => of_a_held(state, session, false, rest, body).await?,
         ("POST", ["response-intercepts", rest @ ..]) => {
-            of_a_held(session, true, rest, body).await?
+            of_a_held(state, session, true, rest, body).await?
         }
 
         ("POST", ["fuzzer", "attacks"]) => attack(body)?,
@@ -1267,6 +1861,40 @@ pub async fn read_act(
                 format!("Deleted the sequence “{name}”"),
             )
             .on("sequence")
+        }
+        ("POST", ["findings", "hide"]) => {
+            let mut found: Vec<ScannerFinding> = Vec::new();
+            for id in read::<Vec<Uuid>>(&body["ids"])? {
+                found.extend(session.scanner.get(id).await);
+            }
+            let hides = body["hidden"] == true;
+            let place = |it: &ScannerFinding| format!("{}{}", it.host, it.path);
+            let (what, detail) = match &found[..] {
+                [] => return Err("There is no such finding.".to_string()),
+                [one] => (format!("“{}”", cut(&one.title, 120)), place(one)),
+                all => {
+                    let line =
+                        |it: &ScannerFinding| format!("{}, {}", cut(&it.title, 120), place(it));
+                    let lines: Vec<_> = all.iter().map(line).collect();
+                    (format!("{} findings", all.len()), lines.join("\n"))
+                }
+            };
+            let mut act = match hides {
+                true => Act::asks(format!("Hide {what}?"), "Hide", format!("Hid {what}")),
+                false => Act::asks(
+                    format!("Show {what} again?"),
+                    "Show",
+                    format!("Showed {what} again"),
+                ),
+            };
+            // Nobody would see that it went.
+            act.risky = hides;
+            act.needs_person = hides.then_some("In Never ask only the person hides a finding.");
+            act.detail(detail).on("findings")
+        }
+        ("POST", ["findings", id, "retest"]) => {
+            let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a finding.")?;
+            recheck(&Plan::of(state, session, id).await?)?
         }
         ("POST", ["templates", "scans"]) => scan(body)?,
         ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),
@@ -1327,6 +1955,12 @@ pub async fn read_act(
             .on("findings")
             .again("the passive scan")
         }
+        ("POST", ["replay", "at-once"]) => at_once(body)?,
+        ("POST", ["access", "checks"]) => access(state, session, body).await?,
+        ("POST", ["access", "checks", _, "stop"]) => {
+            Act::free("Stopped the check of access").on("access")
+        }
+
         ("POST", ["recon", "jobs"]) => recon(body)?,
         ("POST", ["recon", "jobs", _, "stop"]) => Act::free("Stopped Recon").on("recon"),
         ("POST", ["oast", "generate"]) => Act::free("Made an OAST address").on("oast"),
@@ -1379,6 +2013,13 @@ pub async fn read_act(
             act.always_asks = true;
             act
         }
+        ("POST", ["browser", "page"]) => {
+            let wanted: drive::Wanted = read(body)?;
+            let steps = drive::steps(wanted.steps)?;
+            let drive = state.drives.of(state, session.id());
+            let drive = drive.lock().await;
+            in_the_browser(state, session, &drive, &steps).await?.0
+        }
         ("POST", ["browser", "preference"]) => plain(
             "Change which browser opens?",
             "Apply",
@@ -1421,4 +2062,321 @@ pub async fn read_act(
     };
     act.risky |= method == Method::DELETE;
     Ok(act)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::drive::Tab;
+
+    fn card(steps: Value, page: Option<&Page>, opens: Option<BrowserKind>) -> Result<Act, String> {
+        round(&drive::steps(read(&steps)?)?, page, opens, |_| false)
+    }
+
+    fn shop() -> Page {
+        Page::made_up(
+            "https://shop.example.com:8443/cart",
+            r#"button "Sign in" @21
+textbox "Name" @22 = ""
+textbox "Password" @23 = (0 characters)
+link "Pay" @24 https://pay.example.com/a?b=1
+button @25
+button "Near" @26 https://pay.example.com/b"#,
+        )
+    }
+
+    #[test]
+    fn a_card_about_the_browser_says_what_the_steps_do() {
+        let shop = shop();
+        let on = "shop.example.com:8443";
+        for (step, title, detail, done, sends) in [
+            (
+                json!({ "do": "click", "target": "@21" }),
+                format!("Click “Sign in” on {on}?"),
+                "",
+                format!("Clicked “Sign in” on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            (
+                json!({ "do": "click", "target": "@25", "accept": true }),
+                format!("Click the button, and OK to what it asks on {on}?"),
+                "",
+                format!("Clicked the button on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            (
+                json!({ "do": "click", "target": "@24" }),
+                format!("Click “Pay” on {on}?"),
+                "Click “Pay” (https://pay.example.com/a?b=1)",
+                format!("Clicked “Pay” on {on}"),
+                vec!["https://shop.example.com:8443", "https://pay.example.com"],
+            ),
+            // It is a click on it.
+            (
+                json!({ "do": "press", "target": "@24", "text": "Enter" }),
+                format!("Press Enter in “Pay” on {on}?"),
+                "Press Enter in “Pay” (https://pay.example.com/a?b=1)",
+                format!("Pressed Enter in “Pay” on {on}"),
+                vec!["https://shop.example.com:8443", "https://pay.example.com"],
+            ),
+            (
+                json!({ "do": "press", "target": "@24", "text": "Space" }),
+                format!("Press Space in “Pay” on {on}?"),
+                "",
+                format!("Pressed Space in “Pay” on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            // On a button in a link it is a click.
+            (
+                json!({ "do": "press", "target": "@26", "text": "Space" }),
+                format!("Press Space in “Near” on {on}?"),
+                "Press Space in “Near” (https://pay.example.com/b)",
+                format!("Pressed Space in “Near” on {on}"),
+                vec!["https://shop.example.com:8443", "https://pay.example.com"],
+            ),
+            (
+                json!({ "do": "type", "target": "@22", "text": "Ann\nClick “No”" }),
+                format!("Type “Ann⏎Click “No”” into “Name” on {on}?"),
+                "",
+                format!("Typed into “Name” on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            (
+                json!({ "do": "type", "target": "@23", "text": "12345678" }),
+                format!("Type 8 characters into “Password” on {on}?"),
+                "",
+                format!("Typed into “Password” on {on}"),
+                vec!["https://shop.example.com:8443"],
+            ),
+            (
+                json!({ "do": "goto", "url": "https://help.example.com/a" }),
+                "Open https://help.example.com/a?".to_string(),
+                "",
+                "Opened https://help.example.com/a".to_string(),
+                vec!["https://help.example.com"],
+            ),
+        ] {
+            let act = card(json!([step]), Some(&shop), None).unwrap();
+            assert_eq!((act.title.as_str(), act.detail.as_str()), (&*title, detail));
+            assert_eq!((act.done.as_str(), act.origins()), (&*done, own(&sends)));
+            assert_eq!((act.button, act.again), ("Do it", Some("the browser")));
+            assert!(!act.always_asks);
+        }
+    }
+
+    fn own(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|text| text.to_string()).collect()
+    }
+
+    fn a_group(tabs: &[(&str, &str, Value, &str)]) -> Value {
+        let tab = |(method, path, headers, body): &(&str, &str, Value, &str)| {
+            json!({ "request": {
+                "scheme": "https", "host": "shop.example.com", "method": method, "path": path,
+                "headers": headers, "body": body,
+            } })
+        };
+        let tabs: Vec<_> = tabs.iter().map(tab).collect();
+        json!({ "session_id": Uuid::nil(), "requests": tabs })
+    }
+
+    #[test]
+    fn a_card_for_a_group_shows_what_each_of_its_requests_has() {
+        let host = |more: Value| {
+            let mut headers = vec![json!({ "name": "Host", "value": "shop.example.com" })];
+            headers.extend(more.as_array().unwrap().clone());
+            Value::from(headers)
+        };
+        let none = host(json!([]));
+        let role = host(json!([{ "name": "X-Role", "value": "admin" }]));
+        let long = "a".repeat(5_000);
+        let act = at_once(&a_group(&[
+            ("POST", "/transfer", none.clone(), "amount=1"),
+            ("POST", "/transfer", none.clone(), "amount=9&to=eve"),
+            ("PURGE", "/transfer", role, &long),
+        ]))
+        .unwrap();
+        let line = "https://shop.example.com/transfer";
+        assert_eq!(
+            act.detail,
+            format!(
+                "POST {line}\namount=1\nPOST {line}\namount=9&to=eve\nPURGE {line}\nX-Role: …\n{}…",
+                "a".repeat(VALUE)
+            )
+        );
+
+        // None is off the card: many get less of a body each, and what does
+        // not fit then is refused.
+        let mut tabs = vec![("POST", "/transfer", none.clone(), &*long); 30];
+        tabs.push(("DELETE", "/a/1", none.clone(), ""));
+        let act = at_once(&a_group(&tabs)).unwrap();
+        assert_eq!(act.detail.matches("a…").count(), 30);
+        assert!(act.detail.ends_with("DELETE https://shop.example.com/a/1"));
+        tabs[0].1 = &long;
+        assert!(at_once(&a_group(&tabs)).is_err());
+    }
+
+    // The name was put in front, and the end was cut off for it.
+    #[test]
+    fn whom_a_card_signs_in_takes_nothing_off_it() {
+        let sign_ins = SignIns::load(std::env::temp_dir(), []);
+        let path = format!("/{}", "a".repeat(3_900));
+        let group = a_group(&[
+            ("GET", &path, json!([]), ""),
+            ("DELETE", "/a/1", json!([]), ""),
+        ]);
+        let mut act = at_once(&group).unwrap();
+        act.signed_in.insert("Ann".repeat(26));
+        act.sent_as(&sign_ins);
+        assert!(act.detail.starts_with("As AnnAnn"));
+        let end = act.detail.lines().last();
+        assert_eq!(end, Some("DELETE https://shop.example.com/a/1"));
+    }
+
+    #[test]
+    fn a_card_of_several_steps_has_a_line_for_each() {
+        let shop = shop();
+        let steps = json!([
+            { "do": "type", "target": "@22", "text": "Ann" },
+            { "do": "press", "text": "Enter" },
+            { "do": "wait", "text": "Thank you" },
+            { "do": "goto", "url": "https://help.example.com/" },
+            { "do": "reload" },
+        ]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert_eq!(act.title, "Do this on shop.example.com:8443 and others?");
+        assert_eq!(
+            act.detail,
+            "Type “Ann” into “Name”\nPress Enter\nWait until it shows “Thank you”\n\
+             Open https://help.example.com/\nReload the page"
+        );
+        assert_eq!(act.done, "5 steps on shop.example.com:8443 and others");
+        let sends = ["https://shop.example.com:8443", "https://help.example.com"];
+        assert_eq!(act.origins(), own(&sends));
+
+        // No step is off the card, however long the others are.
+        let long = json!({ "do": "type", "target": "@22", "text": "a".repeat(5_000) });
+        let mut steps = vec![long; 19];
+        steps.push(json!({ "do": "click", "target": "@21" }));
+        let act = card(json!(steps), Some(&shop), None).unwrap();
+        assert!(act.detail.chars().count() <= DETAIL);
+        assert!(act.detail.ends_with("\nClick “Sign in”"));
+        assert!(act.detail.starts_with(&"Type “aaa"));
+        assert!(act.detail.contains("…” into “Name”\n"));
+    }
+
+    #[test]
+    fn a_card_names_every_site_that_the_steps_act_on() {
+        let mut shop = shop();
+        shop.tabs = vec![
+            Tab::made_up(1, "https://shop.example.com:8443/cart"),
+            Tab::made_up(2, "https://bank.example.com/transfer"),
+            Tab::made_up(3, "about:blank"),
+        ];
+        let steps = json!([
+            { "do": "press", "text": "Escape" },
+            { "do": "tab", "text": "2" },
+            { "do": "press", "text": "Enter" },
+        ]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert_eq!(act.title, "Do this on shop.example.com:8443 and others?");
+        assert_eq!(
+            act.detail,
+            "Press Escape\nGo to tab 2 (bank.example.com)\nPress Enter"
+        );
+        let steps = json!([{ "do": "tab", "text": "2" }, { "do": "press", "text": "Enter" }]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert_eq!(act.title, "Do this on bank.example.com?");
+        let steps = json!([{ "do": "press", "text": "Escape" }, { "do": "tab", "text": "3" }]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert_eq!(act.detail, "Press Escape\nGo to tab 3");
+    }
+
+    #[test]
+    fn a_link_that_does_not_say_where_it_leads_is_asked_about() {
+        let text =
+            "- link \"Pay\" [ref=21]\n- link \"Help\" [ref=22] [url=https://shop.example.com/h]";
+        let mut page = Page::made_up("https://shop.example.com/", text);
+        let click = |page: &Page, target: &str| {
+            let steps = json!([{ "do": "click", "target": target }]);
+            card(steps, Some(page), None).unwrap()
+        };
+        assert!(!click(&page, "@21").always_asks);
+        page.hides_links = true;
+        let act = click(&page, "@21");
+        assert!(act.always_asks);
+        assert_eq!(act.title, "Click “Pay” on shop.example.com?");
+        assert_eq!(act.detail, "Click “Pay” (its address is not shown)");
+        let steps = json!([{ "do": "press", "target": "@21", "text": "Enter" }]);
+        let act = card(steps, Some(&page), None).unwrap();
+        assert!(act.always_asks);
+        assert_eq!(
+            act.detail,
+            "Press Enter in “Pay” (its address is not shown)"
+        );
+        let act = click(&page, "@22");
+        assert!(!act.always_asks);
+        assert_eq!(act.detail, "Click “Help” (https://shop.example.com/h)");
+    }
+
+    #[test]
+    fn a_browser_is_opened_with_a_card_that_says_what_that_means() {
+        let steps = json!([{ "do": "goto", "url": "https://shop.example.com/a" }]);
+        let act = card(steps.clone(), None, Some(BrowserKind::Chrome)).unwrap();
+        assert_eq!(
+            (act.title.as_str(), act.button),
+            ("Open the browser?", "Open")
+        );
+        assert_eq!(
+            act.detail,
+            "Open https://shop.example.com/a\n\
+             Programs on this computer can control this browser while it is open."
+        );
+        assert_eq!(act.done, "Opened https://shop.example.com/a");
+        assert!(act.always_asks);
+        // "Don't ask again" on a click is not about this.
+        assert_eq!(act.again, None);
+        let act = card(steps, None, Some(BrowserKind::Ego)).unwrap();
+        assert_eq!(act.detail, "Open https://shop.example.com/a");
+
+        // What was read in the browser before it was closed counts no more.
+        let steps = json!([{ "do": "click", "target": "@21" }]);
+        let error = card(steps, Some(&shop()), Some(BrowserKind::Ego)).unwrap_err();
+        assert!(error.contains("begin with goto"), "{error}");
+    }
+
+    #[test]
+    fn a_round_that_makes_the_page_send_nothing_needs_no_card() {
+        let shop = shop();
+        let steps = json!([
+            { "do": "scroll", "text": "down" }, { "do": "scroll", "target": "@24" },
+            { "do": "wait" }, { "do": "close" },
+        ]);
+        let act = card(steps, Some(&shop), None).unwrap();
+        assert!(!act.needs_asking() && act.done.is_empty() && act.origins().is_empty());
+        let act = card(json!([{ "do": "hand_over" }]), Some(&shop), None).unwrap();
+        assert!(!act.needs_asking());
+        assert_eq!(act.done, "Gave you the browser");
+    }
+
+    #[test]
+    fn a_step_on_what_was_not_read_is_refused() {
+        let shop = shop();
+        let click = json!([{ "do": "click", "target": "@7" }]);
+        for page in [Some(&shop), None] {
+            let error = card(click.clone(), page, None).unwrap_err();
+            assert_eq!(error, "@7 is not on the page you read last. Read it again.");
+        }
+        let framed = Page::made_up("https://shop.example.com/", "iframe \"Pay\" @1\nIframe @2");
+        for target in ["@1", "@2"] {
+            let steps = json!([{ "do": "click", "target": target }]);
+            let error = card(steps, Some(&framed), None).unwrap_err();
+            assert!(error.contains("is a frame"), "{error}");
+        }
+        let blank = Page::made_up("about:blank", "button \"a\" @1");
+        let steps = json!([{ "do": "click", "target": "@1" }]);
+        let error = card(steps, Some(&blank), None).unwrap_err();
+        assert!(error.contains("not one of a site"), "{error}");
+        let error = card(json!([{ "do": "tab", "text": "3" }]), Some(&shop), None).unwrap_err();
+        assert!(error.contains("no tab 3"), "{error}");
+    }
 }

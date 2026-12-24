@@ -97,7 +97,7 @@ for (const [controller, run] of Object.entries(controllers)) {
       const original = JSON.stringify(f.record);
       run(f);
       assert.deepEqual(dumpBytes(f.shown()), expectedBytes(message));
-      assert.equal(f.shown().includes("\n\n[preview truncated]"), !!message.preview_truncated);
+      assert.equal(f.shown().includes("\n\n[body incomplete]"), !!message.preview_truncated);
       assert.doesNotMatch(f.shown(), /base64 preview omitted|body bytes unavailable/);
       assert.equal(f.shown(), f.c.buildMessageHexPresentation("response", f.record, f.c.buildRawResponse(f.record)));
       assert.equal(f.searched(), f.shown());
@@ -115,7 +115,7 @@ for (const [controller, run] of Object.entries(controllers)) {
         run(f);
         assert.deepEqual(dumpBytes(f.shown()), Array.from(Buffer.from(HEAD)));
         assert.match(f.shown(), /\n\n\[Invalid base64 preview; body bytes unavailable\]/);
-        assert.equal(f.shown().includes("\n\n[preview truncated]"), truncated);
+        assert.equal(f.shown().includes("\n\n[body incomplete]"), truncated);
         assert.equal(f.searched(), f.shown());
         assert.equal(JSON.stringify(f.record), original);
       });
@@ -130,7 +130,7 @@ for (const [controller, run] of Object.entries(controllers)) {
         const original = JSON.stringify(f.record);
         run(f);
         const body = mode === "pretty" && !truncated ? '{\n  "id": 9007199254740993,\n  "tag": "a",\n  "tag": "b"\n}' : raw;
-        assert.equal(f.shown(), `${HEAD}\n\n${body}${truncated ? "\n\n[preview truncated]" : ""}`);
+        assert.equal(f.shown(), `${HEAD}\n\n${body}${truncated ? "\n\n[body incomplete]" : ""}`);
         assert.equal(f.editorOptions.at(-1).httpHighlight, true);
         assert.equal(f.searched(), f.shown());
         assert.equal(JSON.stringify(f.record), original);
@@ -139,7 +139,7 @@ for (const [controller, run] of Object.entries(controllers)) {
       test(`${controller}: ${mode} shows a binary body's bytes, one character each (truncated=${truncated})`, () => {
         const f = fixture({ body_preview: "AAEC/w==", body_encoding: "base64", preview_truncated: truncated }, mode);
         run(f);
-        assert.equal(f.shown(), `${HEAD}\n\n\u0000\u0001\u0002\u00ff${truncated ? "\n\n[preview truncated]" : ""}`);
+        assert.equal(f.shown(), `${HEAD}\n\n\u0000\u0001\u0002\u00ff${truncated ? "\n\n[body incomplete]" : ""}`);
         assert.equal(f.searched(), f.shown());
       });
     }
@@ -155,7 +155,7 @@ for (const [controller, run] of Object.entries(controllers)) {
     });
   }
 
-  for (const notice of ["", "Cancelled.", "Failed to parse request.", "Response removed by retention."]) {
+  for (const notice of ["", "Cancelled.", "Could not parse the request.", "Response removed by retention."]) {
     test(`${controller}: an empty response keeps the ${JSON.stringify(notice)} notice as text`, () => {
       const f = fixture();
       f.tab.responseRecord = null;
@@ -174,7 +174,7 @@ for (const [controller, run] of Object.entries(controllers)) {
     run(f);
     assert.deepEqual(dumpBytes(f.shown()), expectedBytes(message));
     assert.equal(f.els.replayResponseView.innerHTML, f.c.renderHexHtml(f.shown()));
-    assert.match(f.els.replayResponseView.innerHTML, /code-line-hex">\[preview truncated\]<\/span>/);
+    assert.match(f.els.replayResponseView.innerHTML, /code-line-hex">\[body incomplete\]<\/span>/);
     assert.equal(f.searched(), f.shown());
   });
 }
@@ -186,7 +186,7 @@ test("switching Replay response modes and records does not leak old bytes or not
     f.state.replayMessageViews.response = mode;
     f.c.renderReplayViewContent("response");
     if (mode === "hex") assert.deepEqual(dumpBytes(f.shown()), expectedBytes(f.record.response));
-    else assert.equal(f.shown(), `${HEAD}\n\n\u0000\u0001\u0002\u00ff\n\n[preview truncated]`);
+    else assert.equal(f.shown(), `${HEAD}\n\n\u0000\u0001\u0002\u00ff\n\n[body incomplete]`);
     assert.equal(f.searched(), f.shown());
   }
   assert.equal(f.destroyed(), 2);
@@ -194,7 +194,7 @@ test("switching Replay response modes and records does not leak old bytes or not
   f.tab.responseRecord = { ...f.record, response: { ...f.record.response, body_preview: "new 😀", body_encoding: "utf8", preview_truncated: false } };
   f.c.renderReplayResponseOnly(f.tab);
   assert.deepEqual(dumpBytes(f.shown()), expectedBytes(f.tab.responseRecord.response));
-  assert.doesNotMatch(f.shown(), /preview truncated/);
+  assert.doesNotMatch(f.shown(), /body incomplete/);
   assert.equal(f.searched(), f.shown());
 });
 

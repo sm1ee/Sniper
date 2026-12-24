@@ -1,0 +1,201 @@
+#!/usr/bin/env node
+// Plays ego lite's command. It runs the script from stdin on task spaces that it
+// keeps in a file named after the server, and writes down there what was called.
+// The functions are those of ego's own guide.
+const fs = require("node:fs");
+const os = require("node:os");
+const { spawn } = require("node:child_process");
+const path = require("node:path");
+
+const [server, runtime] = process.argv.slice(2);
+if (runtime !== "nodejs") throw new Error("only nodejs is played");
+const file = path.join(os.tmpdir(), server.replace("--ego-server-name=", "") + ".json");
+const state = JSON.parse(fs.readFileSync(file, "utf8"));
+const calls = (state.calls ??= []);
+const keep = () => fs.writeFileSync(file, JSON.stringify(state));
+
+// Time goes by faster here.
+const wait = globalThis.setTimeout;
+globalThis.setTimeout = (run, time, ...given) => wait(run, time / 10, ...given);
+
+const SNAPSHOT = `- heading "Shop"
+- button "Sign in" [ref=21]
+- textbox "Name" [ref=22]
+- combobox "Country" [ref=23]`;
+
+function pageOf(tab) {
+  const called = (name, ...given) => void calls.push([`${tab.label}.${name}`, ...given]);
+  const lead = (url) => {
+    tab.url = url;
+    tab.document = String(Number(tab.document) + 1);
+  };
+  // ego gives no page an answer while a dialog is open in it.
+  const free = () => {
+    if (state.open && state.hangs) return new Promise(() => {});
+    const { type, message } = state.open ?? {};
+    if (type) throw new Error(`cannot run while a JavaScript ${type} dialog ("${message}") is open`);
+  };
+  const answer = (name) => async () => {
+    if (state.gone) state.open = null;
+    if (!state.open) throw new Error("no dialog is open");
+    called(name);
+    [state.open, state.next] = [state.next, null];
+  };
+  return {
+    targetId: tab.targetId,
+    label: tab.label,
+    url: async () => tab.url,
+    title: async () => `Title of ${tab.label}`,
+    async goto(url) {
+      called("goto", url);
+      lead(url);
+      if (!state.dies) return;
+      keep();
+      process.exit(1);
+    },
+    reload: async () => called("reload"),
+    async click(target) {
+      called("click", target);
+      if (state.slow) {
+        keep();
+        await new Promise((done) => wait(done, state.slow));
+      }
+      const { dialog, late, leads, popup } = state.click ?? {};
+      [state.open, state.next] = [dialog ?? late, dialog && late];
+      if (leads) lead(leads);
+      if (!popup) return { popups: [], dialog };
+      const label = add(tab.space, popup, "p1").label;
+      return { popups: [{ label, targetId: `T-${label}` }] };
+    },
+    fill: async (target, text) => called("fill", target, text),
+    selectOption: async (target, value) => called("selectOption", target, value),
+    hover: async (target) => called("hover", target),
+    focus: async (target) => called("focus", target),
+    acceptDialog: answer("acceptDialog"),
+    dismissDialog: answer("dismissDialog"),
+    async cdp(method) {
+      if (method === "Page.getNavigationHistory")
+        return {
+          currentIndex: 1,
+          entries: [
+            { id: 3, url: tab.url },
+            { id: 4, url: tab.url, transitionType: state.came_by },
+          ],
+        };
+      called(method);
+      if (state.holds_on) state.open = { type: "beforeunload", message: "" };
+    },
+    async waitForLoadState() {
+      if (state.never_loads) throw new Error("page.waitForLoadState(load) timed out");
+    },
+    keyboard: { press: async (key) => void calls.push(["keyboard.press", key]) },
+    async evaluate(run, given) {
+      await free();
+      // The scripts of the page would see it.
+      if (given !== undefined) calls.push(["evaluate", given]);
+      const text = String(run);
+      if (text.includes('"password"')) return state.secrets ?? [];
+      if (text.includes("innerText")) return { text: state.shows ?? "", url: tab.url };
+      if (text.includes("timeOrigin")) return tab.document;
+      if (text.includes("MutationObserver")) return true;
+      // Where the link leads that has the keys, or would have the click.
+      const to = state.leads_to ?? "";
+      if (text.includes("xlink")) return { keys: to, mouse: to };
+      // Whether the mouse, or the keys, are in a frame of another site.
+      if (text.includes(":hover")) return state.over ?? false;
+      if (text.includes("activeElement")) return state.focused ?? false;
+      throw new Error("not played");
+    },
+    async snapshot({ scope }) {
+      await free();
+      // The page is left for another one right after.
+      if (state.leaves_for) {
+        lead(state.leaves_for);
+        if (!state.restless) state.leaves_for = null;
+      }
+      return scope === "full_page" ? (state.snapshot ?? SNAPSHOT) : "";
+    },
+    async close() {
+      const { tabs } = tab.space;
+      tabs.splice(tabs.indexOf(tab), 1);
+    },
+  };
+}
+
+function add(space, url, openedBy) {
+  space.last = (space.last ?? 0) + 1;
+  const label = `p${space.last}`;
+  const tab = { label, targetId: `T-${label}`, url, title: label, openedBy, document: "1" };
+  space.tabs.push(tab);
+  Object.defineProperty(tab, "space", { value: space });
+  return tab;
+}
+
+function taskOf(space, taken) {
+  for (const tab of space.tabs) Object.defineProperty(tab, "space", { value: space });
+  return {
+    name: space.name,
+    tabs: async () => space.tabs.map((tab) => ({ ...tab, page: pageOf(tab) })),
+    page: (label) => pageOf(space.tabs.find((tab) => tab.label === label)),
+    newPage: async () => pageOf(add(space, "about:blank", "agent")),
+    userPage() {
+      if (!taken) throw new Error("the person did not have it");
+      return pageOf(space.tabs[0]);
+    },
+    async handOff() {
+      space.ownership = "agentDelegatedToUser";
+    },
+  };
+}
+
+const get = (name, how) => async (wanted) => {
+  calls.push([name, wanted]);
+  const space = state.spaces.find((space) => space.name === wanted);
+  how(space?.ownership);
+  space.ownership = "agent";
+  return taskOf(space, name !== "useTaskSpace");
+};
+const only = (...allowed) => (ownership) => {
+  if (!allowed.includes(ownership)) throw new Error(`it is ${ownership}`);
+};
+const api = {
+  listTaskSpaces: async () => state.spaces.map(({ name, ownership }) => ({ name, ownership })),
+  createTaskSpace: async (name) => {
+    calls.push(["createTaskSpace", name]);
+    const space = { name, ownership: "agent", tabs: [] };
+    state.spaces.push(space);
+    add(space, "about:blank", "agent");
+    return taskOf(space);
+  },
+  useTaskSpace: get("useTaskSpace", only("agent")),
+  claimTaskSpace: get("claimTaskSpace", only("user")),
+  takeOverTaskSpace: get("takeOverTaskSpace", only("agentDelegatedToUser")),
+};
+if (state.old) delete api.createTaskSpace;
+
+(async () => {
+  if (state.silent) {
+    state.silent -= 1;
+    keep();
+    console.error("no server of this name");
+    process.exit(1);
+  }
+  const script = fs.readFileSync(0, "utf8");
+  // ego runs the script elsewhere, where the end of its command does not reach.
+  if (state.elsewhere && !process.env.SNIPER_TEST_ELSEWHERE) {
+    const env = { ...process.env, SNIPER_TEST_ELSEWHERE: "1" };
+    const stdio = ["pipe", "ignore", "ignore"];
+    const child = spawn(process.execPath, process.argv.slice(1), { detached: true, env, stdio });
+    child.stdin.end(script);
+    return void setInterval(() => {}, 1000);
+  }
+  if (state.blind) {
+    fs.existsSync = () => false;
+    require("node:module").syncBuiltinESMExports();
+  }
+  const AsyncFunction = (async () => {}).constructor;
+  await new AsyncFunction(...Object.keys(api), script)(...Object.values(api));
+  state.finished = true;
+  keep();
+  console.log('[1 "Shop · Sniper" ready: p1 "Title"]');
+})();

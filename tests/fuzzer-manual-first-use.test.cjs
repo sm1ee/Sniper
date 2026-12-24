@@ -30,19 +30,19 @@ function fixture() {
     fetch(){requests++;throw Error('No fetch authorized in first-use proof');},
     setTimeout(callback){timer=callback;return 1;},clearTimeout(){timer=null;},
     renderFuzzerResultsWorkflow(){},renderEmptyFuzzerResults(){},wireFuzzerMarkerSelection(){},
-    renderFuzzerRemoveMarkerControl(){},normalizeFuzzerAttackRecord:value=>value,
+    normalizeFuzzerAttackRecord:value=>value,
     scheduleWorkspaceStateSave(){saves++;},clearFuzzerAttackRecord(){f.state.fuzzerAttackRecord=null;f.state.fuzzerAttackRecordId=null;},
     hideFuzzerDetailPanel(){}, showToast(message){assert.fail(message);},
   });
-  for(const name of ['renderFuzzer','renderFuzzerPayloadsEditor','renderFuzzerSetup','renderFuzzerPayloadImportStatus',
+  for(const name of ['shownFuzzerPayloadList', 'fuzzerPayloadListText', 'fuzzerPayloadsTextWith', 'renderFuzzerPayloadLists', 'fuzzerPayloadsOf', 'renderFuzzer','renderFuzzerPayloadsEditor','renderFuzzerSetup','renderFuzzerPayloadImportStatus',
     'escapeHtml','fuzzerRequestTextForAction','parseFuzzerRequestTemplate','fuzzerSetupNode','fuzzerSetupPreflight','fuzzerRunControls','fuzzerPayloadCount',
     'splitFuzzerPayloadLines','fuzzerTransportState','renderFuzzerTransport','setFuzzerTransport',
-    'updateFuzzerRequestText','updateFuzzerPayloadsText','markFuzzerDraftChanged','scheduleFuzzerSetupRender',
+    'updateFuzzerRequestText', 'fuzzerPayloadsThatFit', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'updateFuzzerPayloadsText','markFuzzerDraftChanged','scheduleFuzzerSetupRender',
     'decodedBase64Length','httpRequestAuthoritiesEquivalent','normalizeHttpRequestAuthority','normalizeFuzzerTargetOverride','normalizeFuzzerTargetAuthority','fuzzerRequestAuthorityFromText',
-    'fuzzerAuthorityFromSavedValue','activeFuzzerTargetForRequest','fuzzerTargetAuthorityFromRequestText',
+    'fuzzerAuthorityFromSavedValue','jsonArray','displayHost','defaultSummaryPortForScheme','extractHostPort','activeFuzzerTargetForRequest','fuzzerTargetAuthorityFromRequestText',
     'fuzzerTargetAuthorityFromEditableRequest','initFuzzerSetupControls','fuzzerSetupError',
-    'markFuzzerEditorSelection','markFuzzerPosition','fuzzerRawOffsetForEditorOffset',
-    'removeFuzzerEditorPosition','undoFuzzerMarker','clearFuzzerMarkers',
+    'renderFuzzerMarkerControl','fuzzerPositionSelected','toggleFuzzerPosition','fuzzerMarkerRemoval','markFuzzerEditorSelection','markFuzzerPosition','fuzzerRawOffsetForEditorOffset',
+    'removeFuzzerEditorPosition','clearFuzzerMarkers',
     'fuzzerBodyIsBinary','fuzzerShownText','fuzzerStoredText','fuzzerDraftShowsBytes','fuzzerMarkerDraft']) {
     vm.runInContext(source(name),c);
   }
@@ -72,7 +72,7 @@ test('manual first use joins initialized editor inputs to preflight without an i
   f.type(origin);
   assert.equal(f.nodes.fuzzerPreflightNotice.textContent,'Select a value to replace.');
   assert.equal(f.nodes.fuzzerTransportSelect.value,'https');assert.equal(f.nodes.fuzzerTransportSelect.disabled,false);
-  assert.match(f.nodes.fuzzerTargetSummary.textContent,/^https:\/\/example.com:443/);
+  assert.match(f.nodes.fuzzerTargetSummary.textContent,/^example\.com · HTTP\/1\.1$/);
   const start=f.cv().getContent().indexOf('demo');
   f.cv().view.dispatch({selection:{anchor:start,head:start+4}});
   f.nodes.fuzzerMarkSelectionButton.listeners.click(); f.flush();
@@ -86,7 +86,7 @@ test('manual first use joins initialized editor inputs to preflight without an i
   assert.equal(f.state.fuzzerBaseRequest,null);assert.equal(f.state.fuzzerSourceTransactionId,null);
   const raw=f.state.fuzzerRequestText;
   f.transport('http');assert.equal(f.state.fuzzerRequestText,raw);assert.equal(f.state.fuzzerBaseRequest.scheme,'http');
-  assert.match(f.nodes.fuzzerTargetSummary.textContent,/^http:\/\/example.com:80/);
+  assert.match(f.nodes.fuzzerTargetSummary.textContent,/^example\.com · /);
   assert.equal(f.state.fuzzerPayloadsText,'alpha\nbeta');
   assert.equal(f.state.fuzzerSourceTransactionId,null);
   assert.ok(f.saves>0, 'Actual edit callbacks schedule persistence');

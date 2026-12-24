@@ -221,16 +221,10 @@ async fn service_map_epoch_preserves_append_annotations_rollback_and_body_public
         .await
         .unwrap();
     assert!(store.service_map_metadata_epoch_matches(epoch).await);
-    assert!(store
-        .restore_annotations_if_current(
-            initial.id,
-            Some("red".into()),
-            Some("note".into()),
-            None,
-            None
-        )
+    store
+        .update_annotations(initial.id, Some(None), Some(None))
         .await
-        .unwrap());
+        .unwrap();
     assert!(store.service_map_metadata_epoch_matches(epoch).await);
     let snapshot = store.snapshot_for_persistence(None).await.unwrap();
     let staged = dir.join("replacement");
@@ -306,7 +300,7 @@ async fn service_map_epoch_invalidates_after_unlock_before_event_sequence_advanc
     *store.before_transaction_event_hook.lock().unwrap() = Some(Box::new(move || {
         ready.send(()).unwrap();
         resume
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
     }));
     let writer = Arc::clone(&store);

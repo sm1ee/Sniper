@@ -177,7 +177,8 @@ test('same-owner cleanup still flushes edits made while its per-tab cleanup wait
 
 // Saved definitions only: empty steps, no sequence execution or request dispatch.
 function installSequenceDraftPersistence(f) {
-  for (const name of ['flushSequenceDraftBeforeExternalSessionReload', 'flushSequenceDraft', 'saveCurrentSequence']) {
+  for (const name of ['flushSequenceDraftBeforeExternalSessionReload', 'flushSequenceDraft', 'saveCurrentSequence',
+    'savedOver', 'changedElsewhere']) {
     vm.runInContext(source(name), f.context);
   }
   f.context.syncSequenceStepFromDom = () => {};

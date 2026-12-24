@@ -127,6 +127,9 @@ test('field is labelled, static outside step markup, unconstrained, and scoped t
   assert.ok(editor.indexOf('</header>') < editor.indexOf('sequenceStepsContainer'));
   assert.match(css, /\.sequence-editor-card > \.sequence-editor-header \{\s*flex-wrap: wrap;/);
   assert.match(css, /\.sequence-name-field \{[^]*?flex: 1 1 140px/);
+  // A narrow pane names the second line itself, and neither list of results may insist on a height.
+  assert.match(css, /@container workspace \(max-width: 560px\) \{\s*\.sequence-editor-header > \.sequence-name-field \{\s*flex-basis: 100%;/);
+  assert.match(css, /\.sequence-results-card > \.history-table-shell \{\s*min-height: 0;/);
   assert.match(css, /\.sequence-name-field input \{\s*box-sizing: border-box;\s*width: 100%/);
   assert.match(css, /\.sequence-editor-heading \{\s*flex: 1 1 0;\s*min-width: 0;/);
   assert.match(css, /\.sequence-editor-heading h2 \{[^]*?text-overflow: ellipsis;/);

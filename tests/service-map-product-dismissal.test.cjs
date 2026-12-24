@@ -79,7 +79,7 @@ function fixture() {
   const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport'].map(key => [key, node()]));
   document.body.append(els.panel);
   for (const [key, item] of Object.entries(els)) if (key !== 'panel') els.panel.append(item);
-  assert.match(html, /<details class="service-map-product-filters"><summary>Products \/ versions<\/summary><div id="serviceMapProductFilters"/);
+  assert.match(html, /<details class="service-map-product-filters"><summary>Products<\/summary><div id="serviceMapProductFilters"/);
   const popover = els.panel.append(node('DETAILS'));
   const summary = popover.append(node('SUMMARY'));
   const products = popover.append(node()); products.id = 'serviceMapProductFilters';

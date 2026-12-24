@@ -25,6 +25,7 @@ function createDefaultFilterSettings() {
       other: true,
     },
     hiddenExtensions: "png,ico,css,woff,woff2,ttf,svg,jpg,jpeg,gif",
+    hideBrowserRequests: true,
     port: "",
     colorTags: new Set(),
   };
@@ -82,14 +83,14 @@ const HISTORY_COLUMN_RULES = {
   index: { default: 48, min: 40, max: 88 },
   host: { default: 320, min: 160, max: 720 },
   method: { default: 110, min: 90, max: 180 },
-  path: { default: 420, min: 180, max: 1200 },
+  path: { default: 420, min: 180, max: 4096 },
   status: { default: 110, min: 94, max: 180 },
   length: { default: 104, min: 82, max: 180 },
   mime: { default: 128, min: 100, max: 260 },
   notes: { default: 220, min: 74, max: 640 },
-  tls: { default: 92, min: 72, max: 140 },
+  tls: { default: 92, min: 48, max: 140 },
   edited: { default: 96, min: 72, max: 160 },
-  started_at: { default: 176, min: 132, max: 260 },
+  started_at: { default: 176, min: 92, max: 260 },
 };
 const HISTORY_COLUMN_DEFS = {
   index: { label: "#", cssClass: "col-index", sortKey: "index" },
@@ -111,7 +112,12 @@ const HTTP_METHOD_FILTER_OPTIONS = new Set(["", "GET", "POST", "PUT", "PATCH", "
 const HTTP_COLOR_TAG_OPTIONS = new Set(["red", "orange", "yellow", "green", "blue", "purple"]);
 // Index order behind the Cmd+1~6 (tag) and Ctrl+Cmd+1~6 (filter) shortcuts.
 const HTTP_COLOR_TAG_ORDER = ["red", "orange", "yellow", "green", "blue", "purple"];
-const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "edited", "status", "length", "mime", "notes", "tls", "started_at"];
+const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "status", "edited", "length", "mime", "notes", "tls", "started_at"];
+// What Sniper notes on a row by itself, as the Notes column says it.
+const HISTORY_OWN_NOTES = [
+  ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent by the agent.", "Agent"], ["Sent by Active Scan.", "Active scan"],
+  ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
+];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
   day: "2-digit",
@@ -121,8 +127,10 @@ const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   // Not hour12: false, which older browsers take to write midnight as 24.
   hourCycle: "h23",
 });
-const HISTORY_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const HTTP_HISTORY_PAGE_SIZE = 5000;
+// 5,000 numbers of up to seven digits fit in the address of one request.
+const HISTORY_BODY_HITS_MAX = 5000;
+const HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
 // Two pages: with one, each page read put out all the rows on screen, and the
 // list went back and forth between the two. The server gives this many at once.
 const HTTP_HISTORY_MAX_LOADED_ITEMS = 2 * HTTP_HISTORY_PAGE_SIZE;
@@ -141,7 +149,21 @@ const WEBSOCKET_DETAIL_FRAME_LIMIT = 1000;
 const WEBSOCKET_MAX_LOADED_FRAMES = 5000;
 const WEBSOCKET_FRAME_ROW_PREVIEW_CHARS = 160;
 const FINDINGS_BADGE_POLL_INTERVAL_MS = 30000;
-const EVENT_LOG_LIMIT = 200;
+// As many as a session keeps, and a part of them: the newest ones that are
+// read again and again, and what the Logger draws at a time.
+const EVENT_LOG_LIMIT = 20_000;
+const EVENT_LOG_PAGE = 200;
+// A source by the name its place has in the app.
+const EVENT_LOG_PLACES = {
+  access: "Access", agent: "Agent", capture: "Capture", config: "Settings", fuzzer: "Fuzzer", intercept: "Intercept", match_replace: "Replace",
+  oast: "OAST", proxy: "Proxy", replay: "Replay", runtime: "Sniper", scope: "Scope", sequence: "Sequence", settings: "Settings",
+  templates: "Scan", websocket: "WebSocket",
+};
+// The screens an event can lead to, by their names in AGENT_SCREENS.
+const EVENT_LOG_LEADS = {
+  access: "Access", "capture-settings": "Settings", fuzzer: "Fuzzer", history: "HTTP", intercept: "Intercept", oast: "OAST", replace: "Replace",
+  scan: "Scan", scope: "Scope", sequence: "Sequence", websockets: "WebSocket",
+};
 const WS_REPLAY_MAX_LOADED_FRAMES = 10000;
 const WS_REPLAY_MAX_RENDERED_FRAMES = 1000;
 const WS_REPLAY_MAX_PERSISTED_FRAMES = 1000;
@@ -185,11 +207,12 @@ const WEBSOCKET_SORT_KEYS = new Set(Object.keys(WS_COLUMN_RULES));
 
 const FINDINGS_COL_RULES = {
   severity: { default: 88, min: 60, max: 150 },
-  category: { default: 96, min: 60, max: 180 },
-  title:    { default: 200, min: 100, max: 600 },
+  category: { default: 118, min: 60, max: 180 },
+  title:    { default: 190, min: 100, max: 600 },
   host:     { default: 180, min: 80, max: 500 },
-  path:     { default: 260, min: 80, max: 700 },
-  time:     { default: 120, min: 80, max: 260 },
+  // Together they fit the centre between two open side panels.
+  path:     { default: 120, min: 80, max: 700 },
+  time:     { default: 140, min: 80, max: 260 },
 };
 let findingsColWidths = Object.fromEntries(
   Object.entries(FINDINGS_COL_RULES).map(([k, v]) => [k, v.default])
@@ -209,7 +232,7 @@ const FUZZER_RESULT_BUFFER_ROWS = 30;
 const FINDINGS_ROW_HEIGHT = 27;
 let measuredFindingsRowHeight = FINDINGS_ROW_HEIGHT;
 const FINDINGS_BUFFER_ROWS = 20;
-const IMPLEMENTED_TOOLS = new Set(["dashboard", "target", "proxy", "map", "fuzzer", "sequence", "replay", "recon", "templates", "tools", "logger"]);
+const IMPLEMENTED_TOOLS = new Set(["dashboard", "target", "proxy", "map", "fuzzer", "sequence", "replay", "recon", "templates", "access", "tools", "logger"]);
 const IMPLEMENTED_PROXY_TABS = new Set(["intercept", "http-history", "websockets-history", "tcp-history", "replace", "findings", "oast", "proxy-settings"]);
 const DECODER_SCRIPT_SOURCES = [
   "/decoder/lib/jquery-1.7.2.min.js",
@@ -272,6 +295,7 @@ async function withButtonProgress(button, work) {
   // guard — the caller is a click handler, so there is no value to lose.
   if (button.disabled) return undefined;
   button._buttonProgress?.finish();
+  const hadFocus = globalThis.document?.activeElement === button;
   const progress = {
     finish() {
       clearTimeout(progress.reveal);
@@ -279,6 +303,8 @@ async function withButtonProgress(button, work) {
       delete button._buttonProgress;
       button.disabled = false;
       button.classList.remove("is-working", "is-working-shown");
+      // WebKit took it when the button went off. One that was clicked has none.
+      if (hadFocus && document.activeElement === document.body) button.focus({ preventScroll: true });
     },
   };
   button._buttonProgress = progress;
@@ -304,6 +330,10 @@ function showToast(message, type = "success", durationMs = type === "error" ? 60
   toast.className = `toast toast-${type}`;
   toast.textContent = message;
   container.appendChild(toast);
+  expireToast(container, toast, durationMs);
+}
+
+function expireToast(container, toast, durationMs) {
   setTimeout(() => {
     toast.style.opacity = "0";
     setTimeout(() => {
@@ -312,6 +342,62 @@ function showToast(message, type = "success", durationMs = type === "error" ? 60
       play();
     }, 300);
   }, durationMs);
+}
+
+// Why a save was refused, where that is another writer's change since the draft
+// began. Empty for every other answer: a busy session is a conflict as well.
+async function changedElsewhere(response) {
+  if (response.status !== 409) return "";
+  const refusal = await response.clone().json().catch(() => null);
+  return refusal?.code === "CHANGED_ELSEWHERE" ? refusal.error : "";
+}
+
+let changedElsewhereToast = null;
+// The draft stays. Reload brings in the newer one and puts the draft's changes on
+// top, as it does for the workspace.
+function showChangedElsewhere(message, reload) {
+  changedElsewhereToast?.remove();
+  changedElsewhereToast = showActionToast(message, "Reload", reload, "toast-error", 15000);
+}
+
+// What the next save may take the place of: `began` holds what the draft began
+// from and this window's saves under way, in order. One that was stored ends
+// what came before it.
+function savedOver(began, sent, stored = sent) {
+  const at = began.indexOf(sent);
+  return at < 0 ? began : [stored, ...began.slice(at + 1)];
+}
+
+/** A message with something to do about it. It stays until that is done or the
+ * person closes it, or for `durationMs`; an action that did not work gives false
+ * or throws why. */
+function showActionToast(message, label, action, className = "toast-warning", durationMs = 0) {
+  const container = document.getElementById("toastContainer");
+  if (!container) return;
+  const toast = document.createElement("div");
+  toast.className = `toast toast-notice ${className}`;
+  toast.setAttribute("role", "alert");
+  const text = document.createElement("span");
+  text.textContent = message;
+  const button = (name, run) => {
+    const element = document.createElement("button");
+    element.type = "button";
+    element.textContent = name;
+    element.addEventListener("click", async () => {
+      element.disabled = true;
+      try {
+        if (await run?.() !== false) toast.remove();
+      } catch (error) {
+        showToast(error.message, "error");
+      }
+      element.disabled = false;
+    });
+    return element;
+  };
+  toast.append(text, button(label, action), ...(durationMs ? [] : [button("Dismiss")]));
+  container.appendChild(toast);
+  if (durationMs) expireToast(container, toast, durationMs);
+  return toast;
 }
 
 function safeDecodeBase64(value, fallback = "") {
@@ -344,20 +430,24 @@ function decodedBase64Length(value) {
   }
 }
 
-/** A body that is not text, one character per byte, as Burp's Raw view shows it.
- * Null when `base64` is not Base64. */
-function binaryBodyText(base64) {
+/** A body that is not UTF-8: in its `charset` (see `bodyCharset`), or one
+ * character per byte, as Burp's Raw view shows it. Null when `base64` is not
+ * Base64. */
+function binaryBodyText(base64, charset = null) {
   try {
-    return atob(String(base64 ?? "").replace(/\s+/g, ""));
+    const bytes = atob(String(base64 ?? "").replace(/\s+/g, ""));
+    return charset ? charsetText(bytes, charset) : bytes;
   } catch (_error) {
     return null;
   }
 }
 
-/** Text from `binaryBodyText`, edited, back to Base64. A character up to U+00FF
- * is that byte; one above it can only have been typed, and goes as UTF-8. */
-function binaryBodyBase64(text) {
+/** Text from `binaryBodyText`, edited, back to Base64. Without a charset a
+ * character up to U+00FF is that byte; one above it can only have been typed,
+ * and goes as UTF-8. */
+function binaryBodyBase64(text, charset = null) {
   const source = String(text ?? "");
+  if (charset) return btoa(charsetBytes(source, charset));
   if (!/[^\x00-\xff]/.test(source)) return btoa(source);
   const encoder = new TextEncoder();
   let bytes = "";
@@ -368,23 +458,146 @@ function binaryBodyBase64(text) {
   return btoa(bytes);
 }
 
-/** A raw request whose body is Base64, with the body shown as bytes. */
-function rawRequestWithBinaryBody(text) {
+// A browser reads every charset and writes UTF-8 alone. What each sequence of
+// one or two bytes reads as, turned round, is the writer. A body with longer
+// ones (gb18030 has some of four) stays in bytes, as does one with characters
+// of private use: the Fuzzer has its stand-ins there.
+const charsetTables = new Map();
+function charsetTable(label) {
+  let decoder;
+  try {
+    decoder = new TextDecoder(label, { ignoreBOM: true });
+  } catch (_error) {
+    return null;
+  }
+  const name = decoder.encoding.toUpperCase();
+  if (name === "UTF-8") return null;
+  if (!charsetTables.has(name)) {
+    const characters = new Map(), sequences = new Map();
+    const take = (...bytes) => {
+      const character = decoder.decode(Uint8Array.from(bytes)), sequence = String.fromCharCode(...bytes);
+      if ([...character].length !== 1 || /[\ufffd\ue000-\uf8ff]/.test(character)) return false;
+      characters.set(sequence, character);
+      if (!sequences.has(character)) sequences.set(character, sequence);
+      return true;
+    };
+    for (let first = 0; first < 256; first += 1) {
+      if (!take(first)) for (let second = 0; second < 256; second += 1) take(first, second);
+    }
+    charsetTables.set(name, { name, characters, sequences });
+  }
+  return charsetTables.get(name);
+}
+
+// The charset of each body that is open, by what owns the draft.
+const openedCharsets = new WeakMap();
+
+/** The charset that the body of `message` is a text in, or null where it is
+ * none, or would not come back byte for byte. Settled once for `owner`: an edit
+ * is read back as the body was shown, whatever its Content-Type says by then. */
+function bodyCharset(message, owner = message) {
+  if (message?.body_encoding !== "base64") return null;
+  if (!openedCharsets.has(owner)) openedCharsets.set(owner, charsetOfBody(message));
+  return openedCharsets.get(owner);
+}
+
+function charsetOfBody({ headers, body }) {
+  const type = headerValue(headers, "content-type"), bytes = binaryBodyText(body);
+  const packed = !/^(?:identity)?$/i.test(headerValue(headers, "content-encoding") || "");
+  const table = bytes !== null && !packed && isTextType(type) && charsetTable(declaredCharset(type, base64ToBytes(body)));
+  if (!table) return null;
+  // Some characters have two sequences. A body keeps the one it has, and one
+  // that has both stays in bytes.
+  const charset = { ...table, own: new Map(), told: new Set() };
+  for (let at = 0; at < bytes.length;) {
+    const sequence = charsetSequenceAt(bytes, at, charset), character = charset.characters.get(sequence);
+    if (character === undefined || character === "\0" || (charset.own.get(character) ?? sequence) !== sequence) return null;
+    charset.own.set(character, sequence);
+    at += sequence.length;
+  }
+  return charset;
+}
+
+function charsetSequenceAt(bytes, at, { characters }) {
+  return characters.has(bytes[at]) ? bytes[at] : bytes.slice(at, at + 2);
+}
+
+/** Every byte of a draft in its charset. A character that the charset has not is
+ * there in UTF-8 (see `charsetBytes`) and shows as it was typed; a byte that is
+ * neither shows as half a surrogate pair, which no text has. */
+function charsetText(bytes, charset) {
+  const utf8 = /[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}/y;
+  const written = (character) => charset.own.get(character) ?? charset.sequences.get(character);
+  let text = "";
+  for (let at = 0; at < bytes.length;) {
+    let sequence = charsetSequenceAt(bytes, at, charset), character = charset.characters.get(sequence);
+    if (character === undefined || written(character) !== sequence) {
+      utf8.lastIndex = at;
+      sequence = utf8.exec(bytes)?.[0] || bytes[at];
+      character = new TextDecoder().decode(Uint8Array.from(sequence, (byte) => byte.charCodeAt(0)));
+      if (character.includes("\ufffd") || written(character) !== undefined) {
+        sequence = bytes[at];
+        character = String.fromCharCode(0xdc00 + sequence.charCodeAt(0));
+      }
+    }
+    text += character;
+    at += sequence.length;
+  }
+  return text;
+}
+
+/** The inverse of `charsetText`. What the charset has not goes as UTF-8, and is
+ * named once. */
+function charsetBytes(text, charset) {
+  const missing = [];
+  let bytes = "";
+  for (const character of text) {
+    const sequence = charset.own.get(character) ?? charset.sequences.get(character);
+    if (sequence !== undefined) bytes += sequence;
+    else if (character >= "\udc00" && character <= "\udcff") bytes += String.fromCharCode(character.charCodeAt(0) - 0xdc00);
+    else {
+      for (const byte of new TextEncoder().encode(character)) bytes += String.fromCharCode(byte);
+      if (!charset.told.has(character)) missing.push(character);
+      charset.told.add(character);
+    }
+  }
+  if (missing.length) showToast(`${charset.name} has no ${missing.join(" ")}. It goes out as UTF-8.`, "warning", 6000);
+  return bytes;
+}
+
+/** `message` as an edit of it is read. Plain ASCII is kept as text, and a text
+ * goes out as UTF-8: with the first character beyond ASCII in `shown`, where
+ * the body was `before`, it goes into the charset that `shown` declares. */
+function messageForEdit(message, before, shown) {
+  const beyond = /[^\x00-\x7f]/, { head, body } = splitRawHttpMessage(shown);
+  if (!message || message.body_encoding === "base64" || !beyond.test(body) || beyond.test(before || "")) return message;
+  const type = /^content-type:[ \t]*(.*)$/im.exec(head)?.[1], utf8 = new TextEncoder();
+  const table = isTextType(type) && charsetTable(declaredCharset(type, utf8.encode(before || "")));
+  if (!table || table.sequences.get("a") !== "a") return message;
+  let bytes = "";
+  for (const byte of utf8.encode(message.body || "")) bytes += String.fromCharCode(byte);
+  const edited = { ...message, body: btoa(bytes), body_encoding: "base64" };
+  openedCharsets.set(edited, { ...table, own: new Map(), told: new Set() });
+  return edited;
+}
+
+/** A raw request whose body is Base64, with the body as `binaryBodyText` shows it. */
+function rawRequestWithBinaryBody(text, charset = null) {
   const raw = String(text ?? "");
   const boundary = /\r?\n\r?\n/.exec(raw);
   if (!boundary) return raw;
   const start = boundary.index + boundary[0].length;
-  const bytes = binaryBodyText(raw.slice(start));
+  const bytes = binaryBodyText(raw.slice(start), charset);
   return bytes === null ? raw : raw.slice(0, start) + bytes;
 }
 
-/** The inverse of `rawRequestWithBinaryBody`: the shown bytes back to Base64. */
-function rawRequestWithBase64Body(text) {
+/** The inverse of `rawRequestWithBinaryBody`: the shown body back to Base64. */
+function rawRequestWithBase64Body(text, charset = null) {
   const raw = String(text ?? "");
   const boundary = /\r?\n\r?\n/.exec(raw);
   if (!boundary) return raw;
   const start = boundary.index + boundary[0].length;
-  return raw.slice(0, start) + binaryBodyBase64(raw.slice(start));
+  return raw.slice(0, start) + binaryBodyBase64(raw.slice(start), charset);
 }
 
 function editableRequestBodyLength(body, bodyEncoding) {
@@ -399,18 +612,6 @@ function editableResponseBodyLength(bodyText, bodyEncoding) {
     return decodedBase64Length(bodyText || "");
   }
   return new TextEncoder().encode(bodyText || "").length;
-}
-
-function isBase64Text(value) {
-  const normalized = String(value || "").replace(/\s+/g, "");
-  if (!normalized || normalized.length % 4 !== 0) return false;
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) return false;
-  try {
-    atob(normalized);
-    return true;
-  } catch (_error) {
-    return false;
-  }
 }
 
 function wsReplayBodyForSend(body, kind, bodyIsEncoded = false) {
@@ -497,6 +698,7 @@ const state = {
   historyDetailError: "",
   historyPaging: createHistoryPagingState(),
   historyListError: "",
+  historyBodySearch: null,
   historyDirty: false,
   historyResetScrollOnNextLoad: false,
   sessions: [],
@@ -532,7 +734,6 @@ const state = {
   sessionActivity: new Map(),
   // Sessions whose jobs ended while another session was open: id → job kinds.
   sessionsFinished: new Map(),
-  dashboardStorageSessionId: null,
   // The session page's view, and the session its Overview shows.
   sessionPageView: "overview",
   overviewSessionId: null,
@@ -544,10 +745,11 @@ const state = {
   startupTool: null,
   startupProxyTab: null,
   pendingView: null,
-  activeInspectorTab: "inspector",
   inspectorCollapsed: true,
   query: "",
   method: "",
+  // Per session, the moment HTTP history shows rows from: see `historySince`.
+  historySince: new Map(),
   sortKey: "index",
   sortDirection: "desc",
   settings: null,
@@ -574,6 +776,7 @@ const state = {
   displaySettings: createDefaultDisplaySettings(),
   historyColumnWidths: createDefaultHistoryColumnWidths(),
   historyColumnOrder: [...DEFAULT_HISTORY_COLUMN_ORDER],
+  historyHiddenColumns: [],
   wsColumnWidths: createDefaultWsColumnWidths(),
   filterSettings: createDefaultFilterSettings(),
   // Service Map's own display filter, as Burp keeps one for its site map.
@@ -585,6 +788,7 @@ const state = {
   targetScopeDraft: "",
   targetScopeExcludeDraft: "",
   targetScopeDirty: false,
+  targetScopeBegan: null,
   targetScopeDraftVersion: 0,
   targetScopeSaveToken: 0,
   targetScopeEditorSessionId: null,
@@ -600,6 +804,10 @@ const state = {
   interceptDetailGeneration: 0,
   interceptDetailRead: null,
   interceptDraftRecovery: null,
+  // The unsent edits that are not on screen, by queue and item id.
+  interceptDrafts: new Map(),
+  // The ids of the edits that are on their way to the server.
+  interceptEditSending: new Set(),
   responseInterceptLoadGeneration: 0,
   responseInterceptAcceptedLoadGeneration: 0,
   responseInterceptDetailGeneration: 0,
@@ -620,6 +828,8 @@ const state = {
   websocketInScopeOnly: false,
   websocketLiveOnly: false,
   replayTabsWrap: false,
+  replayStacked: false,
+  replayRequestPercent: null,
   websocketStackHeight: null,
   selectedWebsocketId: null,
   selectedWebsocketRecord: null,
@@ -667,6 +877,8 @@ const state = {
   fuzzerNotice: "",
   fuzzerRequestText: "",
   fuzzerPayloadsText: "",
+  // Pitchfork's list on screen, by its position.
+  fuzzerPayloadList: 0,
   fuzzerAttackRecordId: null,
   fuzzerAttackRecord: null,
   fuzzerRunning: false,
@@ -714,6 +926,12 @@ let _websocketDetailGeneration = 0;
 let _eventLogLoadGeneration = 0;
 let _eventLogMutationGeneration = 0;
 let _eventLogClearGeneration = 0;
+let _eventLogIsWhole = false;
+let _eventLogFrame = 0;
+// The time of the newest event each session's log had on screen. What an
+// earlier run of Sniper left there is no news. What this one said is, from its
+// start on: nobody saw a session that could not be read whole.
+const _eventLogSeen = new Map();
 let _websocketDetailPendingId = null;
 let _websocketDetailPendingSessionId = null;
 let _websocketDetailPendingPromise = null;
@@ -748,31 +966,32 @@ const els = {
   replayResponseView: document.getElementById("replayResponseView"), // legacy, may be null
 };
 for (const id of `
-  reconShell templatesShell dashboardShell dashboardCurrentSessionPath
-  dashboardCurrentSessionStorage dashboardTiles dashboardDetail dashboardOpenStorageBtn
+  reconShell templatesShell accessShell dashboardShell
+  dashboardTiles dashboardDetail
   sessionPageButton sessionOverviewPanel sessionAllPanel sessionOverviewName sessionOverviewStorage
   sessionOverviewPath sessionOverviewOpenStorageBtn sessionOverviewMoreButton sessionOverviewTiles
   sessionOverviewDetail dashboardSessionsMore dashboardReloadSessionsButton dashboardSessionsBody
   sessionSidebar sessionSidebarToggle sessionSidebarSearch sessionSidebarList sessionSidebarResizer
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
-  proxyStatusLabel remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr liveStatus
-  historyMeta historyTable historyTableBody searchInput methodFilter proxyShell replayShell
-  toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
-  replayTabSettings replayTabsWrapInput proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton
+  proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
+  historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  toolsShell toolsOutputNote replayTabStrip newReplayTabButton
+  replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
-  findingsDetailPanel findingsDetailContent findingsDetailPlaceholder findingsDetailTitle
-  findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump
+  findingsDetailPanel findingsDetailContent findingsDetailTitle
+  findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
+  findingsDetailHide findingsHiddenButton findingsHiddenPill
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
-  findingsClearButton findingsRescanButton findingsSettingsButton findingsFilterSeverity
+  findingsClearButton findingsRescanButton findingsSettingsButton findingsMoreButton findingsFilterSeverity
   findingsFilterCategory findingsFilterSearch scannerSettingsBackdrop scannerSettingsClose
   scannerSettingsCancel scannerSettingsSave scannerEnabledToggle scannerBuiltinRules
   scannerCustomRules scannerAddCustomRule scannerQuickToggle findingsInScopeOnly oastPanel
-  oastTableBody oastBadge oastGenerateButton oastClearButton oastPayloadDisplay oastPayloadText
-  oastCopyPayloadButton oastDetailTitle oastDetailView proxySettingsPanel upstreamPeerSection
+  oastTableBody oastBadge oastGenerateButton oastClearButton oastMore oastPayloadBox oastPayloadText
+  oastCopyPayloadButton oastDetail oastDetailTitle oastSentIn oastDetailView oastDetailClose proxySettingsPanel upstreamPeerSection
   upstreamPeerEnabled upstreamPeerError upstreamPeerStatus upstreamPeerSave upstreamPeerCancel
   upstreamPeerRefresh historyRetentionSection historyRecoveredNotes historyRecoveredNotesSummary
   historyRecoveredNotesList historyRetentionEnabled historyRetentionPresetField
@@ -781,22 +1000,22 @@ for (const id of `
   historyRetentionRefresh requestView requestLines responseView responseLines requestViewCM
   responseViewCM responseRenderView replayResponseRenderView requestSearchInput responseSearchInput
   requestSearchMeta responseSearchMeta requestMrToggle responseMrToggle requestResponseResizer
-  responseInspectorResizer detailTitle detailTags protocolStrip summaryList attributesCount
+  responseInspectorResizer detailTitle detailTags summaryList inspectorRailButton
   requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
-  notesPanel notesCard openEventLogButton eventLogStatus displaySettingsModal
-  openDisplaySettingsButton closeDisplaySettingsButton applyDisplaySettingsButton
-  resetDisplaySettingsButton displaySettingsLoadStatus retryDisplaySettingsButton
+  notesPanel notesCard loggerTab displaySettingsModal
+  openDisplaySettingsButton closeDisplaySettingsButton
+  resetDisplaySettingsButton displaySizeHint displaySettingsLoadStatus retryDisplaySettingsButton
   displayThemeSelect displaySizeInput displayUiFontSelect displayMonoFontSelect
-  displayRenderResourcesInput displayFindingsColorSelect settingsSpecialHostHttp certificateName
-  certificateExpiry certificatePemPath certificateDerPath specialHostHttps dataDir certificateNote
+  displayRenderResourcesInput displayFindingsColorSelect certificateName
+  certificateExpiry certificatePemPath certificateDerPath certificatePage dataDir
   downloadPemButton downloadDerButton closeInspectorButton interceptStatus openFilterSettingsButton
   filterModal closeFilterModalButton applyFilterSettingsButton resetFilterSettingsButton
-  filterInScopeOnly filterHideWithoutResponses filterOnlyParameterized filterOnlyNotes
+  filterInScopeOnly filterHideWithoutResponses filterOnlyParameterized filterOnlyNotes filterOnlyNew filterOnlyNewLabel
   filterSearchTerm filterRegex filterCaseSensitive filterNegativeSearch filterMimeHtml
   filterMimeScript filterMimeJson filterMimeCss filterMimeImage filterMimeWebsocket filterMimeOther
   filterStatus2xx filterStatus3xx filterStatus4xx filterStatus5xx filterStatusOther
-  filterHiddenExtensions filterPort colorTagFilter interceptQueueShell
-  interceptQueueSelectionStatus interceptTableBody interceptDetailTitle interceptDetailRetryButton
+  filterHiddenExtensions filterHideBrowserRequests filterPort colorTagFilter interceptQueueShell
+  interceptQueueSelectionStatus interceptTableBody interceptDetailPanel interceptDetailTitle interceptDetailRetryButton
   interceptDetailStatus interceptRequestHighlight interceptRequestEditor interceptMeta
   interceptSearchInput interceptSearchMeta forwardInterceptButton dropInterceptButton
   interceptRequestTable responseInterceptTable responseInterceptTableBody
@@ -807,37 +1026,39 @@ for (const id of `
   websocketDetailTitle websocketRequestView websocketResponseView websocketFramesBody
   frameDetailPanel frameDetailResizer frameDetailMeta frameDetailBody frameDetailClose
   refreshWebsocketsButton websocketWorkbench websocketHandshakeColumn websocketFramesColumn
-  websocketSplitResizer websocketStackResizer proxySettingIntercept proxySettingWebsocketCapture
-  proxySettingUpstreamInsecure proxySettingScopePatterns proxySettingPassthroughHosts
+  websocketSplitResizer websocketStackResizer proxySettingWebsocketCapture
+  proxySettingUpstreamInsecure proxySettingPassthroughHosts
   proxyChainBypassHosts proxySettingOastClearToken proxySettingOastTokenHint proxySettingBindHost
   proxySettingPort proxySettingListenerHelp saveProxySettingsButton reloadProxySettingsButton
-  openCertFolderButton proxySettingsProxyAddr proxySettingsNextProxyAddr proxySettingsUiAddr
-  proxySettingsCaptureCap proxySettingsBootstrap proxySettingsDataDir proxySettingsStartupPath
-  proxySettingsCertificateName replaySchemeSelect replayHostInput replayPortInput replayHostError
+  openCertFolderButton proxySettingsNextProxyAddr
+  proxySettingsCaptureCap proxySettingsStartupPath
+  replaySchemeSelect replayHostInput replayPortInput replayHostError
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
-  curlImportModal compareModal replayResponseSearchMeta sendReplayButton cancelReplayButton
-  replayBackButton replayForwardButton replayFollowRedirectButton eventLogTableBody
+  curlImportModal accessModal compareModal replayResponseSearchMeta sendReplayButton replaySendMenuButton
+  replayBackButton replayForwardButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
-  matchReplaceForm matchReplaceEmpty matchReplaceDescription matchReplaceScope matchReplaceTarget
+  matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
   matchReplaceAnnotationColor matchReplaceAnnotation matchReplaceRegex matchReplaceCaseSensitive
+  matchReplaceAddress matchReplaceHost matchReplacePath
   saveMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
   targetScopeEditor targetScopeExcludeEditor targetScopeBlock saveTargetScopeButton targetTree
   fuzzerRequestHighlight fuzzerRequestEditor fuzzerPayloadsEditor fuzzerMeta
   fuzzerRetryWorkspaceButton fuzzerResultStatus fuzzerResultMinBytes fuzzerResultMaxBytes
-  fuzzerResultMinMs fuzzerResultMaxMs fuzzerResultSort fuzzerResultDirection
+  fuzzerResultMinMs fuzzerResultMaxMs
   fuzzerResultFilterCount fuzzerResultFilterBadge fuzzerResultFilterSummary
-  fuzzerClearResultFiltersButton fuzzerResultStatusRow fuzzerCompareBaseButton fuzzerCompareButton
-  fuzzerSavedRunSelect fuzzerRefreshRunsButton fuzzerViewRunButton fuzzerReuseRunButton
+  fuzzerClearResultFiltersButton fuzzerResultStatusRow fuzzerCompareButton
+  fuzzerSavedRuns fuzzerShowRunningButton fuzzerSavedRunSelect fuzzerReuseRunButton fuzzerDetailClose fuzzerNoteHead
+  fuzzerValueHead fuzzerValueName fuzzerValueRemove
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
   contextMenuNotes contextMenuNotesSection contextMenuNotesDivider wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
-  wsPathInput wsConnectButton wsDisconnectButton wsStatusIndicator wsStatusText wsMessageEditor
+  wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
   wsSendButton wsMessageType wsHandshakeHeaders wsFrameList wsFrameCount wsFrameDetailPath
-  wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
+  wsFrameDetail wsFrameDetailClose wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
   wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
   websocketHandshakeCM interceptRequestCM interceptResponseCM replayRequestCM fuzzerRequestCM
 `.trim().split(/\s+/)) {
@@ -847,7 +1068,6 @@ for (const id of `
 const mainTabs = Array.from(document.querySelectorAll(".main-tab"));
 const proxyTabs = Array.from(document.querySelectorAll(".sub-tab[data-proxy-tab]"));
 const viewTabs = Array.from(document.querySelectorAll(".view-tab[data-target][data-view]"));
-const railTabs = Array.from(document.querySelectorAll(".rail-tab"));
 const sectionToggles = Array.from(document.querySelectorAll(".section-toggle"));
 let sortHeaders = Array.from(document.querySelectorAll(".sort-header"));
 let historyColumnHandles = Array.from(document.querySelectorAll(".column-resize-handle"));
@@ -856,6 +1076,7 @@ let tcpCaptureController = null;
 let agentController = null;
 let reconController = null;
 let templatesController = null;
+let accessController = null;
 let targetServiceMapController = null;
 let targetServiceMapEventStreamReady = () => false;
 let refreshTimer = null;
@@ -874,6 +1095,8 @@ let workspaceLoaded = false;
 let workspaceSaveVersion = 0;
 let workspaceSaveLastSnapshot = null;
 let workspaceSaveCommittedSnapshot = null;
+// An answer in Replay never changes once it came, so it is measured once.
+const workspaceAnswerSizes = new WeakMap();
 const workspaceClientId = createWorkspaceClientId();
 let workspaceSaveLoopPromise = null;
 let workspaceSaveConflictPending = false;
@@ -883,6 +1106,9 @@ let renderedHttpReplayDraftOwner = null;
 let historyPacketViewer = null;
 let paneMenuOpen = null;
 const workspacePendingReplayCloses = new Map();
+// What each close of Replay tabs took, the last one at the end.
+const CLOSED_REPLAY_TABS_KEPT = 20;
+const closedReplayTabs = [];
 const workspaceReplayMetadataEdits = new WeakMap();
 let workspaceExternalLoadGeneration = 0;
 let workspaceExternalAppliedGeneration = 0;
@@ -912,14 +1138,14 @@ let uiSettingsInitialPostGeneration = 0;
 let uiSettingsInitialPostRevision = 0;
 let displaySettingsReady = false;
 let pendingDisplaySettingsApply = null;
-const displaySettingsEditedControls = new Set();
+// A size that is being typed is not one yet: "1" on the way to "14".
+let displaySizeTyped = false;
 let lastUiSettingsPayload = null;
 let proxySettingsSaveInFlight = false;
 let proxySettingsSavePromise = null;
 let toolsBootPromise = null;
 // What the decoder input last read as, so a tool opens once per new value.
 let decoderInputKind = null;
-let displaySettingsPreviewActive = false;
 let displaySettingsReturnFocus = null;
 const cliPathState = createCliPathState();
 let filterSettingsReturnFocus = null;
@@ -927,18 +1153,19 @@ let curlImportReturnFocus = null;
 const filterSettingsEditedControls = new Set();
 let activeConfirmDialog = null;
 
-const WORKBENCH_STACK_BREAKPOINT = "(max-width: 1260px)";
+// Widths of the centre, the same as its `@container workspace` rules have.
+const WORKBENCH_STACK_BREAKPOINT = 700;
 // The inspector keeps its handle well past the point where request and response
-// give theirs up: those two hit their minimums at 1260px, but the inspector is
+// give theirs up: those two hit their minimums first, but the inspector is
 // exactly the pane an operator wants to trim on a narrow window. It only stops
-// being resizable at 980px, where the panes stack and the panel is hidden.
-const INSPECTOR_STACK_BREAKPOINT = "(max-width: 980px)";
+// being resizable where the panes stack and the panel is hidden.
+const INSPECTOR_STACK_BREAKPOINT = 560;
 const WORKBENCH_MIN_WIDTHS = {
   request: 320,
   response: 320,
   inspector: 240,
 };
-const WEBSOCKET_WORKBENCH_BREAKPOINT = "(max-width: 980px)";
+const WEBSOCKET_WORKBENCH_BREAKPOINT = 700;
 const WEBSOCKET_WORKBENCH_MIN_WIDTHS = {
   handshake: 360,
   frames: 320,
@@ -959,7 +1186,6 @@ const WEBSOCKET_STACK_MIN_HEIGHTS = {
 
 const LAYOUT_TEXTAREA_IDS = [
   "interceptRequestEditor",
-  "proxySettingScopePatterns",
   "proxySettingPassthroughHosts",
   "proxyChainBypassHosts",
   "fuzzerPayloadsEditor",
@@ -989,6 +1215,8 @@ async function init() {
   }
   await loadSessions();
   await loadSettings();
+  // Traffic goes into another session than the one that was left active.
+  if (state.settings?.start_refusal) showToast(state.settings.start_refusal, "error", 12000);
   const shouldLoadInitialHttpHistory = isHttpHistoryVisible();
   const shouldLoadInitialWebsocketHistory = isWebsocketHistoryVisible();
   if (!shouldLoadInitialHttpHistory) {
@@ -1132,7 +1360,7 @@ function setActiveProxyTab(tab, options = {}) {
 function copyReconEndpointUrl(text, label, isCurrent) {
   return copyTextToClipboard(text, { isCurrent })
     .then(() => { if (isCurrent()) showToast(label); })
-    .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); });
+    .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); });
 }
 
 function bindEvents() {
@@ -1144,15 +1372,12 @@ function bindEvents() {
     readPath: sessionQueryPath,
     writePath: sessionWritePath,
     request: fetch,
-    openSettings() {
-      setActiveProxyTab("proxy-settings");
-      renderProxyPanels();
-      document.getElementById("tcpSettingsSection")?.scrollIntoView({ block: "start" });
-    },
+    openSettings: () => openCaptureSettings("tcpSettingsSection"),
     confirm: showConfirmDialog,
     copy: text => copyTextToClipboard(text),
     arrowStep: tableArrowStep,
     formatTime: formatTimestamp,
+    formatRowTime,
     formatSize,
     receiving: () => sessionFeed(currentSessionId()).kind !== "none",
     // A listener that starts in a session nothing reaches opens that
@@ -1161,6 +1386,7 @@ function bindEvents() {
   });
 
   bindAgentPanel();
+  bindSignIns();
   initializeTargetWorkspace();
   if (window.SniperRecon && els.reconShell) {
     reconController = window.SniperRecon.createController({
@@ -1169,6 +1395,7 @@ function bindEvents() {
       getSessionGeneration: () => workspaceStateGeneration,
       arrowStep: tableArrowStep,
       copyText: copyReconEndpointUrl,
+      formatTime: formatTimestamp,
       openInReplay: openReconEndpointInReplay,
     });
   }
@@ -1180,12 +1407,15 @@ function bindEvents() {
       getSessionId: currentSessionId,
       openRecord: jumpToTransaction,
       arrowStep: tableArrowStep,
+      formatTime: formatTimestamp,
       // A scan's request reads as HTTP history and Fuzzer show one.
       transactionPath: (id) => transactionPath(id),
       rawExchange: (record) => ({ request: buildRawRequest(record), response: buildRawResponse(record) }),
     });
   }
-  document.querySelectorAll(".recon-table, .fuzzer-results-table, .tcp-table, .tcp-listener-table").forEach(bindTableColumnResizers);
+  if (window.SniperAccess && els.accessModal) accessController = window.SniperAccess.createController(accessHost());
+  bindStackListResizer(document.getElementById("accessStackResizer"));
+  document.querySelectorAll(".recon-table, .fuzzer-results-table, .tcp-table, .tcp-listener-table, .oast-table").forEach(bindTableColumnResizers);
   document.querySelectorAll(".list-detail-resizer").forEach(bindListDetailResizer);
   window.addEventListener("resize", resetLayoutTextareas);
   document.addEventListener("visibilitychange", flushWorkspaceStateBeforeHidden);
@@ -1210,7 +1440,7 @@ function bindEvents() {
       if (state.activeTool === "map") targetServiceMapController?.refresh({ force: true });
       if (state.activeTool === "target") loadTargetSiteMap(true).catch((error) => console.error(error));
       if (state.activeTool === "logger") {
-        loadEventLog().catch((error) => console.error(error));
+        loadEventLog().catch((error) => showToast(error?.message || "Could not load the event log.", "error"));
       }
       if (state.activeTool === "proxy" && state.activeProxyTab === "http-history") {
         if (state.historyDirty) loadTransactions(true, consumeHistoryLoadOptions()).catch((error) => console.error(error));
@@ -1269,31 +1499,10 @@ function bindEvents() {
     });
   });
 
-  railTabs.forEach((tab) => {
-    tab.addEventListener("click", () => {
-      state.activeInspectorTab = tab.dataset.inspectorTab;
-      state.inspectorCollapsed = false;
-      inspectorScrollIntent = true;
-      renderInspectorPanels();
-    });
+  els.inspectorRailButton.addEventListener("click", () => {
+    state.inspectorCollapsed = !state.inspectorCollapsed;
+    renderInspectorPanels();
   });
-
-  // Scrolling the panel by hand should move the rail highlight too; without
-  // this the tabs keep pointing at a section that scrolled out of view.
-  if (els.inspectorContent) {
-    let inspectorScrollFrame = 0;
-    els.inspectorContent.addEventListener(
-      "scroll",
-      () => {
-        if (inspectorScrollFrame) return;
-        inspectorScrollFrame = window.requestAnimationFrame(() => {
-          inspectorScrollFrame = 0;
-          syncInspectorTabToScroll();
-        });
-      },
-      { passive: true },
-    );
-  }
 
   sectionToggles.forEach((toggle) => {
     toggle.addEventListener("click", () => {
@@ -1330,6 +1539,13 @@ function bindEvents() {
     event.preventDefault();
     event.stopPropagation();
     beginNoteEdit(cell, row.dataset.id).catch((error) => console.error(error));
+  });
+  els.historyTable.tHead?.addEventListener("contextmenu", (event) => {
+    const header = event.target.closest("th");
+    if (!header) return;
+    event.preventDefault();
+    event.stopPropagation();
+    showHistoryColumnMenu(header);
   });
   els.historyTableBody.addEventListener("contextmenu", (event) => {
     const row = event.target.closest(".history-row");
@@ -1525,8 +1741,7 @@ function bindEvents() {
   });
   document.getElementById("httpFindingsToggle")?.addEventListener("click", toggleHistoryFindings);
   document.getElementById("findingsHistoryToggle")?.addEventListener("click", toggleHistoryFindings);
-  onClickWithProgress(document.getElementById("httpCaptureToggle"), async (e) => {
-    const toggle = e.currentTarget;
+  onClickWithProgress(document.getElementById("httpCaptureToggle"), async () => {
     const sessionId = currentSessionId();
     const next = !state.runtime?.http_capture_enabled;
     let receivedCaptureResponse = false;
@@ -1535,7 +1750,7 @@ function bindEvents() {
     try {
       const response = await postRuntimeSettings(sessionWritePath("/api/runtime", sessionId), { http_capture_enabled: next });
       receivedCaptureResponse = true;
-      await requireOkResponse(response, "Failed to change capture.");
+      await requireOkResponse(response, "Could not change capture.");
       acceptedReadVersion = state._runtimeReadAcceptedVersion || 0;
       readingCaptureResponse = true;
       const runtime = await response.json();
@@ -1561,7 +1776,7 @@ function bindEvents() {
         showToast("Capture may have changed, but its current state could not be confirmed.", "error", 7000);
         return;
       }
-      showToast(error?.message || "Failed to change capture.", "error");
+      showToast(error?.message || "Could not change capture.", "error");
     }
   });
 
@@ -1595,19 +1810,20 @@ function bindEvents() {
             const response = await fetch(sessionWritePath("/api/transactions", sessionId), {
               method: "DELETE",
             });
-            await requireOkResponse(response, "Failed to clear the history.");
+            await requireOkResponse(response, "Could not clear the history.");
             const result = await response.json();
             if (!ownsWorkspace()) return;
             targetServiceMapController?.invalidate();
             clearHttpHistorySelectionPreview();
             state.selectedId = null;
             state.selectedRecord = null;
+            if (selectedFindingId) loadFindingDetail(selectedFindingId);
             scheduleRefresh({ resetScroll: true });
             showToast(`Cleared ${result.removed} captured request${result.removed === 1 ? "" : "s"}.`, "info");
           } catch (error) {
             if (!ownsWorkspace()) return;
             console.error(error);
-            showToast(error?.message || "Failed to clear the history.", "error");
+            showToast(error?.message || "Could not clear the history.", "error");
           }
         });
       },
@@ -1629,7 +1845,7 @@ function bindEvents() {
         expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
         intercept_scope_only: nextScopeOnly,
       });
-      await requireOkResponse(response, "Failed to update intercept scope.");
+      await requireOkResponse(response, "Could not update the intercept scope.");
       const runtime = await response.json();
       if (sessionId !== currentSessionId()) {
         return;
@@ -1645,7 +1861,7 @@ function bindEvents() {
         return;
       }
       console.error("Failed to update intercept scope:", err);
-      showToast(err?.message || "Failed to update intercept scope.", "error");
+      showToast(err?.message || "Could not update the intercept scope.", "error");
       state.interceptInScopeOnly = previousScopeOnly;
       toggle.classList.toggle("active", previousScopeOnly);
       await applyInterceptScopeFilterLocally();
@@ -1663,6 +1879,12 @@ function bindEvents() {
     const btn = event.target.closest(".color-dot-btn");
     if (!btn) return;
     toggleColorTagFilter(btn.dataset.color);
+  });
+
+  els.historyUnread.addEventListener("click", (event) => {
+    // The document closes the list on a click that reaches it.
+    event.stopPropagation();
+    showUnreadHosts(els.historyUnread);
   });
 
   els.openDisplaySettingsButton.addEventListener("click", openDisplaySettingsModal);
@@ -1691,9 +1913,10 @@ function bindEvents() {
   wireReplayHistorySwipe();
   wireTabIndicator(document.querySelector(".main-tabs"));
   wireTopStripFit(document.querySelector(".top-strip"));
+  wireHistoryColumnFit();
+  document.fonts?.addEventListener?.("loadingdone", remeasureEditors);
   document.querySelectorAll(".sub-tabs, .target-tabs, .compare-tabs, .view-tabs").forEach(wireTabIndicator);
   wireTabIndicator(els.displaySettingsModal.querySelector(".settings-tabs"));
-  wireTabIndicator(document.getElementById("tabs"));
   els.displaySettingsModal.addEventListener("click", (event) => {
     if (event.target === els.displaySettingsModal) {
       closeDisplaySettingsModal();
@@ -1701,7 +1924,14 @@ function bindEvents() {
   });
 
   els.openFilterSettingsButton.addEventListener("click", openFilterModal);
-  els.historyMeta.addEventListener("click", openFilterModal);
+  els.historyFirst?.addEventListener("click", () => {
+    const first = historyBodySearch()?.first;
+    if (first) jumpToTransaction(first.id);
+  });
+  els.historySinceClear.addEventListener("click", () => {
+    if (document.activeElement === els.historySinceClear) els.trafficRegion.focus({ preventScroll: true });
+    setHistorySince("");
+  });
   els.closeFilterModalButton.addEventListener("click", closeFilterModal);
   els.filterModal.addEventListener("click", (event) => {
     if (event.target === els.filterModal) {
@@ -1724,6 +1954,7 @@ function bindEvents() {
       return;
     }
     state.filterSettings = createDefaultFilterSettings();
+    setHistorySince("");
     hydrateFilterForm();
     filterSettingsEditedControls.clear();
     els.filterModal.querySelectorAll("input").forEach((control) => filterSettingsEditedControls.add(control));
@@ -1750,38 +1981,19 @@ function bindEvents() {
     if (event.target.id === "curlImportModal") closeCurlImportModal();
   });
 
-  els.applyDisplaySettingsButton.addEventListener("click", saveDisplaySettingsFromForm);
   els.retryDisplaySettingsButton.addEventListener("click", loadUiSettings);
-  displaySettingsFormControls().forEach((control) => {
-    const markEdited = () => displaySettingsEditedControls.add(control);
-    control.addEventListener("input", markEdited);
-    control.addEventListener("change", markEdited);
-  });
+  displaySettingsFormControls().forEach((control) => control.addEventListener("change", saveDisplaySettingsFromForm));
+  els.displaySizeInput.addEventListener("input", () => { displaySizeTyped = true; });
   els.resetDisplaySettingsButton.addEventListener("click", () => {
-    const defaults = createDefaultDisplaySettings();
-    els.displayThemeSelect.value = defaults.theme;
-    els.displaySizeInput.value = String(defaults.sizePx);
-    els.displayUiFontSelect.value = defaults.uiFont;
-    els.displayMonoFontSelect.value = defaults.monoFont;
-    els.displayRenderResourcesInput.checked = defaults.renderResources;
-    els.displayFindingsColorSelect.value = defaults.findingsColor;
-    displaySettingsFormControls().forEach((control) => displaySettingsEditedControls.add(control));
-    previewDisplaySettingsFromForm();
-  });
-  [els.displayThemeSelect, els.displayUiFontSelect, els.displayMonoFontSelect].forEach((element) => {
-    element.addEventListener("change", previewDisplaySettingsFromForm);
+    const before = state.displaySettings;
+    displaySizeTyped = false;
+    saveDisplaySettings(createDefaultDisplaySettings());
+    hydrateDisplaySettingsForm();
+    if (state.displaySettings === before) return;
+    showActionToast("Defaults restored", "Undo", () => saveDisplaySettings(before), "toast-success", 10000);
   });
 
   onClickWithProgress(els.openCertFolderButton, () => openCertificateFolder());
-  onClickWithProgress(els.openEventLogButton, async () => {
-    setActiveTool("logger");
-    renderToolPanels();
-    try {
-      await loadEventLog();
-    } catch (error) {
-      showToast(error?.message || "Failed to load event log.", "error");
-    }
-  });
   onClickWithProgress(els.dashboardReloadSessionsButton, () =>
     loadSessions().catch(handleWorkspaceActionError));
   els.sessionPageButton.addEventListener("click", toggleSessionPage);
@@ -1797,7 +2009,7 @@ function bindEvents() {
     if (!sessionId) return undefined;
     return revealSessionFolder(sessionId).catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to open session folder.", "error");
+      showToast(error?.message || "Could not open the session folder.", "error");
     });
   });
   els.sessionSidebarToggle.addEventListener("click", toggleSessionSidebar);
@@ -1825,7 +2037,6 @@ function bindEvents() {
   els.sessionSidebarGroupName.addEventListener("blur", () => {
     if (!els.sessionSidebarGroupName.value.trim()) closeSidebarGroupName();
   });
-  els.sessionSidebarSearch.title = `Find session or group (${formatShortcut("mod+k")})`;
   els.sessionSidebarSearch.addEventListener("input", () => {
     renderSessionSidebar();
     if (els.sessionSidebarSearch.value.trim()) els.sessionSidebarList.scrollTop = 0;
@@ -1865,6 +2076,12 @@ function bindEvents() {
   });
   // The same two, beside the browser button of an empty history.
   els.historyTableBody.addEventListener("click", (event) => {
+    const bodies = event.target.closest?.("[data-search-bodies]");
+    if (bodies) withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
+    if (event.target.closest?.("[data-show-extension]")) showHiddenExtension();
+    if (event.target.closest?.("[data-resume-capture]")) document.getElementById("httpCaptureToggle").click();
+    const proxy = event.target.closest?.("[data-copy-proxy]");
+    if (proxy) copyTextToClipboard(proxy.dataset.copyProxy).then(() => showToast("Proxy address copied"), () => showToast("Could not copy.", "error"));
     const button = event.target.closest?.("[data-feed-action]");
     if (!button) return;
     withButtonProgress(button, () => runSessionFeedAction(button.dataset.feedAction, currentSessionId()))
@@ -1927,23 +2144,6 @@ function bindEvents() {
       : clamp(index + (event.key === "ArrowDown" ? 1 : -1), 0, rows.length - 1);
     rows[next].focus();
   });
-  // The ⋯ menu closes once an item is chosen or the click lands elsewhere.
-  els.dashboardSessionsMore.addEventListener("click", (event) => {
-    if (event.target.closest(".context-menu-item")) els.dashboardSessionsMore.open = false;
-  });
-  document.addEventListener("click", (event) => {
-    if (els.dashboardSessionsMore.open && !els.dashboardSessionsMore.contains(event.target)) {
-      els.dashboardSessionsMore.open = false;
-    }
-  });
-  onClickWithProgress(els.dashboardOpenStorageBtn, () => {
-    const sessionId = state.dashboardStorageSessionId;
-    if (!sessionId) return undefined;
-    return revealSessionFolder(sessionId).catch((error) => {
-      console.error(error);
-      showToast(error?.message || "Failed to open session folder.", "error");
-    });
-  });
   // On the table body, which outlives the rows each render replaces.
   els.dashboardSessionsBody.addEventListener("dblclick", (event) => {
     const id = event.target.closest?.(".session-select-button")?.closest("tr[data-id]")?.dataset.id;
@@ -1965,19 +2165,29 @@ function bindEvents() {
     });
   });
 
-  onClickWithProgress(els.clearEventLogButton, () => {
-    return clearEventLog().catch((error) => {
-      console.error(error);
-      showToast(error?.message || "Failed to clear event log.", "error");
-    });
+  els.clearEventLogButton.addEventListener("click", () => {
+    const sessionId = currentSessionId();
+    showConfirmDialog(
+      "Remove every entry of the event log in this session?\nThis cannot be undone.",
+      () => {
+        if (sessionId !== currentSessionId()) {
+          showToast("The event log was not cleared because the session changed.", "error");
+          return;
+        }
+        return withButtonProgress(els.clearEventLogButton, () => clearEventLog().catch((error) => {
+          console.error(error);
+          showToast(error?.message || "Could not clear the event log.", "error");
+        }));
+      },
+      { title: "Clear event log", confirmLabel: "Clear" },
+    );
   });
 
   els.closeInspectorButton?.addEventListener("click", () => {
     const ownsFocus = els.closeInspectorButton.closest(".inspector-main")?.contains(document.activeElement);
-    const returnFocus = railTabs.find((tab) => tab.dataset.inspectorTab === state.activeInspectorTab);
     state.inspectorCollapsed = true;
     renderInspectorPanels();
-    if (ownsFocus) focusPaneCloseTarget(returnFocus);
+    if (ownsFocus) focusPaneCloseTarget(els.inspectorRailButton);
   });
 
   document.getElementById("addInterceptRuleButton").addEventListener("click", addInterceptRule);
@@ -1992,11 +2202,12 @@ function bindEvents() {
     const saveBtn = event.target.closest("[data-rule-save]");
     if (saveBtn) { saveInterceptRuleFromRow(saveBtn.dataset.ruleSave).catch(handleInterceptRuleError); return; }
     const editBtn = event.target.closest("[data-rule-edit]");
-    if (editBtn) { editInterceptRule(editBtn.dataset.ruleEdit, { focusScope: true }); return; }
+    if (editBtn) editInterceptRule(editBtn.dataset.ruleEdit, { focusScope: true });
+  });
+  document.getElementById("interceptRulesList").addEventListener("dblclick", (event) => {
     const row = event.target.closest("[data-rule-id]");
-    if (!row || row.querySelector('[data-field="scope"]')) return;
-    if (event.target.closest("input, button, select, textarea, label, a")) return;
-    editInterceptRule(row.dataset.ruleId);
+    if (!row || row.querySelector('[data-field="scope"]') || event.target.closest("input, button, label")) return;
+    editInterceptRule(row.dataset.ruleId, { focusScope: true });
   });
   document.getElementById("interceptRulesList").addEventListener("change", (event) => {
     const toggle = event.target.closest("[data-rule-toggle]");
@@ -2039,25 +2250,25 @@ function bindEvents() {
   els.forwardInterceptButton.addEventListener("click", () => {
     forwardSelectedIntercept().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to forward request.", "error");
+      showToast(error?.message || "Could not forward the request.", "error");
     });
   });
   els.dropInterceptButton.addEventListener("click", () => {
     dropSelectedIntercept().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to drop request.", "error");
+      showToast(error?.message || "Could not drop the request.", "error");
     });
   });
   els.forwardResponseInterceptButton.addEventListener("click", () => {
     forwardSelectedResponseIntercept().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to forward response.", "error");
+      showToast(error?.message || "Could not forward the response.", "error");
     });
   });
   els.dropResponseInterceptButton.addEventListener("click", () => {
     dropSelectedResponseIntercept().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to drop response.", "error");
+      showToast(error?.message || "Could not drop the response.", "error");
     });
   });
   els.interceptDetailRetryButton?.addEventListener("click", () => {
@@ -2102,7 +2313,7 @@ function bindEvents() {
       })
       .catch((error) => {
         console.error(error);
-        showToast(error?.message || "Failed to save proxy settings", "error");
+        showToast(error?.message || "Could not save the proxy settings.", "error");
       })
       .finally(() => {
         proxySettingsSaveInFlight = false;
@@ -2143,9 +2354,33 @@ function bindEvents() {
   const paneCtx = document.getElementById("paneContextMenu");
   if (paneCtx) {
     let paneContextMenuTarget = null;
-    paneMenuOpen = (event, target) => {
+    paneMenuOpen = (event, target, side = "response") => {
       paneContextMenuTarget = target;
+      offerMenuEdits(paneCtx, event.target);
+      paneCtx.querySelector?.("#paneCompareItems")?.classList.toggle("hidden", !target.compares);
+      paneCtx.querySelector?.("#paneFindingItems")?.classList.toggle("hidden", !target.findings);
+      target.place = side === "response" && target.kind !== "retained-packet" ? paneMenuPlace(event) : null;
+      paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
+      // A value of one result, for a column of all of them.
+      paneCtx.querySelector?.("#paneShowValue")?.classList.toggle("hidden", !(target.place?.selected.trim()
+        && menuEdit.key === "fuzzerDetailRes" && _fuzzerDetailViewModes.response !== "hex"));
+      const hideFinding = paneCtx.querySelector?.('[data-pane-action="hide-finding"]');
+      // The list can change while the menu is open.
+      target.hides = !state._hiddenFindings;
+      if (hideFinding) hideFinding.textContent = target.hides ? "Hide" : "Show again";
+      const compareWithBase = paneCtx.querySelector?.('[data-pane-action="compare-with-base"]');
+      if (compareWithBase) {
+        const label = target.compares ? fuzzerCompareLabel(target.id) : "";
+        compareWithBase.classList.toggle("hidden", !label);
+        compareWithBase.textContent = label;
+      }
       for (const button of paneCtx.querySelectorAll?.("[data-pane-action]") || []) {
+        // The three copies are of the message whose pane was clicked.
+        const part = /^copy-(?:request|response)-(\w+)$/.exec(button.dataset.paneAction)?.[1];
+        if (part) {
+          button.dataset.paneAction = `copy-${side}-${part}`;
+          button.textContent = `Copy ${side} ${part}`;
+        }
         const reason = target.kind === "retained-packet" ? packetActionReason(target, button.dataset.paneAction)
           : button.dataset.paneAction === "send-to-fuzzer" && isWebSocketUpgradeRecord(target.record)
             ? "The Fuzzer cannot send a WebSocket upgrade" : "";
@@ -2161,11 +2396,8 @@ function bindEvents() {
       view.addEventListener("contextmenu", (e) => {
         if (!state.selectedId) return;
         e.preventDefault();
-        paneMenuOpen(e, createTransactionRecordMenuTarget(state.selectedId, currentSessionId()));
-        paneCtx.classList.remove("hidden");
-        const mw = paneCtx.offsetWidth, mh = paneCtx.offsetHeight;
-        paneCtx.style.left = `${Math.max(8, Math.min(e.clientX, window.innerWidth - mw - 8))}px`;
-        paneCtx.style.top = `${Math.max(8, Math.min(e.clientY, window.innerHeight - mh - 8))}px`;
+        paneMenuOpen(e, createTransactionRecordMenuTarget(state.selectedId, currentSessionId()),
+          view === els.requestView || view === els.requestViewCM ? "request" : "response");
       });
     });
     // The Findings detail shows a record's request and response too, and had
@@ -2173,10 +2405,13 @@ function bindEvents() {
     // about: the Jump button holds its id once the detail has loaded.
     [els.findingsReqCM, els.findingsResCM].forEach((view) => {
       view?.addEventListener("contextmenu", (e) => {
-        const recordId = els.findingsDetailJump?.dataset.recordId;
+        const left = view === els.findingsReqCM;
+        // A comparison has the control's response here and the attack's there.
+        const compared = state._findingCheck?.compared?.records[left ? 0 : 1];
+        const recordId = compared?.id || els.findingsDetailJump?.dataset.recordId;
         if (!recordId) return;
         e.preventDefault();
-        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
+        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId(), compared), left && !compared ? "request" : "response");
       });
     });
     // These panes hold the record they show, and the menu acts on that one: a
@@ -2191,7 +2426,8 @@ function bindEvents() {
           const record = shownRecord();
           if (!record) return;
           e.preventDefault();
-          paneMenuOpen(e, createTransactionRecordMenuTarget(record.id, currentSessionId(), record));
+          paneMenuOpen(e, createTransactionRecordMenuTarget(record.id, currentSessionId(), record), view === els.fuzzerDetailReqCM
+            || (view === els.websocketHandshakeCM && document.getElementById("wsHandshakeReqBtn")?.classList.contains("active")) ? "request" : "response");
         });
       }
     }
@@ -2206,7 +2442,10 @@ function bindEvents() {
         if (!recordId) return;
         e.preventDefault();
         if (rows !== sequenceSteps) row.click();
-        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()));
+        paneMenuOpen(e, {
+          ...createTransactionRecordMenuTarget(recordId, currentSessionId()), compares: rows === els.fuzzerResultsBody,
+          findings: rows === els.findingsBody && findingsOfRow(row.dataset.findingId),
+        });
       });
     }
     document.addEventListener("click", () => {
@@ -2229,13 +2468,17 @@ function bindEvents() {
         return;
       }
       if (action === "copy-url") copyMenuTargetUrl(target);
+      else if (action === "compare-set-base") useFuzzerComparisonBase(target.id);
+      else if (action === "compare-with-base") compareSelectedFuzzerResult();
+      else if (action === "show-in-results") showFuzzerSelection(target.record, target.place);
+      else if (action === "hide-finding") hideFindings(target.findings, target.hides);
       else if (action === "send-to-replay") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;
         loadMenuTargetRecord(target)
           .then((record) => {
             if (!isCurrent()) return;
-            if (!record) throw new Error("Selected transaction could not be loaded.");
+            if (!record) throw new Error("The request could not be loaded.");
             if (record.kind === "tunnel") throw new Error("Tunnel records cannot be sent to Replay.");
             openTransactionRecordInReplay(record);
           })
@@ -2245,27 +2488,27 @@ function bindEvents() {
       } else if (action === "send-to-fuzzer") {
         openFuzzerFromRecordLoader(() => loadMenuTargetRecord(target))
           .catch(handleSendActionError);
-      } else if (action === "send-to-sequence") {
+      } else if (action === "send-to-sequence" || action === "replace-in-response") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;
         loadMenuTargetRecord(target)
           .then((record) => {
             if (!isCurrent()) return;
-            if (!record) throw new Error("Selected transaction could not be loaded.");
+            if (!record) throw new Error("The request could not be loaded.");
+            if (action === "replace-in-response") return openReplaceForResponse(record, target.place);
             return sendRecordToSequence(record, isCurrent);
           })
           .catch((error) => {
             if (isCurrent()) handleSendActionError(error);
           });
-      } else if (action.startsWith("copy-response-") || action.startsWith("copy-as-")) {
+      } else if (action.startsWith("copy-")) {
         copyMenuTargetRecord(target, action);
       }
     });
   }
 
-  els.sendReplayButton.addEventListener("click", () => {
-    sendReplay().catch(handleReplayActionError);
-  });
+  els.sendReplayButton.addEventListener("click", replaySendClicked);
+  els.replaySendMenuButton.addEventListener("click", showReplaySendMenu);
   els.newReplayTabButton.addEventListener("click", () => {
     openBlankReplayTab();
   });
@@ -2278,11 +2521,12 @@ function bindEvents() {
     const id = event.target.closest(".replay-tab")?.dataset.replayTabId;
     const group = event.target.closest(".replay-tab-group")?.dataset.replayTabGroup;
     // A name being typed keeps the browser's own menu.
-    if ((!id && !group) || event.target.closest("input")) return;
+    if ((!id && !group && !lastClosedReplayTabs()) || event.target.closest("input")) return;
     event.preventDefault();
     event.stopPropagation();
     if (id) showReplayTabMenu(event, id);
-    else showReplayTabGroupMenu(event, group);
+    else if (group) showReplayTabGroupMenu(event, group);
+    else openReplayStripMenu(event, reopenReplayTabItem());
   });
   els.replayTabsWrapInput.addEventListener("change", () => {
     state.replayTabsWrap = els.replayTabsWrapInput.checked;
@@ -2291,14 +2535,15 @@ function bindEvents() {
     scheduleUiSettingsSave();
     scrollActiveReplayTabIntoView();
   });
-  document.addEventListener("click", (event) => {
-    if (els.replayTabSettings.open && !els.replayTabSettings.contains(event.target)) {
-      els.replayTabSettings.open = false;
-    }
+  els.replayStackedInput.addEventListener("change", () => {
+    state.replayStacked = els.replayStackedInput.checked;
+    els.replayTabSettings.open = false;
+    applyReplayArrangement();
+    scheduleUiSettingsSave();
   });
   els.replayEmptyNewTabButton.addEventListener("click", () => openBlankReplayTab());
   els.replayEmptyImportCurlButton.addEventListener("click", () => openCurlImportModal());
-  els.cancelReplayButton.addEventListener("click", cancelReplaySend);
+  els.replayEmptyReopenButton.addEventListener("click", reopenClosedReplayTabs);
   els.replayBackButton.addEventListener("click", () => {
     navigateReplayHistory(-1);
   });
@@ -2312,7 +2557,7 @@ function bindEvents() {
     syncMatchReplaceEditor();
     return saveMatchReplaceRules()
       .then((saved) => { if (saved !== false) showToast("Rule saved"); })
-      .catch((error) => { console.error(error); showToast(error?.message || "Failed to save rule", "error"); });
+      .catch((error) => { console.error(error); showToast(error?.message || "Could not save the rule.", "error"); });
   }, updateMatchReplaceSaveState);
   els.addMatchReplaceRuleButton.addEventListener("click", () => {
     syncMatchReplaceEditor();
@@ -2324,7 +2569,7 @@ function bindEvents() {
   els.deleteMatchReplaceRuleButton.addEventListener("click", () => {
     deleteSelectedMatchReplaceRule().catch((error) => {
       console.error(error);
-      showToast(error?.message || "Failed to delete rule", "error");
+      showToast(error?.message || "Could not delete the rule.", "error");
       loadMatchReplaceRules().catch(console.error);
     });
   });
@@ -2338,6 +2583,8 @@ function bindEvents() {
     els.matchReplaceAnnotationColor,
     els.matchReplaceRegex,
     els.matchReplaceCaseSensitive,
+    els.matchReplaceHost,
+    els.matchReplacePath,
   ].forEach((element) => {
     const edit = () => {
       syncMatchReplaceEditor();
@@ -2349,7 +2596,7 @@ function bindEvents() {
   onClickWithProgress(els.saveTargetScopeButton, () =>
     saveTargetScope()
       .then((saved) => { if (saved !== false) showToast("Scope saved"); })
-      .catch((error) => { console.error(error); showToast(error?.message || "Failed to save scope", "error"); }));
+      .catch((error) => { console.error(error); showToast(error?.message || "Could not save the scope.", "error"); }));
   els.targetScopeEditor.addEventListener("input", () => {
     if (state.targetScopeDraft !== els.targetScopeEditor.value) {
       state.targetScopeDraftVersion = (state.targetScopeDraftVersion || 0) + 1;
@@ -2382,6 +2629,7 @@ function bindEvents() {
 
   // Fuzzer layout resizers
   initFuzzerResizers();
+  bindReplayResizer(els.replayPaneResizer);
   initFuzzerSetupControls();
   initFuzzerResultsWorkflow();
 
@@ -2420,6 +2668,14 @@ function bindEvents() {
         e.preventDefault();
         // Pointer reactivation already retries a selected row's failed detail.
         selectFuzzerResultIndex(selectedIndex, { scroll: true });
+        return;
+      }
+      if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
+        const row = els.fuzzerResultsBody.querySelector(".fuzzer-result-selected");
+        if (!row) return;
+        e.preventDefault();
+        const { left, bottom } = row.getBoundingClientRect();
+        row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: left + 16, clientY: bottom }));
         return;
       }
       const step = e.isComposing ? 0 : tableArrowStep(e);
@@ -2566,6 +2822,7 @@ function bindEvents() {
     });
   });
 
+  globalThis.SniperReplayChanges?.init(replayChangesHost());
   globalThis.SniperProtobufFields?.init(() => {
     const tab = getActiveReplayTab();
     return {
@@ -2593,6 +2850,17 @@ function bindEvents() {
         const shown = replayDraftShown(next, current);
         setReplayRequestEditorText(shown, { preserveSelection: false });
         syncReplayRequestTextFromEditor(shown);
+      },
+      // GraphQL: the rest of the request stays as it is written.
+      writeText: state.replayMessageViews.request === "hex" ? null : ({ path, body }) => {
+        const text = tab.requestText, end = /\r?\n\r?\n/.exec(text);
+        const next = body === undefined
+          ? text.replace(/^((?:\r?\n)*\S+ ).*?(?=(?: HTTP\/[\d.]+)?(?:\r?\n|$))/, (_line, method) => method + path)
+          : text.slice(0, end.index + end[0].length) + body;
+        let candidate = null;
+        if (!acceptReplayRequestEdit(next, tab, value => { candidate = value; })) return;
+        setReplayRequestEditorText(next, { preserveSelection: false });
+        syncReplayRequestTextFromEditor(next, candidate);
       },
       request: () => {
         if (!tab || tab.type === "websocket") return null;
@@ -2636,24 +2904,28 @@ function bindEvents() {
     });
   }
   if (els.oastClearButton) {
-    onClickWithProgress(els.oastClearButton, () => {
-      return clearOastCallbacks().catch((error) => {
-        console.error(error);
-        showToast(error?.message || "Failed to clear OAST callbacks.", "error");
-      });
+    els.oastClearButton.addEventListener("click", () => {
+      const sessionId = currentSessionId();
+      const count = state.oastCallbacks.length;
+      // One can be the only proof of a blind finding, and there is no undo.
+      showConfirmDialog(`Clear ${count} callback${count === 1 ? "" : "s"}? This cannot be undone.`, () => {
+        if (sessionId === currentSessionId()) clearOastCallbacks().catch(handleOastActionError);
+      }, { title: "Clear callbacks", confirmLabel: "Clear" });
     });
   }
+  els.oastPayloadText?.addEventListener("input", renderOastBar);
   if (els.oastCopyPayloadButton) {
     els.oastCopyPayloadButton.addEventListener("click", () => {
       const text = els.oastPayloadText?.value;
       if (text) {
         copyTextToClipboard(text)
           .then(() => showToast("Copied OAST payload"))
-          .catch(() => showToast("Failed to copy OAST payload", "error"));
+          .catch(() => showToast("Could not copy the OAST payload.", "error"));
       }
     });
   }
   bindOastTable();
+  bindEventLog();
   els.replaySchemeSelect.addEventListener("change", () => {
     applyReplayTargetFields().catch((error) => console.error(error));
   });
@@ -2817,15 +3089,13 @@ function bindEvents() {
       closeFilterModal();
     }
 
-    // Ctrl+K belongs to the text editor while typing.
+    // Ctrl+K belongs to the text editor while typing on a Mac.
     if (!event.defaultPrevented && !event.isComposing && event.keyCode !== 229
       && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey
       && (event.code === "KeyK" || event.key?.toLowerCase() === "k")
-      && (event.target === els.sessionSidebarSearch || event.target?.tagName === "BUTTON" || !isEditableTarget(event.target))) {
+      && (event.metaKey || !IS_APPLE_PLATFORM || event.target?.tagName === "BUTTON" || !isEditableTarget(event.target))) {
       event.preventDefault();
-      if (state.sessionSidebarHidden) toggleSessionSidebar();
-      els.sessionSidebarSearch.focus();
-      els.sessionSidebarSearch.select();
+      openGoTo();
       return;
     }
 
@@ -2906,12 +3176,12 @@ function bindEvents() {
         if (event.shiftKey) {
           dropSelectedResponseIntercept().catch((error) => {
             console.error(error);
-            showToast(error?.message || "Failed to drop intercepted response.", "error");
+            showToast(error?.message || "Could not drop the intercepted response.", "error");
           });
         } else {
           forwardSelectedResponseIntercept().catch((error) => {
             console.error(error);
-            showToast(error?.message || "Failed to forward intercepted response.", "error");
+            showToast(error?.message || "Could not forward the intercepted response.", "error");
           });
         }
         return;
@@ -2921,12 +3191,12 @@ function bindEvents() {
         if (event.shiftKey) {
           dropSelectedIntercept().catch((error) => {
             console.error(error);
-            showToast(error?.message || "Failed to drop intercepted request.", "error");
+            showToast(error?.message || "Could not drop the intercepted request.", "error");
           });
         } else {
           forwardSelectedIntercept().catch((error) => {
             console.error(error);
-            showToast(error?.message || "Failed to forward intercepted request.", "error");
+            showToast(error?.message || "Could not forward the intercepted request.", "error");
           });
         }
         return;
@@ -2964,6 +3234,25 @@ function bindEvents() {
     ) {
       event.preventDefault();
       toggleColorTagFilter(HTTP_COLOR_TAG_ORDER[parseInt(event.code.slice(-1), 10) - 1]);
+      return;
+    }
+
+    // Cmd+E: only what comes from now on. Ctrl+E in a field on a Mac goes to the
+    // end of its line.
+    if (
+      !event.defaultPrevented &&
+      !event.repeat &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.shiftKey &&
+      !event.altKey &&
+      event.key.toLowerCase() === "e" &&
+      (event.metaKey || !IS_APPLE_PLATFORM || !isEditableTarget(event.target)) &&
+      !event.target?.closest?.("#agentPanel, #sessionSidebar") &&
+      state.activeTool === "proxy" &&
+      state.activeProxyTab === "http-history"
+    ) {
+      event.preventDefault();
+      setHistorySince(new Date().toISOString());
       return;
     }
 
@@ -3107,6 +3396,13 @@ function bindEvents() {
       }
     }
 
+    if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey
+      && event.key.toLowerCase() === "t" && state.activeTool === "replay" && !event.defaultPrevented) {
+      event.preventDefault();
+      if (!event.repeat) reopenClosedReplayTabs();
+      return;
+    }
+
     // Ctrl+Tab / Ctrl+Shift+Tab: cycle through Replay tabs
     if (
       event.ctrlKey &&
@@ -3195,7 +3491,7 @@ function bindEvents() {
       !event.altKey &&
       event.key.toLowerCase() === "r" &&
       state.activeTool === "fuzzer" &&
-      fuzzerSelectedTransactionId() &&
+      fuzzerSelectedRecord() &&
       !event.target?.closest?.("input, textarea, select, #fuzzerRequestCM")
     ) {
       event.preventDefault();
@@ -3260,7 +3556,7 @@ function bindEvents() {
         runPacketMenuAction(serviceMapPacketMenuTarget, "send-to-fuzzer").catch(handleSendActionError);
       } else if (
         state.activeTool === "fuzzer" &&
-        fuzzerSelectedTransactionId() &&
+        fuzzerSelectedRecord() &&
         !event.target?.closest?.("input, textarea, select, #fuzzerRequestCM")
       ) {
         event.preventDefault();
@@ -3379,11 +3675,13 @@ function bindEvents() {
     });
   }
 
-  window.addEventListener("resize", () => {
+  // The centre changes with the window and with each panel beside it.
+  new ResizeObserver(() => {
     normalizeWorkbenchPaneWidths();
     normalizeWebsocketPaneWidth();
     normalizeWorkbenchStackHeight();
-  });
+    applyReplayArrangement();
+  }).observe(document.querySelector(".workspace"));
 
 }
 
@@ -3426,6 +3724,7 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
   if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
+  if (typeof accessController !== "undefined") accessController?.syncSession();
   // Sync intercept scope pill with server state
   const interceptScopePill = document.getElementById("interceptInScopeToggle");
   if (interceptScopePill) {
@@ -3436,22 +3735,17 @@ async function _applySettings(response, { isCurrent = () => true, sessionId = nu
 
   els.proxyAddr.textContent = state.settings.proxy_addr;
   els.uiAddr.textContent = state.settings.ui_addr;
-  els.settingsSpecialHostHttp.textContent = state.settings.certificate.special_host_http;
 
   updateProxyStatusIndicator(state.settings.proxy_online);
   updateRemoteUiIndicator(state.settings.remote_ui_exposed);
 
   const certificate = state.settings.certificate;
   els.certificateName.textContent = certificate.common_name;
-  els.certificateExpiry.textContent = formatTimestamp(certificate.expires_at);
+  els.certificateExpiry.textContent = certificateDay(certificate.expires_at);
   els.certificatePemPath.textContent = certificate.pem_path;
   els.certificateDerPath.textContent = certificate.der_path;
-  els.specialHostHttps.textContent = certificate.special_host_https;
+  els.certificatePage.textContent = `${certificate.special_host_http}, ${certificate.special_host_https}`;
   els.dataDir.textContent = state.settings.data_dir;
-  els.certificateNote.innerHTML = `
-    Trust this CA to read HTTPS traffic. A proxied client can download it from
-    <code>${escapeHtml(certificate.special_host_https)}</code>.
-  `;
 
   renderInterceptStatus();
   renderProxySettings();
@@ -3473,8 +3767,7 @@ async function loadAppVersionInfo({ refresh = false } = {}) {
   const info = await response.json();
   if (generation !== appVersionReadGeneration) return info;
   state.appVersion = info;
-  els.appVersionLabel.textContent = `v${state.appVersion.current_version}`;
-  els.appVersionLabel.title = `Current version ${state.appVersion.current_version}`;
+  els.appVersionLabel.textContent = state.appVersion.current_version;
   // The installer works after Sniper has closed, so it is this start that can say it.
   if (info.update_failure && !updateFailureTold) {
     updateFailureTold = true;
@@ -3669,7 +3962,7 @@ async function performSelfUpdate() {
       throw error;
     });
     const response = await fetch("/api/self-update", { method: "POST" });
-    await requireOkResponse(response, "Failed to start update.");
+    await requireOkResponse(response, "Could not start the update.");
     if (!response.body) {
       markRestarting();
       return;
@@ -3722,7 +4015,7 @@ async function loadSessions({ preserveWorkspaceOwner = false, isCurrent = () => 
   let sessions;
   try {
     const response = await fetch("/api/sessions");
-    await requireOkResponse(response, "Failed to load sessions.");
+    await requireOkResponse(response, "Could not load the sessions.");
     sessions = await response.json();
     if (!Array.isArray(sessions) || sessions.some((session) =>
       !session || typeof session.id !== "string" || !session.id
@@ -3770,6 +4063,7 @@ async function loadSessions({ preserveWorkspaceOwner = false, isCurrent = () => 
   if (previousActiveSessionId !== currentSessionId()) resetFindingsUiState();
   if (typeof reconController !== "undefined") reconController?.syncSession();
   if (typeof templatesController !== "undefined") templatesController?.syncSession();
+  if (typeof accessController !== "undefined") accessController?.syncSession();
   renderDashboard();
 }
 
@@ -3787,8 +4081,8 @@ async function reconcileSessionsAfterActionError(sessionId, workspaceGeneration)
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration) return;
   showToast(
     readFailed
-      ? "The session action may have completed, but the session list could not be refreshed. Keep a copy of unsaved edits, then use Reload sessions before trying again."
-      : "The session action may have completed. Check the session list before trying again.",
+      ? "Could not tell whether that worked. Reload sessions before you try again."
+      : "Could not tell whether that worked. Check the list before you try again.",
     "error",
     7000,
   );
@@ -3807,9 +4101,9 @@ async function reconcileSessionsAfterCompletedAction() {
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration) return;
   showToast(
     readFailed
-      ? "The session action completed, but the session list could not be refreshed. Your current workspace is still open. Keep a copy of unsaved edits, then use Reload sessions to reconcile."
-      : "The session action completed. Your current workspace is still open. Check the session list before continuing.",
-    "error",
+      ? "Done, but the list is old. Reload sessions."
+      : "Done. This session is still open.",
+    readFailed ? "error" : "info",
     7000,
   );
 }
@@ -3906,6 +4200,7 @@ function applyWorkspaceState(snapshot) {
     : [];
 
   state.replayTabs = tabs;
+  takeBackReplaySends();
   state.replayFoldedGroups = Array.isArray(replayWS.folded_groups) ? [...replayWS.folded_groups] : [];
   state.replaySelectedTabIds = [];
   state.replayTabSequence = Math.max(
@@ -3926,7 +4221,7 @@ function applyWorkspaceState(snapshot) {
 // starts with, not what the session shown before it had.
 function fuzzerDraftOptions(saved) {
   return {
-    fuzzerAttackType: saved?.attack_type || "sniper",
+    fuzzerAttackType: saved?.pitchfork ? "pitchfork" : saved?.attack_type || "sniper",
     fuzzerUrlEncode: saved?.url_encode !== false,
     fuzzerConcurrency: saved?.concurrency || 4,
     fuzzerDelayText: saved?.delay || "",
@@ -3940,12 +4235,25 @@ function readFuzzerWorkspace(fuzzerWS) {
   const baseRequest = fuzzerWS.base_request ? cloneEditableRequest(fuzzerWS.base_request) : null;
   let target = normalizeFuzzerTargetOverride(fuzzerWS.target);
   const savedTargetAuthority = fuzzerWS.target_request_authority;
-  let targetRequestText = target ? normalizeFuzzerTargetAuthority(savedTargetAuthority) : null;
+  // Without a target, it says that the target was let go.
+  let targetRequestText = normalizeFuzzerTargetAuthority(savedTargetAuthority);
   if (target && !targetRequestText && !String(savedTargetAuthority || "").trim()) {
     targetRequestText = fuzzerTargetAuthorityFromRequestText(fuzzerWS.request_text || "", baseRequest)
       || fuzzerTargetAuthorityFromEditableRequest(baseRequest);
   }
   if (target && !targetRequestText) target = null;
+  const named = (target || fuzzerWS.source_transaction_id)
+    && fuzzerRequestAuthorityFromText(fuzzerWS.request_text || "", baseRequest);
+  if (target && named?.host && !fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(targetRequestText), named)) {
+    // Saved beside another Host: an edit must not bring it back.
+    target = null;
+    targetRequestText = null;
+  } else if (!target && !targetRequestText && fuzzerWS.source_transaction_id && !named?.marked && fuzzerAuthoritiesMatch(baseRequest, named)) {
+    // The CLI and the agent save a captured request without the server that its
+    // Host names.
+    target = normalizeFuzzerTargetOverride(authorityToTargetState(baseRequest.host, baseRequest.scheme));
+    targetRequestText = fuzzerTargetAuthorityFromEditableRequest(baseRequest);
+  }
   const legacyAttackRecord = normalizeFuzzerAttackRecord(fuzzerWS.attack_record);
   return {
     fuzzerBaseRequest: baseRequest,
@@ -3977,7 +4285,7 @@ function applyFuzzerWorkspace(fields, sessionId, { keepShownRun = false } = {}) 
       workflow.readGeneration += 1;
       workflow.readBusy = false;
       if (workflow.notice === "Loading saved run…"
-        || workflow.notice === "Reuse requires confirmation. Original source and transport overrides are not retained.") {
+        || workflow.notice === "Reuse requires confirmation.") {
         workflow.notice = "";
       }
     }
@@ -4180,8 +4488,7 @@ async function adoptExternalWorkspace({ keepLocal = false, given = null } = {}) 
       renderReplayResponseOnly(tab);
       renderReplayViewTabs();
       // Not syncReplayToolbar: it would put back a target still being typed.
-      els.replayBackButton.disabled = !canNavigateReplayHistory(tab, -1);
-      els.replayForwardButton.disabled = !canNavigateReplayHistory(tab, 1);
+      syncReplayHistoryButtons(tab);
     }
     // A surviving rename refreshes the strip when it is committed/cancelled.
     if (!state.replayRenamingTabId) renderReplayTabs();
@@ -4255,10 +4562,8 @@ function adoptExternalReplayResult(existing, incoming, { resultOnly = false } = 
   existing.responseRecord = incoming.response_record || null;
   existing.notice = incoming.notice || "";
   if (baseline) {
-    const adopted = snapshotHttpReplayTab(existing);
-    for (const key of ["history_entries", "history_index", "response_record", "notice"]) {
-      baseline[key] = cloneWorkspaceSnapshotForBaseline(adopted[key]) ?? adopted[key];
-    }
+    const { history_entries, history_index, response_record, notice } = snapshotHttpReplayTab(existing);
+    Object.assign(baseline, cloneWorkspaceSnapshotForBaseline({ history_entries, history_index, response_record, notice }));
   }
   return true;
 }
@@ -4513,11 +4818,29 @@ function nextAnnotationClientVersion() {
 
 function cloneWorkspaceSnapshotForBaseline(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return null;
+  // The copy shares the answers: they do not change, and they are nearly all of
+  // a workspace. The next save tells by them what the server holds.
+  const answers = [];
   try {
-    return JSON.parse(JSON.stringify(snapshot));
+    return JSON.parse(
+      JSON.stringify(snapshot, (key, value) => (key === "response_record" && value ? answers.push(value) : value)),
+      (key, value) => (key === "response_record" && value ? answers[value - 1] : value),
+    );
   } catch (_error) {
     return null;
   }
+}
+
+function workspaceAnswerBytes(record) {
+  if (!workspaceAnswerSizes.has(record)) workspaceAnswerSizes.set(record, utf8ByteLength(JSON.stringify(record)));
+  return workspaceAnswerSizes.get(record);
+}
+
+// The answers that the last confirmed save, or the load, left on the server.
+function savedReplayAnswers() {
+  const tabs = workspaceSaveCommittedSnapshot?.replay?.tabs || [];
+  return new Set(tabs.flatMap((tab) => [tab, ...(tab.history_entries || [])])
+    .map((holder) => holder.response_record).filter(Boolean));
 }
 
 function isUuidString(value) {
@@ -4683,16 +5006,20 @@ function snapshotWorkspaceState(options = {}) {
 
 // The Fuzzer half as it is saved, from `state` or from readFuzzerWorkspace's fields.
 function snapshotFuzzerWorkspace(source) {
+  // In a field of its own: an older Sniper would set aside a session with an
+  // attack type it does not know.
+  const pitchfork = source.fuzzerAttackType === "pitchfork";
   return {
     base_request: source.fuzzerBaseRequest ? cloneEditableRequest(source.fuzzerBaseRequest) : null,
     source_transaction_id: source.fuzzerSourceTransactionId || null,
     target: normalizeFuzzerTargetOverride(source.fuzzerTarget),
-    target_request_authority: source.fuzzerTarget ? normalizeFuzzerTargetAuthority(source.fuzzerTargetRequestText) : null,
+    target_request_authority: normalizeFuzzerTargetAuthority(source.fuzzerTargetRequestText),
     notice: source.fuzzerNotice || "",
     request_text: source.fuzzerRequestText || "",
     payloads_text: source.fuzzerPayloadsText || "",
     options: {
-      attack_type: source.fuzzerAttackType || "sniper",
+      attack_type: pitchfork ? "battering_ram" : source.fuzzerAttackType || "sniper",
+      ...(pitchfork ? { pitchfork } : {}),
       url_encode: source.fuzzerUrlEncode !== false,
       concurrency: source.fuzzerConcurrency || 4,
       delay: source.fuzzerDelayText || "",
@@ -4852,7 +5179,7 @@ async function runQueuedWorkspaceStateSaves(options = {}) {
           // A correction may arrive while the refused POST is in flight. It
           // still deserves its own save; only unchanged invalid data is stopped.
           if (workspaceSaveVersion !== version) continue;
-          showToast(`Workspace was not saved: ${error.message.replace(/[.\s]*$/, ".")} Keep the app open and correct the draft before closing.`, "error", 10000);
+          showToast(`Not saved: ${error.message.replace(/[.\s]*$/, ".")} Correct it before you close Sniper.`, "error", 10000);
           throw error;
         }
         workspaceSaveTimer = window.setTimeout(() => {
@@ -4914,55 +5241,43 @@ async function runQueuedWorkspaceStateSaves(options = {}) {
 // the save and keep all drafts and history intact.
 function boundWorkspaceSnapshotForSave(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return snapshot;
-  const totalBytes = utf8ByteLength(JSON.stringify(snapshot));
-  // A snapshot smaller than the per-record limit cannot contain a record that
-  // breaks it, so the common case still costs one measurement.
-  if (totalBytes <= WORKSPACE_SAVE_SAFE_BYTES && totalBytes <= WORKSPACE_SAVE_RECORD_SAFE_BYTES) {
-    workspaceResponseTrimNoticeShown = false;
-    return snapshot;
-  }
-  // Deep clone so we can null response records in place without touching state.
-  const bounded = JSON.parse(JSON.stringify(snapshot));
-  const tabs = bounded.replay?.tabs || [];
-
-  // Every response record, ordered largest-first, with a setter to drop it.
+  // Copies of what holds a response, so that one can go without touching state.
+  // An answer the save only names counts too: the server puts it back first.
   const responses = [];
-  for (const tab of tabs) {
-    if (tab.response_record) {
-      responses.push({ bytes: utf8ByteLength(JSON.stringify(tab.response_record)), drop: () => { tab.response_record = null; } });
+  const copy = (holder) => {
+    const own = { ...holder };
+    if (own.response_record) {
+      responses.push({ holder: own, record: own.response_record, bytes: workspaceAnswerBytes(own.response_record) });
+      own.response_record = null;
     }
-    for (const entry of tab.history_entries || []) {
-      if (entry.response_record) {
-        responses.push({ bytes: utf8ByteLength(JSON.stringify(entry.response_record)), drop: () => { entry.response_record = null; } });
-      }
-    }
-  }
+    return own;
+  };
+  const tabs = (snapshot.replay?.tabs || []).map((tab) => {
+    const own = copy(tab);
+    if (own.history_entries) own.history_entries = own.history_entries.map(copy);
+    return own;
+  });
+  const bounded = { ...snapshot, replay: { ...snapshot.replay, tabs } };
+  let totalBytes = responses.reduce((sum, { bytes }) => sum + bytes, utf8ByteLength(JSON.stringify(bounded)));
+
   responses.sort((a, b) => b.bytes - a.bytes);
-
   let dropped = false;
-  // A record over the per-record limit has to go whatever the total is —
-  // keeping it rejects the save, and with it every unrelated edit in the
-  // snapshot.
-  for (const r of responses) {
-    if (r.bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES) {
-      r.drop();
-      r.gone = true;
+  for (const { holder, record, bytes } of responses) {
+    // A record over the per-record limit has to go whatever the total is —
+    // keeping it rejects the save, and with it every unrelated edit in the
+    // snapshot.
+    if (bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES || totalBytes > WORKSPACE_SAVE_SAFE_BYTES) {
+      totalBytes -= bytes;
       dropped = true;
+    } else {
+      holder.response_record = record;
     }
-  }
-
-  for (const r of responses) {
-    if (r.gone) continue;
-    if (utf8ByteLength(JSON.stringify(bounded)) <= WORKSPACE_SAVE_SAFE_BYTES) break;
-    r.drop();
-    r.gone = true;
-    dropped = true;
   }
 
   // Responses can be reacquired; request history may contain the only copy of
   // an edited request. Refuse the save rather than silently discard that work.
-  if (utf8ByteLength(JSON.stringify(bounded)) > WORKSPACE_SAVE_SAFE_BYTES) {
-    const error = new Error("Workspace requests and history exceed the safe save budget. Close unneeded Replay tabs or reduce request sizes. Request history was not removed.");
+  if (totalBytes > WORKSPACE_SAVE_SAFE_BYTES) {
+    const error = new Error("The Replay tabs and their history are too large together. Close tabs or make requests smaller. No history was removed.");
     error.workspaceValidation = true;
     throw error;
   }
@@ -4971,7 +5286,7 @@ function boundWorkspaceSnapshotForSave(snapshot) {
   // once, and again only after a save had nothing to leave out.
   if (dropped && !workspaceResponseTrimNoticeShown) {
     showToast(
-      "A large replay response was not saved to keep the workspace under its size limit.",
+      "A response too large to keep was left out of the saved tabs.",
       "warning",
       6000,
     );
@@ -4999,14 +5314,20 @@ async function saveWorkspaceState(snapshot = null, options = {}) {
       throw error;
     }
   }
+  const unbounded = snapshot;
   snapshot = boundWorkspaceSnapshotForSave(snapshot);
 
+  // The server has the answers of the last save, so this one only names them:
+  // sent again with every letter, they were megabytes each time.
+  const held = options.everyAnswer ? new Set() : savedReplayAnswers();
   const response = await fetch("/api/workspace-state", {
     method: "POST",
     headers: {
       "content-type": "application/json",
     },
-    body: JSON.stringify(snapshot),
+    body: JSON.stringify(snapshot, (_key, value) => (value && held.has(value.response_record)
+      ? { ...value, response_record: null, response_record_id: value.response_record.id }
+      : value)),
   });
 
   if (stateGeneration !== workspaceStateGeneration || sessionId !== currentSessionId()) return;
@@ -5014,6 +5335,10 @@ async function saveWorkspaceState(snapshot = null, options = {}) {
     if (response.status === 409) {
       const latest = await response.json().catch(() => null);
       if (stateGeneration !== workspaceStateGeneration || sessionId !== currentSessionId()) return;
+      // Another writer, such as sniper-cli, took one out since.
+      if (latest?.code === "WORKSPACE_ANSWERS_MISSING" && !options.everyAnswer) {
+        return saveWorkspaceState(unbounded, { ...options, everyAnswer: true });
+      }
       throw new WorkspaceStateConflictError(latest);
     }
     const message = await response.text();
@@ -5051,7 +5376,7 @@ class WorkspaceStateConflictError extends Error {
   constructor(latest) {
     const commitUncertain = latest?.code === "WORKSPACE_COMMIT_UNCERTAIN";
     super(commitUncertain
-      ? "Workspace save could not be confirmed. Keep a copy of newer edits, then reload the app before retrying."
+      ? "Could not tell whether your tabs were saved. Copy newer edits, then restart Sniper."
       : "Workspace state revision conflict");
     this.name = "WorkspaceStateConflictError";
     this.latest = latest;
@@ -5089,7 +5414,7 @@ function showWorkspaceConflictNotice(message, { reload = true } = {}) {
   if (!container) return;
   if (!workspaceConflictNotice?.isConnected) {
     workspaceConflictNotice = document.createElement("div");
-    workspaceConflictNotice.className = "toast toast-error workspace-conflict-notice";
+    workspaceConflictNotice.className = "toast toast-error toast-notice";
     workspaceConflictNotice.setAttribute("role", "alert");
     container.appendChild(workspaceConflictNotice);
   }
@@ -5223,7 +5548,9 @@ async function drainWsReplayFramesBeforeHidden() {
 async function flushBeforeNativeClose({ closing = true } = {}) {
   await flushAllPendingAnnotations();
   await flushProxySettingsSaveBeforeClose();
-  await flushSequenceDraft({ preserveSelection: true });
+  if (await flushSequenceDraft({ preserveSelection: true }) === null) {
+    throw new Error("The open sequence was changed elsewhere. Reload it before closing again.");
+  }
   syncReplayDraftsBeforeWorkspaceClose();
   if (closing) await flushWsReplayTabsBeforeClose();
   await flushWorkspaceState();
@@ -5929,7 +6256,7 @@ function canLeaveSessionAfterDraftPreflight({ externalSessionChanged = false } =
     && !hasPendingWorkspaceStateSave() && !workspaceSaveConflictPending
     && !state._pendingAnnotations?.size && !state._annotationInFlight?.size) return true;
   showToast(
-    `${externalSessionChanged ? "The active session changed. " : ""}Unsaved drafts arrived while preparing the session change. Your current workspace is still open. Save or discard the drafts before trying again.`,
+    `Session not changed${externalSessionChanged ? " here" : ""}: you have unsaved edits. Save or discard them first.`,
     "error",
     7000,
   );
@@ -6015,6 +6342,7 @@ function resetSessionScopedUiState() {
   invalidateVisibleEntriesCache();
   state.intercepts = [];
   state.responseIntercepts = [];
+  clearInterceptDrafts();
   state.interceptDraftRecovery = null;
   state.responseInterceptDraftRecovery = null;
   // Invalidate reads even when the operator returns to the same session ID.
@@ -6079,10 +6407,14 @@ function resetSessionScopedUiState() {
   state.targetScopeDraft = "";
   state.targetScopeExcludeDraft = "";
   state.targetScopeDirty = false;
+  state.targetScopeBegan = null;
   state.targetScopeEditorSessionId = null;
+  hidePortNotes();
   state.targetExpandedHosts = new Set();
   resetScannerConfigUiState();
   resetFindingsUiState();
+  state.unreadHosts = null;
+  renderUnreadHosts();
   state.replayTabs = [];
   state.activeReplayTabId = null;
   state.replayTabSequence = 0;
@@ -6155,8 +6487,7 @@ function renderReplayClearedState() {
   renderReplayResponseView("Loading session…");
   updateReplaySearchPane("request", "");
   updateReplaySearchPane("response", "Loading session…");
-  if (els.replayBackButton) els.replayBackButton.disabled = true;
-  if (els.replayForwardButton) els.replayForwardButton.disabled = true;
+  syncReplayHistoryButtons(null);
   if (els.replayFollowRedirectButton) els.replayFollowRedirectButton.classList.add("hidden");
 }
 
@@ -6421,7 +6752,7 @@ async function viewSessionById(id) {
     // loading a large one takes seconds, in which editing here goes on.
     const response = await fetch(sessionQueryPath("/api/settings", id));
     if (!response.ok) {
-      throw new Error((await response.text()) || "Failed to open the session.");
+      throw new Error((await response.text()) || "Could not open the session.");
     }
   } catch (error) {
     // Nothing changed. The list is read again in case the session is gone,
@@ -6459,7 +6790,7 @@ async function recordMainListenerInto(id, { force = false } = {}) {
     if (response.status === 409 && !force && message.includes("proxy activity is still running")) {
       if (activationIntent !== sessionActivationIntent) return;
       showConfirmDialog(
-        `${message}.\n\nMove the proxy anyway? Anything still in flight is cut, and History may not have its answer.`,
+        `${message}.\n\nMove the proxy anyway? Anything still in flight is cut, and HTTP may not have its answer.`,
         () => {
           if (activationIntent !== sessionActivationIntent) {
             showToast("Canceled because a newer session action was started. Try again from the session's menu.", "error");
@@ -6471,7 +6802,7 @@ async function recordMainListenerInto(id, { force = false } = {}) {
       );
       return;
     }
-    throw new Error(message || "Failed to move the proxy.");
+    throw new Error(message || "Could not move the proxy.");
   }
   await refreshSessionFeeds();
 }
@@ -6522,7 +6853,7 @@ async function loadRuntimeSettings() {
     && workspaceGeneration === workspaceStateGeneration && writes === (state._runtimeWrites || 0);
   try {
     const response = await fetch(sessionQueryPath("/api/runtime", sessionId));
-    await requireOkResponse(response, "Failed to load runtime settings.");
+    await requireOkResponse(response, "Could not load the runtime settings.");
     const runtime = await response.json();
     // Both runtime readers share this watermark. A newer pending/failed read
     // does not invalidate useful data; only a newer accepted result does.
@@ -6579,15 +6910,34 @@ function transactionPath(id, sessionId = currentSessionId()) {
   return sessionQueryPath(`/api/transactions/${encodeURIComponent(id)}`, sessionId);
 }
 
+// HTTP history shows only the rows that started at this moment or later. It is
+// this window's and the session's, so it is not saved with the other filters.
+function historySince() {
+  return state.historySince?.get(currentSessionId()) || "";
+}
+
+function setHistorySince(since) {
+  const sessionId = currentSessionId();
+  if (since) state.historySince.set(sessionId, since);
+  else if (!state.historySince.delete(sessionId)) return;
+  clearHttpHistorySelectionPreview();
+  scheduleRefresh({ resetScroll: true });
+}
+
+function historySinceTime(since = historySince()) {
+  return new Date(since).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+}
+
 function createHistoryQueryState() {
   const filters = state.filterSettings || {};
   const colorTags = filters.colorTags && typeof filters.colorTags[Symbol.iterator] === "function"
     ? [...filters.colorTags].sort()
     : [];
-  return {
+  const queryState = {
     sessionId: currentSessionId() || "",
     query: state.query || "",
     method: state.method || "",
+    since: historySince(),
     sortKey: state.sortKey || "index",
     sortDirection: state.sortDirection || "desc",
     inScopeOnly: !!filters.inScopeOnly,
@@ -6597,6 +6947,7 @@ function createHistoryQueryState() {
     statusClasses: selectedStatusClasses(filters),
     mimeTypes: selectedMimeTypes(filters),
     hiddenExtensions: String(filters.hiddenExtensions || "").trim(),
+    hideBrowserRequests: !!filters.hideBrowserRequests,
     port: String(filters.port || "").trim(),
     colorTags,
     // The colour filter also gathers rows HTTP history tints for their findings.
@@ -6607,6 +6958,77 @@ function createHistoryQueryState() {
     advancedCaseSensitive: !!filters.caseSensitive,
     advancedNegative: !!filters.negativeSearch,
   };
+  const found = historyBodySearch(queryState);
+  if (found?.numbers) queryState.bodyHits = found.numbers;
+  return queryState;
+}
+
+// What a search of the bodies found, while the text, the filters and the session
+// are the ones it ran with. The order of the list makes no difference to it.
+function historyBodySearch({ sortKey, sortDirection, bodyHits, ...asked } = createHistoryQueryState()) {
+  const search = state.historyBodySearch;
+  return search && search.asked === JSON.stringify(asked) ? search : null;
+}
+
+// The search field looks at what the list holds: hosts, paths and headers.
+// Bodies are read from disk, so they are searched when asked.
+async function searchHistoryBodies() {
+  const { sortKey, sortDirection, bodyHits, ...asked } = createHistoryQueryState();
+  const params = new URLSearchParams(buildTransactionsPageUrl({ queryState: { ...asked, sortKey, sortDirection, query: "" } }).split("?")[1]);
+  params.set("value", asked.query);
+  params.set("sides", "request-body,response-body");
+  params.set("context", "0");
+  params.set("max_matches", "10000");
+  params.set("byte_budget", String(8 * 1024 ** 3));
+  const search = state.historyBodySearch = { asked: JSON.stringify(asked), hits: new Set(), running: true };
+  renderHistoryFirst();
+  let outcome;
+  try {
+    const response = await fetch(`/api/transactions-search?${params}`);
+    await requireOkResponse(response, "Could not search the bodies.");
+    outcome = await response.json();
+  } catch (error) {
+    if (state.historyBodySearch === search) state.historyBodySearch = null;
+    renderHistory();
+    throw error;
+  }
+  const { transactions, complete, stopped_by: stoppedBy } = outcome;
+  // The newest of them: the list is asked for them by number, in its address.
+  const hits = transactions.map((hit) => hit.sequence).slice(-HISTORY_BODY_HITS_MAX);
+  Object.assign(search, { hits: new Set(hits), numbers: hits.join(","), complete, running: false });
+  if (stoppedBy || hits.length < transactions.length) showToast("Too many matches. Some in older requests are not listed.");
+  if (hits.length) scheduleRefresh({ resetScroll: true });
+  else renderHistory();
+  renderHistoryFirst();
+  if (stoppedBy || hits.length < transactions.length) return;
+  // A host, a path or a header brings rows as well: the list says which is first.
+  const rows = await fetch(buildTransactionsPageUrl({
+    limit: 1, queryState: { ...asked, bodyHits: search.numbers, sortKey: "index", sortDirection: "asc" },
+  }));
+  if (rows.ok) search.first = (await rows.json()).items?.[0];
+  renderHistoryFirst();
+}
+
+// Beside the count: that the bodies are being searched, then where the text was
+// first. A search that stopped never came to the oldest, so it cannot tell that.
+function renderHistoryFirst() {
+  const { running, first, complete } = (state.query && historyBodySearch()) || {};
+  const shown = running || (first && state._historyEntries?.length > 0);
+  els.historyFirst.classList.toggle("hidden", !shown);
+  els.historyFirst.disabled = !!running;
+  els.historyFirst.textContent = running ? "Searching bodies…" : shown ? `First in #${first.sequence}` : "";
+  els.historyFirst.title = !running && shown
+    ? `${first.method} ${first.host}${first.path}${complete ? "" : "\nSome bodies could not be searched."}` : "";
+}
+
+// The text a person selected in a message, in every request that has it.
+async function findInHistory(text) {
+  state.query = els.searchInput.value = text;
+  scheduleUiSettingsSave();
+  clearHttpHistorySelectionPreview();
+  openAgentScreen("history");
+  scheduleRefresh({ resetScroll: true });
+  await searchHistoryBodies();
 }
 
 function historyQuerySignature(queryState = createHistoryQueryState()) {
@@ -6633,7 +7055,9 @@ function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, af
   params.set("hide_connect", "true");
   params.set("search_headers", "true");
   if (queryState.query) params.set("q", queryState.query);
+  if (queryState.bodyHits) params.set("body_hits", queryState.bodyHits);
   if (queryState.method) params.set("method", queryState.method);
+  if (queryState.since) params.set("since", queryState.since);
   if (queryState.inScopeOnly) params.set("in_scope_only", "true");
   if (queryState.hideWithoutResponses) params.set("hide_without_responses", "true");
   if (queryState.onlyParameterized) params.set("only_parameterized", "true");
@@ -6641,6 +7065,7 @@ function buildTransactionsPageUrl({ limit, offset = 0, beforeSequence = null, af
   params.set("status_classes", queryState.statusClasses.join(","));
   params.set("mime_types", queryState.mimeTypes.join(","));
   if (queryState.hiddenExtensions) params.set("hidden_extensions", queryState.hiddenExtensions);
+  if (queryState.hideBrowserRequests) params.set("hide_browser_requests", "true");
   if (queryState.port) params.set("port", queryState.port);
   if (queryState.colorTags.length) params.set("color_tags", queryState.colorTags.join(","));
   if (queryState.findingColor) params.set("finding_color", queryState.findingColor);
@@ -6699,11 +7124,7 @@ async function fetchTransactionPage(offsetOrOptions = 0) {
     if (!isCurrent() || retentionEpoch !== (state._historyRetentionEpoch || 0) || !isCurrentHistoryQuerySignature(querySignature)) {
       return null;
     }
-    if (els.historyMeta) els.historyMeta.textContent = `HTTP History filter error: ${message}`;
-    if (els.liveStatus) {
-      els.liveStatus.textContent = "Filter error";
-      els.liveStatus.classList.remove("online");
-    }
+    if (els.historyMeta) els.historyMeta.textContent = `HTTP filter error: ${message}`;
     throw new Error(message);
   }
   const page = await response.json();
@@ -6786,6 +7207,7 @@ function heldHistoryRange(held) {
 
 async function loadTransactions(preserveSelection = true, options = {}) {
   _historyFullLoadInFlight += 1;
+  loadUnreadHosts();
   try {
     const queryState = createHistoryQueryState();
     const querySignature = historyQuerySignature(queryState);
@@ -6844,7 +7266,7 @@ async function loadTransactions(preserveSelection = true, options = {}) {
         state.historyPaging.loading = false;
         state.historyPaging.hasMore = false;
         state.historyPaging.fullyLoaded = true;
-        state.historyListError = error?.message || "Failed to load HTTP History.";
+        state.historyListError = error?.message || "Could not load the requests.";
         if (typeof document !== "undefined" && document.querySelectorAll?.("input.note-inline-input").length) {
           renderHistory({ preserveNoteEditor: true });
         } else {
@@ -6942,7 +7364,7 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
             await selectHistoryTransaction(nextSelectedId, { scroll: true });
           }
         } else if (state.selectedId === id) {
-          renderEmptyDetail("Failed to load selected transaction. Select the row again to retry.");
+          renderEmptyDetail("The request could not be loaded. Select the row again to retry.");
         }
         return null;
       }
@@ -6952,7 +7374,7 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
         return null;
       }
       if (record?.id !== id) {
-        throw new Error("Selected transaction detail did not match the requested record.");
+        throw new Error("The loaded request was not the selected one.");
       }
       // A successful save can finish after this read captured its annotations. The
       // pending overlay is gone by then, and a summary only has a truncated note.
@@ -6974,7 +7396,7 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
     // A failed read owns the placeholder only while its selection and session
     // are current; a late rejection must not erase a newer row or retry.
     if (isCurrent() && generation === _historyDetailGeneration && state.selectedId === id && sessionId === currentSessionId()) {
-      renderEmptyDetail("Failed to load selected transaction. Select the row again to retry.");
+      renderEmptyDetail("The request could not be loaded. Select the row again to retry.");
     }
     return null;
   }
@@ -7039,7 +7461,7 @@ async function selectHistoryTransaction(id, options = {}) {
     renderEmptyDetail();
     return null;
   }
-  scheduleHistoryDetailLoading(state.selectedId, "Loading selected transaction…", {
+  scheduleHistoryDetailLoading(state.selectedId, "Loading the request…", {
     immediate: !hadRenderedDetail,
   });
   if (options.scroll) {
@@ -7151,9 +7573,9 @@ async function copyMenuTargetRecord(target, action) {
   try {
     const record = await loadMenuTargetRecord(target);
     if (!isCurrent()) return;
-    if (!record) throw new Error("Selected transaction could not be loaded.");
-    if (action.startsWith("copy-response-")) {
-      await copyResponseContentForRecord(record, action.replace("copy-", ""), { isCurrent });
+    if (!record) throw new Error("The request could not be loaded.");
+    if (/^copy-(request|response)-/.test(action)) {
+      await copyMessageContentForRecord(record, action.replace("copy-", ""), { isCurrent });
       return;
     }
     const format = action.replace("copy-as-", "");
@@ -7176,12 +7598,12 @@ function copyMenuTargetUrl(target) {
   const source = target.record || getHistoryItem(target.id);
   const url = transactionUrlFromSource(source);
   if (!url) {
-    showToast("Selected transaction could not be loaded.", "error");
+    showToast("The request could not be loaded.", "error");
     return;
   }
   copyTextToClipboard(url, { isCurrent })
     .then(() => { if (isCurrent()) showToast("Copied URL"); })
-    .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); });
+    .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); });
 }
 
 function reconcileInterceptQueueTab() {
@@ -7256,7 +7678,7 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
     if (!response.ok && workspaceGeneration === workspaceStateGeneration) {
       handleInterceptDraftReadFailure(q.kind, response.status, { owners: draftOwners });
     }
-    await requireOkResponse(response, `Failed to load intercepted ${q.plural}.`);
+    await requireOkResponse(response, `Could not load the intercepted ${q.plural}.`);
     items = jsonArray(await response.json());
   } catch (error) {
     if (isCurrent()) throw error;
@@ -7270,12 +7692,14 @@ async function loadInterceptQueue(kind, preserveSelection = true, { autoSwitch =
 
   const visible = q.visible();
   if (!preserveSelection || !visible.some((item) => item.id === state[q.selectedIdKey])) {
+    keepInterceptDraft(q.kind);
     state[q.draftKey] = null;
     state[q.selectedIdKey] = visible[0]?.id ?? null;
     state[q.detailReadKey] = null;
     state[q.recordKey] = null;
     state[q.seedKey] = null;
   }
+  offerLostInterceptDrafts(q.kind, items);
 
   q.render();
   updateInterceptQueueBadges();
@@ -7312,6 +7736,10 @@ async function loadInterceptQueueDetail(kind, id, { explicit = false } = {}) {
     if (!response.ok) {
       read.pending = false;
       read.error = true;
+      if (response.status === 404) {
+        keepInterceptDraft(q.kind);
+        offerLostInterceptDrafts(q.kind, state[q.itemsKey].filter((item) => item.id !== id));
+      }
       if (workspaceGeneration === workspaceStateGeneration) {
         handleInterceptDraftReadFailure(q.kind, response.status, { capture: true, owners: draftOwners });
       }
@@ -7337,6 +7765,54 @@ async function loadInterceptQueueDetail(kind, id, { explicit = false } = {}) {
   }
 }
 
+function takeHeldMessageOffScreen(kind, id) {
+  const q = interceptQueueSpec(kind);
+  state.interceptDrafts.delete(`${kind} ${id}`);
+  state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
+  if (state[q.selectedIdKey] === id) {
+    state[q.recordKey] = null;
+    state[q.seedKey] = null;
+    state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
+  }
+  q.render();
+  updateInterceptQueueBadges();
+}
+
+// Turned off, Intercept forwards what the server holds, and the server knows
+// nothing of an edit that was not sent. Throws while one cannot go, so that
+// Intercept stays on.
+async function forwardInterceptEdits() {
+  const sessionId = currentSessionId();
+  // One that is on its way is not sent again, but the server must have it first.
+  while (state.interceptEditSending.size) await new Promise((resolve) => setTimeout(resolve, 50));
+  if (sessionId !== currentSessionId()) return;
+  keepInterceptDraft("request");
+  keepInterceptDraft("response");
+  const edits = [...state.interceptDrafts.values()].map((draft) => {
+    if (!draft.record) throw new Error("Intercept stays on: an edited message could not be read again. Select it first.");
+    try {
+      return { ...draft, payload: interceptForwardPayload(draft.queue, draft.record, draft) };
+    } catch (error) {
+      throw new Error(`Intercept stays on: the edit of ${heldMessageName(draft)} cannot be sent. ${error.message}`);
+    }
+  });
+  // All at once, so that none of them is forwarded by hand meanwhile.
+  edits.forEach(({ id }) => state.interceptEditSending.add(id));
+  try {
+    for (const { queue, id, payload } of edits) {
+      const response = await fetch(sessionWritePath(`${interceptQueueSpec(queue).basePath}/${id}/forward`, sessionId),
+        { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) });
+      // Not held any more: the next read of the queue offers its edit.
+      if (response.status === 404) continue;
+      await requireOkResponse(response, "Intercept stays on: an edit was not sent.");
+      if (sessionId !== currentSessionId()) return;
+      takeHeldMessageOffScreen(queue, id);
+    }
+  } finally {
+    edits.forEach(({ id }) => state.interceptEditSending.delete(id));
+  }
+}
+
 async function performSelectedInterceptAction(kind, action, bodyPayload) {
   const q = interceptQueueSpec(kind);
   const record = state[q.recordKey];
@@ -7344,36 +7820,33 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
   const sessionId = currentSessionId();
   const id = record.id;
 
-  const takeOffScreen = () => {
-    state[q.itemsKey] = state[q.itemsKey].filter((i) => i.id !== id);
-    if (state[q.selectedIdKey] === id) {
-      state[q.recordKey] = null;
-      state[q.seedKey] = null;
-      state[q.selectedIdKey] = q.visible()[0]?.id ?? null;
-    }
-    q.render();
-    updateInterceptQueueBadges();
-  };
   // The server can refuse an edit, and the text exists nowhere but in the
   // editor: an edited message leaves the screen once the server has taken it.
   // Anything else goes at once.
   const edited = Boolean(bodyPayload?.edited);
   if (edited) {
-    if (state.interceptEditSending === id) return;
-    state.interceptEditSending = id;
+    if (state.interceptEditSending.has(id)) return;
+    state.interceptEditSending.add(id);
+    keepInterceptDraft(kind);
   } else {
-    takeOffScreen();
+    takeHeldMessageOffScreen(kind, id);
   }
 
-  const errorMessage = `Failed to ${action} intercepted ${q.noun}.`;
+  const errorMessage = `Could not ${action} the intercepted ${q.noun}.`;
   try {
     const fetchOpts = bodyPayload !== undefined
       ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(bodyPayload) }
       : { method: "POST" };
-    const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
-    await requireOkResponse(response, errorMessage);
-    if (sessionId !== currentSessionId()) return;
-    if (edited) takeOffScreen();
+    try {
+      const response = await fetch(sessionWritePath(`${q.basePath}/${id}/${action}`, sessionId), fetchOpts);
+      await requireOkResponse(response, errorMessage);
+      if (sessionId !== currentSessionId()) return;
+      if (edited) takeHeldMessageOffScreen(kind, id);
+    } finally {
+      // Before the queue is read: gone from it, a refused edit is offered, and
+      // one that is sent again by then has a mark of its own.
+      if (edited) state.interceptEditSending.delete(id);
+    }
     await q.loadList(true);
     scheduleRefresh();
   } catch (e) {
@@ -7381,8 +7854,6 @@ async function performSelectedInterceptAction(kind, action, bodyPayload) {
     console.error(e);
     showToast(e?.message || errorMessage, "error");
     await q.loadList(edited).catch(console.error);
-  } finally {
-    if (edited) state.interceptEditSending = null;
   }
 }
 
@@ -7400,7 +7871,7 @@ async function loadInterceptRules() {
   const sessionId = currentSessionId();
   const workspaceGeneration = typeof workspaceStateGeneration !== "undefined" ? workspaceStateGeneration : null;
   const response = await fetch(sessionQueryPath("/api/intercept-rules", sessionId));
-  await requireOkResponse(response, "Failed to load intercept rules.");
+  await requireOkResponse(response, "Could not load the intercept rules.");
   const rules = jsonArray(await response.json());
   if (sessionId !== currentSessionId()
     || (workspaceGeneration !== null && workspaceGeneration !== workspaceStateGeneration)) {
@@ -7431,20 +7902,18 @@ function renderInterceptRules() {
   const editing = [...container.querySelectorAll("[data-rule-id]")].filter((row) => row.querySelector('[data-field="scope"]'));
   const noneOn = state.interceptRules?.length && !state.interceptRules.some((rule) => rule.enabled)
     ? `<div class="intercept-rules-empty">No rule is on, so both requests and responses are held.</div>` : "";
+  const part = (name, value) => (value ? `<span class="intercept-rule-${name}" title="${escapeHtml(value)}">${escapeHtml(value)}</span>`
+    : `<span class="intercept-rule-${name} is-any">Any</span>`);
   container.innerHTML = rules.map((rule, index) => {
-    const methods = rule.method_filter?.length ? rule.method_filter.join(", ") : "Any";
-    const host = rule.host_pattern || "*";
-    const path = rule.path_pattern || "*";
-    const scope = rule.scope || "request";
-    const scopeLabel = scope === "both" ? "Both" : scope === "response" ? "Response" : "Request";
+    const [scope, holds] = { both: ["Both", "requests and responses"], response: ["Response", "responses"] }[rule.scope] || ["Request", "requests"];
     return `<div class="intercept-rule-row${rule.enabled ? "" : " disabled"}" data-rule-id="${rule.id}">
-      <label class="intercept-rule-toggle" title="Enable/disable">
+      <label class="intercept-rule-toggle" title="${rule.enabled ? "On" : "Off"}">
         <input type="checkbox" ${rule.enabled ? "checked" : ""} data-rule-toggle="${rule.id}" aria-label="Enable intercept rule ${index + 1}" />
       </label>
-      <span class="intercept-rule-scope">${escapeHtml(scopeLabel)}</span>
-      <span class="intercept-rule-methods">${escapeHtml(methods)}</span>
-      <span class="intercept-rule-host">${escapeHtml(host)}</span>
-      <span class="intercept-rule-path">${escapeHtml(path)}</span>
+      <span class="intercept-rule-scope" title="Holds ${holds}">${scope}</span>
+      ${part("methods", rule.method_filter?.join(", "))}
+      ${part("host", rule.host_pattern)}
+      ${part("path", rule.path_pattern)}
       <button class="secondary-action" type="button" data-rule-edit="${rule.id}" aria-label="Edit intercept rule ${index + 1}">Edit</button>
       <button class="intercept-rule-delete" type="button" data-rule-delete="${rule.id}" aria-label="Delete intercept rule ${index + 1}" title="Delete rule">&times;</button>
     </div>`;
@@ -7495,7 +7964,19 @@ function editInterceptRule(ruleId, { focusScope = false } = {}) {
     <button class="intercept-rule-save" type="button" data-rule-save="${rule.id}" aria-label="Save ${context}">&#10003;</button>
     <button class="intercept-rule-delete" type="button" data-rule-delete="${rule.id}" aria-label="Delete ${context}">&times;</button>
   `;
+  row.drawnValues = interceptRuleRowValues(row);
   if (focusScope) row.querySelector('[data-field="scope"]')?.focus();
+}
+
+function interceptRuleRowValues(row) {
+  const field = (name) => row.querySelector(`[data-field="${name}"]`)?.value?.trim() || "";
+  return {
+    enabled: Boolean(row.querySelector("[data-rule-toggle]")?.checked),
+    scope: field("scope") || "request",
+    host_pattern: field("host_pattern"),
+    path_pattern: field("path_pattern"),
+    method_filter: field("method_filter").split(",").map((m) => m.trim().toUpperCase()).filter(Boolean),
+  };
 }
 
 // Without saving. No redraw does it: one for another rule keeps this row open.
@@ -7508,32 +7989,39 @@ function closeInterceptRuleEdit(row) {
   document.querySelector(added ? "#addInterceptRuleButton" : `#interceptRulesList [data-rule-edit="${ruleId}"]`)?.focus();
 }
 
+async function patchInterceptRule(ruleId, changes, sessionId) {
+  const response = await fetch(sessionWritePath(`/api/intercept-rules/${ruleId}`, sessionId), {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(changes),
+  });
+  await requireOkResponse(response, "Could not update the intercept rule.");
+}
+
+async function postInterceptRule(rule, sessionId) {
+  const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(rule),
+  });
+  await requireOkResponse(response, "Could not save the intercept rule.");
+}
+
 async function saveInterceptRuleFromRow(ruleId) {
   const sessionId = currentSessionId();
   const container = document.getElementById("interceptRulesList");
   const row = container.querySelector(`[data-rule-id="${ruleId}"]`);
   if (!row) return;
-  const rule = listedInterceptRules().find((r) => r.id === ruleId);
-  if (!rule) return;
-  const methodInput = row.querySelector('[data-field="method_filter"]');
-  const hostInput = row.querySelector('[data-field="host_pattern"]');
-  const pathInput = row.querySelector('[data-field="path_pattern"]');
-  const scopeInput = row.querySelector('[data-field="scope"]');
-  const toggleInput = row.querySelector(`[data-rule-toggle="${ruleId}"]`);
-  const updated = {
-    id: ruleId,
-    enabled: toggleInput?.checked ?? rule.enabled,
-    scope: scopeInput?.value || rule.scope || "request",
-    host_pattern: hostInput?.value?.trim() || "",
-    path_pattern: pathInput?.value?.trim() || "",
-    method_filter: (methodInput?.value || "").split(",").map((m) => m.trim().toUpperCase()).filter(Boolean),
-  };
-  const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(updated),
-  });
-  await requireOkResponse(response, "Failed to save intercept rule.");
+  if (!listedInterceptRules().some((r) => r.id === ruleId)) return;
+  const values = interceptRuleRowValues(row);
+  if (state.newInterceptRule?.id === ruleId) {
+    await postInterceptRule({ id: ruleId, ...values }, sessionId);
+  } else {
+    // Only what was changed in this row: sniper-cli can have changed the rest
+    // since it was drawn.
+    const changes = Object.entries(values).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(row.drawnValues[key]));
+    if (changes.length) await patchInterceptRule(ruleId, Object.fromEntries(changes), sessionId);
+  }
   if (sessionId !== currentSessionId()) {
     return;
   }
@@ -7545,8 +8033,14 @@ async function saveInterceptRuleFromRow(ruleId) {
 
 async function deleteInterceptRule(ruleId) {
   const sessionId = currentSessionId();
+  const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
   const response = await fetch(sessionWritePath(`/api/intercept-rules/${ruleId}`, sessionId), { method: "DELETE" });
-  await requireOkResponse(response, "Failed to delete intercept rule.");
+  await requireOkResponse(response, "Could not delete the intercept rule.");
+  // It comes back as the last one: their order changes nothing in what is held.
+  if (rule) showActionToast("Rule deleted", "Undo", async () => {
+    await postInterceptRule(rule, sessionId);
+    if (sessionId === currentSessionId()) await loadInterceptRules();
+  }, "toast-success", 8000);
   if (sessionId !== currentSessionId()) {
     return;
   }
@@ -7558,12 +8052,7 @@ async function toggleInterceptRuleEnabled(ruleId, enabled) {
   const rule = (state.interceptRules || []).find((r) => r.id === ruleId);
   if (!rule) return;
   rule.enabled = enabled;
-  const response = await fetch(sessionWritePath("/api/intercept-rules", sessionId), {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(rule),
-  });
-  await requireOkResponse(response, "Failed to update intercept rule.");
+  await patchInterceptRule(ruleId, { enabled }, sessionId);
   if (sessionId !== currentSessionId()) {
     return;
   }
@@ -7653,7 +8142,7 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
       }),
       sessionId,
     ));
-    await requireOkResponse(response, "Failed to load WebSocket history.");
+    await requireOkResponse(response, "Could not load the WebSocket history.");
     const page = websocketPagePayload(await response.json());
     if (
       generation !== _websocketLoadGeneration
@@ -7745,7 +8234,7 @@ async function loadWebsockets(preserveSelection = true, options = {}) {
         hasMore: false,
         loading: false,
       };
-      state.websocketListError = error?.message || "Failed to load WebSocket history.";
+      state.websocketListError = error?.message || "Could not load the WebSocket history.";
       if (!append) {
         clearWebsocketLoadedSessionsForPendingQuery();
       } else {
@@ -8306,7 +8795,7 @@ async function loadWebsocketDetail(id, options = {}) {
         return;
       }
       state.selectedWebsocketRecord = null;
-      state.selectedWebsocketDetailError = "Failed to load selected WebSocket session.";
+      state.selectedWebsocketDetailError = "Could not load the WebSocket connection.";
       cancelWebsocketDetailLoading();
       renderWebsocketSessions();
       return;
@@ -8383,7 +8872,7 @@ async function loadWebsocketDetail(id, options = {}) {
       || state.selectedWebsocketId !== id
     ) return;
     state.selectedWebsocketRecord = null;
-    state.selectedWebsocketDetailError = "Failed to load selected WebSocket session.";
+    state.selectedWebsocketDetailError = "Could not load the WebSocket connection.";
     cancelWebsocketDetailLoading();
     renderWebsocketSessions();
   });
@@ -8627,12 +9116,12 @@ async function loadOlderWebsocketFrames() {
     }));
     if (!isCurrent()) return;
     if (!response.ok) {
-      throw new Error(await response.text().catch(() => "Failed to load older WebSocket frames."));
+      throw new Error(await response.text().catch(() => "Could not load the older WebSocket frames."));
     }
     const detail = await response.json();
     if (!isCurrent()) return;
     if (!detail || typeof detail !== "object" || Array.isArray(detail) || detail.id !== id) {
-      throw new Error("Failed to load older WebSocket frames.");
+      throw new Error("Could not load the older WebSocket frames.");
     }
     const incomingFrames = normalizeWebsocketFrames(detail.frames)
       .filter((frame) => frame.index < firstLoadedFrameIndex);
@@ -8675,7 +9164,7 @@ async function loadOlderWebsocketFrames() {
       renderWebsocketFrameTable();
     }
     console.error("Failed to load older WebSocket frames:", error);
-    showToast(error?.message || "Failed to load older WebSocket frames.", "error");
+    showToast(error?.message || "Could not load the older WebSocket frames.", "error");
   } finally {
     // Summary-only clones keep this token; a newer detail/page owns a different
     // loading state. A failed superseding detail read must still allow retries.
@@ -8791,26 +9280,47 @@ function scheduleVisibleWebsocketSelectionSync(options = {}) {
 
 function resetEventLogUiState() {
   _eventLogLoadGeneration += 1;
+  _eventLogIsWhole = false;
   state.eventLog = [];
+  eventLogView = newEventLogView();
+  els.eventLogSearch.value = "";
+  setToggleButton(els.eventLogProblems, false);
 }
 
 async function loadEventLog() {
   const sessionId = currentSessionId();
   const loadGeneration = ++_eventLogLoadGeneration;
+  const newest = state.eventLog[0];
   const mutationGeneration = _eventLogMutationGeneration;
   const clearGeneration = _eventLogClearGeneration;
+  // The whole log is megabytes. It is read once, for the screen that shows it.
+  const limit = state.activeTool === "logger" && !_eventLogIsWhole ? EVENT_LOG_LIMIT : EVENT_LOG_PAGE;
   const isCurrent = () => sessionId === currentSessionId()
     && loadGeneration === _eventLogLoadGeneration
     && clearGeneration === _eventLogClearGeneration;
   try {
-    const response = await fetch(sessionQueryPath(`/api/event-log?limit=${EVENT_LOG_LIMIT}`, sessionId));
+    const response = await fetch(sessionQueryPath(`/api/event-log?limit=${limit}`, sessionId));
     if (!isCurrent()) return;
-    await requireOkResponse(response, "Failed to load event log.");
+    await requireOkResponse(response, "Could not load the event log.");
     const entries = jsonArray(await response.json());
     if (!isCurrent()) return;
-    state.eventLog = mutationGeneration === _eventLogMutationGeneration
-      ? entries.slice(0, EVENT_LOG_LIMIT)
-      : mergeEventLogEntries(state.eventLog, entries);
+    // What came while this was read is at the top of what is held.
+    let came = _eventLogMutationGeneration - mutationGeneration;
+    // The one that was the newest can have gone on since.
+    if (state.eventLog[came] !== newest) came += 1;
+    const ids = new Set(entries.map((entry) => entry.id));
+    // A part goes on in what is held, unless events were missed between them.
+    const isPart = limit === EVENT_LOG_PAGE && entries.length >= limit;
+    const goesOn = isPart && state.eventLog.slice(came).some((entry) => ids.has(entry.id));
+    if (!isPart || !goesOn) _eventLogIsWhole = !isPart;
+    state.eventLog = mergeEventLogEntries(
+      [...state.eventLog.slice(0, came), ...entries],
+      goesOn ? state.eventLog.slice(came) : [],
+    );
+    if (!_eventLogSeen.has(sessionId)) {
+      const started = Date.parse(state.settings?.started_at) || Infinity;
+      _eventLogSeen.set(sessionId, Math.min(started, Date.parse(state.eventLog[0]?.captured_at) || 0));
+    }
     renderEventLog();
   } catch (error) {
     if (!isCurrent()) return;
@@ -8831,9 +9341,14 @@ function applyEventLogEntry(entry) {
   if (!entry || typeof entry !== "object" || !entry.id) {
     return false;
   }
-  _eventLogMutationGeneration += 1;
+  // The newest one goes on, with a new count, or another one came.
+  if (entry.id !== state.eventLog[0]?.id) _eventLogMutationGeneration += 1;
   state.eventLog = mergeEventLogEntries([entry], state.eventLog);
-  renderEventLog();
+  // Many can come at once: they are drawn once a frame.
+  _eventLogFrame ||= requestAnimationFrame(() => {
+    _eventLogFrame = 0;
+    renderEventLog();
+  });
   return true;
 }
 
@@ -8853,6 +9368,27 @@ function mergeEventLogEntries(primaryEntries, fallbackEntries) {
   return merged;
 }
 
+// A dot on the Logger tab for a problem that came while the log was not on
+// screen. Info is no news.
+function renderEventLogNews() {
+  const sessionId = currentSessionId();
+  const time = (entry) => Date.parse(entry?.captured_at) || 0;
+  if (state.activeTool === "logger") {
+    _eventLogSeen.set(sessionId, Math.max(_eventLogSeen.get(sessionId) || 0, time(state.eventLog[0])));
+  }
+  const seen = _eventLogSeen.get(sessionId) ?? Infinity;
+  let level = "";
+  for (const entry of state.eventLog) {
+    if (time(entry) <= seen || level === "error") break;
+    // What the proxy says is about one request of the traffic. A browser's own
+    // background requests fail all day, and the dot would be on all day.
+    if (entry.source !== "proxy" && entry.level !== "info") level = entry.level;
+  }
+  els.loggerTab.classList.toggle("is-warning", level === "warn");
+  els.loggerTab.classList.toggle("is-error", level === "error");
+  els.loggerTab.title = level ? `New ${level === "warn" ? "warning" : "error"}` : "";
+}
+
 async function clearEventLog() {
   const sessionId = currentSessionId();
   const workspaceGeneration = workspaceStateGeneration;
@@ -8861,7 +9397,7 @@ async function clearEventLog() {
     && workspaceGeneration === workspaceStateGeneration;
   try {
     const response = await fetch(sessionWritePath("/api/event-log", sessionId), { method: "DELETE" });
-    await requireOkResponse(response, "Failed to clear event log.");
+    await requireOkResponse(response, "Could not clear the event log.");
     if (!ownsWorkspace()) return;
     _eventLogMutationGeneration += 1;
     _eventLogClearGeneration += 1;
@@ -8871,6 +9407,15 @@ async function clearEventLog() {
     if (!ownsWorkspace()) return;
     throw error;
   }
+}
+
+// A rule for one address is written as off, for a version that would run it on
+// every one. `conditional_enabled` says whether it is on; here `enabled` does.
+function readMatchReplaceRules(rules) {
+  return jsonArray(rules).map(({ conditional_enabled: on, ...rule }) => {
+    if (on != null) setMatchReplaceRuleActivity(rule, on);
+    return rule;
+  });
 }
 
 async function loadMatchReplaceRules() {
@@ -8885,8 +9430,8 @@ async function loadMatchReplaceRules() {
     return;
   }
   const response = await fetch(sessionQueryPath("/api/match-replace", sessionId));
-  await requireOkResponse(response, "Failed to load match-replace rules.");
-  const rules = jsonArray(await response.json());
+  await requireOkResponse(response, "Could not load the Replace rules.");
+  const rules = readMatchReplaceRules(await response.json());
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration
     || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken
     || draftVersion !== (state.matchReplaceDraftVersion || 0)) {
@@ -8895,6 +9440,8 @@ async function loadMatchReplaceRules() {
   if (state.matchReplaceDirty && state.matchReplaceEditorSessionId === sessionId) {
     return;
   }
+  // The Fuzzer says when a rule applies to what it sends.
+  if (state.activeTool === "fuzzer") scheduleFuzzerSetupRender();
   state.matchReplaceRules = rules;
   state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
   if (!state.matchReplaceRules.some((rule) => rule.id === state.selectedMatchReplaceRuleId)) {
@@ -8905,10 +9452,10 @@ async function loadMatchReplaceRules() {
   renderMatchReplaceRules();
 }
 
-// sniper-cli, an agent or another window saved rules while Replace shows them.
-// An edit or a new rule here stays: its save is refused, and reads them then.
+// sniper-cli, an agent or another window saved rules. Replace shows them, and
+// the Fuzzer says whether one applies to what it sends. An edit or a new rule
+// here stays: its save is refused, and reads them then.
 function followMatchReplaceChange(event) {
-  if (state.activeTool !== "proxy" || state.activeProxyTab !== "replace") return;
   // "Rules applied" has the same source, for each request a rule changes.
   if (!String(event.data).includes('"Rules updated"') || untouchedNewMatchReplaceRule()) return;
   loadMatchReplaceRules().catch((error) => console.error(error));
@@ -8923,7 +9470,7 @@ async function adoptNewerMatchReplaceRules(response, write) {
   if (!matchReplaceWriteIsCurrent(write)) return false;
   const read = await fetch(sessionQueryPath("/api/match-replace", write.owner.sessionId));
   if (!read.ok) return false;
-  const rules = jsonArray(await read.json());
+  const rules = readMatchReplaceRules(await read.json());
   // Another refused save of this window has read them already.
   if (!matchReplaceWriteIsCurrent(write)) return true;
   const before = state.matchReplaceSavedRules;
@@ -8969,8 +9516,8 @@ async function saveMatchReplaceRules(options = {}) {
       body: JSON.stringify({ session_id: sessionId, rules: payload, expected_rules: write.expected }),
     });
     if (sessionId === currentSessionId() && await adoptNewerMatchReplaceRules(response, write)) return false;
-    await requireOkResponse(response, "Failed to save match-replace rules.");
-    const rules = jsonArray(await response.json());
+    await requireOkResponse(response, "Could not save the Replace rules.");
+    const rules = readMatchReplaceRules(await response.json());
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
     // Acknowledged server state is distinct from a newer unsaved editor draft.
@@ -9001,13 +9548,24 @@ async function flushMatchReplaceDraft(options = {}) {
     return (await saveMatchReplaceRules(options)) !== false;
   } catch (error) {
     console.error(error);
-    showToast(error?.message || "Failed to save match-replace rule", "error");
+    showToast(error?.message || "Could not save the Replace rule.", "error");
     return false;
   }
 }
 
 function formatScopePatternsText(patterns) {
   return (patterns || []).join("\n");
+}
+
+function scopePatternLines(text) {
+  return String(text || "").split("\n").map((line) => line.trim()).filter(Boolean);
+}
+
+function scopeLists(runtime) {
+  return {
+    scope_patterns: runtime?.scope_patterns || [],
+    excluded_scope_patterns: runtime?.excluded_scope_patterns || [],
+  };
 }
 
 function syncTargetScopeDraft(force = false) {
@@ -9035,7 +9593,7 @@ async function flushTargetScopeDraft(options = {}) {
     })) !== false;
   } catch (error) {
     console.error(error);
-    showToast(error?.message || "Failed to save scope", "error");
+    showToast(error?.message || "Could not save the scope.", "error");
     return false;
   }
 }
@@ -9078,9 +9636,9 @@ async function loadTargetSiteMap(forceScopeSync = false, saveContext = null) {
       loadPaths ? fetch(sessionQueryPath("/api/target/site-map", sessionId),
         held ? { cache: "no-store", headers: { "if-none-match": held.tag } } : undefined) : null,
     ]);
-    await requireOkResponse(runtimeResponse, "Failed to load runtime settings.");
+    await requireOkResponse(runtimeResponse, "Could not load the runtime settings.");
     const unchanged = held && siteMapResponse?.status === 304;
-    if (siteMapResponse && !unchanged) await requireOkResponse(siteMapResponse, "Failed to load target site map.");
+    if (siteMapResponse && !unchanged) await requireOkResponse(siteMapResponse, "Could not load the target site map.");
     const runtime = await runtimeResponse.json();
     const siteMap = unchanged ? held.map : siteMapResponse ? jsonArray(await siteMapResponse.json()) : null;
     if (!ownsRead()) return false;
@@ -9159,6 +9717,8 @@ async function pollAuxiliaryData() {
   }
 
   if (state.activeTool === "proxy" && state.activeProxyTab === "http-history") {
+    // Past midnight, what was today's says its day.
+    if (state._historyDay && state._historyDay !== new Date().toDateString()) renderHistory({ preserveNoteEditor: true });
     if (now - _lastHttpHistoryFallbackPoll >= HTTP_HISTORY_POLL_FALLBACK_MS) {
       _lastHttpHistoryFallbackPoll = now;
       scheduleIncrementalRefresh();
@@ -9181,18 +9741,25 @@ async function pollAuxiliaryData() {
   }
 
   if (state.activeTool === "logger") {
-    tasks.push(loadEventLog());
+    // The queues too: a row leads to a held message as long as it is held.
+    tasks.push(loadEventLog(), loadIntercepts(true, { autoSwitch: false }), loadResponseIntercepts(true, { autoSwitch: false }));
   }
 
   if (state.activeTool === "target") tasks.push(loadTargetSiteMap());
 
   // sniper-cli and agents change runtime settings too. Read them again where
   // they are shown, but not while this client is sending an intercept toggle.
-  const runtimeShown = state.activeTool === "templates"
+  const historyShown = state.activeTool === "proxy" && state.activeProxyTab === "http-history";
+  const runtimeShown = state.activeTool === "templates" || historyShown
     || (state.activeTool === "proxy" && state.activeProxyTab === "intercept");
   if (runtimeShown && !_interceptToggleInFlight && now - _lastRuntimePoll >= RUNTIME_POLL_MS) {
     _lastRuntimePoll = now;
-    tasks.push(loadRuntimeSettings());
+    const scope = () => JSON.stringify([state.runtime?.scope_patterns, state.runtime?.excluded_scope_patterns]);
+    const before = scope();
+    // Which rows HTTP has depends on Scope. Where it is not shown it is read when it is.
+    tasks.push(loadRuntimeSettings().then(() => {
+      if (scope() !== before) scheduleRefresh();
+    }));
   }
 
   if (state.activeTool === "proxy" && state.activeProxyTab === "findings") {
@@ -9329,6 +9896,7 @@ function applyConfirmedHistoryRemoval(ids, sessionId = currentSessionId(), cause
   }
   pendingHistoryNoteRead?.cancel();
   if (deleted.has(contextMenuTargetId)) closeContextMenu();
+  if (deleted.has(state.historyBodySearch?.first?.id)) state.historyBodySearch.first = null;
   _pendingTransactionSummaries.length = 0;
   clearHistoryBackfill();
   state.historyPaging.generation = ++_historyPagingGeneration;
@@ -9345,8 +9913,8 @@ function applyConfirmedHistoryRemoval(ids, sessionId = currentSessionId(), cause
     state._selectionPastEndId = null;
     clearHttpHistorySelectionPreview();
     showToast(cause === "automatic_cleanup"
-      ? "The selected HTTP History entry was permanently removed by automatic cleanup."
-      : "The selected HTTP History entry is no longer available.", "info", 6000);
+      ? "The selected request was permanently removed by automatic cleanup."
+      : "The selected request is no longer available.", "info", 6000);
   } else if (deleted.has(state.selectedRecord?.id)) {
     // A newer selection can coexist with an older preview. Remove that preview
     // without discarding the surviving selection; the refetch loads its detail.
@@ -9419,8 +9987,6 @@ function connectEvents() {
     // A deletion may fall between the initial page and subscription, or while
     // disconnected. Reconcile even if the server cannot replay deleted IDs.
     invalidateHistoryAfterEventGap();
-    els.liveStatus.textContent = "Proxy live";
-    els.liveStatus.classList.add("online");
     if (!openedOnce) {
       openedOnce = true;
       return;
@@ -9442,8 +10008,7 @@ function connectEvents() {
     }
     if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.markDirty(event);
     _lastHttpHistoryFallbackPoll = Date.now();
-    els.liveStatus.textContent = "Proxy live";
-    els.liveStatus.classList.add("online");
+    scheduleUnreadHosts();
     if (!applyTransactionDeltaEvent(event, eventSessionId)) {
       scheduleIncrementalRefresh();
     }
@@ -9475,12 +10040,8 @@ function connectEvents() {
       return;
     }
     followMatchReplaceChange(event);
-    if (state.activeTool === "logger") {
-      if (!applyEventLogEvent(event)) {
-        loadEventLog().catch((error) => console.error(error));
-      }
-    } else {
-      els.eventLogStatus.textContent = "New activity";
+    if (!applyEventLogEvent(event) && state.activeTool === "logger") {
+      loadEventLog().catch((error) => console.error(error));
     }
   });
 
@@ -9559,8 +10120,6 @@ function connectEvents() {
     // A disconnected event stream cannot prove that a retained evidence source
     // stayed unchanged. Drop temporary body-reference state without re-reading.
     if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.disconnect();
-    els.liveStatus.textContent = "Retrying";
-    els.liveStatus.classList.remove("online");
   };
 }
 
@@ -10185,12 +10744,17 @@ function summaryMatchesActiveHistoryFilters(item, options = {}) {
   const method = String(item.method || "").toUpperCase();
   if (!options.includeConnect && method === "CONNECT") return false;
   if (state.method && String(item.method || "").toLowerCase() !== state.method.toLowerCase()) return false;
+  const since = historySince();
+  if (since && Date.parse(item.started_at) < Date.parse(since)) return false;
 
   const filters = state.filterSettings;
   if (filters.inScopeOnly && !isInScopeHost(item.host || "")) return false;
   if (filters.hideWithoutResponses && !item.has_response) return false;
   if (filters.onlyParameterized && !String(item.path || "").includes("?")) return false;
   if (filters.onlyNotes && !item.note_count && !item.has_user_note) return false;
+  // As is_the_browsers_own in src/scope.rs: the Scope may name its host.
+  if (filters.hideBrowserRequests && item.browser_request
+    && !(state.runtime?.scope_patterns?.length && isInScopeHost(item.host))) return false;
   if (!summaryMatchesStatusFilter(item, filters)) return false;
   if (!summaryMatchesMimeFilter(item, filters)) return false;
   if (inferMimeType(item) !== "websocket" && !summaryMatchesHiddenExtensions(item, filters)) return false;
@@ -10199,7 +10763,8 @@ function summaryMatchesActiveHistoryFilters(item, options = {}) {
   if (!summaryMatchesAdvancedSearch(item, filters)) return false;
   if (state.query
     && !summaryQuickSearchHaystack(item).includes(state.query.toLowerCase())
-    && !foldHeaderSearchText(item.header_search_text).includes(foldHeaderSearchText(state.query))) return false;
+    && !foldHeaderSearchText(item.header_search_text).includes(foldHeaderSearchText(state.query))
+    && !(state.historyBodySearch?.hits.has(item.sequence) && historyBodySearch())) return false;
   return true;
 }
 
@@ -10284,7 +10849,7 @@ function summaryMatchesAdvancedSearch(item, filters) {
   const headers = item.header_search_text || "";
   let matched = false;
   if (filters.regex) {
-    const flags = filters.caseSensitive ? "" : "i";
+    const flags = filters.caseSensitive ? "m" : "im";
     const cacheKey = `${flags}\0${term}`;
     let regex;
     if (summaryMatchesAdvancedSearch._lastKey === cacheKey) {
@@ -10305,7 +10870,10 @@ function summaryMatchesAdvancedSearch(item, filters) {
         return !filters.negativeSearch;
       }
     }
-    matched = regex.test(haystack) || (headers.length > 0 && regex.test(headers));
+    // As src/store.rs does: ^ and $ are the ends of the host, the request line,
+    // the path, the type and each header.
+    matched = [item.host, `${item.method || ""} ${item.path || ""}`, item.path, item.content_type, haystack, headers]
+      .some((text) => text && regex.test(text));
   } else if (filters.caseSensitive) {
     matched = haystack.includes(term) || (headers.length > 0 && headers.includes(term));
   } else {
@@ -10317,7 +10885,7 @@ function summaryMatchesAdvancedSearch(item, filters) {
 }
 
 function summaryQuickSearchHaystack(item) {
-  const totalBytes = (item.request_bytes ?? 0) + (item.response_bytes ?? 0);
+  const length = item.response_bytes ?? 0;
   const startedAt = item.started_at || "";
   let formattedTime = "";
   try {
@@ -10334,8 +10902,8 @@ function summaryQuickSearchHaystack(item) {
     item.status ?? "",
     item.content_type || "",
     inferMimeType(item),
-    totalBytes,
-    formatSize(totalBytes),
+    length,
+    formatSize(length),
     startedAt,
     formattedTime,
   ].join(" ").toLowerCase();
@@ -10377,12 +10945,8 @@ function scheduleIncrementalRefresh() {
         if (!isCurrentHistoryQuerySignature(refreshQuerySignature)) {
           return;
         }
-        if (els.historyMeta) els.historyMeta.textContent = `HTTP History refresh error: ${message || resp.status}`;
-        if (els.liveStatus) {
-          els.liveStatus.textContent = "Refresh error";
-          els.liveStatus.classList.remove("online");
-        }
-        throw new Error(message || `HTTP History refresh failed: ${resp.status}`);
+        if (els.historyMeta) els.historyMeta.textContent = `HTTP refresh error: ${message || resp.status}`;
+        throw new Error(message || `HTTP refresh failed: ${resp.status}`);
       }
       const page = await resp.json();
       if (
@@ -10459,8 +11023,8 @@ function renderToolPanels() {
   }
   state.activeTool = sanitizeActiveTool(state.activeTool);
 
-  // Recon and Active Scan are the Scan tab's own tabs.
-  const scanTool = ["recon", "templates"].includes(state.activeTool) ? state.activeTool : null;
+  // Recon, Active Scan and Access are the Scan tab's own tabs.
+  const scanTool = ["recon", "templates", "access"].includes(state.activeTool) ? state.activeTool : null;
   if (scanTool) state.scanTool = scanTool;
   mainTabs.forEach((tab) => {
     tab.classList.toggle("active", tab.dataset.tool === (scanTool ? "templates" : state.activeTool));
@@ -10495,6 +11059,8 @@ function renderToolPanels() {
   if (typeof reconController !== "undefined") reconController?.setVisible(reconVisible);
   els.templatesShell?.classList.toggle("hidden", !templatesVisible);
   if (typeof templatesController !== "undefined") templatesController?.setVisible(templatesVisible);
+  els.accessShell?.classList.toggle("hidden", scanTool !== "access");
+  if (typeof accessController !== "undefined") accessController?.setVisible(scanTool === "access");
 
   if (dashboardVisible) {
     renderDashboard();
@@ -10530,6 +11096,7 @@ function renderToolPanels() {
   if (sequenceVisible) {
     openFirstSequence();
     renderSequencePanel();
+    openLastSequenceRun();
     return;
   }
 
@@ -10574,7 +11141,7 @@ async function bootToolsWorkbench() {
     }
   };
 
-  $("#input-value, #input-password, #input-url").on("input", refreshOutputs);
+  $("#input-value, #input-password, #input-key, #input-url").on("input", refreshOutputs);
 
   $("#tabs li").on("click", function () {
     const nextTab = window.tabs[this.id];
@@ -10597,9 +11164,6 @@ async function bootToolsWorkbench() {
 }
 
 function syncDecoderToolMeta() {
-  const activeTab = document.querySelector("#tabs li.on");
-  const activeLabel = activeTab?.textContent?.trim() || "Decoder";
-  els.toolsActiveToolTitle.textContent = `${activeLabel} output`;
   markEmptyDecoderOutputs();
   markIdleDecoderTabs();
 }
@@ -10680,34 +11244,38 @@ function followDecoderInput(value) {
   return move;
 }
 
-// An output with nothing in it is a row of noise. Rows show once they hold a
-// value; until one does, the header says where results will appear.
+// An output with nothing in it is a row of noise, and so is one that only
+// repeats the input: a line under the list names those. A cipher without a key
+// has a value all the same, made with an empty one.
 function markEmptyDecoderOutputs() {
   const output = document.getElementById("output");
   if (!output) return;
-  let shown = 0;
+  const { tab } = window.hasher;
+  const input = document.getElementById("input-value")?.value;
+  const noKey = tab === window.tabs.cipher && !document.getElementById("input-password")?.value;
+  const unchanged = [];
   for (const element of output.querySelectorAll(".element")) {
     const textarea = element.querySelector("textarea");
-    const empty = !decoderOutputShows(textarea?.value, textarea?.decoderResult);
-    element.classList.toggle("hidden", empty);
-    if (!empty) shown += 1;
+    const shows = !noKey && decoderOutputShows(textarea?.value, textarea?.decoderResult);
+    const same = shows && tab === window.tabs.encode && textarea.value === input;
+    if (same) unchanged.push(element.querySelector(".title").textContent);
+    element.classList.toggle("hidden", !shows || same);
   }
-  els.toolsOutputHint.classList.toggle("hidden", shown > 0);
+  els.toolsOutputNote.textContent = noKey ? "Enter a key." : `Unchanged: ${unchanged.join(", ")}`;
+  els.toolsOutputNote.classList.toggle("hidden", !noKey && !unchanged.length);
 }
 
 function clearToolsInputs() {
   const input = document.getElementById("input-value");
   const password = document.getElementById("input-password");
+  const key = document.getElementById("input-key");
   const url = document.getElementById("input-url");
 
   if (input) input.value = "";
   if (password) password.value = "";
+  if (key) key.value = "";
   if (url) url.value = "";
   decoderInputKind = null;
-
-  if (typeof window.resizeTextarea === "function" && input) {
-    window.resizeTextarea(input);
-  }
 
   if (state.toolsReady && window.hasher) {
     window.hasher.update();
@@ -10724,7 +11292,7 @@ function loadScriptOnce(source) {
 
     return new Promise((resolve, reject) => {
       existing.addEventListener("load", () => resolve(), { once: true });
-      existing.addEventListener("error", () => reject(new Error(`Failed to load ${source}`)), { once: true });
+      existing.addEventListener("error", () => reject(new Error(`Could not load ${source}.`)), { once: true });
     });
   }
 
@@ -10742,7 +11310,7 @@ function loadScriptOnce(source) {
       },
       { once: true },
     );
-    script.addEventListener("error", () => reject(new Error(`Failed to load ${source}`)), { once: true });
+    script.addEventListener("error", () => reject(new Error(`Could not load ${source}.`)), { once: true });
     document.head.appendChild(script);
   });
 }
@@ -10763,7 +11331,7 @@ function toggleSessionPage() {
   // As a click on that tool's tab, which also loads what the tool shows. With
   // none remembered the page was open when the window loaded.
   const tool = state.toolUnderSessionPage || "proxy";
-  const tabName = tool === "recon" || tool === "templates" ? "templates" : tool;
+  const tabName = ["recon", "templates", "access"].includes(tool) ? "templates" : tool;
   mainTabs.find((tab) => tab.dataset.tool === tabName)?.click();
 }
 
@@ -10777,6 +11345,7 @@ function renderSessionPageView() {
   (els.sessionPageTabs || []).forEach((tab) => tab.classList.toggle("active", tab.dataset.sessionView === view));
   els.sessionOverviewPanel.classList.toggle("hidden", view !== "overview");
   els.sessionAllPanel.classList.toggle("hidden", view !== "all");
+  els.dashboardSessionsMore.classList.toggle("hidden", view !== "all");
 }
 
 // The menu a session has in the list, under the Overview's ⋯.
@@ -10839,8 +11408,9 @@ function renderDashboard({ selectedRow = null } = {}) {
   const section = (title, body) => (body ? `<section><h4>${title}</h4>${body}</section>` : "");
   const list = (items) => (items.length ? `<ul>${items.map((item) => `<li>${item}</li>`).join("")}</ul>` : "");
   const KINDS = { "manual scan": "Manual scan", "auto scan": "Auto scan", recon: "Recon" };
-  // What was set up and done in one session.
-  const summary = (session) => {
+  // What was set up and done in one session. `tcp` for the table, which leaves
+  // the count out in a narrow window; the Overview has it in a tile.
+  const summary = (session, tcp = false) => {
     const overview = session.overview || {};
     const scopeBody = (overview.scope || []).length
       ? `<div class="dashboard-chips">${overview.scope.map((pattern) => `<span class="dashboard-chip">${escapeHtml(pattern)}</span>`).join("")}`
@@ -10850,7 +11420,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       ? `<p class="dashboard-dim">Out of scope: ${escapeHtml(overview.excluded_scope.join(", "))}${more(overview.excluded_scope.length, overview.excluded_scope_count)}</p>`
       : "";
     const kept = [
-      overview.marked_requests ? `${Number(overview.marked_requests).toLocaleString()} marked in HTTP history` : "",
+      overview.marked_requests ? `${Number(overview.marked_requests).toLocaleString()} marked in HTTP` : "",
       overview.pinned_replay_count ? `Pinned in Replay: ${escapeHtml(overview.pinned_replays.join(", "))}${more(overview.pinned_replays.length, overview.pinned_replay_count)}` : "",
       overview.replace_rule_count ? `Replace: ${escapeHtml(overview.replace_rules.join(", "))}${more(overview.replace_rules.length, overview.replace_rule_count)}` : "",
     ].filter(Boolean);
@@ -10866,14 +11436,15 @@ function renderDashboard({ selectedRow = null } = {}) {
     const sections = [
       section("Scope", scopeBody + excludedBody),
       section("Hosts", list((overview.top_hosts || []).map((entry) => `${escapeHtml(entry.host)} <span class="dashboard-dim">${Number(entry.requests).toLocaleString()}</span>`))),
-      section("Marked and kept", list(kept)),
-      section("TCP", session.tcp_connection_count > 0
+      section("Notes and tags", list(kept)),
+      section("TCP", !tcp ? "" : session.tcp_connection_count > 0
         ? `<p>${Number(session.tcp_connection_count).toLocaleString()} connection${session.tcp_connection_count === 1 ? "" : "s"}</p>`
         : session.tcp_connection_count === null ? '<p class="dashboard-dim">Count unavailable</p>' : ""),
       section("Scans", list(scans) + (overview.activity_count > scans.length ? `<p class="dashboard-dim">${more(scans.length, overview.activity_count).trim()} earlier</p>` : "")),
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
-    return sections ? `<div class="dashboard-detail-grid">${sections}</div>` : '<p class="dashboard-dim">Nothing recorded yet.</p>';
+    return sections ? `<div class="dashboard-detail-grid">${sections}</div>`
+      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet.</p>';
   };
   if (!selectedRow) renderSessionPageView();
   if (state.sessionPageView === "overview") {
@@ -10892,12 +11463,13 @@ function renderDashboard({ selectedRow = null } = {}) {
     els.sessionOverviewStorage.hidden = !shown;
     const websockets = Number(shown?.websocket_count) || 0;
     const tcp = Number(shown?.tcp_connection_count) || 0;
+    const tcpNote = tcp ? `${tcp.toLocaleString()} TCP` : shown?.tcp_connection_count === null ? "TCP count unavailable" : "";
     els.sessionOverviewTiles.innerHTML = shown ? [
       tile("Requests", formatCappedCount(shown.request_count),
         [websockets ? `${websockets.toLocaleString()} WebSocket` : "",
-          tcp ? `${tcp.toLocaleString()} TCP` : ""].filter(Boolean).join(" · ")),
-      tile("Findings", sessionFindingCount(shown).toLocaleString(), severityLine(shown.overview?.findings)),
-      tile("Last HTTP capture", shown.overview?.last_captured_at ? escapeHtml(formatTimestamp(shown.overview.last_captured_at)) : "None yet"),
+          tcpNote].filter(Boolean).join(" · ")),
+      tile("Findings", sessionFindingCount(shown).toLocaleString()),
+      shown.overview?.last_captured_at ? tile("Last HTTP capture", escapeHtml(formatTimestamp(shown.overview.last_captured_at))) : "",
       tile("On disk", formatSize(shown.storage_bytes)),
     ].join("") : "";
     els.sessionOverviewDetail.innerHTML = shown ? summary(shown) : "";
@@ -10906,15 +11478,7 @@ function renderDashboard({ selectedRow = null } = {}) {
     return;
   }
 
-  // Activation changes selection before its reload finishes. Keep folder opens
-  // bound to the path still on screen if that reload is delayed or fails.
-  state.dashboardStorageSessionId = current?.id || null;
-  els.dashboardCurrentSessionPath.textContent = current?.storage_path || "";
-  // The header names where the selected session is kept; with none there is
-  // nothing to name. Its counts are the row's own.
-  els.dashboardCurrentSessionStorage.hidden = !current;
-
-  els.dashboardDetail.innerHTML = current ? `<h3>${escapeHtml(current.name)}</h3>${summary(current)}` : "";
+  els.dashboardDetail.innerHTML = current ? `<h3>${escapeHtml(current.name)}</h3>${summary(current, true)}` : "";
 
   // Keep the original button under the pointer for the second click of a
   // double-click. Selection changes neither the sort nor the totals.
@@ -10949,8 +11513,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       [totals.websockets ? `${totals.websockets.toLocaleString()} WebSocket` : "",
         totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
     tile("Findings", findingTotal.toLocaleString(), severityLine(totals.findings)),
-    tile("Last HTTP capture", totals.latest ? escapeHtml(formatTimestamp(totals.latest.at)) : "None yet",
-      totals.latest ? escapeHtml(totals.latest.name) : ""),
+    totals.latest ? tile("Last HTTP capture", escapeHtml(formatTimestamp(totals.latest.at)), escapeHtml(totals.latest.name)) : "",
   ].join("") : "";
   const largest = Math.max(1, ...state.sessions.map((session) => Number(session.storage_bytes) || 0));
 
@@ -10987,17 +11550,17 @@ function renderDashboard({ selectedRow = null } = {}) {
           const portTitle = feed.kind === "main" ? "The proxy listener records into this session"
             : "This session records from its own port";
           return `
-          <tr class="${["history-row", session.id === state.selectedSessionId && "selected", shown && "session-active"].filter(Boolean).join(" ")}" data-id="${session.id}">
+          <tr class="${["history-row", session.id === state.selectedSessionId && "selected", shown && "session-active", feed.kind !== "none" && (sessionCapturePaused(session.id) ? "session-paused" : "session-receiving")].filter(Boolean).join(" ")}" data-id="${session.id}"${shown ? ' aria-current="true"' : ""}>
             <td>${renamingHere && state.sessionRename.id === session.id
               ? `<input class="session-name-input" type="text" value="${escapeHtml(state.sessionRename.draft)}" aria-label="Rename session ${escapeHtml(session.name)}" spellcheck="false" autocomplete="off" />`
-              : `<button class="session-name session-select-button" type="button" title="${escapeHtml(session.name)}" aria-pressed="${session.id === state.selectedSessionId}" aria-label="Select session ${escapeHtml(session.name)}">${sessionMakerMark(session)}${escapeHtml(session.name)}</button>`}${port ? `<span class="session-sidebar-port in-table" title="${portTitle}">${escapeHtml(port)}</span>` : ""}${sessionIdentity(session.overview) ? `<div class="session-identity">${escapeHtml(sessionIdentity(session.overview))}</div>` : ""}</td>
+              : `<button class="session-name session-select-button" type="button" title="${escapeHtml(session.name)}" aria-pressed="${session.id === state.selectedSessionId}" aria-label="Select session ${escapeHtml(session.name)}">${sessionMakerMark(session)}${escapeHtml(session.name)}</button>`}${port ? `<span class="session-sidebar-port in-table" title="${portTitle}">${escapeHtml(port)}</span>` : ""}</td>
             <td class="session-group-cell"${session.group ? ` title="${escapeHtml(session.group)}"` : ""}>${session.group ? escapeHtml(session.group) : '<span class="dashboard-dim">Default</span>'}</td>
             <td><div class="session-size"><span class="session-size-bar"><span style="width:${Math.max(2, Math.round((Number(session.storage_bytes) || 0) / largest * 100))}%"></span></span>${formatSize(session.storage_bytes)}</div></td>
             <td>${formatCappedCount(session.request_count)}</td>
             <td>${formatCappedCount(session.websocket_count, retainedEntriesCap())}</td>
             <td title="${session.tcp_connection_count == null ? "TCP count unavailable" : "Retained TCP connections"}">${session.tcp_connection_count == null ? "—" : Number(session.tcp_connection_count).toLocaleString()}</td>
             <td class="dashboard-findings${SEVERITIES.find((name) => session.overview?.findings?.[name]) ? ` severity-text-${SEVERITIES.find((name) => session.overview?.findings?.[name])}` : ""}">${sessionFindingCount(session).toLocaleString()}</td>
-            <td>${session.overview?.last_captured_at ? escapeHtml(formatTimestamp(session.overview.last_captured_at)) : "-"}</td>
+            <td>${session.overview?.last_captured_at ? escapeHtml(formatTimestamp(session.overview.last_captured_at)) : "—"}</td>
             <td>${escapeHtml(formatTimestamp(session.created_at))}</td>
             <td>
               ${shown ? "" : `<div class="session-actions">
@@ -11233,6 +11796,13 @@ function renderSessionSidebar(changedIds = null) {
   if (editing) wireSessionRenameInput(selection, list);
 }
 
+function sessionCapturePaused(sessionId) {
+  const viewedId = typeof currentSessionId === "function" ? currentSessionId() : null;
+  return sessionId === viewedId && typeof state.runtime?.http_capture_enabled === "boolean"
+    ? !state.runtime.http_capture_enabled
+    : state.sessionActivity?.get(sessionId)?.capturePaused === true;
+}
+
 function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinned || []).includes(session.id), searching = false) {
   const name = escapeHtml(session.name);
   if (editing?.id === session.id) {
@@ -11255,10 +11825,7 @@ function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinn
   const port = feed.kind !== "none" && feed.port ? `:${feed.port}` : "";
   const portTitle = feed.kind === "main" ? "The proxy listener records into this session"
     : "This session records from its own port";
-  const viewedId = typeof currentSessionId === "function" ? currentSessionId() : null;
-  const capturePaused = session.id === viewedId && typeof state.runtime?.http_capture_enabled === "boolean"
-    ? !state.runtime.http_capture_enabled
-    : activity?.capturePaused === true;
+  const capturePaused = sessionCapturePaused(session.id);
   const pausedTitle = feed.kind === "main"
     ? "Main proxy · Capture paused"
     : "Session port · Capture paused";
@@ -11513,7 +12080,7 @@ async function renameSessionGroup(from, to) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ from, to: to || null }),
     });
-    await requireOkResponse(response, to ? "Failed to rename the group." : "Failed to ungroup the sessions.");
+    await requireOkResponse(response, to ? "Could not rename the group." : "Could not ungroup the sessions.");
   }
   // What was saved for the old name goes to the new one.
   const renamed = (names) => [...new Set((names || []).flatMap((name) => (name !== from ? [name] : to ? [to] : [])))];
@@ -11665,7 +12232,7 @@ async function moveSessionToGroup(sessionId, group) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ group: group || null }),
   });
-  await requireOkResponse(response, "Failed to move the session.");
+  await requireOkResponse(response, "Could not move the session.");
   unfoldSessionGroup(group);
   await loadSessions({ preserveWorkspaceOwner: true });
 }
@@ -11768,6 +12335,8 @@ function applySessionActivity(entries) {
       // the form the server writes is taken.
       browserColor: /^#[0-9a-f]{6}$/.test(entry.browser_color) ? entry.browser_color : "",
       capturePaused: entry.capture_paused === true,
+      // Why its capture does not reach the disk, while it does not.
+      unsaved: typeof entry.unsaved === "string" ? entry.unsaved : "",
       // No field for a session in no group.
       group: typeof entry.group === "string" ? entry.group : "",
       // The relay listeners the session has on: where each listens, where it
@@ -11803,9 +12372,7 @@ function applySessionActivity(entries) {
     if (!next.has(id)) state.sessionsFinished.delete(id);
   }
   state.sessionActivity = next;
-  if (typeof agentController !== "undefined") {
-    agentController?.rested([...next].filter(([, entry]) => !entry.running.includes("agent")).map(([id]) => id));
-  }
+  renderUnsavedCapture();
   // Another client can move the proxy listener. The rows follow without a
   // list read, and the window keeps the session it shows.
   for (const session of state.sessions) {
@@ -11911,10 +12478,10 @@ async function commitSessionRename({ refocus = false } = {}) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ name }),
     });
-    await requireOkResponse(response, "Failed to rename session.");
+    await requireOkResponse(response, "Could not rename the session.");
   } catch (error) {
     edit.pending = false;
-    showToast(error?.message || "Failed to rename session.", "error");
+    showToast(error?.message || "Could not rename the session.", "error");
     if (state.sessionRename === edit && sessionRenameInput) {
       sessionRenameInput.readOnly = false;
     }
@@ -12023,7 +12590,7 @@ function showSessionContextMenu(event, sessionId, place = "dashboard") {
     } else if (action === "folder") {
       revealSessionFolder(sessionId).catch((error) => {
         console.error(error);
-        showToast(error?.message || "Failed to open session folder.", "error");
+        showToast(error?.message || "Could not open the session folder.", "error");
       });
     } else if (action === "delete") {
       deleteSessionById(sessionId);
@@ -12044,7 +12611,7 @@ async function revealSessionFolder(sessionId) {
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/reveal`, {
     method: "POST",
   });
-  await requireOkResponse(response, "Failed to open session folder.");
+  await requireOkResponse(response, "Could not open the session folder.");
   const result = await response.json().catch(() => null);
   if (!result || typeof result !== "object" || Array.isArray(result)
     || result.ok !== true || typeof result.path !== "string" || !result.path.trim()) {
@@ -12055,21 +12622,36 @@ async function revealSessionFolder(sessionId) {
 
 // A menu of choices for a button: under it, or over it where the window ends.
 // Each section is { label, rows: [{ label, on, pick }] }, and `on` is left out
-// of a row that does something rather than choose.
+// of a row that does something rather than choose. Where more than one can be
+// on, a row has `keep`, which leaves the menu open, and `sections` is a function
+// that gives the marks of the moment.
 function showChoiceMenu(anchor, sections) {
   closeSessionContextMenu();
-  const rows = sections.flatMap((section) => section.rows);
   const menu = document.createElement("div");
   menu.className = "context-menu session-context-menu choice-menu";
   menu.setAttribute("role", "menu");
-  menu.innerHTML = sections.map((section) => (section.label ? `<div class="context-menu-section"><span class="context-menu-label">${escapeHtml(section.label)}</span></div>` : "")
-    + section.rows.map(({ label, on }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitemradio" aria-checked="${on}`}">${escapeHtml(label)}`
-      + `${on ? '<span class="context-menu-shortcut" aria-hidden="true">✓</span>' : ""}</button>`).join("")).join("");
+  let rows, buttons;
+  const draw = () => {
+    const shown = typeof sections === "function" ? sections() : sections;
+    rows = shown.flatMap((section) => section.rows);
+    menu.innerHTML = shown.map((section, index) => (section.label ? `<div class="context-menu-section"><span class="context-menu-label">${escapeHtml(section.label)}</span></div>` : index ? '<div class="context-menu-divider"></div>' : "")
+      + section.rows.map(({ label, on, keep, check }) => `<button class="context-menu-item" type="button" role="${on === undefined ? "menuitem" : `menuitem${keep || check ? "checkbox" : "radio"}" aria-checked="${on}`}">${escapeHtml(label)}`
+        + `${on ? '<span class="context-menu-shortcut" aria-hidden="true">✓</span>' : ""}</button>`).join("")).join("");
+    buttons = [...menu.querySelectorAll(".context-menu-item")];
+  };
+  draw();
   placeMenuAt(anchor, menu);
-  const buttons = [...menu.querySelectorAll(".context-menu-item")];
   menu.addEventListener("click", (event) => {
-    const row = rows[buttons.indexOf(event.target.closest(".context-menu-item"))];
+    const index = buttons.indexOf(event.target.closest(".context-menu-item")), row = rows[index];
     if (!row) return;
+    if (row.keep) {
+      // The document closes the menu on a click that reaches it.
+      event.stopPropagation();
+      row.pick();
+      draw();
+      buttons[index].focus();
+      return;
+    }
     closeSessionContextMenu();
     anchor.focus();
     row.pick();
@@ -12245,14 +12827,19 @@ function bindAgentPanel() {
     fail: handleWorkspaceActionError,
     slideIn,
     copy: copyTextToClipboard,
+    openImage,
+    showImage,
     menu: showChoiceMenu,
     pick: showModelPicker,
     pointed: agentPointedAt,
+    hasTraffic: agentHasTraffic,
+    language: navigator.language,
     openRecord: jumpToTransaction,
     openNumber: openRequestNumber,
     openTab: openAgentTab,
     openScreen: openAgentScreen,
     changed: (screen) => reloadForAgent(screen).catch((error) => console.error(error)),
+    signedInAs: async (id) => window.SniperSignIns.controller.nameOf(replayTabById(id)),
     tab(id) {
       const tab = replayTabById(id);
       if (!tab) return null;
@@ -12277,6 +12864,7 @@ function bindAgentPanel() {
     getWidth: () => panel.getBoundingClientRect().width,
     setWidth: (width) => panel.style.setProperty("--agent-panel-width", `${clamp(Math.round(width), 300, 720)}px`),
     reset: () => panel.style.removeProperty("--agent-panel-width"),
+    closes: { under: 300, toggle: agentController.toggle },
   });
 }
 
@@ -12285,7 +12873,7 @@ function agentPointedAt() {
   if (state.activeTool === "replay") {
     const tab = getActiveReplayTab();
     return tab && tab.type !== "websocket"
-      ? { key: tab.id, label: `Replay ${tab.customLabel ? `${tab.sequence}. ` : ""}${replayTabLabel(tab)}`, tab: tab.sequence } : null;
+      ? { key: tab.id, label: `Replay ${tab.customLabel ? `${tab.sequence}. ` : ""}${replayTabLabel(tab)}`, tab: tab.sequence, blank: !(tab.targetHost || getRepeaterTargetConfig(tab).host) } : null;
   }
   const finding = state.activeTool === "proxy" && state.activeProxyTab === "findings"
     && state._findingsEntries?.find((entry) => entry.id === selectedFindingId);
@@ -12293,6 +12881,12 @@ function agentPointedAt() {
     && state.items.find((item) => item.id === (finding ? finding.record_id : state.selectedId));
   if (!row) return null;
   return { key: finding?.id || row.id, label: `#${row.sequence} ${finding?.title || `${row.method} ${row.path}`}`, request: row.sequence };
+}
+
+// As of the last read of History here, or before that of the list of sessions.
+function agentHasTraffic() {
+  const { querySignature, loading, total } = state.historyPaging;
+  return (querySignature && !loading ? total : state.activeSession?.request_count) > 0;
 }
 
 // A request by its number in History, which is how the agent names it.
@@ -12304,7 +12898,7 @@ async function openRequestNumber(number) {
   if (!response.ok) throw new Error(`Request #${number} could not be read.`);
   const [row] = (await response.json()).items;
   if (sessionId !== currentSessionId()) return;
-  if (row?.sequence !== number) throw new Error(`History has no request #${number}.`);
+  if (row?.sequence !== number) throw new Error(`HTTP has no request #${number}.`);
   jumpToTransaction(row.id);
 }
 
@@ -12315,6 +12909,7 @@ const AGENT_SCREENS = {
   intercept: ["proxy", "intercept"], history: ["proxy", "http-history"], websockets: ["proxy", "websockets-history"],
   tcp: ["proxy", "tcp-history"], replace: ["proxy", "replace"], findings: ["proxy", "findings"], oast: ["proxy", "oast"],
   "capture-settings": ["proxy", "proxy-settings"], scan: ["templates", "templates"], recon: ["templates", "recon"],
+  access: ["templates", "access"],
 };
 
 function openAgentScreen(name, itemId) {
@@ -12327,7 +12922,8 @@ function openAgentScreen(name, itemId) {
   // As clicks on the tabs, which also load what they show.
   mainTabs.find((tab) => tab.dataset.tool === tool)?.click();
   if (inside) (tool === "proxy" ? proxyTabs : els.scanTabs).find((tab) => (tab.dataset.proxyTab || tab.dataset.scanTool) === inside)?.click();
-  if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
+  if (itemId && name === "access") accessController?.openCheck(itemId);
+  else if (itemId) (name === "fuzzer" ? openAgentAttack : openAgentSequence)(itemId).catch(handleSequenceActionError);
 }
 
 // Its results, beside the request the person has there.
@@ -12361,6 +12957,7 @@ async function reloadForAgent(screen) {
   else if (screen === "sessions") await loadSessions();
   else if (screen === "fuzzer") await refreshFuzzerSavedRuns();
   else if (screen === "sequence") await refreshSequences();
+  else if (screen === "access") accessController?.refresh();
   else if (screen === "intercept") {
     await Promise.all([loadRuntimeSettings(), loadInterceptRules(),
       loadIntercepts(true, { autoSwitch: false }), loadResponseIntercepts(true, { autoSwitch: false })]);
@@ -12394,10 +12991,179 @@ document.addEventListener("click", () => closeSessionContextMenu());
 document.addEventListener("click", slideDetails);
 document.addEventListener("contextmenu", () => closeSessionContextMenu());
 
-function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel = "Delete", cancelLabel = "Cancel", confirmClass = "danger-action" } = {}) {
+// Puts a window that is made for one use over the app, and gives what closes it.
+function openOneUseDialog(backdrop, apply, onClose) {
   compareLoadGeneration += 1;
   activeConfirmDialog?.close();
   const returnFocus = document.activeElement;
+  document.body.appendChild(backdrop);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    onClose?.();
+    // It goes out of view like the other windows, and then for good.
+    backdrop.classList.add("hidden");
+    setTimeout(() => backdrop.remove(), MOTION.duration);
+    if (activeConfirmDialog?.modal === backdrop) activeConfirmDialog = null;
+    restoreModalFocus(returnFocus);
+  };
+  activeConfirmDialog = { modal: backdrop, close, apply };
+  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
+  return close;
+}
+
+// A picture to measure, and to draw smaller or as another kind. One of more
+// than `most` pixels is only measured: a small file can unpack to gigabytes.
+async function openImage(blob, most = Infinity) {
+  const url = URL.createObjectURL(blob), image = new Image();
+  try {
+    await new Promise((loaded, failed) => Object.assign(image, { onload: loaded, onerror: failed, src: url }));
+    if (image.naturalWidth * image.naturalHeight <= most) await image.decode();
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return {
+    width: image.naturalWidth,
+    height: image.naturalHeight,
+    // JPEG has nothing to see through, and would be black there.
+    draw(width, height, type, quality, ground = type === "image/jpeg") {
+      const canvas = Object.assign(document.createElement("canvas"), { width, height });
+      const context = canvas.getContext("2d");
+      if (ground) {
+        context.fillStyle = "#fff";
+        context.fillRect(0, 0, width, height);
+      }
+      context.drawImage(image, 0, 0, width, height);
+      return new Promise((done) => canvas.toBlob(done, type, quality));
+    },
+  };
+}
+
+// An image of the agent panel, large and over everything. `drawing` is the
+// text of one that the agent drew.
+function showImage(source, name, drawing) {
+  const backdrop = document.createElement("div"), image = new Image();
+  backdrop.className = "modal-backdrop image-backdrop";
+  image.src = source;
+  image.alt = name;
+  image.tabIndex = 0;
+  image.classList.toggle("is-drawing", !!drawing);
+  image.setAttribute("role", "dialog");
+  image.setAttribute("aria-modal", "true");
+  image.setAttribute("aria-label", name);
+  backdrop.append(image);
+  openOneUseDialog(backdrop);
+  image.focus();
+  backdrop.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const at = { left: event.clientX, top: event.clientY, bottom: event.clientY };
+    const pointer = { getBoundingClientRect: () => at, focus: () => image.focus() };
+    showChoiceMenu(pointer, [{ rows: [{ label: "Copy image", pick: () => copyImage(source, drawing) }] }]);
+  });
+}
+
+async function copyImage(source, drawing) {
+  try {
+    // Given as a promise: Safari takes the write only within the click.
+    const png = fetch(source).then((response) => response.blob()).then(openImage).then((image) => {
+      const by = drawing ? 1600 / Math.max(image.width, image.height) : 1;
+      return image.draw(Math.round(image.width * by), Math.round(image.height * by), "image/png", undefined, !!drawing);
+    });
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    showToast("Image copied.", "success");
+  } catch (error) {
+    // WebKit gives nothing of a drawing that holds a piece of a page.
+    if (drawing) return copyTextToClipboard(drawing).then(() => showToast("Drawing copied as text.", "success"), handleWorkspaceActionError);
+    console.error(error);
+    showToast("The image could not be copied.", "error");
+  }
+}
+
+// Where Cmd+K can go. The screens are read from their tabs, so a new one needs
+// no name here.
+function goToPlaces() {
+  const named = (tab) => tab.firstChild.textContent.trim();
+  const screens = mainTabs.flatMap((tab) => {
+    const inside = { proxy: proxyTabs, templates: els.scanTabs }[tab.dataset.tool];
+    if (!inside) return [{ name: named(tab), detail: "", go: () => tab.click() }];
+    return inside.map((own) => ({ name: named(own), detail: named(tab), go: () => { tab.click(); own.click(); } }));
+  });
+  return [
+    { label: "Screens", rows: [...screens, { name: "Settings", detail: "", go: openDisplaySettingsModal }] },
+    { label: "Replay tabs", rows: getReplayTabVisualOrder()
+      .map((tab) => ({ name: replayTabLabel(tab), detail: tab.group || "", go: () => openReplayTab(tab.id) })) },
+    { label: "Sessions", rows: state.sessions.filter(({ id }) => id !== currentSessionId())
+      .map(({ id, name, group, overview }) => ({ name, detail: [group, sessionIdentity(overview)].filter(Boolean).join(" · "),
+        go: () => viewSessionById(id).catch(handleWorkspaceActionError) })) },
+  ];
+}
+
+function matchPlaces(sections, query) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  const later = ({ name }) => (words.length && !name.toLowerCase().startsWith(words[0]) ? 1 : 0);
+  return sections.map(({ label, rows }) => ({ label, rows: rows
+    .filter(({ name, detail }) => words.every((word) => `${name} ${detail}`.toLowerCase().includes(word)))
+    .sort((a, b) => later(a) - later(b)) }))
+    .filter(({ rows }) => rows.length);
+}
+
+function openGoTo() {
+  const sections = goToPlaces();
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop go-to-backdrop";
+  backdrop.innerHTML = `
+    <div class="modal-card go-to" role="dialog" aria-modal="true" aria-label="Go to">
+      <input type="text" role="combobox" aria-expanded="true" aria-controls="goToList" aria-label="Find screen, Replay tab or session"
+        placeholder="Find screen, Replay tab or session" autocomplete="off" spellcheck="false">
+      <div class="go-to-list" id="goToList" role="listbox" aria-label="Places"></div>
+    </div>
+  `;
+  const input = backdrop.querySelector("input");
+  const list = backdrop.querySelector(".go-to-list");
+  let rows = [], options = [], at = 0;
+  const point = (index) => {
+    at = index;
+    options.forEach((option, own) => option.setAttribute("aria-selected", String(own === at)));
+    input.setAttribute("aria-activedescendant", options[at]?.id || "");
+    options[at]?.scrollIntoView({ block: "nearest" });
+  };
+  const draw = () => {
+    const found = matchPlaces(sections, input.value);
+    rows = found.flatMap((section) => section.rows);
+    let id = 0;
+    list.innerHTML = found.map((section) => `<div role="group" aria-label="${section.label}"><div class="context-menu-label" aria-hidden="true">${section.label}</div>`
+      + section.rows.map(({ name, detail }) => `<div class="context-menu-item" role="option" id="goTo${id++}"><span>${escapeHtml(name)}</span>`
+        + `<span class="go-to-detail">${escapeHtml(detail)}</span></div>`).join("") + "</div>").join("")
+      || '<div class="session-sidebar-empty" role="status">No matches</div>';
+    options = [...list.querySelectorAll('[role="option"]')];
+    list.scrollTop = 0;
+    point(0);
+  };
+  const go = (row) => {
+    if (!row) return;
+    close();
+    // As after a click on a tab: the arrow keys are the new screen's.
+    document.activeElement?.blur();
+    row.go();
+  };
+  const close = openOneUseDialog(backdrop, () => go(rows[at]));
+  input.addEventListener("input", draw);
+  input.addEventListener("keydown", (event) => {
+    if (event.isComposing) return;
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (step && rows.length) point((at + step + rows.length) % rows.length);
+    else if ((event.metaKey || event.ctrlKey) && event.code === "KeyK") close();
+    else return;
+    event.preventDefault();
+  });
+  list.addEventListener("click", (event) => go(rows[options.indexOf(event.target.closest('[role="option"]'))]));
+  draw();
+  input.focus();
+}
+
+function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel = "Delete", cancelLabel = "Cancel", confirmClass = "danger-action", otherLabel = "", onOther } = {}) {
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop confirm-dialog-backdrop";
   backdrop.innerHTML = `
@@ -12406,29 +13172,19 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
         <h3 style="margin:0; font-size: var(--font-md);">${escapeHtml(title)}</h3>
       </div>
       <div class="modal-body" style="padding: 16px 20px;">
-        <p id="confirm-dialog-message" style="margin:0; white-space: pre-line; color: var(--text-dim);">${escapeHtml(message)}</p>
+        <p id="confirm-dialog-message" style="margin:0; white-space: pre-line; overflow-wrap: anywhere; color: var(--text-dim);">${escapeHtml(message)}</p>
       </div>
       <div style="display:flex; justify-content:flex-end; gap:8px; padding: 12px 20px; border-top: 1px solid var(--line);">
         <button class="secondary-action confirm-dialog-cancel" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(cancelLabel)}</button>
+        ${otherLabel ? `<button class="secondary-action confirm-dialog-other" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(otherLabel)}</button>` : ""}
         <button class="${escapeHtml(confirmClass)} confirm-dialog-ok" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(confirmLabel)}</button>
       </div>
     </div>
   `;
-  document.body.appendChild(backdrop);
-  let closed = false;
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    // It goes out of view like the other windows, and then for good.
-    backdrop.classList.add("hidden");
-    setTimeout(() => backdrop.remove(), MOTION.duration);
-    if (activeConfirmDialog?.modal === backdrop) activeConfirmDialog = null;
-    restoreModalFocus(returnFocus);
-  };
-  activeConfirmDialog = { modal: backdrop, close };
+  const close = openOneUseDialog(backdrop);
   backdrop.querySelector(".confirm-dialog-cancel").addEventListener("click", close);
   backdrop.querySelector(".confirm-dialog-ok").addEventListener("click", () => { close(); onConfirm(); });
-  backdrop.addEventListener("click", (e) => { if (e.target === backdrop) close(); });
+  if (otherLabel) backdrop.querySelector(".confirm-dialog-other").addEventListener("click", () => { close(); onOther(); });
   backdrop.querySelector(".confirm-dialog-cancel").focus();
 }
 
@@ -12447,7 +13203,7 @@ async function deleteSessionById(id) {
     } catch (error) {
       await reconcileSessionsAfterActionError(actionSessionId, actionWorkspaceGeneration);
       console.error("Failed to delete session:", error);
-      showToast(error?.message || "Failed to delete session.", "error");
+      showToast(error?.message || "Could not delete the session.", "error");
       return;
     }
     // Outside the delete's own error handling: the session is gone whatever
@@ -12510,6 +13266,7 @@ function getSortedSessions() {
 
 let findingsData = [];
 let findingsBadgeCount = 0;
+let findingsBadgeSevere = false;
 let findingsLoadPromise = null;
 let findingsLoadSessionId = null;
 let findingsStateGeneration = 0;
@@ -12530,29 +13287,39 @@ let scannerSettingsGeneration = 0;
 let scannerSettingsReturnFocus = null;
 let scannerSettingsSavePending = null;
 let scannerQuickTogglePending = null;
-let findingsSortKey = "found_at";
+let findingsSortKey = "severity";
 let findingsSortDir = "desc";
 const FINDINGS_LIST_LIMIT = 5000;
 
 const BUILTIN_RULE_LABELS = {
-  jwt: "JWT analysis",
-  header: "Security headers",
-  cookie: "Cookie flags",
-  disclosure: "Sensitive data exposure",
-  cors: "CORS misconfiguration",
-  server: "Server disclosure",
+  jwt: "JWT",
+  header: "Headers",
+  cookie: "Cookies",
+  disclosure: "Sensitive data",
+  cors: "CORS",
+  server: "Server version",
   error: "Error messages",
-  misconfig: "Security misconfiguration",
-  info: "Information disclosure",
-  auth: "Authentication issues",
-  known_cve: "Known vulnerabilities",
+  misconfig: "Misconfiguration",
+  info: "Exposed info",
+  auth: "Sign-in",
+  known_cve: "Known CVE",
+  input: "Unescaped input",
 };
 
 const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
 
+// The word for a finding's category in the row, the detail and the filter. One
+// from a rule of the person is as it was written.
+const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", nuclei: "Nuclei", you: "You" }));
+
+function findingCategoryName(category) {
+  return FINDING_CATEGORY_NAMES.get(category) || category;
+}
+
 let selectedFindingId = null;
 let findingsDetailGeneration = 0;
 let findingActionPending = null;
+let findingsHiding = false;
 
 async function loadFindings() {
   const sessionId = currentSessionId();
@@ -12572,10 +13339,14 @@ async function loadFindings() {
   loadPromise = (async () => {
     try {
       const countPromise = fetchFindingsCount(sessionId).catch(() => null);
+      const hiddenPromise = state._hiddenFindings
+        && fetch(sessionQueryPath(`/api/findings?hidden=true&limit=${FINDINGS_LIST_LIMIT}`, sessionId))
+          .then(async (answer) => (answer.ok ? jsonArray(await answer.json()) : null)).catch(() => null);
       const response = await fetch(sessionQueryPath(`/api/findings?limit=${FINDINGS_LIST_LIMIT}`, sessionId));
       if (!response.ok) return false;
       const findings = jsonArray(await response.json());
-      const fullCount = await countPromise;
+      const counts = await countPromise;
+      const hidden = await hiddenPromise;
       if (
         sessionId !== currentSessionId()
         || stateGeneration !== findingsStateGeneration
@@ -12584,13 +13355,18 @@ async function loadFindings() {
         return;
       }
       findingsData = findings;
+      // With none left the list shows the others again.
+      if (state._hiddenFindings && hidden) state._hiddenFindings = hidden.length ? hidden : null;
       refreshHistoryFindings();
       const badgeAccepted = commitFindingsBadgeCount(
-        fullCount == null ? findings.length : Math.max(fullCount, findings.length),
+        { count: Math.max(counts?.count ?? 0, findings.length), severe: counts ? counts.severe : findings.some(isSevereFinding), hidden: counts?.hidden },
         countRead,
       );
+      // Nothing to look for, so nothing to look with.
+      els.findingsFilterSearch?.parentElement?.classList.toggle("hidden", !(state._hiddenFindings || findings).length);
       renderFindings();
       if (badgeAccepted) updateFindingsBadge();
+      void refreshFindingCheck().catch(() => {});
     } catch (error) {
       if (
         sessionId !== currentSessionId()
@@ -12637,16 +13413,16 @@ async function updateFindingsBadgeOnly() {
     eventEpoch: findingsEventEpoch,
   };
   try {
-    const count = await fetchFindingsCount(sessionId);
-    if (commitFindingsBadgeCount(count, countRead)) updateFindingsBadge();
+    const counts = await fetchFindingsCount(sessionId);
+    if (commitFindingsBadgeCount(counts, countRead)) updateFindingsBadge();
   } catch (e) { /* silent */ }
 }
 
-function commitFindingsBadgeCount(count, read) {
+function commitFindingsBadgeCount(counts, read) {
   // Pending or failed newer reads must not suppress a usable count. Events
   // invalidate earlier snapshots without blocking authoritative decreases.
   if (
-    count == null
+    counts == null
     || read.sessionId !== currentSessionId()
     || read.stateGeneration !== findingsStateGeneration
     || read.eventEpoch !== findingsEventEpoch
@@ -12655,8 +13431,14 @@ function commitFindingsBadgeCount(count, read) {
     return false;
   }
   findingsCountAcceptedGeneration = read.generation;
-  findingsBadgeCount = count;
+  findingsBadgeCount = counts.count;
+  findingsBadgeSevere = counts.severe;
+  state._findingsHiddenCount = counts.hidden || 0;
   return true;
+}
+
+function isSevereFinding(finding) {
+  return finding.severity === "critical" || finding.severity === "high";
 }
 
 async function fetchFindingsCount(sessionId) {
@@ -12664,7 +13446,7 @@ async function fetchFindingsCount(sessionId) {
   if (!response.ok) return null;
   const payload = await response.json();
   const count = Number(payload?.count);
-  return Number.isFinite(count) && count >= 0 ? count : 0;
+  return { count: Number.isFinite(count) && count >= 0 ? count : 0, severe: payload?.severe > 0, hidden: payload?.hidden };
 }
 
 // Bounded non-HTTP stores evict past their cap. For those stores, "N+"
@@ -12688,9 +13470,13 @@ function updateFindingsBadge() {
   const atCap = Number.isFinite(Number(cap)) && Number(cap) > 0 && count >= Number(cap);
   els.findingsBadge.textContent = count > 0 ? formatCappedCount(count, cap) : "";
   els.findingsBadge.title = atCap
-    ? `${count} findings retained (oldest are dropped past this limit)`
+    ? `The newest ${count}. Older ones were dropped.`
     : "";
   els.findingsBadge.classList.toggle("hidden", count === 0);
+  els.findingsBadge.classList.toggle("severe", findingsBadgeSevere);
+  const hidden = state._findingsHiddenCount;
+  els.findingsHiddenButton?.classList.toggle("hidden", !hidden || Boolean(state._hiddenFindings));
+  if (hidden) els.findingsHiddenButton.textContent = `Hidden (${hidden.toLocaleString()})…`;
   updateFindingsLimitNote();
 }
 
@@ -12700,7 +13486,7 @@ function updateFindingsLimitNote() {
   const bar = els.findingsFilterSearch?.parentElement;
   if (!bar) return;
   let note = bar.querySelector(".findings-limit-note");
-  if (findingsData.length < FINDINGS_LIST_LIMIT || findingsBadgeCount <= findingsData.length) {
+  if (state._hiddenFindings || findingsData.length < FINDINGS_LIST_LIMIT || findingsBadgeCount <= findingsData.length) {
     note?.remove();
     return;
   }
@@ -12743,6 +13529,7 @@ function handleFindingEvent(event) {
     if (summary?.id) {
       findingsEventEpoch += 1;
       findingsBadgeCount += 1;
+      findingsBadgeSevere ||= isSevereFinding(summary);
       updateFindingsBadge();
     }
   } catch (error) {
@@ -12764,11 +13551,9 @@ function clearFindingDetail() {
     delete els.findingsDetailJump.dataset.recordId;
   }
   setFindingDetailActionsEnabled(false);
+  showFindingCheck(null, null);
   if (els.findingsDetailContent) {
     els.findingsDetailContent.classList.add("hidden");
-  }
-  if (els.findingsDetailPlaceholder) {
-    els.findingsDetailPlaceholder.classList.remove("hidden");
   }
   if (els.findingsDetailTitle) els.findingsDetailTitle.textContent = "";
   if (els.findingsDetailCategory) els.findingsDetailCategory.textContent = "";
@@ -12785,6 +13570,7 @@ function setFindingDetailActionsEnabled(enabled) {
     els.findingsDetailJump,
     document.getElementById("findingsDetailSendReplay"),
     document.getElementById("findingsDetailSendFuzzer"),
+    els.findingsDetailRetest,
   ].forEach((button) => {
     if (!button) return;
     button._buttonProgress?.finish();
@@ -12792,10 +13578,19 @@ function setFindingDetailActionsEnabled(enabled) {
   });
 }
 
+// The pane takes its room from the list, so the row that opened it may have
+// to be brought back into view.
+function openFindingDetailPane() {
+  if (!els.findingsDetailContent?.classList.contains("hidden")) return;
+  els.findingsDetailContent.classList.remove("hidden");
+  const index = (state._findingsEntries || []).findIndex((finding) => finding.id === selectedFindingId);
+  if (index >= 0) keepFindingInView(index);
+}
+
 function renderFindingDetailLoading() {
   setFindingDetailActionsEnabled(false);
-  if (els.findingsDetailPlaceholder) els.findingsDetailPlaceholder.classList.add("hidden");
-  if (els.findingsDetailContent) els.findingsDetailContent.classList.remove("hidden");
+  showFindingCheck(null, null);
+  openFindingDetailPane();
   if (els.findingsDetailSeverity) {
     els.findingsDetailSeverity.className = "severity-badge";
     els.findingsDetailSeverity.textContent = "";
@@ -12823,6 +13618,7 @@ function resetFindingsUiState() {
   findingsLoadGeneration += 1;
   findingsData = [];
   findingsBadgeCount = 0;
+  findingsBadgeSevere = false;
   findingsLoadPromise = null;
   findingsLoadSessionId = null;
   lastFindingsBadgePollAt = 0;
@@ -12835,6 +13631,9 @@ function resetFindingsUiState() {
     findingsListRefreshTimer = 0;
   }
   state._findingsEntries = [];
+  state._hiddenFindings = null;
+  state._findingsHiddenCount = 0;
+  state._findingsOpenGroups?.clear();
   clearFindingDetail();
   renderFindings();
   updateFindingsBadge();
@@ -12876,10 +13675,9 @@ function toggleHistoryFindings() {
 }
 
 function refreshHistoryFindings() {
-  for (const id of ["httpFindingsToggle", "findingsHistoryToggle"]) {
-    const pill = document.getElementById(id);
-    if (pill) setToggleButton(pill, Boolean(state.httpShowFindings));
-  }
+  const pill = document.getElementById("httpFindingsToggle");
+  if (pill) setToggleButton(pill, Boolean(state.httpShowFindings));
+  document.getElementById("findingsHistoryToggle")?.setAttribute("aria-checked", String(Boolean(state.httpShowFindings)));
   const color = state.displaySettings?.findingsColor || "severity";
   let marks = null;
   if (state.httpShowFindings && findingsData.length) {
@@ -12988,7 +13786,7 @@ function severityLabel(severity) {
 
 const SEVERITY_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
 
-function getFilteredFindings() {
+function getFilteredFindings(listed = findingsData) {
   const sevFilter = els.findingsFilterSeverity ? els.findingsFilterSeverity.value : "";
   const catFilter = els.findingsFilterCategory ? els.findingsFilterCategory.value : "";
   const searchTerm = els.findingsFilterSearch ? els.findingsFilterSearch.value.toLowerCase().trim() : "";
@@ -12996,9 +13794,9 @@ function getFilteredFindings() {
   const sevThreshold = sevFilter ? (SEVERITY_ORDER[sevFilter] ?? 5) : 5;
   const scopeCache = inScopeOnly ? new Map() : null;
 
-  const filtered = findingsData.slice(0, 0);
-  for (let i = 0; i < findingsData.length; i += 1) {
-    const f = findingsData[i];
+  const filtered = listed.slice(0, 0);
+  for (let i = 0; i < listed.length; i += 1) {
+    const f = listed[i];
     if (inScopeOnly) {
       const hostKey = f.host || "";
       let allowed = scopeCache.get(hostKey);
@@ -13014,7 +13812,7 @@ function getFilteredFindings() {
     }
     if (catFilter && f.category !== catFilter) continue;
     if (searchTerm) {
-      const haystack = `${f.title} ${f.host} ${f.path} ${f.category}`.toLowerCase();
+      const haystack = `${f.title} ${f.host} ${f.path} ${f.category} ${findingCategoryName(f.category)}`.toLowerCase();
       if (!haystack.includes(searchTerm)) continue;
     }
     filtered.push(f);
@@ -13036,7 +13834,9 @@ function getFilteredFindings() {
     // By how severe, so descending (↓) puts critical on top, as newest-first
     // is descending elsewhere. SEVERITY_ORDER ranks critical as 0.
     for (let i = 0; i < n; i += 1) {
-      decorated[i] = { item: filtered[i], key: -(SEVERITY_ORDER[filtered[i].severity] ?? 5) };
+      decorated[i] = {
+        item: filtered[i], key: -(SEVERITY_ORDER[filtered[i].severity] ?? 5), time: timestampSortKey(filtered[i].found_at),
+      };
     }
   } else if (findingsSortKey === "found_at") {
     for (let i = 0; i < n; i += 1) {
@@ -13050,6 +13850,8 @@ function getFilteredFindings() {
   decorated.sort((a, b) => {
     if (a.key < b.key) return -1 * dir;
     if (a.key > b.key) return 1 * dir;
+    // Inside one severity the newest is first, either way.
+    if (a.time !== b.time) return a.time < b.time ? 1 : -1;
     return 0;
   });
   for (let i = 0; i < n; i += 1) {
@@ -13057,6 +13859,158 @@ function getFilteredFindings() {
   }
 
   return filtered;
+}
+
+// The server lists a finding once per host and endpoint, or per value it found.
+// Here those of one check on one host are one row, which the most severe stands
+// for, of those the newest, and the others are under it while it is open. What
+// the agent wrote stays alone: two of one title are two things it saw.
+// The rows come in the order given; a group is where the one that stands for it is.
+function groupFindings(findings) {
+  const open = state._findingsOpenGroups ||= new Set();
+  const byKey = new Map();
+  const byId = state._findingsGroups = new Map();
+  const rank = (finding) => SEVERITY_ORDER[finding.severity] ?? 5;
+  for (const finding of findings) {
+    const key = finding.rule_id?.startsWith("agent:") ? finding.id
+      : JSON.stringify([finding.rule_id, finding.category, finding.title,
+        displayHost(finding.host, finding.scheme || "https").toLowerCase()]);
+    let group = byKey.get(key);
+    if (!group) byKey.set(key, group = { key, first: finding, findings: [] });
+    group.findings.push(finding);
+    byId.set(finding.id, group);
+    const order = rank(finding) - rank(group.first) || Date.parse(group.first.found_at) - Date.parse(finding.found_at);
+    if (order < 0) group.first = finding;
+  }
+  // One that comes in must not take the finding that is read out of a closed row.
+  const read = byId.get(selectedFindingId);
+  if (read && !open.has(read.key)) read.first = read.findings.find((finding) => finding.id === selectedFindingId);
+  return findings.flatMap((finding) => {
+    const { key, first, findings: all } = byId.get(finding.id);
+    if (first !== finding) return [];
+    return open.has(key) ? [first, ...all.filter((other) => other !== first)] : [first];
+  });
+}
+
+// Opens or closes the row that holds this finding. False when there is nothing
+// to open or close.
+function toggleFindingsGroup(id, open) {
+  const group = state._findingsGroups?.get(id);
+  const groups = state._findingsOpenGroups;
+  if (!group || group.findings.length < 2 || groups.has(group.key) === open) return false;
+  if (open) groups.add(group.key); else groups.delete(group.key);
+  // One under it that is read goes out of the list, so its row is read instead.
+  const hidesRead = !open && selectedFindingId !== group.first.id && group.findings.some((finding) => finding.id === selectedFindingId);
+  if (hidesRead) selectedFindingId = group.first.id;
+  renderFindings();
+  if (hidesRead) {
+    updateFindingsSelection(selectedFindingId);
+    loadFindingDetail(selectedFindingId);
+  }
+  return true;
+}
+
+// The findings a row stands for: all of a closed one's, or its own.
+function findingsOfRow(id) {
+  const group = state._findingsGroups?.get(id);
+  const closed = group?.findings.length > 1 && !state._findingsOpenGroups.has(group.key);
+  return closed ? group.findings.map((finding) => finding.id) : [id];
+}
+
+// Puts findings away, or back. The row that takes the place of the one that was
+// read is read next: a person goes down the list like this.
+async function hideFindings(ids, hidden = true, sessionId = currentSessionId()) {
+  if (findingsHiding) return;
+  findingsHiding = true;
+  try {
+    const response = await fetch(sessionWritePath("/api/findings/hide", sessionId), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, ids, hidden }),
+    });
+    await requireOkResponse(response, hidden ? "Could not hide the finding." : "Could not show the finding again.");
+    const changed = jsonArray((await response.json()).ids);
+    if (hidden) {
+      showActionToast(changed.length === 1 ? "Finding hidden" : `${changed.length.toLocaleString()} findings hidden`,
+        "Undo", () => hideFindings(changed, false, sessionId), "toast-success", 10000);
+    }
+    if (sessionId !== currentSessionId()) return;
+    const gone = new Set(changed), rows = state._findingsEntries || [];
+    const at = rows.findIndex((finding) => gone.has(finding.id));
+    const next = gone.has(selectedFindingId)
+      && [...(state._findingsGroups?.get(selectedFindingId)?.findings || []), ...rows.slice(at), ...rows.slice(0, Math.max(at, 0)).reverse()]
+        .find((finding) => !gone.has(finding.id));
+    if (next) selectedFindingId = next.id;
+    // One that is under way was perhaps read before.
+    findingsLoadGeneration += 1;
+    findingsLoadPromise = null;
+    await loadFindings();
+    if (next && next.id === selectedFindingId) {
+      updateFindingsSelection(next.id);
+      loadFindingDetail(next.id);
+    }
+  } catch (error) {
+    handleFindingActionError(error);
+  } finally {
+    findingsHiding = false;
+  }
+}
+
+// The list shows the hidden ones in place of the others.
+function showHiddenFindings(on) {
+  state._hiddenFindings = on ? [] : null;
+  clearFindingDetail();
+  findingsLoadGeneration += 1;
+  findingsLoadPromise = null;
+  return loadFindings();
+}
+
+// Asks for a finding of the person's own, about one request.
+function askForFinding(recordId) {
+  const sessionId = currentSessionId();
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="Add finding">
+      <header class="modal-header"><h2>Add finding</h2></header>
+      <div class="modal-body">
+        <label class="settings-field"><span>Title</span><input name="title" type="text" autocomplete="off" /></label>
+        <label class="settings-field"><span>Severity</span><select name="severity">
+          ${Object.keys(SEVERITY_ORDER).map((name) => `<option value="${name}"${name === "medium" ? " selected" : ""}>${severityLabel(name)}</option>`).join("")}
+        </select></label>
+        <label class="settings-field"><span>Note</span><textarea name="note" rows="4"></textarea></label>
+      </div>
+      <footer class="modal-footer">
+        <button class="secondary-action" data-close type="button">Cancel</button>
+        <button class="primary-action" type="submit">Add</button>
+      </footer>
+    </form>
+  `;
+  const form = backdrop.querySelector("form");
+  const { title, severity, note } = form.elements;
+  const save = async () => {
+    if (!title.value.trim()) return title.focus();
+    return withButtonProgress(form.querySelector('[type="submit"]'), async () => {
+      try {
+        const response = await fetch("/api/findings", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            session_id: sessionId, record_id: recordId, title: title.value.trim(), severity: severity.value, detail: note.value.trim(),
+          }),
+        });
+        await requireOkResponse(response, "Could not add the finding.");
+        close();
+        showToast("Finding added");
+      } catch (error) {
+        handleFindingActionError(error);
+      }
+    });
+  };
+  const close = openOneUseDialog(backdrop, save);
+  form.addEventListener("submit", (event) => { event.preventDefault(); return save(); });
+  backdrop.querySelector("[data-close]").addEventListener("click", close);
+  title.focus();
 }
 
 function toggleFindingsSort(key) {
@@ -13082,7 +14036,7 @@ function updateFindingsSortHeaders() {
   });
 }
 
-function updateCategoryFilter() {
+function updateCategoryFilter(listed = findingsData) {
   if (!els.findingsFilterCategory) return;
   const current = els.findingsFilterCategory.value;
   const extraCats = new Set();
@@ -13100,7 +14054,7 @@ function updateCategoryFilter() {
     }
   });
 
-  for (const f of findingsData) {
+  for (const f of listed) {
     const category = String(f.category || "").trim();
     if (!category) continue;
     if (BUILTIN_FINDING_CATEGORIES.has(category)) {
@@ -13129,23 +14083,28 @@ function ensureFindingsCategoryOption(category, options = {}) {
 
   const opt = document.createElement("option");
   opt.value = category;
-  opt.textContent = BUILTIN_RULE_LABELS[category] || category;
+  opt.textContent = findingCategoryName(category);
   if (options.custom) opt.dataset.custom = "1";
   els.findingsFilterCategory.appendChild(opt);
 }
 
 function renderFindings() {
   if (!els.findingsBody) return;
-  updateCategoryFilter();
-  state._findingsEntries = getFilteredFindings();
+  const hidden = Boolean(state._hiddenFindings);
+  const listed = state._hiddenFindings || findingsData;
+  els.findingsHiddenPill?.classList.toggle("hidden", !hidden);
+  if (els.findingsDetailHide) els.findingsDetailHide.textContent = hidden ? "Show again" : "Hide";
+  updateCategoryFilter(listed);
+  state._findingsEntries = groupFindings(getFilteredFindings(listed));
   if (selectedFindingId && !state._findingsEntries.some((finding) => finding.id === selectedFindingId)) {
     clearFindingDetail();
   }
 
   if (!state._findingsEntries.length) {
-    const message = findingsData.length
-      ? "No findings match your filters."
-      : "No findings yet. Browse with the proxy to start scanning.";
+    const message = listed.length ? "No findings match your filters."
+      : els.scannerQuickToggle && !els.scannerQuickToggle.classList.contains("active")
+        ? 'Passive scan is off <button class="secondary-action" type="button" data-scan-on>Turn on</button>'
+        : "No findings yet";
     writeRows(els.findingsBody, `<tr class="empty-row"><td colspan="6">${message}</td></tr>`);
     return;
   }
@@ -13215,6 +14174,11 @@ function renderFindingsVirtual() {
     const rows = [];
     for (let i = startIdx; i < endIdx; i++) {
       const f = entries[i];
+      const group = state._findingsGroups?.get(f.id);
+      const count = group?.first === f ? group.findings.length : 1;
+      const title = count > 1
+        ? `<div class="findings-title"><span>${escapeHtml(f.title)}</span><button type="button" class="detail-chip findings-count" tabindex="-1" aria-expanded="${state._findingsOpenGroups.has(group.key)}">×${count.toLocaleString()}</button></div>`
+        : escapeHtml(f.title);
       const selected = !hasQuery && f.id === selectedFindingId ? " selected" : "";
       // HTTPS captured through CONNECT keeps the tunnel's ":443", which Replay
       // and scans store without, so leave the default port out as History does.
@@ -13223,11 +14187,11 @@ function renderFindingsVirtual() {
       // so updateFindingsSelection() cannot desync writeRows()'s snapshot.
       rows.push(`<tr class="history-row${selected}" data-finding-id="${f.id}" data-record-id="${f.record_id}">
         <td class="findings-col-severity"><span class="severity-badge ${severityClass(f.severity)}">${severityLabel(f.severity)}</span></td>
-        <td class="findings-col-category">${escapeHtml(f.category)}</td>
-        <td class="findings-col-title">${escapeHtml(f.title)}</td>
+        <td class="findings-col-category">${escapeHtml(findingCategoryName(f.category))}</td>
+        <td class="findings-col-title${group && group.first !== f ? " findings-under" : ""}">${title}</td>
         <td class="findings-col-host">${escapeHtml(displayHost(f.host, f.scheme || "https"))}</td>
         <td class="findings-col-path">${escapeHtml(f.path)}</td>
-        <td class="findings-col-time">${escapeHtml(formatTimestamp(f.found_at))}</td>
+        <td class="findings-col-time" title="${escapeHtml(formatTimestamp(f.found_at))}">${escapeHtml(formatRowTime(f.found_at))}</td>
       </tr>`);
     }
 
@@ -13275,6 +14239,7 @@ async function loadFindingDetail(id) {
     try {
       const tRes = await fetch(transactionPath(finding.record_id, sessionId));
       if (!isCurrent()) return;
+      if (tRes.status === 404) state._clearedFindingId = finding.id;
       if (tRes.ok) {
         record = await tRes.json();
         if (!isCurrent()) return;
@@ -13292,21 +14257,24 @@ async function loadFindingDetail(id) {
 
 function showFindingDetail(finding, record) {
   if (!els.findingsDetailPanel) return;
-  setFindingDetailActionsEnabled(Boolean(finding.record_id));
-  if (els.findingsDetailPlaceholder) els.findingsDetailPlaceholder.classList.add("hidden");
-  if (els.findingsDetailContent) els.findingsDetailContent.classList.remove("hidden");
+  // A finding outlives its request, but the buttons need it.
+  const cleared = state._clearedFindingId === finding.id;
+  setFindingDetailActionsEnabled(Boolean(finding.record_id) && !cleared);
+  openFindingDetailPane();
 
   // Header info
   els.findingsDetailSeverity.className = `severity-badge ${severityClass(finding.severity)}`;
   els.findingsDetailSeverity.textContent = severityLabel(finding.severity);
-  els.findingsDetailCategory.textContent = finding.category;
+  els.findingsDetailCategory.textContent = findingCategoryName(finding.category);
   els.findingsDetailTitle.textContent = finding.title;
 
   // Description + evidence
   renderFindingDescription(finding);
+  showFindingCheck(finding, record);
 
-  // Jump button — store record_id
-  els.findingsDetailJump.dataset.recordId = finding.record_id;
+  // Jump button — store record_id, which the keys and the panes' menu read too
+  if (cleared) delete els.findingsDetailJump.dataset.recordId;
+  else els.findingsDetailJump.dataset.recordId = finding.record_id;
 
   // Render request/response with highlight
   const evidence = finding.evidence || "";
@@ -13349,28 +14317,165 @@ function showFindingDetail(finding, record) {
     renderFindingDescription(finding, fallbackLocation);
     scrollFindingLocationIntoView(finding.location || fallbackLocation);
   } else {
+    const reqNote = cleared ? "This request is no longer in HTTP." : "Could not read this request.";
+    const resNote = cleared ? "" : reqNote;
     if (els.findingsReqCM) {
-      updateCodePaneCM("findingsReq", els.findingsReqCM, "Transaction not available.", { mode: "http" });
+      updateCodePaneCM("findingsReq", els.findingsReqCM, reqNote, { mode: "http" });
     } else if (els.findingsReqView) {
-      els.findingsReqView.innerHTML = '<span class="code-line code-line-empty">Transaction not available.</span>';
+      els.findingsReqView.innerHTML = `<span class="code-line code-line-empty">${reqNote}</span>`;
       if (els.findingsReqLines) els.findingsReqLines.textContent = "";
     }
     if (els.findingsResCM) {
-      updateCodePaneCM("findingsRes", els.findingsResCM, "Transaction not available.", { mode: "http" });
+      updateCodePaneCM("findingsRes", els.findingsResCM, resNote, { mode: "http" });
     } else if (els.findingsResView) {
-      els.findingsResView.innerHTML = '<span class="code-line code-line-empty">Transaction not available.</span>';
+      els.findingsResView.innerHTML = `<span class="code-line code-line-empty">${resNote}</span>`;
       if (els.findingsResLines) els.findingsResLines.textContent = "";
     }
     resetFindingsSearchUi({ lineCount: 1 });
   }
 }
 
+// What came of sending a finding again, in the server's words. Only a finding
+// that was written with a control has it, and only that one has Retest.
+// `compared` has the records of the control and of the attack while their
+// responses are on screen.
+function showFindingCheck(finding, record, compared = null) {
+  const check = finding?.check;
+  state._findingCheck = check ? { finding, record, compared } : null;
+  if (!els.findingsDetailCheck) return;
+  els.findingsDetailCheck.hidden = !check;
+  els.findingsDetailRetest.hidden = !check;
+  const line = els.findingsDetailCheck.querySelector("button");
+  const last = check?.last;
+  line.textContent = last
+    ? [last.says, last.sign_in && `as ${last.sign_in}`, formatRowTime(last.at)].filter(Boolean).join(" · ")
+    : "Not checked";
+  // Retest sends the control too, and only the request of the finding is on screen.
+  line.title = compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
+  line.setAttribute("aria-pressed", String(Boolean(compared)));
+  showFindingSending();
+  const names = compared ? ["Control response", "Attack response"] : ["Request", "Response"];
+  [els.findingsReqSearchInput, els.findingsResSearchInput].forEach((input, index) => {
+    input.closest(".findings-pane").querySelector("strong").textContent = names[index];
+    input.placeholder = `Search ${names[index].toLowerCase()}`;
+    input.parentElement.setAttribute("aria-label", input.placeholder);
+  });
+}
+
+// The answer to the control beside the answer to the attack, where the request
+// and its response are. The captured ones stand in for what was not sent again.
+async function compareFindingCheck() {
+  const shown = state._findingCheck;
+  if (!shown) return;
+  const { finding, record } = shown;
+  if (shown.compared) {
+    showFindingDetail(finding, record);
+    return;
+  }
+  const { check, record_id: captured } = finding;
+  const sessionId = currentSessionId();
+  const isCurrent = () => state._findingCheck === shown && sessionId === currentSessionId();
+  try {
+    const ids = [check.last?.control_id || check.control_id, check.last?.attack_id || captured];
+    const [control, attack] = await Promise.all(ids.map(async (id) => {
+      const response = await fetch(transactionPath(id, sessionId));
+      await requireOkResponse(response, "The response is no longer in HTTP.");
+      return response.json();
+    }));
+    const { changes, note } = await compareResponses(control, attack);
+    if (!isCurrent()) return;
+    // An owner of its own takes the marks of these two away with their text.
+    const show = (key, container, it, ...search) => updateFindingsCodePaneCM(
+      key, container, buildFindingsRawMessage(it, "response"), "", {}, ...search, "finding-check",
+    );
+    show("findingsReq", els.findingsReqCM, control, els.findingsReqSearchInput, els.findingsReqSearchMeta);
+    show("findingsRes", els.findingsResCM, attack, els.findingsResSearchInput, els.findingsResSearchMeta);
+    markFindingChanges(changes, attack);
+    showFindingCheck(finding, record, { records: [control, attack], note });
+  } catch (error) {
+    if (isCurrent()) handleFindingActionError(error);
+  }
+}
+
+function markFindingChanges(changes, record) {
+  const { view } = getCMView("findingsRes");
+  const { field, set } = SniperReplayChanges.changesField(CM);
+  const placed = SniperReplayChanges.placeChanges(
+    changes, view.state.doc.toString(), readableMessage(record.response).body_preview || "",
+  );
+  view.dispatch({ effects: CM.StateEffect.appendConfig.of(field) });
+  view.dispatch({ effects: set.of(placed) });
+  const first = placed.ranges.find((range) => !range.noise)?.from ?? placed.notes[0]?.at;
+  if (first !== undefined) view.dispatch({ effects: CM.EditorView.scrollIntoView(first, { y: "nearest", yMargin: 40 }) });
+}
+
+function retestFinding() {
+  const { finding, record } = state._findingCheck || {};
+  if (!record) return undefined;
+  const sessionId = currentSessionId();
+  // What the server sends three times, by the same list.
+  if (["GET", "HEAD", "OPTIONS", "TRACE"].includes(record.method)) return sendFindingAgain(finding, sessionId);
+  showConfirmDialog(
+    `${record.method} ${record.host}${record.path} can change something. It is sent once, without the control.`,
+    () => withButtonProgress(els.findingsDetailRetest, () => sendFindingAgain(finding, sessionId, "?once=true")),
+    { title: "Retest", confirmLabel: "Send", confirmClass: "primary-action" },
+  );
+  return undefined;
+}
+
+// The requests go out whatever the person looks at meanwhile. So a second press
+// waits for the answer, and a refusal, which is kept nowhere, is always said.
+async function sendFindingAgain({ id, title }, sessionId, once = "") {
+  const sending = state._findingsSending ||= new Set();
+  if (sending.has(id)) return;
+  sending.add(id);
+  const isOpen = () => state._findingCheck?.finding.id === id;
+  try {
+    const path = `/api/findings/${encodeURIComponent(id)}/retest${once}`;
+    const response = await fetch(sessionWritePath(path, sessionId), { method: "POST" })
+      .finally(() => sending.delete(id));
+    await requireOkResponse(response, "Could not send the request again.");
+    const last = await response.json();
+    if (isOpen()) takeFindingCheck({ ...state._findingCheck.finding.check, last });
+  } catch (error) {
+    const isOnScreen = isOpen() && state.activeTool === "proxy" && state.activeProxyTab === "findings";
+    if (sessionId === currentSessionId()) {
+      handleFindingActionError(isOnScreen ? error : new Error(`${title}: ${error.message}`));
+    }
+  }
+  if (isOpen()) showFindingSending();
+}
+
+function showFindingSending() {
+  const isSending = Boolean(state._findingsSending?.has(state._findingCheck?.finding.id));
+  const { findingsDetailRetest: button, findingsDetailJump: jump } = els;
+  button.disabled = isSending || jump.disabled;
+  for (const name of ["is-working", "is-working-shown"]) button.classList.toggle(name, isSending);
+}
+
+function takeFindingCheck(check) {
+  const { finding, record, compared } = state._findingCheck;
+  // The two responses on screen are of the send before.
+  (compared ? showFindingDetail : showFindingCheck)({ ...finding, check }, record);
+}
+
+// The agent and sniper-cli check a finding too, also the one that is open.
+async function refreshFindingCheck() {
+  const shown = state._findingCheck;
+  if (!shown) return;
+  const { id, check } = shown.finding;
+  const response = await fetch(sessionQueryPath(`/api/findings/${encodeURIComponent(id)}`));
+  if (!response.ok) return;
+  const newer = (await response.json()).check;
+  if (state._findingCheck === shown && newer?.last?.at !== check.last?.at) takeFindingCheck(newer);
+}
+
 // The evidence is its own decoration layer, not a search: drawn through the
 // search slot, the first query typed replaced it and clearing that query left
 // the pane with no evidence at all.
-function updateFindingsCodePaneCM(key, container, text, evidence, finding, searchInput, searchMeta) {
+function updateFindingsCodePaneCM(key, container, text, evidence, finding, searchInput, searchMeta, owner) {
   const evidenceRanges = findingEvidenceRanges(text, { ...finding, evidence });
-  const result = updateCodePaneCM(key, container, text, { mode: "http", evidenceRanges });
+  const result = updateCodePaneCM(key, container, text, { mode: "http", evidenceRanges, owner });
   if (searchInput) searchInput.value = "";
   if (searchMeta) searchMeta.innerHTML = buildSearchMeta(result.lineCount, result.matchCount);
   const cv = getCMView(key);
@@ -13398,7 +14503,8 @@ function renderFindingDescription(finding, fallbackLocation = null) {
   const text = lineBreak < 0
     ? `<span class="findings-desc-text">${escapeHtml(detail)}</span>`
     : `<details class="findings-desc-more"><summary class="findings-desc-summary">${escapeHtml(detail.slice(0, lineBreak))}</summary><div class="findings-desc-rest">${escapeHtml(detail.slice(lineBreak + 1))}</div></details>`;
-  els.findingsDetailDesc.innerHTML = `${locationHtml}${text}`;
+  // A person may add a finding without a note.
+  els.findingsDetailDesc.innerHTML = detail ? `${locationHtml}${text}` : locationHtml;
 }
 
 function normalizeFindingLocation(location) {
@@ -13417,7 +14523,7 @@ function formatFindingLocationLabel(location) {
   if (!location) return "";
   const side = location.side === "request" ? "Request" : "Response";
   const section = location.section
-    ? location.section.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase())
+    ? location.section.replace(/_/g, " ")
     : "";
   if (location.line) {
     return section ? `${side} line ${location.line} · ${section}` : `${side} line ${location.line}`;
@@ -13619,7 +14725,7 @@ function jumpToTransaction(recordId) {
   // Called from other tools too (Templates' scan results), so the main panel
   // switches as well, not only Capture's tabs.
   renderToolPanels();
-  scheduleHistoryDetailLoading(recordId, "Loading selected transaction…", {
+  scheduleHistoryDetailLoading(recordId, "Loading the request…", {
     immediate: !hadRenderedDetail,
   });
   loadTransactionDetail(recordId, { isCurrent }).then(async (record) => {
@@ -13658,12 +14764,12 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
     return true;
   }
   if (!canUseSequenceCursorForHistoryPaging()) {
-    showToast("Use index sort to reveal this older transaction in HTTP History.", "info", 4000);
+    showToast("Sort by # to show this older request.", "info", 4000);
     return false;
   }
   const beforeSequence = sequenceCursorAfter(record.sequence);
   if (!beforeSequence) {
-    showToast("This transaction is outside the loaded HTTP History window.", "info", 4000);
+    showToast("This request is older than the loaded list.", "info", 4000);
     return false;
   }
 
@@ -13686,7 +14792,7 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
 
     const pageItems = jsonArray(page.items);
     if (!pageItems.some((item) => item?.id === record.id)) {
-      showToast("Current HTTP History filters hide this transaction.", "info", 4000);
+      showToast("A filter hides this request.", "info", 4000);
       return false;
     }
 
@@ -13701,7 +14807,7 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
   } catch (error) {
     if (!ownsReveal()) return null;
     console.error("Failed to reveal history transaction:", error);
-    showToast(error?.message || "Failed to reveal transaction in HTTP History.", "error", 5000);
+    showToast(error?.message || "Could not show the request in HTTP.", "error", 5000);
     return false;
   } finally {
     // Release our slot after selection changes without repainting the newer UI.
@@ -13734,7 +14840,7 @@ async function runFindingAction(kind, recordId, work) {
   const detailGeneration = findingsDetailGeneration;
   const navigationGeneration = state._findingsNavigationGeneration || 0;
   const findingId = selectedFindingId;
-  const buttonId = kind === "replay" ? "findingsDetailSendReplay" : "findingsDetailSendFuzzer";
+  const buttonId = { replay: "findingsDetailSendReplay", fuzzer: "findingsDetailSendFuzzer" }[kind];
   const action = { kind, recordId, progress: document.getElementById(buttonId)?._buttonProgress };
   // A superseded read no longer owns a button, even if it has not settled.
   // Retire the captured owner so same-button retries keep their newer progress.
@@ -13760,7 +14866,7 @@ async function sendFindingToReplay(recordId) {
   return runFindingAction("replay", recordId, async (sessionId, isCurrent) => {
     const response = await fetch(transactionPath(recordId, sessionId));
     if (!isCurrent()) return false;
-    await requireOkResponse(response, "Failed to load finding transaction.");
+    await requireOkResponse(response, "Could not load the finding's request.");
     if (!isCurrent()) return false;
     const record = await response.json();
     if (!isCurrent()) return false;
@@ -13820,7 +14926,7 @@ async function sendFindingToFuzzer(recordId) {
     openFuzzerFromRecordLoader(async () => {
       const response = await fetch(transactionPath(recordId, sessionId));
       if (!isCurrent()) return null;
-      await requireOkResponse(response, "Failed to load finding transaction.");
+      await requireOkResponse(response, "Could not load the finding's request.");
       if (!isCurrent()) return null;
       return response.json();
     }, isCurrent));
@@ -13882,7 +14988,7 @@ async function loadScannerConfig(sessionId = currentSessionId()) {
   try {
     const res = await fetch(sessionQueryPath("/api/scanner-config", sessionId));
     if (!scannerConfigContextIsCurrent(sessionId, stateGeneration)) return null;
-    await requireOkResponse(res, "Failed to load scanner settings.");
+    await requireOkResponse(res, "Could not load the scanner settings.");
     const payload = await res.json();
     if (!scannerConfigContextIsCurrent(sessionId, stateGeneration)) return null;
     const config = scannerConfigSnapshot(payload, sessionId);
@@ -13924,7 +15030,7 @@ async function saveScannerConfig(config, sessionId, expectedConfigToken) {
     if (res.status === 428) {
       throw new Error("Scanner settings version is missing. Reopen settings before saving.");
     }
-    await requireOkResponse(res, "Failed to save scanner settings.");
+    await requireOkResponse(res, "Could not save the scanner settings.");
     const payload = await res.json();
     if (!scannerConfigContextIsCurrent(sessionId, stateGeneration)) return null;
     const saved = scannerConfigSnapshot(payload, sessionId);
@@ -13980,7 +15086,7 @@ async function openScannerSettings() {
   } catch (error) {
     if (!isCurrent()) return;
     console.error(error);
-    showToast(error?.message || "Failed to load scanner settings.", "error");
+    showToast(error?.message || "Could not load the scanner settings.", "error");
   }
 }
 
@@ -14072,7 +15178,7 @@ function closeScannerSettings(returnFocus = true) {
   if (els.scannerSettingsBackdrop) {
     els.scannerSettingsBackdrop.classList.add("hidden");
   }
-  if (restoreFocus) restoreModalFocus(scannerSettingsReturnFocus, els.findingsSettingsButton);
+  if (restoreFocus) restoreModalFocus(scannerSettingsReturnFocus, els.findingsMoreButton);
   scannerSettingsReturnFocus = null;
 }
 
@@ -14106,7 +15212,7 @@ async function saveScannerSettingsFromModal() {
   } catch (error) {
     if (!isCurrent()) return;
     console.error(error);
-    showToast(`${error?.message || "Failed to save scanner settings."} Your draft is still here.`, "error");
+    showToast(`${error?.message || "Could not save the scanner settings."} Your draft is still here.`, "error");
   } finally {
     if (scannerSettingsSavePending === pending) scannerSettingsSavePending = null;
   }
@@ -14128,7 +15234,7 @@ async function refreshScannerQuickToggle() {
     if (!scannerConfigContextIsCurrent(sessionId, stateGeneration)
       || loadGeneration !== scannerConfigLoadGeneration || scannerQuickTogglePending) return;
     console.error(error);
-    showToast(error?.message || "Failed to load scanner settings.", "error");
+    showToast(error?.message || "Could not load the scanner settings.", "error");
   }
 }
 
@@ -14160,7 +15266,7 @@ async function saveScannerQuickToggle() {
   } catch (error) {
     if (!isCurrent()) return;
     console.error(error);
-    showToast(error?.message || "Failed to save scanner settings.", "error");
+    showToast(error?.message || "Could not save the scanner settings.", "error");
     syncQuickToggle(previousEnabled);
   } finally {
     if (scannerQuickTogglePending === pending) {
@@ -14176,6 +15282,8 @@ function syncQuickToggle(enabled) {
     els.scannerQuickToggle.title = enabled
       ? "Scanning new traffic. Click to stop; existing findings stay."
       : "Not scanning new traffic. Click to resume.";
+    // An empty list says whether anything is looked for.
+    if (!findingsData.length) renderFindings();
   }
 }
 
@@ -14229,13 +15337,16 @@ function findingsArrowNav(direction) {
   const f = entries[nextIdx];
   selectedFindingId = f.id;
   updateFindingsSelection(f.id);
+  keepFindingInView(nextIdx);
+  loadFindingDetail(f.id);
+}
 
-  // Scroll into view
+function keepFindingInView(index) {
   const shell = els.findingsBody.closest(".history-table-shell");
   if (shell && shell.clientHeight > 0) {
     const headerHeight = els.findingsBody.closest("table")?.tHead?.getBoundingClientRect().height || 0;
     const rowHeight = getFindingsRowHeight({ refreshLayout: true });
-    const rowTop = nextIdx * rowHeight;
+    const rowTop = index * rowHeight;
     const rowBottom = headerHeight + rowTop + rowHeight;
     const viewTop = shell.scrollTop;
     const viewBottom = viewTop + shell.clientHeight;
@@ -14247,7 +15358,6 @@ function findingsArrowNav(direction) {
       if (nextScrollTop !== viewTop) shell.scrollTop = nextScrollTop;
     }
   }
-  loadFindingDetail(f.id);
 }
 
 async function loadOastCallbacks() {
@@ -14259,7 +15369,7 @@ async function loadOastCallbacks() {
     fetch(sessionQueryPath("/api/oast/callbacks", sessionId)),
     fetch(sessionQueryPath("/api/oast/status", sessionId)),
   ]);
-  await requireOkResponse(cbRes, "Failed to load OAST callbacks.");
+  await requireOkResponse(cbRes, "Could not load the OAST callbacks.");
   const callbacks = jsonArray(await cbRes.json());
   if (sessionId !== currentSessionId()
     || state._oastLoadGeneration !== generation
@@ -14275,26 +15385,21 @@ async function loadOastCallbacks() {
   updateOastBadge();
   // Update registration status display
   try {
-    await requireOkResponse(statusRes, "Failed to load OAST status.");
+    await requireOkResponse(statusRes, "Could not load the OAST status.");
     const status = await statusRes.json() || {};
     if (sessionId !== currentSessionId()
       || state._oastLoadGeneration !== generation
       || (workspaceGeneration !== null && workspaceGeneration !== workspaceStateGeneration)) {
       return;
     }
-    const el = document.getElementById("oastStatusText");
-    if (el) {
-      const line = oastStatusLine(status, state.runtime);
-      el.textContent = line.text;
-      el.className = `oast-status-text ${line.registered ? "registered" : "not-registered"}`;
-    }
+    showOastStatus(oastStatusLine(status, state.runtime));
   } catch (_) { /* ignore status fetch errors */ }
 }
 
-// The line under Callbacks: off, missing its server, why the last poll failed,
+// The status before the payload: off, missing its server, why the last poll failed,
 // registered, or the custom server it polls. Provider names are the Settings select's.
 function oastStatusLine(status, runtime) {
-  if (!runtime?.oast_enabled) return { text: "Off", registered: false };
+  if (!runtime?.oast_enabled) return { text: "Turn on OAST", registered: false };
   // Callbacks are polled for one session only.
   if (sessionFeed(currentSessionId()).kind !== "main") {
     return { text: "Polled only in the session the proxy records into", registered: false };
@@ -14316,12 +15421,33 @@ function oastStatusLine(status, runtime) {
   return { text: `${provider} · ${host}`, registered: false };
 }
 
+function openCaptureSettings(sectionId) {
+  setActiveProxyTab("proxy-settings");
+  renderProxyPanels();
+  document.getElementById(sectionId)?.scrollIntoView({ block: "start" });
+}
+
+function showOastStatus({ text, registered }) {
+  const status = document.getElementById("oastStatusText");
+  if (!status) return;
+  status.textContent = text;
+  status.title = `${text}\nOpen its settings`;
+  status.classList.toggle("registered", registered);
+}
+
 function bindOastTable() {
   if (!els.oastTableBody) return;
+  document.getElementById("oastStatusText").addEventListener("click", () => openCaptureSettings("captureSettingsOast"));
+  bindStackListResizer(document.getElementById("oastStackResizer"));
   els.oastTableBody.addEventListener("click", (event) => {
     const row = event.target.closest("tr[data-oast-id]");
     if (!row) return;
     selectOastCallback(row.dataset.oastId);
+  });
+  els.oastDetailClose.addEventListener("click", () => {
+    state.selectedOastId = null;
+    clearOastDetail();
+    renderOastCallbacks();
   });
   document.querySelectorAll("[data-oast-sort]").forEach((button) => {
     button.addEventListener("click", () => toggleOastSort(button.dataset.oastSort));
@@ -14358,6 +15484,7 @@ function selectOastCallback(id) {
   state.selectedOastId = id;
   loadOastDetail(id).catch(handleOastActionError);
   renderOastCallbacks();
+  els.oastTableBody.querySelector("tr.selected")?.scrollIntoView({ block: "nearest" });
 }
 
 function moveOastSelection(step) {
@@ -14367,7 +15494,6 @@ function moveOastSelection(step) {
   const next = list[at < 0 ? 0 : clamp(at + step, 0, list.length - 1)];
   if (next.id === state.selectedOastId) return;
   selectOastCallback(next.id);
-  els.oastTableBody.querySelector("tr.selected")?.scrollIntoView({ block: "nearest" });
 }
 
 function renderOastCallbacks() {
@@ -14383,13 +15509,23 @@ function renderOastCallbacks() {
     ? sortedOastCallbacks().map((cb) => {
         const selected = cb.id === state.selectedOastId ? "selected" : "";
         return `<tr class="history-row ${selected}" data-oast-id="${cb.id}">
-          <td>${escapeHtml(formatTimestamp(cb.received_at))}</td>
+          <td title="${escapeHtml(formatTimestamp(cb.received_at))}">${escapeHtml(formatRowTime(cb.received_at))}</td>
           <td>${escapeHtml(cb.protocol.toUpperCase())}</td>
           <td>${escapeHtml(cb.remote_addr)}</td>
           <td>${escapeHtml(cb.correlation_id)}</td>
         </tr>`;
       }).join("")
     : '<tr class="empty-row"><td colspan="4">No callbacks yet.</td></tr>');
+  renderOastBar();
+}
+
+// Only what there is to do: with OAST off, to turn it on.
+function renderOastBar() {
+  const on = Boolean(state.runtime?.oast_enabled);
+  els.oastPayloadBox.classList.toggle("hidden", !on);
+  els.oastGenerateButton.classList.toggle("hidden", !on);
+  els.oastCopyPayloadButton.classList.toggle("hidden", !on || !els.oastPayloadText.value);
+  els.oastMore.hidden = !state.oastCallbacks.length;
 }
 
 function updateOastBadge(count = state.oastCallbacks.length) {
@@ -14398,14 +15534,22 @@ function updateOastBadge(count = state.oastCallbacks.length) {
   els.oastBadge.classList.toggle("hidden", count === 0);
 }
 
+// With no callback selected the list has all the room.
+function showOastDetail(title, text, time = "") {
+  if (!els.oastDetailView) return;
+  els.oastDetailTitle.textContent = title;
+  els.oastDetailTitle.title = time;
+  els.oastSentIn.replaceChildren();
+  els.oastDetailView.textContent = text;
+  els.oastDetail.hidden = !title;
+}
+
 function clearOastDetail() {
-  if (els.oastDetailView) els.oastDetailView.textContent = "";
-  if (els.oastDetailTitle) els.oastDetailTitle.textContent = "No callback selected";
+  showOastDetail("", "");
 }
 
 function renderOastDetailLoading() {
-  if (els.oastDetailView) els.oastDetailView.textContent = "Loading selected OAST callback…";
-  if (els.oastDetailTitle) els.oastDetailTitle.textContent = "Loading callback";
+  showOastDetail("Loading callback", "Loading…");
 }
 
 function resetOastUiState() {
@@ -14418,11 +15562,7 @@ function resetOastUiState() {
   renderOastCallbacks();
   updateOastBadge();
   clearOastDetail();
-  const status = document.getElementById("oastStatusText");
-  if (status) {
-    status.textContent = "Not configured";
-    status.className = "oast-status-text not-registered";
-  }
+  showOastStatus({ text: "OAST", registered: false });
 }
 
 function handleOastActionError(error) {
@@ -14452,21 +15592,64 @@ async function loadOastDetail(id) {
     || state._oastDetailGeneration !== generation) {
     return;
   }
-  if (els.oastDetailTitle) els.oastDetailTitle.textContent = `${cb.protocol.toUpperCase()} from ${cb.remote_addr}`;
-  if (els.oastDetailView) {
-    els.oastDetailView.textContent = [
-      `Protocol: ${cb.protocol}`,
-      `Remote: ${cb.remote_addr}`,
-      `Correlation ID: ${cb.correlation_id}`,
-      `Received: ${cb.received_at}`,
-      '',
-      '--- Raw Data ---',
-      cb.raw_data || '(empty)',
-    ].join('\n');
+  showOastDetail(`${cb.protocol.toUpperCase()} from ${cb.remote_addr} · ${formatTimestamp(cb.received_at)}`,
+    cb.raw_data || "No data.", cb.received_at);
+  await showOastSentIn(cb, () => sessionId === currentSessionId()
+    && state.selectedOastId === id && state._oastDetailGeneration === generation);
+}
+
+// The requests that carried the payload which called back. Replay and the
+// Fuzzer record what they send in History too; a Replay tab still has its last
+// request when History has let go of it.
+async function showOastSentIn(cb, isCurrent) {
+  const id = cb.correlation_id;
+  // A server of one's own may count its calls, and a short number is anywhere.
+  if (!(id?.length >= 8)) return;
+  const params = new URLSearchParams({
+    session_id: currentSessionId(), value: id, sides: "url,headers,request-body", context: "0",
+    hide_connect: "true", max_matches: "1000", byte_budget: String(1024 ** 3),
+  });
+  const response = await fetch(`/api/transactions-search?${params}`);
+  if (!response.ok || !isCurrent()) return;
+  const { transactions } = await response.json();
+  if (!isCurrent()) return;
+  const sent = transactions.filter((hit) => hit.matches.some((match) => match.side !== "response-headers"))
+    .map((hit) => [`#${hit.sequence} ${hit.method} ${hit.path}`, hit.host + hit.path, () => jumpToTransaction(hit.id)]);
+  if (!sent.length) {
+    for (const tab of state.replayTabs) {
+      const { request, method, host, path } = tab.responseRecord || {};
+      if (!request || !JSON.stringify([host, path, request]).toLowerCase().includes(id.toLowerCase())) continue;
+      sent.push([`Replay ${method} ${path}`, host + path, () => openReplayTab(tab.id)]);
+    }
   }
+  els.oastSentIn.replaceChildren(...sent.map(([name, title, open]) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "tcp-listener-link";
+    button.textContent = `Sent in ${name}`;
+    button.title = title;
+    button.addEventListener("click", open);
+    return button;
+  }));
 }
 
 async function generateOastPayload() {
+  const payload = await requestOastPayload();
+  if (!payload) return;
+  const field = els.oastPayloadText;
+  field.value = payload;
+  renderOastBar();
+  try {
+    await copyTextToClipboard(payload);
+    showToast("Copied OAST payload");
+  } catch (_error) {
+    field.focus();
+    field.select();
+    showToast("Payload ready");
+  }
+}
+
+async function requestOastPayload() {
   const serverUrl = (state.runtime.oast_server_url || "").trim();
   if (!state.runtime.oast_enabled) {
     showToast("Enable OAST in Settings before generating a payload", "error");
@@ -14483,17 +15666,13 @@ async function generateOastPayload() {
     return;
   }
   const data = await response.json();
-  if (sessionId !== currentSessionId()) {
-    return;
-  }
-  if (els.oastPayloadText) els.oastPayloadText.value = data.payload;
-  showToast(`OAST payload: ${data.payload}`);
+  return sessionId === currentSessionId() ? data.payload : undefined;
 }
 
 async function clearOastCallbacks() {
   const sessionId = currentSessionId();
   const response = await fetch(sessionWritePath("/api/oast/callbacks/clear", sessionId), { method: "POST" });
-  await requireOkResponse(response, "Failed to clear OAST callbacks.");
+  await requireOkResponse(response, "Could not clear the OAST callbacks.");
   if (sessionId !== currentSessionId()) {
     return;
   }
@@ -14504,6 +15683,36 @@ async function clearOastCallbacks() {
   renderOastCallbacks();
   updateOastBadge();
   clearOastDetail();
+}
+
+// Reads the captured requests of the session on screen again. Says whether it did.
+async function rescanFindings() {
+  const sessionId = currentSessionId();
+  const stateGeneration = findingsStateGeneration;
+  // A cleared or revisited session must not revive this older action's UI.
+  const isCurrent = () => sessionId === currentSessionId()
+    && stateGeneration === findingsStateGeneration;
+  try {
+    const response = await fetch(sessionWritePath("/api/findings/rescan", sessionId), { method: "POST" });
+    if (!isCurrent()) return;
+    await requireOkResponse(response, "Could not rescan the findings.");
+    if (!isCurrent()) return;
+    resetFindingsUiState();
+    const refreshGeneration = findingsStateGeneration;
+    const refreshed = await loadFindings();
+    if (
+      refreshed === false
+      && sessionId === currentSessionId()
+      && refreshGeneration === findingsStateGeneration
+    ) {
+      showToast("Rescan done, but the list is old. Open Findings again.", "error");
+    }
+    return true;
+  } catch (error) {
+    if (!isCurrent()) return;
+    console.error(error);
+    showToast(error?.message || "Could not rescan the findings.", "error");
+  }
 }
 
 function bindFindingsEvents() {
@@ -14529,16 +15738,28 @@ function bindFindingsEvents() {
   if (els.findingsBody) {
     els.findingsBody.addEventListener("click", (event) => {
       const row = event.target.closest("tr[data-finding-id]");
-      if (!row) return;
+      if (!row) {
+        if (!event.target.closest("[data-scan-on]")) return;
+        // The button goes with its row, so the switch that says the same has the focus.
+        els.scannerQuickToggle.focus();
+        els.scannerQuickToggle.click();
+        return;
+      }
       const id = row.dataset.findingId;
+      if (event.target.closest(".findings-count")) {
+        toggleFindingsGroup(id, !state._findingsOpenGroups.has(state._findingsGroups.get(id).key));
+        return;
+      }
       selectedFindingId = id;
       updateFindingsSelection(id);
       loadFindingDetail(id);
     });
     els.findingsBody.addEventListener("dblclick", (event) => {
       const row = event.target.closest("tr[data-finding-id]");
-      if (!row) return;
+      if (!row || event.target.closest(".findings-count")) return;
       const recordId = row.dataset.recordId;
+      // The first click has shown it: its request was cleared.
+      if (state._clearedFindingId === row.dataset.findingId) return;
       if (recordId) jumpToTransaction(recordId);
     });
   }
@@ -14569,50 +15790,54 @@ function bindFindingsEvents() {
     });
   }
   if (els.findingsRescanButton) {
-    onClickWithProgress(els.findingsRescanButton, async () => {
-      const sessionId = currentSessionId();
-      const stateGeneration = findingsStateGeneration;
-      // A cleared or revisited session must not revive this older action's UI.
-      const isCurrent = () => sessionId === currentSessionId()
-        && stateGeneration === findingsStateGeneration;
-      try {
-        const response = await fetch(sessionWritePath("/api/findings/rescan", sessionId), { method: "POST" });
-        if (!isCurrent()) return;
-        await requireOkResponse(response, "Failed to rescan findings.");
-        if (!isCurrent()) return;
-        resetFindingsUiState();
-        const refreshGeneration = findingsStateGeneration;
-        const refreshed = await loadFindings();
-        if (
-          refreshed === false
-          && sessionId === currentSessionId()
-          && refreshGeneration === findingsStateGeneration
-        ) {
-          showToast("Rescan completed, but findings could not be refreshed. Reopen the Findings tab to retry.", "error");
-        }
-      } catch (error) {
-        if (!isCurrent()) return;
-        console.error(error);
-        showToast(error?.message || "Failed to rescan findings.", "error");
-      }
-    });
+    // Its row is gone with the menu, so the ring turns on the ⋯.
+    onClickWithProgress(els.findingsRescanButton, () => withButtonProgress(els.findingsMoreButton, rescanFindings));
   }
   if (els.findingsClearButton) {
-    onClickWithProgress(els.findingsClearButton, async () => {
+    // Not a button that waits: one that is off cannot take the focus back.
+    els.findingsClearButton.addEventListener("click", async () => {
       const sessionId = currentSessionId();
-      try {
-        const response = await fetch(sessionWritePath("/api/findings/clear", sessionId), { method: "POST" });
-        await requireOkResponse(response, "Failed to clear findings.");
-        if (sessionId !== currentSessionId()) return;
-        resetFindingsUiState();
-      } catch (error) {
-        console.error(error);
-        showToast(error?.message || "Failed to clear findings.", "error");
-      }
+      const workspaceGeneration = workspaceStateGeneration;
+      const ownsWorkspace = () => sessionId === currentSessionId()
+        && workspaceGeneration === workspaceStateGeneration;
+      // What Active Scan or the agent found, and what came from a request that was
+      // cleared, is gone for good: Rescan reads captured requests alone.
+      const counts = await fetch(sessionQueryPath("/api/findings/count", sessionId))
+        .then((response) => (response.ok ? response.json() : null)).catch(() => null);
+      if (!ownsWorkspace()) return;
+      const lost = counts?.beyond_rescan;
+      const hidden = counts?.hidden;
+      const consequence = (lost == null ? "This cannot be undone."
+        : !lost ? "Rescan can find them again."
+          : `Rescan does not bring ${lost < counts.count ? `back ${lost.toLocaleString()} of them` : "them back"}.`)
+        + (hidden ? ` Sniper also forgets the ${hidden === 1 ? "one" : hidden.toLocaleString()} you hid.` : "");
+      showConfirmDialog(
+        consequence,
+        () => {
+          if (!ownsWorkspace()) {
+            showToast("Findings were not cleared because the session changed.", "error");
+            return;
+          }
+          return withButtonProgress(els.findingsMoreButton, async () => {
+            try {
+              const response = await fetch(sessionWritePath("/api/findings/clear", sessionId), { method: "POST" });
+              await requireOkResponse(response, "Could not clear the findings.");
+              if (sessionId !== currentSessionId()) return;
+              resetFindingsUiState();
+            } catch (error) {
+              console.error(error);
+              showToast(error?.message || "Could not clear the findings.", "error");
+            }
+          });
+        },
+        // A row can stand for many findings.
+        { title: counts?.count ? `Clear ${counts.count.toLocaleString()} finding${counts.count === 1 ? "" : "s"}?` : "Clear every finding?", confirmLabel: "Clear" },
+      );
     });
   }
 
   // Filters
+  Object.keys(BUILTIN_RULE_LABELS).forEach((category) => ensureFindingsCategoryOption(category));
   if (els.findingsFilterSeverity) {
     els.findingsFilterSeverity.addEventListener("change", () => renderFindings());
   }
@@ -14637,12 +15862,19 @@ function bindFindingsEvents() {
   document.addEventListener("keydown", (e) => {
     // Only handle when findings tab is active and owns unmodified arrow keys
     if (state.activeTool !== "proxy" || state.activeProxyTab !== "findings") return;
-    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Delete", "Backspace"].includes(e.key)) return;
     if (e.defaultPrevented || getActiveModalAction()) return;
     if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
     if (isEditableTarget(e.target)) return;
+    if (e.key === "Delete" || e.key === "Backspace") {
+      if (!selectedFindingId || state._hiddenFindings) return;
+      e.preventDefault();
+      hideFindings(findingsOfRow(selectedFindingId));
+    }
     if (e.key === "ArrowDown") { e.preventDefault(); findingsArrowNav(1); }
     if (e.key === "ArrowUp") { e.preventDefault(); findingsArrowNav(-1); }
+    if (e.key === "ArrowRight" && toggleFindingsGroup(selectedFindingId, true)) e.preventDefault();
+    if (e.key === "ArrowLeft" && toggleFindingsGroup(selectedFindingId, false)) e.preventDefault();
   });
 
   // Findings detail search
@@ -14739,6 +15971,11 @@ function bindFindingsEvents() {
   initFindingsResizer();
   applyFindingsColumnWidths();
   bindFindingsColumnResizers();
+  onClickWithProgress(els.findingsDetailRetest, retestFinding);
+  els.findingsDetailHide?.addEventListener("click", () => hideFindings([selectedFindingId], !state._hiddenFindings));
+  els.findingsHiddenButton?.addEventListener("click", () => showHiddenFindings(true));
+  els.findingsHiddenPill?.addEventListener("click", () => showHiddenFindings(false));
+  els.findingsDetailCheck?.querySelector("button").addEventListener("click", compareFindingCheck);
 }
 
 function applyFindingsColumnWidths() {
@@ -14817,7 +16054,6 @@ function renderProxyPanels() {
   const showProxySettings = state.activeProxyTab === "proxy-settings";
 
   els.proxyShell?.classList.toggle("findings-active", showFindings);
-  els.colorTagFilter.classList.toggle("hidden", !showHistory);
   els.filterBar.classList.toggle("hidden", !showHistory);
   els.trafficRegion.classList.toggle("hidden", !showHistory);
   els.historyWorkbenchResizer.classList.toggle("hidden", !showHistory);
@@ -14834,27 +16070,6 @@ function renderProxyPanels() {
   if (showFindings || (showHistory && state.httpShowFindings)) loadFindings();
 }
 
-// Set by a rail-tab click so the next render scrolls to that section once.
-let inspectorScrollIntent = false;
-
-// Highlight the rail tab for whichever section the user has scrolled to. Only
-// the button state is touched — calling renderInspectorPanels here would
-// scroll the panel again and fight the scroll in progress.
-function syncInspectorTabToScroll() {
-  if (state.inspectorCollapsed || !els.inspectorContent || !els.notesPanel) return;
-  const container = els.inspectorContent.getBoundingClientRect();
-  const notes = els.notesPanel.getBoundingClientRect();
-  // Notes is the trailing section and is often short, so scrolling to the very
-  // bottom still leaves its top well down the viewport. Treat it as current as
-  // soon as it comes into view rather than when it reaches some fraction.
-  const tab = notes.top < container.bottom - 8 ? "notes" : "inspector";
-  if (tab === state.activeInspectorTab) return;
-  state.activeInspectorTab = tab;
-  railTabs.forEach((railTab) => {
-    railTab.classList.toggle("active", railTab.dataset.inspectorTab === tab);
-  });
-}
-
 function renderInspectorPanels() {
   if (!els.lowerWorkbench) {
     return;
@@ -14863,25 +16078,8 @@ function renderInspectorPanels() {
   els.lowerWorkbench.classList.toggle("inspector-collapsed", state.inspectorCollapsed);
   // From the rail it is opened by.
   if (opens) slideIn(els.lowerWorkbench.querySelector(".inspector-layout"), "12px, 0");
-  railTabs.forEach((tab) => {
-    tab.classList.toggle("active", tab.dataset.inspectorTab === state.activeInspectorTab);
-  });
-  // Both tabs render into the same scroller, so selecting one scrolls to it.
-  // Inspector previously had no target and so did nothing when clicked. Only a
-  // click asks for this: the scroll spy also sets activeInspectorTab, and
-  // scrolling again from here would drag the view back to the section the user
-  // just scrolled away from.
-  if (!state.inspectorCollapsed && els.inspectorContent && inspectorScrollIntent) {
-    inspectorScrollIntent = false;
-    const target = state.activeInspectorTab === "notes" ? els.notesPanel : null;
-    window.requestAnimationFrame(() => {
-      if (target) {
-        target.scrollIntoView({ block: "start", behavior: "smooth" });
-      } else {
-        els.inspectorContent.scrollTo({ top: 0, behavior: "smooth" });
-      }
-    });
-  }
+  els.inspectorRailButton.classList.toggle("active", !state.inspectorCollapsed);
+  els.inspectorRailButton.setAttribute("aria-expanded", String(!state.inspectorCollapsed));
 }
 
 function renderInterceptStatus() {
@@ -14943,7 +16141,19 @@ function sessionProxyAddress(sessionId) {
   return feed.kind === "port" ? `127.0.0.1:${feed.port}` : null;
 }
 
+// A full disk leaves the requests in the list as they were, and a crash then
+// loses them. So the window says it for as long as it lasts.
+function renderUnsavedCapture() {
+  if (!els.captureUnsaved) return;
+  const reason = state.sessionActivity?.get(currentSessionId())?.unsaved;
+  els.captureUnsaved.classList.toggle("hidden", !reason);
+  // Written only when it changes: a screen reader reads each write.
+  const text = reason ? `Capture is not being saved: ${reason}` : "";
+  if (els.captureUnsaved.textContent !== text) els.captureUnsaved.textContent = text;
+}
+
 function updateProxyStatusIndicator(online = state.settings?.proxy_online) {
+  renderUnsavedCapture();
   const indicator = els.proxyStatusIndicator;
   if (!indicator) return;
   const feed = sessionFeed(currentSessionId());
@@ -14997,7 +16207,7 @@ async function runSessionFeedAction(action, sessionId) {
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/proxy-port`, {
     method: opening ? "POST" : "DELETE",
   });
-  await requireOkResponse(response, opening ? "Failed to open a port." : "Failed to close the port.");
+  await requireOkResponse(response, opening ? "Could not open a port." : "Could not close the port.");
   await refreshSessionFeeds();
 }
 
@@ -15028,16 +16238,139 @@ function renderSessionFeed() {
   updateProxyStatusIndicator();
   syncHttpCapturePill({ redrawSidebar: false });
   renderDashboard();
-  // An empty history names the feed and offers what changes it.
-  if (Array.isArray(state._historyEntries) && !state._historyEntries.length) renderHistory();
 }
 
-// Beside the browser button of an empty history: what makes traffic reach a
-// session that gets none.
+// What an empty history offers: the browser button, beside it what makes
+// traffic reach a session that gets none, or the way out of a paused capture.
 function emptySessionActions() {
-  if (sessionFeed(currentSessionId()).kind !== "none") return "";
+  const browser = "<span data-browser-launcher></span>";
+  if (sessionFeed(currentSessionId()).kind !== "none") {
+    const address = sessionProxyAddress(currentSessionId());
+    return state.runtime?.http_capture_enabled === false
+      ? '<button class="secondary-action" type="button" data-resume-capture>Resume</button>'
+      : `${browser}${address ? `<div class="empty-row-proxy">or use the proxy <button type="button" data-copy-proxy="${escapeHtml(address)}" title="Copy">${escapeHtml(address)}</button></div>` : ""}`;
+  }
   return `<button class="secondary-action" type="button" data-feed-action="record">${escapeHtml(recordHereLabel())}</button>`
-    + '<button class="secondary-action" type="button" data-feed-action="open-port">Open a port</button>';
+    + `<button class="secondary-action" type="button" data-feed-action="open-port">Open a port</button>${browser}`;
+}
+
+// The hosts whose HTTPS was to be read and was not. A client that does not take
+// Sniper's certificate leaves only a tunnel, and the table lists none of those.
+const UNREAD_REASONS = {
+  certificate_refused: "The app refused Sniper's certificate",
+  closed: "The app closed the connection",
+  silent: "The app sent nothing",
+  no_request: "The app closed the connection before a request",
+  handshake_failed: "The TLS handshake failed",
+};
+const UNREAD_CAUSES = {
+  ca_not_trusted: "Sniper's root CA is likely not installed on the device.",
+  pinned: "Other hosts are read, so the app likely pins its certificate.",
+};
+let unreadHostsTimer = 0;
+
+async function loadUnreadHosts() {
+  const sessionId = currentSessionId();
+  const read = state._unreadHostsRead = (state._unreadHostsRead || 0) + 1;
+  if (state.unreadHosts?.sessionId !== sessionId) state.unreadHosts = null;
+  renderUnreadHosts();
+  if (!sessionId) return;
+  try {
+    const response = await fetch(sessionQueryPath("/api/transactions/unread-hosts", sessionId));
+    await requireOkResponse(response, "Could not load the hosts that were not read.");
+    const unread = await response.json();
+    if (read !== state._unreadHostsRead || sessionId !== currentSessionId()) return;
+    state.unreadHosts = { sessionId, hosts: unread.hosts, cause: unread.likely_cause };
+    renderUnreadHosts();
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+// One page brings hundreds of rows. They are one reason to read the list again.
+function scheduleUnreadHosts() {
+  if (unreadHostsTimer || !isHttpHistoryVisible()) return;
+  unreadHostsTimer = window.setTimeout(() => {
+    unreadHostsTimer = 0;
+    loadUnreadHosts();
+  }, 1000);
+}
+
+function renderUnreadHosts() {
+  const count = state.unreadHosts?.hosts.length || 0;
+  els.historyUnread.classList.toggle("hidden", !count);
+  els.historyUnread.textContent = `${count.toLocaleString()} host${count === 1 ? "" : "s"} not read`;
+}
+
+// It stays as it was opened, whatever comes meanwhile: a row that moved under
+// the pointer would pass another host through.
+function showUnreadHosts(anchor) {
+  closeSessionContextMenu();
+  if (!state.unreadHosts) return;
+  const { sessionId, cause } = state.unreadHosts;
+  let hosts = state.unreadHosts.hosts;
+  const list = document.createElement("div");
+  list.className = "session-context-menu unread-hosts";
+  list.tabIndex = -1;
+  list.setAttribute("role", "dialog");
+  list.setAttribute("aria-label", "Hosts not read");
+  const draw = () => {
+    list.innerHTML = (cause ? `<p>${escapeHtml(UNREAD_CAUSES[cause])}</p>` : "")
+      + `<ul>${hosts.map(({ host, connections, last_at: last, reason }) => `<li><div><span title="${escapeHtml(host)}">${escapeHtml(host)}</span>`
+        + `<small>${escapeHtml(UNREAD_REASONS[reason])} · ${connections.toLocaleString()} connection${connections === 1 ? "" : "s"} · ${formatTimestamp(last)}</small></div>`
+        + `<button class="secondary-action" type="button" data-host="${escapeHtml(host)}" aria-label="Pass through ${escapeHtml(host)}">Pass through</button></li>`).join("")}</ul>`;
+  };
+  draw();
+  placeMenuAt(anchor, list);
+  // Not on a button: Enter pressed twice would pass a host through.
+  list.focus();
+  list.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    const button = event.target.closest("button[data-host]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await passHostThrough(sessionId, button.dataset.host);
+      hosts = hosts.filter(({ host }) => host !== button.dataset.host);
+      if (hosts.length) {
+        draw();
+        list.focus();
+      } else {
+        closeSessionContextMenu();
+        els.searchInput.focus();
+      }
+    } catch (error) {
+      console.error(error);
+      showToast(error?.message || "Could not pass the host through.", "error");
+      button.disabled = false;
+    }
+  });
+  list.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeSessionContextMenu();
+    anchor.focus();
+  });
+}
+
+async function passHostThrough(sessionId, host) {
+  // The write replaces the list, and sniper-cli may have added to it since this
+  // window read it.
+  const response = await fetch(sessionQueryPath("/api/runtime", sessionId));
+  await requireOkResponse(response, "Could not load the runtime settings.");
+  const { passthrough_hosts: passed } = await response.json();
+  const saved = await postRuntimeSettings("/api/runtime", {
+    session_id: sessionId,
+    expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
+    passthrough_hosts: [...(passed || []), host],
+  });
+  await requireOkResponse(saved, "Could not pass the host through.");
+  const runtime = await saved.json();
+  if (sessionId !== currentSessionId()) return;
+  state.runtime = runtime;
+  renderProxySettings();
+  await loadUnreadHosts();
 }
 
 function renderHistory(options = {}) {
@@ -15057,10 +16390,27 @@ function renderHistory(options = {}) {
   ].join(" · ");
   els.historyMeta.textContent = summary;
   els.historyMeta.title = summary;
+  const since = historySince();
+  els.historySince?.classList.toggle("hidden", !since);
+  if (since) {
+    els.historySinceLabel.textContent = `Since ${historySinceTime(since)}`;
+    els.historySinceLabel.title = formatTimestamp(since);
+  }
   renderSortHeaders();
+
+  // A row of another day says the day too, and its column is as wide as that.
+  const now = new Date();
+  state._historyDay = now.toDateString();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+  const olderDay = visibleEntries.some(({ item }) => item.started_at < today);
+  if (olderDay !== Boolean(state._historyOlderDay)) {
+    state._historyOlderDay = olderDay;
+    applyHistoryColumnWidths();
+  }
 
   // Store entries for virtual scroll
   state._historyEntries = visibleEntries;
+  renderHistoryFirst();
 
   // A save acknowledgement can arrive while an IME still owns the input.
   // Keep that node attached until editing ends; metadata and summaries above
@@ -15078,11 +16428,16 @@ function renderHistory(options = {}) {
     // how to get traffic in, so the way to do that is offered here and not only in
     // the toolbar. Any other empty list is a filter problem and keeps its message.
     const nothingCaptured = isSessionEmpty(hiddenConnectCount, paging);
+    const message = nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging);
+    const hidden = hiddenExtensionOfSearch();
+    const actions = nothingCaptured ? emptySessionActions()
+      : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>'
+        : hidden && message === `The filter hides ${hidden}.` ? `<button class="secondary-action" type="button" data-show-extension>Show ${escapeHtml(hidden)}</button>` : "";
     const emptyMarkup = `
       <tr class="empty-row">
-        <td colspan="${state.historyColumnOrder.length}">
-          ${escapeHtml(nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging))}
-          ${nothingCaptured ? `<div class="empty-row-action">${emptySessionActions()}<span data-browser-launcher></span></div>` : ""}
+        <td colspan="${shownHistoryColumns().length}">
+          ${escapeHtml(message)}
+          ${actions ? `<div class="empty-row-action">${actions}</div>` : ""}
         </td>
       </tr>
     `;
@@ -15123,7 +16478,8 @@ function renderHistoryVirtual() {
 
   const viewportHeight = shell.clientHeight;
   const totalCount = entries.length;
-  const colCount = state.historyColumnOrder.length;
+  const columns = shownHistoryColumns();
+  const colCount = columns.length;
   // Sticky headers still occupy table height; excluding them hides the final row.
   const headerHeight = els.historyTable.tHead?.getBoundingClientRect().height || 0;
   const requestedScrollTop = shell.scrollTop;
@@ -15147,7 +16503,7 @@ function renderHistoryVirtual() {
       const tagClass = item.color_tag
         ? ` tagged-${escapeHtml(item.color_tag)}`
         : state._historyFindings?.get(item.id)?.rowClass || "";
-      const cells = state.historyColumnOrder.map((colKey) => renderHistoryCell(colKey, item, entry)).join("");
+      const cells = columns.map((colKey) => renderHistoryCell(colKey, item, entry)).join("");
       rows.push(`<tr class="history-row ${selected}${tagClass}" data-id="${item.id}">${cells}</tr>`);
     }
 
@@ -15188,18 +16544,21 @@ function emptySessionMessage() {
   if (!address && sessionFeed(currentSessionId()).kind === "none") {
     return `No traffic reaches this session. The proxy on ${state.settings?.proxy_addr || "its port"} records into ${mainListenerSession()?.name || "another session"}.`;
   }
-  return `Nothing captured yet. Open a browser that already sends its traffic through Sniper, or point any client at ${address || "the proxy"}.`;
+  if (state.runtime?.http_capture_enabled === false) return "Capture is paused.";
+  return "No traffic yet";
 }
 
 function historyEmptyMessage(hiddenConnectCount, paging) {
   if (state.historyListError) {
-    return `HTTP History filter error: ${state.historyListError}`;
+    return `HTTP filter error: ${state.historyListError}`;
   }
   if (!paging.fullyLoaded || paging.loading || paging.hasMore) {
     return paging.loading
       ? "No loaded traffic matches yet. Older history is still loading."
       : "No loaded traffic matches yet. Older history will load as needed.";
   }
+  // With a text to look for, what helps is where it was looked for.
+  if (historySince() && !state.query) return `No matching requests since ${historySinceTime()}.`;
   if (hiddenConnectCount > 0) {
     // Hidden CONNECT totals are filter-scoped; a loaded-row fallback is weaker
     // still. Only current exact counts can establish what the whole session holds.
@@ -15211,11 +16570,34 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
       && paging.querySignature
       && isCurrentHistoryQuerySignature(paging.querySignature);
     if (onlyTunnels) {
-      return "Only CONNECT tunnels are retained in this session, and they are hidden from HTTP history. If you expected decrypted HTTPS traffic, check whether the client trusts the Sniper Root CA.";
+      return "This session has only CONNECT tunnels, which the list hides. To read HTTPS here, the client must trust the Sniper Root CA.";
     }
-    return "No HTTP traffic matches the current filter settings. CONNECT tunnels are hidden from HTTP history.";
+    return "No HTTP traffic matches the current filter settings. CONNECT tunnels are hidden from HTTP.";
   }
+  const hidden = hiddenExtensionOfSearch();
+  if (hidden) return `The filter hides ${hidden}.`;
+  const searched = state.query && historyBodySearch();
+  if (searched?.running) return "Searching bodies…";
+  if (searched) {
+    return searched.complete ? "Not found in hosts, paths, headers and bodies."
+      : "Not found in hosts, paths and headers, nor in the bodies that could be read.";
+  }
+  if (state.query || (state.filterSettings.searchTerm && !state.filterSettings.negativeSearch)) return HISTORY_TEXT_NOT_FOUND;
   return "No traffic matches the current filter settings.";
+}
+
+// The extension of the path that is searched for, as from the Site map, where
+// the filter hides that one.
+function hiddenExtensionOfSearch() {
+  return summaryMatchesHiddenExtensions({ path: state.query }, state.filterSettings) ? "" : extractSummaryPathExtension(state.query);
+}
+
+function showHiddenExtension() {
+  const shown = hiddenExtensionOfSearch();
+  const hiddenExtensions = state.filterSettings.hiddenExtensions.split(",").filter((it) => it.trim().toLowerCase() !== shown).join(",");
+  state.filterSettings = { ...state.filterSettings, hiddenExtensions };
+  scheduleUiSettingsSave();
+  scheduleRefresh({ resetScroll: true });
 }
 
 function updateHistorySelection(newId) {
@@ -15684,6 +17066,82 @@ function getSelectedCodePaneText() {
   return "";
 }
 
+// Cut, Copy and Paste of the menus that take the place of the system's: which
+// editor they act on, and the text that was selected when the menu opened.
+let menuEdit = null;
+
+function offerMenuEdits(menu, target) {
+  const key = Object.keys(_cmViews).find((name) => _cmViews[name]?.view.dom.contains(target));
+  const selection = window.getSelection();
+  // WebKit selects the word under a right-click, and the editor hears of it later.
+  const text = key ? getSelectedCMText(key)
+    || (_cmViews[key].view.dom.contains(selection?.anchorNode) ? selection.toString() : "") : "";
+  const editable = !!key && !!_cmViews[key]._editable;
+  const sought = text.trim();
+  const offered = {
+    cut: editable && !!text, copy: !!text, paste: editable && !!navigator.clipboard?.readText,
+    // A shorter text is everywhere, a longer one is no value.
+    find: sought.length >= 4 && sought.length <= 200 && !/[\r\n]/.test(sought),
+    oast: editable && !!state.runtime?.oast_enabled,
+  };
+  menuEdit = { key, text };
+  let any = false;
+  for (const button of menu.querySelectorAll?.("[data-edit-action]") || []) {
+    if (button.dataset.editAction === "find") button.textContent = `Find "${sought.length > 24 ? `${sought.slice(0, 24)}…` : sought}"`;
+    button.classList.toggle("hidden", !offered[button.dataset.editAction]);
+    any ||= offered[button.dataset.editAction];
+  }
+  menu.querySelector?.(".context-menu-edits")?.classList.toggle("hidden", !any);
+  return any;
+}
+
+// The Fuzzer's request has no menu but this one, so what is left out of it
+// leaves the system's.
+function showFuzzerContextMenu(event) {
+  const menu = document.getElementById("fuzzerContextMenu");
+  if (!offerMenuEdits(menu, event.target)) return;
+  event.preventDefault();
+  menu.classList.remove("hidden");
+  menu.style.left = `${Math.max(8, Math.min(event.clientX, window.innerWidth - menu.offsetWidth - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(event.clientY, window.innerHeight - menu.offsetHeight - 8))}px`;
+}
+document.getElementById("fuzzerRequestCM")?.addEventListener("contextmenu", showFuzzerContextMenu);
+document.addEventListener("click", () => document.getElementById("fuzzerContextMenu")?.classList.add("hidden"));
+
+async function runMenuEdit(action) {
+  const { key, text } = menuEdit || {};
+  if (action === "find") return findInHistory(text.trim()).catch(handleWorkspaceActionError);
+  const view = getCMView(key)?.view;
+  if (!view) return;
+  if (action === "oast") {
+    const payload = await requestOastPayload().catch(handleOastActionError);
+    if (payload && getCMView(key)?.view === view) view.dispatch({ ...view.state.replaceSelection(payload), userEvent: "input.paste" });
+    view.focus();
+    return;
+  }
+  try {
+    if (action !== "paste") await copyTextToClipboard(text);
+    if (action === "cut") view.dispatch({ ...view.state.replaceSelection(""), userEvent: "delete.cut" });
+  } catch (error) {
+    handleClipboardActionError(error);
+  }
+  if (action === "paste") {
+    try {
+      const pasted = await navigator.clipboard.readText();
+      if (getCMView(key)?.view === view) view.dispatch({ ...view.state.replaceSelection(pasted), userEvent: "input.paste" });
+    } catch (_) {
+      showToast(`Could not read the clipboard. Press ${formatShortcut("mod+v")} to paste.`, "error");
+    }
+  }
+  view.focus();
+}
+document.addEventListener("click", (event) => {
+  const action = event.target.closest?.("[data-edit-action]")?.dataset.editAction;
+  if (!action) return;
+  closeReplayContextMenu();
+  runMenuEdit(action);
+});
+
 function getSelectedCMText(targetPane) {
   const codeView = getCMView(targetPane);
   const view = codeView?.view;
@@ -15763,7 +17221,7 @@ function cancelHistoryDetailLoading() {
   }
 }
 
-function scheduleHistoryDetailLoading(id, message = "Loading selected transaction…", options = {}) {
+function scheduleHistoryDetailLoading(id, message = "Loading the request…", options = {}) {
   cancelHistoryDetailLoading();
   if (!id) return;
   const renderIfCurrent = () => {
@@ -15794,7 +17252,6 @@ function renderDetail(record, options = {}) {
   els.detailTitle.textContent = "Inspector";
   els.detailTags.innerHTML = "";
 
-  const protocolState = inferProtocolState(record);
   const request = record.request || {};
   const response = record.response || null;
   const requestHeaders = normalizedHeaders(request.headers);
@@ -15806,17 +17263,14 @@ function renderDetail(record, options = {}) {
     { label: "Path", value: record.path || "/" },
     ["Started", formatTimestamp(record.started_at)],
     ["Duration", `${record.duration_ms} ms`],
-    ["Host", record.host],
+    ["Host", `${record.scheme}://${displayHost(record.host, record.scheme)}`],
+    ["Protocol", recordProtocol(record)],
     ["Request size", formatSize(request.body_size)],
     ["Response size", formatSize(response?.body_size ?? 0)],
     ["MIME type", response?.content_type || request.content_type || "n/a"],
-    ["Notes", `${notes.length}`],
     ...(record.color_tag ? [["Color tag", record.color_tag]] : []),
-    ...(record.user_note ? [["User note", record.user_note]] : []),
   ];
 
-  els.attributesCount.textContent = String(attributes.length);
-  els.protocolStrip.innerHTML = renderProtocolStrip(protocolState);
   els.summaryList.innerHTML = renderSummaryRows(attributes);
 
   els.requestHeaderCount.textContent = String(requestHeaders.length);
@@ -15826,16 +17280,9 @@ function renderDetail(record, options = {}) {
     ? renderHeaderList(responseHeaders)
     : "<p class=\"empty-copy\">No response headers.</p>";
 
-  const noteParts = [];
-  if (record.user_note) {
-    noteParts.push(`<p class="user-note-display"><strong>Note:</strong> ${escapeHtml(record.user_note)}</p>`);
-  }
-  if (notes.length) {
-    noteParts.push(...notes.map((note) => `<p>${escapeHtml(note)}</p>`));
-  }
-  els.notesCard.innerHTML = noteParts.length
-    ? noteParts.join("")
-    : "<p>No notes.</p>";
+  const shownNotes = [record.user_note, ...notes].filter(Boolean);
+  els.notesCard.innerHTML = shownNotes.map((note) => `<p>${escapeHtml(note)}</p>`).join("");
+  els.notesPanel.classList.toggle("hidden", !shownNotes.length);
 
   renderViewTabs();
   renderMessagePanes();
@@ -15848,28 +17295,23 @@ function renderEmptyDetail(errorMessage = "") {
   state.historyDetailError = errorMessage;
   els.detailTitle.textContent = "Inspector";
   els.detailTags.innerHTML = "";
-  els.protocolStrip.innerHTML = renderProtocolStrip({ current: "HTTP/1", supportsHttp2: false });
-  els.attributesCount.textContent = "0";
   els.requestHeaderCount.textContent = "0";
   els.responseHeaderCount.textContent = "0";
-  els.summaryList.innerHTML = renderSummaryRows([
-    { label: "Status", value: errorMessage || "Select a transaction to inspect it." },
-  ]);
-  els.requestHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage || "Select a transaction from HTTP.")}</p>`;
-  els.responseHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage || "No response selected.")}</p>`;
-  els.notesCard.innerHTML = "<p>No notes.</p>";
+  // With no error the panes are blank: see .is-empty.
+  els.summaryList.innerHTML = renderSummaryRows([{ label: "Status", value: errorMessage }]);
+  els.requestHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage)}</p>`;
+  els.responseHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage)}</p>`;
+  els.notesPanel.classList.add("hidden");
   renderViewTabs();
   renderMessagePanes();
 }
 
-function renderLoadingDetail(message = "Loading selected transaction…") {
+function renderLoadingDetail(message = "Loading the request…") {
   state.selectedRecord = null;
   state.loadingDetailId = state.selectedId;
   state.historyDetailError = "";
   els.detailTitle.textContent = "Inspector";
   els.detailTags.innerHTML = "";
-  els.protocolStrip.innerHTML = renderProtocolStrip({ current: "HTTP/1", supportsHttp2: false });
-  els.attributesCount.textContent = "1";
   els.requestHeaderCount.textContent = "0";
   els.responseHeaderCount.textContent = "0";
   els.summaryList.innerHTML = renderSummaryRows([
@@ -15877,7 +17319,7 @@ function renderLoadingDetail(message = "Loading selected transaction…") {
   ]);
   els.requestHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(message)}</p>`;
   els.responseHeadersBody.innerHTML = "<p class=\"empty-copy\">Loading response details.</p>";
-  els.notesCard.innerHTML = "<p>No notes.</p>";
+  els.notesPanel.classList.add("hidden");
   renderViewTabs();
   renderMessagePanes();
 }
@@ -15974,9 +17416,9 @@ function mountServiceMapPacketViewer(container, { packet, row, isCurrent }) {
   const controller = createPacketViewerController({ panes, isCurrent: current,
     onMode(side, mode) { modes[side] = mode; draw(side); },
     onSearch(side, query) { searches[side] = query; const result = getCMView(panes[side].key)?.applySearch(query); if (result) panes[side].meta.innerHTML = buildSearchMeta(getCMView(panes[side].key).view.state.doc.lines, result.matchCount); },
-    onMenu(event) {
+    onMenu(event, side) {
       event.preventDefault();
-      paneMenuOpen?.(event, menuTarget);
+      paneMenuOpen?.(event, menuTarget, side);
     },
   });
   function draw(side) {
@@ -16035,12 +17477,13 @@ function renderMessagePanes() {
   const responseRecord = record && state.showOriginal.response && record.original_response
     ? originalResponseRecord(record)
     : record;
+  els.lowerWorkbench?.classList.toggle("is-empty", !record && !detailLoading && !state.historyDetailError);
   const requestText = requestRecord
     ? buildMessagePresentation("request", requestRecord)
-    : (state.historyDetailError || (detailLoading ? "Loading selected transaction…" : "Select a transaction from HTTP."));
+    : (state.historyDetailError || (detailLoading ? "Loading the request…" : ""));
   const responseText = responseRecord
     ? buildMessagePresentation("response", responseRecord)
-    : (state.historyDetailError || (detailLoading ? "Loading response details." : "No response selected."));
+    : (state.historyDetailError || (detailLoading ? "Loading response details." : ""));
 
   const reqMode = state.messageViews.request;
   const resMode = shownResponseView(state.messageViews.response, responseRecord?.response);
@@ -16078,7 +17521,7 @@ function renderMessagePanes() {
     evidenceRanges: responseEvidence,
     renderSubject: responseRecord ? { response: responseRecord.response || null,
       key: `${responseRecord.id}:${state.showOriginal.response}`, url: recordPageUrl(responseRecord) }
-      : { note: state.historyDetailError || (detailLoading ? "Loading response details." : "No response selected.") } });
+      : { note: state.historyDetailError || (detailLoading ? "Loading response details." : "") } });
 
 }
 
@@ -16121,7 +17564,7 @@ function renderResponsePreview({ view, editor, search }, active, subject) {
     return element;
   };
   if (model.truncated) {
-    banner("The body was cut at the preview limit, so this may be incomplete.");
+    banner("Part of the body is missing, so this may be incomplete.");
   }
   if (model.note !== undefined) {
     if (model.note) {
@@ -16365,7 +17808,9 @@ const RENDER_RESOURCE_REFERENCE = /<img\b|<link\b[^>]*stylesheet|url\(|<video\b[
 function recordPageUrl(record) {
   if (!record?.host) return null;
   try {
-    return new URL(`${record.scheme || "https"}://${record.host}${record.path || "/"}`).href;
+    // A target such as `*` or a whole URL is no path on the server that answered.
+    const path = record.path?.startsWith("/") ? record.path : "/";
+    return new URL(`${record.scheme || "https"}://${record.host}${path}`).href;
   } catch (_error) {
     return null;
   }
@@ -16649,28 +18094,70 @@ function handleInterceptDraftReadFailure(queue, status, { capture = false, owner
   const seed = response ? state.responseInterceptEditorSeedId : state.interceptEditorSeedId;
   const visible = response ? getVisibleResponseInterceptSummaries() : getVisibleRequestInterceptSummaries();
   if (!record || record.id !== id || seed !== id || !visible.some(item => item.id === id)) return;
-  const view = getCMView(response ? "interceptRes" : "interceptReq");
-  const editor = response ? els.interceptResponseEditor : els.interceptRequestEditor;
-  const text = view ? view.getText() : editor?.value;
-  // Only CM keeps a binary body's CR bytes, so only CM shows the body as bytes.
-  const bytes = Boolean(view);
-  const original = response ? buildEditableRawResponse(record.response, { bytes })
-    : buildEditableRawRequest(record.request, true, { bytes });
-  // Only a native textarea (or a view without exact line-ending tracking)
-  // normalizes line endings; SniperCodeView preserves exact CR/CRLF/LF bytes.
-  const normalize = value => (view?.preservesLineEndings ? value : value.replace(/\r\n?/g, "\n"));
-  const comparableOriginal = normalize(original);
   // Read at failure settlement so typing during the fetch is included. Empty
   // and invalid drafts are still edits; parsing belongs to explicit Forward.
-  state[key] = typeof text === "string" && normalize(text) !== comparableOriginal
+  const { text, edited } = interceptDraft(queue, record);
+  state[key] = edited
     ? { sessionId: currentSessionId(), workspaceGeneration: workspaceStateGeneration, id, owner: {}, text } : null;
 }
 
 function takeInterceptDraftRecovery(queue, record) {
   const draft = getInterceptDraftRecovery(queue);
-  if (!draft || record?.id !== draft.id) return null;
+  const kept = state.interceptDrafts.get(`${queue} ${record?.id}`);
+  state.interceptDrafts.delete(`${queue} ${record?.id}`);
+  if (!draft || record?.id !== draft.id) return kept?.text ?? null;
   state[queue === "response" ? "responseInterceptDraftRecovery" : "interceptDraftRecovery"] = null;
   return draft.text;
+}
+
+// An edit whose message leaves the screen waits here until its row is selected
+// again. The editor has the one that is on screen.
+function keepInterceptDraft(queue) {
+  const q = interceptQueueSpec(queue);
+  const id = state[q.selectedIdKey], record = state[q.recordKey], unread = state[q.draftKey];
+  if (!id) return;
+  if (record?.id === id && state[q.seedKey] === id) {
+    const draft = interceptDraft(queue, record);
+    if (draft.edited) state.interceptDrafts.set(`${queue} ${id}`, { queue, id, record, ...draft });
+    else state.interceptDrafts.delete(`${queue} ${id}`);
+  } else if (unread?.id === id && unread.workspaceGeneration === workspaceStateGeneration) {
+    state.interceptDrafts.set(`${queue} ${id}`, { queue, id, text: unread.text });
+  }
+}
+
+function heldMessageName({ queue, record }) {
+  const path = record.path ?? record.request.path;
+  const name = `${record.method ?? record.request.method} ${path.length > 60 ? `${path.slice(0, 60)}…` : path}`;
+  return queue === "response" ? `Response to ${name}` : name;
+}
+
+function clearInterceptDrafts() {
+  state.interceptDrafts.clear();
+  document.querySelectorAll(".lost-draft-notice").forEach((notice) => notice.remove());
+}
+
+// Its client gave up, or somebody else sent or dropped it. The text of an edit
+// exists nowhere but here.
+function offerLostInterceptDrafts(queue, items) {
+  for (const [key, draft] of state.interceptDrafts) {
+    if (draft.queue !== queue || state.interceptEditSending.has(draft.id) || items.some((item) => item.id === draft.id)) continue;
+    state.interceptDrafts.delete(key);
+    const { record, text } = draft;
+    if (!record) continue;
+    let edit = null;
+    if (queue === "request") {
+      // Replay takes a text that does not read as a request yet, too.
+      edit = { request: record.request, requestText: text };
+      try { edit = interceptDraftForReplay(draft, record.request); } catch (_error) { /* opened as it is */ }
+      if (replayRequestSizeError(edit.requestText, edit.request)) edit = null;
+    }
+    showActionToast(`${heldMessageName(draft)} is no longer held. Your edit was not sent.`,
+      edit ? "Open in Replay" : "Copy edit", () => edit ? openHeldRequestInReplay(edit.request, edit.requestText)
+        : copyTextToClipboard(text).then(() => showToast("Copied edit"), (error) => {
+          handleClipboardActionError(error);
+          return false;
+        }), "toast-warning lost-draft-notice");
+  }
 }
 
 function getInterceptDetailRead(queue) {
@@ -16731,6 +18218,7 @@ async function retrySelectedInterceptDetail() {
 function selectInterceptQueueItem(queue, id) {
   if (queue === "response") {
     if (state.selectedResponseInterceptId !== id) {
+      keepInterceptDraft("response");
       state.responseInterceptDraftRecovery = null;
       state.selectedResponseInterceptId = id;
       state.responseInterceptDetailRead = null;
@@ -16741,6 +18229,7 @@ function selectInterceptQueueItem(queue, id) {
     return loadResponseInterceptDetail(id, { explicit: true });
   }
   if (state.selectedInterceptId !== id) {
+    keepInterceptDraft("request");
     state.interceptDraftRecovery = null;
     state.selectedInterceptId = id;
     state.interceptDetailRead = null;
@@ -16778,6 +18267,7 @@ function updateInterceptQueueSelectionStatus(queue, items) {
   // Both queues poll independently; the hidden queue cannot rename or scroll
   // the shared keyboard surface while its detail read settles.
   if (!shell || state.interceptQueueTab !== queue) return;
+  els.interceptDetailPanel?.classList.toggle("is-empty", !items.length);
   const response = queue === "response";
   const label = response ? "Response" : "Request";
   const selectedId = response ? state.selectedResponseInterceptId : state.selectedInterceptId;
@@ -16813,6 +18303,7 @@ function scrollSelectedInterceptRowIntoView(queue) {
 
 function reconcileRequestInterceptSelection(visibleIntercepts = getVisibleRequestInterceptSummaries()) {
   if (!visibleIntercepts.some((item) => item.id === state.selectedInterceptId)) {
+    keepInterceptDraft("request");
     state.interceptDraftRecovery = state.interceptDetailRead = state.selectedInterceptRecord = state.interceptEditorSeedId = null;
     state.selectedInterceptId = visibleIntercepts[0]?.id ?? null;
   } else if (state.selectedInterceptRecord && state.selectedInterceptRecord.id !== state.selectedInterceptId) {
@@ -16822,6 +18313,7 @@ function reconcileRequestInterceptSelection(visibleIntercepts = getVisibleReques
 
 function reconcileResponseInterceptSelection(visibleIntercepts = getVisibleResponseInterceptSummaries()) {
   if (!visibleIntercepts.some((item) => item.id === state.selectedResponseInterceptId)) {
+    keepInterceptDraft("response");
     state.responseInterceptDraftRecovery = state.responseInterceptDetailRead = state.selectedResponseInterceptRecord = state.responseInterceptEditorSeedId = null;
     state.selectedResponseInterceptId = visibleIntercepts[0]?.id ?? null;
   } else if (state.selectedResponseInterceptRecord && state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) {
@@ -16873,7 +18365,7 @@ function renderIntercepts() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="4">No held requests.</td>
+          <td colspan="4">No held requests</td>
         </tr>
       `)) {
     Array.from(els.interceptTableBody.querySelectorAll(".history-row")).forEach((row) => {
@@ -16899,7 +18391,7 @@ function renderIntercepts() {
     if (state.interceptQueueTab === "request") {
       const selected = filteredIntercepts.find((item) => item.id === state.selectedInterceptId);
       els.interceptDetailTitle.textContent = selected
-        ? (feedback.error ? "Could not load request" : "Loading request…") : "No request selected";
+        ? (feedback.error ? "Could not load request" : "Loading request…") : "Request";
       els.interceptMeta.textContent = feedback.message;
     }
     if (els.interceptRequestCM) {
@@ -16976,14 +18468,14 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
             state.websocketListError
               ? `WebSocket history filter error: ${state.websocketListError}`
               : (state.websocketPaging?.loading
-                ? "Loading WebSocket sessions…"
+                ? "Loading WebSocket connections…"
                 : (state.websocketSessions.length || websocketFilterIsActive()
               ? (websocketFilterIsActive() && state.websocketPaging?.hasMore
-                ? "Loading more matching WebSocket sessions…"
+                ? "Loading more matching WebSocket connections…"
                 : (websocketFilterIsActive() && state.websocketPaging?.capReached
                   ? "WebSocket history cap reached for this filter."
-                  : "No WebSocket sessions match the current filter."))
-              : "No WebSocket sessions have been captured yet."))
+                  : "No WebSocket connections match the filter."))
+              : "No WebSocket connections"))
           )}</td>
         </tr>
       `;
@@ -17003,8 +18495,9 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
               <td>${escapeHtml(session.path)}</td>
               <td>${escapeHtml(formatStatus(session.status))}</td>
               <td>${session.frame_count}</td>
-              <td>${session.closed_at == null ? "live" : (session.duration_ms == null ? "closed" : `${session.duration_ms} ms`)}</td>
-              <td>${escapeHtml(formatTimestamp(session.started_at))}</td>
+              ${session.closed_at == null ? '<td class="tcp-status tcp-status-open">Open</td>'
+                : `<td>${session.duration_ms == null ? "Closed" : `${(session.duration_ms / 1000).toFixed(1)} s`}</td>`}
+              <td title="${escapeHtml(formatTimestamp(session.started_at))}">${escapeHtml(formatRowTime(session.started_at))}</td>
             </tr>
           `;
     })
@@ -17066,37 +18559,30 @@ function renderWebsocketSessions(options = {}) {
     if (!detailLoading) {
       cancelWebsocketDetailLoading();
     }
-    const noSessionMsg = state.selectedWebsocketDetailError
-      || (detailLoading
-        ? "Loading selected WebSocket session…"
-        : (state.websocketSessions.length && !sortedEntries.length
-          ? "No WebSocket session matches the current filter."
-          : "Select a WebSocket session."));
+    const noSessionMsg = state.selectedWebsocketDetailError || (detailLoading ? "Loading the connection…" : "");
+    els.websocketWorkbench?.classList.toggle("is-empty", !noSessionMsg);
     if (els.websocketHandshakeCM) {
       updateCodePaneCM("wsHandshake", els.websocketHandshakeCM, noSessionMsg, { mode: "http" });
     } else {
       if (els.websocketRequestView) els.websocketRequestView.textContent = noSessionMsg;
-      if (els.websocketResponseView) els.websocketResponseView.textContent = "No response selected.";
+      if (els.websocketResponseView) els.websocketResponseView.textContent = "";
     }
-    els.websocketFramesBody.innerHTML = `
+    els.websocketFramesBody.innerHTML = noSessionMsg ? `
       <tr class="empty-row">
         <td colspan="5">${
         state.selectedWebsocketDetailError
-          ? "Select the session again or wait for the next refresh."
-          : (detailLoading
-            ? "Loading captured frames…"
-            : (state.websocketSessions.length && !sortedEntries.length
-              ? "Clear or adjust the filter to inspect captured frames."
-              : "No frames."))
+          ? "Select the connection again or wait for the next refresh."
+          : "Loading captured frames…"
         }</td>
       </tr>
-    `;
+    ` : "";
     updateWsHandshakeLineNumbers();
     updateWsHandshakeSearch();
     return;
   }
 
   cancelWebsocketDetailLoading();
+  els.websocketWorkbench?.classList.remove("is-empty");
   const session = state.selectedWebsocketRecord;
   const reqText = buildRawWebsocketRequest(session);
   const resText = buildRawWebsocketResponse(session);
@@ -17272,7 +18758,7 @@ function buildWebsocketFilterSummary(visibleCount, loadedCount, filteredCount, h
   const exact = isKnownCount(filteredCount);
   const count = exact ? filteredCount : visibleCount;
   const more = !exact && (hasMore || capReached);
-  const label = `${count.toLocaleString()}${more ? "+" : ""} session${count === 1 && !more ? "" : "s"}`;
+  const label = `${count.toLocaleString()}${more ? "+" : ""} connection${count === 1 && !more ? "" : "s"}`;
   // The list stops loading at a cap; past it, say how many it holds.
   return capReached ? `${label} · first ${loadedCount.toLocaleString()} listed` : label;
 }
@@ -17604,7 +19090,7 @@ async function loadUpstreamPeerSettings() {
       settings.writeConflict = true;
       settings.refused = true;
     }
-    await requireOkResponse(response, "Failed to check the upstream socket peer setting.");
+    await requireOkResponse(response, "Could not check the upstream socket peer setting.");
     const snapshot = validateUpstreamPeerSnapshot(await response.json(), settings.sessionId);
     if (!ownsRead()) return false;
     settings.readFailed = false;
@@ -17630,7 +19116,7 @@ async function loadUpstreamPeerSettings() {
   } catch (error) {
     if (ownsRead()) {
       settings.readFailed = true;
-      settings.error = error?.message || "Failed to check the upstream socket peer setting.";
+      settings.error = error?.message || "Could not check the upstream socket peer setting.";
     }
     return false;
   } finally {
@@ -17691,7 +19177,7 @@ async function saveUpstreamPeerSettings() {
       }
       if (response.status >= 500) throw new Error("The save outcome is unknown. Check status before saving again.");
       rejected = true;
-      await requireOkResponse(response, "Failed to save the upstream socket peer setting.");
+      await requireOkResponse(response, "Could not save the upstream socket peer setting.");
     }
     const snapshot = validateUpstreamPeerAcknowledgement(
       validateUpstreamPeerSnapshot(await response.json(), settings.sessionId), baseline, enabled,
@@ -17837,7 +19323,7 @@ async function loadHistoryRetentionSettings() {
   renderHistoryRetentionSettings();
   try {
     const response = await fetch(sessionQueryPath("/api/transactions/retention", settings.sessionId));
-    await requireOkResponse(response, "Failed to load automatic cleanup settings.");
+    await requireOkResponse(response, "Could not load the automatic cleanup settings.");
     const snapshot = validateHistoryRetentionSnapshot(await response.json(), settings.sessionId);
     if (!ownsRead()) return false;
     const uncertain = settings.uncertain;
@@ -17859,7 +19345,7 @@ async function loadHistoryRetentionSettings() {
       : "";
     return true;
   } catch (error) {
-    if (ownsRead()) settings.error = error?.message || "Failed to load automatic cleanup settings.";
+    if (ownsRead()) settings.error = error?.message || "Could not load the automatic cleanup settings.";
     return false;
   } finally {
     if (ownsRead()) {
@@ -17935,7 +19421,7 @@ async function saveHistoryRetentionSettings() {
       }
       if (response.status >= 500) throw new Error("The save outcome is unknown. Checking saved status; it will not be retried automatically.");
       rejected = true;
-      await requireOkResponse(response, "Failed to save automatic cleanup settings.");
+      await requireOkResponse(response, "Could not save the automatic cleanup settings.");
     }
     const snapshot = validateHistoryRetentionAcknowledgement(
       validateHistoryRetentionSnapshot(await response.json(), settings.sessionId), submittedBaseline, policy,
@@ -18039,26 +19525,20 @@ function renderProxySettings() {
   for (const [id, key] of [["proxyChainUrl", "url"], ["proxyChainUsername", "username"], ["proxyChainPassword", "password"]]) {
     fillProxySetting(document.getElementById(id), chain[key] || "");
   }
-  fillProxySetting(els.proxySettingIntercept, Boolean(state.runtime.intercept_enabled));
   fillProxySetting(els.proxySettingWebsocketCapture, Boolean(state.runtime.websocket_capture_enabled));
   fillProxySetting(els.proxySettingUpstreamInsecure, state.runtime.upstream_insecure !== false);
-  fillProxySetting(els.proxySettingScopePatterns, (state.runtime.scope_patterns || []).join("\n"));
   fillProxySetting(els.proxySettingPassthroughHosts, (state.runtime.passthrough_hosts || []).join("\n"));
   fillProxySetting(els.proxyChainBypassHosts, (state.runtime.upstream_bypass_hosts || []).join("\n"));
   if (startup) {
     fillProxySetting(els.proxySettingBindHost, startup.proxy_bind_host);
     fillProxySetting(els.proxySettingPort, String(startup.proxy_port));
   }
-  els.proxySettingsProxyAddr.textContent = state.settings.proxy_addr;
-  els.proxySettingsNextProxyAddr.textContent = startup?.proxy_addr || state.settings.proxy_addr;
-  els.proxySettingsUiAddr.textContent = state.settings.ui_addr;
+  // The row is there only while the next launch listens elsewhere.
+  els.proxySettingsNextProxyAddr.textContent = startup && startup.proxy_addr !== state.settings.proxy_addr ? startup.proxy_addr : "";
   els.proxySettingsCaptureCap.textContent = formatSize(state.settings.body_preview_bytes);
-  els.proxySettingsBootstrap.textContent = state.settings.certificate.special_host_https;
   renderOastSettingsControls({ hydrateValues: true });
 
-  els.proxySettingsDataDir.textContent = state.settings.data_dir;
   els.proxySettingsStartupPath.textContent = startup?.file_path || state.settings.data_dir;
-  els.proxySettingsCertificateName.textContent = `${state.settings.certificate.common_name} · expires ${formatTimestamp(state.settings.certificate.expires_at)}`;
   // Only what the fields cannot show: a listener still on its old address.
   els.proxySettingListenerHelp.textContent = startup?.rebind_error
     ? `${startup.rebind_error} Saved ${startup.proxy_addr} for the next launch.`
@@ -18075,7 +19555,6 @@ function proxySettingsFormValues() {
   const checked = (id) => Boolean(document.getElementById(id)?.checked);
   const list = (id) => value(id).split("\n").map((line) => line.trim()).filter(Boolean);
   return {
-    intercept_enabled: checked("proxySettingIntercept"),
     websocket_capture_enabled: checked("proxySettingWebsocketCapture"),
     upstream_insecure: checked("proxySettingUpstreamInsecure"),
     upstream_proxy: {
@@ -18084,7 +19563,6 @@ function proxySettingsFormValues() {
       username: value("proxyChainUsername"),
       password: value("proxyChainPassword"),
     },
-    scope_patterns: list("proxySettingScopePatterns"),
     passthrough_hosts: list("proxySettingPassthroughHosts"),
     upstream_bypass_hosts: list("proxyChainBypassHosts"),
     oast_enabled: checked("proxySettingOastEnabled"),
@@ -18121,7 +19599,6 @@ function proxySettingsFromRuntime(runtime) {
   const chain = runtime?.upstream_proxy || {};
   const list = (values) => (values || []).map((value) => String(value).trim()).filter(Boolean);
   return {
-    intercept_enabled: Boolean(runtime?.intercept_enabled),
     websocket_capture_enabled: Boolean(runtime?.websocket_capture_enabled),
     upstream_insecure: runtime?.upstream_insecure !== false,
     upstream_proxy: {
@@ -18130,7 +19607,6 @@ function proxySettingsFromRuntime(runtime) {
       username: chain.username || "",
       password: chain.password || "",
     },
-    scope_patterns: list(runtime?.scope_patterns),
     passthrough_hosts: list(runtime?.passthrough_hosts),
     upstream_bypass_hosts: list(runtime?.upstream_bypass_hosts),
     oast_enabled: Boolean(runtime?.oast_enabled),
@@ -18203,6 +19679,7 @@ function renderReplay(options = {}) {
   if (els.httpReplayWorkbench) els.httpReplayWorkbench.classList.toggle("hidden", !tab || isWsTab);
   if (els.wsReplayPanel) els.wsReplayPanel.classList.toggle("hidden", !isWsTab);
   if (els.replayEmptyState) els.replayEmptyState.classList.toggle("hidden", !!tab);
+  if (!tab) els.replayEmptyReopenButton?.classList.toggle("hidden", !lastClosedReplayTabs());
 
   if (isWsTab) {
     syncReplayHexPager("request");
@@ -18233,9 +19710,8 @@ function renderReplay(options = {}) {
     updateReplaySearchPane("request", "");
     updateReplaySearchPane("response", "No response yet.");
     els.sendReplayButton.disabled = true;
-    els.cancelReplayButton.disabled = true;
-    els.replayBackButton.disabled = true;
-    els.replayForwardButton.disabled = true;
+    if (els.replaySendMenuButton) els.replaySendMenuButton.disabled = true;
+    syncReplayHistoryButtons(null);
     els.replayFollowRedirectButton.classList.add("hidden");
     return;
   }
@@ -18356,7 +19832,7 @@ function renderReplay(options = {}) {
   if (respMode === "hex") {
     responseText = replayHexPageText("response", tab);
   } else if (respMode === "pretty") {
-    responseText = prettyFormat(rawResponseText, tab.responseRecord.response);
+    responseText = buildRawResponse(tab.responseRecord, { pretty: true });
   } else {
     responseText = rawResponseText;
   }
@@ -18461,9 +19937,9 @@ function replayRequestTextsEquivalent(left, right) {
 // ponytail: edit-then-undo keeps the formatted text, not the captured bytes.
 function replayRequestEditorText(draft, tab = getActiveReplayTab()) {
   const text = draft || "";
-  // A body that is not text shows its bytes, as Burp's Raw view does, in every
-  // view; the draft keeps it as Base64.
-  if (replayTabBodyIsBinary(tab)) return rawRequestWithBinaryBody(text);
+  // A body that is not UTF-8 shows in its charset, or its bytes as Burp's Raw
+  // view does, in every view; the draft keeps it as Base64.
+  if (replayTabBodyIsBinary(tab)) return rawRequestWithBinaryBody(text, bodyCharset(tab.baseRequest, tab));
   if (state.replayMessageViews.request !== "pretty") return text;
   const normalized = text.replace(/\r\n/g, "\n");
   const pretty = prettyFormat(normalized, {}, { jsonLines: false });
@@ -18476,20 +19952,26 @@ function replayTabBodyIsBinary(tab) {
 
 /** What the Replay editor shows, as the draft it stands for. */
 function replayDraftFromEditor(shown, tab = getActiveReplayTab()) {
-  return replayTabBodyIsBinary(tab) ? rawRequestWithBase64Body(shown) : shown;
+  const base = tab && messageForEdit(tab.baseRequest, splitRawHttpMessage(tab.requestText).body, shown);
+  if (base && base !== tab.baseRequest) {
+    tab.baseRequest = base;
+    tab.requestText = rawRequestWithBase64Body(tab.requestText);
+    openedCharsets.set(tab, bodyCharset(base));
+  }
+  return replayTabBodyIsBinary(tab) ? rawRequestWithBase64Body(shown, bodyCharset(tab.baseRequest, tab)) : shown;
 }
 
 /**
  * An edited draft as the editor shows it, without Pretty's reformatting. Given
- * the text the editor shows now, a binary body stays as typed: a character above
- * U+00FF becomes its UTF-8 bytes in the draft only, so neither the caret nor an
+ * the text the editor shows now, a binary body stays as typed: a character that
+ * goes as UTF-8 becomes its bytes in the draft only, so neither the caret nor an
  * input method's composition moves.
  */
 function replayDraftShown(draft, tab = getActiveReplayTab(), shown = null) {
   if (!replayTabBodyIsBinary(tab)) return draft;
   const head = /\r?\n\r?\n/.exec(draft), body = shown === null ? null : /\r?\n\r?\n/.exec(shown);
   return head && body ? draft.slice(0, head.index + head[0].length) + shown.slice(body.index + body[0].length)
-    : rawRequestWithBinaryBody(draft);
+    : rawRequestWithBinaryBody(draft, bodyCharset(tab.baseRequest, tab));
 }
 
 function replayEditorShowsDraft(shown, draft, tab = getActiveReplayTab()) {
@@ -18535,11 +20017,41 @@ function syncReplayRequestTextFromEditor(shownText, validatedCandidate = null) {
   if (!replayRequestTextsEquivalent(previousText, nextText)) {
     clearReplayResponseForDraftChange(activeTab);
   }
+  followReplayRequestUrl(activeTab, previousText);
   syncReplayToolbar(activeTab);
   refreshReplayTabLabel(activeTab.id);
   updateReplaySearchPane("request", nextText, { scrollToFirst: false });
   globalThis.SniperProtobufFields?.sync();
   scheduleWorkspaceStateSave();
+}
+
+// The place that a whole URL in the request line names, once Host does not name
+// another: that is a test of the server the request goes to.
+function requestUrlTarget(baseRequest, text) {
+  if (!/^\s*\S+\s+https?:\/\//i.test(text || "")) return null;
+  try {
+    const request = parseEditableRawRequest(text, baseRequest || createDefaultEditableRequest());
+    if (!httpRequestAuthoritiesEquivalent(new URL(request.path).host, request.host, request.scheme)) return null;
+    return normalizeRepeaterTargetInput(request.host, "", request.scheme);
+  } catch (_error) {
+    return null;
+  }
+}
+
+// A whole URL that is typed is the target. One that was there before the edit
+// leaves the target that was set since.
+function urlTargetOfEdit(baseRequest, text, previousText) {
+  const named = requestUrlTarget(baseRequest, text);
+  const before = named && requestUrlTarget(baseRequest, previousText);
+  return before && targetStatesEquivalent(named, before) ? null : named;
+}
+
+function followReplayRequestUrl(tab, previousText) {
+  const named = urlTargetOfEdit(tab.baseRequest, tab.requestText, previousText);
+  if (!named) return;
+  tab.targetScheme = named.scheme;
+  tab.targetHost = named.host;
+  tab.targetPort = named.port;
 }
 
 function clearReplayResponseForDraftChange(tab) {
@@ -18550,6 +20062,8 @@ function clearReplayResponseForDraftChange(tab) {
   if (hadResponseState && state.activeTool === "replay" && state.activeReplayTabId === tab.id) {
     renderReplayEmptyResponse(tab);
   }
+  // Its line can be about the values that were in the request.
+  globalThis.SniperSignIns?.controller?.sync();
 }
 
 function renderInterceptRequestHighlight(text) {
@@ -18629,7 +20143,105 @@ function renderReplayResponseView(text) {
   }
   // Every path that redraws the response comes through here, so Render follows.
   syncReplayResponsePreview(text);
+  globalThis.SniperSignIns?.controller?.sync();
   globalThis.SniperProtobufFields?.sync();
+  globalThis.SniperReplayChanges?.sync();
+}
+
+// What differs between the responses of two records.
+async function compareResponses(...records) {
+  const [before, after] = records.map(({ status, response, response_trailers }) => (
+    { status, response: readableMessage(response), response_trailers }
+  ));
+  const answer = await fetch("/api/replay/compare", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ before, after }),
+  });
+  await requireOkResponse(answer, "Could not compare the responses.");
+  return answer.json();
+}
+
+// A view made anew, as for Hex, has no field yet.
+function markChanges(view, field, set, changes) {
+  if (!view.state.field(field, false)) view.dispatch({ effects: CM.StateEffect.appendConfig.of(field) });
+  view.dispatch({ effects: set.of(changes) });
+}
+
+// What Check access needs of the app.
+function accessHost() {
+  const { changesField, countLabel, placeChanges } = SniperReplayChanges;
+  const { field, set } = changesField(CM);
+  return {
+    document,
+    request: (path, options) => fetch(path, options),
+    sessionId: currentSessionId,
+    arrowStep: tableArrowStep,
+    formatTime: formatTimestamp,
+    countLabel,
+    // The rows of HTTP history under its filters, as many as one answer has.
+    async shownRequests() {
+      const response = await fetch(buildTransactionsPageUrl({ limit: 10_000 }));
+      await requireOkResponse(response, "Could not read the requests in HTTP.");
+      const { items, has_more: more } = await response.json();
+      return { ids: items.map(({ id }) => id), more };
+    },
+    showScreen() {
+      setActiveTool("access");
+      renderToolPanels();
+    },
+    menu: (event, id) => openContextMenu(event.clientX, event.clientY, id),
+    restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
+    toast: showToast,
+    record: loadTransactionRecordById,
+    compare: compareResponses,
+    drawResponse(side, owner, record, why) {
+      const text = record?.response ? prettyFormat(buildRawResponse(record), record.response) : why || "No longer in HTTP.";
+      updateCodePaneCM(`access-${side}`, document.querySelector(`[data-access-response="${side}"]`), text, { mode: "http", owner });
+    },
+    paint(changes, record) {
+      const { view } = getCMView("access-other");
+      const placed = placeChanges(changes.changes, view.state.doc.toString(), readableMessage(record.response).body_preview || "");
+      markChanges(view, field, set, placed);
+      const first = placed.ranges.find((range) => !range.noise)?.from ?? placed.notes[0]?.at;
+      if (first !== undefined) view.dispatch({ effects: CM.EditorView.scrollIntoView(first, { y: "nearest", yMargin: 40 }) });
+    },
+  };
+}
+
+// What the Changes button over a Replay response needs of the app.
+function replayChangesHost() {
+  const { field, set } = SniperReplayChanges.changesField(CM);
+  const response = () => getActiveReplayTab()?.responseRecord?.response;
+  const isText = () => ["pretty", "raw"].includes(shownResponseView(state.replayMessageViews.response, response()));
+  return {
+    box: document.getElementById("replayChanges"),
+    button: document.getElementById("replayChangesButton"),
+    menuButton: document.getElementById("replayChangesMenu"),
+    tab: getActiveReplayTab,
+    text: () => (response() && isText() && _replayResponseCMView ? _replayResponseCMView.getContent() : null),
+    body: (message) => readableMessage(message).body_preview || "",
+    // The changes are marked in the text, which Hex, Render and Fields do not show.
+    showText() {
+      globalThis.SniperProtobufFields?.close("response");
+      if (isText()) return;
+      state.replayMessageViews.response = "pretty";
+      renderReplayViewTabs();
+      renderReplayViewContent("response");
+    },
+    compare: compareResponses,
+    menu: showChoiceMenu,
+    paint(changes, first) {
+      const view = _replayResponseCMView?.view;
+      if (!view) return;
+      markChanges(view, field, set, changes);
+      // What a search found stays in sight.
+      if (first !== undefined && !state.replayMessageSearch?.response) {
+        view.dispatch({ effects: CM.EditorView.scrollIntoView(first, { y: "nearest", yMargin: 40 }) });
+      }
+    },
+    fail: (error) => showToast(error?.message || "Could not compare the responses.", "error"),
+  };
 }
 
 function syncReplayResponsePreview(placeholder) {
@@ -18673,7 +20285,7 @@ function renderReplayResponseOnly(tab) {
   if (respMode === "hex") {
     responseText = replayHexPageText("response", tab);
   } else if (respMode === "pretty") {
-    responseText = prettyFormat(rawResponseText, tab.responseRecord.response);
+    responseText = buildRawResponse(tab.responseRecord, { pretty: true });
   } else {
     responseText = rawResponseText;
   }
@@ -18800,7 +20412,7 @@ function replayHexPageText(target, tab) {
       const body = replayHexTextSource(message.body_preview, encoding);
       if (!body) notice = "\n\n[Invalid base64 preview; body bytes unavailable]";
       else if (body.length) parts.push(replayHexTextSource("\n\n"), body);
-      if (message.preview_truncated) notice += "\n\n[preview truncated]";
+      if (message.preview_truncated) notice += "\n\n[body incomplete]";
     } else parts.push(replayHexTextSource(buildRawResponse(record)));
     page = pages[target] = { tab, session, generation, draft, encoding, bytes, record, message, head, truncated: !!message?.preview_truncated, parts, notice, index: 0,
       size: 4096, total: parts.reduce((sum, part) => sum + part.length, 0) };
@@ -18952,7 +20564,7 @@ function renderReplayViewContent(target) {
     if (mode === "hex") {
       displayText = replayHexPageText("response", tab);
     } else if (mode === "pretty") {
-      displayText = prettyFormat(rawText, tab.responseRecord.response);
+      displayText = buildRawResponse(tab.responseRecord, { pretty: true });
     } else {
       displayText = rawText;
     }
@@ -18974,24 +20586,29 @@ function updateReplaySearchPane(target, text, options = {}) {
   }
 
   if (!meta) return;
+  const rebuilt = state.replayMessageViews[target] === "hex" ? " · headers rebuilt" : "";
+  const counts = (lines, matches) => buildSearchMeta(lines, matches) + rebuilt;
 
   // CM path for request
   if (isRequest) {
     const cv = getCMView("replayReq");
     if (cv) {
       const result = cv.applySearch(query || "", { scrollToFirst });
-      const mode = state.replayMessageViews[target] || "pretty";
-      meta.innerHTML = buildSearchMeta(cv.view.state.doc.lines, result.matchCount);
+      meta.innerHTML = counts(cv.view.state.doc.lines, result.matchCount);
       return;
     }
   }
-  const took = isRequest ? NaN : Number(getActiveReplayTab()?.responseRecord?.duration_ms);
-  const withTime = (html) => (Number.isFinite(took) ? `${html} · ${took} ms` : html);
+  const record = isRequest ? null : getActiveReplayTab()?.responseRecord;
+  const waiting = isRequest ? "" : replayWaitText(getActiveReplayTab());
+  const took = isRequest ? NaN : Number(record?.duration_ms);
+  // The site did not send all of what is shown.
+  const cutOff = record?.notes?.find((note) => note.startsWith("Failed to read upstream response body:"));
+  const withTime = (html) => waiting || (Number.isFinite(took) ? `${html} · ${took} ms` : html)
+    + (cutOff ? ` · <span title="${escapeHtml(cutOff)}">cut off</span>` : "");
   // CM path for response (via existing _replayResponseCMView)
   if (!isRequest && _replayResponseCMView) {
     const result = _replayResponseCMView.applySearch(query || "", { scrollToFirst });
-    const mode = state.replayMessageViews[target] || "pretty";
-    meta.innerHTML = withTime(buildSearchMeta(_replayResponseCMView.view.state.doc.lines, result.matchCount));
+    meta.innerHTML = withTime(counts(_replayResponseCMView.view.state.doc.lines, result.matchCount));
     return;
   }
 
@@ -18999,8 +20616,7 @@ function updateReplaySearchPane(target, text, options = {}) {
   if (!view) return;
 
   const searchResult = applyCodeSearch(view, query);
-  const mode = state.replayMessageViews[target] || "pretty";
-  meta.innerHTML = withTime(buildSearchMeta(countLines(text), searchResult.count));
+  meta.innerHTML = withTime(counts(countLines(text), searchResult.count));
 }
 
 function syncReplayToolbar(tab, { force = false } = {}) {
@@ -19025,14 +20641,55 @@ function syncReplayToolbar(tab, { force = false } = {}) {
     versionSelect.value = normalizeReplayHttpVersion(tab.httpVersionMode || "");
   }
   const sending = isReplayTabSending(tab.id);
-  els.sendReplayButton.disabled = sending;
-  els.cancelReplayButton.disabled = !sending;
+  els.sendReplayButton.disabled = false;
+  if (els.replaySendMenuButton) els.replaySendMenuButton.disabled = false;
+  syncReplaySendButton(tab);
   if (els.replayFollowRedirectButton) {
     els.replayFollowRedirectButton.disabled = sending;
   }
-  els.replayBackButton.disabled = sending || !canNavigateReplayHistory(tab, -1);
-  els.replayForwardButton.disabled = sending || !canNavigateReplayHistory(tab, 1);
+  syncReplayHistoryButtons(tab, sending);
   return target;
+}
+
+// One button sends and cancels. It reads Cancel once the answer is late: with a
+// quick one it would only blink.
+function syncReplaySendButton(tab) {
+  clearTimeout(state.replayWaitTimer);
+  const waited = Date.now() - _replaySendControllers.get(tab.id)?.sentAt;
+  const cancels = waited >= 300;
+  els.sendReplayButton.textContent = cancels ? "Cancel" : "Send";
+  els.sendReplayButton.classList.toggle("primary-action", !cancels);
+  els.sendReplayButton.classList.toggle("secondary-action", cancels);
+  if (Number.isNaN(waited)) {
+    if (state.replayWaitTimer) updateReplaySearchPane("response", "", { scrollToFirst: false });
+    state.replayWaitTimer = 0;
+    return;
+  }
+  const waiting = cancels && replayWaitText(tab);
+  if (waiting) els.replayResponseSearchMeta.textContent = waiting;
+  state.replayWaitTimer = setTimeout(() => {
+    if (getActiveReplayTab() === tab) syncReplaySendButton(tab);
+  }, cancels ? 1000 - waited % 1000 : 300 - waited);
+}
+
+function replayWaitText(tab) {
+  const seconds = Math.floor((Date.now() - _replaySendControllers.get(tab?.id)?.sentAt) / 1000);
+  if (Number.isNaN(seconds) || tab.responseRecord) return "";
+  return seconds ? `Waiting… ${seconds} s` : "Waiting…";
+}
+
+function replaySendClicked(event) {
+  if (!isReplayTabSending(state.activeReplayTabId)) sendReplay().catch(handleReplayActionError);
+  // The second click of a double click belongs to the send.
+  else if (els.sendReplayButton.textContent === "Cancel" && event.detail < 2) cancelReplaySend();
+}
+
+function syncReplayHistoryButtons(tab, sending = false) {
+  for (const [button, direction] of [[els.replayBackButton, -1], [els.replayForwardButton, 1]]) {
+    if (!button) continue;
+    button.hidden = !(tab?.historyEntries?.length > 1);
+    button.disabled = sending || !tab || !canNavigateReplayHistory(tab, direction);
+  }
 }
 
 function normalizeReplayHttpVersion(value) {
@@ -19051,7 +20708,7 @@ function normalizeReplayHttpVersionMode(value) {
 
 function replayHttpVersionFromText(text) {
   const firstLine = (text || "").split(/\r?\n/)[0] || "";
-  const match = firstLine.match(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+\s+\S+\s+(HTTP\/[0-9.]+)$/i);
+  const match = firstLine.match(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+\s.*\s(HTTP\/[0-9.]+)$/i);
   return normalizeReplayHttpVersion(match ? match[1] : "");
 }
 
@@ -19088,29 +20745,360 @@ function parseReplayHttpVersionToken(token) {
   return normalized;
 }
 
-function renderEventLog() {
-  els.eventLogStatus.textContent = `${state.eventLog.length} entr${state.eventLog.length === 1 ? "y" : "ies"}`;
-  const markup = state.eventLog.length
-    ? state.eventLog
-        .map((entry) => `
-          <tr>
-            <td>${escapeHtml(formatTimestamp(entry.captured_at))}</td>
-            <td>${escapeHtml(entry.level)}</td>
-            <td>${escapeHtml(entry.source)}</td>
-            <td>${escapeHtml(entry.title)}</td>
-            <td>${escapeHtml(entry.message)}</td>
-          </tr>
-        `)
-        .join("")
-    : `
-        <tr class="empty-row">
-          <td colspan="5">No events yet.</td>
-        </tr>
-      `;
-  if (els.eventLogTableBody._rows !== markup) {
-    els.eventLogTableBody.innerHTML = markup;
-    els.eventLogTableBody._rows = markup;
+// How the log is looked at. Each session starts with its own.
+function newEventLogView() {
+  return { search: "", problems: false, place: "", selected: null, open: new Set(), drawn: EVENT_LOG_PAGE, newest: null };
+}
+
+let eventLogView = newEventLogView();
+
+// What is made of an entry once: the log is read again and again.
+const _eventLogFacts = new WeakMap();
+function eventLogFacts(entry) {
+  let facts = _eventLogFacts.get(entry);
+  if (!facts) {
+    const source = String(entry.source || "").replaceAll("_", " ");
+    const place = EVENT_LOG_PLACES[entry.source] || source.charAt(0).toUpperCase() + source.slice(1);
+    facts = {
+      place,
+      day: new Date(entry.captured_at).toDateString(),
+      kind: [entry.level, entry.source, entry.title].join("\n"),
+      text: `${place} ${entry.title} ${entry.message}`.toLowerCase(),
+    };
+    _eventLogFacts.set(entry, facts);
   }
+  return facts;
+}
+
+// The rows to draw: a heading for each day, and one row for entries that
+// follow each other and say the same. An open one has its entries below it.
+function eventLogRows() {
+  const { search, problems, place, open, selected, drawn } = eventLogView;
+  const wanted = search.trim().toLowerCase();
+  const groups = [];
+  let day = null, last = null;
+  for (const entry of state.eventLog) {
+    const facts = eventLogFacts(entry);
+    if (problems && entry.level === "info" || place && facts.place !== place || wanted && !facts.text.includes(wanted)) continue;
+    if (facts.day !== day) {
+      day = facts.day;
+      last = null;
+      groups.push({ key: day, day: eventLogDay(day) });
+    }
+    if (last?.kind === facts.kind) {
+      last.entries.push(entry);
+    } else {
+      last = { kind: facts.kind, entries: [entry] };
+      groups.push(last);
+    }
+  }
+  const rows = [];
+  for (const group of groups) {
+    if (rows.length >= drawn) break;
+    const entry = group.entries?.[0];
+    if (!entry || group.entries.length === 1) {
+      rows.push(entry ? { key: entry.id, entry } : group);
+      continue;
+    }
+    // Its oldest entry names it: newer ones join while it is open.
+    const key = `group-${group.entries.at(-1).id}`;
+    // What is chosen stays in sight when others join it.
+    if (group.entries.some(({ id }) => id === selected)) open.add(key);
+    const isOpen = open.has(key);
+    rows.push({ key, entry, entries: group.entries, count: group.entries.length, isOpen });
+    if (isOpen) for (const inside of group.entries.slice(0, drawn)) rows.push({ key: inside.id, entry: inside, isInside: true });
+  }
+  return rows;
+}
+
+function eventLogDay(day) {
+  const now = new Date();
+  if (day === now.toDateString()) return "Today";
+  if (day === new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toDateString()) return "Yesterday";
+  const date = new Date(day);
+  const year = date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" };
+  return date.toLocaleDateString("en-US", { month: "short", day: "numeric", ...year });
+}
+
+// The screen a row goes to, or "".
+function eventLogLead(entry) {
+  const { screen, id } = entry.about || {};
+  if (id && [state.intercepts, state.responseIntercepts].some((held) => held.some((item) => item.id === id))) return "intercept";
+  // Let go: the row it has in History has another id.
+  if (screen === "intercept" && id) return "";
+  return EVENT_LOG_LEADS[screen] ? screen : "";
+}
+
+async function openEventLogEntry(entry) {
+  const screen = eventLogLead(entry), id = entry.about?.id;
+  if (!screen) return;
+  if (screen === "history" && id) {
+    const sessionId = currentSessionId();
+    const isListed = state.items.some((item) => item.id === id)
+      || (await fetch(transactionPath(id, sessionId), { method: "HEAD" })).status !== 404;
+    if (sessionId !== currentSessionId()) return;
+    if (isListed) jumpToTransaction(id);
+    else showToast("This request is no longer in HTTP.", "info");
+    return;
+  }
+  openAgentScreen(screen, ["access", "fuzzer", "sequence"].includes(screen) ? id : undefined);
+  if (screen === "intercept" && id) {
+    const queue = state.responseIntercepts.some((item) => item.id === id) ? "response" : "request";
+    switchInterceptQueueTab(queue);
+    await selectInterceptQueueItem(queue, id);
+  } else if (screen === "websockets" && id) {
+    await selectWebsocketSession(id, { scroll: true });
+  }
+}
+
+// A request in a message has its method in the colour History gives it.
+function eventLogMessage(message) {
+  const [, before, method] = /^((?:.*?: )?)([A-Z]{3,10}) [^\s/]+\//.exec(message) || [];
+  if (!method) return message ? [message] : [];
+  const pill = document.createElement("span");
+  pill.className = `method-pill ${methodTone(method)}`;
+  pill.textContent = method;
+  return [before, pill, message.slice(before.length + method.length)].filter(Boolean);
+}
+
+// How many times what a row says was said: the server counts what is said
+// again and again in one entry.
+function eventLogTimes(row) {
+  return (row.entries || [row.entry]).reduce((times, { count }) => times + (count || 1), 0);
+}
+
+function eventLogNode(row, lead) {
+  const make = (tag, name, ...inside) => {
+    const node = document.createElement(tag);
+    node.className = name;
+    node.append(...inside);
+    return node;
+  };
+  if (row.day) {
+    const heading = make("div", "event-log-day", row.day);
+    heading.setAttribute("role", "presentation");
+    return heading;
+  }
+  const { entry, count, isOpen, isInside } = row;
+  const times = eventLogTimes(row);
+  const { title, level } = entry;
+  const place = eventLogFacts(entry).place;
+  const node = make("div", "event-log-row");
+  node.id = `event-log-${row.key}`;
+  node.setAttribute("role", "treeitem");
+  node.setAttribute("aria-level", isInside ? "2" : "1");
+  if (count) node.setAttribute("aria-expanded", String(isOpen));
+  if (level !== "info") {
+    const mark = make("span", "event-log-mark");
+    mark.setAttribute("role", "img");
+    mark.setAttribute("aria-label", level === "error" ? "Error" : "Warning");
+    node.append(mark);
+  }
+  node.classList.toggle("is-warning", level === "warn");
+  node.classList.toggle("is-error", level === "error");
+  node.classList.toggle("is-inside", Boolean(isInside));
+  const time = make("span", "event-log-time", formatHeldTime(entry.captured_at));
+  time.title = formatTimestamp(entry.captured_at);
+  // A failure's message can start with its title.
+  const message = entry.message.startsWith(`${title}: `) ? entry.message.slice(title.length + 2) : entry.message;
+  const text = make("span", "event-log-text");
+  node.append(time);
+  // The group's row says the place and the title for its entries.
+  if (!isInside) {
+    const from = make("span", "event-log-place", place);
+    from.title = eventLogView.place ? "Show every source" : `Show only ${place}`;
+    node.append(from);
+  }
+  if (!isInside || !message) text.append(make("span", "event-log-title", title));
+  if (times > 1) text.append(" ", make("span", "event-log-count", `×${times}`));
+  if (message && !isOpen) text.append(isInside ? "" : " ", make("span", "event-log-message", ...eventLogMessage(message)));
+  node.append(text);
+  if (lead) {
+    const go = make("button", "event-log-lead", `Open in ${EVENT_LOG_LEADS[lead]}`);
+    go.setAttribute("type", "button");
+    // Enter on the row does the same.
+    go.setAttribute("tabindex", "-1");
+    node.append(go);
+  }
+  return node;
+}
+
+// The rows that stay keep their elements, and with them a selection of text,
+// the pointer's row and the place that is read.
+function drawEventLog() {
+  const list = els.eventLogList, view = eventLogView, top = list.scrollTop;
+  const isSeen = (node) => node.offsetTop + node.offsetHeight > top && node.offsetTop < top + list.clientHeight;
+  // At the top with nothing chosen the log is followed. Else a row in sight
+  // stays where it is: the chosen one, or the first.
+  const inSight = top || view.selected ? [...list.children].filter((node) => node._row && !node._row.day && isSeen(node)) : [];
+  const kept = inSight.find((node) => node._row.key === view.selected) || (top ? inSight[0] : null);
+  const keptAt = kept?.offsetTop;
+  if (kept) view.drawn += Math.max(0, state.eventLog.findIndex(({ id }) => id === view.newest));
+  view.newest = state.eventLog[0]?.id;
+  const have = new Map([...list.children].map((node) => [node._row?.key, node]));
+  let at = list.firstChild;
+  for (const row of eventLogRows()) {
+    const lead = row.day || row.count ? "" : eventLogLead(row.entry);
+    const is = [row.day, row.count, row.isOpen, row.isInside, lead, view.place, row.entry?.id, row.entry?.captured_at].join();
+    let node = have.get(row.key);
+    if (!node || node._is !== is) {
+      const made = eventLogNode(row, lead);
+      if (node) {
+        list.insertBefore(made, node);
+        if (at === node) at = made;
+        node.remove();
+      }
+      node = made;
+      node._is = is;
+    }
+    node._row = row;
+    if (node === at) at = at.nextSibling;
+    else list.insertBefore(node, at);
+  }
+  while (at) {
+    const next = at.nextSibling;
+    at.remove();
+    at = next;
+  }
+  if (!list.firstChild) {
+    const empty = document.createElement("p");
+    empty.className = "event-log-empty";
+    empty.textContent = state.eventLog.length ? "No matches" : "No events yet.";
+    list.append(empty);
+  }
+  // By its key: a row that others join is drawn again.
+  const now = kept && [...list.children].find((node) => node._row?.key === kept._row.key);
+  if (now) list.scrollTop = top + now.offsetTop - keptAt;
+  markEventLogSelection();
+}
+
+function markEventLogSelection() {
+  const list = els.eventLogList;
+  list.removeAttribute("aria-activedescendant");
+  for (const node of list.children) {
+    if (!node._row || node._row.day) continue;
+    const isSelected = node._row.key === eventLogView.selected;
+    node.classList.toggle("selected", isSelected);
+    node.setAttribute("aria-selected", String(isSelected));
+    if (isSelected) list.setAttribute("aria-activedescendant", node.id);
+  }
+}
+
+function selectEventLogRow(key) {
+  eventLogView.selected = key;
+  markEventLogSelection();
+}
+
+function moveEventLogSelection(step) {
+  const rows = () => [...els.eventLogList.children].filter((node) => node._row && !node._row.day);
+  let nodes = rows();
+  const from = nodes.findIndex((node) => node._row.key === eventLogView.selected);
+  const to = from < 0 ? (step > 0 ? 0 : nodes.length - 1) : Math.max(0, from + step);
+  if (to >= nodes.length) {
+    eventLogView.drawn += EVENT_LOG_PAGE;
+    drawEventLog();
+    nodes = rows();
+  }
+  const node = nodes[Math.min(to, nodes.length - 1)];
+  if (!node) return;
+  selectEventLogRow(node._row.key);
+  node.scrollIntoView({ block: "nearest" });
+}
+
+function toggleEventLogGroup(row) {
+  const { open } = eventLogView;
+  // The group is chosen first: a chosen entry holds its group open.
+  eventLogView.selected = row.key;
+  if (!open.delete(row.key)) open.add(row.key);
+  const play = trackMoves(els.eventLogList, ".event-log-row", (node) => node._row?.key);
+  drawEventLog();
+  play();
+}
+
+function eventLogCopyText(row) {
+  return (row.entries || [row.entry]).map((entry) => {
+    const { title, message } = entry;
+    const said = message.startsWith(`${title}: `) ? message : [title, message].filter(Boolean).join("  ");
+    const times = entry.count ? [`×${entry.count}`] : [];
+    return [formatTimestamp(entry.captured_at), eventLogFacts(entry).place, said, ...times].join("  ");
+  }).join("\n");
+}
+
+function bindEventLog() {
+  const list = els.eventLogList;
+  const goTo = (entry) => openEventLogEntry(entry).catch((error) => showToast(error?.message || "Could not open it.", "error"));
+  const narrow = (change) => {
+    Object.assign(eventLogView, change, { drawn: EVENT_LOG_PAGE });
+    drawEventLog();
+  };
+  els.eventLogSearch.addEventListener("input", () => {
+    list.scrollTop = 0;
+    narrow({ search: els.eventLogSearch.value });
+  });
+  els.eventLogProblems.addEventListener("click", () => {
+    narrow({ problems: !eventLogView.problems });
+    setToggleButton(els.eventLogProblems, eventLogView.problems);
+  });
+  list.addEventListener("click", (event) => {
+    const row = event.target.closest(".event-log-row")?._row;
+    // A drag over the text is there to copy it.
+    if (!row || String(window.getSelection() || "")) return;
+    if (event.target.closest(".event-log-lead")) {
+      goTo(row.entry);
+      return;
+    }
+    if (event.target.closest(".event-log-place")) {
+      eventLogView.selected = row.key;
+      narrow({ place: eventLogView.place ? "" : eventLogFacts(row.entry).place });
+      return;
+    }
+    if (row.count) toggleEventLogGroup(row);
+    else selectEventLogRow(row.key);
+  });
+  list.addEventListener("dblclick", (event) => {
+    const row = event.target.closest(".event-log-row")?._row;
+    if (row && !row.count && !event.target.closest(".event-log-lead, .event-log-place")) goTo(row.entry);
+  });
+  list.addEventListener("contextmenu", (event) => {
+    const row = event.target.closest(".event-log-row")?._row;
+    if (!row) return;
+    event.preventDefault();
+    event.stopPropagation();
+    selectEventLogRow(row.key);
+    const at = new DOMRect(event.clientX, event.clientY);
+    const lead = row.count ? "" : eventLogLead(row.entry);
+    showChoiceMenu({ getBoundingClientRect: () => at, focus: () => list.focus({ preventScroll: true }) }, [{ rows: [
+      ...(lead ? [{ label: `Open in ${EVENT_LOG_LEADS[lead]}`, pick: () => goTo(row.entry) }] : []),
+      { label: "Copy", pick: () => copyTextToClipboard(eventLogCopyText(row)).catch((error) => console.error(error)) },
+    ] }]);
+  });
+  list.addEventListener("scroll", () => {
+    if (list.children.length < eventLogView.drawn || list.scrollTop + list.clientHeight < list.scrollHeight - 600) return;
+    eventLogView.drawn += EVENT_LOG_PAGE;
+    drawEventLog();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (state.activeTool !== "logger" || event.isComposing) return;
+    const step = tableArrowStep(event);
+    if (step) {
+      event.preventDefault();
+      moveEventLogSelection(step);
+      return;
+    }
+    if (event.target !== list || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    const row = [...list.children].find((node) => node.classList.contains("selected"))?._row;
+    if (!row) return;
+    if (event.key === "Enter" && !row.count) goTo(row.entry);
+    else if (row.count && (event.key === "Enter" || event.key === (row.isOpen ? "ArrowLeft" : "ArrowRight"))) toggleEventLogGroup(row);
+    else return;
+    event.preventDefault();
+  });
+}
+
+function renderEventLog() {
+  renderEventLogNews();
+  // Off screen nothing is drawn: a failing server makes many events a second.
+  if (state.activeTool === "logger") drawEventLog();
 }
 
 function renderMatchReplaceRules() {
@@ -19119,24 +21107,24 @@ function renderMatchReplaceRules() {
     ? state.matchReplaceRules
         .map((rule, index) => {
           const active = rule.id === state.selectedMatchReplaceRuleId ? "selected" : "";
-          const target = matchReplaceRuleAddsHeader(rule) ? "new_header" : rule.target;
-          const controlContext = escapeHtml(`rule ${index + 1}: ${rule.scope} / ${target}`);
+          const place = matchReplaceRulePlace(rule);
+          const controlContext = escapeHtml(`rule ${index + 1}: ${place}`);
+          const address = matchReplaceRuleAddress(rule);
+          const marks = (rule.search ? [rule.regex && ["Regex", ".*"], rule.case_sensitive && ["Case sensitive", "Aa"]] : []).filter(Boolean)
+            .map(([name, mark]) => ` <span class="match-replace-mark" title="${name}" aria-label="${name}" role="img">${mark}</span>`).join("");
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
               <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
-              <td>${escapeHtml(rule.scope)}</td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(target)}</button></td>
-              <td class="text-truncate" title="${escapeHtml(rule.search || "")}">${escapeHtml(rule.search || "—")}</td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small>${address ? `<small class="match-replace-address" title="${escapeHtml(address)}">${escapeHtml(address)}</small>` : ""}</td>
+              <td class="text-truncate" title="${escapeHtml(rule.search || "")}"><span class="match-replace-find"><span>${escapeHtml(rule.search || "—")}</span>${marks}</span></td>
               <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
-              <td>${rule.regex ? "✓" : ""}</td>
-              <td>${rule.case_sensitive ? "✓" : ""}</td>
             </tr>
           `;
         })
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="7">No rules yet.</td>
+          <td colspan="4">No rules yet.</td>
         </tr>
       `;
 
@@ -19173,18 +21161,15 @@ function renderMatchReplaceRules() {
         saveMatchReplaceSwitch(rule.id, toggle.checked).catch((error) => {
           if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration) return;
           console.error(error);
-          showToast(error?.message || "Failed to save rule", "error");
+          showToast(error?.message || "Could not save the rule.", "error");
         });
       }
     });
   });
 
-  // With no rule there is nothing to edit: the editor says how to start rather
-  // than offering fields whose input would go nowhere.
+  // With no rule there is nothing to edit, and no field whose input goes nowhere.
   els.matchReplaceEditorHeader.classList.toggle("hidden", !selected);
   els.matchReplaceForm.classList.toggle("hidden", !selected);
-  els.matchReplaceEmpty.classList.toggle("hidden", !!selected);
-  els.deleteMatchReplaceRuleButton.disabled = !selected;
   updateMatchReplaceSaveState();
   if (!selected) return;
 
@@ -19201,6 +21186,9 @@ function renderMatchReplaceRules() {
   // already uses them or does nothing else.
   els.matchReplaceAnnotation.open = !els.matchReplaceReplaceEnabled.checked
     || Boolean(selected.annotation_note || selected.annotation_color);
+  els.matchReplaceHost.value = selected.host_pattern ?? "";
+  els.matchReplacePath.value = selected.path_pattern ?? "";
+  els.matchReplaceAddress.open = Boolean(matchReplaceRuleAddress(selected));
   els.matchReplaceRegex.checked = Boolean(selected.regex);
   els.matchReplaceCaseSensitive.checked = Boolean(selected.case_sensitive);
 }
@@ -19214,11 +21202,18 @@ function initializeTargetWorkspace() {
       panel,
       status: document.getElementById("serviceMapStatus"),
       filterSummary: document.getElementById("serviceMapFilterSummary"),
+      filterButton: document.getElementById("serviceMapFilterButton"),
       refresh: document.getElementById("serviceMapRefresh"),
+      more: document.getElementById("serviceMapMore"),
+      moreButton: document.getElementById("serviceMapMoreButton"),
+      moreReload: document.getElementById("serviceMapMoreReload"),
       search: document.getElementById("serviceMapSearch"),
       scope: document.getElementById("serviceMapScopeOnly"),
       mapControls: document.getElementById("serviceMapViewControls"),
       allOrigins: document.getElementById("serviceMapAllOrigins"),
+      callControls: document.getElementById("serviceMapCallControls"),
+      called: document.getElementById("serviceMapCalled"),
+      notCalled: document.getElementById("serviceMapNotCalled"),
       directRelations: document.getElementById("serviceMapDirectRelations"),
       flow: document.getElementById("serviceMapFlow"),
       flowMermaid: document.getElementById("serviceMapFlowMermaid"),
@@ -19243,6 +21238,8 @@ function initializeTargetWorkspace() {
       apiDocs: document.getElementById("serviceMapApiDocs"),
     },
     getSessionId: currentSessionId,
+    formatTime: (at) => formatTimestamp(at),
+    methodTone: (method) => methodTone(method),
     getEventStreamReady: () => targetServiceMapEventStreamReady(),
     getFilterQuery: () => serviceMapFilterQuery(),
     getFilterSummary: () => serviceMapFilterSummary(),
@@ -19264,8 +21261,8 @@ function initializeTargetWorkspace() {
     restoreFocus: (previous) => restoreModalFocus(previous, document.querySelector("[data-target-view].active")),
     copyText: (text, label, isCurrent = () => true) => copyTextToClipboard(text, { isCurrent })
       .then(() => { if (isCurrent()) showToast(label); })
-      .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); }),
-    sendToReplay: (id, isCurrent = () => true) => {
+      .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); }),
+    sendToReplay: (id, isCurrent = () => true, change = null) => {
       const sessionId = currentSessionId(), generation = workspaceStateGeneration;
       // Dialog openers already invalidate pending Compare reveals. Share that
       // intent token so opening and closing Settings cannot revive this send.
@@ -19276,10 +21273,11 @@ function initializeTargetWorkspace() {
       return loadTransactionRecordById(id, sessionId)
         .then((record) => {
           if (!ownsAction()) return;
-          if (record?.id !== id) throw new Error("The row could not be loaded.");
-          openTransactionRecordInReplay(record);
+          if (record?.id !== id) throw new Error("The request could not be loaded.");
+          if (change) openLikeRequestInReplay(record, change, ownsAction);
+          else openTransactionRecordInReplay(record);
         })
-        .catch((error) => { if (ownsAction()) showToast(error?.message || "Failed to open Replay", "error"); });
+        .catch((error) => { if (ownsAction()) showToast(error?.message || "Could not open Replay.", "error"); });
     },
     openInHistory: (id) => jumpToTransaction(id),
     // The desktop app hands an external page to the default browser.
@@ -19326,7 +21324,7 @@ function renderTarget() {
   const sessionId = currentSessionId();
   const targetTree = els.targetTree;
   const focusedElement = document.activeElement;
-  const focusedButton = focusedElement?.closest(".target-host-toggle");
+  const focusedButton = focusedElement?.closest(".target-host-toggle, .target-path-item");
   const canRestoreHostFocus = () => sessionId && currentSessionId() === sessionId
     && els.targetTree === targetTree && targetTree.isConnected
     && state.activeTool === "target" && !els.targetShell.classList.contains("hidden")
@@ -19335,7 +21333,7 @@ function renderTarget() {
   // Scope-draft sync can reset the editor owner without changing this tree.
   const focusedHost = focusedButton && targetTree.contains(focusedButton)
     && targetTree.dataset.renderedSessionId === sessionId && canRestoreHostFocus()
-    ? focusedButton.dataset.targetHost : null;
+    ? focusedButton.dataset.targetHost || focusedButton.dataset.historySearch : null;
   if (!state.targetScopeDirty) {
     state.targetScopeDraft = formatScopePatternsText(state.runtime?.scope_patterns);
     state.targetScopeExcludeDraft = formatScopePatternsText(
@@ -19360,6 +21358,12 @@ function renderTarget() {
   if (editorSessionMismatch || document.activeElement !== els.targetScopeEditor) {
     state.targetScopeEditorSessionId = sessionId;
   }
+  // A draft begins from what the fields show, and one with the caret in it still
+  // shows the lists it was filled from.
+  if (!state.targetScopeDirty && els.targetScopeEditor.value === state.targetScopeDraft
+    && els.targetScopeExcludeEditor?.value === state.targetScopeExcludeDraft) {
+    state.targetScopeBegan = [scopeLists(state.runtime)];
+  }
   els.saveTargetScopeButton.classList.toggle("hidden", !state.targetScopeDirty);
   renderTargetScopeBlock();
 
@@ -19374,7 +21378,8 @@ function renderTarget() {
         .map((host) => {
           const hostName = String(host.host || "");
           const paths = Array.isArray(host.paths) ? host.paths : [];
-          const schemes = Array.isArray(host.schemes) ? host.schemes.map(String).filter(Boolean) : [];
+          // TLS is the rule; what was reached in clear is said.
+          const clear = (Array.isArray(host.schemes) ? host.schemes : []).filter((scheme) => scheme === "http" || scheme === "ws");
           const requestCount = Number.isFinite(Number(host.request_count)) ? Number(host.request_count) : 0;
           const expanded = state.targetExpandedHosts.has(hostName);
           // A folded host's paths stay out of the page. They were most of the
@@ -19390,7 +21395,7 @@ function renderTarget() {
               >
                 <div class="target-host-copy">
                   <div class="target-host-title">${escapeHtml(hostName)}</div>
-                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"} · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"} · ${escapeHtml(schemes.join(", ") || "http")}</div>
+                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"} · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"}${clear.length ? ` · ${clear.join(", ")}` : ""}</div>
                 </div>
                 <div class="target-host-actions">
                   ${host.in_scope ? '<span class="detail-chip ok">In scope</span>' : '<span class="detail-chip none">Out of scope</span>'}
@@ -19406,23 +21411,26 @@ function renderTarget() {
                   const discovered = path.discovered === true;
                   const reconSources = Array.isArray(path.recon_sources) ? path.recon_sources.map(String) : [];
                   const reconKinds = Array.isArray(path.recon_kinds) ? path.recon_kinds.map(String) : [];
-                  const provenance = captured ? (discovered ? "Captured + Recon" : "Captured") : "Recon discovery · not captured";
-                  return `
-                    <div class="target-path-item">
-                      <div class="target-path-title">${escapeHtml(path.path || "/")}</div>
-                      <div class="target-path-meta">
-                        ${escapeHtml(provenance)} · ${escapeHtml(methods.join(", "))}${captured ? ` · ${escapeHtml(formatStatus(path.status))}` : ""} · ${captured ? "Last captured" : "Last discovered"}: ${escapeHtml(formatTimestamp(path.last_seen))}${path.is_websocket ? " · websocket" : ""}${noteCount ? ` · ${noteCount} note${noteCount === 1 ? "" : "s"}` : ""}
-                      </div>
-                      ${discovered ? `<div class="target-path-meta">Recon: ${escapeHtml(reconSources.join(", ") || "unknown source")}${reconKinds.length ? ` · ${escapeHtml(reconKinds.join(", "))}` : ""}</div>` : ""}
-                    </div>
-                  `;
+                  const recon = discovered ? `Recon: ${reconSources.join(", ") || "unknown source"}${reconKinds.length ? ` · ${reconKinds.join(", ")}` : ""}` : "";
+                  // Only what is not the rule has a word. A path that was never
+                  // captured has no request to open.
+                  const words = [captured ? "" : "Not captured", path.is_websocket ? "WebSocket" : "", noteCount ? `${noteCount} note${noteCount === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+                  const cells = `
+                    <span class="target-path-method" title="${escapeHtml(methods.join(", "))}">${escapeHtml(methods.join(", "))}</span>
+                    <span class="target-path-title" title="${escapeHtml(path.path || "/")}">${escapeHtml(path.path || "/")}</span>
+                    <span class="target-path-meta"${recon ? ` title="${escapeHtml(recon)}"` : ""}>${escapeHtml(words)}</span>
+                    <span class="target-path-status status-pill-row ${captured ? statusTone(path.status) : ""}">${captured ? escapeHtml(formatStatus(path.status)) : ""}</span>
+                    <span class="target-path-time" title="${captured ? "Last captured" : "Last discovered"} ${escapeHtml(formatTimestamp(path.last_seen))}">${escapeHtml(formatRowTime(path.last_seen))}</span>`;
+                  return captured
+                    ? `<button class="target-path-item" type="button" data-history-search="${escapeHtml(`${hostName} ${path.path || "/"}`)}">${cells}</button>`
+                    : `<div class="target-path-item">${cells}</div>`;
                 }).join("")}
               </div>
             </section>
           `;
         })
         .join("")
-    : "<p class=\"empty-copy\">No targets yet. Capture proxy traffic or run Recon.</p>";
+    : "<p class=\"empty-copy\">No hosts yet</p>";
   // The site map is read again every 1.2 seconds, and most reads change
   // nothing that is drawn. Writing the same tree again made every node new.
   // A tree drawn for another session, or for none, is replaced even when its
@@ -19452,6 +21460,9 @@ function renderTarget() {
       });
     });
   });
+  targetTree.querySelectorAll("button.target-path-item").forEach((row) => {
+    row.addEventListener("click", () => searchHistoryFor(row.dataset.historySearch));
+  });
   targetTree.dataset.renderedSessionId = sessionId || "";
 
   // Replacing the buttons drops focus to body. A newer focus owner always wins.
@@ -19459,7 +21470,8 @@ function renderTarget() {
   if (focusedHost !== null && canRestoreHostFocus()
     && (!activeElement || activeElement === document.body
       || (activeElement === focusedElement && !focusedElement.isConnected))) {
-    const button = hostButtons.find((candidate) => candidate.dataset.targetHost === focusedHost);
+    const button = Array.from(targetTree.querySelectorAll(".target-host-toggle, button.target-path-item"))
+      .find((candidate) => (candidate.dataset.targetHost || candidate.dataset.historySearch) === focusedHost);
     if (button?.isConnected && !button.disabled && button.tabIndex >= 0
       && button.getClientRects().length && window.getComputedStyle(button).visibility !== "hidden") {
       button.focus({ preventScroll: true });
@@ -19467,10 +21479,66 @@ function renderTarget() {
   }
 }
 
+// HTTP with this text in its search, as if it had been typed there.
+function searchHistoryFor(text) {
+  setActiveTool("proxy");
+  setActiveProxyTab("http-history");
+  renderToolPanels();
+  els.searchInput.value = text;
+  els.searchInput.dispatchEvent(new Event("search"));
+}
+
+function shownFuzzerPayloadList() {
+  return state.fuzzerAttackType === "pitchfork" ? state.fuzzerPayloadList || 0 : 0;
+}
+
+// The list on screen, as text. The draft keeps those of the other positions.
+function fuzzerPayloadListText() {
+  return SniperFuzzerWorkflow.payloadLists(state.fuzzerPayloadsText)[shownFuzzerPayloadList()] || "";
+}
+
+function fuzzerPayloadsTextWith(list) {
+  return SniperFuzzerWorkflow.withPayloadList(state.fuzzerPayloadsText, shownFuzzerPayloadList(), list);
+}
+
+// One tab for each position, while each has a list of its own.
+function renderFuzzerPayloadLists(raw, positions) {
+  const strip = fuzzerSetupNode("fuzzerPayloadLists");
+  if (!strip) return;
+  const count = state.fuzzerAttackType === "pitchfork" && positions > 1 ? positions : 0;
+  strip.classList.toggle("hidden", !count);
+  // A position was taken away. A request that does not parse has no count.
+  if (positions && shownFuzzerPayloadList() >= positions) {
+    state.fuzzerPayloadList = positions - 1;
+    renderFuzzerPayloadsEditor();
+  }
+  const tabs = [...strip.querySelectorAll("button")];
+  for (const tab of tabs.splice(count)) tab.remove();
+  while (tabs.length < count) {
+    const tab = document.createElement("button"), at = tabs.length;
+    tab.type = "button";
+    tab.className = "view-tab";
+    tab.addEventListener("click", () => {
+      state.fuzzerPayloadList = at;
+      renderFuzzer();
+    });
+    strip.insertBefore(tab, strip.querySelector(".tab-indicator"));
+    tabs.push(tab);
+  }
+  const values = count ? [...raw.matchAll(/§([^§]*)§|\$payload\$/g)] : [];
+  tabs.forEach((tab, at) => {
+    const name = `§${at + 1} ${values[at]?.[1] || ""}`.trim();
+    if (tab.textContent !== name) tab.textContent = tab.title = name;
+    tab.classList.toggle("active", at === shownFuzzerPayloadList());
+    tab.setAttribute("aria-pressed", String(at === shownFuzzerPayloadList()));
+  });
+}
+
 function renderFuzzerPayloadsEditor() {
   const sessionId = currentSessionId();
   const generation = workspaceStateGeneration;
-  const owner = JSON.stringify([sessionId, generation]);
+  const owner = JSON.stringify([sessionId, generation, shownFuzzerPayloadList()]);
+  const text = fuzzerPayloadListText();
   let editor = els.fuzzerPayloadsEditor;
   if (editor._fuzzerOwner !== owner) {
     const previous = editor;
@@ -19479,7 +21547,7 @@ function renderFuzzerPayloadsEditor() {
       // Equal-value assignments can retain native Undo history. A fresh control
       // retires the old workspace's edits even when both drafts are empty.
       editor = previous.cloneNode(false);
-      editor.value = state.fuzzerPayloadsText;
+      editor.value = text;
       previous.replaceWith(editor);
       els.fuzzerPayloadsEditor = editor;
     }
@@ -19487,13 +21555,13 @@ function renderFuzzerPayloadsEditor() {
     editor.addEventListener("input", () => {
       if (!workspaceLoaded || els.fuzzerPayloadsEditor !== editor || sessionId !== currentSessionId()
         || generation !== workspaceStateGeneration) return;
-      updateFuzzerPayloadsText(editor.value, { userEdit: true });
+      updateFuzzerPayloadsText(fuzzerPayloadsTextWith(editor.value), { userEdit: true });
       scheduleWorkspaceStateSave();
     });
     if (hadFocus && editor !== previous) editor.focus({ preventScroll: true });
   }
   editor.disabled = !workspaceLoaded;
-  if (editor.value !== state.fuzzerPayloadsText) editor.value = state.fuzzerPayloadsText;
+  if (editor.value !== text) editor.value = text;
 }
 
 async function retryFuzzerWorkspaceLoad() {
@@ -19540,7 +21608,6 @@ function renderFuzzer() {
         state.fuzzerBaseRequest = { ...base, body: encoded, body_encoding: "base64" };
         state.fuzzerBinaryPresentationRevision = (state.fuzzerBinaryPresentationRevision || 0) + 1;
         state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
-        state._fuzzerMarkerUndo = null;
         scheduleWorkspaceStateSave();
       }
     }
@@ -19578,6 +21645,7 @@ function renderFuzzer() {
         addCMUpdateListener(newCv.view, (newText) => {
           if (!workspaceLoaded || binaryMarkersBlocked || getCMView("fuzzerReq") !== newCv || sessionId !== currentSessionId()
             || generation !== workspaceStateGeneration) return;
+          fuzzerDraftForEdit(newText);
           updateFuzzerRequestText(fuzzerStoredText(newText), { userEdit: true });
           scheduleWorkspaceStateSave();
         });
@@ -19616,6 +21684,14 @@ function renderFuzzer() {
   if (els.resetFuzzerButton) {
     els.resetFuzzerButton.disabled = !workspaceLoaded || attackRunning;
   }
+  // The head of Results counts an attack on screen; one behind other results,
+  // or behind an edited draft, is counted here and leads there.
+  if (els.fuzzerShowRunningButton) {
+    const id = state.fuzzerRunningAttackId, progress = state.fuzzerRunningProgress;
+    els.fuzzerShowRunningButton.classList.toggle("hidden", !id || state.fuzzerAttackRecordId === id);
+    els.fuzzerShowRunningButton.textContent = id && progress?.id === id && progress.planned
+      ? `${progress.sent.toLocaleString()} of ${progress.planned.toLocaleString()} sent` : "Running…";
+  }
 
   if (typeof renderFuzzerSetup === "function") renderFuzzerSetup();
   if (!workspaceLoaded) {
@@ -19638,13 +21714,15 @@ function renderFuzzer() {
   const planned = attackRecord.planned || attackRecord.payload_count || attackRecord.results.length;
   const sent = attackRecord.results.length;
   const matched = attackRecord.results.find((result) => result?.matched);
+  // CUT_ATTACK_NOTE in src/fuzzer.rs: History can have more of its requests.
+  const cut = attackRecord.stopped && jsonArray(attackRecord.notes).some((note) => String(note).startsWith("Sniper ended"));
   els.fuzzerMeta.textContent = [
     attackRecord.running ? `Sending… ${sent.toLocaleString()} of ${planned.toLocaleString()} requests`
+      : cut ? `Cut off after at least ${sent.toLocaleString()} of ${planned.toLocaleString()} requests: Sniper ended`
       : attackRecord.stopped ? `Stopped after ${sent.toLocaleString()} of ${planned.toLocaleString()} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
         : `${(attackRecord.payload_count ?? sent).toLocaleString()} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
-    `${attackRecord.marker_count ?? 0} position${attackRecord.marker_count === 1 ? "" : "s"}`,
-    ...(attackRecord.running || attackRecord.stopped ? [] : [attackRecord.status || "completed"]),
-  ].join(" · ");
+    ...(attackRecord.running || attackRecord.stopped || (attackRecord.status || "completed") === "completed" ? [] : [attackRecord.status]),
+  ].join(" · ") + fuzzerFailedText(sent, fuzzerFailedCount(attackRecord.results));
   renderFuzzerResultsVirtual();
 }
 
@@ -19654,11 +21732,35 @@ function fuzzerResultsWorkflowState() {
     state.fuzzerResultsWorkflow = {
       sessionId, status: "all", minBytes: "", maxBytes: "", minMs: "", maxMs: "",
       sort: "index", direction: "asc", runs: [], selectedRunId: "", listGeneration: 0,
-      readGeneration: 0, listBusy: false, readBusy: false, invalidInputs: {}, notice: "Refresh to list retained runs in this session.",
+      readGeneration: 0, listBusy: false, readBusy: false, invalidInputs: {}, notice: "",
       compareGeneration: null,
     };
   }
   return state.fuzzerResultsWorkflow;
+}
+
+// A request that failed has a result too, so the number of results alone does
+// not say how many were sent.
+function fuzzerFailedText(results, failed) {
+  return failed ? ` · ${(results - failed).toLocaleString()} sent, ${failed.toLocaleString()} failed` : "";
+}
+
+function fuzzerFailedCount(results) {
+  return results.filter((result) => result?.note).length;
+}
+
+// A reason in a word or two, for a table cell; the whole text is its tooltip.
+// What Sniper did not send says why in its own words. An address may hold any
+// of these words, so it is left out of the search.
+function fuzzerShortNote(text) {
+  if (!text || text.startsWith("Not sent")) return text;
+  const said = text.replace(/https?:\/\/\S+/g, "");
+  return [
+    [/timed out|timeout/i, "Timed out"],
+    [/dns error|failed to lookup|resolving/i, "Name not found"],
+    [/refused/i, "Connection refused"],
+    [/end of file|connection closed|reset by peer|broken pipe/i, "Connection closed"],
+  ].find(([pattern]) => pattern.test(said))?.[1] || text;
 }
 
 function fuzzerResultMetric(value) {
@@ -19693,12 +21795,19 @@ function fuzzerResultStatus(result) {
   return result.note ? null : fuzzerResultMetric(result.status);
 }
 
+// How unlike the others it answered. The server says it for the whole attack at
+// each read, as a result that comes in changes it for the earlier ones.
+function fuzzerResultOdd(sourceIndex) {
+  return fuzzerResultMetric(state.fuzzerAttackRecord?.odd?.[sourceIndex]);
+}
+
 function visibleFuzzerResults() {
   const view = fuzzerResultsWorkflowState();
   const rawResults = state.fuzzerAttackRecord?.results;
   const rawLen = Array.isArray(rawResults) ? rawResults.length : 0;
   const rawLast = rawLen > 0 ? rawResults[rawLen - 1] : null;
   const invalidKey = view.invalidInputs ? JSON.stringify(view.invalidInputs) : "";
+  const shown = view.sort === "value" ? fuzzerShownValues() : null;
   const cache = visibleFuzzerResults._cache;
   if (
     cache
@@ -19714,6 +21823,8 @@ function visibleFuzzerResults() {
     && cache.sort === view.sort
     && cache.direction === view.direction
     && cache.invalidKey === invalidKey
+    && cache.shown === shown
+    && cache.shownSize === shown?.values.size
   ) {
     return cache.value;
   }
@@ -19722,7 +21833,7 @@ function visibleFuzzerResults() {
       record: state.fuzzerAttackRecord, results: rawResults, len: rawLen, last: rawLast,
       status: view.status, minBytes: view.minBytes, maxBytes: view.maxBytes,
       minMs: view.minMs, maxMs: view.maxMs, sort: view.sort, direction: view.direction,
-      invalidKey, value: [],
+      invalidKey, shown, shownSize: shown?.values.size, value: [],
     };
     return [];
   }
@@ -19743,9 +21854,11 @@ function visibleFuzzerResults() {
     if (view.sort === "status") return fuzzerResultStatus(result);
     if (view.sort === "bytes") return fuzzerResultMetric(result.response_bytes);
     if (view.sort === "duration") return fuzzerResultMetric(result.duration_ms);
+    if (view.sort === "odd") return fuzzerResultOdd(sourceIndex);
+    if (shown) return fuzzerShownValue(shown, result);
     return fuzzerResultMetric(result.index) ?? sourceIndex;
   };
-  const payloadCollator = view.sort === "payload" ? new Intl.Collator(undefined, { numeric: true }) : null;
+  const payloadCollator = view.sort === "payload" || shown ? new Intl.Collator(undefined, { numeric: true }) : null;
   filtered.sort((a, b) => {
     const left = valueFor(a), right = valueFor(b);
     // Unknown metrics remain at the end in either direction; ties keep run order.
@@ -19758,9 +21871,100 @@ function visibleFuzzerResults() {
     record: state.fuzzerAttackRecord, results: rawResults, len: rawLen, last: rawLast,
     status: view.status, minBytes: view.minBytes, maxBytes: view.maxBytes,
     minMs: view.minMs, maxMs: view.maxMs, sort: view.sort, direction: view.direction,
-    invalidKey, value: filtered,
+    invalidKey, shown, shownSize: shown?.values.size, value: filtered,
   };
   return filtered;
+}
+
+// The value that a column shows for each result, and what was read of them so
+// far. The server reads a body for each, so they are asked for as they come on
+// screen. `shownRule` is what this window set last, which a run that is read
+// at the same time may not have yet.
+function fuzzerShownValues() {
+  const attackId = state.fuzzerAttackRecord?.id;
+  if (!attackId) return null;
+  const workflow = fuzzerResultsWorkflowState();
+  const rule = workflow.shownRule?.attackId === attackId ? workflow.shownRule.rule : state.fuzzerAttackRecord.shown_value;
+  if (!rule) return null;
+  const key = JSON.stringify([attackId, rule.source, rule.pattern, rule.group]);
+  if (workflow.shown?.key !== key) workflow.shown = { key, attackId, rule, values: new Map(), busy: false };
+  return workflow.shown;
+}
+
+// Undefined while it is not read. A request without an answer has none.
+function fuzzerShownValue(shown, result) {
+  return result.note || !result.transaction_id ? null : shown.values.get(result.transaction_id);
+}
+
+const FUZZER_SHOWN_ROWS = 100;
+
+/** Reads the values that rows `from`…`to` lack. The order by value needs those
+ * of the other rows too: they follow, a piece at a time. */
+async function readFuzzerShownValues(results, from, to) {
+  const shown = fuzzerShownValues();
+  if (!shown || shown.busy) return;
+  const lacks = ({ result }) => fuzzerShownValue(shown, result) === undefined;
+  let rows = results.slice(from, to).filter(lacks);
+  if (!rows.length && fuzzerResultsWorkflowState().sort === "value") rows = results.filter(lacks);
+  if (!rows.length) return;
+  const ids = rows.slice(0, FUZZER_SHOWN_ROWS).map(({ result }) => result.transaction_id);
+  const sessionId = currentSessionId();
+  shown.busy = true;
+  let isRead = false;
+  try {
+    const path = `/api/fuzzer/attacks/${encodeURIComponent(shown.attackId)}/shown-value?rows=${ids.join(",")}`;
+    const response = await fetch(sessionQueryPath(path, sessionId));
+    const answer = response.ok ? await response.json() : null;
+    if (sessionId !== currentSessionId() || fuzzerShownValues() !== shown) return;
+    // Another window took the column away, or shows another value.
+    if (response.status === 404 || (answer && answer.rule.pattern !== shown.rule.pattern)) {
+      fuzzerResultsWorkflowState().shownRule = { attackId: shown.attackId, rule: answer?.rule || null };
+    } else if (answer) {
+      for (const id of ids) shown.values.set(id, answer.values[id] ?? null);
+    }
+    isRead = response.status === 404 || !!answer;
+  } catch (error) {
+    console.error(error);
+  } finally {
+    shown.busy = false;
+  }
+  // What could not be read is asked for again when the rows are next drawn.
+  if (isRead) renderFuzzerResultsVirtual();
+}
+
+/** Shows what `rule` takes out of each response in a column, or no column. */
+async function setFuzzerShownValue(rule) {
+  const workflow = fuzzerResultsWorkflowState(), attackId = state.fuzzerAttackRecord?.id;
+  if (!attackId) return;
+  const before = fuzzerShownValues()?.rule || null;
+  const shownRule = workflow.shownRule = { attackId, rule };
+  const shown = fuzzerShownValues();
+  // No value is read before the server knows the rule.
+  if (shown) shown.busy = true;
+  if (!rule && workflow.sort === "value") Object.assign(workflow, { sort: "index", direction: "asc" });
+  renderFuzzerResultsVirtual();
+  try {
+    const response = await fetch(`/api/fuzzer/attacks/${encodeURIComponent(attackId)}/shown-value`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: workflow.sessionId, rule }),
+    });
+    await requireOkResponse(response, "Could not change the column.");
+  } catch (error) {
+    if (workflow.shownRule === shownRule) workflow.shownRule = { attackId, rule: before };
+    showToast(error?.message || "Could not change the column.", "error", 5000);
+  }
+  if (shown) shown.busy = false;
+  if (workflow === state.fuzzerResultsWorkflow) renderFuzzerResultsVirtual();
+}
+
+function showFuzzerSelection(record, { text, from, to }) {
+  try {
+    // The pane can lay a body out anew, and the server reads it as it came.
+    setFuzzerShownValue(window.SniperFuzzerWorkflow.valueRule(text, from, to, buildRawResponse(record)));
+  } catch (error) {
+    showToast(error.message, "error", 5000);
+  }
 }
 
 function clearFuzzerResultFilters() {
@@ -19777,11 +21981,11 @@ function clearFuzzerResultFilters() {
 function initFuzzerResultsWorkflow() {
   const fields = {
     fuzzerResultStatus: "status", fuzzerResultMinBytes: "minBytes", fuzzerResultMaxBytes: "maxBytes",
-    fuzzerResultMinMs: "minMs", fuzzerResultMaxMs: "maxMs", fuzzerResultSort: "sort", fuzzerResultDirection: "direction",
+    fuzzerResultMinMs: "minMs", fuzzerResultMaxMs: "maxMs",
   };
   for (const [id, field] of Object.entries(fields)) {
     const input = els[id];
-    input?.addEventListener(["status", "sort", "direction"].includes(field) ? "change" : "input", () => {
+    input?.addEventListener(field === "status" ? "change" : "input", () => {
       const workflow = fuzzerResultsWorkflowState();
       workflow[field] = input.value;
       workflow.invalidInputs ||= {};
@@ -19793,38 +21997,81 @@ function initFuzzerResultsWorkflow() {
     });
   }
   els.fuzzerClearResultFiltersButton?.addEventListener("click", clearFuzzerResultFilters);
-  // A header sorts as Sort by does, and a second click reverses it.
+  // A second click on a header reverses the order. Of the odd ones the oddest
+  // is wanted, so there the largest comes first.
   els.fuzzerResultsHead?.addEventListener("click", (event) => {
     if (event.target.closest(".table-col-resize")) return;
+    if (event.target.closest("#fuzzerValueRemove")) {
+      fuzzerResultsShell()?.focus({ preventScroll: true });
+      return setFuzzerShownValue(null);
+    }
     const header = event.target.closest("[data-sort]");
     if (!header) return;
     const workflow = fuzzerResultsWorkflowState();
-    workflow.direction = workflow.sort === header.dataset.sort && workflow.direction === "asc" ? "desc" : "asc";
+    const reverse = { asc: "desc", desc: "asc" };
+    workflow.direction = workflow.sort === header.dataset.sort ? reverse[workflow.direction]
+      : header.dataset.sort === "odd" ? "desc" : "asc";
     workflow.sort = header.dataset.sort;
     const shell = fuzzerResultsShell();
     if (shell) shell.scrollTop = 0;
     renderFuzzerResultsVirtual();
     renderFuzzerResultsWorkflow();
   });
+  // The heads are the one way to sort, so they take the keyboard as well.
+  for (const header of els.fuzzerResultsHead?.querySelectorAll("[data-sort]") || []) header.tabIndex = 0;
+  els.fuzzerResultsHead?.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    event.target.click();
+  });
+  // A closed list takes each arrow key as a choice where it does not open. The
+  // run is shown at Enter or once the keys rest, not one after another.
+  let keyAt = 0;
+  els.fuzzerSavedRunSelect?.addEventListener("keydown", (event) => {
+    keyAt = Date.now();
+    if (event.key === "Enter") return readFuzzerSavedRun("view");
+  });
   els.fuzzerSavedRunSelect?.addEventListener("change", () => {
     const workflow = fuzzerResultsWorkflowState();
     workflow.selectedRunId = els.fuzzerSavedRunSelect.value;
     workflow.readGeneration += 1;
     workflow.readBusy = false;
-    workflow.notice = "View keeps the current draft. Reuse asks before replacing it.";
+    workflow.notice = "";
     renderFuzzerResultsWorkflow();
+    if (Date.now() - keyAt > 100) return readFuzzerSavedRun("view");
+    const generation = workflow.readGeneration;
+    setTimeout(() => {
+      if (workflow === state.fuzzerResultsWorkflow && workflow.readGeneration === generation) readFuzzerSavedRun("view");
+    }, 500);
   });
-  els.fuzzerRefreshRunsButton?.addEventListener("click", () => refreshFuzzerSavedRuns());
-  els.fuzzerViewRunButton?.addEventListener("click", () => readFuzzerSavedRun("view"));
+  els.fuzzerSavedRuns?.addEventListener("toggle", () => els.fuzzerSavedRuns.open && refreshFuzzerSavedRuns());
+  els.fuzzerShowRunningButton?.addEventListener("click", () => openAgentAttack(state.fuzzerRunningAttackId));
   els.fuzzerReuseRunButton?.addEventListener("click", () => readFuzzerSavedRun("reuse"));
-  els.fuzzerCompareBaseButton?.addEventListener("click", () => useFuzzerComparisonBase());
   els.fuzzerCompareButton?.addEventListener("click", () => compareSelectedFuzzerResult());
+  // The row stays selected, so its request can still be compared or sent on.
+  els.fuzzerDetailClose?.addEventListener("click", () => {
+    showFuzzerDetailPanel(false);
+    renderFuzzerResultsVirtual();
+    fuzzerResultsShell()?.focus({ preventScroll: true });
+  });
 }
 
 function fuzzerSelectedTransactionId(results = visibleFuzzerResults()) {
-  const entry = results[fuzzerSelectedResultIndex(results)];
-  const transactionId = entry?.result?.transaction_id;
-  return transactionId && state._fuzzerDetailRecord?.id === transactionId ? transactionId : null;
+  return results[fuzzerSelectedResultIndex(results)]?.result?.transaction_id || null;
+}
+
+function fuzzerSelectedRecord() {
+  const record = state._fuzzerDetailRecord;
+  return record && record.id === fuzzerSelectedTransactionId() ? record : null;
+}
+
+// "Compare with #2", by the number the base has in these results. Nothing where
+// there is no base, or it is this one.
+function fuzzerCompareLabel(transactionId) {
+  if (!transactionId || !compareBaseId || compareBaseSessionId !== currentSessionId() || compareBaseId === transactionId) return "";
+  const results = jsonArray(state.fuzzerAttackRecord?.results);
+  const at = results.findIndex((result) => result?.transaction_id === compareBaseId);
+  return `Compare with ${at < 0 ? "base" : `#${(fuzzerResultMetric(results[at].index) ?? at) + 1}`}`;
 }
 
 function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
@@ -19832,7 +22079,7 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
   const validation = fuzzerResultFilterValidation(workflow);
   const fields = {
     fuzzerResultStatus: "status", fuzzerResultMinBytes: "minBytes", fuzzerResultMaxBytes: "maxBytes",
-    fuzzerResultMinMs: "minMs", fuzzerResultMaxMs: "maxMs", fuzzerResultSort: "sort", fuzzerResultDirection: "direction",
+    fuzzerResultMinMs: "minMs", fuzzerResultMaxMs: "maxMs",
   };
   for (const [id, field] of Object.entries(fields)) {
     const input = els[id];
@@ -19856,10 +22103,7 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
       ? `${results.length.toLocaleString()} of ${resultCount.toLocaleString()} results`
       : `Invalid filters: ${validation.message}`;
   }
-  // Comparing waits for results; the table says there are none.
-  for (const node of [els.fuzzerCompareBaseButton, els.fuzzerCompareButton]) {
-    node?.classList.toggle("hidden", resultCount === 0);
-  }
+
   const activeFilterCount = Number(workflow.status !== "all") + ["minBytes", "maxBytes", "minMs", "maxMs"]
     .filter((field) => String(workflow[field] || "").trim() || workflow.invalidInputs?.[field]).length;
   if (els.fuzzerResultFilterBadge) {
@@ -19869,25 +22113,32 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
   els.fuzzerClearResultFiltersButton?.classList.toggle("hidden", !activeFilterCount);
   // The heading counts the results; this row is for what a filter leaves.
   els.fuzzerResultStatusRow?.classList.toggle("hidden", !activeFilterCount);
-  const transactionId = fuzzerSelectedTransactionId(results);
-  if (els.fuzzerCompareBaseButton) els.fuzzerCompareBaseButton.disabled = !transactionId;
   if (els.fuzzerCompareButton) {
-    els.fuzzerCompareButton.disabled = !transactionId || !compareBaseId
-      || compareBaseSessionId !== currentSessionId() || compareBaseId === transactionId;
+    const label = fuzzerCompareLabel(fuzzerSelectedTransactionId(results));
+    els.fuzzerCompareButton.classList.toggle("hidden", !label);
+    if (label) els.fuzzerCompareButton.textContent = label;
   }
   if (els.fuzzerSavedRunSelect) {
-    const options = '<option value="">Choose a retained run</option>' + workflow.runs.map((run) => {
-      const state = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
-      const label = `${run.started_at || "Saved run"} · ${run.host || ""}${run.path || ""} · ${run.payload_count ?? run.result_count ?? 0} payload${(run.payload_count ?? run.result_count) === 1 ? "" : "s"} · ${state}`;
+    const severalHosts = new Set(workflow.runs.map((run) => run.host)).size > 1;
+    const options = '<option value="">Choose a saved run</option>' + workflow.runs.map((run) => {
+      const ended = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
+      const payloads = run.payload_count ?? run.result_count ?? 0;
+      const label = [
+        run.started_at ? formatTimestamp(run.started_at) : "Saved run",
+        `${severalHosts ? run.host || "" : ""}${run.path || ""}`,
+        `${payloads} payload${payloads === 1 ? "" : "s"}`,
+        ...(ended === "completed" ? [] : [ended]),
+        ...(run.failed_count ? [`${run.failed_count.toLocaleString()} failed`] : []),
+      ].join(" · ");
       return `<option value="${escapeHtml(run.id)}">${escapeHtml(label)}</option>`;
     }).join("");
     if (els.fuzzerSavedRunSelect.innerHTML !== options) els.fuzzerSavedRunSelect.innerHTML = options;
     els.fuzzerSavedRunSelect.value = workflow.selectedRunId;
+    els.fuzzerSavedRunSelect.disabled = !workspaceLoaded || !!state.fuzzerRunning;
   }
-  if (els.fuzzerRefreshRunsButton) els.fuzzerRefreshRunsButton.disabled = workflow.listBusy;
-  const unavailable = !workspaceLoaded || !workflow.selectedRunId || workflow.readBusy || !!state.fuzzerRunning;
-  if (els.fuzzerViewRunButton) els.fuzzerViewRunButton.disabled = unavailable;
-  if (els.fuzzerReuseRunButton) els.fuzzerReuseRunButton.disabled = unavailable;
+  if (els.fuzzerReuseRunButton) {
+    els.fuzzerReuseRunButton.disabled = !workspaceLoaded || !workflow.selectedRunId || workflow.readBusy || !!state.fuzzerRunning;
+  }
   if (els.fuzzerSavedRunNotice) els.fuzzerSavedRunNotice.textContent = workflow.notice;
 }
 
@@ -19899,8 +22150,7 @@ function cancelPendingFuzzerComparison() {
   }
 }
 
-async function useFuzzerComparisonBase() {
-  const transactionId = fuzzerSelectedTransactionId();
+async function useFuzzerComparisonBase(transactionId = fuzzerSelectedTransactionId()) {
   if (!transactionId) return;
   await setCompareBase(transactionId);
   renderFuzzerResultsWorkflow();
@@ -19920,7 +22170,7 @@ async function compareSelectedFuzzerResult() {
     await pending;
   } catch (error) {
     if (ownsOrigin() && generation === compareLoadGeneration) {
-      showToast(error?.message || "Failed to load comparison.", "error", 4000);
+      showToast(error?.message || "Could not load the comparison.", "error", 4000);
     }
   } finally {
     if (workflow.compareGeneration === generation) workflow.compareGeneration = null;
@@ -19945,8 +22195,8 @@ async function refreshFuzzerSavedRuns() {
   const generation = ++workflow.listGeneration;
   const ownsRead = fuzzerSavedReadOwner(workflow, generation, "listGeneration");
   workflow.listBusy = true;
-  const loadingNotice = "Loading retained runs…";
-  // Refresh may update the picker while View/Reuse is pending, but must not
+  const loadingNotice = "Loading saved runs…";
+  // Refresh may update the picker while a run is read, but must not
   // hide that read's progress or its eventual failure/confirmation notice.
   const preserveReadNotice = workflow.readBusy;
   if (!preserveReadNotice) workflow.notice = loadingNotice;
@@ -19954,7 +22204,7 @@ async function refreshFuzzerSavedRuns() {
   try {
     const response = await fetch(sessionQueryPath("/api/fuzzer/attacks", workflow.sessionId));
     if (!ownsRead()) return;
-    await requireOkResponse(response, "Failed to list saved fuzzer runs.");
+    await requireOkResponse(response, "Could not list the saved Fuzzer runs.");
     const runs = await response.json();
     if (!ownsRead()) return;
     workflow.runs = jsonArray(runs).filter((run) => typeof run?.id === "string" && run.id);
@@ -19967,12 +22217,11 @@ async function refreshFuzzerSavedRuns() {
     }
     if (!preserveReadNotice || selectionUnavailable) {
       workflow.notice = workflow.runs.length
-        ? preserveReadNotice && selectionRemoved ? "The selected run is no longer listed. Choose another retained run."
-          : `${workflow.runs.length} retained run${workflow.runs.length === 1 ? "" : "s"}. View keeps the current draft; Reuse asks before replacing it.`
-        : "No retained fuzzer runs are available in this session.";
+        ? preserveReadNotice && selectionRemoved ? "The selected run is no longer listed. Choose another." : ""
+        : "No saved runs yet.";
     }
   } catch (error) {
-    if (ownsRead() && !preserveReadNotice) workflow.notice = error?.message || "Failed to list saved fuzzer runs.";
+    if (ownsRead() && !preserveReadNotice) workflow.notice = error?.message || "Could not list the saved Fuzzer runs.";
   } finally {
     if (workflow === state.fuzzerResultsWorkflow && workflow.listGeneration === generation) {
       workflow.listBusy = false;
@@ -19986,7 +22235,7 @@ async function refreshFuzzerSavedRuns() {
 // row order is not the original payload list, so recover slots from the plan's
 // index/position metadata, never by deduplicating payload text.
 function reusableSniperPayloads(record) {
-  const invalid = () => new Error("This saved Sniper run has invalid payload metadata. View results instead.");
+  const invalid = () => new Error("The payloads of this saved run cannot be read back. Its results still show.");
   const count = record.payload_count, markers = record.marker_count;
   if (!Number.isSafeInteger(count) || count < 1 || count > 5000
     || !Number.isSafeInteger(markers) || markers < 1 || markers > 128
@@ -20003,7 +22252,7 @@ function reusableSniperPayloads(record) {
     indexes.add(row.index);
     slots.set(slot, row.payload);
   }
-  if (!slots.size) throw new Error("No saved payloads are available to reuse. View results instead.");
+  if (!slots.size) throw new Error("This saved run has no payloads to reuse.");
   return {
     payloads: [...slots.entries()].sort(([left], [right]) => left - right).map(([, payload]) => payload),
     originalCount: count,
@@ -20014,7 +22263,9 @@ async function readFuzzerSavedRun(action) {
   if (!workspaceLoaded) return;
   const workflow = fuzzerResultsWorkflowState();
   const recordId = workflow.selectedRunId;
-  if (!recordId || !workflow.sessionId || state.fuzzerRunning || !["view", "reuse"].includes(action)) return;
+  if (!recordId || !workflow.sessionId || !["view", "reuse"].includes(action)) return;
+  // While an attack runs, it alone can be shown: its Stop stays with its owner.
+  if (state.fuzzerRunning && !(action === "view" && recordId === state.fuzzerRunningAttackId)) return;
   // A picker load supersedes workspace hydration without changing the draft or
   // discarding the currently displayed results before the replacement is ready.
   _fuzzerAttackLoadGeneration += 1;
@@ -20026,34 +22277,39 @@ async function readFuzzerSavedRun(action) {
   workflow.notice = loadingNotice;
   renderFuzzerResultsWorkflow();
   try {
-    const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}`, workflow.sessionId));
+    const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?odd=true`, workflow.sessionId));
     if (!ownsSelection()) return;
     if (response.status === 404) {
-      workflow.notice = "This saved run is no longer available. Refresh the retained-run list.";
+      workflow.notice = "This saved run is no longer available.";
       return;
     }
-    await requireOkResponse(response, "Failed to load saved fuzzer run.");
+    await requireOkResponse(response, "Could not load the saved Fuzzer run.");
     const savedRecord = await response.json();
     const record = normalizeFuzzerAttackRecord(savedRecord);
     if (!ownsSelection()) return;
     if (!record || record.id !== recordId) throw new Error("Saved-run response did not match the selected run.");
     if (action === "view") {
       setFuzzerAttackRecord(record);
-      workflow.notice = "Viewing retained results. Your request, payloads and target are unchanged.";
+      workflow.notice = "";
       scheduleWorkspaceStateSave();
       renderFuzzer();
       const viewGeneration = _fuzzerAttackLoadGeneration;
       const ownsView = () => viewGeneration === _fuzzerAttackLoadGeneration
         && currentSessionId() === workflow.sessionId && state.fuzzerAttackRecordId === recordId;
-      // Keep the picker usable while the run is followed; View itself is only
-      // a read, and a later completed View must not release this run's Stop.
+      // Keep the picker usable while the run is followed; showing it is only
+      // a read, and showing another later must not release this run's Stop.
       followRestoredFuzzerAttack(record, workflow.sessionId, ownsView).catch((error) => console.error(error));
     } else {
       if (!record.template || typeof record.template !== "object") throw new Error("This run has no reusable request template.");
       // Validate raw Sniper counts before the display normalizer's legacy
       // defaults/coercions can turn absent metadata into plausible values.
       const recovered = record.attack_type === "sniper" ? reusableSniperPayloads(savedRecord) : null;
-      if (record.results.some((result) => /[\r\n]/.test(String(result.payload ?? "")))) {
+      // Pitchfork's payloads are the lines of each result, one for each position.
+      const rows = record.pitchfork ? record.results.map((result) => String(result.payload ?? "").split("\n")) : null;
+      if (rows && (!rows.length || rows.some((row) => row.length !== record.marker_count || /\r/.test(row.join(""))))) {
+        throw new Error("The payloads of this saved run cannot be read back. Its results still show.");
+      }
+      if (!rows && record.results.some((result) => /[\r\n]/.test(String(result.payload ?? "")))) {
         throw new Error("A saved payload contains a line break and cannot be restored into the one-payload-per-line editor.");
       }
       const requestText = buildEditableRawRequest(record.template);
@@ -20064,16 +22320,19 @@ async function readFuzzerSavedRun(action) {
       const originalCount = recovered?.originalCount
         ?? (Number.isSafeInteger(savedRecord.payload_count) && savedRecord.payload_count > 0 ? savedRecord.payload_count : null);
       const partialNotice = originalCount != null && payloads.length < originalCount
-        ? `\n\nOnly ${payloads.length} of ${originalCount} original payload slots remain. Missing payloads will not be restored.`
+        ? `\n\nOnly ${payloads.length} of its ${originalCount} payloads were saved.`
         : "";
-      const payloadsText = payloads.join("\n") + (payloads.at(-1) === "" ? "\n" : "");
+      const textOf = (list) => list.join("\n") + (list.at(-1) === "" ? "\n" : "");
+      const payloadsText = !rows ? textOf(payloads)
+        : rows[0].reduce((text, _, at) => SniperFuzzerWorkflow.withPayloadList(text, at, textOf(rows.map((row) => row[at]))), "");
       if (new TextEncoder().encode(requestText).length > 2 * 1024 * 1024
         || new TextEncoder().encode(payloadsText).length > 4 * 1024 * 1024 || payloads.length > 5000) {
-        throw new Error("This retained run exceeds the request or payload editor limits. The current draft was not replaced.");
+        throw new Error("This saved run is too large for the editors. Your draft was not replaced.");
       }
-      workflow.notice = "Reuse requires confirmation. Original source and transport overrides are not retained.";
+      const target = normalizeFuzzerTargetOverride(record.target);
+      workflow.notice = "";
       showConfirmDialog(
-        "Replace the current request and payload draft with this retained run?\n\nThe request is reconstructed from its saved template; original raw formatting, source transaction and target override are unavailable. Any current source and target override will be cleared. A saved template HTTP version is kept when present; otherwise the draft uses HTTP/1.1. The original separate HTTP-version override cannot be recovered. Review the destination and HTTP version before starting. Reuse does not send requests." + partialNotice,
+        `Replace the request and payloads with this run's?\n\n${target ? "Check the HTTP version" : "The run has no target of its own: check the target and the HTTP version"} before you start.${partialNotice}`,
         () => {
           if (!ownsSelection()) return;
           invalidateFuzzerRun();
@@ -20081,7 +22340,7 @@ async function readFuzzerSavedRun(action) {
           state.fuzzerBaseRequest = baseRequest;
           state.fuzzerRequestText = requestText;
           state.fuzzerPayloadsText = payloadsText;
-          if (record.attack_type) state.fuzzerAttackType = record.attack_type;
+          if (record.attack_type) state.fuzzerAttackType = record.pitchfork ? "pitchfork" : record.attack_type;
           if (typeof record.url_encode === "boolean") state.fuzzerUrlEncode = record.url_encode;
           if (record.concurrency) state.fuzzerConcurrency = record.concurrency;
           const { min_ms: min, max_ms: max } = record.delay || {};
@@ -20089,19 +22348,19 @@ async function readFuzzerSavedRun(action) {
           state.fuzzerStopMatchText = record.stop_match?.text || "";
           state.fuzzerStopRegex = !!record.stop_match?.regex;
           state.fuzzerSourceTransactionId = null;
-          state.fuzzerTarget = null;
+          state.fuzzerTarget = target;
           state.fuzzerTargetRequestText = null;
+          if (target) bindFuzzerTarget(requestText);
           clearFuzzerAttackRecord();
-          state.fuzzerNotice = "Reused saved template and result payloads. Source and target overrides were cleared; review the destination and HTTP version before starting.";
-          workflow.notice = "Saved run reused as a new draft. No requests were sent.";
+          state.fuzzerNotice = `Check the ${target ? "" : "target and the "}HTTP version before you start.`;
           scheduleWorkspaceStateSave();
           renderFuzzer();
         },
-        { title: "Reuse saved fuzzer run?", confirmLabel: "Replace draft" },
+        { title: "Reuse setup", confirmLabel: "Replace" },
       );
     }
   } catch (error) {
-    if (ownsSelection()) workflow.notice = error?.message || "Failed to load saved fuzzer run.";
+    if (ownsSelection()) workflow.notice = error?.message || "Could not load the saved Fuzzer run.";
   } finally {
     if (workflow === state.fuzzerResultsWorkflow && workflow.readGeneration === generation) {
       workflow.readBusy = false;
@@ -20126,11 +22385,23 @@ function fuzzerResultsShell() {
   return els.fuzzerResultsBody?.closest(".history-table-shell") || null;
 }
 
+// The Note column shows where a result of the run has something to say, also
+// one a filter leaves out: it must not come and go with the filter. A wide cell
+// spans the `count` of columns.
+function syncFuzzerColumns() {
+  const noted = jsonArray(state.fuzzerAttackRecord?.results).some((result) => result?.note || result?.cut_off);
+  if (els.fuzzerNoteHead) els.fuzzerNoteHead.hidden = !noted;
+  const shown = fuzzerShownValues();
+  if (els.fuzzerValueHead) els.fuzzerValueHead.hidden = !shown;
+  if (els.fuzzerValueName) els.fuzzerValueName.textContent = shown?.rule.variable_name || "";
+  return { noted, shown, count: 6 + (noted ? 1 : 0) + (shown ? 1 : 0) };
+}
+
 function renderEmptyFuzzerResults(message, results) {
   if (els.fuzzerResultsBody) {
     const emptyMarkup = `
       <tr class="empty-row">
-        <td colspan="6">${escapeHtml(message || "No fuzzer results.")}</td>
+        <td colspan="${syncFuzzerColumns().count}">${escapeHtml(message || "No fuzzer results.")}</td>
       </tr>
     `;
     els.fuzzerResultsBody.innerHTML = emptyMarkup;
@@ -20188,6 +22459,7 @@ function renderFuzzerResultsVirtual() {
   const topPadding = startIdx * rowHeight;
   const bottomPadding = Math.max(0, (totalCount - endIdx) * rowHeight);
 
+  const { noted, shown, count: columns } = syncFuzzerColumns();
   const rows = [];
   for (let rowIndex = startIdx; rowIndex < endIdx; rowIndex++) {
     const { result, sourceIndex } = results[rowIndex];
@@ -20195,22 +22467,26 @@ function renderFuzzerResultsVirtual() {
     const selectionKey = fuzzerSelectionKeyForResult(result, sourceIndex);
     const selectedClass = state._selectedFuzzerResultKey === selectionKey ? " fuzzer-result-selected" : "";
     const matchedClass = result.matched ? " fuzzer-result-matched" : "";
+    const odd = fuzzerResultOdd(sourceIndex);
+    const value = shown && escapeHtml(fuzzerShownValue(shown, result) === undefined ? "…" : fuzzerShownValue(shown, result) ?? "-");
     rows.push(`
       <tr class="fuzzer-result-row${selectedClass}${matchedClass}" data-transaction-id="${escapeHtml(result.transaction_id || "")}" data-result-index="${resultIndex}" data-row-index="${rowIndex}" data-source-index="${sourceIndex}">
         <td>${resultIndex + 1}</td>
-        <td class="cell-url">${result.position != null && (state.fuzzerAttackRecord?.marker_count || 0) > 1 ? `<span class="fuzzer-position">§${Number(result.position) + 1}</span> ` : ""}${escapeHtml(result.payload)}</td>
+        <td class="cell-url">${result.position != null && (state.fuzzerAttackRecord?.marker_count || 0) > 1 ? `<span class="fuzzer-position">§${Number(result.position) + 1}</span> ` : ""}${escapeHtml(state.fuzzerAttackRecord?.pitchfork ? result.payload.replaceAll("\n", " · ") : result.payload)}</td>
         <td>${result.note ? "Error" : escapeHtml(formatStatus(result.status))}</td>
         <td>${result.duration_ms == null ? "-" : `${result.duration_ms} ms`}</td>
         <td>${escapeHtml(formatSize(result.response_bytes))}</td>
-        <td title="${escapeHtml(result.note || "")}">${escapeHtml(result.note || String(result.transaction_id || "-").slice(0, 8))}</td>
+        <td class="cell-odd">${odd == null ? "-" : odd || ""}</td>
+        ${shown ? `<td title="${value}">${value}</td>` : ""}
+        ${noted ? `<td title="${escapeHtml(result.note || result.cut_off || "")}">${escapeHtml(fuzzerShortNote(result.note || result.cut_off || ""))}</td>` : ""}
       </tr>
     `);
   }
 
   const fuzzerMarkup =
-    (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="6" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
+    (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="${columns}" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
     rows.join("") +
-    (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="6" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : "");
+    (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="${columns}" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : "");
   if (els.fuzzerResultsBody._rows !== fuzzerMarkup) {
     els.fuzzerResultsBody.innerHTML = fuzzerMarkup;
     els.fuzzerResultsBody._rows = fuzzerMarkup;
@@ -20222,6 +22498,7 @@ function renderFuzzerResultsVirtual() {
     measuredFuzzerResultRowHeight = measured;
     renderFuzzerResultsVirtual();
   }
+  if (shown) readFuzzerShownValues(results, startIdx, endIdx);
 }
 
 function scrollFuzzerResultToIndex(rowIndex, { nearest = false } = {}) {
@@ -20260,10 +22537,8 @@ function selectFuzzerResultIndex(rowIndex, options = {}) {
   } else {
     _fuzzerDetailGeneration += 1;
     state._fuzzerDetailRecord = null;
-    if (els.fuzzerDetailPanel) els.fuzzerDetailPanel.classList.remove("hidden");
-    const detailResizer = document.getElementById("fuzzerDetailResizer");
-    if (detailResizer) detailResizer.classList.remove("hidden");
-    if (els.fuzzerDetailReqCM) updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, result?.note || "No transaction was captured for this payload.", { mode: "http" });
+    showFuzzerDetailPanel(true);
+    if (els.fuzzerDetailReqCM) updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, result?.note || "No request was captured for this payload.", { mode: "http" });
     clearFuzzerResponsePane();
     if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
   }
@@ -20337,7 +22612,7 @@ async function followRestoredFuzzerAttack(attackRecord, sessionId, ownsView) {
   if (ended && workflow?.sessionId === sessionId && workflow === state.fuzzerResultsWorkflow) {
     const summary = workflow.runs.find((run) => run.id === recordId);
     if (summary) Object.assign(summary, { running: false, stopped: !!ended.stopped, status: ended.status,
-      result_count: ended.results.length });
+      result_count: ended.results.length, failed_count: fuzzerFailedCount(ended.results) });
   }
   if (!state.fuzzerRunning && !state.fuzzerRunningAttackId && owner.draftNotice
     && state.fuzzerNotice === owner.draftNotice) {
@@ -20375,7 +22650,7 @@ async function hydrateFuzzerAttackRecordById(recordId, sessionId) {
   const ownsLoad = () => generation === _fuzzerAttackLoadGeneration
     && state.fuzzerAttackRecordId === recordId && currentSessionId() === expectedSessionId;
   try {
-    const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}`, expectedSessionId));
+    const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?odd=true`, expectedSessionId));
     if (!ownsLoad()) {
       return;
     }
@@ -20388,7 +22663,7 @@ async function hydrateFuzzerAttackRecordById(recordId, sessionId) {
       renderFuzzer();
       return;
     }
-    await requireOkResponse(response, "Failed to load saved fuzzer run.");
+    await requireOkResponse(response, "Could not load the saved Fuzzer run.");
     const detail = await response.json();
     if (!ownsLoad()) {
       return;
@@ -20411,7 +22686,7 @@ async function hydrateFuzzerAttackRecordById(recordId, sessionId) {
     }
     console.error(error);
     if (!state.fuzzerNotice || state.fuzzerNotice === "Loading saved fuzzer run…") {
-      state.fuzzerNotice = error?.message || "Failed to load saved fuzzer run.";
+      state.fuzzerNotice = error?.message || "Could not load the saved Fuzzer run.";
     }
     renderFuzzer();
   }
@@ -20456,19 +22731,17 @@ async function showFuzzerResultDetail(transactionId, selectionKey = `tx:${transa
     && sessionId === currentSessionId() && attackRecordId === state.fuzzerAttackRecordId
     && state._selectedFuzzerResultKey === selectionKey;
 
-  els.fuzzerDetailPanel.classList.remove("hidden");
-  const detailResizer = document.getElementById("fuzzerDetailResizer");
-  if (detailResizer) detailResizer.classList.remove("hidden");
+  showFuzzerDetailPanel(true);
   state._fuzzerDetailRecord = null;
   if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
-  updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, "Loading transaction…", { mode: "http" });
+  updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, "Loading the request…", { mode: "http" });
   clearFuzzerResponsePane();
 
   try {
     const resp = await fetch(transactionPath(transactionId, sessionId));
     if (!ownsSelection()) return;
     if (!resp.ok) {
-      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, `Failed to load transaction: ${resp.status}`, { mode: "http" });
+      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, `Could not load the request: ${resp.status}`, { mode: "http" });
       clearFuzzerResponsePane();
       if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
       return;
@@ -20528,7 +22801,7 @@ function renderFuzzerDetailPanes(record) {
     const rawRes = buildRawResponse(record);
     let resText = rawRes;
     if (resMode === "pretty") {
-      resText = prettyFormat(rawRes, record.response);
+      resText = buildRawResponse(record, { pretty: true });
     } else if (resMode === "hex") {
       resText = buildMessageHexPresentation("response", record, rawRes);
     }
@@ -20550,12 +22823,16 @@ function renderFuzzerDetailPanes(record) {
   syncFuzzerResponsePreview(record);
 }
 
+function showFuzzerDetailPanel(shown) {
+  for (const part of [els.fuzzerDetailPanel, document.getElementById("fuzzerDetailResizer")]) {
+    part?.classList.toggle("hidden", !shown);
+  }
+}
+
 function hideFuzzerDetailPanel() {
   cancelPendingFuzzerComparison();
   _fuzzerDetailGeneration += 1;
-  if (els.fuzzerDetailPanel) els.fuzzerDetailPanel.classList.add("hidden");
-  const dr = document.getElementById("fuzzerDetailResizer");
-  if (dr) dr.classList.add("hidden");
+  showFuzzerDetailPanel(false);
   state._fuzzerDetailRecord = null;
 }
 
@@ -20635,6 +22912,10 @@ function canonicalMatchReplaceRule(rule) {
   else canonical.enabled = false; // An older server must never replace annotation-only traffic.
   if (canonical.annotation_note == null || canonical.annotation_note === "") delete canonical.annotation_note;
   if (canonical.annotation_color == null || canonical.annotation_color === "") delete canonical.annotation_color;
+  for (const part of ["host_pattern", "path_pattern"]) {
+    canonical[part] = canonical[part]?.trim();
+    if (!canonical[part]) delete canonical[part];
+  }
   return canonical;
 }
 
@@ -20663,6 +22944,18 @@ function matchReplaceRuleAddsHeader(rule) {
   return rule.target === "header_name" && !rule.search && rule.annotation_only_enabled == null;
 }
 
+// Which part of which message, in the form's words.
+function matchReplaceRulePlace(rule) {
+  if (matchReplaceRuleAddsHeader(rule)) return `New ${rule.scope} header`;
+  const message = rule.scope === "response" ? "Response" : "Request";
+  return rule.target === "any" ? message : `${message} ${rule.target.replace("_", " ")}`;
+}
+
+// The host and the path it is for, "" where it is for all of them.
+function matchReplaceRuleAddress(rule) {
+  return `${rule.host_pattern || ""}${rule.path_pattern || ""}`;
+}
+
 function matchReplaceRuleTitle(rule) {
   if (!state.matchReplaceSavedRules.some((saved) => saved.id === rule.id)) return "New rule";
   if (matchReplaceRuleAddsHeader(rule) && rule.replace) return rule.replace;
@@ -20678,7 +22971,7 @@ function matchReplaceRuleActions(rule) {
   return actions.join(" · ") || "—";
 }
 
-function createNewMatchReplaceRule() {
+function createNewMatchReplaceRule(filled = {}) {
   const rule = {
     id: generateUuid(),
     enabled: true,
@@ -20689,11 +22982,72 @@ function createNewMatchReplaceRule() {
     replace: "",
     regex: false,
     case_sensitive: false,
+    ...filled,
   };
   state.matchReplaceRules = [rule, ...state.matchReplaceRules];
   state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
   state.selectedMatchReplaceRuleId = rule.id;
   renderMatchReplaceRules();
+}
+
+// Where in a pane its menu was opened.
+function paneMenuPlace(event) {
+  const view = getCMView(menuEdit?.key)?.view;
+  if (!view) return view;
+  const text = view.state.doc.toString(), selected = menuEdit.text, { main } = view.state.selection;
+  const at = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? main.from;
+  // The editor may not have heard yet of the word that WebKit selected.
+  const from = text.slice(main.from, main.to) === selected ? main.from : text.lastIndexOf(selected, at);
+  return { text, selected, at, from, to: from < 0 ? from : from + selected.length };
+}
+
+// What a rule for this place of a response looks for and what it puts there:
+// the JSON value at it with its name, true and false turned round, or the text
+// that is selected. `picks` is the part of it that a person types over.
+function replaceAtInResponse(text, at, selected) {
+  if (at < text.search(/\n\n/)) {
+    const value = selected.includes("\n") ? "" : selected.trim();
+    return { target: "header_value", search: value, replace: value, regex: false, picks: [0, value.length] };
+  }
+  const start = text.lastIndexOf("\n", at - 1) + 1;
+  const line = text.slice(start).split("\n", 1)[0];
+  const pairs = [...line.matchAll(/("[^"\\]*(?:\\.[^"\\]*)*")\s*:\s*(true|false|null|-?\d[\d.eE+-]*|"[^"\\]*(?:\\.[^"\\]*)*")/g)];
+  // Beside it counts where the line has nothing else.
+  const pair = pairs.find((item) => (start + item.index <= at && at <= start + item.index + item[0].length)
+    || item[0] === line.trim().replace(/,$/, ""));
+  if (!pair) {
+    const literal = selected.includes("\n") ? "" : selected;
+    return { target: "body", search: literal, replace: literal, regex: false, picks: [0, literal.length] };
+  }
+  const [, name, value] = pair;
+  const exactly = (part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const inReplace = (part) => part.replaceAll("$", "$$$$");
+  const next = inReplace({ true: "false", false: "true" }[value] || value);
+  const replace = `${inReplace(name)}:${next}`;
+  const quote = value.startsWith('"') ? 1 : 0;
+  return {
+    // The pane lays JSON out anew, so the space at the colon is not the response's.
+    target: "body", search: `${exactly(name)}\\s*:\\s*${exactly(value)}${/\d$/.test(value) ? "\\b" : ""}`,
+    replace, regex: true, picks: [replace.length - next.length + quote, replace.length - quote],
+  };
+}
+
+// A new rule in the editor, for the address that gave the response. It is the
+// person who saves it.
+function openReplaceForResponse(record, { text, at, selected }) {
+  const { picks, ...found } = replaceAtInResponse(text, at, selected);
+  openAgentScreen("replace");
+  const isSaved = (rule) => state.matchReplaceSavedRules.some((saved) => saved.id === rule.id);
+  state.matchReplaceRules = state.matchReplaceRules.filter((rule) => rule.search || rule.replace || rule.annotation_note || isSaved(rule));
+  createNewMatchReplaceRule({
+    scope: "response", ...found, case_sensitive: true,
+    host_pattern: hostWithoutPort(record.host), path_pattern: String(record.path || "").split("?")[0],
+  });
+  state.matchReplaceDirty = true;
+  state.matchReplaceEditorSessionId = currentSessionId();
+  if (!found.search) return els.matchReplaceSearch.focus();
+  els.matchReplaceReplace.focus();
+  els.matchReplaceReplace.setSelectionRange(...picks);
 }
 
 function getSelectedMatchReplaceRule() {
@@ -20706,23 +23060,22 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
   if (!saved) return true;
   const current = canonicalMatchReplaceRule(rule), previous = canonicalMatchReplaceRule(saved);
   return ["enabled", "scope", "target", "search", "replace", "regex", "case_sensitive",
-    "annotation_only_enabled", "annotation_note", "annotation_color"]
+    "annotation_only_enabled", "annotation_note", "annotation_color", "host_pattern", "path_pattern"]
     .some((field) => (previous[field] ?? null) !== (current[field] ?? null));
 }
 
-// Save is on when something is unsaved and the rule on screen has a search
-// term; a rule without one matches nothing. Unsaved rows are marked.
+// Save is there while something is unsaved, and on once the rule on screen has
+// a search term; a rule without one matches nothing. Unsaved rows are marked.
 function updateMatchReplaceSaveState() {
   const selected = getSelectedMatchReplaceRule();
   const ready = selected?.search
     || (selected && matchReplaceRuleAddsHeader(selected) && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
-  els.saveMatchReplaceRuleButton.disabled = !ready
-    || !state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  const dirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  els.saveMatchReplaceRuleButton.hidden = !dirty;
+  els.saveMatchReplaceRuleButton.disabled = !ready || !dirty;
   els.matchReplaceTableBody.querySelectorAll("tr[data-id]").forEach((row) => {
     const rule = state.matchReplaceRules.find((item) => item.id === row.dataset.id);
-    const unsaved = !!rule && matchReplaceRuleUnsaved(rule);
-    row.classList.toggle("unsaved", unsaved);
-    row.title = unsaved ? "Not saved yet" : "";
+    row.classList.toggle("unsaved", !!rule && matchReplaceRuleUnsaved(rule));
   });
 }
 
@@ -20730,6 +23083,7 @@ function updateMatchReplaceSaveState() {
 function untouchedNewMatchReplaceRule() {
   const rule = getSelectedMatchReplaceRule();
   return rule && !rule.search && !rule.replace && !rule.annotation_note && !rule.annotation_color
+    && !matchReplaceRuleAddress(rule)
     && rule.annotation_only_enabled == null
     && !state.matchReplaceSavedRules.some((item) => item.id === rule.id) ? rule : null;
 }
@@ -20774,8 +23128,8 @@ async function saveMatchReplaceSwitch(ruleId, enabled) {
       body: JSON.stringify({ session_id: owner.sessionId, rules: payload, expected_rules: write.expected }),
     });
     if (await adoptNewerMatchReplaceRules(response, write)) return false;
-    await requireOkResponse(response, "Failed to save match-replace rules.");
-    const rules = jsonArray(await response.json());
+    await requireOkResponse(response, "Could not save the Replace rules.");
+    const rules = readMatchReplaceRules(await response.json());
     if (!matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
     state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
@@ -20810,6 +23164,8 @@ function syncMatchReplaceEditor() {
     scope: els.matchReplaceScope.value,
     target: addsHeader ? "header_name" : els.matchReplaceTarget.value,
     replace: read(els.matchReplaceReplace, rule.replace),
+    host_pattern: read(els.matchReplaceHost, rule.host_pattern),
+    path_pattern: read(els.matchReplacePath, rule.path_pattern),
   };
   if (!addsHeader) {
     Object.assign(next, {
@@ -20843,12 +23199,29 @@ async function deleteSelectedMatchReplaceRule() {
     return;
   }
 
+  const sessionId = currentSessionId();
+  const index = state.matchReplaceRules.findIndex((rule) => rule.id === state.selectedMatchReplaceRuleId);
+  if (index < 0) return;
+  const rule = state.matchReplaceRules[index];
+  const unsaved = matchReplaceRuleUnsaved(rule);
   state.matchReplaceRules = state.matchReplaceRules.filter((rule) => rule.id !== state.selectedMatchReplaceRuleId);
   state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
   state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
   renderMatchReplaceRules();
   const saved = await saveMatchReplaceRules();
-  if (saved !== false) showToast("Rule deleted");
+  if (saved === false) return;
+  showActionToast("Rule deleted", "Undo", async () => {
+    if (sessionId !== currentSessionId()) throw new Error("The rule was not restored: it is in another session.");
+    if (state.matchReplaceRules.some((item) => item.id === rule.id)) return;
+    state.matchReplaceRules.splice(index, 0, rule);
+    state.selectedMatchReplaceRuleId = rule.id;
+    state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
+    // A save that fails leaves it in the list, not saved yet.
+    state.matchReplaceDirty = true;
+    state.matchReplaceEditorSessionId = sessionId;
+    renderMatchReplaceRules();
+    if (!unsaved) await saveMatchReplaceRules();
+  }, "toast-success", 8000);
 }
 
 // With both saved lists empty every host is in Scope, so there is nothing to
@@ -20858,7 +23231,21 @@ function renderTargetScopeBlock() {
   const hasScope = Boolean(runtime?.scope_patterns?.length || runtime?.excluded_scope_patterns?.length);
   els.targetScopeBlock.disabled = !hasScope;
   els.targetScopeBlock.checked = hasScope && Boolean(runtime.block_out_of_scope);
-  els.targetScopeBlock.title = hasScope ? "" : "Save a host in or out of scope first";
+}
+
+/** Scope and the Auto scan list keep a host alone, so the field says what an
+ * entry with a port covers. A save puts the kept host in the field, which is no
+ * input: the note stays beside it until the next edit. */
+function showPortNote({ target }) {
+  const note = target.closest?.("label")?.querySelector("[data-port-note]");
+  if (!note) return;
+  const port = /(?:^|[\s,])(?:(?:[\w+.-]+:)?\/\/)?(?:[^\s,/?#@]*@)?(?:\[[^\]\s]*\]|[^\s,:/?#@[\]]+):\d+(?=$|[\s,/?#])/;
+  note.hidden = !port.test(target.value);
+}
+document.addEventListener("input", showPortNote);
+
+function hidePortNotes() {
+  for (const note of document.querySelectorAll("[data-port-note]")) note.hidden = true;
 }
 
 async function saveTargetScopeBlock() {
@@ -20872,15 +23259,36 @@ async function saveTargetScopeBlock() {
       expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
       block_out_of_scope: next,
     });
-    await requireOkResponse(response, "Failed to save scope.");
+    await requireOkResponse(response, "Could not save the scope.");
     const runtime = await response.json();
     if (sessionId === currentSessionId()) state.runtime = runtime;
   } catch (error) {
     console.error(error);
     if (sessionId === currentSessionId()) state.runtime = previous;
-    showToast(error?.message || "Failed to save scope.", "error");
+    showToast(error?.message || "Could not save the scope.", "error");
   }
   renderTargetScopeBlock();
+}
+
+// The scope saved elsewhere, with the lines that were added and removed here.
+async function reloadScopeUnderDraft() {
+  if (await loadTargetSiteMap() === false) return;
+  const [began] = state.targetScopeBegan;
+  const saved = scopeLists(state.runtime);
+  const merged = (list, editor) => {
+    const mine = scopePatternLines(editor.value);
+    return formatScopePatternsText([
+      ...saved[list].filter((line) => mine.includes(line) || !began[list].includes(line)),
+      ...mine.filter((line) => !began[list].includes(line) && !saved[list].includes(line)),
+    ]);
+  };
+  state.targetScopeDraft = els.targetScopeEditor.value = merged("scope_patterns", els.targetScopeEditor);
+  state.targetScopeExcludeDraft = els.targetScopeExcludeEditor.value = merged("excluded_scope_patterns", els.targetScopeExcludeEditor);
+  state.targetScopeDraftVersion = (state.targetScopeDraftVersion || 0) + 1;
+  state.targetScopeDirty = state.targetScopeDraft !== formatScopePatternsText(saved.scope_patterns)
+    || state.targetScopeExcludeDraft !== formatScopePatternsText(saved.excluded_scope_patterns);
+  state.targetScopeBegan = [saved];
+  renderTarget();
 }
 
 async function saveTargetScope(options = {}) {
@@ -20913,20 +23321,27 @@ async function saveTargetScope(options = {}) {
     }
     return false;
   };
-  const toPatterns = (text) => String(text || "")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const scopePatterns = toPatterns(scopeText);
-  const excludedScopePatterns = toPatterns(excludeText);
+  const lists = {
+    scope_patterns: scopePatternLines(scopeText),
+    excluded_scope_patterns: scopePatternLines(excludeText),
+  };
+  // Typed before anything was read, a draft began from blank fields.
+  const began = state.targetScopeBegan || [scopeLists(null)];
+  state.targetScopeBegan = [...began, lists];
   const response = await postRuntimeSettings("/api/runtime", {
     session_id: sessionId,
     expected_active_session_id: expectedActiveSessionIdForWrite(sessionId, options),
-    scope_patterns: scopePatterns,
-    excluded_scope_patterns: excludedScopePatterns,
+    ...lists,
+    expected_scopes: began,
   });
-  await requireOkResponse(response, "Failed to save scope.");
+  const refused = await changedElsewhere(response);
+  if (refused) {
+    if (ownsWorkspace()) showChangedElsewhere(refused, () => ownsWorkspace() && reloadScopeUnderDraft());
+    return false;
+  }
+  await requireOkResponse(response, "Could not save the scope.");
   const runtime = await response.json();
+  state.targetScopeBegan = savedOver(state.targetScopeBegan, lists, scopeLists(runtime));
   // Even a save superseded by a newer editor changed server-side scope. Fence
   // map reads from before that acknowledgement without touching the newer draft.
   if (ownsWorkspace() && typeof targetServiceMapController !== "undefined") {
@@ -20976,14 +23391,35 @@ function fuzzerBodyIsBinary() {
   return state.fuzzerBaseRequest?.body_encoding === "base64";
 }
 
-/** The Fuzzer draft as its editor shows it: a binary body in bytes, as Replay
- * shows one, its positions marked between them (see fuzzer-workflow.js). */
+/** The draft's base request made anew. Its body is still read as it was opened. */
+function keepFuzzerBase(request) {
+  const charset = bodyCharset(state.fuzzerBaseRequest);
+  if (state.fuzzerBaseRequest && request.body_encoding === "base64") openedCharsets.set(request, charset);
+  state.fuzzerBaseRequest = request;
+}
+
+/** Puts a draft of plain ASCII into its charset once `shown` goes beyond it. */
+function fuzzerDraftForEdit(shown) {
+  if (!state.fuzzerBaseRequest || fuzzerBodyIsBinary()) return;
+  const raw = String(state.fuzzerRequestText || ""), boundary = /\r?\n\r?\n/.exec(raw);
+  const originals = (text) => String(text || "").replace(/§([^§]*)§|\$payload\$/g, "$1").replaceAll("§", "");
+  const base = { ...state.fuzzerBaseRequest, body: originals(state.fuzzerBaseRequest.body) };
+  const edited = messageForEdit(base, originals(splitRawHttpMessage(raw).body), originals(shown));
+  if (edited === base) return;
+  state.fuzzerBaseRequest = edited;
+  // The edit that comes with it brings the body.
+  if (boundary) state.fuzzerRequestText = raw.slice(0, boundary.index + boundary[0].length);
+}
+
+/** The Fuzzer draft as its editor shows it: a binary body as Replay shows one,
+ * its positions marked in it (see fuzzer-workflow.js). */
 function fuzzerShownText(text) {
   const raw = String(text ?? "");
   const boundary = fuzzerBodyIsBinary() ? /\r?\n\r?\n/.exec(raw) : null;
   if (!boundary) return raw;
   const start = boundary.index + boundary[0].length;
-  const shown = SniperFuzzerWorkflow.showBinaryBody(raw.slice(start));
+  const charset = bodyCharset(state.fuzzerBaseRequest);
+  const shown = SniperFuzzerWorkflow.showBinaryBody(raw.slice(start), charset ? (bytes) => charsetText(bytes, charset) : undefined);
   return shown === null ? raw : raw.slice(0, start) + shown;
 }
 
@@ -21003,7 +23439,8 @@ function fuzzerStoredText(text) {
   const boundary = fuzzerBodyIsBinary() ? /\r?\n\r?\n/.exec(raw) : null;
   if (!boundary || !fuzzerDraftShowsBytes()) return raw;
   const start = boundary.index + boundary[0].length;
-  return raw.slice(0, start) + SniperFuzzerWorkflow.storeBinaryBody(raw.slice(start));
+  const charset = bodyCharset(state.fuzzerBaseRequest);
+  return raw.slice(0, start) + SniperFuzzerWorkflow.storeBinaryBody(raw.slice(start), charset ? (text) => charsetBytes(text, charset) : undefined);
 }
 
 /** A template as the base request the workspace keeps, which must stay a
@@ -21077,18 +23514,14 @@ function parseFuzzerRequestTemplate(text, fallback = state.fuzzerBaseRequest || 
     }
   }
   const headEnd = boundary ? boundary.index : raw.length;
-  // The engine always recalculates Content-Length after expansion. Normalize
-  // only this derived field before using the shared parser, independent of the
-  // Replay editor preference. Other framing validation remains unchanged.
+  // While the setting is on, the engine sets Content-Length again after each
+  // payload, except where the length is a position itself.
   const originalHead = raw.slice(0, headEnd);
-  const lengths = [...originalHead.matchAll(/^[ \t]*content-length[ \t]*:[ \t]*([^\r\n]*)/gmi)].map((match) => match[1].trim());
-  if (lengths.some((value) => !/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
-    || lengths.some((value) => Number(value) !== Number(lengths[0]))) {
-    throw new Error("Invalid or conflicting Content-Length headers in the request template.");
-  }
-  const head = originalHead.replace(/^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi, (_line, prefix) => `${prefix}${bodyLength}`);
+  const head = state.autoContentLength === false ? originalHead
+    : originalHead.replace(/^(content-length:[ \t]*)([^\r\n]*)/gmi,
+      (line, prefix, value) => (/§|\$payload\$/.test(value) ? line : `${prefix}${bodyLength}`));
   const bodyStart = boundary ? boundary.index + boundary[0].length : raw.length;
-  const request = parseEditableRawRequest(head + raw.slice(headEnd, bodyStart) + checkedBody, fallback);
+  const request = parseEditableRawRequest(head + raw.slice(headEnd, bodyStart) + checkedBody, fallback, false, { autoContentLength: false });
   if (binaryPositions) request.body = body;
   return request;
 }
@@ -21099,8 +23532,8 @@ function fuzzerSetupNode(id) {
 
 function fuzzerSetupError(error) {
   const notice = fuzzerSetupNode("fuzzerPreflightNotice");
-  if (notice) notice.textContent = error?.message || String(error || "Unable to update Fuzzer setup.");
-  showToast(error?.message || "Unable to update Fuzzer setup.", "error", 4000);
+  if (notice) notice.textContent = error?.message || String(error || "Could not update the Fuzzer setup.");
+  showToast(error?.message || "Could not update the Fuzzer setup.", "error", 4000);
 }
 
 function fuzzerPayloadCount(text) {
@@ -21126,17 +23559,38 @@ function fuzzerPayloadTextWithinLimits(text, payloads) {
   return payloads;
 }
 
+// What the draft's text gives an attack: a list, or Pitchfork's list of them.
+function fuzzerPayloadsOf(text) {
+  const lists = SniperFuzzerWorkflow.payloadLists(text).map(splitFuzzerPayloadLines);
+  return state.fuzzerAttackType === "pitchfork" ? lists : lists[0];
+}
+
+// Only Pitchfork shows the lists after the first. Where they are what is too
+// much, nobody could see why, and the server saves no draft with that many.
+function fuzzerPayloadsThatFit(text) {
+  const fits = (part) => fuzzerPayloadCount(part) <= 5000 && new TextEncoder().encode(part).length <= 4 * 1024 * 1024;
+  if (state.fuzzerAttackType === "pitchfork" || fits(text)) return text;
+  const [first] = SniperFuzzerWorkflow.payloadLists(text);
+  return fits(first) ? first : text;
+}
+
 function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
-  if (!raw.trim()) throw new Error("Choose a captured request or paste a raw HTTP request to begin.");
+  if (!raw.trim()) throw new Error("Paste a request first.");
   if (new TextEncoder().encode(raw).length > 2 * 1024 * 1024) throw new Error("Request editor text cannot exceed 2 MiB.");
   const template = parseFuzzerRequestTemplate(raw);
   const payloadText = state.fuzzerPayloadsText || "";
   if (new TextEncoder().encode(payloadText).length > 4 * 1024 * 1024) throw new Error("Payload editor text, including line separators, cannot exceed 4 MiB.");
   if (fuzzerPayloadCount(payloadText) > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
-  const payloads = splitFuzzerPayloadLines(payloadText);
+  const payloads = fuzzerPayloadsOf(payloadText);
   const target = activeFuzzerTargetForRequest(raw);
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
-  const options = { target, httpVersion, attackType: state.fuzzerAttackType || "sniper", urlEncode: state.fuzzerUrlEncode !== false };
+  const replaceRules = jsonArray(state.matchReplaceSavedRules).some((rule) => rule.enabled && rule.scope !== "response"
+    && (!rule.host_pattern || hostMatchesScopePattern(normalizeHostForMatching(template.host), rule.host_pattern))
+    && (rule.path_pattern?.includes("?") ? template.path : template.path.split("?")[0]).includes(rule.path_pattern || ""));
+  const options = {
+    target, httpVersion, replaceRules, attackType: state.fuzzerAttackType || "sniper", urlEncode: state.fuzzerUrlEncode !== false,
+    setsLength: state.autoContentLength !== false, namesAServer: namesARequestHost,
+  };
   const checked = SniperFuzzerWorkflow.preflight(template, payloads, options);
   const { error } = fuzzerRunControls();
   return { ...checked, ...(error ? { valid: false, errors: [error, ...(checked.errors || [])] } : {}),
@@ -21172,12 +23626,10 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
     const target = activeFuzzerTargetForRequest(raw);
     const scheme = target?.scheme || template.scheme;
     if (scheme !== "http" && scheme !== "https") throw new Error("Invalid transport");
-    const firstLine = splitRawHttpMessage(raw).head.split("\n").find(line => line.length > 0) || "";
-    if (!target && /^\S+\s+https?:\/\//i.test(firstLine)) {
+    if (!target && requestUrlTarget(state.fuzzerBaseRequest, raw)) {
       return { scheme, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
     }
-    const running = state.fuzzerRunning || state.fuzzerRunningAttackId;
-    return { scheme, disabled: false, help: running ? "Edits apply to the next Start." : "", target };
+    return { scheme, disabled: false, help: "", target };
   } catch (_) {
     return { ...unavailable, help: "Fix the request to choose transport." };
   }
@@ -21199,9 +23651,10 @@ function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = un
 }
 
 // An upstream proxy takes no other target than the host: this is the way back.
+// What the target was chosen beside stays, and says that it was let go: a draft
+// of a captured request without either goes where that request went.
 function clearFuzzerTarget() {
   state.fuzzerTarget = null;
-  state.fuzzerTargetRequestText = null;
   markFuzzerDraftChanged();
   scheduleWorkspaceStateSave();
   renderFuzzer();
@@ -21218,10 +23671,15 @@ function setFuzzerTransport(scheme) {
     // its base scheme instead would drop that binding, host and explicit port.
     state.fuzzerTarget = { ...state.fuzzerTarget, scheme };
   } else {
-    state.fuzzerBaseRequest = { ...(state.fuzzerBaseRequest || createDefaultEditableRequest()), scheme };
+    const raw = fuzzerRequestTextForAction();
+    const current = fuzzerRequestAuthorityFromText(raw);
+    const letGo = !state.fuzzerTarget && state.fuzzerTargetRequestText;
+    const same = state.fuzzerTarget && fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(state.fuzzerTargetRequestText), current);
+    keepFuzzerBase({ ...(state.fuzzerBaseRequest || createDefaultEditableRequest()), scheme });
     // A previously inactive override must not revive when the scheme matches again.
-    state.fuzzerTarget = null;
+    state.fuzzerTarget = same ? normalizeFuzzerTargetOverride(authorityToTargetState(current.host, scheme)) : null;
     state.fuzzerTargetRequestText = null;
+    if (same || letGo) bindFuzzerTarget(raw);
   }
   // Like typing in the request, this changes the next draft, not the active run.
   // The draft version fences a pending Start and preserves edits on completion.
@@ -21275,17 +23733,25 @@ function renderFuzzerSetup() {
     select._fuzzerCandidates = candidates;
   }
   const busy = !workspaceLoaded || !!state.fuzzerRunning || !!state.fuzzerRunningAttackId;
-  for (const id of ["fuzzerPayloadFile", "fuzzerPayloadImportMode", "fuzzerPayloadPreset", "fuzzerRangeStart", "fuzzerRangeEnd", "fuzzerRangeStep"]) {
+  for (const id of ["fuzzerPayloadFile", "fuzzerPayloadPreset", "fuzzerRangeStart", "fuzzerRangeEnd", "fuzzerRangeStep"]) {
     const input = fuzzerSetupNode(id);
     if (input) input.disabled = busy;
   }
   const startButton = fuzzerSetupNode("startFuzzerButton");
-  if (startButton) startButton.disabled = busy || !model?.valid;
+  if (startButton) {
+    startButton.disabled = busy || !model?.valid;
+    startButton.title = workspaceLoaded && busy ? "Edits apply to the next run" : "";
+  }
   if (select) select.disabled = busy || candidates.length === 0;
   const attackType = fuzzerSetupNode("fuzzerAttackType");
   const urlEncode = fuzzerSetupNode("fuzzerUrlEncode");
   const concurrency = fuzzerSetupNode("fuzzerConcurrency");
-  if (attackType) { attackType.value = state.fuzzerAttackType || "sniper"; attackType.disabled = busy; }
+  if (attackType) {
+    const pitchfork = [...attackType.options || []].find((option) => option.value === "pitchfork");
+    if (pitchfork) pitchfork.hidden = state.fuzzerAttackType !== "pitchfork" && !(model?.markerCount > 1);
+    attackType.value = state.fuzzerAttackType || "sniper";
+    attackType.disabled = busy;
+  }
   if (urlEncode) { urlEncode.checked = state.fuzzerUrlEncode !== false; urlEncode.disabled = busy; }
   if (concurrency) { concurrency.value = String(state.fuzzerConcurrency || 4); concurrency.disabled = busy; }
   for (const [id, field] of [["fuzzerDelay", "fuzzerDelayText"], ["fuzzerStopMatch", "fuzzerStopMatchText"]]) {
@@ -21302,17 +23768,18 @@ function renderFuzzerSetup() {
   if (addPosition) addPosition.disabled = busy || !raw.trim();
   const markCandidate = fuzzerSetupNode("fuzzerMarkCandidateButton");
   if (markCandidate) markCandidate.disabled = busy || !select?.value || candidates.length === 0;
-  renderFuzzerRemoveMarkerControl();
-  const undo = state._fuzzerMarkerUndo;
-  const undoButton = fuzzerSetupNode("fuzzerUndoMarkerButton");
-  if (undoButton) undoButton.disabled = busy || !undo || undo.after !== raw || undo.sessionId !== currentSessionId() || undo.runToken !== state.fuzzerRunToken;
+  renderFuzzerMarkerControl();
   const positions = fuzzerSetupNode("fuzzerPositionCount");
   if (positions) positions.textContent = model ? `${model.markerCount} position${model.markerCount === 1 ? "" : "s"}` : raw.trim() ? "— positions" : "0 positions";
-  const payloadCount = fuzzerPayloadCount(state.fuzzerPayloadsText || "");
+  renderFuzzerPayloadLists(raw, model?.markerCount);
+  const payloadCount = fuzzerPayloadCount(fuzzerPayloadListText());
   const payloadLabel = fuzzerSetupNode("fuzzerPayloadCount");
   if (payloadLabel) payloadLabel.textContent = payloadCount.toLocaleString();
   const clearButton = fuzzerSetupNode("fuzzerClearMarkersButton");
-  if (clearButton) clearButton.disabled = busy || SniperFuzzerWorkflow.clearRequestPositions(raw) === raw;
+  // One position goes with Remove. A draft that does not parse has no count.
+  if (clearButton) {
+    clearButton.classList.toggle("hidden", model ? model.markerCount < 2 : SniperFuzzerWorkflow.clearRequestPositions(raw) === raw);
+  }
   const summary = fuzzerSetupNode("fuzzerPreflightSummary");
   const notice = fuzzerSetupNode("fuzzerPreflightNotice");
   const targetSummary = fuzzerSetupNode("fuzzerTargetSummary");
@@ -21337,26 +23804,35 @@ function renderFuzzerSetup() {
   }
   const destination = typeof model.effectiveTarget === "string" ? model.effectiveTarget : JSON.stringify(model.effectiveTarget);
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
-  summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}`;
-  if (targetSummary) targetSummary.textContent = `${authorityMayChange && model.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget) ? "Template target: " : ""}${destination || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
+  summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}${
+    model.shortest == null || !model.requestCount ? "" : ` · the list of §${model.shortest + 1} ends first`}`;
+  if (targetSummary) {
+    // The scheme is in the menu beside it. A connection to another host than
+    // the Host header names shows its whole address.
+    const [, scheme, authority] = /^(\w+):\/\/(.*)$/.exec(destination) || [];
+    const named = template?.headers?.find((header) => /^host$/i.test(header.name))?.value || template?.host || "";
+    const shown = authority ? displayHost(authority, scheme) : "";
+    const address = shown && (!model.target || shown === displayHost(named, scheme)) ? shown : destination;
+    targetSummary.textContent = `${authorityMayChange && model.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget) ? "Template target: " : ""}${address || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
+  }
   const errors = (model.errors || []).filter((message) => !message.startsWith("Mark at least one position") && message !== "Fuzzer needs at least one payload.");
-  const running = state.fuzzerAttackRecord?.running ? state.fuzzerAttackRecord : null;
   // A start that failed says so here, beside Start, until the draft changes.
   const failed = state.fuzzerNoticeError && state.fuzzerNotice ? state.fuzzerNotice : "";
-  notice.textContent = failed || (busy ? (running ? `Sending… ${running.results.length.toLocaleString()} of ${(running.planned || model.requestCount).toLocaleString()}` : state.fuzzerRunningAttackId ? "Run in progress…" : "Starting…")
+  // The head of Results counts what an attack has sent.
+  notice.textContent = failed || (busy ? (state.fuzzerRunningAttackId ? "" : "Starting…")
     : errors[0] || (!model.markerCount ? "Select a value to replace." : !model.payloadCount ? "Add payloads." : ""));
   notice.classList?.toggle("fuzzer-notice-error", !!failed || (!busy && !!errors[0]));
   if (!notice.textContent && authorityMayChange) {
-    notice.textContent = "Request authority or framing may change. Check Preview.";
+    notice.textContent = "A position changes the host or length headers. Check the preview.";
   }
   if (previewNotes) previewNotes.textContent = (model.warnings || []).join(" ");
   if (samples) {
     samples.innerHTML = (model.samples || []).map((sample) => {
-      // A binary body shows in bytes, as in the editor.
-      const text = buildEditableRawRequest(sample.request, false, { bytes: true });
+      // A binary body shows as in the editor.
+      const text = buildEditableRawRequest(sample.request, false, { bytes: true, opened: state.fuzzerBaseRequest });
       const preview = text.slice(0, 16384);
-      return `<details class="fuzzer-request-sample"><summary>Template-expanded sample ${sample.index + 1} · ${escapeHtml(sample.effectiveTarget || destination || "")}${text.length > preview.length ? " (display truncated)" : ""}</summary><pre>${escapeHtml(preview)}</pre></details>`;
-    }).join("") || (model.samplesOmitted ? "Samples omitted because the expanded requests exceed the local preview budget." : "Samples appear after adding at least one payload and one marker.");
+      return `<details class="fuzzer-request-sample"><summary>Request ${sample.index + 1}${authorityMayChange ? ` · ${escapeHtml(sample.effectiveTarget || destination || "")}` : ""}${text.length > preview.length ? " · cut short here" : ""}</summary><pre>${escapeHtml(preview)}</pre></details>`;
+    }).join("") || (model.samplesOmitted ? "Too large to preview." : "Mark a value and add a payload to preview.");
   }
 }
 
@@ -21414,7 +23890,6 @@ function markFuzzerPosition(start, end, expectedRaw = fuzzerRequestTextForAction
   const marked = SniperFuzzerWorkflow.markRequestSelection(draft.text, start, end);
   const next = draft.stored(marked);
   parseFuzzerRequestTemplate(next);
-  state._fuzzerMarkerUndo = { before: raw, after: next, sessionId: currentSessionId(), runToken: state.fuzzerRunToken };
   updateFuzzerRequestText(next, { userEdit: true });
   getCMView("fuzzerReq")?.setContent?.(marked);
   scheduleWorkspaceStateSave();
@@ -21459,27 +23934,36 @@ function wireFuzzerMarkerSelection(editor) {
   if (!editor?.view || editor._fuzzerMarkerSelectionWired) return;
   editor._fuzzerMarkerSelectionWired = true;
   editor.view.dispatch({ effects: CM.StateEffect.appendConfig.of(CM.EditorView.updateListener.of((update) => {
-    if (update.selectionSet || update.docChanged) renderFuzzerRemoveMarkerControl();
+    if (update.selectionSet || update.docChanged) renderFuzzerMarkerControl();
   })) });
 }
 
-function renderFuzzerRemoveMarkerControl() {
-  const button = fuzzerSetupNode("fuzzerRemoveMarkerButton");
-  if (!button) return;
-  button.disabled = true;
-  if (!workspaceLoaded || state.fuzzerRunning || state.fuzzerRunningAttackId) return;
+function fuzzerPositionSelected() {
   try {
-    fuzzerMarkerRemoval();
-    button.disabled = false;
-  } catch (_) { /* No unambiguous marked position is selected. */ }
+    return !!fuzzerMarkerRemoval();
+  } catch (_) {
+    return false; // No unambiguous marked position is selected.
+  }
+}
+
+// One button: in a marked value it takes the marks away, elsewhere it adds them.
+function renderFuzzerMarkerControl() {
+  const button = fuzzerSetupNode("fuzzerMarkSelectionButton");
+  if (!button) return;
+  const marked = fuzzerPositionSelected();
+  button.textContent = marked ? "Remove §" : "Add §";
+  button.title = marked ? "Keep the value, drop its marks" : "Mark the selection";
+}
+
+function toggleFuzzerPosition() {
+  if (fuzzerPositionSelected()) removeFuzzerEditorPosition();
+  else markFuzzerEditorSelection();
 }
 
 function removeFuzzerEditorPosition() {
   if (!workspaceLoaded) return false;
   if (state.fuzzerRunning || state.fuzzerRunningAttackId) throw new Error("Wait for the current run to finish before changing positions.");
-  const raw = fuzzerRequestTextForAction();
   const result = fuzzerMarkerRemoval();
-  state._fuzzerMarkerUndo = { before: raw, after: result.draft, sessionId: currentSessionId(), runToken: state.fuzzerRunToken };
   updateFuzzerRequestText(result.draft, { userEdit: true });
   getCMView("fuzzerReq")?.setContent?.(result.text);
   scheduleWorkspaceStateSave();
@@ -21494,7 +23978,7 @@ function removeFuzzerEditorPosition() {
     els.fuzzerRequestEditor.setSelectionRange(anchor, head);
     els.fuzzerRequestEditor.focus();
   }
-  renderFuzzerRemoveMarkerControl();
+  renderFuzzerMarkerControl();
 }
 
 function clearFuzzerMarkers() {
@@ -21505,7 +23989,6 @@ function clearFuzzerMarkers() {
   const cleared = SniperFuzzerWorkflow.clearRequestPositions(draft.text);
   const next = draft.stored(cleared);
   if (next === raw) return;
-  state._fuzzerMarkerUndo = { before: raw, after: next, sessionId: currentSessionId(), runToken: state.fuzzerRunToken };
   updateFuzzerRequestText(next, { userEdit: true });
   getCMView("fuzzerReq")?.setContent?.(cleared);
   scheduleWorkspaceStateSave();
@@ -21513,36 +23996,45 @@ function clearFuzzerMarkers() {
   getCMView("fuzzerReq")?.view?.focus();
 }
 
-function undoFuzzerMarker() {
-  if (!workspaceLoaded) return false;
-  const undo = state._fuzzerMarkerUndo;
-  if (state.fuzzerRunning || state.fuzzerRunningAttackId || !undo || undo.after !== fuzzerRequestTextForAction() || undo.sessionId !== currentSessionId() || undo.runToken !== state.fuzzerRunToken) {
-    throw new Error("The request changed after the marker action. Use the editor's undo instead.");
-  }
-  state._fuzzerMarkerUndo = null;
-  updateFuzzerRequestText(undo.before, { userEdit: true });
-  scheduleWorkspaceStateSave();
-  renderFuzzer();
-  const editor = getCMView("fuzzerReq");
-  if (editor?.view) editor.view.focus();
-  else els.fuzzerRequestEditor?.focus();
-}
 
 function applyFuzzerPayloadList(payloads, mode = "append") {
   if (!workspaceLoaded) return false;
   if (state.fuzzerRunning) throw new Error("Wait for the current run to finish before loading payloads.");
   const incoming = SniperFuzzerWorkflow.validatePayloads(payloads);
   if (!incoming.valid) throw new Error(incoming.errors.join(" "));
-  const existing = mode === "replace" || !state.fuzzerPayloadsText ? [] : fuzzerPayloadTextWithinLimits(state.fuzzerPayloadsText);
+  const shown = fuzzerPayloadListText();
+  const existing = mode === "replace" || !shown ? [] : fuzzerPayloadTextWithinLimits(shown);
   if (existing.length + payloads.length > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
   const next = [...existing, ...payloads];
-  const text = SniperFuzzerWorkflow.payloadText(next);
-  fuzzerPayloadTextWithinLimits(text, next);
+  const text = fuzzerPayloadsThatFit(fuzzerPayloadsTextWith(SniperFuzzerWorkflow.payloadText(next)));
+  fuzzerPayloadTextWithinLimits(text);
   // An explicit list action supersedes a pending file even when its text is unchanged.
   state._fuzzerFileGeneration = (state._fuzzerFileGeneration || 0) + 1;
   updateFuzzerPayloadsText(text, { userEdit: true });
   scheduleWorkspaceStateSave();
   renderFuzzer();
+}
+
+// An empty list takes what was chosen; with payloads in it the person says what
+// becomes of them.
+function askFuzzerPayloadMode(incoming, load) {
+  const had = fuzzerPayloadCount(fuzzerPayloadListText());
+  if (!had) return load("append");
+  const sessionId = currentSessionId();
+  const choose = (mode) => {
+    if (currentSessionId() !== sessionId) return;
+    try { load(mode); } catch (error) { fuzzerSetupError(error); }
+  };
+  showConfirmDialog(
+    `Add ${incoming}, or replace the ${had.toLocaleString()} in the list?`,
+    () => choose("replace"),
+    { title: "Payloads", confirmLabel: "Replace", otherLabel: "Add", onOther: () => choose("append") },
+  );
+}
+
+function offerFuzzerPayloads(payloads) {
+  askFuzzerPayloadMode(`${payloads.length.toLocaleString()} payload${payloads.length === 1 ? "" : "s"}`,
+    (mode) => applyFuzzerPayloadList(payloads, mode));
 }
 
 async function importFuzzerPayloadFile(file, mode = "append") {
@@ -21608,20 +24100,20 @@ function finishFuzzerOptionChange(changed) {
 }
 
 function initFuzzerSetupControls() {
-  const bind = (id, callback) => fuzzerSetupNode(id)?.addEventListener("click", () => {
+  const bind = (id, callback) => fuzzerSetupNode(id)?.addEventListener("click", (event) => {
     if (!workspaceLoaded) return;
-    try { callback(); } catch (error) { fuzzerSetupError(error); }
+    try { callback(event); } catch (error) { fuzzerSetupError(error); }
   });
   fuzzerSetupNode("fuzzerClearTargetButton")?.addEventListener("click", clearFuzzerTarget);
   fuzzerSetupNode("fuzzerTransportSelect")?.addEventListener("change", (event) => {
     setFuzzerTransport(event.target.value);
   });
-  bind("fuzzerMarkSelectionButton", markFuzzerEditorSelection);
-  bind("fuzzerRemoveMarkerButton", removeFuzzerEditorPosition);
+  // The value just marked stays selected, so the second click of a double click
+  // would take the marks away again.
+  bind("fuzzerMarkSelectionButton", (event) => { if (!(event?.detail > 1)) toggleFuzzerPosition(); });
   for (const event of ["select", "keyup", "mouseup"]) {
-    els.fuzzerRequestEditor?.addEventListener(event, renderFuzzerRemoveMarkerControl);
+    els.fuzzerRequestEditor?.addEventListener(event, renderFuzzerMarkerControl);
   }
-  bind("fuzzerUndoMarkerButton", undoFuzzerMarker);
   bind("fuzzerClearMarkersButton", clearFuzzerMarkers);
   fuzzerSetupNode("fuzzerCandidateSelect")?.addEventListener("change", (event) => {
     if (!workspaceLoaded) return;
@@ -21636,10 +24128,12 @@ function initFuzzerSetupControls() {
   });
   fuzzerSetupNode("fuzzerAttackType")?.addEventListener("change", (event) => {
     if (!workspaceLoaded) return;
-    const value = event.target.value === "battering_ram" ? "battering_ram" : "sniper";
+    const value = ["battering_ram", "pitchfork"].includes(event.target.value) ? event.target.value : "sniper";
     // Setup edits retire pending replacements without hiding historical results.
     const changed = value !== (state.fuzzerAttackType || "sniper");
     state.fuzzerAttackType = value;
+    updateFuzzerPayloadsText(state.fuzzerPayloadsText);
+    renderFuzzerPayloadsEditor();
     finishFuzzerOptionChange(changed);
   });
   fuzzerSetupNode("fuzzerUrlEncode")?.addEventListener("change", (event) => {
@@ -21677,21 +24171,20 @@ function initFuzzerSetupControls() {
   fuzzerSetupNode("fuzzerPayloadFile")?.addEventListener("change", (event) => {
     if (!workspaceLoaded) return;
     const file = event.target.files?.[0];
-    const mode = fuzzerSetupNode("fuzzerPayloadImportMode")?.value || "append";
     event.target.value = "";
     // The importer retains failures beside the file controls, without a global toast.
-    importFuzzerPayloadFile(file, mode).catch(() => {});
+    if (file) askFuzzerPayloadMode(`the payloads of ${file.name}`, (mode) => { importFuzzerPayloadFile(file, mode).catch(() => {}); });
   });
   bind("fuzzerApplyPresetButton", () => {
     const preset = SniperFuzzerWorkflow.presets.find((item) => item.id === fuzzerSetupNode("fuzzerPayloadPreset")?.value);
-    if (!preset) throw new Error("Choose a payload preset first.");
-    applyFuzzerPayloadList([...preset.payloads], fuzzerSetupNode("fuzzerPayloadImportMode")?.value || "append");
+    if (!preset) throw new Error("Choose the edge cases first.");
+    offerFuzzerPayloads([...preset.payloads]);
   });
-  bind("fuzzerGenerateRangeButton", () => applyFuzzerPayloadList(SniperFuzzerWorkflow.numericRange(
+  bind("fuzzerGenerateRangeButton", () => offerFuzzerPayloads(SniperFuzzerWorkflow.numericRange(
     fuzzerSetupNode("fuzzerRangeStart")?.value,
     fuzzerSetupNode("fuzzerRangeEnd")?.value,
     fuzzerSetupNode("fuzzerRangeStep")?.value,
-  ), fuzzerSetupNode("fuzzerPayloadImportMode")?.value || "append"));
+  )));
 }
 
 async function openFuzzerFromReplay() {
@@ -21712,8 +24205,8 @@ async function openFuzzerFromReplay() {
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
   state.fuzzerSourceTransactionId = tab.sourceTransactionId || null;
-  state.fuzzerTarget = normalizeFuzzerTargetOverride(replayTargetOverridePayload(tab, request, target));
-  state.fuzzerTargetRequestText = state.fuzzerTarget ? fuzzerTargetAuthorityFromRequestText(tab.requestText) : null;
+  state.fuzzerTarget = normalizeFuzzerTargetOverride(target);
+  state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromRequestText(tab.requestText);
   state.fuzzerNotice = "";
   state.fuzzerRequestText = tab.requestText;
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
@@ -21745,7 +24238,7 @@ async function openFuzzerFromRecordLoader(loadRecord, sourceIsCurrent = () => tr
     throw error;
   }
   if (!ownsImport()) return false;
-  if (!record) throw new Error("Selected transaction could not be loaded.");
+  if (!record) throw new Error("The request could not be loaded.");
   applySource(record);
   return true;
 }
@@ -21790,8 +24283,8 @@ function openFuzzerFromRecord(record) {
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
   state.fuzzerSourceTransactionId = record.id;
-  state.fuzzerTarget = target;
-  state.fuzzerTargetRequestText = target && fuzzerTargetAuthorityFromEditableRequest(request);
+  state.fuzzerTarget = target || normalizeFuzzerTargetOverride(authorityToTargetState(request.host, request.scheme));
+  state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromEditableRequest(request);
   state.fuzzerNotice = isRequestPreviewTruncated(record)
     ? buildTruncatedBodyNotice(record, "Fuzzer")
     : "";
@@ -21845,17 +24338,63 @@ async function sendRecordToSequence(record, isCurrent = null) {
 
 function handleSendActionError(error) {
   console.error(error);
-  showToast(error?.message || "Failed to send selected item.", "error");
+  showToast(error?.message || "Could not send the selected item.", "error");
 }
 
 function handleClipboardActionError(error) {
   console.error(error);
-  showToast(error?.message || "Failed to copy selected item.", "error");
+  showToast(error?.message || "Could not copy the selected item.", "error");
 }
 
 function handleReplayActionError(error) {
   console.error(error);
   showToast(error?.message || "Replay action failed.", "error");
+}
+
+// The request's share of Replay's two panes, in percent.
+function sanitizeReplayRequestPercent(value) {
+  return typeof value === "number" && Number.isFinite(value) ? clamp(value, 20, 80) : null;
+}
+
+// Side by side, or the response below the request: as chosen in the tab
+// settings, and always below where each would have less than 350px.
+function applyReplayArrangement() {
+  const bench = els.httpReplayWorkbench;
+  if (!bench) return;
+  bench.classList.toggle("stacked", state.replayStacked || centreWithin(700));
+  els.replayPaneResizer?.setAttribute("aria-orientation", bench.classList.contains("stacked") ? "horizontal" : "vertical");
+  if (els.replayStackedInput) els.replayStackedInput.checked = state.replayStacked;
+  for (const [name, share] of [["request", state.replayRequestPercent], ["response", 100 - state.replayRequestPercent]]) {
+    if (state.replayRequestPercent) bench.style.setProperty(`--replay-${name}-share`, `${share}fr`);
+    else bench.style.removeProperty(`--replay-${name}-share`);
+  }
+}
+
+function bindReplayResizer(handle) {
+  const bench = els.httpReplayWorkbench;
+  if (!handle || !bench) return;
+  const set = (percent) => {
+    state.replayRequestPercent = sanitizeReplayRequestPercent(percent);
+    applyReplayArrangement();
+  };
+  handle.addEventListener("dblclick", () => { set(null); scheduleUiSettingsSave(); });
+  handle.addEventListener("keydown", (event) => {
+    const [less, more] = bench.classList.contains("stacked") ? ["ArrowUp", "ArrowDown"] : ["ArrowLeft", "ArrowRight"];
+    if (event.key !== less && event.key !== more) return;
+    event.preventDefault();
+    set((state.replayRequestPercent ?? 50) + (event.key === more ? 3 : -3));
+    scheduleUiSettingsSave();
+  });
+  handle.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    const stacked = bench.classList.contains("stacked"), box = bench.getBoundingClientRect();
+    const start = state.replayRequestPercent ?? 50;
+    startDragResize(handle, {
+      axisClass: stacked ? "pane-resizing-y" : "pane-resizing-x",
+      onMove: (move) => set(start + (stacked ? (move.clientY - event.clientY) / box.height : (move.clientX - event.clientX) / box.width) * 100),
+      onFinish: () => scheduleUiSettingsSave(),
+    });
+  });
 }
 
 function initFuzzerResizers() {
@@ -21945,7 +24484,7 @@ function confirmFuzzerReset() {
   // the local draft/run counters. Their existing read owner still retires them.
   const readGeneration = workflow.readGeneration;
   showConfirmDialog(
-    "Reset the request template, clear the payload list, and hide the current results?\n\nConnection overrides, run options, and saved runs will be kept.",
+    `${state.fuzzerBaseRequest ? "Put the request back as it came, and clear the payloads and results?" : "Clear the request, payloads and results?"} Saved runs stay.`,
     () => {
       if (!workspaceLoaded || state.fuzzerRunning || state.fuzzerRunningAttackId
         || currentSessionId() !== sessionId || workspaceStateGeneration !== workspaceGeneration
@@ -21960,7 +24499,7 @@ function confirmFuzzerReset() {
       }
       return resetFuzzer();
     },
-    { title: "Reset Fuzzer draft?", confirmLabel: "Reset draft" },
+    { title: "Reset", confirmLabel: "Reset" },
   );
 }
 
@@ -21981,10 +24520,36 @@ function resetFuzzer() {
   renderFuzzer();
 }
 
+// A draft goes to its target under any Host, until a whole URL is typed or the
+// target is let go: a server of each name, or of each payload in a marked Host,
+// is not one that the person chose.
+function followFuzzerRequestEdit(text) {
+  const named = (request) => /^host[ \t]*:(.*)$/im.exec(splitRawHttpMessage(request || "").head)?.[1];
+  if (urlTargetOfEdit(state.fuzzerBaseRequest, text, state.fuzzerRequestText)) {
+    state.fuzzerTarget = null;
+    state.fuzzerTargetRequestText = null;
+  } else if (state.fuzzerTarget && named(text) !== named(state.fuzzerRequestText)) {
+    bindFuzzerTarget(text);
+  }
+}
+
+// A target is saved with the authority it was chosen beside, which the server
+// takes only when the base request has it too.
+function bindFuzzerTarget(text) {
+  const beside = [fuzzerRequestAuthorityFromText(text), state.fuzzerBaseRequest]
+    .find((place) => place?.host && normalizeFuzzerTargetAuthority(`${place.scheme}://${place.host}`));
+  if (!beside) return;
+  state.fuzzerTargetRequestText = `${beside.scheme}://${beside.host}`;
+  if (state.fuzzerBaseRequest) {
+    keepFuzzerBase({ ...state.fuzzerBaseRequest, scheme: beside.scheme, host: beside.host });
+  }
+}
+
 function updateFuzzerRequestText(text, { userEdit = false } = {}) {
   if (userEdit && !workspaceLoaded) return;
   const normalized = text || "";
   if (state.fuzzerRequestText !== normalized) {
+    if (userEdit) followFuzzerRequestEdit(normalized);
     state.fuzzerRequestText = normalized;
     if (userEdit) markFuzzerDraftChanged();
     if (typeof scheduleFuzzerSetupRender === "function") scheduleFuzzerSetupRender();
@@ -21993,7 +24558,7 @@ function updateFuzzerRequestText(text, { userEdit = false } = {}) {
 
 function updateFuzzerPayloadsText(text, { userEdit = false } = {}) {
   if (userEdit && !workspaceLoaded) return;
-  const normalized = text || "";
+  const normalized = fuzzerPayloadsThatFit(text || "");
   if (state.fuzzerPayloadsText !== normalized) {
     state.fuzzerPayloadsText = normalized;
     if (userEdit) markFuzzerDraftChanged();
@@ -22037,7 +24602,8 @@ function fuzzerRequestAuthorityFromText(requestText, fallbackRequest = state.fuz
     );
     // A marked value is still the value: marking the Host to try others on one
     // server must not let go of the server.
-    return { scheme: request.scheme || "https", host: String(request.host || "").replaceAll("§", "") };
+    const host = String(request.host || "");
+    return { scheme: request.scheme || "https", host: host.replaceAll("§", ""), marked: host.includes("§") };
   } catch (_error) {
     return null;
   }
@@ -22063,20 +24629,20 @@ function fuzzerAuthorityFromSavedValue(value) {
   return fuzzerRequestAuthorityFromText(text);
 }
 
+function fuzzerAuthoritiesMatch(left, right) {
+  return !!left && !!right && left.scheme === right.scheme
+    && httpRequestAuthoritiesEquivalent(left.host, right.host, right.scheme);
+}
+
+// The server a draft was opened with is kept, and is no target of its own while
+// the Host says the same.
 function activeFuzzerTargetForRequest(requestText) {
   if (!state.fuzzerTarget) return null;
   if (!state.fuzzerTargetRequestText) return null;
-  const original = fuzzerAuthorityFromSavedValue(state.fuzzerTargetRequestText);
   const current = fuzzerRequestAuthorityFromText(requestText);
-  if (
-    !original
-    || !current
-    || original.scheme !== current.scheme
-    || !httpRequestAuthoritiesEquivalent(original.host, current.host, current.scheme)
-  ) {
-    return null;
-  }
-  return normalizeFuzzerTargetOverride(state.fuzzerTarget);
+  if (!current || (current.host && !fuzzerAuthoritiesMatch(fuzzerAuthorityFromSavedValue(state.fuzzerTargetRequestText), current))) return null;
+  const target = normalizeFuzzerTargetOverride(state.fuzzerTarget);
+  return !current.marked && targetStatesEquivalent(target, authorityToTargetState(current.host, current.scheme)) ? null : target;
 }
 
 function fuzzerTargetAuthorityFromRequestText(requestText, fallbackRequest) {
@@ -22136,7 +24702,7 @@ async function runFuzzerAttack() {
     const fuzzerReqText = fuzzerRequestTextForAction();
     if (!fuzzerReqText.trim()) {
       clearFuzzerAttackRecord();
-      state.fuzzerNotice = "Request template is empty. Paste a raw HTTP request and mark the values to fuzz, or send one from HTTP History (Command+I).";
+      state.fuzzerNotice = "Paste a request first.";
       scheduleWorkspaceStateSave();
       renderFuzzer();
       return;
@@ -22147,14 +24713,15 @@ async function runFuzzerAttack() {
       template = parseFuzzerRequestTemplate(fuzzerReqText, fallback);
     } catch (parseErr) {
       clearFuzzerAttackRecord();
-      state.fuzzerNotice = parseErr.message || "Failed to parse the request template.";
+      state.fuzzerNotice = parseErr.message || "Could not parse the request template.";
       scheduleWorkspaceStateSave();
       renderFuzzer();
       return;
     }
 
-    const payloadsText = els.fuzzerPayloadsEditor.value;
-    const payloads = fuzzerPayloadTextWithinLimits(payloadsText);
+    const payloadsText = fuzzerPayloadsTextWith(els.fuzzerPayloadsEditor.value);
+    fuzzerPayloadTextWithinLimits(payloadsText);
+    const payloads = fuzzerPayloadsOf(payloadsText);
     if (new TextEncoder().encode(fuzzerReqText).length > 2 * 1024 * 1024) throw new Error("Request editor text cannot exceed 2 MiB.");
     const attackType = state.fuzzerAttackType || "sniper";
     const urlEncode = state.fuzzerUrlEncode !== false;
@@ -22179,7 +24746,7 @@ async function runFuzzerAttack() {
     if (!isCurrentFuzzerRun(runToken, sessionId)) return;
     if ((state.fuzzerDraftVersion || 0) !== draftVersion
       || fuzzerRequestTextForAction() !== fuzzerReqText
-      || els.fuzzerPayloadsEditor.value !== payloadsText
+      || fuzzerPayloadsTextWith(els.fuzzerPayloadsEditor.value) !== payloadsText
       || state.fuzzerSourceTransactionId !== sourceTransactionId
       || JSON.stringify(activeFuzzerTargetForRequest(fuzzerReqText)) !== JSON.stringify(target)) {
       state.fuzzerNotice = "The draft changed while preparing the run. Review it and click Start again; no requests were sent.";
@@ -22196,11 +24763,12 @@ async function runFuzzerAttack() {
         expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
         expected_workspace_revision: expectedWorkspaceRevision,
         template,
-        payloads,
+        payloads: setupCheck.payloadLists ? [] : payloads,
+        payload_lists: setupCheck.payloadLists || undefined,
         source_transaction_id: sourceTransactionId,
         http_version: httpVersion,
         target,
-        attack_type: attackType,
+        attack_type: setupCheck.payloadLists ? "battering_ram" : attackType,
         url_encode: urlEncode,
         concurrency,
         delay: controls.delay,
@@ -22249,6 +24817,13 @@ async function runFuzzerAttack() {
       if (!attackRecord) return;
     }
     const draftUnchanged = (state.fuzzerDraftVersion || 0) === draftVersion;
+    // The person asked for the attack back on screen after the draft changed.
+    if (!draftUnchanged && state.fuzzerAttackRecord?.id === attackRecord.id) {
+      state.fuzzerAttackRecord = attackRecord;
+      renderFuzzer();
+      scheduleRefresh();
+      return;
+    }
     if (!draftUnchanged) {
       clearFuzzerAttackRecord();
       state.fuzzerNotice = "Fuzzer run completed, but the draft changed while it was running. Start again to see current results.";
@@ -22259,9 +24834,8 @@ async function runFuzzerAttack() {
       scheduleRefresh();
       return;
     }
-    state.fuzzerBaseRequest = fuzzerBaseRequestFor(template);
-    state.fuzzerTarget = target;
-    state.fuzzerTargetRequestText = target ? fuzzerTargetAuthorityFromRequestText(fuzzerReqText) : null;
+    keepFuzzerBase(fuzzerBaseRequestFor(template));
+    if (state.fuzzerTargetRequestText) bindFuzzerTarget(fuzzerReqText);
     state.fuzzerRequestText = fuzzerReqText;
     state.fuzzerPayloadsText = payloadsText;
     state.fuzzerNotice = "";
@@ -22300,6 +24874,7 @@ async function runFuzzerAttack() {
       state.fuzzerRunning = false;
       state.fuzzerRunningAttackId = null;
       renderFuzzer();
+      if (els.fuzzerSavedRuns?.open) refreshFuzzerSavedRuns();
     }
   }
 }
@@ -22318,7 +24893,7 @@ async function followFuzzerAttack(recordId, sessionId, owns, ownsView = owns) {
     await new Promise((resolve) => setTimeout(resolve, FUZZER_POLL_MS));
     if (!owns()) return null;
     try {
-      const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?after=${results.length}`, sessionId));
+      const response = await fetch(sessionQueryPath(`/api/fuzzer/attacks/${encodeURIComponent(recordId)}?odd=true&after=${results.length}`, sessionId));
       if (!owns()) return null;
       if (response.status === 404) {
         if (ownsView() && state.fuzzerAttackRecord?.id === recordId) {
@@ -22341,6 +24916,7 @@ async function followFuzzerAttack(recordId, sessionId, owns, ownsView = owns) {
       readErrorNotice = "";
       if (!record.running) return record;
       results = record.results = results.concat(record.results);
+      state.fuzzerRunningProgress = { id: recordId, sent: results.length, planned: record.planned };
       if (ownsView() && state.fuzzerAttackRecord?.id === record.id) state.fuzzerAttackRecord = record;
       renderFuzzer();
     } catch (error) {
@@ -22428,10 +25004,10 @@ async function loadSequences({ sessionId = currentSequenceSessionId() } = {}) {
   const workspaceGeneration = typeof workspaceStateGeneration !== "undefined" ? workspaceStateGeneration : null;
   const [defsResp, runsResp] = await Promise.all([
     fetch(sequenceSessionPath("/api/sequences", sessionId)),
-    fetch(sequenceSessionPath("/api/sequence-runs?limit=20", sessionId)),
+    fetch(sequenceSessionPath("/api/sequence-runs?limit=200", sessionId)),
   ]);
-  await requireOkResponse(defsResp, "Failed to load sequences.");
-  await requireOkResponse(runsResp, "Failed to load sequence runs.");
+  await requireOkResponse(defsResp, "Could not load the sequences.");
+  await requireOkResponse(runsResp, "Could not load the sequence runs.");
   const definitions = jsonArray(await defsResp.json());
   const pastRuns = jsonArray(await runsResp.json());
   if (!isCurrentSequenceSession(sessionId)
@@ -22444,12 +25020,18 @@ async function loadSequences({ sessionId = currentSequenceSessionId() } = {}) {
 }
 
 // Another client changed them.
+function openSequenceDraft(definition) {
+  state.editingSequence = definition ? JSON.parse(JSON.stringify(definition)) : null;
+  // As it was stored: a save says what it may take the place of.
+  state.sequenceBegan = definition ? [definition] : null;
+}
+
 async function refreshSequences() {
   if (!(await loadSequences())) return;
   if (!state.sequenceDirty && !state.sequenceRunning) {
     const now = state.sequenceDefinitions.find((def) => def.id === state.selectedSequenceId);
     state.selectedSequenceId = now?.id || null;
-    state.editingSequence = now ? JSON.parse(JSON.stringify(now)) : null;
+    openSequenceDraft(now);
     bumpSequenceDraftVersion();
   }
   renderSequencePanel();
@@ -22492,7 +25074,7 @@ async function createNewSequence() {
   if (!isCurrentSequenceSession(sessionId)) {
     return false;
   }
-  await requireOkResponse(response, "Failed to create sequence.");
+  await requireOkResponse(response, "Could not create the sequence.");
   if (!isCurrentSequenceSession(sessionId)) {
     return false;
   }
@@ -22508,7 +25090,7 @@ async function createNewSequence() {
     return false;
   }
   state.selectedSequenceId = def.id;
-  state.editingSequence = JSON.parse(JSON.stringify(def));
+  openSequenceDraft(def);
   state.sequenceDirty = false;
   bumpSequenceDraftVersion();
   state.sequenceRunResult = null;
@@ -22532,11 +25114,12 @@ async function selectSequence(id) {
   }
   state.selectedSequenceId = id;
   const def = state.sequenceDefinitions.find((d) => d.id === id);
-  state.editingSequence = def ? JSON.parse(JSON.stringify(def)) : null;
+  openSequenceDraft(def);
   state.sequenceDirty = false;
   bumpSequenceDraftVersion();
   state.sequenceRunResult = null;
   renderSequencePanel();
+  openLastSequenceRun();
 }
 
 function bumpSequenceDraftVersion() {
@@ -22546,6 +25129,11 @@ function bumpSequenceDraftVersion() {
 function markSequenceDraftDirty() {
   state.sequenceDirty = true;
   bumpSequenceDraftVersion();
+  syncSequenceSaveButton();
+}
+
+function syncSequenceSaveButton() {
+  document.getElementById("saveSequenceButton").hidden = !state.sequenceDirty;
 }
 
 function sequenceDisplayName(value) {
@@ -22588,9 +25176,19 @@ function addSequenceStep() {
 
 function removeSequenceStep(index) {
   if (!state.editingSequence) return;
-  state.editingSequence.steps.splice(index, 1);
+  const sequenceId = state.editingSequence.id;
+  const [step] = state.editingSequence.steps.splice(index, 1);
   markSequenceDraftDirty();
   renderSequencePanel();
+  showActionToast("Step deleted", "Undo", () => {
+    const editing = state.editingSequence;
+    if (editing?.id !== sequenceId) throw new Error("The step was not restored: its sequence is no longer open.");
+    if (editing.steps.some((item) => item.id === step.id)) return;
+    syncSequenceStepFromDom({ allowInvalidRequests: true });
+    editing.steps.splice(index, 0, step);
+    markSequenceDraftDirty();
+    renderSequencePanel();
+  }, "toast-success", 8000);
 }
 
 function moveSequenceStep(index, direction) {
@@ -22737,6 +25335,32 @@ function renderSequenceStepNotes() {
   });
 }
 
+// Another Host is asked of the server the captured request went to. A step
+// that is written by hand has its Host alone to say where it goes.
+function followSequenceStepEdit(step, host, text, previousText) {
+  const { host: went, scheme } = step.request;
+  const named = urlTargetOfEdit(step.request, text, previousText);
+  if (named) {
+    step.target = normalizeFuzzerTargetOverride(named);
+  } else if (!step.target && step.source_transaction_id && !httpRequestAuthoritiesEquivalent(host, went, scheme)) {
+    step.target = normalizeFuzzerTargetOverride(authorityToTargetState(went, scheme));
+  }
+}
+
+/** A step's request as its field shows it: a text in a charset of its own as
+ * that text. Any other body that is Base64 stays so. */
+function sequenceShownText(step, text) {
+  const charset = bodyCharset(step.request);
+  return charset ? rawRequestWithBinaryBody(text, charset) : text;
+}
+
+/** The inverse of `sequenceShownText`, where the step had the text `before`. */
+function sequenceStoredText(step, before, shown) {
+  step.request = messageForEdit(step.request, splitRawHttpMessage(before).body, shown);
+  const charset = bodyCharset(step.request);
+  return charset ? rawRequestWithBase64Body(shown, charset) : shown;
+}
+
 function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
   if (!state.editingSequence) return;
   const container = document.getElementById("sequenceStepsContainer");
@@ -22750,8 +25374,9 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     if (labelInput) step.label = labelInput.value;
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
+      const previousText = step.request_text ?? buildEditableRawRequest(step.request);
       const text = step.binary_body_blocked ? reqTextarea.value
-        : withLineEndingsOf(step.request_text ?? buildEditableRawRequest(step.request), reqTextarea.value);
+        : sequenceStoredText(step, previousText, withLineEndingsOf(sequenceShownText(step, previousText), reqTextarea.value));
       if (!step.binary_body_blocked) step.request_text = text;
       const httpVersion = replayHttpVersionFromText(text);
       step.http_version = httpVersion || null;
@@ -22759,6 +25384,7 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
         if (step.binary_body_blocked) throw new Error(step.binary_body_blocked);
         const parsed = parseEditableRawRequest(text, step.request);
         parsed.http_version = httpVersion || undefined;
+        followSequenceStepEdit(step, parsed.host, text, previousText);
         Object.assign(step.request, parsed);
         delete step.request_parse_error;
       } catch (error) {
@@ -22811,12 +25437,58 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
   }
 }
 
+// A step saved elsewhere, with what was changed of it here. The request goes
+// with its text, version and target.
+function sequenceStepWith(saved, draft, began) {
+  const differs = (part) => JSON.stringify(part(draft)) !== JSON.stringify(part(began));
+  const step = { ...saved };
+  if (differs((one) => [one.request_text ?? buildEditableRawRequest(one.request), one.target || null])) {
+    Object.assign(step, draft, { label: saved.label, extractions: saved.extractions });
+  }
+  if (differs((one) => one.label)) step.label = draft.label;
+  if (differs((one) => one.extractions)) step.extractions = draft.extractions;
+  return step;
+}
+
+// The sequence saved elsewhere, with the draft's own changes on top.
+async function reloadSequenceUnderDraft() {
+  const id = state.editingSequence?.id;
+  syncSequenceStepFromDom({ allowInvalidRequests: true });
+  if (!id || !(await loadSequences()) || state.editingSequence?.id !== id) return;
+  const saved = state.sequenceDefinitions.find((def) => def.id === id);
+  if (!saved) return;
+  const draft = state.editingSequence;
+  const [began] = state.sequenceBegan;
+  const find = (def, stepId) => def.steps.find((step) => step.id === stepId);
+  const edited = (step) => {
+    const before = find(began, step.id);
+    return !before || JSON.stringify(sequenceStepWith(before, step, before)) !== JSON.stringify(before);
+  };
+  const dirty = state.sequenceDirty;
+  openSequenceDraft(saved);
+  if (dirty) {
+    if (draft.name !== began.name) state.editingSequence.name = draft.name;
+    state.editingSequence.steps = [
+      ...saved.steps.filter((step) => find(draft, step.id) || !find(began, step.id)).map((step) => {
+        const mine = find(draft, step.id), before = find(began, step.id);
+        return JSON.parse(JSON.stringify(mine && before ? sequenceStepWith(step, mine, before) : step));
+      }),
+      ...draft.steps.filter((step) => !find(saved, step.id) && edited(step)),
+    ];
+  }
+  bumpSequenceDraftVersion();
+  renderSequencePanel();
+}
+
+// True once it is stored, false where a newer edit or another selection has
+// taken over, null where the server refused it for a change made elsewhere.
 async function saveCurrentSequence({
   render = true,
   preserveSelection = false,
   bypassExpectedActiveSessionGuard = false,
   sessionId: targetSessionId = null,
   skipPostSaveStateSync = false,
+  refusal = "",
 } = {}) {
   if (!state.editingSequence) return false;
   const workspaceSessionId = currentSessionId();
@@ -22826,20 +25498,33 @@ async function saveCurrentSequence({
   const savedId = state.editingSequence.id;
   const selectedBeforeSave = state.selectedSequenceId;
   const draftVersion = state.sequenceDraftVersion || 0;
-  const payload = JSON.parse(JSON.stringify(state.editingSequence));
-  payload.session_id = sessionId;
-  payload.expected_active_session_id = expectedActiveSessionIdForWrite(sessionId, {
-    bypassExpectedActiveSessionGuard,
-  });
+  const sent = JSON.parse(JSON.stringify(state.editingSequence));
+  const began = state.sequenceBegan;
+  if (began) state.sequenceBegan = [...began, sent];
   const response = await fetch("/api/sequences", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...sent,
+      session_id: sessionId,
+      expected_active_session_id: expectedActiveSessionIdForWrite(sessionId, {
+        bypassExpectedActiveSessionGuard,
+      }),
+      expected: began,
+    }),
   });
+  if (response.ok && state.sequenceBegan) state.sequenceBegan = savedOver(state.sequenceBegan, sent);
+  const refused = await changedElsewhere(response);
+  if (refused) {
+    if (workspaceSessionId === currentSessionId() && workspaceGeneration === workspaceStateGeneration) {
+      showChangedElsewhere(refusal || refused, reloadSequenceUnderDraft);
+    }
+    return null;
+  }
   if (!skipPostSaveStateSync && !isCurrentSequenceSession(sessionId)) {
     return false;
   }
-  await requireOkResponse(response, "Failed to save sequence.");
+  await requireOkResponse(response, "Could not save the sequence.");
   if (!skipPostSaveStateSync && !isCurrentSequenceSession(sessionId)) {
     return false;
   }
@@ -22865,13 +25550,12 @@ async function saveCurrentSequence({
   }
   const saved = state.sequenceDefinitions.find((def) => def.id === savedId);
   if (saved && (!preserveSelection || state.selectedSequenceId === savedId)) {
-    state.editingSequence = JSON.parse(JSON.stringify(saved));
+    openSequenceDraft(saved);
     state.selectedSequenceId = savedId;
   }
   state.sequenceDirty = false;
-  if (render) {
-    renderSequencePanel();
-  }
+  if (render) renderSequencePanel();
+  else syncSequenceSaveButton();
   return true;
 }
 
@@ -22890,9 +25574,7 @@ async function flushSequenceDraftBeforeExternalSessionReload(options = {}) {
     if (!state.sequenceDirty || !state.editingSequence) return true;
     const saved = await flushSequenceDraft({ ...options, skipPostSaveStateSync: true });
     if (!ownsWorkspace()) return false;
-    if (saved) {
-      return true;
-    }
+    if (saved !== false) return saved === true;
   }
   return !state.sequenceDirty || !state.editingSequence;
 }
@@ -22917,7 +25599,7 @@ async function deleteSequence(id) {
   if (!isCurrentSequenceSession(sessionId)) {
     return;
   }
-  await requireOkResponse(response, "Failed to delete sequence.");
+  await requireOkResponse(response, "Could not delete the sequence.");
   if (!isCurrentSequenceSession(sessionId)) {
     return;
   }
@@ -22930,6 +25612,7 @@ async function deleteSequence(id) {
   await loadSequences({ sessionId });
   openFirstSequence();
   renderSequencePanel();
+  openLastSequenceRun();
 }
 
 async function runCurrentSequence() {
@@ -22952,8 +25635,8 @@ async function runCurrentSequence() {
   let runDraftVersion = null;
 
   try {
-    const saved = await saveCurrentSequence();
-    if (!ownsRun() || state.selectedSequenceId !== runSequenceId) {
+    const saved = await saveCurrentSequence({ refusal: "Not run: the sequence was changed elsewhere." });
+    if (!ownsRun() || state.selectedSequenceId !== runSequenceId || saved === null) {
       return;
     }
     if (!saved) {
@@ -23106,6 +25789,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   const hasSequence = !!editing;
   addStepBtn.disabled = !hasSequence;
   saveBtn.disabled = !hasSequence;
+  syncSequenceSaveButton();
   // The editor's buttons wait for a sequence to act on.
   for (const button of [addStepBtn, saveBtn, runBtn]) button.classList.toggle("hidden", !hasSequence);
   syncSequenceRunButton();
@@ -23153,7 +25837,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         http_version: normalizeReplayHttpVersion(step.http_version || step.request?.http_version || "")
           || step.request?.http_version,
       };
-      const reqText = step.request_text ?? buildEditableRawRequest(requestForRender);
+      const reqText = sequenceShownText(step, step.request_text ?? buildEditableRawRequest(requestForRender));
       const requestError = (step.binary_body_blocked || requestErrorSteps.has(step.id)) && step.request_parse_error
         ? sequenceRequestErrorMessage(step, idx, step.request_parse_error)
         : "";
@@ -23198,7 +25882,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
           <summary>${step.extractions.length} extraction${step.extractions.length === 1 ? "" : "s"}</summary>
           ${extractionsHtml}
         </details>` : ""}
-          <button class="secondary-action ext-add" type="button" data-add-ext="${idx}" aria-label="Add extraction to step ${idx + 1}">Add extraction</button>
+          <button class="ext-add" type="button" data-add-ext="${idx}" aria-label="Save a value from the response of step ${idx + 1}">Save a value from the response</button>
         </div>
       </div>`;
     }).join("") || '<p class="empty-copy">No steps yet.</p>';
@@ -23266,8 +25950,14 @@ function sequenceRunStatusLabel(status) {
 function renderSequenceRuns() {
   const run = normalizeSequenceRunResult(state.sequenceRunResult);
   state.sequenceRunResult = run;
+  const openId = state.selectedSequenceId;
+  // Those of the open sequence. A run whose sequence is gone, and any run while
+  // none is open, comes with its name.
+  const own = state.sequencePastRuns.filter((past) => past.sequence_id === openId);
+  const known = new Set(state.sequenceDefinitions.map((def) => def.id));
+  const named = state.sequencePastRuns.filter((past) => past.sequence_id !== openId && !(openId && known.has(past.sequence_id)));
   document.getElementById("sequenceRunMeta").textContent = run
-    ? `${sequenceDisplayName(run.sequence_name)} · ${sequenceRunStatusLabel(run.status)}` : "";
+    ? `${run.sequence_id === openId ? "" : `${sequenceDisplayName(run.sequence_name)} · `}${sequenceRunStatusLabel(run.status)}` : "";
   document.getElementById("sequenceRunResultsBody").innerHTML = run
     ? run.step_results.map((sr, i) => {
         const label = escapeHtml(sr?.label || `Step ${i + 1}`);
@@ -23286,15 +25976,15 @@ function renderSequenceRuns() {
         <td>${sr?.duration_ms != null ? `${sr.duration_ms.toLocaleString()} ms` : "-"}</td>
       </tr>`;
       }).join("")
-    : `<tr class="empty-row"><td colspan="4">No results yet.</td></tr>`;
+    : own.length ? "" : `<tr class="empty-row"><td colspan="4">No results yet.</td></tr>`;
 
-  document.getElementById("sequencePastRunsBody").innerHTML = state.sequencePastRuns.length
-    ? state.sequencePastRuns.map((r) => `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
-        <td><button type="button" class="seq-select">${escapeHtml(sequenceDisplayName(r.sequence_name))}</button></td>
+  document.getElementById("sequencePastRunsBody").innerHTML = [...own, ...named].map((r, index) =>
+    `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
+        <td><button type="button" class="seq-select">${escapeHtml(formatTimestamp(r.started_at))}</button>${
+          index < own.length ? "" : `<p class="sequence-step-values">${escapeHtml(sequenceDisplayName(r.sequence_name))}</p>`}</td>
         <td>${sequenceRunStatusLabel(r.status)}</td>
-        <td>${escapeHtml(formatTimestamp(r.started_at))}</td>
       </tr>`).join("")
-    : `<tr class="empty-row"><td colspan="3">No past runs</td></tr>`;
+    || `<tr class="empty-row"><td colspan="2">No past runs</td></tr>`;
 }
 
 async function showPastSequenceRun(id) {
@@ -23304,7 +25994,7 @@ async function showPastSequenceRun(id) {
   const selectionGeneration = state.sequenceSelectionGeneration;
   const shownId = state.sequenceRunResult?.id;
   const response = await fetch(sequenceSessionPath(`/api/sequence-runs/${encodeURIComponent(id)}`, sessionId));
-  await requireOkResponse(response, "Failed to load the run.");
+  await requireOkResponse(response, "Could not load the run.");
   const run = normalizeSequenceRunResult(await response.json());
   // A newer click, another sequence or a run that ended meanwhile owns the pane.
   if (state.sequencePastRunRequest !== request || !isCurrentSequenceSession(sessionId)
@@ -23318,9 +26008,18 @@ function openFirstSequence() {
   const first = state.sequenceDefinitions[0];
   if (state.editingSequence || !first) return;
   state.selectedSequenceId = first.id;
-  state.editingSequence = JSON.parse(JSON.stringify(first));
+  openSequenceDraft(first);
   state.sequenceDirty = false;
+  state.sequenceRunResult = null;
   bumpSequenceDraftVersion();
+}
+
+// A sequence opens with its newest run. A failed read leaves that run to choose
+// in Past runs.
+function openLastSequenceRun() {
+  if (state.sequenceRunResult || state.sequenceRunning) return;
+  const last = state.sequencePastRuns.find((run) => run.sequence_id === state.selectedSequenceId);
+  if (last) showPastSequenceRun(last.id).catch(console.error);
 }
 
 function normalizeSequenceRunResult(run) {
@@ -23348,12 +26047,14 @@ async function toggleIntercept() {
   renderInterceptStatus();
 
   try {
+    if (turningOff) await forwardInterceptEdits();
+    if (sessionId !== currentSessionId()) return;
     const runtimeResponse = await postRuntimeSettings("/api/runtime", {
       session_id: sessionId,
       expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
       intercept_enabled: desiredInterceptEnabled,
     });
-    await requireOkResponse(runtimeResponse, "Failed to update intercept mode.");
+    await requireOkResponse(runtimeResponse, "Could not update the intercept mode.");
     const runtime = await runtimeResponse.json();
     if (requestSeq !== _interceptToggleRequestSeq || sessionId !== currentSessionId()) {
       return;
@@ -23374,14 +26075,14 @@ async function toggleIntercept() {
       return;
     }
     console.error(error);
-    showToast(error?.message || "Failed to update intercept mode.", "error");
+    showToast(error?.message || "Could not update the intercept mode.", "error");
     if (state.runtime) {
       state.runtime.intercept_enabled = previousInterceptEnabled;
       renderInterceptStatus();
     }
     loadRuntimeSettings().catch(console.error);
     if (turningOff) {
-      Promise.all([loadIntercepts(false), loadResponseIntercepts(false)]).catch(console.error);
+      Promise.all([loadIntercepts(), loadResponseIntercepts()]).catch(console.error);
     }
   } finally {
     if (requestSeq === _interceptToggleRequestSeq) {
@@ -23399,10 +26100,6 @@ async function saveProxySettings() {
   // Accepted, these are what the form was filled with. What is typed while the
   // save runs is not part of it.
   const submitted = new Map([...(state.proxySettingsFilled || [])].map(([input, { key }]) => [input, { key, value: input[key] }]));
-  const scopePatterns = els.proxySettingScopePatterns.value
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
   const passthroughHosts = els.proxySettingPassthroughHosts.value
     .split("\n")
     .map((line) => line.trim())
@@ -23452,7 +26149,6 @@ async function saveProxySettings() {
   const runtimeUpdate = {
     session_id: sessionId,
     expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
-    intercept_enabled: els.proxySettingIntercept.checked,
     websocket_capture_enabled: els.proxySettingWebsocketCapture.checked,
     upstream_insecure: els.proxySettingUpstreamInsecure.checked,
     upstream_proxy: {
@@ -23461,7 +26157,6 @@ async function saveProxySettings() {
       username: document.getElementById("proxyChainUsername").value,
       password: document.getElementById("proxyChainPassword").value,
     },
-    scope_patterns: scopePatterns,
     passthrough_hosts: passthroughHosts,
     upstream_bypass_hosts: bypassHosts,
     oast_enabled: document.getElementById("proxySettingOastEnabled")?.checked ?? false,
@@ -23470,8 +26165,7 @@ async function saveProxySettings() {
     oast_polling_interval_secs: oastInterval,
   };
   // Only what was changed in this form: a setting another client changed since
-  // it was filled, sniper-cli turning intercept on or an agent's scope edit,
-  // would otherwise be put back by a save of something else.
+  // it was filled would otherwise be put back by a save of something else.
   for (const [key, shown] of Object.entries(state.proxySettingsShown || {})) {
     if (JSON.stringify(runtimeUpdate[key]) === JSON.stringify(shown)) delete runtimeUpdate[key];
   }
@@ -23655,7 +26349,7 @@ function mountBrowserLaunchers(root = document) {
   root.querySelectorAll("[data-browser-launcher]:not(.browser-launcher)").forEach((host) => {
     host.classList.add("browser-launcher");
     host.innerHTML = `
-      <button class="browser-launch-main" type="button" title="Open a browser through Sniper using its saved Sniper profile">Open browser</button>
+      <button class="browser-launch-main" type="button">Open browser</button>
       <button class="browser-launch-caret" type="button" aria-haspopup="menu" aria-expanded="false" aria-label="Choose a browser">&#9662;</button>
     `;
     const [main, caret] = host.children;
@@ -23762,7 +26456,7 @@ function browserMenuRowHtml(entry) {
   // A saved choice that has since been uninstalled still has to be clearable,
   // or every open would keep warning about it with no way to stop.
   const pin = entry.preferred
-    ? `<button class="browser-menu-pin" type="button" data-prefer="auto" title="Go back to the automatic choice">Use auto</button>`
+    ? `<button class="browser-menu-pin" type="button" data-prefer="auto">Use auto</button>`
     : entry.installed
       ? `<button class="browser-menu-pin" type="button" data-prefer="${escapeHtml(entry.browser)}">Make default</button>`
       : "";
@@ -23793,25 +26487,38 @@ function renderBrowserMenu(catalog) {
   const { anchor, element } = menu;
   // Checked boxes survive a re-render after "Make default".
   const wasChecked = (name) => element.querySelector(`[data-option="${name}"]`)?.checked ? "checked" : "";
-  const rows = catalog.map(browserMenuRowHtml);
+  // To install a browser is rare. A saved choice that was uninstalled is shown
+  // all the same, or nobody could take it back.
+  const all = menu.unfolded || !catalog.some((entry) => entry.installed);
+  const shown = all ? catalog : catalog.filter((entry) => entry.installed || entry.preferred);
+  const more = shown.length < catalog.length
+    ? '<button class="context-menu-item" type="button" role="menuitem" data-more-browsers>More browsers…</button>' : "";
   // Saved, unlike the two boxes above it, so it is a switch. Left out when it
   // could not be read: a switch showing a guess would mislead.
   const share = typeof menu.shareSignIns === "boolean" ? `
     <div class="context-menu-divider"></div>
-    <label class="browser-menu-option browser-menu-share" title="Saved for every launch. A browser starts with the sign-ins of all of Sniper's browsers of the same kind, so signing in once serves every session. Turn it off to test as different users.">
-      Share sign-ins
+    <label class="browser-menu-option browser-menu-share">
+      <span>Share sign-ins<small>Sign in once for all sessions</small></span>
       <button class="switch" type="button" role="switch" aria-checked="${menu.shareSignIns}" aria-label="Share sign-ins" data-share-sign-ins></button>
     </label>` : "";
   element.className = "context-menu browser-menu";
   element.setAttribute("role", "menu");
   element.innerHTML = `
-    ${rows.join("")}
+    ${shown.map(browserMenuRowHtml).join("")}${more}
     <div class="context-menu-divider"></div>
     <label class="browser-menu-option"><input type="checkbox" data-option="agent" ${wasChecked("agent")}> Let an agent drive it</label>
-    <label class="browser-menu-option" title="A new profile, deleted when the browser quits. Without this the browser's saved Sniper profile is used again. Your everyday browser profile is separate. Site data stays between launches; sites can still expire logins."><input type="checkbox" data-option="fresh" ${wasChecked("fresh")}> Throwaway profile</label>
+    <label class="browser-menu-option"><input type="checkbox" data-option="fresh" ${wasChecked("fresh")}> <span>Throwaway profile<small>Deleted when the browser quits</small></span></label>
     ${share}
   `;
   element.onclick = async (event) => {
+    if (event.target.closest("[data-more-browsers]")) {
+      // The row is gone when the document looks whether the click was in here.
+      event.stopPropagation();
+      menu.unfolded = true;
+      renderBrowserMenu(catalog);
+      element.querySelector(".browser-menu-install")?.focus();
+      return;
+    }
     const prefer = event.target.closest("[data-prefer]");
     const open = event.target.closest("[data-open]");
     const shareSwitch = event.target.closest("[data-share-sign-ins]");
@@ -23925,29 +26632,42 @@ function formatStructuredApiErrorMessage(payload) {
   return error;
 }
 
-// The selected held request as the editor has it.
-function interceptRequestDraft(record) {
-  const view = getCMView("interceptReq");
-  const text = view ? view.getText() : (els.interceptRequestEditor ? els.interceptRequestEditor.value : "");
+// The selected held message as its editor has it.
+function interceptDraft(queue, record) {
+  const response = queue === "response";
+  const view = getCMView(response ? "interceptRes" : "interceptReq");
+  const editor = response ? els.interceptResponseEditor : els.interceptRequestEditor;
+  const text = (view ? view.getText() : editor?.value) ?? "";
   // CM shows a binary body as bytes; a native textarea keeps it as Base64.
   const bytes = Boolean(view);
   // The editor is the only place that knows whether anything was actually typed.
-  const original = buildEditableRawRequest(record.request, true, { bytes });
-  const edited = view?.preservesLineEndings
-    ? text !== original
-    : text.replace(/\r\n?/g, "\n") !== original.replace(/\r\n?/g, "\n");
-  return { text, bytes, edited };
+  const original = response ? buildEditableRawResponse(record.response, { bytes })
+    : buildEditableRawRequest(record.request, true, { bytes });
+  // Only a native textarea (or a view without exact line-ending tracking)
+  // normalizes line endings; SniperCodeView preserves exact CR/CRLF/LF bytes.
+  const normalize = value => (view?.preservesLineEndings ? value : value.replace(/\r\n?/g, "\n"));
+  return { text, bytes, edited: normalize(text) !== normalize(original) };
+}
+
+function interceptForwardPayload(queue, record, { text, bytes, edited }) {
+  // A native textarea shows the body as it is kept.
+  const held = bytes ? messageForEdit(record[queue], record[queue].body, text) : record[queue];
+  if (queue === "response") {
+    return { response: parseEditableRawResponse(text, held, record.method, { bytes }), edited };
+  }
+  const request = parseEditableRawRequest(text, held, true, { bytes });
+  // An upgrade goes on through an HTTP client. Any other edit goes out as written.
+  if (record.is_websocket) {
+    validateRawHttpBodyFraming(request.headers, editableRequestBodyLength(request.body, request.body_encoding));
+    if (request.body) throw new Error("WebSocket upgrade requests must not include a request body.");
+  }
+  return { request, edited };
 }
 
 async function forwardSelectedIntercept() {
-  if (!state.selectedInterceptRecord || state.selectedInterceptRecord.id !== state.selectedInterceptId) return;
-  const { text, bytes, edited } = interceptRequestDraft(state.selectedInterceptRecord);
-  const request = parseEditableRawRequest(text, state.selectedInterceptRecord.request, true, { bytes });
-  if (state.selectedInterceptRecord.is_websocket && request.body) {
-    showToast("WebSocket upgrade requests must not include a request body.", "error");
-    return;
-  }
-  await performSelectedInterceptAction("request", "forward", { request, edited });
+  const record = state.selectedInterceptRecord;
+  if (!record || record.id !== state.selectedInterceptId) return;
+  await performSelectedInterceptAction("request", "forward", interceptForwardPayload("request", record, interceptDraft("request", record)));
 }
 
 async function dropSelectedIntercept() {
@@ -23980,7 +26700,7 @@ function buildEditableRawResponse(resp, { bytes = false } = {}) {
     for (const byte of new TextEncoder().encode(body)) binary += String.fromCharCode(byte);
     body = btoa(binary);
   }
-  if (bytes && (source.body_encoding === "base64" || binaryMime)) body = binaryBodyText(body) ?? body;
+  if (bytes && (source.body_encoding === "base64" || binaryMime)) body = binaryBodyText(body, bodyCharset(source)) ?? body;
   return text + body;
 }
 
@@ -24013,7 +26733,7 @@ function parseEditableRawResponse(text, original, requestMethod = "", { bytes = 
     headerNameEquals(h, "content-type") && /^application\/(?:(?:x-)?(?:protobuf|msgpack)|cbor|octet-stream|grpc(?:\+proto|\+json|-web(?:\+proto|\+json)?)?)(?:\s*;|\s*$)/i.test(String(h.value || "").trim()));
   const isText = (!original || original.body_encoding === "utf8") && !originalBinaryMime;
   const bodyEncoding = isText ? "utf8" : "base64";
-  const bodyText = bytes && bodyEncoding === "base64" ? binaryBodyBase64(body) : body;
+  const bodyText = bytes && bodyEncoding === "base64" ? binaryBodyBase64(body, bodyCharset(original)) : body;
   const bodyLength = editableResponseBodyLength(bodyText, bodyEncoding);
   if (responseMustNotIncludeBody(status, requestMethod) && bodyLength > 0) {
     throw new Error(`Response status ${status} must not include a body`);
@@ -24091,7 +26811,7 @@ function renderResponseIntercepts() {
     if (state.interceptQueueTab === "response") {
       const selected = filteredResponseIntercepts.find((item) => item.id === state.selectedResponseInterceptId);
       els.interceptDetailTitle.textContent = selected
-        ? (feedback.error ? "Could not load response" : "Loading response…") : "No response selected";
+        ? (feedback.error ? "Could not load response" : "Loading response…") : "Response";
       els.interceptMeta.textContent = feedback.message;
     }
     els.forwardResponseInterceptButton.disabled = true;
@@ -24126,22 +26846,9 @@ function renderResponseIntercepts() {
 }
 
 async function forwardSelectedResponseIntercept() {
-  if (!state.selectedResponseInterceptRecord || state.selectedResponseInterceptRecord.id !== state.selectedResponseInterceptId) return;
-  const view = getCMView("interceptRes");
-  const interceptResText = view ? view.getText() : (els.interceptResponseEditor ? els.interceptResponseEditor.value : "");
-  // CM shows a binary body as bytes; a native textarea keeps it as Base64.
-  const bytes = Boolean(view);
-  const editedResponse = parseEditableRawResponse(
-    interceptResText,
-    state.selectedResponseInterceptRecord.response,
-    state.selectedResponseInterceptRecord.method,
-    { bytes },
-  );
-  const originalResText = buildEditableRawResponse(state.selectedResponseInterceptRecord.response, { bytes });
-  const edited = view?.preservesLineEndings
-    ? interceptResText !== originalResText
-    : interceptResText.replace(/\r\n?/g, "\n") !== originalResText.replace(/\r\n?/g, "\n");
-  await performSelectedInterceptAction("response", "forward", { response: editedResponse, edited });
+  const record = state.selectedResponseInterceptRecord;
+  if (!record || record.id !== state.selectedResponseInterceptId) return;
+  await performSelectedInterceptAction("response", "forward", interceptForwardPayload("response", record, interceptDraft("response", record)));
 }
 
 async function dropSelectedResponseIntercept() {
@@ -24151,8 +26858,8 @@ async function dropSelectedResponseIntercept() {
 function updateInterceptQueueBadges() {
   const reqCount = state.intercepts.length;
   const resCount = state.responseIntercepts.length;
-  els.interceptQueueTabRequest.textContent = reqCount > 0 ? `Requests (${reqCount})` : "Requests";
-  els.interceptQueueTabResponse.textContent = resCount > 0 ? `Responses (${resCount})` : "Responses";
+  els.interceptQueueTabRequest.textContent = reqCount > 0 ? `Requests ${reqCount}` : "Requests";
+  els.interceptQueueTabResponse.textContent = resCount > 0 ? `Responses ${resCount}` : "Responses";
 }
 
 /** Key of the intercept CM pane that is currently visible. */
@@ -24222,7 +26929,7 @@ async function openReplayFromSelection() {
     if (!isCurrent()) return;
 
     if (!record) {
-      throw new Error("Selected transaction could not be loaded.");
+      throw new Error("The request could not be loaded.");
     }
     if (record.kind === "tunnel") {
       throw new Error("Tunnel records cannot be sent to Replay.");
@@ -24234,7 +26941,11 @@ async function openReplayFromSelection() {
   }
 }
 
+// The sends of the session on screen, by tab.
 const _replaySendControllers = new Map();
+// Every one that is out: { tab, tabId, sessionId, controller }. Another session
+// on screen does not stop them.
+const _replaySendsOut = new Set();
 
 function isReplayTabSending(tabId) {
   return Boolean(tabId && _replaySendControllers.has(tabId));
@@ -24247,12 +26958,10 @@ function setReplaySending(sending) {
     return;
   }
   els.sendReplayButton.disabled = true;
-  els.cancelReplayButton.disabled = true;
   if (els.replayFollowRedirectButton) {
     els.replayFollowRedirectButton.disabled = true;
   }
-  els.replayBackButton.disabled = true;
-  els.replayForwardButton.disabled = true;
+  syncReplayHistoryButtons(null);
 }
 
 function cancelReplaySend() {
@@ -24281,12 +26990,32 @@ function cancelReplaySend() {
   }
 }
 
+// For a session that leaves the screen. Its sends go on.
 function clearReplaySendInFlight() {
-  for (const controller of _replaySendControllers.values()) {
-    controller.abort();
-  }
   _replaySendControllers.clear();
   setReplaySending(false);
+}
+
+// For a session that is shown again, with new tabs.
+function takeBackReplaySends() {
+  for (const send of _replaySendsOut) {
+    if (send.sessionId !== (state.activeSession?.id || null)) continue;
+    send.tab = state.replayTabs.find((tab) => tab.id === send.tabId);
+    send.left = true;
+    if (send.tab) _replaySendControllers.set(send.tabId, send.controller);
+    send.shown?.();
+  }
+}
+
+// The tab that an answer belongs to, once its session is on screen. None where
+// the send was cancelled or the tab is gone.
+async function replayTabOfSend(send) {
+  const { tabId, sessionId, controller } = send;
+  while (send.tab && !controller.signal.aborted
+    && ((state.activeSession?.id || null) !== sessionId || _replaySendControllers.get(tabId) !== controller)) {
+    await new Promise((resolve) => { send.shown = resolve; });
+  }
+  return isReplayTabStillCurrent(send.tab, tabId, sessionId, controller) ? send.tab : null;
 }
 
 function isReplayTabStillCurrent(tab, tabId, sessionId, controller) {
@@ -24300,15 +27029,19 @@ function isReplayTabStillCurrent(tab, tabId, sessionId, controller) {
   );
 }
 
-async function sendReplay() {
-  const tab = getActiveReplayTab();
-  if (!tab || tab.type === "websocket") {
-    return;
+// The pane of the response says it, where that is on screen.
+function showFailedReplaySend(tab, tabId, draftUnchanged, notice) {
+  const drawn = draftUnchanged && state.activeReplayTabId === tabId;
+  if (drawn) {
+    renderReplayResponseOnly(tab);
+    syncReplayToolbar(tab);
   }
-  if (isReplayTabSending(tab.id)) {
-    return;
-  }
+  if (!drawn || state.activeTool !== "replay") showToast(notice, "error");
+}
 
+// The fields are those of the open tab, which takes a target from them only
+// when it is a valid one.
+function replayTargetFieldsAreValid() {
   const targetValidation = validateManualRepeaterTargetInput(
     els.replayHostInput.value,
     els.replayPortInput.value,
@@ -24317,8 +27050,20 @@ async function sendReplay() {
   if (!targetValidation.valid) {
     els.replayHostInput.reportValidity();
     els.replayPortInput.reportValidity();
+  }
+  return targetValidation.valid;
+}
+
+async function sendReplay() {
+  let tab = getActiveReplayTab();
+  if (!tab || tab.type === "websocket") {
     return;
   }
+  if (isReplayTabSending(tab.id)) {
+    return;
+  }
+
+  if (!replayTargetFieldsAreValid()) return;
 
   let request, requestText, target;
   try {
@@ -24348,7 +27093,7 @@ async function sendReplay() {
     target = getRepeaterTargetConfig(tab, request);
   } catch (e) {
     tab.responseRecord = null;
-    tab.notice = e.message || "Failed to parse request.";
+    tab.notice = e.message || "Could not parse the request.";
     els.replayFollowRedirectButton?.classList.add("hidden");
     els.replayResponseMeta.textContent = "Error";
     renderReplayResponseView(tab.notice);
@@ -24362,6 +27107,8 @@ async function sendReplay() {
   const sendingSessionId = state.activeSession?.id || null;
   const httpVersion = replayEffectiveHttpVersion(request, requestText, tab.httpVersionMode);
   const replayController = new AbortController();
+  replayController.sentAt = Date.now();
+  const send = { tab, tabId: sendingTabId, sessionId: sendingSessionId, controller: replayController };
   _replaySendControllers.set(sendingTabId, replayController);
   setReplaySending(true);
 
@@ -24390,6 +27137,7 @@ async function sendReplay() {
       renderReplayResponseView("");
     }
 
+    _replaySendsOut.add(send);
     let response, responseRecord, errorPayload;
     try {
       const targetPayload = replayTargetOverridePayload(tab, request, target);
@@ -24409,7 +27157,6 @@ async function sendReplay() {
         }),
         signal: replayController.signal,
       });
-      if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) return;
       if (response.ok) {
         responseRecord = await response.json();
       } else {
@@ -24417,8 +27164,9 @@ async function sendReplay() {
       }
     } catch (e) {
       if (e.name === "AbortError") return; // cancelled
-      if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) return;
-      const notice = e?.message || "Failed to send replay.";
+      tab = await replayTabOfSend(send);
+      if (!tab) return;
+      const notice = e?.message || "Could not send the request.";
       const draftUnchanged = replaySentDraftUnchanged(tab, requestText, target);
       if (draftUnchanged) {
         tab.responseRecord = null;
@@ -24433,20 +27181,16 @@ async function sendReplay() {
         target,
       });
       scheduleWorkspaceStateSave();
-      if (draftUnchanged && state.activeReplayTabId === sendingTabId) {
-        renderReplayResponseOnly(tab);
-        syncReplayToolbar(tab);
-      }
-      showToast(notice, "error");
+      showFailedReplaySend(tab, sendingTabId, draftUnchanged, notice);
       return;
     }
 
-    if (!isReplayTabStillCurrent(tab, sendingTabId, sendingSessionId, replayController)) {
-      return;
-    }
+    tab = await replayTabOfSend(send);
+    if (!tab) return;
 
     if (!response.ok) {
-      if (errorPayload.workspaceConflict) {
+      // Shown again, the session has read that newer workspace already.
+      if (errorPayload.workspaceConflict && !send.left) {
         restoreReplayTabConflictState(tab, conflictSnapshot);
         handleReplayWorkspaceRevisionConflict(errorPayload.workspaceSnapshot);
         return;
@@ -24467,11 +27211,7 @@ async function sendReplay() {
         target,
       });
       scheduleWorkspaceStateSave();
-      if (draftUnchanged && state.activeReplayTabId === sendingTabId) {
-        renderReplayResponseOnly(tab);
-        syncReplayToolbar(tab);
-      }
-      showToast(notice, "error");
+      showFailedReplaySend(tab, sendingTabId, draftUnchanged, notice);
       if (responseRecord) {
         scheduleRefresh();
       }
@@ -24499,10 +27239,11 @@ async function sendReplay() {
       renderReplayViewTabs();
     } else if (!draftUnchanged && state.activeReplayTabId === sendingTabId) {
       syncReplayToolbar(tab);
-      showToast("Replay response was saved to history; current request changed while sending.", "info", 4000);
+      showToast("Saved to HTTP. The request changed while it was sent.", "info", 4000);
     }
     scheduleRefresh();
   } finally {
+    _replaySendsOut.delete(send);
     if (_replaySendControllers.get(sendingTabId) === replayController) {
       _replaySendControllers.delete(sendingTabId);
       setReplaySending(false);
@@ -24633,7 +27374,7 @@ function isRedirectRequestBodyHeader(header) {
 }
 
 async function followRedirect() {
-  const tab = getActiveReplayTab();
+  let tab = getActiveReplayTab();
   if (!tab || !tab.responseRecord) return;
   if (isReplayTabSending(tab.id)) return;
   const conflictSnapshot = cloneReplayTabState(tab);
@@ -24655,23 +27396,24 @@ async function followRedirect() {
     currentRequest = parseEditableRawRequest(replayReqText, fallback);
     httpVersion = replayEffectiveHttpVersion(currentRequest, replayReqText, tab.httpVersionMode);
   } catch (e) {
-    const message = e?.message || "Failed to parse request.";
+    const message = e?.message || "Could not parse the request.";
     els.replayResponseMeta.textContent = "Error";
     showToast(message, "error");
     return;
   }
 
   const location = String(locationHeader.value || "").trim();
+  let currentUrl;
   let redirectUrl;
   let currentTarget;
   try {
     currentTarget = getRepeaterTargetConfig(tab, currentRequest);
-    const currentUrl = buildUrlFromTarget(
+    currentUrl = new URL(buildUrlFromTarget(
       currentTarget.scheme || currentRequest.scheme || "https",
       currentTarget.host || currentRequest.host || "localhost",
       currentTarget.port || "",
       currentRequest.path || "/",
-    );
+    ));
     redirectUrl = new URL(location, currentUrl);
   } catch (_error) {
     showToast("Invalid redirect Location header", "error");
@@ -24699,37 +27441,50 @@ async function followRedirect() {
   const newBody = useGet ? "" : currentRequest.body;
   const newBodyEncoding = useGet ? "utf8" : (currentRequest.body_encoding || "utf8");
 
-  // Collect Set-Cookie from response
-  const setCookies = responseHeaders
-    .filter((h) => headerNameEquals(h, "set-cookie"))
-    .map((h) => {
-      // Extract just the cookie name=value (before ;)
-      const raw = h.value.split(";")[0].trim();
-      return raw;
-    })
-    .filter(Boolean);
-
-  // Merge with existing cookies (preserving all Cookie headers on same-origin redirects)
-  let existingCookies = [];
-  const currentHeaders = normalizedHeaders(currentRequest.headers);
-  if (sameOriginRedirect) {
-    existingCookies = currentHeaders
-      .filter((h) => headerNameEquals(h, "cookie"))
-      .flatMap((h) => h.value.split(";").map((c) => c.trim()).filter(Boolean));
-  }
-
-  // Override existing cookies with new ones (by name)
+  // Cookies go by host, path, Secure and expiry, as in a browser. The port does not count.
   const cookieMap = new Map();
-  for (const c of existingCookies) {
-    const eqIdx = c.indexOf("=");
-    const name = eqIdx > 0 ? c.substring(0, eqIdx) : c;
-    cookieMap.set(name, c);
+  const cookieName = (cookie) => cookie.split("=", 1)[0].trim();
+  const currentHeaders = normalizedHeaders(currentRequest.headers);
+  const sameHost = currentUrl.hostname === redirectUrl.hostname;
+  // Which of the request's own cookies are Secure is not known, so none goes from https to http.
+  if (sameHost && (newScheme === "https" || currentUrl.protocol === "http:")) {
+    currentHeaders
+      .filter((h) => headerNameEquals(h, "cookie"))
+      .flatMap((h) => h.value.split(";").map((c) => c.trim()).filter(Boolean))
+      .forEach((c) => cookieMap.set(cookieName(c), c));
   }
-  if (sameOriginRedirect) {
-    for (const c of setCookies) {
-      const eqIdx = c.indexOf("=");
-      const name = eqIdx > 0 ? c.substring(0, eqIdx) : c;
-      cookieMap.set(name, c);
+  // Those of the answer: two of one name are two cookies if their domain or path differs.
+  const setCookies = new Map();
+  for (const header of responseHeaders) {
+    if (!headerNameEquals(header, "set-cookie")) continue;
+    const [cookie, ...parts] = header.value.split(";").map((part) => part.trim());
+    if (!cookie) continue;
+    const attributes = new Map(parts.map((part) => [
+      cookieName(part).toLowerCase(),
+      part.includes("=") ? part.slice(part.indexOf("=") + 1).trim() : "",
+    ]));
+    const domain = (attributes.get("domain") || "").replace(/^\./, "").toLowerCase();
+    // No browser takes one for all of com. shortcut: co.kr and the like need the public suffix list.
+    if (domain && !domain.includes(".") && domain !== currentUrl.hostname) continue;
+    const inDomain = ({ hostname }) => hostname === domain || hostname.endsWith(`.${domain}`);
+    if (domain ? !inDomain(currentUrl) || !inDomain(redirectUrl) : !sameHost) continue;
+    const path = attributes.get("path")?.startsWith("/")
+      ? attributes.get("path")
+      : currentUrl.pathname.replace(/\/[^/]*$/, "") || "/";
+    const below = path.endsWith("/") ? path : `${path}/`;
+    if (redirectUrl.pathname !== path && !redirectUrl.pathname.startsWith(below)) continue;
+    // "0" is a date to Date.parse, and none to a browser, which wants a month's name and a time.
+    const expires = attributes.get("expires");
+    const gone = /^-?\d+$/.test(attributes.get("max-age"))
+      ? Number(attributes.get("max-age")) <= 0
+      : /[a-z]{3}.*\d:\d+:\d/i.test(expires) && Date.parse(expires) <= Date.now();
+    // Which domain and path the request's own one has is not known.
+    cookieMap.delete(cookieName(cookie));
+    const key = [cookieName(cookie), domain, path].join(";");
+    if (gone || (attributes.has("secure") && newScheme !== "https")) {
+      setCookies.delete(key);
+    } else {
+      setCookies.set(key, { cookie, path });
     }
   }
 
@@ -24748,11 +27503,6 @@ async function followRedirect() {
   const newAuthority = joinAuthority(newHost, newHostPort);
   newHeaders.unshift({ name: "host", value: newAuthority });
 
-  // Add merged cookies
-  if (cookieMap.size > 0) {
-    newHeaders.push({ name: "cookie", value: Array.from(cookieMap.values()).join("; ") });
-  }
-
   const newRequest = {
     scheme: newScheme,
     host: newAuthority,
@@ -24764,6 +27514,34 @@ async function followRedirect() {
     body_encoding: newBodyEncoding,
     preview_truncated: false,
   };
+
+  // The server under test names this host. What signs in is told by the name of
+  // a header and by its value, and Sniper's server has the rule.
+  if (!sameOriginRedirect) {
+    const followed = tab.responseRecord;
+    try {
+      const response = await fetch("/api/sign-ins/put", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ request: { ...newRequest, body: "", body_encoding: "utf8" } }),
+      });
+      await requireOkResponse(response, "Could not follow the redirect.");
+      newRequest.headers = (await response.json()).request.headers;
+    } catch (error) {
+      showToast(error?.message || "Could not follow the redirect.", "error");
+      return;
+    }
+    // Edited, sent or left meanwhile.
+    if (getActiveReplayTab() !== tab || isReplayTabSending(tab.id)
+      || tab.responseRecord !== followed || (tab.requestText || "") !== replayReqText) return;
+  }
+  // Not among those: a browser has a rule of its own for a cookie. The one of the
+  // longest path goes first: a server may read only that.
+  const answered = [...setCookies.values()].sort((a, b) => b.path.length - a.path.length);
+  const cookies = [...cookieMap.values(), ...answered.map(({ cookie }) => cookie)];
+  if (cookies.length > 0) {
+    newRequest.headers.push({ name: "cookie", value: cookies.join("; ") });
+  }
 
   const requestText = buildEditableRawRequest(newRequest);
   if (!canStoreReplayRequest(requestText, newRequest, "follow this redirect in Replay")) return;
@@ -24786,6 +27564,7 @@ async function followRedirect() {
     renderReplayViewContent("request");
   } else if (getCMView("replayReq")) {
     getCMView("replayReq").setContent(replayRequestEditorText(requestText));
+    updateReplaySearchPane("request", requestText, { scrollToFirst: false });
   } else if (els.replayRequestEditor) {
     els.replayRequestEditor.value = requestText;
     renderReplayRequestHighlight(requestText);
@@ -24796,10 +27575,14 @@ async function followRedirect() {
     syncReplayToolbar(tab);
     renderReplayViewTabs();
   }
+  // Its name is its path.
+  renderReplayTabs();
 
   const followingTabId = tab.id;
   const followingSessionId = state.activeSession?.id || null;
   const replayController = new AbortController();
+  const send = { tab, tabId: followingTabId, sessionId: followingSessionId, controller: replayController };
+  replayController.sentAt = Date.now();
   _replaySendControllers.set(followingTabId, replayController);
   setReplaySending(true);
 
@@ -24822,6 +27605,7 @@ async function followRedirect() {
 
     // Send the follow request
     const target = { scheme: newScheme, host: newHost, port: newPort };
+    _replaySendsOut.add(send);
     let response, responseRecord, errorPayload;
     try {
       response = await fetch("/api/replay/send", {
@@ -24838,7 +27622,6 @@ async function followRedirect() {
         }),
         signal: replayController.signal,
       });
-      if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
       if (response.ok) {
         responseRecord = await response.json();
       } else {
@@ -24846,8 +27629,9 @@ async function followRedirect() {
       }
     } catch (e) {
       if (e.name === "AbortError") return;
-      if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
-      const notice = e?.message || "Failed to follow redirect.";
+      tab = await replayTabOfSend(send);
+      if (!tab) return;
+      const notice = e?.message || "Could not follow the redirect.";
       const draftUnchanged = replaySentDraftUnchanged(tab, requestText, target);
       if (draftUnchanged) {
         tab.responseRecord = null;
@@ -24856,18 +27640,16 @@ async function followRedirect() {
       }
       recordRepeaterHistory(tab, { request: newRequest, requestText, responseRecord: null, notice, target });
       scheduleWorkspaceStateSave();
-      if (draftUnchanged && state.activeReplayTabId === followingTabId) {
-        renderReplayResponseOnly(tab);
-        syncReplayToolbar(tab);
-      }
-      showToast(notice, "error");
+      showFailedReplaySend(tab, followingTabId, draftUnchanged, notice);
       return;
     }
 
-    if (!isReplayTabStillCurrent(tab, followingTabId, followingSessionId, replayController)) return;
+    tab = await replayTabOfSend(send);
+    if (!tab) return;
 
     if (!response.ok) {
-      if (errorPayload.workspaceConflict) {
+      // Shown again, the session has read that newer workspace already.
+      if (errorPayload.workspaceConflict && !send.left) {
         restoreReplayTabConflictState(tab, conflictSnapshot);
         handleReplayWorkspaceRevisionConflict(errorPayload.workspaceSnapshot);
         return;
@@ -24882,10 +27664,7 @@ async function followRedirect() {
       }
       recordRepeaterHistory(tab, { request: newRequest, requestText, responseRecord, notice, target });
       scheduleWorkspaceStateSave();
-      if (draftUnchanged && state.activeReplayTabId === followingTabId) {
-        renderReplayResponseOnly(tab);
-        syncReplayToolbar(tab);
-      }
+      showFailedReplaySend(tab, followingTabId, draftUnchanged, notice);
       if (responseRecord) {
         scheduleRefresh();
       }
@@ -24906,10 +27685,11 @@ async function followRedirect() {
       renderReplayViewTabs();
     } else if (!draftUnchanged && state.activeReplayTabId === followingTabId) {
       syncReplayToolbar(tab);
-      showToast("Redirect response was saved to history; current request changed while sending.", "info", 4000);
+      showToast("Saved to HTTP. The request changed while the redirect was followed.", "info", 4000);
     }
     scheduleRefresh();
   } finally {
+    _replaySendsOut.delete(send);
     if (_replaySendControllers.get(followingTabId) === replayController) {
       _replaySendControllers.delete(followingTabId);
       setReplaySending(false);
@@ -24942,6 +27722,55 @@ function openReconEndpointInReplay(endpoint, sourceIsCurrent = () => false) {
   if (new TextEncoder().encode(requestText).length > 2 * 1024 * 1024) throw new Error("This discovery exceeds Replay draft limits. The inventory is unchanged.");
   return appendUnsentReplayDraft({ baseRequest: request, requestText, notice, sourceTransactionId: null, httpVersionMode: "HTTP/1.1" },
     () => sourceIsCurrent() && ownsSession(), "opening a Recon draft");
+}
+
+// A request that nobody made, with the headers of one to the same origin but
+// for those that are about its body and its answer.
+function openLikeRequestInReplay(record, { method, path, fields }, isCurrent) {
+  const like = editableRequestFromRecord(record);
+  if (fields) {
+    const request = requestWithFields(like, fields);
+    return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: record.id }, isCurrent, "opening a request");
+  }
+  const request = {
+    ...like, method, path, body: "", body_encoding: "utf8", preview_truncated: false,
+    headers: like.headers.filter(({ name }) => !/^(content-|transfer-encoding$|trailer$|expect$|range$|if-)/i.test(name)),
+  };
+  return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: null }, isCurrent, "opening a request");
+}
+
+// The request with these names and values in its body, which is not written
+// anew: a number too long for JavaScript would come out as another one. The
+// third of a field says that it goes beside the `user` of `{"user": {…}}`.
+function requestWithFields(request, fields) {
+  const body = request.body || "";
+  const type = headerValue(request.headers, "content-type") || (body ? "" : "application/json");
+  const text = request.body_encoding !== "base64" && !request.preview_truncated;
+  let changed = null;
+  if (text && /^application\/x-www-form-urlencoded/i.test(type)) {
+    const more = new URLSearchParams(fields.map(([name, value]) => [name, typeof value === "string" ? value : JSON.stringify(value)]));
+    changed = body + (body ? "&" : "") + more;
+  } else if (text && /json/i.test(type)) {
+    let sent = {};
+    try { sent = JSON.parse(body || "{}"); } catch (_) { sent = null; }
+    const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
+    if (isObject(sent)) {
+      const inner = Object.values(sent), wrapped = inner.length === 1 && isObject(inner[0]);
+      changed = body || "{}";
+      for (const [object, end, some] of [
+        [inner[0], /\}\s*\}\s*$/, fields.filter(([, , beside]) => wrapped && !beside)],
+        [sent, /\}\s*$/, fields.filter(([, , beside]) => !wrapped || beside)],
+      ]) {
+        const more = some.map(([name, value]) => `${JSON.stringify(name)}:${JSON.stringify(value)}`).join(",");
+        if (more) changed = changed.replace(end, (rest) => `${Object.keys(object).length ? "," : ""}${more}${rest}`);
+      }
+    }
+  }
+  if (changed === null) throw new Error("Fields can be put into JSON or a form, and this body is neither.");
+  const headers = normalizedHeaders(request.headers).map((header) => (headerNameEquals(header, "content-length")
+    ? { ...header, value: String(new TextEncoder().encode(changed).length) } : header));
+  if (!body && !headerValue(headers, "content-type")) headers.push({ name: "Content-Type", value: type });
+  return { ...request, headers, body: changed };
 }
 
 function openBlankReplayTab() {
@@ -25245,12 +28074,19 @@ function renameReplayTabGroup(from, to) {
 
 function closeReplayTabGroup(name) {
   const tabs = replayGroupTabs(name);
-  showConfirmDialog(`Close ${tabs.length} tab${tabs.length === 1 ? "" : "s"} in "${name}"? Their Replay history is deleted.`, () => {
+  closeReplayTabs(tabs, "Close group", `Close ${tabs.length} tab${tabs.length === 1 ? "" : "s"} in "${name}"?`);
+}
+
+// Several tabs, or a group, are asked about, and one Reopen brings them back.
+function closeReplayTabs(tabs, title = "Close tabs", question = tabs.length > 1 && `Close ${tabs.length} tabs?`) {
+  const closeAll = () => {
     // The open one last, or each tab beside it would be opened in its turn.
     const isOpen = (tab) => tab.id === state.activeReplayTabId;
     tabs.sort((a, b) => isOpen(a) - isOpen(b));
-    return Promise.all(tabs.map((tab) => closeRepeaterTab(tab.id))).catch(handleWorkspaceActionError);
-  }, { title: "Close group", confirmLabel: "Close tabs" });
+    const close = { tabs: [] };
+    return Promise.all(tabs.map((tab) => closeRepeaterTab(tab.id, null, close))).catch(handleWorkspaceActionError);
+  };
+  return question ? showConfirmDialog(question, closeAll, { title, confirmLabel: "Close tabs" }) : closeAll();
 }
 
 // Cmd- or Ctrl-click selects one more tab beside the open one, Shift-click
@@ -25286,22 +28122,78 @@ function showReplayTabMenu(event, id) {
   const groupOf = (tab) => (tab.pinned ? "" : tab.group || "");
   const own = new Set(state.replayTabs.filter((tab) => ids.includes(tab.id)).map(groupOf));
   const groups = [...new Set(state.replayTabs.map(groupOf))].filter(Boolean).sort((a, b) => a.localeCompare(b));
+  const mine = state.replayTabs.filter((tab) => ids.includes(tab.id));
+  const others = state.replayTabs.filter((tab) => !tab.pinned && !ids.includes(tab.id));
   openReplayStripMenu(event, [
+    ...(mine.length === 1 ? [
+      ["Rename", () => beginReplayTabRename(id)],
+      // A copy is made of the open tab, and one whose draft cannot be left stays open.
+      ["Duplicate", () => { openReplayTab(id); if (state.activeReplayTabId === id) duplicateActiveReplayTab(); }],
+    ] : []),
     ...groups.filter((name) => own.size > 1 || !own.has(name))
       .map((name) => [`Move to ${name}`, () => moveReplayTabsToGroup(ids, name)]),
     ["New group…", (click) => askReplayGroupName(click, "", (name) => moveReplayTabsToGroup(ids, name))],
     ...(groups.some((name) => own.has(name)) ? [["Remove from group", () => moveReplayTabsToGroup(ids, "")]] : []),
     ...(agentController?.isThere() && replayTabById(id)?.type !== "websocket"
       ? [["Ask agent", () => { openReplayTab(id); agentController.ask(); }]] : []),
+    [mine.length > 1 ? `Close ${mine.length} tabs` : "Close", () => closeReplayTabs(mine)],
+    ...(others.length ? [["Close others", () => closeReplayTabs(others, "Close others")]] : []),
+    ...reopenReplayTabItem(),
   ]);
 }
 
+function reopenReplayTabItem() {
+  const count = lastClosedReplayTabs()?.tabs.length;
+  return count ? [[count > 1 ? `Reopen ${count} closed tabs` : "Reopen closed tab", reopenClosedReplayTabs]] : [];
+}
+
 function showReplayTabGroupMenu(event, name) {
+  const sends = replayGroupTabs(name).filter((tab) => tab.type !== "websocket");
   openReplayStripMenu(event, [
+    ...(sends.length > 1 ? [["Send at once…", () => sendReplayTabsAtOnce(sends, `The ${sends.length} tabs of “${name}”, each once.`)]] : []),
     ["Rename group", (click) => askReplayGroupName(click, name, (next) => renameReplayTabGroup(name, next))],
     ["Ungroup", () => renameReplayTabGroup(name, "")],
     ["Close group", () => closeReplayTabGroup(name)],
   ]);
+}
+
+function showReplaySendMenu(event) {
+  const tab = getActiveReplayTab();
+  if (!tab || tab.type === "websocket") return;
+  // The document closes a menu on a click that reaches it.
+  event.stopPropagation();
+  showChoiceMenu(els.replaySendMenuButton, [{ rows: [{ label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) }] }]);
+}
+
+// Each of `tabs` once, or a single one many times.
+function sendReplayTabsAtOnce(tabs, summary) {
+  if (tabs.includes(getActiveReplayTab()) && !replayTargetFieldsAreValid()) return;
+  let requests;
+  try {
+    if (tabs.length > SniperAtOnce.MOST) throw new Error(`No more than ${SniperAtOnce.MOST} requests go out at once.`);
+    requests = tabs.map((tab) => {
+      const request = parseEditableRawRequest(tab.requestText || "", tab.baseRequest || createDefaultEditableRequest());
+      if (request.preview_truncated) throw new Error("Cannot send Replay because the request body is preview-truncated. Edit the body or reopen it from the original capture.");
+      return {
+        request,
+        target: replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request)),
+        source_transaction_id: tab.sourceTransactionId,
+        http_version: replayEffectiveHttpVersion(request, tab.requestText || "", tab.httpVersionMode),
+      };
+    });
+  } catch (error) {
+    showToast(error.message || "Could not parse the request.", "error");
+    return;
+  }
+  const [{ request, target }] = requests;
+  const host = target ? joinAuthority(target.host, target.port) : request.host;
+  SniperAtOnce.open({
+    document,
+    request: (path, options) => fetch(path, options),
+    sessionId: currentSessionId,
+    openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
+    openRow: jumpToTransaction,
+  }, { requests, summary: summary || `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}` });
 }
 
 // Each item is its label and what a click on it does. The click then reaches
@@ -25323,11 +28215,12 @@ function openReplayStripMenu(event, items) {
   });
 }
 
-// The menu becomes a field for a group's name. A field on the strip would go
-// when the strip is drawn again, as it is at every send.
-function askReplayGroupName(click, name, save) {
-  click.stopPropagation();
-  sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="Group name" maxlength="80" aria-label="Group name" spellcheck="false" autocomplete="off">`;
+// The menu becomes a field for a name, a group's if nothing else is said. A
+// field on the strip would go when the strip is drawn again, as it is at every
+// send.
+function askReplayGroupName(click, name, save, label = "Group name") {
+  click?.stopPropagation();
+  sessionContextMenuEl.innerHTML = `<input class="context-menu-field" type="text" value="${escapeHtml(name)}" placeholder="${label}" maxlength="80" aria-label="${label}" spellcheck="false" autocomplete="off">`;
   const input = sessionContextMenuEl.querySelector("input");
   input.addEventListener("keydown", (event) => {
     event.stopPropagation();
@@ -25611,6 +28504,7 @@ function renderReplayTabs(options = {}) {
   const focusedGroup = focused?.matches?.(".replay-tab-group-name")
     ? focused.parentElement.dataset.replayTabGroup : null;
   gatherReplayTabGroups();
+  replayTabHosts();
   const sortedTabs = getReplayTabVisualOrder();
   // What the CLI changed on the tab in front of the person is seen.
   const shownTab = state.activeTool === "replay"
@@ -25651,12 +28545,9 @@ function renderReplayTabs(options = {}) {
     const pinHiddenAttrs = pinBtnState === "idle" ? 'tabindex="-1"' : "";
     const pinLabel = tab.pinned ? "Unpin tab" : "Pin tab";
     const pinBtn = `<button class="replay-tab-pin-btn ${pinBtnState}" type="button" aria-label="${pinLabel}" title="${pinLabel}" aria-pressed="${tab.pinned ? "true" : "false"}" ${pinHiddenAttrs}></button>`;
-    const autoLabel = replayTabAutoLabel(tab);
-    const label = replayTabLabel(tab);
-    const title = replayTabTooltipLabel(tab, label, autoLabel);
     const labelControl = state.replayRenamingTabId === tab.id
-      ? `<input class="replay-tab-name-input" type="text" value="${escapeHtml(tab.customLabel || "")}" placeholder="${escapeHtml(autoLabel)}" maxlength="80" aria-label="Replay tab name">`
-      : `<button class="replay-tab-button" type="button" title="${escapeHtml(title)}"${actor}>${escapeHtml(label)}</button>`;
+      ? `<input class="replay-tab-name-input" type="text" value="${escapeHtml(tab.customLabel || "")}" placeholder="${escapeHtml(replayTabAutoLabel(tab))}" maxlength="80" aria-label="Replay tab name">`
+      : `<button class="replay-tab-button" type="button" title="${escapeHtml(replayTabTooltipLabel(tab))}"${actor}>${escapeHtml(replayTabStripLabel(tab))}</button>`;
     // Not draggable while the name is being edited: a draggable ancestor stops
     // the browser letting you select text inside the input.
     const dragAttr = state.replayRenamingTabId === tab.id ? "" : ' draggable="true"';
@@ -25877,17 +28768,14 @@ function refreshReplayTabLabel(id) {
     .find((element) => element.dataset.replayTabId === id);
   if (!tabElement) return;
 
-  const autoLabel = replayTabAutoLabel(tab);
-  const label = replayTabLabel(tab);
-  const title = replayTabTooltipLabel(tab, label, autoLabel);
   const button = tabElement.querySelector(".replay-tab-button");
   if (button) {
-    button.textContent = label;
-    button.title = title;
+    button.textContent = replayTabStripLabel(tab);
+    button.title = replayTabTooltipLabel(tab);
   }
   const input = tabElement.querySelector(".replay-tab-name-input");
   if (input) {
-    input.placeholder = autoLabel;
+    input.placeholder = replayTabAutoLabel(tab);
   }
 }
 
@@ -26052,7 +28940,7 @@ function preserveActiveHttpReplayDraftBeforeNavigation(tab, action) {
     ? els.replayRequestHighlight?.querySelector?.(".hex-byte-input") : null;
 
   if (targetChanged && !validateManualRepeaterTargetInput(host, port).valid) {
-    showToast(`Finish or correct the target fields before ${action}; your draft is still here.`, "error", 6000);
+    showToast(`Fix the Replay target before ${action}.`, "error", 6000);
     return false;
   }
   if (hexInput) {
@@ -26063,12 +28951,12 @@ function preserveActiveHttpReplayDraftBeforeNavigation(tab, action) {
       || parseInt(value, 16) !== tab.requestBytes[index]) {
       // Its delayed blur commit belongs to the current DOM. Navigating first would
       // destroy that input before the byte reaches the retained tab object.
-      showToast(`Finish the byte edit before ${action}; your draft is still here.`, "error", 6000);
+      showToast(`Finish the byte edit in Replay before ${action}.`, "error", 6000);
       return false;
     }
   }
   if (versionChanged && (tab.requestBytes || version !== normalizeReplayHttpVersionMode(version))) {
-    showToast(`Apply the HTTP version change before ${action}; your draft is still here.`, "error", 6000);
+    showToast(`Apply the HTTP version in Replay before ${action}.`, "error", 6000);
     return false;
   }
 
@@ -26120,7 +29008,42 @@ function preserveActiveHttpReplayDraftBeforeNavigation(tab, action) {
   return true;
 }
 
-async function closeRepeaterTab(id, pendingRename = null) {
+// A closed tab is kept as it is saved, and comes back as one read from the disk
+// does: a WebSocket tab is disconnected then.
+function keepClosedReplayTab(tab, index, close) {
+  if (!closedReplayTabs.includes(close)) {
+    close.sessionId = currentSessionId();
+    closedReplayTabs.push(close);
+    if (closedReplayTabs.length > CLOSED_REPLAY_TABS_KEPT) closedReplayTabs.shift();
+  }
+  const saved = tab.type === "websocket" ? snapshotWorkspaceState().replay.tabs[index] : snapshotHttpReplayTab(tab);
+  close.tabs.push({ saved, index });
+}
+
+function lastClosedReplayTabs() {
+  return closedReplayTabs.filter((close) => close.sessionId === currentSessionId()).at(-1);
+}
+
+function reopenClosedReplayTabs() {
+  const close = workspaceLoaded && lastClosedReplayTabs();
+  if (!close) return;
+  if (state.replayTabs.length + close.tabs.length > MAX_REPLAY_TABS) {
+    showToast("Close a Replay tab before reopening another.", "error");
+    return;
+  }
+  if (!preserveActiveHttpReplayDraftBeforeNavigation(getActiveReplayTab(), "reopening a tab")) return;
+  closedReplayTabs.splice(closedReplayTabs.indexOf(close), 1);
+  // The last closed first, so that each finds its place as it left it.
+  const tabs = close.tabs.reverse().map(({ saved, index }) => {
+    // The close of the old id may still be on its way to the server.
+    const tab = hydrateReplayTab({ ...saved, id: generateUuid() });
+    state.replayTabs.splice(index, 0, tab);
+    return tab;
+  });
+  openReplayTab(tabs[0].id);
+}
+
+async function closeRepeaterTab(id, pendingRename = null, close = { tabs: [] }) {
   const index = state.replayTabs.findIndex((tab) => tab.id === id);
   if (index === -1) {
     return;
@@ -26155,6 +29078,7 @@ async function closeRepeaterTab(id, pendingRename = null) {
 
   state.replayTabSequence = Math.max(state.replayTabSequence || 0,
     ...state.replayTabs.map((tab) => tab.sequence || 0));
+  keepClosedReplayTab(closingTab, currentIndex, close);
   state.replayTabs.splice(currentIndex, 1);
   if (!state.replayTabs.length) {
     state.activeReplayTabId = null;
@@ -26183,7 +29107,7 @@ async function closeRepeaterTab(id, pendingRename = null) {
       // A local/server validation rejection is known not to have committed.
       // Keep this requested close so multiple oversized tabs can be removed,
       // without an incorrect uncertain-commit barrier preventing recovery.
-      showToast("Tab closed locally, but the workspace is still unsaved. Close more unneeded tabs or correct oversized drafts before closing the app.", "error", 10000);
+      showToast("Tab closed, but not saved yet. Close other large tabs before you quit.", "error", 10000);
       return;
     }
     // A failed POST may already have reached disk. Preserve newer local/remote
@@ -26207,6 +29131,8 @@ async function closeRepeaterTab(id, pendingRename = null) {
       const insertion = before ? state.replayTabs.findIndex((tab) => tab.id === before) + 1
         : after ? state.replayTabs.findIndex((tab) => tab.id === after) : state.replayTabs.length;
       state.replayTabs.splice(insertion, 0, closingTab);
+      close.tabs = close.tabs.filter(({ saved }) => saved.id !== id);
+      if (!close.tabs.length && closedReplayTabs.includes(close)) closedReplayTabs.splice(closedReplayTabs.indexOf(close), 1);
     }
     if (!state.replayTabs.some((tab) => tab.id === state.activeReplayTabId)) {
       state.activeReplayTabId = id;
@@ -26218,7 +29144,7 @@ async function closeRepeaterTab(id, pendingRename = null) {
       showWorkspaceConflictError(error, "closing the tab was not saved and the tab is back");
     } else {
       showToast(
-        "Replay tab close could not be confirmed. The tab is restored locally; changes are unsaved. Copy local edits before reloading the workspace to reconcile.",
+        "Could not close the tab for sure, so it is back. Copy your edits, then restart Sniper.",
         "error", 7000,
       );
     }
@@ -26249,21 +29175,42 @@ function replayTabLabel(tab) {
   return replayTabAutoLabel(tab);
 }
 
-function replayTabTooltipLabel(tab, label = replayTabLabel(tab), autoLabel = replayTabAutoLabel(tab)) {
-  const name = tab.customLabel ? label : autoLabel;
-  // The agent's row may show who opened a tab as a glyph alone.
-  return tab.openedBy && !tab.pinned ? `${name}\nOpened by ${tab.openedBy}` : name;
+// The button cuts a name at its end, and the end of a path is what tells two
+// tabs apart: a long one is cut in the middle instead.
+function replayTabStripLabel(tab) {
+  const label = replayTabLabel(tab);
+  return tab.customLabel || label.length <= 28 ? label : `${label.slice(0, 14)}…${label.slice(-13)}`;
 }
 
-function replayTabAutoLabel(tab) {
+function replayTabTooltipLabel(tab) {
+  const { method, scheme, host, path } = replayTabAddress(tab);
+  // The agent's row may show who opened a tab as a glyph alone.
+  return [tab.customLabel, `${tab.sequence}. ${method} ${host ? `${scheme}://${host}${path}` : "draft"}`,
+    tab.openedBy && !tab.pinned && `Opened by ${tab.openedBy}`].filter(Boolean).join("\n");
+}
+
+function replayTabAddress(tab) {
   if (tab.type === "websocket") {
-    const host = tab.wsHost || "draft";
-    return `${tab.sequence}. WS ${host}`;
+    const scheme = tab.wsScheme || "wss";
+    return { method: "WS", scheme, host: displayHost(joinAuthority(tab.wsHost, tab.wsPort), scheme), path: tab.wsPath || "/" };
   }
   const request = deriveRepeaterRequest(tab);
-  const target = getRepeaterTargetConfig(tab, request);
-  const authority = joinAuthority(target.host, target.port) || "draft";
-  return `${tab.sequence}. ${request.method} ${authority}`;
+  const { scheme, host, port } = getRepeaterTargetConfig(tab, request);
+  return { method: request.method, scheme, host: displayHost(joinAuthority(host, port), scheme), path: request.path || "/" };
+}
+
+// Tabs of one host are named by their paths alone. Asked when the strip is
+// drawn, not for each name, as it reads the request of every tab.
+function replayTabHosts() {
+  const hosts = new Set(state.replayTabs.map((tab) => replayTabAddress(tab).host).filter(Boolean));
+  state.replayTabHostsDiffer = hosts.size > 1;
+}
+
+// sniper-cli gives a tab the same name: keep `replay_tab_label` in step.
+function replayTabAutoLabel(tab) {
+  const { method, host, path } = replayTabAddress(tab);
+  const place = host ? `${state.replayTabHostsDiffer ? host : ""}${path.split(/[?#]/)[0]}` : "draft";
+  return `${tab.sequence}. ${method} ${place}`;
 }
 
 function deriveRepeaterRequest(tab) {
@@ -26461,10 +29408,8 @@ function isDefaultPortForScheme(scheme, port) {
 
 function buildUrlFromTarget(scheme, host, port, path = "/") {
   const normalizedScheme = scheme || "https";
-  const rawPath = String(path || "/");
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath)) {
-    return rawPath;
-  }
+  // A target that is a whole URL can name another server than the one that is asked.
+  const rawPath = String(path || "/").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
   const target = normalizeRepeaterTargetInput(host, port, normalizedScheme);
   const normalizedPort = isDefaultPortForScheme(normalizedScheme, target.port) ? "" : target.port;
   const authority = joinAuthority(target.host, normalizedPort);
@@ -26806,33 +29751,6 @@ function restoreReplayTabState(tab, snapshot) {
   if (tab.type === "websocket") {
     rebuildWsReplayFrameTracking(tab);
   }
-}
-
-function snapshotReplayTabsState() {
-  return {
-    tabs: state.replayTabs.map(cloneReplayTabState).filter(Boolean),
-    activeReplayTabId: state.activeReplayTabId,
-    replayTabSequence: state.replayTabSequence,
-    replayRenamingTabId: state.replayRenamingTabId,
-    replayFoldedGroups: state.replayFoldedGroups,
-  };
-}
-
-function restoreReplayTabsState(snapshot) {
-  if (!snapshot || !Array.isArray(snapshot.tabs)) {
-    return;
-  }
-  state.replayTabs = snapshot.tabs.map(cloneReplayTabState).filter(Boolean);
-  state.replayFoldedGroups = snapshot.replayFoldedGroups || [];
-  state.activeReplayTabId = state.replayTabs.some((tab) => tab.id === snapshot.activeReplayTabId)
-    ? snapshot.activeReplayTabId
-    : state.replayTabs[0]?.id ?? null;
-  state.replayTabSequence = Number.isFinite(snapshot.replayTabSequence)
-    ? snapshot.replayTabSequence
-    : Math.max(...state.replayTabs.map((tab) => Number(tab.sequence) || 0), 0);
-  state.replayRenamingTabId = state.replayTabs.some((tab) => tab.id === snapshot.replayRenamingTabId)
-    ? snapshot.replayRenamingTabId
-    : null;
 }
 
 function restoreReplayTabConflictState(tab, snapshot) {
@@ -27296,8 +30214,11 @@ function wireTabIndicator(strip) {
   indicator.setAttribute("aria-hidden", "true");
   strip.appendChild(indicator);
 
+  // The edge fades while more tabs lie past it: these strips show no scroll bar.
+  const fade = () => strip.classList.toggle("has-more", strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 1);
   let placed = false, shown = null;
   const place = () => {
+    fade();
     // A strip may name its own active class; Tools' decoder library uses "on".
     const active = strip.querySelector(strip.dataset.tabActive || ".active");
     if (!active || !strip.offsetWidth) {
@@ -27342,6 +30263,7 @@ function wireTabIndicator(strip) {
     place();
   });
   for (const element of [strip, ...strip.children]) if (element !== indicator) resizes.observe(element);
+  strip.addEventListener("scroll", fade, { passive: true });
   place();
 }
 
@@ -27349,7 +30271,7 @@ function wireTabIndicator(strip) {
 // wide enough for them and the utilities beside them. Each step gives up what is
 // needed least, and the strip takes as few as the tabs need. Measured, since the
 // text size, the sidebar and an update button all change what fits.
-const TOP_STRIP_STEPS = 5;
+const TOP_STRIP_STEPS = 4;
 function fitTopStrip(strip) {
   const tabs = strip.querySelector(".main-tabs");
   for (let step = 0; step <= TOP_STRIP_STEPS; step += 1) {
@@ -27367,6 +30289,14 @@ function wireTopStripFit(strip) {
   for (const element of strip.querySelectorAll(".main-tab, .top-utilities > *")) resizes.observe(element);
 }
 
+// The window, the two side panels and a tab that is opened change the width;
+// the text size changes the height of the header row.
+function wireHistoryColumnFit() {
+  const resizes = new ResizeObserver(() => applyHistoryColumnWidths());
+  resizes.observe(els.historyTable.parentElement);
+  resizes.observe(els.historyTable.tHead);
+}
+
 function selectSettingsTab(name) {
   const modal = els.displaySettingsModal;
   modal.querySelectorAll("[data-settings-tab]").forEach((tab) => {
@@ -27375,42 +30305,62 @@ function selectSettingsTab(name) {
     tab.classList.toggle("active", on);
     tab.setAttribute("aria-selected", on ? "true" : "false");
   });
-  // Keep the hidden panels and action row in the layout so the dialog stays the same size.
+  // Keep the hidden panels in the layout so the dialog stays the same size.
   modal.querySelectorAll("[data-settings-panel]").forEach((panel) => {
     panel.classList.toggle("settings-panel-off", panel.dataset.settingsPanel !== name);
   });
-  modal.querySelector(".modal-actions")?.classList.toggle("settings-actions-off", name !== "display");
 }
 
 function openDisplaySettingsModal() {
   if (isModalVisible(els.displaySettingsModal)) return;
   compareLoadGeneration += 1;
   displaySettingsReturnFocus = document.activeElement;
+  displaySizeTyped = false;
   hydrateDisplaySettingsForm();
-  applyDisplaySettingsState();
   renderShortcutReference();
-  displaySettingsPreviewActive = false;
   els.displaySettingsModal.classList.remove("hidden");
   // After the modal is shown: the tabs have no offsetWidth to measure while it
   // is still display:none.
   selectSettingsTab("runtime");
   els.closeDisplaySettingsButton.focus();
   loadVulndataStatus();
+  loadCliPathStatus();
 }
 
 // Settings ▸ Runtime ▸ Vulnerability data: the three files known-vulnerability
 // findings are matched against, their daily update, Update now and Import.
 let vulndataStatus = null;
 let vulndataPoll = 0;
+// Traffic from before this has not been held against data that came after it.
+let vulndataScannedAt = Date.now();
 
 function bindVulndataControls() {
   document.getElementById("vulndataAutoUpdate")?.addEventListener("click", toggleVulndataAutoUpdate);
   document.getElementById("vulndataUpdateNow")?.addEventListener("click", updateVulndataNow);
   document.getElementById("vulndataImportMenu")?.addEventListener("click", () => {
-    document.getElementById("vulndataMore").open = false;
     document.getElementById("vulndataImportFile")?.click();
   });
   document.getElementById("vulndataImportFile")?.addEventListener("change", (event) => importVulndataFiles(event.target));
+  document.getElementById("vulndataLicenses")?.addEventListener("click", showVulndataLicenses);
+  onClickWithProgress(document.getElementById("vulndataRescan"), async () => {
+    const at = Date.now();
+    if (!await rescanFindings()) return;
+    vulndataScannedAt = at;
+    renderVulndataStatus(vulndataStatus);
+  });
+}
+
+function showVulndataLicenses() {
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <div class="modal-card vulndata-licenses" role="dialog" aria-modal="true" aria-label="Licenses">
+      <header class="modal-header"><h2>Licenses</h2><button class="modal-close" type="button" aria-label="Close">&times;</button></header>
+      <dl class="modal-list modal-body">${(vulndataStatus?.sources || []).map((source) => `<dt>${escapeHtml(source.name)}</dt><dd>${escapeHtml(source.license)}</dd>`).join("")}</dl>
+    </div>`;
+  const close = openOneUseDialog(backdrop);
+  backdrop.querySelector(".modal-close").addEventListener("click", close);
+  backdrop.querySelector(".modal-close").focus();
 }
 
 function loadVulndataStatus() {
@@ -27425,7 +30375,6 @@ function toggleVulndataAutoUpdate() {
 }
 
 function updateVulndataNow() {
-  document.getElementById("vulndataMore").open = false;
   return vulndataRequest("/api/vulndata/update", { method: "POST" });
 }
 
@@ -27464,18 +30413,16 @@ function renderVulndataStatus(status) {
   if (list) {
     // A failure says why where it is read: the desktop app shows no title tooltip.
     list.innerHTML = status.sources.map((source) => {
-      const imported = source.origin === "import";
-      // TLS carried only what Sniper downloaded; an imported file came by hand.
-      const facts = [
-        source.fetched_at ? `${imported ? "Imported" : "Fetched"} ${formatTimestamp(source.fetched_at)}` : "Not fetched yet",
-        source.license,
-        imported ? "not verified" : "not verified (TLS only)",
-      ].filter(Boolean).join(" · ");
+      // Where an imported file came from, Sniper cannot know.
+      const facts = !source.fetched_at ? "Not fetched yet"
+        : source.origin === "import" ? `Imported ${certificateDay(source.fetched_at)} · not verified`
+          : formatTimestamp(source.fetched_at).replace(/:\d\d$/, "");
       const failed = source.error ? `<span class="vulndata-error">Last update failed: ${escapeHtml(source.error)}</span>` : "";
       return `<li><strong>${escapeHtml(source.name)}</strong><span class="vulndata-facts">${escapeHtml(facts)}</span>${failed}</li>`;
     }).join("");
   }
-  document.getElementById("vulndataRescanNote")?.classList.toggle("hidden", !status.revision);
+  document.getElementById("vulndataRescan")?.classList.toggle("hidden",
+    !status.revision || !status.sources.some((source) => Date.parse(source.fetched_at) > vulndataScannedAt));
   setVulndataMessage(status.updating ? "Updating…" : "", false);
   clearTimeout(vulndataPoll);
   if (status.updating) vulndataPoll = setTimeout(loadVulndataStatus, 2000);
@@ -27512,7 +30459,6 @@ function bindCliPathControls() {
   if (cliPathState.wired) return;
   cliPathState.wired = true;
   document.getElementById("installCliPathButton")?.addEventListener("click", installCliPath);
-  document.getElementById("refreshCliPathButton")?.addEventListener("click", () => loadCliPathStatus());
   document.getElementById("cliPathAddButton")?.addEventListener("click", installCliPath);
   document.getElementById("cliPathLaterButton")?.addEventListener("click", deferCliPath);
   document.getElementById("cliPathDismissButton")?.addEventListener("click", hideCliPathBanner);
@@ -27548,9 +30494,6 @@ function cliPathDescription() {
   if (cliPathState.status?.platform === "windows") {
     return "Adds this app's sniper-cli to your user PATH. A terminal app that is open may need a restart.";
   }
-  if (cliPathState.status?.platform === "linux") {
-    return "Checked against the running app's PATH, which may differ from your terminal's. The Debian package adds sniper-cli; the portable archive has it in bin.";
-  }
   return "Makes this app's sniper-cli available in a terminal.";
 }
 
@@ -27561,11 +30504,8 @@ function renderCliPathUi() {
   const hadBannerFocus = banner?.contains(document.activeElement);
   const showPrompt = cliPathState.banner === "prompt" || cliPathState.banner === "working";
   const showResult = cliPathState.banner === "result";
-  const description = cliPathDescription();
-  for (const id of ["cliPathDescription", "cliPathBannerDescription"]) {
-    const element = document.getElementById(id);
-    if (element) element.textContent = description;
-  }
+  const description = document.getElementById("cliPathBannerDescription");
+  if (description) description.textContent = cliPathDescription();
   const directory = document.getElementById("cliPathDirectory");
   if (directory) {
     directory.textContent = cliPathState.status?.directory ? cliPathState.status.directory : "";
@@ -27574,10 +30514,8 @@ function renderCliPathUi() {
   const button = document.getElementById("installCliPathButton");
   if (button) {
     button.disabled = busy || !cliPathCanInstall();
-    button.textContent = cliPathState.action === "install" ? "Adding to PATH…" : "Add sniper-cli to PATH";
+    button.textContent = cliPathState.action === "install" ? "Adding…" : "Add to PATH";
   }
-  const refresh = document.getElementById("refreshCliPathButton");
-  if (refresh) refresh.disabled = busy;
   const message = cliPathState.message || cliPathState.status?.message || "Checking command-line availability…";
   for (const id of ["installCliPathStatus", "cliPathBannerStatus"]) {
     const element = document.getElementById(id);
@@ -27640,7 +30578,7 @@ function loadCliPathStatus({ allowPrompt = false } = {}) {
       if (!current()) return;
       cliPathState.status = null;
       cliPathState.error = true;
-      cliPathState.message = `${error?.message || "Could not check command-line availability."} Use Refresh status in Settings → Runtime to try again.`;
+      cliPathState.message = `${error?.message || "Could not check command-line availability."} Open Settings → Runtime to try again.`;
       if (cliPathState.banner === "prompt") cliPathState.banner = "hidden";
     } finally {
       if (current()) {
@@ -27757,18 +30695,12 @@ function disposeCliPathUi() {
 }
 
 function closeDisplaySettingsModal() {
-  const wasVisible = isModalVisible(els.displaySettingsModal);
-  if (displaySettingsPreviewActive) {
-    hydrateDisplaySettingsForm();
-    applyDisplaySettingsState();
-    displaySettingsPreviewActive = false;
-  }
+  if (!isModalVisible(els.displaySettingsModal)) return;
+  // A size typed and not left yet counts, as it would on a click elsewhere.
+  if (displaySizeTyped) saveDisplaySettingsFromForm();
   els.displaySettingsModal.classList.add("hidden");
-  if (wasVisible) {
-    displaySettingsEditedControls.clear();
-    restoreModalFocus(displaySettingsReturnFocus, els.openDisplaySettingsButton);
-    displaySettingsReturnFocus = null;
-  }
+  restoreModalFocus(displaySettingsReturnFocus, els.openDisplaySettingsButton);
+  displaySettingsReturnFocus = null;
 }
 
 // One dialog edits either HTTP history's filter or the Service Map's own one;
@@ -27779,9 +30711,12 @@ function openFilterModal(target) {
   state.filterModalTarget = target === "serviceMap" ? "serviceMap" : "history";
   const forMap = state.filterModalTarget === "serviceMap";
   const title = document.getElementById?.("filterModalTitle");
-  if (title) title.textContent = forMap ? "Service Map filter" : "Filter settings";
+  if (title) title.textContent = forMap ? "Service map filter" : "Filter";
   // The map keeps scope on its own In scope only toggle.
   els.filterInScopeOnly?.closest?.("label")?.classList.toggle("hidden", forMap);
+  els.filterOnlyNew?.closest?.("label")?.classList.toggle("hidden", forMap);
+  // The map never has them.
+  els.filterHideBrowserRequests?.closest?.("label")?.classList.toggle("hidden", forMap);
   filterSettingsReturnFocus = document.activeElement;
   filterSettingsEditedControls.clear();
   hydrateFilterForm();
@@ -27874,6 +30809,8 @@ function getActiveModalAction() {
       apply: null,
     };
   }
+
+  if (isModalVisible(els.accessModal)) return { modal: els.accessModal, close: () => accessController?.close(), apply: null };
 
   // Scanner lives inside Capture; its own class cannot reveal a hidden parent.
   if (isModalVisible(els.scannerSettingsBackdrop) && els.scannerSettingsBackdrop.getClientRects().length) {
@@ -28000,6 +30937,7 @@ function sanitizeHttpFilterSettings(candidate) {
     mime: sanitizeHttpBooleanMap(filters.mime, defaults.mime),
     status: sanitizeHttpBooleanMap(filters.status, defaults.status),
     hiddenExtensions: truncateUiSettingsText(String(filters.hidden_extensions ?? filters.hiddenExtensions ?? defaults.hiddenExtensions).trim()),
+    hideBrowserRequests: Boolean(filters.hide_browser_requests ?? filters.hideBrowserRequests ?? defaults.hideBrowserRequests),
     port: truncateUiSettingsText(String(filters.port ?? defaults.port).trim()),
     colorTags: sanitizeHttpColorTags(filters.color_tags ?? filters.colorTags),
   };
@@ -28025,6 +30963,7 @@ function serializeHttpFilterSettings(source = state.filterSettings) {
       other: filters.status.other,
     },
     hidden_extensions: filters.hiddenExtensions,
+    hide_browser_requests: filters.hideBrowserRequests,
     port: filters.port,
     color_tags: [...filters.colorTags],
   };
@@ -28063,19 +31002,52 @@ function saveHistoryColumnWidths() {
   scheduleUiSettingsSave();
 }
 
-function applyHistoryColumnWidths() {
+// The defaults together are wider than most windows, and the last columns were
+// out of sight. A column at its default, which nobody has set, gives way until
+// the table fits: the short ones first, then Host and URL. What is over goes to
+// the URL.
+function fittedHistoryColumnWidths() {
+  const shown = Object.fromEntries(Object.entries(state.historyColumnWidths).filter(([key]) => !state.historyHiddenColumns.includes(key)));
+  const room = els.historyTable.parentElement?.clientWidth;
+  if (!room) return shown;
+  const { sizePx } = state.displaySettings;
+  const total = () => Object.values(shown).reduce((sum, width) => sum + width, 0);
+  const isSet = (key) => state.historyColumnWidths[key] !== HISTORY_COLUMN_RULES[key].default;
+  // As the style sheet has it: five digits and the padding.
+  if (shown.index) shown.index = Math.max(shown.index, Math.ceil(5 * 0.6 * sizePx + 20));
+  // What these two are left with, which is more than a person may set them to:
+  // enough of a note to read, and the day before the time where a row has one.
+  const least = { notes: 138, ...(state._historyOlderDay ? { started_at: 132 } : {}) };
+  const give = (key) => {
+    const { default: width, min } = HISTORY_COLUMN_RULES[key];
+    return key === "index" || isSet(key) ? 0 : Math.max(0, width - Math.round((least[key] || min) * Math.max(1, sizePx / 15)));
+  };
+  const wide = ["host", "path"];
+  for (const keys of [Object.keys(shown).filter((key) => !wide.includes(key)), wide]) {
+    const over = total() - room;
+    const most = keys.reduce((sum, key) => sum + give(key), 0);
+    if (over <= 0 || !most) continue;
+    keys.forEach((key) => { shown[key] -= Math.ceil(give(key) * Math.min(1, over / most)); });
+  }
+  const last = isSet("path") || !shown.path ? shownHistoryColumns().at(-1) : "path";
+  shown[last] += Math.max(0, room - total());
+  return shown;
+}
+
+function applyHistoryColumnWidths(held = null) {
   if (!els.historyTable) {
     return;
   }
 
+  const widths = held || fittedHistoryColumnWidths();
   let totalWidth = 0;
-  Object.entries(state.historyColumnWidths).forEach(([key, width]) => {
+  Object.entries(widths).forEach(([key, width]) => {
     els.historyTable.style.setProperty(`--history-col-${key}`, `${width}px`);
     totalWidth += width;
   });
-  els.historyTable.style.setProperty("--history-table-width", `${Math.max(totalWidth, 1160)}px`);
+  els.historyTable.style.setProperty("--history-table-width", `${totalWidth}px`);
   els.historyTable.querySelectorAll(".column-resize-handle").forEach((handle) => {
-    const width = state.historyColumnWidths[handle.dataset.columnKey];
+    const width = widths[handle.dataset.columnKey];
     handle.setAttribute("aria-valuenow", String(width));
     handle.setAttribute("aria-valuetext", `${width} pixels`);
   });
@@ -28114,6 +31086,48 @@ function sanitizeHistoryColumnOrder(candidate) {
   return order;
 }
 
+function shownHistoryColumns() {
+  return state.historyColumnOrder.filter((key) => !state.historyHiddenColumns.includes(key));
+}
+
+// A table with no column at all would have no header to bring one back from.
+function sanitizeHistoryHiddenColumns(candidate) {
+  const hidden = DEFAULT_HISTORY_COLUMN_ORDER.filter((key) => Array.isArray(candidate) && candidate.includes(key));
+  return hidden.length < DEFAULT_HISTORY_COLUMN_ORDER.length ? hidden : [];
+}
+
+function redrawHistoryColumns() {
+  renderHistoryHeader();
+  applyHistoryColumnWidths();
+  renderHistory();
+  scheduleUiSettingsSave();
+}
+
+function toggleHistoryColumn(key) {
+  const hidden = state.historyHiddenColumns.includes(key)
+    ? state.historyHiddenColumns.filter((other) => other !== key)
+    : [...state.historyHiddenColumns, key];
+  if (hidden.length === state.historyColumnOrder.length) return;
+  state.historyHiddenColumns = hidden;
+  redrawHistoryColumns();
+}
+
+function resetHistoryColumns() {
+  state.historyHiddenColumns = [];
+  state.historyColumnOrder = [...DEFAULT_HISTORY_COLUMN_ORDER];
+  state.historyColumnWidths = createDefaultHistoryColumnWidths();
+  redrawHistoryColumns();
+}
+
+function showHistoryColumnMenu(anchor) {
+  showChoiceMenu(anchor, () => [
+    { rows: state.historyColumnOrder.map((key) => ({
+      label: HISTORY_COLUMN_DEFS[key].label, on: !state.historyHiddenColumns.includes(key), keep: true, pick: () => toggleHistoryColumn(key),
+    })) },
+    { rows: [{ label: "Reset columns", pick: resetHistoryColumns }] },
+  ]);
+}
+
 function renderHistoryHeader() {
   const thead = els.historyTable?.querySelector("thead tr");
   if (!thead) return;
@@ -28121,7 +31135,7 @@ function renderHistoryHeader() {
   const previousFocus = document.activeElement;
   const restoreColumn = previousFocus?.classList?.contains("column-resize-handle") && thead.contains(previousFocus)
     ? previousFocus.dataset.columnKey : null;
-  thead.innerHTML = state.historyColumnOrder
+  thead.innerHTML = shownHistoryColumns()
     .map((colKey) => {
       const def = HISTORY_COLUMN_DEFS[colKey];
       const limits = HISTORY_COLUMN_RULES[colKey];
@@ -28175,19 +31189,20 @@ function renderHistoryCell(colKey, item, entry) {
     case "status":
       return `<td><span class="status-pill-row ${statusTone(item.status)}">${escapeHtml(formatStatus(item.status))}</span></td>`;
     case "length":
-      return `<td class="col-center">${escapeHtml(item._sizeLabel || formatSize((item.request_bytes ?? 0) + (item.response_bytes ?? 0)))}</td>`;
+      return `<td class="col-center">${escapeHtml(item._sizeLabel || formatSize(item.response_bytes ?? 0))}</td>`;
     case "mime":
       return `<td class="col-center">${escapeHtml(item._mime || inferMimeType(item))}</td>`;
     case "notes": {
       // No colour dot here: the tag already tints the whole row.
-      const noteIndicator = item.has_user_note ? `<span class="note-icon" title="Has note">\ud83d\udcdd</span>` : "";
+      const noteIndicator = item.has_user_note ? '<span class="note-icon" role="img" aria-label="Note"></span>' : "";
       const hasNotes = !!(item.note_count || item.has_user_note);
       // Show what the note says rather than how many there are; the cell
       // ellipsises and reveals more as the column is widened.
       const preview = typeof item.note_preview === "string" ? item.note_preview : "";
       const extra = item.note_count > 1 ? `<span class="note-more">+${item.note_count - 1}</span>` : "";
+      const own = item.has_user_note ? null : HISTORY_OWN_NOTES.find(([note]) => preview.startsWith(note));
       const body = preview
-        ? `<span class="note-preview">${escapeHtml(preview)}</span>${extra}`
+        ? `<span class="note-preview${item.has_user_note ? "" : " is-own"}">${escapeHtml(own ? own[1] : preview)}</span>${extra}`
         : (item.note_count ? ` ${item.note_count}` : "");
       // Passive scan findings fill a cell the operator left empty; beside a note
       // they wrote, only the severity badge shows and the titles move to the tooltip.
@@ -28207,10 +31222,9 @@ function renderHistoryCell(colKey, item, entry) {
       const cellAttrs = ` data-col="notes"${hasNotes ? ' class="notes-cell-actionable"' : ""}${title ? ` title="${escapeHtml(title)}"` : ""}`;
       return `<td${cellAttrs}>${findingsHtml}${noteIndicator}${body}</td>`;
     }
-    case "tls": {
-      const tls = isTlsRecord(item) ? '<span class="tls-badge">TLS</span>' : '<span class="tls-badge empty">-</span>';
-      return `<td class="tls-cell">${tls}</td>`;
-    }
+    case "tls":
+      // Nearly every row has it, so the one in clear is what gets a word.
+      return isTlsRecord(item) ? '<td title="Sent over TLS"></td>' : '<td title="Sent without TLS"><span class="tls-badge">http</span></td>';
     case "edited": {
       // Only the modified rows carry a mark. A placeholder on every other row is
       // noise in a column that exists to make the few stand out.
@@ -28220,7 +31234,7 @@ function renderHistoryCell(colKey, item, entry) {
       return `<td class="edited-cell">${mark}</td>`;
     }
     case "started_at":
-      return `<td>${escapeHtml(getHistoryTimeLabel(item))}</td>`;
+      return `<td title="${escapeHtml(formatTimestamp(item.started_at))}">${escapeHtml(getHistoryTimeLabel(item))}</td>`;
     default:
       return "<td></td>";
   }
@@ -28289,10 +31303,7 @@ function bindColumnDragAndDrop() {
       order.splice(insertIdx, 0, fromKey);
 
       state.historyColumnOrder = order;
-      renderHistoryHeader();
-      applyHistoryColumnWidths();
-      renderHistory();
-      scheduleUiSettingsSave();
+      redrawHistoryColumns();
     });
   });
 }
@@ -28311,41 +31322,53 @@ function displaySettingsFormControls() {
     els.displayMonoFontSelect, els.displayRenderResourcesInput, els.displayFindingsColorSelect];
 }
 
-function hydrateDisplaySettingsForm({ preserveDraft = false } = {}) {
-  const values = [state.displaySettings.theme, String(state.displaySettings.sizePx),
-    state.displaySettings.uiFont, state.displaySettings.monoFont, state.displaySettings.renderResources,
-    state.displaySettings.findingsColor];
-  displaySettingsFormControls().forEach((control, index) => {
-    if (preserveDraft && displaySettingsEditedControls.has(control)) return;
-    if (control === els.displayRenderResourcesInput) control.checked = values[index];
-    else control.value = values[index];
-  });
+function hydrateDisplaySettingsForm() {
+  const { theme, sizePx, uiFont, monoFont, renderResources, findingsColor } = state.displaySettings;
+  els.displayThemeSelect.value = theme;
+  els.displayUiFontSelect.value = uiFont;
+  els.displayMonoFontSelect.value = monoFont;
+  els.displayRenderResourcesInput.checked = renderResources;
+  els.displayFindingsColorSelect.value = findingsColor;
+  if (displaySizeTyped) return;
+  els.displaySizeInput.value = String(sizePx);
+  markDisplaySize(true);
+}
+
+function markDisplaySize(read) {
+  els.displaySizeInput.setAttribute("aria-invalid", String(!read));
+  els.displaySizeHint.textContent = read ? "8–20" : "Not saved. Enter a whole number from 8 to 20.";
 }
 
 function updateDisplaySettingsReadiness() {
   // An earlier save may still return a conflicting snapshot after the GET.
-  // Wait for that whole loop, but keep normal repeated Apply behavior once ready.
+  // Wait for that whole loop; once ready, a save that runs holds nothing back.
   if (uiSettingsLoadState === "loaded" && !uiSettingsSavePromise && !uiSettingsInFlight) {
     displaySettingsReady = true;
   }
-  els.applyDisplaySettingsButton.disabled = !displaySettingsReady;
+  // What is chosen before the saved values are here would be saved over them.
+  [...displaySettingsFormControls(), els.resetDisplaySettingsButton].forEach((control) => {
+    control.disabled = !displaySettingsReady;
+  });
   const message = displaySettingsReady ? "" : uiSettingsLoadState === "failed"
-    ? "Could not load settings. Retry before applying."
+    ? "Could not load settings."
     : uiSettingsLoadState === "waiting" ? "Saving settings…"
       : "Loading settings…";
   if (els.displaySettingsLoadStatus.textContent !== message) {
     els.displaySettingsLoadStatus.textContent = message;
   }
-  if (uiSettingsLoadState === "loading" && document.activeElement === els.retryDisplaySettingsButton) {
-    els.displayThemeSelect.focus();
-  }
-  els.retryDisplaySettingsButton.disabled = uiSettingsLoadState !== "failed";
-  els.retryDisplaySettingsButton.classList.toggle("hidden", uiSettingsLoadState === "loaded");
+  const retry = els.retryDisplaySettingsButton, done = uiSettingsLoadState === "loaded";
+  if (done && document.activeElement === retry) els.displayThemeSelect.focus();
+  retry.classList.toggle("hidden", done);
 }
 
-function collectDisplaySettingsFormValues() {
-  return sanitizeDisplaySettings({
-    sizePx: els.displaySizeInput.value,
+// A control saves when it changes. A size that cannot be read stays in its
+// field, which says so, and holds back nothing else.
+function saveDisplaySettingsFromForm() {
+  if (!displaySettingsReady) return;
+  displaySizeTyped = !els.displaySizeInput.checkValidity();
+  markDisplaySize(!displaySizeTyped);
+  saveDisplaySettings({
+    sizePx: displaySizeTyped ? state.displaySettings.sizePx : els.displaySizeInput.value,
     theme: els.displayThemeSelect.value,
     uiFont: els.displayUiFontSelect.value,
     monoFont: els.displayMonoFontSelect.value,
@@ -28354,42 +31377,20 @@ function collectDisplaySettingsFormValues() {
   });
 }
 
-// Theme and fonts preview as they are picked, because every value they can hold
-// is a finished one. The text size does not: typing 14 over 13 passes through
-// "1", and applying that resizes the whole workbench for a keystroke. It lands
-// on Apply instead.
-function previewDisplaySettingsFromForm() {
-  applyDisplaySettingsState({
-    ...collectDisplaySettingsFormValues(),
-    sizePx: state.displaySettings.sizePx,
-  });
-  displaySettingsPreviewActive = true;
-}
-
-function saveDisplaySettingsFromForm() {
-  if (!displaySettingsReady || !els.displaySizeInput.reportValidity()) return;
-  const next = collectDisplaySettingsFormValues();
-  // A failed save leaves the draft applied locally. Apply must still retry it.
-  if (!uiSettingsDirty && Object.entries(next).every(([key, value]) => state.displaySettings[key] === value)) {
-    closeDisplaySettingsModal();
-    return;
-  }
-  const { renderResources: renderResourcesBefore, findingsColor: findingsColorBefore } = state.displaySettings;
+function saveDisplaySettings(settings) {
+  const before = state.displaySettings, next = sanitizeDisplaySettings(settings);
+  // What a failed save left unsaved is tried again even where nothing changed.
+  if (!uiSettingsDirty && Object.entries(next).every(([key, value]) => before[key] === value)) return;
   state.displaySettings = next;
-  pendingDisplaySettingsApply = { ...state.displaySettings };
+  pendingDisplaySettingsApply = { ...next };
+  hydrateDisplaySettingsForm();
   applyDisplaySettingsState();
-  if (state.displaySettings.renderResources !== renderResourcesBefore) {
-    redrawResponsePreviews();
-  }
-  if (state.displaySettings.findingsColor !== findingsColorBefore) {
-    refreshHistoryFindings();
-  }
-  displaySettingsPreviewActive = false;
+  if (next.renderResources !== before.renderResources) redrawResponsePreviews();
+  if (next.findingsColor !== before.findingsColor) refreshHistoryFindings();
   window.clearTimeout(uiSettingsSaveTimer);
   uiSettingsSaveTimer = null;
   uiSettingsDirty = true;
   persistUiSettings().catch((error) => console.error(error));
-  closeDisplaySettingsModal();
 }
 
 function textSizeStep(event) {
@@ -28403,7 +31404,8 @@ function changeTextSize(step) {
   if (!displaySettingsReady || sizePx === state.displaySettings.sizePx) return;
   state.displaySettings = { ...state.displaySettings, sizePx };
   applyDisplaySettingsState();
-  hydrateDisplaySettingsForm({ preserveDraft: true });
+  displaySizeTyped = false;
+  hydrateDisplaySettingsForm();
   scheduleUiSettingsSave();
 }
 
@@ -28420,6 +31422,19 @@ function applyDisplaySettingsState(settings = state.displaySettings) {
   document.body.dataset.uiFont = settings.uiFont;
   document.body.dataset.monoFont = settings.monoFont;
   if (typeof targetServiceMapController !== "undefined") targetServiceMapController?.displayChanged?.();
+  remeasureEditors();
+}
+
+// CodeMirror measures its lines again when an editor changes its size, which one
+// that is taller than its text does not do when the text changes: the numbers
+// stayed where the old lines were.
+function remeasureEditors() {
+  document.querySelectorAll(".cm-editor").forEach((editor) => {
+    const view = CM.EditorView.findFromDOM(editor);
+    if (!view) return;
+    view.viewState.mustMeasureContent = "refresh";
+    view.requestMeasure();
+  });
 }
 
 function isUiSettingsLoadSnapshot(snapshot) {
@@ -28537,6 +31552,7 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   }
   state.historyColumnWidths = sanitizeHistoryColumnWidths(snapshot?.history_column_widths);
   state.historyColumnOrder = sanitizeHistoryColumnOrder(snapshot?.history_column_order);
+  state.historyHiddenColumns = sanitizeHistoryHiddenColumns(snapshot?.history_hidden_columns);
   state.query = sanitizeHttpQuery(snapshot?.http_query);
   state.method = sanitizeHttpMethod(snapshot?.http_method);
   state.sortKey = sanitizeHttpSortKey(snapshot?.http_sort_key);
@@ -28572,6 +31588,9 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   state.websocketInScopeOnly = Boolean(snapshot?.websocket_in_scope_only);
   state.websocketLiveOnly = Boolean(snapshot?.websocket_live_only);
   state.replayTabsWrap = snapshot?.replay_tabs_wrap === true;
+  state.replayStacked = snapshot?.replay_stacked === true;
+  state.replayRequestPercent = sanitizeReplayRequestPercent(snapshot?.replay_request_percent);
+  applyReplayArrangement();
   state.sessionSidebarHidden = snapshot?.session_sidebar_hidden === true;
   state.sessionSidebarWidth = sanitizeSessionSidebarWidth(snapshot?.session_sidebar_width);
   applySessionSidebarWidth();
@@ -28613,13 +31632,8 @@ function applyUiSettingsSnapshot(snapshot, { mergeFilterDraft = false, restoreVi
   refreshHistoryFindings();
   document.getElementById("wsInScopeOnly")?.classList.toggle("active", state.websocketInScopeOnly);
   document.getElementById("wsHideClosed")?.classList.toggle("active", state.websocketLiveOnly);
-  const displayOpen = isModalVisible(els.displaySettingsModal);
-  hydrateDisplaySettingsForm({ preserveDraft: displayOpen });
-  if (displayOpen && displaySettingsPreviewActive) {
-    previewDisplaySettingsFromForm();
-  } else {
-    applyDisplaySettingsState();
-  }
+  hydrateDisplaySettingsForm();
+  applyDisplaySettingsState();
   renderHistoryHeader();
   applyHistoryColumnWidths();
   applyWsColumnWidths();
@@ -28653,6 +31667,7 @@ function snapshotUiSettings() {
     active_proxy_tab: sanitizeActiveProxyTab(state.startupProxyTab ?? state.activeProxyTab),
     history_column_widths: { ...state.historyColumnWidths },
     history_column_order: [...state.historyColumnOrder],
+    history_hidden_columns: [...state.historyHiddenColumns],
     ws_column_widths: { ...state.wsColumnWidths },
     http_query: sanitizeHttpQuery(state.query),
     http_method: sanitizeHttpMethod(state.method),
@@ -28675,6 +31690,8 @@ function snapshotUiSettings() {
     websocket_in_scope_only: Boolean(state.websocketInScopeOnly),
     websocket_live_only: Boolean(state.websocketLiveOnly),
     replay_tabs_wrap: state.replayTabsWrap === true,
+    replay_stacked: state.replayStacked === true,
+    replay_request_percent: state.replayRequestPercent,
     auto_content_length: state.autoContentLength !== false,
     session_sidebar_hidden: state.sessionSidebarHidden === true,
     session_sidebar_width: state.sessionSidebarWidth > 0 ? state.sessionSidebarWidth : null,
@@ -28994,7 +32011,9 @@ function startDragResize(handle, { axisClass = null, cursor = null, onMove, onFi
   return stop;
 }
 
-function bindHorizontalWidthResizer(handle, { getWidth, setWidth, reset, sign = 1, canStart, persist } = {}) {
+// `closes` is for a panel with a button of its own: its narrowest width, and
+// what shows or hides it.
+function bindHorizontalWidthResizer(handle, { getWidth, setWidth, reset, sign = 1, canStart, persist, closes } = {}) {
   if (!handle) return;
   handle.addEventListener("dblclick", () => {
     reset();
@@ -29010,9 +32029,18 @@ function bindHorizontalWidthResizer(handle, { getWidth, setWidth, reset, sign = 
     if (canStart && !canStart()) return;
     event.preventDefault();
     const startX = event.clientX, startWidth = getWidth();
+    let closed = false;
     startDragResize(handle, {
       axisClass: "pane-resizing-x",
-      onMove: (moveEvent) => setWidth(startWidth + (moveEvent.clientX - startX) * sign),
+      onMove: (moveEvent) => {
+        const width = startWidth + (moveEvent.clientX - startX) * sign;
+        if (closes && width < closes.under / 2 !== closed) {
+          closed = !closed;
+          closes.toggle();
+        }
+        // It opens again as wide as it was.
+        setWidth(closed ? startWidth : width);
+      },
       onFinish: () => { if (persist) scheduleUiSettingsSave(); },
     });
   });
@@ -29058,6 +32086,21 @@ function bindListDetailResizer(handle) {
   });
 }
 
+// The divider under a list: drag it; a double-click puts it back.
+function bindStackListResizer(handle) {
+  const stack = handle?.parentElement, list = handle?.previousElementSibling;
+  if (!list) return;
+  handle.addEventListener("dblclick", () => stack.style.removeProperty("--stack-list-height"));
+  handle.addEventListener("mousedown", (event) => {
+    event.preventDefault();
+    const start = list.getBoundingClientRect().height, room = stack.getBoundingClientRect().height - 120;
+    startDragResize(handle, {
+      axisClass: "pane-resizing-y",
+      onMove: (move) => stack.style.setProperty("--stack-list-height", `${clamp(Math.round(start + move.clientY - event.clientY), 120, Math.max(120, room))}px`),
+    });
+  });
+}
+
 function bindServiceMapResizer(handle) {
   if (!handle) return;
   const content = document.getElementById("serviceMapContent");
@@ -29065,7 +32108,7 @@ function bindServiceMapResizer(handle) {
   bindHorizontalWidthResizer(handle, {
     sign: -1,
     persist: true,
-    canStart: () => Boolean(detail && !window.matchMedia("(max-width: 720px)").matches),
+    canStart: () => Boolean(detail && !centreWithin(620)),
     getWidth: () => detail?.getBoundingClientRect().width || SERVICE_MAP_DETAIL_MIN_WIDTH,
     setWidth: (width) => {
       const room = (content?.getBoundingClientRect().width || 0) - SERVICE_MAP_GRAPH_MIN_WIDTH;
@@ -29104,6 +32147,7 @@ function bindSessionSidebarResizer(handle) {
     getWidth: () => els.sessionSidebar.getBoundingClientRect().width,
     setWidth: (width) => { state.sessionSidebarWidth = sanitizeSessionSidebarWidth(width); applySessionSidebarWidth(); },
     reset: () => { state.sessionSidebarWidth = null; applySessionSidebarWidth(); },
+    closes: { under: SESSION_SIDEBAR_MIN_WIDTH, toggle: toggleSessionSidebar },
   });
 }
 
@@ -29129,6 +32173,8 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   // Only explicit Capture success or an ownership-accepted runtime GET clears
   // this local warning. Other settings/workspace refreshes are conservative.
   if (confirmed) state.httpCaptureUnconfirmedSessions?.delete(currentSessionId());
+  // An empty history names the feed and the pause, and offers what changes it.
+  if (Array.isArray(state._historyEntries) && !state._historyEntries.length) renderHistory();
   const pill = document.getElementById("httpCaptureToggle");
   if (!pill) return;
   const unconfirmed = state.httpCaptureUnconfirmedSessions?.has(currentSessionId()) || false;
@@ -29139,7 +32185,7 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   pill.classList.toggle("paused", !capturing && !unconfirmed);
   pill.textContent = unconfirmed ? "Capture unconfirmed" : idle ? "Not receiving" : capturing ? "Capturing" : "Paused";
   if (unconfirmed) {
-    pill.title = `Capture state is unconfirmed. Last confirmed: ${capturing ? "Capturing" : "Paused"}. Click to request capture ${capturing ? "off" : "on"}. Traffic still passes through.`;
+    pill.title = `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`;
     return;
   }
   pill.title = idle
@@ -29163,6 +32209,9 @@ function hydrateFilterForm({ preserveDraft = false } = {}) {
   update(els.filterHideWithoutResponses, filters.hideWithoutResponses);
   update(els.filterOnlyParameterized, filters.onlyParameterized);
   update(els.filterOnlyNotes, filters.onlyNotes);
+  const since = historySince();
+  update(els.filterOnlyNew, Boolean(since));
+  els.filterOnlyNewLabel.textContent = since ? `New since ${historySinceTime(since)}` : "New from now";
   update(els.filterSearchTerm, filters.searchTerm);
   update(els.filterRegex, filters.regex);
   update(els.filterCaseSensitive, filters.caseSensitive);
@@ -29180,6 +32229,7 @@ function hydrateFilterForm({ preserveDraft = false } = {}) {
   update(els.filterStatus5xx, filters.status.serverError);
   update(els.filterStatusOther, filters.status.other);
   update(els.filterHiddenExtensions, filters.hiddenExtensions);
+  update(els.filterHideBrowserRequests, filters.hideBrowserRequests);
   update(els.filterPort, filters.port);
   syncColorTagFilterUI();
 }
@@ -29232,6 +32282,7 @@ function applyFilterSettings() {
     mime: nextMime,
     status: nextStatus,
     hiddenExtensions: els.filterHiddenExtensions.value.trim(),
+    hideBrowserRequests: els.filterHideBrowserRequests.checked,
     port: els.filterPort.value.trim(),
   };
   if (state.filterModalTarget === "serviceMap") {
@@ -29242,6 +32293,9 @@ function applyFilterSettings() {
     return;
   }
   state.filterSettings = { ...next, colorTags: state.filterSettings.colorTags };
+  if (els.filterOnlyNew.checked !== Boolean(historySince())) {
+    setHistorySince(els.filterOnlyNew.checked ? new Date().toISOString() : "");
+  }
   closeFilterModal();
   syncHttpInScopePill();
   syncHttpCapturePill();
@@ -29284,8 +32338,9 @@ function serviceMapFilterQuery(filters = sanitizeHttpFilterSettings(state.servic
 // words for both.
 function describeHttpFilters(filters) {
   const parts = [];
-  const extensions = String(filters.hiddenExtensions || "").split(",").map((value) => value.trim()).filter(Boolean);
-  if (extensions.length) parts.push(`hiding ${extensions.slice(0, 3).join(", ")}${extensions.length > 3 ? ` +${extensions.length - 3}` : ""}`);
+  const hidden = String(filters.hiddenExtensions || "").split(",").map((value) => value.trim()).filter(Boolean);
+  if (filters.hideBrowserRequests) hidden.unshift("browser requests");
+  if (hidden.length) parts.push(`hiding ${hidden.slice(0, 3).join(", ")}${hidden.length > 3 ? ` +${hidden.length - 3}` : ""}`);
   const mimeOff = Object.entries(SERVICE_MAP_FILTER_MIME_LABELS).filter(([key]) => filters.mime?.[key] === false).map(([, label]) => label);
   if (mimeOff.length) parts.push(`no ${mimeOff.join(", ")}`);
   const statusOff = Object.entries(SERVICE_MAP_FILTER_STATUS_LABELS).filter(([key]) => filters.status?.[key] === false).map(([, label]) => label);
@@ -29301,19 +32356,20 @@ function describeHttpFilters(filters) {
 // What the Service Map filter hides, for the map toolbar.
 function serviceMapFilterSummary() {
   const filters = sanitizeHttpFilterSettings(state.serviceMapFilterSettings);
-  const parts = describeHttpFilters(filters);
+  const parts = describeHttpFilters({ ...filters, hideBrowserRequests: false });
   const extensions = filters.hiddenExtensions.split(",").map((value) => value.trim()).filter(Boolean);
-  const text = parts.length ? parts.join(" · ") : "showing every row";
-  return { text, detail: `Service Map filter: ${text}${extensions.length > 3 ? ` (extensions ${extensions.join(", ")})` : ""}` };
+  // The browser's own requests are never in the map.
+  const text = parts.length ? parts.join(" · ") : "hiding browser requests";
+  return { text, detail: `Service map filter: ${text}${extensions.length > 3 ? ` (extensions ${extensions.join(", ")})` : ""}` };
 }
 
 async function openCertificateFolder() {
   try {
     const response = await fetch("/api/certificates/reveal", { method: "POST" });
-    await requireOkResponse(response, "Failed to open certificate folder.");
+    await requireOkResponse(response, "Could not open the certificate folder.");
   } catch (error) {
     console.error("Failed to open certificate folder:", error);
-    showToast(error?.message || "Failed to open certificate folder.", "error");
+    showToast(error?.message || "Could not open the certificate folder.", "error");
   }
 }
 
@@ -29327,7 +32383,7 @@ function buildMessagePresentation(target, record) {
   }
 
   if (mode === "pretty") {
-    return prettyFormat(text, target === "request" ? record.request : record.response);
+    return target === "request" ? prettyFormat(text, record.request) : buildRawResponse(record, { pretty: true });
   }
 
   return text;
@@ -29440,9 +32496,8 @@ function buildRawRequestHead(record) {
     : `${record.method} ${record.path || "/"} ${httpVer}`;
   const request = record.request || {};
   const merged = mergeHeaders(request.headers, httpVer);
-  // Ensure a host header is present — the proxy stores the host separately
-  // and some tunnelled HTTPS requests omit Host from the captured headers.
-  if (record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
+  // HTTP/2 has it in :authority. An HTTP/1.x request without one went out so.
+  if (/^HTTP\/2/i.test(httpVer) && record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
     merged.unshift({ name: "host", value: record.host });
   }
   const headers = merged
@@ -29494,14 +32549,18 @@ function headerValueContainsToken(value, token) {
     .includes(expected);
 }
 
-function buildRawResponse(record) {
+function buildRawResponse(record, { pretty = false } = {}) {
   if (!record.response) {
     return "No response was captured for this exchange.";
   }
 
-  const head = buildRawResponseHead(record);
-  const body = renderBody(record.response || {});
-  return body.length > 0 ? `${head}\n\n${body}` : head;
+  // A gRPC call says how it went in the headers that come after the body.
+  const trailers = normalizedHeaders(record.response_trailers)
+    .map((header) => `${header.name}: ${header.value}`)
+    .join("\n");
+  const parts = (...all) => all.filter((part) => part.length > 0).join("\n\n");
+  const message = parts(buildRawResponseHead(record), renderBody(record.response));
+  return parts(pretty ? prettyFormat(message, record.response) : message, trailers);
 }
 
 function buildRawResponseHead(record) {
@@ -29539,7 +32598,7 @@ function buildPacketMessagePresentation(message, side) {
   if (!body.available) notice = [notice, "Body unavailable"].filter(Boolean).join(" · ");
   else if (body.body_encoding === "base64") notice = [notice, "Binary preview"].filter(Boolean).join(" · ");
   else if (body.body_preview.length) text += `\n\n${packetDisplayText(body.body_preview)}`;
-  if (body.preview_truncated) notice = [notice, "Captured preview is truncated"].filter(Boolean).join(" · ");
+  if (body.preview_truncated) notice = [notice, "Captured body is incomplete"].filter(Boolean).join(" · ");
   return { text, head, notice, headerValues };
 }
 
@@ -29620,16 +32679,17 @@ function packetRequestText(request) {
 }
 
 function packetActionReason(target, action) {
-  if (!["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fetch", "copy-as-powershell", "send-to-replay", "send-to-fuzzer", "copy-response-headers", "copy-response-body", "copy-response-raw"].includes(action)) return "Unsupported packet action";
+  if (!["copy-url", "copy-as-curl", "copy-as-python", "copy-as-fetch", "copy-as-powershell", "send-to-replay", "send-to-fuzzer", "copy-request-headers", "copy-request-body", "copy-request-raw", "copy-response-headers", "copy-response-body", "copy-response-raw"].includes(action)) return "Unsupported packet action";
   const packet = target.packet;
   if (!target.isCurrent()) return "The selected source changed";
   if (action === "copy-url") return packetRequestTarget(packet.request?.message) ? "" : "Retained request target is unavailable";
-  if (action.startsWith("copy-response-")) {
-    const message = packet.response?.message;
-    if (!message) return "Response not retained";
-    if (action !== "copy-response-body" && (!message.http_version || !Number.isInteger(message.status_code))) return "Response start line not retained";
-    if (action !== "copy-response-headers" && !message.body.available) return "Response body unavailable";
-    if (action !== "copy-response-headers" && readableMessage(message.body).body_encoding !== "utf8") return "Binary preview cannot be copied as text";
+  const [, side, part] = /^copy-(request|response)-(\w+)$/.exec(action) || [];
+  if (side) {
+    const message = packet[side]?.message, name = side === "request" ? "Request" : "Response";
+    if (!message) return `${name} not retained`;
+    if (part !== "body" && (!message.http_version || !(side === "request" ? message.method && message.path : Number.isInteger(message.status_code)))) return `${name} start line not retained`;
+    if (part !== "headers" && !message.body.available) return `${name} body unavailable`;
+    if (part !== "headers" && readableMessage(message.body).body_encoding !== "utf8") return "Binary preview cannot be copied as text";
     return "";
   }
   return packetRequestForAction(packet.request?.message).reason;
@@ -29652,12 +32712,13 @@ async function runPacketMenuAction(target, action) {
     const blocked = requestFormatExportBlockedReason(parsed, format);
     if (blocked) { showToast(blocked, "error"); return Promise.resolve(false); }
     text = ({ curl: requestToCurl, python: requestToPython, fetch: requestToFetch, powershell: requestToPowerShell })[format]?.(parsed);
-  } else if (action.startsWith("copy-response-")) {
-    const message = target.packet.response.message, body = readableMessage(message.body);
-    if (action === "copy-response-body") { text = body.body_preview; label = body.preview_truncated ? "Copied response preview" : "Copied body"; }
+  } else {
+    const [, side, part] = action.split("-"), message = target.packet[side].message, body = readableMessage(message.body);
+    if (part === "body") { text = body.body_preview; label = body.preview_truncated ? `Copied ${side} preview` : "Copied body"; }
     else {
-      text = `${message.http_version} ${message.status_code}\r\n${message.headers.map(header => `${header.name}: ${header.value}`).join("\r\n")}\r\n`;
-      if (action === "copy-response-raw") { text += `\r\n${body.body_preview}`; if (body.preview_truncated) label = "Copied response preview"; }
+      const startLine = side === "request" ? `${message.method} ${message.path} ${message.http_version}` : `${message.http_version} ${message.status_code}`;
+      text = `${startLine}\r\n${message.headers.map(header => `${header.name}: ${header.value}`).join("\r\n")}\r\n`;
+      if (part === "raw") { text += `\r\n${body.body_preview}`; if (body.preview_truncated) label = `Copied ${side} preview`; }
     }
   }
   if (typeof text !== "string") return Promise.resolve(false);
@@ -29671,8 +32732,8 @@ function openFuzzerFromPacket(source, captured) {
   invalidateFuzzerRun();
   state.fuzzerBaseRequest = request;
   state.fuzzerSourceTransactionId = null;
-  state.fuzzerTarget = target;
-  state.fuzzerTargetRequestText = target && fuzzerTargetAuthorityFromEditableRequest(request);
+  state.fuzzerTarget = target || normalizeFuzzerTargetOverride(authorityToTargetState(request.host, request.scheme));
+  state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromEditableRequest(request);
   state.fuzzerNotice = "";
   state.fuzzerRequestText = packetRequestText(request);
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
@@ -29696,7 +32757,7 @@ function buildFindingsRawMessage(record, side) {
       : `${record.method} ${record.path || "/"} ${httpVer}`;
     const request = record.request || {};
     const merged = mergeHeaders(request.headers, httpVer);
-    if (record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
+    if (/^HTTP\/2/i.test(httpVer) && record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
       merged.unshift({ name: "host", value: record.host });
     }
     const headers = merged.map((h) => `${h.name}: ${h.value}`).join("\n");
@@ -29742,23 +32803,29 @@ function buildRawWebsocketResponse(session) {
   return headers ? `${statusLine}\n${headers}` : statusLine;
 }
 
+function isTextType(type) {
+  return /^\s*(?:text\/|application\/(?!grpc)(?:[\w.-]+\+)?(?:json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded)\b)/i.test(type || "");
+}
+
+/** The charset that the type of a text names, or an HTML or XML text itself. */
+function declaredCharset(type, bytes) {
+  let head = "";
+  if (/html|xml/i.test(type)) for (const byte of bytes.subarray(0, 1024)) head += String.fromCharCode(byte);
+  const named = /charset\s*=\s*["']?([\w.:-]+)/i;
+  return (named.exec(type) || named.exec(head) || /^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)/i.exec(head))?.[1];
+}
+
 // A text that is not clean UTF-8 is kept as bytes. It is read here in the
 // charset that its type names, or its own <meta>, or else as UTF-8 with the
 // bad bytes marked. What is no text comes back as it was.
 function readableMessage(message) {
   const type = String(message?.content_type || "");
-  if (!message?.body_preview || message.body_encoding !== "base64"
-    || !/^\s*(?:text\/|application\/(?!grpc)(?:[\w.-]+\+)?(?:json|xml|(?:x-|ecma)?(?:java)?script|x-www-form-urlencoded)\b)/i.test(type)) {
-    return message;
-  }
+  if (!message?.body_preview || message.body_encoding !== "base64" || !isTextType(type)) return message;
   const bytes = base64ToBytes(message.body_preview);
   if (!bytes) return message;
-  let head = "";
-  if (/html|xml/i.test(type)) for (const byte of bytes.subarray(0, 1024)) head += String.fromCharCode(byte);
-  const named = /charset\s*=\s*["']?([\w.:-]+)/i;
   let decoder;
   try {
-    decoder = new TextDecoder((named.exec(type) || named.exec(head) || /^<\?xml[^>]*\sencoding\s*=\s*["']([\w.:-]+)/i.exec(head))?.[1]);
+    decoder = new TextDecoder(declaredCharset(type, bytes));
   } catch (_error) {
     decoder = new TextDecoder();
   }
@@ -29789,7 +32856,7 @@ function renderBody(message) {
   }
 
   return message.preview_truncated
-    ? `${body}${body ? "\n\n" : ""}[preview truncated]`
+    ? `${body}${body ? "\n\n" : ""}[body incomplete]`
     : body;
 }
 
@@ -29804,7 +32871,7 @@ function buildMessageHexPresentation(target, record, fallbackText) {
     text = toHexDump(fallbackText);
   }
   // The notice describes the capture; it must never become apparent body bytes.
-  return message?.preview_truncated ? `${text}\n\n[preview truncated]` : text;
+  return message?.preview_truncated ? `${text}\n\n[body incomplete]` : text;
 }
 
 function toHexDumpFromHttpParts(head, message) {
@@ -29852,7 +32919,11 @@ function prettyJsonText(text) {
   // Validate only. Re-serializing the parsed value rounds large numbers and
   // discards duplicate keys, so formatting must retain the original tokens.
   JSON.parse(text);
-  const tokens = text.match(/"(?:\\.|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:]+/g) || [];
+  // A group repeated once for each character is where WebKit gives up on a long
+  // string: it matches nothing from there on, without an error. What still does
+  // not give back all of the text is shown as it is.
+  const tokens = text.match(/"[^"\\]*(?:\\.[^"\\]*)*"|[{}\[\],:]|[^\s{}\[\],:"]+/g) || [];
+  if (tokens.join("").replace(/\s+/g, "") !== text.replace(/\s+/g, "")) return text;
   const parts = [];
   let depth = 0;
   for (let index = 0; index < tokens.length; index += 1) {
@@ -30015,7 +33086,7 @@ function prettyFormat(text, message, { jsonLines = true } = {}) {
   // as captured.
   const markup = contentType.includes("html") ? "html" : contentType.includes("xml") ? "xml" : "";
   if (markup) {
-    const notice = "\n\n[preview truncated]";
+    const notice = "\n\n[body incomplete]";
     const cut = body.endsWith(notice);
     const source = cut ? body.slice(0, -notice.length) : body;
     return `${head}${divider}${prettyMarkup(source, { xml: markup === "xml" })}${cut ? notice : ""}`;
@@ -30081,15 +33152,17 @@ function editableRequestFromRecord(record) {
   };
 }
 
-// `bytes` shows a Base64 body one character per byte, as Burp's Raw view does;
-// parse with the same option to turn the shown bytes back into Base64.
-function buildEditableRawRequest(request, binarySafe = false, { bytes = false } = {}) {
+// `bytes` shows a Base64 body in its charset, or one character per byte as Burp's
+// Raw view does; parse with the same option to turn it back into Base64. The
+// body is read as that of `opened`.
+function buildEditableRawRequest(request, binarySafe = false, { bytes = false, opened = request } = {}) {
   const source = request || {};
   const headers = normalizedHeaders(source.headers);
-  if (!headers.some((header) => headerNameEquals(header, "host")) && source.host) {
+  const httpVer = source.http_version || "HTTP/1.1";
+  // As `buildRawRequestHead`: what went out without a Host is sent again so.
+  if (/^HTTP\/2/i.test(httpVer) && source.host && !headers.some((header) => headerNameEquals(header, "host"))) {
     headers.unshift({ name: "host", value: source.host });
   }
-  const httpVer = source.http_version || "HTTP/1.1";
   const head = `${source.method || "GET"} ${source.path || "/"} ${httpVer}`;
   // Preserve header order, casing, and duplicate headers (including repeated
   // Cookie headers) verbatim in editable drafts instead of collapsing them.
@@ -30103,7 +33176,7 @@ function buildEditableRawRequest(request, binarySafe = false, { bytes = false } 
     body = btoa(binary);
     base64 = true;
   }
-  if (bytes && base64) body = binaryBodyText(body) ?? body;
+  if (bytes && base64) body = binaryBodyText(body, bodyCharset(opened)) ?? body;
   const rawHead = headerBlock ? `${head}\n${headerBlock}` : head;
   return body.length > 0 ? `${rawHead}\n\n${body}` : rawHead;
 }
@@ -30117,69 +33190,45 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     : "/";
   const requestLineWasSynthesized = lines.length === 0;
   const [startLine = `${fallback?.method || "GET"} ${fallbackPath}`, ...headerLines] = lines;
-  const match = startLine.match(/^([A-Za-z0-9!#$%&'*+.^_`|~-]+)\s+(\S+)(?:\s+(HTTP\/[0-9.]+))?$/);
+  // Replay sends the line as it is written: what stands between the method and
+  // the version is the target, with its spaces. Words that no version ends are
+  // no request.
+  const match = startLine.match(/^([A-Za-z0-9!#$%&'*+.^_`|~-]+) (?:(.*) (HTTP\/[0-9.]+)|(\S+))$/);
+  const method = match?.[1], target = match?.[2] || match?.[4], httpVersionToken = match?.[3];
 
-  if (!match) {
+  if (!target) {
     throw new Error("Invalid request line in editor");
   }
 
-  let [, method, target, httpVersionToken] = match;
   const httpVersion = requestLineWasSynthesized ? undefined : parseReplayHttpVersionToken(httpVersionToken);
   let scheme = fallback?.scheme || "https";
   let host = fallback?.host || "";
-  let path = target;
-  let absoluteAuthority = "";
-  const headers = headerLines
-    .map((line) => {
-      const index = line.indexOf(":");
-      if (index === -1) {
-        throw new Error(`Invalid header line: ${line}`);
-      }
-      return {
-        name: line.slice(0, index).trim(),
-        value: line.slice(index + 1).trim(),
-      };
-    })
-    .filter(Boolean);
+  // Written back as `name: value`: the one space after the colon is not the value's.
+  const headers = headerLines.map((line) => {
+    const index = line.indexOf(":");
+    if (index < 1) {
+      throw new Error(`Invalid header line: ${line}`);
+    }
+    return { name: line.slice(0, index), value: line.slice(index + 1).replace(/^ /, "") };
+  });
 
+  // A whole URL in the request line goes out in it. It says where to connect
+  // unless Host names another server.
+  let absolute = null;
   if (/^https?:\/\//i.test(target)) {
-    const absolute = new URL(target);
-    if (absolute.username || absolute.password || /^https?:\/\/[^/?#]*@/i.test(target)) {
-      throw new Error("Absolute request target must not include credentials");
-    }
-    if (target.includes("#")) {
-      throw new Error("Absolute request target must not include a fragment");
-    }
-    // URL validates the authority, but its path serialization removes dot
-    // segments and an empty query delimiter. Replay must retain the raw target.
-    const rawTarget = target.match(/^https?:\/\/[^/?#\\]+([/?][^#]*)?$/i);
-    if (!rawTarget || /[\u0000-\u0020\u007f]/.test(target)) {
-      throw new Error("Invalid absolute request target");
-    }
-    scheme = absolute.protocol.replace(":", "");
-    host = absolute.host;
-    absoluteAuthority = absolute.host;
-    path = rawTarget[1] || "/";
-    if (path.startsWith("?")) path = `/${path}`;
+    try { absolute = new URL(target); } catch (_error) { /* Sent all the same, to the Host. */ }
   }
-
-  const hostHeader = headerValue(headers, "host");
-  if (hostHeader) {
-    if (absoluteAuthority) {
-      if (!httpRequestAuthoritiesEquivalent(absoluteAuthority, hostHeader, scheme)) {
-        throw new Error("Absolute-form request target does not match Host header");
-      }
-    } else {
-      host = hostHeader;
-    }
+  const hostHeader = String(headerValue(headers, "host") || "").trim();
+  const absoluteScheme = absolute?.protocol.replace(":", "");
+  if (absolute && (!hostHeader || httpRequestAuthoritiesEquivalent(absolute.host, hostHeader, absoluteScheme))) {
+    scheme = absoluteScheme;
+    host = absolute.host;
+  } else if (hostHeader && (!host || namesARequestHost(hostHeader))) {
+    host = hostHeader;
   }
 
   if (method.toUpperCase() === "CONNECT") {
     throw new Error("CONNECT authority-form requests are not supported by Replay");
-  }
-
-  if (path !== "*" && !path.startsWith("/")) {
-    path = `/${path}`;
   }
 
   if (!host) {
@@ -30189,9 +33238,14 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
   const legacyBinary = binarySafe && normalizedHeaders(fallback?.headers).some(h =>
     headerNameEquals(h, "content-type") && /^application\/(?:(?:x-)?(?:protobuf|msgpack)|cbor|octet-stream|grpc(?:\+proto|\+json|-web(?:\+proto|\+json)?)?)(?:\s*;|\s*$)/i.test(String(h.value || "").trim()));
   const bodyEncoding = fallback?.body_encoding === "base64" || legacyBinary ? "base64" : "utf8";
-  if (bytes && bodyEncoding === "base64") body = binaryBodyBase64(body);
+  if (bytes && bodyEncoding === "base64") body = binaryBodyBase64(body, bodyCharset(fallback));
+  // Chunks end in CRLF, and Enter in the editor makes a bare LF. A text that
+  // came in with a CR keeps each of its breaks.
+  if (bodyEncoding === "utf8" && !String(text).includes("\r") && beginsWithAChunk(body)
+    && headers.some((header) => header.name.trim().toLowerCase() === "transfer-encoding")) {
+    body = body.replace(/\n/g, "\r\n");
+  }
   const bodyLength = editableRequestBodyLength(body, bodyEncoding);
-  const acceptedBodyLengths = [bodyLength];
   let contentLengthChanged = false;
 
   // Auto-update Content-Length if enabled
@@ -30209,7 +33263,6 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
       }
     }
   }
-  validateRawHttpBodyFraming(headers, bodyLength, acceptedBodyLengths);
 
   let fallbackBody = String(fallback?.body ?? fallback?.body_preview ?? "");
   if (legacyBinary && fallback?.body_encoding !== "base64") {
@@ -30226,7 +33279,7 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     scheme,
     host,
     method,
-    path,
+    path: target,
     http_version: httpVersion,
     headers,
     body,
@@ -30242,6 +33295,22 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
   return request;
 }
 
+// Whether a request can go to what its Host says. One that names no server is a
+// test of the Host, and goes where the request went before. The Fuzzer and
+// Sequence fill in a mark first.
+function namesARequestHost(host) {
+  if (/§|\$payload\$|\{\{/.test(host)) return true;
+  if (/[\s@/?#\\]/.test(host)) return false;
+  try { return Boolean(new URL(`http://${host}`).host); } catch (_error) { return false; }
+}
+
+// Whether a body is chunks as they are on the wire: a size line comes first. A
+// position of the Fuzzer or a variable of Sequence in it stands for a digit.
+function beginsWithAChunk(body) {
+  const size = (/^[^\n]*\n/.exec(body)?.[0] || "").replace(/§[^§\n]*§|\$payload\$|\{\{[^}\n]*\}\}/g, "0");
+  return /^[0-9a-f§]+[ \t]*(?:;[^\n]*)?\r?\n$/i.test(size);
+}
+
 // Update only Content-Length value(s) in the raw head slice so duplicate
 // headers, header casing/order, CRLF endings, blank separators, and
 // absolute-form targets stay verbatim.
@@ -30251,7 +33320,7 @@ function rawRequestWithContentLength(text, bodyLength) {
   const rawHeadSlice = sepMatch ? rawText.slice(0, sepMatch.index) : rawText;
   const rawRest = sepMatch ? rawText.slice(sepMatch.index) : "";
   return rawHeadSlice.replace(
-    /^([ \t]*content-length[ \t]*:[ \t]*)[^\r\n]*/gmi,
+    /^(content-length:[ \t]*)[^\r\n]*/gmi,
     `$1${bodyLength}`,
   ) + rawRest;
 }
@@ -30780,10 +33849,9 @@ function bindHistoryColumnResizers() {
       event.preventDefault();
       event.stopPropagation();
       finishResize?.();
-      const current = state.historyColumnWidths[key] ?? limits.default;
       const next = event.key === "Enter" ? limits.default
-        : clamp(Math.round(current + (event.key === "ArrowLeft" ? -8 : 8)), limits.min, limits.max);
-      if (next === current) return;
+        : clamp(Math.round(fittedHistoryColumnWidths()[key] + (event.key === "ArrowLeft" ? -8 : 8)), limits.min, limits.max);
+      if (next === state.historyColumnWidths[key]) return;
       state.historyColumnWidths[key] = next;
       applyHistoryColumnWidths();
       saveHistoryColumnWidths();
@@ -30806,16 +33874,21 @@ function bindHistoryColumnResizers() {
       event.preventDefault();
       event.stopPropagation();
       const startWidth = handle.closest("th")?.getBoundingClientRect().width ?? limits.default;
+      // The others stay as they are until the button is let go: one that gave
+      // way at once would move the edge away from the pointer.
+      const held = fittedHistoryColumnWidths();
       const cancelResize = () => stop(false);
       const stop = startDragResize(handle, {
         axisClass: "pane-resizing-x",
         onMove: (moveEvent) => {
-          state.historyColumnWidths[key] = clamp(Math.round(startWidth + moveEvent.clientX - event.clientX), limits.min, limits.max);
-          applyHistoryColumnWidths();
+          held[key] = clamp(Math.round(startWidth + moveEvent.clientX - event.clientX), limits.min, limits.max);
+          state.historyColumnWidths[key] = held[key];
+          applyHistoryColumnWidths(held);
         },
         onFinish: (save) => {
           finishResize = null;
           if (table._cancelHistoryColumnResize === cancelResize) table._cancelHistoryColumnResize = null;
+          applyHistoryColumnWidths();
           if (save) saveHistoryColumnWidths();
         },
       });
@@ -30847,12 +33920,18 @@ function bindWorkbenchStackResizer(handle) {
   });
 }
 
+// Whether the centre is this narrow. A panel open at each side takes 600px and
+// more of the window, so the window's own width says little about it.
+function centreWithin(width) {
+  return (document.querySelector(".workspace")?.clientWidth ?? 0) <= width;
+}
+
 function bindPaneResizer(handle, mode) {
   if (!handle) return;
   handle.addEventListener("dblclick", () => { resetWorkbenchPaneWidths(); scheduleUiSettingsSave(); });
   const stackBreakpoint = mode === "response-inspector" ? INSPECTOR_STACK_BREAKPOINT : WORKBENCH_STACK_BREAKPOINT;
   handle.addEventListener("mousedown", (event) => {
-    if (window.matchMedia(stackBreakpoint).matches) return;
+    if (centreWithin(stackBreakpoint)) return;
     event.preventDefault();
     const start = getWorkbenchWidths();
     if (!start) return;
@@ -30897,7 +33976,7 @@ function applySavedWorkbenchPaneWidths() {
     return;
   }
   const totalWidth = els.lowerWorkbench.getBoundingClientRect().width;
-  if (!totalWidth || window.matchMedia(INSPECTOR_STACK_BREAKPOINT).matches) {
+  if (!totalWidth || centreWithin(INSPECTOR_STACK_BREAKPOINT)) {
     return;
   }
   const currentRequestWidth = els.requestColumn?.getBoundingClientRect().width || totalWidth / 3;
@@ -30932,7 +34011,7 @@ function applyWorkbenchPaneWidths(
   // Below the stack breakpoint the panes are two equal fr tracks that ignore
   // these variables, so recording what they currently measure would quietly
   // flatten a split the operator chose on a wider window.
-  if (!window.matchMedia(WORKBENCH_STACK_BREAKPOINT).matches) {
+  if (!centreWithin(WORKBENCH_STACK_BREAKPOINT)) {
     const requestPercent = clamp((requestWidth / totalWidth) * 100, 18, 72);
     const responsePercent = clamp((responseWidth / totalWidth) * 100, 18, 72);
     // fr, not %: these two tracks have to soak up whatever the fixed tracks beside
@@ -30971,13 +34050,15 @@ function applyWorkbenchPaneWidths(
 }
 
 function normalizeWorkbenchPaneWidths(options = {}) {
-  if (!els.lowerWorkbench || window.matchMedia(WORKBENCH_STACK_BREAKPOINT).matches) {
+  if (!els.lowerWorkbench || centreWithin(WORKBENCH_STACK_BREAKPOINT)) {
     return;
   }
 
   const hasCustomWidths = els.lowerWorkbench.style.getPropertyValue("--request-pane-width")
     || els.lowerWorkbench.style.getPropertyValue("--response-pane-width");
   if (!hasCustomWidths) {
+    // Saved widths that found the centre too narrow for them.
+    if (state.workbenchPaneWidths) applySavedWorkbenchPaneWidths();
     return;
   }
 
@@ -30986,7 +34067,7 @@ function normalizeWorkbenchPaneWidths(options = {}) {
     return;
   }
 
-  const visibleHandleWidth = 10;
+  const visibleHandleWidth = 1;
   const maxRequestAndResponse = Math.max(
     WORKBENCH_MIN_WIDTHS.request + WORKBENCH_MIN_WIDTHS.response,
     bounds.total - visibleHandleWidth,
@@ -31019,7 +34100,7 @@ function bindWebsocketPaneResizer(handle) {
   if (!handle) return;
   handle.addEventListener("dblclick", () => { resetWebsocketPaneWidth(); scheduleUiSettingsSave(); });
   handle.addEventListener("mousedown", (event) => {
-    if (window.matchMedia(WEBSOCKET_WORKBENCH_BREAKPOINT).matches) return;
+    if (centreWithin(WEBSOCKET_WORKBENCH_BREAKPOINT)) return;
     event.preventDefault();
     const start = getWebsocketWorkbenchWidths();
     if (!start) return;
@@ -31075,7 +34156,7 @@ function applySavedWebsocketPaneWidth() {
     resetWebsocketPaneWidth(false);
     return;
   }
-  if (window.matchMedia(WEBSOCKET_WORKBENCH_BREAKPOINT).matches) {
+  if (centreWithin(WEBSOCKET_WORKBENCH_BREAKPOINT)) {
     return;
   }
   const bounds = getWebsocketWorkbenchWidths();
@@ -31089,7 +34170,7 @@ function normalizeWebsocketPaneWidth(options = {}) {
   if (!els.websocketWorkbench) {
     return;
   }
-  if (window.matchMedia(WEBSOCKET_WORKBENCH_BREAKPOINT).matches) {
+  if (centreWithin(WEBSOCKET_WORKBENCH_BREAKPOINT)) {
     resetWebsocketPaneWidth(false);
     return;
   }
@@ -31753,43 +34834,39 @@ function highlightBodyLine(line, mode = "plain") {
     return escapeHtml(line) || "&nbsp;";
   }
 
-  if (trimmed === "[preview truncated]" || (mode === "plain" && /^\[[a-z][a-z0-9\s.:-]*\]$/i.test(trimmed))) {
-    return `<span class="token-meta">${escapeHtml(line)}</span>`;
-  }
+  return highlightBodyPart(line, bodyLineMode(trimmed, mode));
+}
 
-  if (mode === "json") {
-    return highlightJsonLine(line);
-  }
+/** What a body line is coloured as, from all of its trimmed text. */
+function bodyLineMode(trimmed, mode) {
+  if (["[preview truncated]", "[body incomplete]"].includes(trimmed) || (mode === "plain" && /^\[[a-z][a-z0-9\s.:-]*\]$/i.test(trimmed))) return "meta";
+  if (["json", "html", "xml", "css", "javascript"].includes(mode)) return mode;
+  if (mode === "form" && looksLikeFormEncoded(trimmed)) return "form";
+  if (looksLikeJson(trimmed)) return "json";
+  if (looksLikeMarkup(trimmed)) return "html";
+  return looksLikeFormEncoded(trimmed) ? "form" : "plain";
+}
 
-  if (mode === "form" && looksLikeFormEncoded(trimmed)) {
-    return highlightQueryString(line);
-  }
+/** Colours a body line, or a part of one that starts and ends between two tokens. */
+function highlightBodyPart(text, mode) {
+  if (mode === "json") return highlightJsonLine(text);
+  if (mode === "html" || mode === "xml") return highlightMarkupLine(text);
+  if (mode === "css") return highlightCssLine(text);
+  if (mode === "javascript") return highlightJavaScriptLine(text);
+  if (mode === "form") return highlightQueryString(text);
+  return `<span class="token-${mode}">${escapeHtml(text)}</span>`;
+}
 
+/** What parts a line of this mode into tokens; null where the line is coloured as a whole. */
+function bodyTokenPattern(mode) {
+  if (mode === "json") return /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
   if (mode === "html" || mode === "xml") {
-    return highlightMarkupLine(line);
+    return /<!--.*?-->|<!DOCTYPE[^>]*>|<\?[^>]*\?>|<\/?[\w:-]+(?:\s+[\w:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
   }
-
-  if (mode === "css") {
-    return highlightCssLine(line);
-  }
-
   if (mode === "javascript") {
-    return highlightJavaScriptLine(line);
+    return /\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|return|if|else|for|while|true|false|null|undefined|class|new|await|async|import|export|switch|case|break|continue|throw|try|catch|finally)\b|-?\d+(?:\.\d+)?/gm;
   }
-
-  if (looksLikeJson(trimmed)) {
-    return highlightJsonLine(line);
-  }
-
-  if (looksLikeMarkup(trimmed)) {
-    return highlightMarkupLine(line);
-  }
-
-  if (looksLikeFormEncoded(trimmed)) {
-    return highlightQueryString(line);
-  }
-
-  return `<span class="token-plain">${escapeHtml(line)}</span>`;
+  return mode === "form" ? /[^&]+/g : null;
 }
 
 function looksLikeJson(line) {
@@ -31805,7 +34882,7 @@ function looksLikeFormEncoded(line) {
 }
 
 function highlightJsonLine(line) {
-  const regex = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
+  const regex = bodyTokenPattern("json");
   let cursor = 0;
   let html = "";
   let match;
@@ -31831,7 +34908,7 @@ function highlightJsonLine(line) {
 }
 
 function highlightMarkupLine(line) {
-  const tagPattern = /<!--.*?-->|<!DOCTYPE[^>]*>|<\?[^>]*\?>|<\/?[\w:-]+(?:\s+[\w:-]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*\s*\/?>/g;
+  const tagPattern = bodyTokenPattern("html");
   let cursor = 0;
   let html = "";
   let match;
@@ -31941,7 +35018,7 @@ function highlightCssValue(value) {
 }
 
 function highlightJavaScriptLine(line) {
-  const tokenPattern = /\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:const|let|var|function|return|if|else|for|while|true|false|null|undefined|class|new|await|async|import|export|switch|case|break|continue|throw|try|catch|finally)\b|-?\d+(?:\.\d+)?/gm;
+  const tokenPattern = bodyTokenPattern("javascript");
   let cursor = 0;
   let html = "";
   let match;
@@ -32003,10 +35080,6 @@ function updateWsHandshakeLineNumbers() {
   els.wsHandshakeLines.textContent = buildLineNumbers(lineCount);
 }
 
-function getCurrentSelectedRecord() {
-  return state.selectedRecord?.id === state.selectedId ? state.selectedRecord : null;
-}
-
 function updateWsHandshakeSearch() {
   const query = els.wsHandshakeSearchInput?.value || "";
   // CM path
@@ -32063,7 +35136,7 @@ function highlightJson(text) {
   while ((match = tokenPattern.exec(source)) !== null) {
     html += escapeHtml(source.slice(cursor, match.index));
     const [token, key, str, num, bool, nul, punct] = match;
-    if (key) html += `<span class="json-key">${escapeHtml(key)}</span>:`;
+    if (key) html += `<span class="json-key">${escapeHtml(key)}</span>${escapeHtml(token.slice(key.length))}`;
     else if (str) html += `<span class="json-string">${escapeHtml(str)}</span>`;
     else if (num) html += `<span class="json-number">${escapeHtml(num)}</span>`;
     else if (bool) html += `<span class="json-bool">${escapeHtml(bool)}</span>`;
@@ -32124,40 +35197,11 @@ function renderSummaryRows(rows) {
     .join("");
 }
 
-function inferProtocolState(record) {
-  let current;
-  switch (record.http_version) {
-    case "HTTP/1.0":
-    case "HTTP/1.1":
-      current = "HTTP/1";
-      break;
-    case "HTTP/0.9":
-    case "HTTP/2":
-    case "HTTP/3":
-      current = record.http_version;
-      break;
-    default: {
-      const headerNames = normalizedHeaders(record.request?.headers).map((header) => header.name);
-      current = headerNames.some((name) => name.startsWith(":")) ? "HTTP/2" : "HTTP/1";
-    }
-  }
-  return {
-    current,
-    supportsHttp2: current === "HTTP/2",
-  };
-}
-
-function renderProtocolStrip(protocolState) {
-  const current = protocolState?.current || "HTTP/1";
-  const supportsHttp2 = Boolean(protocolState?.supportsHttp2);
-  return `
-    <div class="protocol-strip-label">Protocol</div>
-    <div class="protocol-pill-group" aria-label="Captured protocol">
-      <span class="protocol-pill ${current === "HTTP/1" ? "active" : ""}">HTTP/1</span>
-      <span class="protocol-pill ${current === "HTTP/2" ? "active" : ""} ${supportsHttp2 ? "" : "muted"}">HTTP/2</span>
-      ${current !== "HTTP/1" && current !== "HTTP/2" ? `<span class="protocol-pill active">${escapeHtml(current)}</span>` : ""}
-    </div>
-  `;
+// The version as it was recorded. An older record has none, and its headers
+// tell only which of the two families it was.
+function recordProtocol(record) {
+  if (/^HTTP\/(0\.9|1\.[01]|2|3)$/.test(record.http_version)) return record.http_version;
+  return normalizedHeaders(record.request?.headers).some(({ name }) => name.startsWith(":")) ? "HTTP/2" : "HTTP/1";
 }
 
 function inferMimeType(item) {
@@ -32347,16 +35391,19 @@ function precomputeItemIndexes() {
 
 function prepareHistoryItem(item) {
   observeAnnotationRevision(item);
-  item._totalBytes = (item.request_bytes ?? 0) + (item.response_bytes ?? 0);
-  item._sizeLabel = formatSize(item._totalBytes);
+  // Length is the response's: with the request in it, equal answers looked different.
+  item._sizeLabel = formatSize(item.response_bytes ?? 0);
   item._mime = inferMimeType(item);
-  item._timeLabel = "";
+  item._timeDay = "";
   return item;
 }
 
+// Kept with the row for the day it was made on: tomorrow it says its day too.
 function getHistoryTimeLabel(item) {
-  if (!item._timeLabel) {
-    item._timeLabel = formatTimestamp(item.started_at);
+  const today = new Date().toDateString();
+  if (item._timeDay !== today) {
+    item._timeDay = today;
+    item._timeLabel = formatRowTime(item.started_at);
   }
   return item._timeLabel;
 }
@@ -32424,7 +35471,8 @@ function statusTone(status) {
   const code = Number(status);
   if (!Number.isFinite(code)) return "none";
   if (code >= 200 && code < 300) return "ok";
-  if (code >= 300 && code < 400) return "info";
+  // 101 is a WebSocket that opened.
+  if (code >= 100 && code < 400) return "info";
   if (code >= 400 && code < 500) return "warn";
   return "error";
 }
@@ -32446,6 +35494,13 @@ function methodTone(method) {
   }
 }
 
+// The last day of a certificate, always with its year: the root's is years ahead.
+function certificateDay(value) {
+  const date = new Date(value ?? NaN);
+  return Number.isFinite(date.getTime())
+    ? date.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "-";
+}
+
 function formatTimestamp(value) {
   if (value == null || value === "") {
     return "-";
@@ -32454,7 +35509,17 @@ function formatTimestamp(value) {
   if (!Number.isFinite(date.getTime())) {
     return "-";
   }
-  return HISTORY_TIME_FORMATTER.format(date);
+  // From its parts: between day and time the browser writes a comma or "at".
+  const { month, day, hour, minute, second } = Object.fromEntries(HISTORY_TIME_FORMATTER.formatToParts(date).map((part) => [part.type, part.value]));
+  const year = date.getFullYear();
+  return `${month} ${day}${year === new Date().getFullYear() ? "" : `, ${year}`} ${hour}:${minute}:${second}`;
+}
+
+// The time of a row in a list: what happened today says the time alone, and
+// the cell's tooltip has the day. What is copied keeps formatTimestamp.
+function formatRowTime(value) {
+  const date = new Date(value ?? NaN);
+  return date.toDateString() === new Date().toDateString() ? formatHeldTime(date) : formatTimestamp(value);
 }
 
 // When Intercept took hold of a message, as its queue says it: the time of
@@ -32932,6 +35997,7 @@ async function wsConnect() {
   els.wsPortInput.value = tab.wsPort;
 
   tab.wsStatus = "connecting";
+  tab.wsConnectedAt = Date.now();
   tab.wsError = null;
   tab.wsSetupPending = Array.isArray(tab.wsSetupQueue)
     && tab.wsSetupQueue.some((item) => item.autoSend && !item.sent);
@@ -33741,20 +36807,22 @@ function renderWsStatus() {
   if (!tab || tab.type !== "websocket") return;
 
   const status = tab.wsStatus;
+  els.wsStatusBar.hidden = status === "disconnected";
   els.wsStatusIndicator.className = `ws-status-dot ${status}`;
   let statusText = status === "connected" ? "Connected"
     : status === "connecting" ? "Connecting…"
     : status === "error" ? `Error: ${tab.wsError || "unknown"}`
-    : "Disconnected";
+    : "";
   if (status === "connected" && tab.wsFramesTruncated) {
     statusText = tab.wsError || "Connected (frames trimmed)";
   }
   els.wsStatusText.textContent = statusText;
 
-  els.wsConnectButton.disabled = status === "connected" || status === "connecting";
-  els.wsDisconnectButton.disabled = status !== "connected" && status !== "connecting";
   els.wsSendButton.disabled = status !== "connected";
   const targetLocked = status === "connected" || status === "connecting";
+  els.wsConnectButton.textContent = targetLocked ? "Disconnect" : "Connect";
+  els.wsConnectButton.classList.toggle("accent-action", !targetLocked);
+  els.wsConnectButton.classList.toggle("secondary-action", targetLocked);
   els.wsSchemeSelect.disabled = targetLocked;
   els.wsHostInput.disabled = targetLocked;
   els.wsPortInput.disabled = targetLocked;
@@ -33876,7 +36944,7 @@ function renderWsFrameList() {
 
   const frames = getWsReplayFrames(tab);
   tab.wsFrames = frames;
-  els.wsFrameCount.textContent = `${frames.length} frame${frames.length === 1 ? "" : "s"}`;
+  els.wsFrameCount.textContent = frames.length ? `${frames.length} frame${frames.length === 1 ? "" : "s"}` : "";
   const previousFrameListScrollTop = els.wsFrameList.scrollTop;
   const wasNearBottom = els.wsFrameList.scrollHeight - els.wsFrameList.scrollTop - els.wsFrameList.clientHeight < 24;
   const hasSelectedFrame = tab.wsSelectedFrameIndex != null && tab.wsSelectedFrameIndex >= 0;
@@ -33987,12 +37055,8 @@ function renderWsFrameDetail() {
 
   const frames = getWsReplayFrames(tab);
   const frame = frames.find(f => f.index === tab.wsSelectedFrameIndex);
-  if (!frame) {
-    els.wsFrameDetailPath.textContent = "DETAIL";
-    els.wsFrameDetailTitle.textContent = "Select a frame";
-    els.wsFrameDetailView.innerHTML = "";
-    return;
-  }
+  els.wsFrameDetail.hidden = els.wsReplayFrameResizer.hidden = !frame;
+  if (!frame) return;
 
   const isClient = frame.direction === "client_to_server";
   const sizeStr = formatWsFrameSize(frame.body_size);
@@ -34097,14 +37161,26 @@ function syncWsReplayPortInput(options = {}) {
   return changed;
 }
 
+function wsConnectClicked(event) {
+  const tab = getActiveReplayTab();
+  if (tab?.wsStatus !== "connected" && tab?.wsStatus !== "connecting") {
+    wsConnect().catch(handleWsReplayActionError);
+  // A double click or a held Enter must not close what it has just opened.
+  } else if (event.detail < 2 && !(Date.now() - tab.wsConnectedAt < 500)) {
+    withButtonProgress(els.wsConnectButton, () => wsDisconnect().catch(handleWsReplayActionError));
+  }
+}
+
 function bindWsReplayEvents() {
   if (!els.wsConnectButton) return;
 
-  els.wsConnectButton.addEventListener("click", () => {
-    wsConnect().catch(handleWsReplayActionError);
+  els.wsConnectButton.addEventListener("click", wsConnectClicked);
+  els.wsFrameDetailClose.addEventListener("click", () => {
+    const tab = getActiveReplayTab();
+    tab.wsSelectedFrameIndex = -1;
+    scheduleWorkspaceStateSave();
+    renderWsFrameList();
   });
-  onClickWithProgress(els.wsDisconnectButton, () =>
-    wsDisconnect().catch(handleWsReplayActionError));
   onClickWithProgress(els.wsSendButton, () =>
     wsSend().catch(handleWsReplayActionError));
 
@@ -34224,7 +37300,7 @@ function bindWsReplayEvents() {
       if (e.buttons === 0) { onUp(); return; }
       const delta = e.clientX - startX;
       const panel = els.wsReplayPanel;
-      const total = panel.getBoundingClientRect().width - 10;
+      const total = panel.getBoundingClientRect().width - 1;
       nextW = Math.max(280, Math.min(total - 280, startW + delta));
       applyWsReplayLeftWidth(nextW, { updateState: false });
     };
@@ -34407,7 +37483,7 @@ async function setCompareBase(transactionId) {
   compareBaseId = transactionId;
   compareBaseSessionId = currentSessionId();
   const btn = document.getElementById("compareWithBaseBtn");
-  if (btn) btn.disabled = false;
+  btn?.classList.remove("hidden");
   const item = getHistoryItem(transactionId);
   const sequence = item?.sequence ?? item?.index;
   if (btn) btn.textContent = sequence == null ? "Compare with base" : `Compare with #${sequence}`;
@@ -34443,8 +37519,8 @@ async function openCompareModal(targetId, ownsOrigin = () => true) {
     }
     const message = failed.status === 404
       ? missingBase ? "Comparison base is no longer available. Set a new compare base."
-        : "Selected transaction is no longer available. Select another transaction to compare."
-      : `Could not load ${missingBase ? "comparison base" : "selected transaction"}${failed.status ? ` (HTTP ${failed.status})` : ""}. Try again.`;
+        : "The selected request is no longer available. Select another request to compare."
+      : `Could not load the ${missingBase ? "comparison base" : "selected request"}${failed.status ? ` (HTTP ${failed.status})` : ""}. Try again.`;
     showToast(message, "error", 5000);
     return;
   }
@@ -34506,7 +37582,7 @@ function clearCompareState() {
   compareReturnFocus = null;
   const btn = document.getElementById("compareWithBaseBtn");
   if (btn) {
-    btn.disabled = true;
+    btn.classList.add("hidden");
     btn.textContent = "Compare with base";
   }
   document.getElementById("compareModal")?.classList.add("hidden");
@@ -34590,6 +37666,7 @@ const SHORTCUT_KEY_NAMES = {
   down: "\u2193",
   plus: "+",
   minus: "\u2212",
+  delete: IS_APPLE_PLATFORM ? "\u232B" : "Delete",
 };
 
 // The reference shown in Settings. It is written out by hand rather than derived
@@ -34597,19 +37674,18 @@ const SHORTCUT_KEY_NAMES = {
 // row is selected) that do not read back as a sentence. Add the chord here when
 // you add one there.
 const SHORTCUT_REFERENCE = [
-  ["HTTP history", [
+  ["HTTP", [
     ["mod+r", "Send to Replay"],
     ["mod+i", "Send to Fuzzer"],
     ["mod+1", "Color-tag the selected row (1-6)"],
     [IS_APPLE_PLATFORM ? "ctrl+mod+1" : "ctrl+shift+1", "Filter by color tag (1-6)"],
-    ["up", "Previous row"],
-    ["down", "Next row"],
+    ["mod+e", "New from now"],
+    ["up / down", "Previous or next request"],
     ["mod+a", "Select the whole message pane"],
   ]],
   ["WebSocket history", [
     ["mod+r", "Send the selected frame to Replay"],
-    ["up", "Previous session or frame"],
-    ["down", "Next session or frame"],
+    ["up / down", "Previous or next session or frame"],
     ["esc", "Back from frames to sessions"],
   ]],
   ["Intercept", [
@@ -34620,22 +37696,29 @@ const SHORTCUT_REFERENCE = [
   ["Replay", [
     ["mod+enter", "Send"],
     ["mod+r", "Duplicate the active tab"],
+    ["shift+mod+t", "Reopen the closed tab"],
     ["mod+i", "Send to Fuzzer"],
     ["ctrl+tab", "Next tab"],
     ["ctrl+shift+tab", "Previous tab"],
-    ["up", "Previous WebSocket frame"],
-    ["down", "Next WebSocket frame"],
+    ["up / down", "Previous or next WebSocket frame"],
   ]],
   ["Fuzzer", [
     ["mod+r", "Send the selected result to Replay"],
     ["mod+i", "Use the selected result as the request"],
+    ["up", "Previous result"],
+    ["down", "Next result"],
+    ["enter", "Open the selected result again"],
+    ["shift+f10", "Open the menu of the selected result"],
+  ]],
+  ["Findings", [
+    ["delete", "Hide the selected finding"],
   ]],
   ["Findings and Map details", [
     ["mod+r", "Send to Replay"],
     ["mod+i", "Send to Fuzzer"],
   ]],
   ["Anywhere", [
-    ["mod+k", "Find a session"],
+    ["mod+k", "Go to a screen, Replay tab or session"],
     ["shift+mod+plus", "Larger text"],
     ["shift+mod+minus", "Smaller text"],
     ["shift+mod+f", "Open the Fuzzer, with the selection if there is one"],
@@ -34647,12 +37730,16 @@ const SHORTCUT_REFERENCE = [
 function renderShortcutReference() {
   const host = document.getElementById("shortcutReference");
   if (!host || host.childElementCount) return;
+  const keys = (chord) => chord.split(" / ").map(formatShortcut);
+  // What the keys do starts at one edge in every group, past the longest keys.
+  const longest = Math.max(...SHORTCUT_REFERENCE.flatMap(([, rows]) => rows.map(([chord]) => keys(chord).join(" / ").length)));
+  host.style.setProperty("--shortcut-keys", `${longest}ch`);
   host.innerHTML = SHORTCUT_REFERENCE.map(([group, rows]) => `
       <div class="shortcut-group">
         <h4>${escapeHtml(group)}</h4>
         <dl>
           ${rows.map(([chord, description]) => `
-            <dt><kbd>${escapeHtml(formatShortcut(chord))}</kbd></dt>
+            <dt>${keys(chord).map((key) => `<kbd>${escapeHtml(key)}</kbd>`).join(" / ")}</dt>
             <dd>${escapeHtml(description)}</dd>
           `).join("")}
         </dl>
@@ -34738,8 +37825,38 @@ function interceptRecordAsTransactionShape(intercept) {
 async function loadInterceptForMenu(interceptId) {
   const sessionId = currentSessionId();
   const response = await fetch(sessionQueryPath(`/api/intercepts/${interceptId}`, sessionId));
-  await requireOkResponse(response, "Failed to load the intercepted request.");
+  await requireOkResponse(response, "Could not load the intercepted request.");
   return response.json();
+}
+
+// An edit of a held request as Replay takes it.
+function interceptDraftForReplay({ text, bytes }, original) {
+  if (bytes) original = messageForEdit(original, original.body, text);
+  const request = parseEditableRawRequest(text, original, true, { bytes });
+  // Forward leaves it at the server it was going to, unless Host was edited.
+  if (headerValue(request.headers, "host") === headerValue(original.headers, "host")) request.host = original.host;
+  const requestText = request._normalizedRawText || text;
+  // Replay keeps the draft of a binary body as Base64.
+  return { request, requestText: bytes && request.body_encoding === "base64" ? rawRequestWithBase64Body(requestText, bodyCharset(original)) : requestText };
+}
+
+// Deliberately no sourceTransactionId: the id belongs to the intercept queue,
+// and replay would reject a send that cites it as a capture. Says whether a tab
+// was made.
+function openHeldRequestInReplay(held, requestText = null) {
+  const request = cloneEditableRequest(held);
+  const tab = createReplayTab({
+    baseRequest: request,
+    sourceTransactionId: null,
+    requestText: requestText ?? buildEditableRawRequest(request),
+  });
+  if (!tab) return false;
+  state.replayTabs.push(tab);
+  state.activeReplayTabId = tab.id;
+  setActiveTool("replay");
+  scheduleWorkspaceStateSave();
+  renderToolPanels();
+  return true;
 }
 
 function runInterceptMenuAction(action, interceptId, clipboardOwner = createRecordClipboardOwner()) {
@@ -34748,33 +37865,18 @@ function runInterceptMenuAction(action, interceptId, clipboardOwner = createReco
   // The server learns of an edit when the request is forwarded. Until then the
   // editor alone has it, once it shows this request.
   const draft = state.selectedInterceptRecord?.id === interceptId && state.interceptEditorSeedId === interceptId
-    ? interceptRequestDraft(state.selectedInterceptRecord) : null;
+    ? interceptDraft("request", state.selectedInterceptRecord) : null;
   loadInterceptForMenu(interceptId)
     .then((intercept) => {
       if (!clipboardOwner()) return;
       let editedText = null;
       if (draft?.edited) {
-        const request = parseEditableRawRequest(draft.text, intercept.request, true, { bytes: draft.bytes });
-        editedText = request._normalizedRawText || draft.text;
-        // Replay keeps the draft of a binary body as Base64.
-        if (draft.bytes && request.body_encoding === "base64") editedText = rawRequestWithBase64Body(editedText);
-        intercept = { ...intercept, request };
+        const edited = interceptDraftForReplay(draft, intercept.request);
+        editedText = edited.requestText;
+        intercept = { ...intercept, request: edited.request };
       }
       if (action === "send-to-replay") {
-        // Deliberately no sourceTransactionId: the id belongs to the intercept
-        // queue, and replay would reject a send that cites it as a capture.
-        const request = cloneEditableRequest(intercept.request);
-        const tab = createReplayTab({
-          baseRequest: request,
-          sourceTransactionId: null,
-          requestText: editedText ?? buildEditableRawRequest(request),
-        });
-        if (!tab) return;
-        state.replayTabs.push(tab);
-        state.activeReplayTabId = tab.id;
-        setActiveTool("replay");
-        scheduleWorkspaceStateSave();
-        renderToolPanels();
+        openHeldRequestInReplay(intercept.request, editedText);
         return;
       }
       const record = interceptRecordAsTransactionShape(intercept);
@@ -34869,18 +37971,18 @@ async function beginNoteEdit(cell, transactionId) {
   cell.dataset.noteLoading = "true";
   try {
     const response = await fetch(transactionPath(transactionId, sessionId));
-    await requireOkResponse(response, "Failed to load note.");
+    await requireOkResponse(response, "Could not load the note.");
     const record = await response.json();
     if (!record || typeof record !== "object" || Array.isArray(record)
       || (record.user_note != null && typeof record.user_note !== "string")) {
-      throw new Error("Failed to load note: invalid response.");
+      throw new Error("Could not load the note: invalid response.");
     }
     current = record.user_note || "";
     mayOpen = isCurrent();
   } catch (error) {
     // A failed read is not an empty note: editing it could overwrite saved text.
     if (isCurrent()) {
-      showToast(error?.message || "Failed to load note.", "error");
+      showToast(error?.message || "Could not load the note.", "error");
     }
     return;
   } finally {
@@ -35251,8 +38353,8 @@ async function flushPendingAnnotations(transactionId, options = {}) {
       return false;
     }
     if (!response.ok) {
-      failureMessage = await response.text().catch(() => "Failed to save annotation");
-      throw new Error(failureMessage || "Failed to save annotation");
+      failureMessage = await response.text().catch(() => "Could not save the annotation.");
+      throw new Error(failureMessage || "Could not save the annotation.");
     }
     const summary = await response.json();
     if (entry.retentionDeleted) return false;
@@ -35344,7 +38446,7 @@ async function flushPendingAnnotations(transactionId, options = {}) {
     if (entry.retentionDeleted) return false;
     console.error("Failed to update annotations:", error);
     if (currentSessionId() === sessionId) {
-      showToast(failureMessage || error.message || "Failed to save annotation", "error");
+      showToast(failureMessage || error.message || "Could not save the annotation.", "error");
       loadTransactions(true).catch((reloadError) => console.error(reloadError));
     }
     if (options.throwOnError) {
@@ -35391,6 +38493,59 @@ document.querySelectorAll("kbd[data-shortcut]").forEach((kbd) => {
   kbd.textContent = formatShortcut(kbd.dataset.shortcut);
 });
 
+// The desktop app shows no title, so a button that is only a glyph says its name
+// here, in the Map's popup. Once one is out, the next comes with the pointer, as
+// in any Mac app. The title is off the button until then: a browser shows its own.
+function bindButtonNames() {
+  let popup = null, timer = null, over = null, name = "", left = 0;
+  const hide = () => {
+    clearTimeout(timer);
+    if (over && !over.title) over.title = name;
+    if (popup) popup.hidden = true;
+  };
+  const leave = () => {
+    left = popup && !popup.hidden ? Date.now() : 0;
+    hide();
+    over = null;
+  };
+  const show = () => {
+    if (!over?.isConnected || [...document.querySelectorAll(".context-menu")].some((menu) => menu.getClientRects().length)) return;
+    if (!popup) {
+      popup = document.createElement("div");
+      popup.className = "service-map-more button-name";
+      // The button has the name already, for who does not see this.
+      popup.setAttribute("aria-hidden", "true");
+      document.body.appendChild(popup);
+    }
+    popup.textContent = name;
+    popup.style.left = popup.style.top = "0px";
+    popup.hidden = false;
+    const { clientWidth: width, clientHeight: height } = document.documentElement;
+    const at = window.SniperServiceMap.morePopupPlacement(over.getBoundingClientRect(), { width: popup.offsetWidth, height: popup.offsetHeight }, { width, height });
+    popup.style.left = `${at.left}px`;
+    popup.style.top = `${at.top}px`;
+  };
+  const come = (event) => {
+    const button = event.target.closest?.("button[title], summary[title]");
+    // A pressed one stays quiet until the pointer has left it.
+    if (!button || button === over) return;
+    if (over) leave();
+    if (!button.title || /[\p{L}\p{N}]/u.test(button.textContent)) return;
+    over = button;
+    name = button.title;
+    button.title = "";
+    if (Date.now() - left < 300) show();
+    else timer = setTimeout(show, 500);
+  };
+  const go = (event) => { if (over && !over.contains(event.relatedTarget)) leave(); };
+  document.addEventListener("pointerover", (event) => { if (event.pointerType === "mouse") come(event); });
+  document.addEventListener("pointerout", go);
+  document.addEventListener("focusin", (event) => { if (event.target.matches?.(":focus-visible")) come(event); });
+  document.addEventListener("focusout", go);
+  for (const kind of ["pointerdown", "keydown", "scroll"]) document.addEventListener(kind, hide, true);
+}
+bindButtonNames();
+
 // ↑/↓ walk the menu that is open; the list behind it took them before. The
 // menus a button opens have keys of their own.
 function onOpenMenuKeydown(event) {
@@ -35408,6 +38563,45 @@ function onOpenMenuKeydown(event) {
 }
 document.addEventListener("keydown", onOpenMenuKeydown, true);
 
+// The ⋯ menus are <details>, which close neither on Esc nor on a click
+// elsewhere. Esc is read before a dialog reads it, and closes the menu alone.
+function onMoreMenuEscape(event) {
+  if (event.key !== "Escape" || event.isComposing) return;
+  const dialog = getActiveModalAction()?.modal;
+  const menu = Array.from(document.querySelectorAll("details.more-menu[open]"))
+    .find((open) => open.getClientRects().length > 0 && (!dialog || dialog.contains(open)));
+  if (!menu) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  menu.open = false;
+  menu.querySelector("summary").focus();
+}
+document.addEventListener("keydown", onMoreMenuEscape, true);
+function onMoreMenuClick(event) {
+  for (const menu of document.querySelectorAll("details.more-menu[open]")) {
+    if (!menu.contains(event.target)) menu.open = false;
+    else if (event.target.closest("button.context-menu-item")) {
+      // What the row does runs after this, and gives the focus back to the ⋯.
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    }
+  }
+}
+document.addEventListener("click", onMoreMenuClick, true);
+
+// Esc puts a list's details away as their × does, when nothing nearer takes it.
+// Read before the menus are, which close on the same key.
+function onDetailEscape(event) {
+  if (event.key !== "Escape" || event.isComposing || getActiveModalAction() || isEditableTarget(event.target)) return;
+  const drawn = (element) => element.getClientRects().length > 0;
+  if (Array.from(document.querySelectorAll(".context-menu")).some(drawn)) return;
+  const close = Array.from(document.querySelectorAll("[data-detail-close]")).find(drawn);
+  if (!close) return;
+  event.preventDefault();
+  close.click();
+}
+document.addEventListener("keydown", onDetailEscape, true);
+
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && !els.contextMenu.classList.contains("hidden")) {
     closeContextMenu();
@@ -35420,6 +38614,7 @@ document.addEventListener("keydown", (event) => {
     if (paneCtx && !paneCtx.classList.contains("hidden")) {
       paneCtx.classList.add("hidden");
     }
+    document.getElementById?.("fuzzerContextMenu")?.classList.add("hidden");
     const replayCtx = document.getElementById?.("replayContextMenu");
     if (replayCtx && !replayCtx.classList.contains("hidden")) {
       closeReplayContextMenu();
@@ -35471,7 +38666,7 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       loadTargetRecord()
         .then((record) => {
           if (!isReplayOwnerCurrent()) return;
-          if (!record) throw new Error("Selected transaction could not be loaded.");
+          if (!record) throw new Error("The request could not be loaded.");
           if (record.kind === "tunnel") throw new Error("Tunnel records cannot be sent to Replay.");
           openTransactionRecordInReplay(record);
         })
@@ -35487,7 +38682,7 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       loadTargetRecord()
         .then((record) => {
           if (!isSequenceOwnerCurrent()) return;
-          if (!record) throw new Error("Selected transaction could not be loaded.");
+          if (!record) throw new Error("The request could not be loaded.");
           return sendRecordToSequence(record, isSequenceOwnerCurrent);
         })
         .catch((error) => {
@@ -35495,6 +38690,13 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
         });
     } else if (action === "ask-agent") {
       agentController?.ask();
+    } else if (action === "check-access") {
+      accessController?.ask(targetId);
+    } else if (action === "add-finding") {
+      askForFinding(targetId);
+    } else if (action === "save-sign-in") {
+      const at = { clientX: contextMenuAnchor.x, clientY: contextMenuAnchor.y };
+      globalThis.SniperSignIns?.controller?.save(at, targetId, targetSessionId);
     } else if (action === "copy-url") {
       copyMenuTargetUrl(target);
     } else if (action?.startsWith("copy-as-")) {
@@ -35538,7 +38740,7 @@ document.getElementById("wsFrameToReplayBtn").addEventListener("click", () => {
   if (!target) return;
   const session = state.selectedWebsocketRecord;
   if (target.sessionId && session?.id && session.id !== target.sessionId) {
-    showToast("WebSocket session changed. Open the frame menu again.", "error");
+    showToast("The WebSocket connection changed. Open the frame menu again.", "error");
     return;
   }
   sendWsFrameToReplay(target.frameIdx);
@@ -35561,7 +38763,7 @@ function sendWsFrameToReplay(frameIdx) {
   const session = state.selectedWebsocketRecord;
   if (!session) return;
   if (session.id && state.selectedWebsocketId && session.id !== state.selectedWebsocketId) {
-    showToast("WebSocket session is still loading. Select the frame again.", "error");
+    showToast("The WebSocket connection is still loading. Select the frame again.", "error");
     return;
   }
   if (frameIdx == null) {
@@ -35674,11 +38876,19 @@ function showReplayContextMenu(event) {
     btn.classList.toggle("active-method", btn.dataset.method === currentMethod);
   });
 
-  getReplayContextMenu().classList.remove("hidden");
-  const x = Math.min(event.clientX, window.innerWidth - 240);
-  const y = Math.min(event.clientY, window.innerHeight - 300);
-  getReplayContextMenu().style.left = `${x}px`;
-  getReplayContextMenu().style.top = `${y}px`;
+  const menu = getReplayContextMenu();
+  // A finding is about a request that went out.
+  menu.querySelector('[data-replay-action="add-finding"]')?.classList.toggle("hidden", !tab.responseRecord?.id);
+  const { clientX, clientY } = event;
+  const place = () => {
+    menu.style.left = `${Math.max(8, Math.min(clientX, window.innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(clientY, window.innerHeight - menu.offsetHeight - 8))}px`;
+  };
+  offerMenuEdits(menu, event.target);
+  // The names of the sign-ins make it longer.
+  globalThis.SniperSignIns?.controller?.drawMenu(tab, { clientX, clientY }).then(place);
+  menu.classList.remove("hidden");
+  place();
 }
 
 function closeReplayContextMenu() {
@@ -35746,7 +38956,7 @@ function requestTextWithMethod(text, method) {
   const renamed = () => String(text ?? "").replace(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+(\s)/, `${method}$1`);
   const { head, body } = splitRawHttpMessage(text);
   const [requestLine, ...headers] = head.split("\n");
-  const line = requestLine.match(/^(\S+)(\s+)(\S+)(.*)$/);
+  const line = requestLine.match(/^(\S+)(\s+)(\S.*?)((?:\s+HTTP\/[0-9.]+)?)$/i);
   if (!line) return renamed();
   const [, current, gap, target, version] = line;
   const content = body.replace(/[\r\n]+$/, "");
@@ -35775,23 +38985,6 @@ function requestTextWithMethod(text, method) {
     ].join("\n");
   }
   return renamed();
-}
-
-function replayRequestToCurl(tab = getActiveReplayTab()) {
-  if (!tab) return "";
-  const blocked = replayExportBlockedReason(tab);
-  if (blocked) {
-    showToast(blocked, "error");
-    return "";
-  }
-  const target = getReplayExportTarget(tab);
-  const parsed = parseRequestForExport(
-    tab.requestText ?? "",
-    target.scheme || "https",
-    target.host || "",
-    target.port || "",
-  );
-  return requestToCurl(parsed);
 }
 
 function replayExportBlockedReason(tab) {
@@ -35864,13 +39057,15 @@ function parseRequestForExport(rawText, scheme, host, port) {
   const body = bodyIdx === -1 ? "" : lines.slice(bodyIdx + (rest[bodyIdx] === "" ? 2 : 1)).join("\n");
   const bodyProvided = bodyIdx !== -1;
   const headers = headerLines.map((h) => parseHeaderLineForExport(h)).filter(Boolean);
+  // A copy loses the blank at an end of a name, and curl reads a file for an @.
+  const oddHeader = headerLines.map((line) => /^(?:\s[^:]*|[^:]*\s|@[^:]*)(?=:)/.exec(line)?.[0]).find(Boolean);
   const authority = exportHeaderValue(headers, ":authority");
   const exportHost = host || exportHeaderValue(headers, "host") || authority || "localhost";
-  // The `*` of OPTIONS is a request target that no URL holds: written into
-  // one it becomes the path `/*`. The URL names the server alone, and the
-  // exporters get the target apart from it.
-  const requestTarget = path === "*" ? path : "";
-  return { method, url: buildUrlFromTarget(scheme, exportHost, port, requestTarget ? "/" : path), headers, body, bodyProvided, httpVersion, requestTarget };
+  // A target that is no path does not fit into a URL: `*` would become the path
+  // `/*`, and a whole URL names another server than the one that is asked. The
+  // URL names the server alone, and the exporters get the target apart from it.
+  const requestTarget = path.startsWith("/") ? "" : path;
+  return { method, url: buildUrlFromTarget(scheme, exportHost, port, requestTarget ? "/" : path), headers, body, bodyProvided, httpVersion, requestTarget, oddHeader };
 }
 
 function parseHeaderLineForExport(line) {
@@ -36011,6 +39206,17 @@ function requestFormatExportBlockedReason(parsed, format) {
     const blocked = fetchExportBlockedReason(parsed);
     if (blocked) return blocked;
   }
+  // cURL and the others put chunks of their own around a body.
+  if (beginsWithAChunk(parsed.body) && parsed.headers.some((h) => /^transfer-encoding$/i.test(h.name) && /chunked/i.test(h.value))) {
+    return "The chunks of this body are written by hand, and no copied command can send them.";
+  }
+  if (parsed.oddHeader) return `No copied command can send a header named "${parsed.oddHeader}".`;
+  // They write the length of the body themselves. Send puts a stale one right too, unless told to keep it.
+  const lengths = parsed.headers.filter((h) => headerNameEquals(h, "content-length"));
+  if (lengths.length > 1 && parsed.httpVersion !== "HTTP/2" || lengths.length === 1 && (parsed.headers.some((h) => headerNameEquals(h, "transfer-encoding"))
+    || state.autoContentLength === false && lengths[0].value !== String(new TextEncoder().encode(parsed.body).length))) {
+    return "This request has a Content-Length of its own, and no copied command can send it.";
+  }
   const label = { python: "Python", fetch: "Fetch", powershell: "PowerShell" }[format];
   if (!label) return "";
   // These APIs take a URL and nothing else to say where the request goes.
@@ -36135,39 +39341,36 @@ function replayRequestToFormat(format, tab = getActiveReplayTab()) {
   return "";
 }
 
-function copyResponseContentForRecord(record, format, { isCurrent = () => true } = {}) {
-  if (!record?.response || !isCurrent()) return;
+// `format` is the message and its part: "request-headers", "response-body".
+function copyMessageContentForRecord(record, format, { isCurrent = () => true } = {}) {
+  const [side, part] = format.split("-");
+  if (!record?.[side] || !isCurrent()) return;
   let text = "";
-  const response = readableMessage(record.response);
-  if (format === "response-headers") {
-    text = `${buildRawResponseHead(record).replace(/\n/g, "\r\n")}\r\n`;
-  } else if (response.body_encoding === "base64" && response.body_preview) {
+  const message = readableMessage(record[side]);
+  if (part === "headers") {
+    const head = side === "request" ? buildRawRequestHead(record) : buildRawResponseHead(record);
+    text = `${head.replace(/\n/g, "\r\n")}\r\n`;
+  } else if (message.body_encoding === "base64" && message.body_preview) {
     showToast("Binary body cannot be copied as text", "error");
     return;
-  } else if (format === "response-body") {
-    text = response.body_preview || "";
-    if (record.response.preview_truncated) {
-      text = `${text}\n\n[preview truncated]`;
+  } else if (part === "body") {
+    text = message.body_preview || "";
+    if (message.preview_truncated) {
+      text = `${text}\n\n[body incomplete]`;
     }
   } else {
-    text = buildRawResponse(record);
+    text = side === "request" ? buildRawRequest(record) : buildRawResponse(record);
   }
-  const label = format === "response-headers"
+  const label = part === "headers"
     ? "Copied headers"
-    : format === "response-body" && record.response.preview_truncated
-      ? "Copied response preview"
-      : format === "response-body"
+    : part === "body" && message.preview_truncated
+      ? `Copied ${side} preview`
+      : part === "body"
         ? "Copied body"
-        : "Copied raw response";
+        : `Copied raw ${side}`;
   return copyTextToClipboard(text, { isCurrent })
     .then(() => { if (isCurrent()) showToast(label); })
-    .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); });
-}
-
-// Synchronous version using already-loaded selectedRecord (preserves user gesture for clipboard)
-function selectedRecordToFormat(format) {
-  const record = getCurrentSelectedRecord();
-  return recordToFormat(record, format);
+    .catch(() => { if (isCurrent()) showToast("Could not copy.", "error"); });
 }
 
 function recordToFormat(record, format) {
@@ -36207,27 +39410,15 @@ function recordToFormat(record, format) {
   return "";
 }
 
-async function historyRequestToFormat(transactionId, format) {
-  const sessionId = currentSessionId();
-  const response = await fetch(transactionPath(transactionId, sessionId));
-  if (currentSessionId() !== sessionId) return "";
-  if (!response.ok) return "";
-  const record = await response.json();
-  if (currentSessionId() !== sessionId) return "";
-  return recordToFormat(record, format);
-}
-
 function copyReplayUrl(tab = getActiveReplayTab()) {
   if (!tab) return;
   const target = getReplayExportTarget(tab);
   const scheme = target.scheme || "https";
   const host = target.host || "localhost";
   const port = target.port || "";
-  const text = tab.requestText || "";
-  const match = text.match(/^[A-Z]+\s+(\S+)/i);
-  const path = match ? match[1] : "/";
+  const path = String(deriveRepeaterRequest(tab).path || "/").replace(/ /g, "%20");
   const url = buildUrlFromTarget(scheme, host, port, path);
-  copyTextToClipboard(url).then(() => showToast("Copied URL")).catch(() => showToast("Failed to copy", "error"));
+  copyTextToClipboard(url).then(() => showToast("Copied URL")).catch(() => showToast("Could not copy.", "error"));
 }
 
 function parseCurlCommand(text) {
@@ -36485,6 +39676,12 @@ function parseCurlCommand(text) {
   }
   const hasHost = normalizedHeaders(headers).some((h) => headerNameEquals(h, "host"));
   if (!hasHost) headers.unshift({ name: "Host", value: host });
+  // curl puts the body into chunks for this header, and Replay sends it as it is.
+  const chunked = headers.findIndex((h) => headerNameEquals(h, "transfer-encoding") && h.value.trim().toLowerCase() === "chunked");
+  if (bodyProvided && chunked >= 0) {
+    const length = { name: "Content-Length", value: String(new TextEncoder().encode(body).length) };
+    headers.splice(chunked, 1, ...(headers.some((h) => headerNameEquals(h, "content-length")) ? [] : [length]));
+  }
   const headerText = headers.map((h) => `${h.name}: ${h.value}`).join("\n");
   const requestHttpVersion = httpVersion || "HTTP/1.1";
   const requestText = bodyProvided ? `${method} ${path} ${requestHttpVersion}\n${headerText}\n\n${body}` : `${method} ${path} ${requestHttpVersion}\n${headerText}`;
@@ -36935,10 +40132,12 @@ function initReplayContextMenu() {
         const format = action.replace("copy-as-", "");
         const text = replayRequestToFormat(format, tab);
         if (text) {
-          copyTextToClipboard(text).then(() => showToast(`Copied as ${format}`)).catch(() => showToast("Failed to copy", "error"));
+          copyTextToClipboard(text).then(() => showToast(`Copied as ${format}`)).catch(() => showToast("Could not copy.", "error"));
         }
       } else if (action === "import-curl") {
         openCurlImportModal();
+      } else if (action === "add-finding") {
+        askForFinding(tab.responseRecord.id);
       }
 
       closeReplayContextMenu();
@@ -36974,7 +40173,10 @@ function setReplayHeader(name, value, tabId = state.activeReplayTabId) {
     lines.push(`${name}: ${value}`);
   }
 
-  const nextText = lines.join(eol) + rest;
+  setReplayRequestText(tab, lines.join(eol) + rest);
+}
+
+function setReplayRequestText(tab, nextText) {
   if (!acceptReplayRequestEdit(nextText, tab)) return;
   tab.requestText = nextText;
   tab.requestBytes = null;
@@ -36982,6 +40184,37 @@ function setReplayHeader(name, value, tabId = state.activeReplayTabId) {
   clearReplayResponseForDraftChange(tab);
   syncReplayRequestEditorForTab(tab);
   scheduleWorkspaceStateSave();
+}
+
+function bindSignIns() {
+  const signIns = window.SniperSignIns;
+  if (!signIns) return;
+  signIns.controller = signIns.createController({
+    document,
+    now: Date.now,
+    request: fetch.bind(window),
+    session: currentSessionId,
+    otherSession: (id) => id !== currentSessionId() && state.sessions.find((entry) => entry.id === id)?.name,
+    tab: getActiveReplayTab,
+    isHex: () => state.replayMessageViews.request === "hex",
+    draft(tab) {
+      const request = deriveRepeaterRequest(tab);
+      const target = replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request));
+      return { request: { ...request, body: "", body_encoding: "utf8", preview_truncated: false }, target };
+    },
+    setText: setReplayRequestText,
+    focusRequest: () => document.querySelector("#replayRequestCM .cm-content")?.focus(),
+    askName(at, name, save) {
+      openReplayStripMenu(at, [["Name", () => {}]]);
+      askReplayGroupName(null, name, save, "Name");
+    },
+    menu: openReplayStripMenu,
+    tell: showToast,
+    fail: handleWorkspaceActionError,
+  });
+  document.getElementById("replaySignInMenu").addEventListener("click", (event) => {
+    if (event.target.closest("button")) closeReplayContextMenu();
+  });
 }
 
 /* ─── Code-view line keyboard navigation + cursor + Cmd+C ─── */
@@ -37257,6 +40490,12 @@ const sniperCMTheme = CM.EditorView.theme({
   ".tok-diff-added":   { color: "var(--success, #50c878)", background: "rgba(80, 200, 120, 0.12)" },
   ".tok-diff-removed": { color: "var(--danger, #e05252)", background: "rgba(200, 80, 80, 0.12)", textDecoration: "line-through" },
   ".tok-diff-header":  { color: "var(--point, #7d91ab)", fontWeight: "600" },
+  /* ── What changed since another response ── */
+  ".tok-change":       { background: "color-mix(in srgb, var(--point) 30%, transparent)", borderRadius: "3px" },
+  ".tok-change-noise": { background: "color-mix(in srgb, var(--text) 7%, transparent)", borderRadius: "3px" },
+  ".tok-change-noise, .tok-change-noise *": { color: "var(--text-dim)", fontWeight: "inherit" },
+  ".tok-change-note":  { color: "var(--text-soft)", margin: "0 0 0 1ch" },
+  ".tok-change-note.is-line": { display: "block", margin: "0" },
   /* ── Payload placeholder ── */
   ".tok-payload":      { color: "var(--warning, #e0a050)", background: "rgba(201, 169, 110, 0.2)", borderRadius: "3px", padding: "0 2px", fontWeight: "600" },
   ".tok-byte-a7":      { color: "var(--token-plain-color, #cdd2da)", opacity: "0.55" },
@@ -37347,89 +40586,103 @@ function extractTokenRanges(htmlStr, plainText) {
   return ranges;
 }
 
-/** Build a RangeSet<Decoration> for an HTTP message document. */
-function buildHttpDecorations(view) {
-  const doc = view.state.doc;
-  const text = doc.toString();
-  if (!text) return CM.Decoration.none;
+// A body line longer than this, such as minified JSON, is coloured in parts.
+const LONG_BODY_LINE = 10000;
 
-  const lines = text.split("\n");
+/**
+ * The tokens of a long body line around `from`..`to`, in offsets of the line.
+ * `known` keeps what the line was found out to be: where a token ends, every so
+ * often, so that a place far into 2 MB is not looked for from the start again.
+ */
+function longBodyLineTokens(line, from, to, bodyMode, known) {
+  known.mode ??= bodyLineMode(line.trim(), bodyMode);
+  if (known.from <= from && known.to >= to) return known.tokens;
+  const pattern = bodyTokenPattern(known.mode);
+  let start = 0, end = line.length;
+  if (pattern) {
+    const cuts = known.cuts ??= [0];
+    start = pattern.lastIndex = cuts.filter((cut) => cut <= from).at(-1);
+    for (let match; (match = pattern.exec(line)) !== null;) {
+      if (match.index >= to) { end = match.index; break; }
+      if (pattern.lastIndex > from) continue;
+      start = pattern.lastIndex;
+      if (start > cuts.at(-1) + LONG_BODY_LINE) cuts.push(start);
+    }
+  }
+  const part = line.slice(start, end);
+  const tokens = extractTokenRanges(highlightBodyPart(part, known.mode), part)
+    .map((token) => ({ cls: token.cls, from: start + token.from, to: start + token.to }));
+  Object.assign(known, { from: start, to: end, tokens });
+  return tokens;
+}
+
+/** Where the headers of a message end, and what its first lines say of the rest. */
+function httpMessageHead(doc) {
+  let blank = doc.lines + 1, bodyMode = "", number = 0, first = "";
+  for (const line of doc.iterLines()) {
+    number += 1;
+    if (number === 1) { first = line; continue; }
+    if (!line) { blank = number; break; }
+    if (!bodyMode && line.toLowerCase().startsWith("content-type:")) bodyMode = inferBodyHighlightMode(line.slice(13).trim());
+  }
+  return { blank, bodyMode: bodyMode || "plain", target: /^HTTP\/[\d.]+\s/.test(first) ? "response" : "request", lines: new Map() };
+}
+
+/**
+ * Colours the lines of an HTTP message that are drawn. All of 5 MB took a
+ * second to open and lagged behind the keys. `known` holds what was found out
+ * about this document, and is new with each edit.
+ */
+function buildHttpDecorations(view, known = {}) {
+  const { doc } = view.state;
+  if (!doc.length) return CM.Decoration.none;
+  const { blank, bodyMode, target, lines } = known.head ??= httpMessageHead(doc);
   const builder = [];
-
-  // Determine where blank separator line is (end of headers)
-  let blankIdx = -1;
-  for (let i = 1; i < lines.length; i++) {
-    if (lines[i] === "") { blankIdx = i; break; }
-  }
-
-  // Detect body highlight mode from Content-Type header
-  let bodyMode = "plain";
-  for (let i = 1; i < (blankIdx === -1 ? lines.length : blankIdx); i++) {
-    const lower = lines[i].toLowerCase();
-    if (lower.startsWith("content-type:")) {
-      bodyMode = inferBodyHighlightMode(lines[i].slice(13).trim());
-      break;
+  let coloured = -1;
+  for (const { from, to } of view.visibleRanges) {
+    for (let at = from; at <= to;) {
+      const line = doc.lineAt(at), { text, number } = line;
+      at = line.to + 1;
+      if (!text || number === blank) continue;
+      let tokens;
+      if (number > blank && text.length > LONG_BODY_LINE) {
+        if (!lines.has(number)) lines.set(number, {});
+        tokens = longBodyLineTokens(text, Math.max(from - line.from, 0), Math.min(to - line.from, text.length), bodyMode, lines.get(number));
+      } else {
+        tokens = extractTokenRanges(number === 1 ? highlightStartLine(text, target)
+          : number < blank ? highlightHeaderLine(text) : highlightBodyLine(text, bodyMode), text);
+      }
+      for (const token of tokens) {
+        // Two parts of one long line can share a token.
+        if (token.from >= token.to || line.from + token.from < coloured) continue;
+        coloured = line.from + token.to;
+        builder.push(CM.Decoration.mark({ class: token.cls }).range(line.from + token.from, coloured));
+      }
     }
   }
-
-  // Detect request vs response from first line
-  const isResponse = /^HTTP\/[\d.]+\s/.test(lines[0]);
-  const target = isResponse ? "response" : "request";
-
-  let offset = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const lineStart = offset;
-    offset += line.length + 1; // +1 for \n
-
-    if (!line) continue;
-
-    let highlighted;
-    if (i === 0) {
-      highlighted = highlightStartLine(line, target);
-    } else if (blankIdx === -1 || i < blankIdx) {
-      highlighted = highlightHeaderLine(line);
-    } else if (i > blankIdx) {
-      highlighted = highlightBodyLine(line, bodyMode);
-    } else {
-      continue; // blank line
-    }
-
-    const ranges = extractTokenRanges(highlighted, line);
-    for (const r of ranges) {
-      const from = lineStart + r.from;
-      const to = lineStart + r.to;
-      if (from >= to || to > doc.length) continue;
-      builder.push(CM.Decoration.mark({ class: r.cls }).range(from, to));
-    }
-  }
-
-  // Sort by from position (required by RangeSet)
-  builder.sort((a, b) => a.from - b.from || a.to - b.to);
   return CM.Decoration.set(builder);
 }
 
 const httpDecoPlugin = CM.ViewPlugin.fromClass(
   class {
-    constructor(view) { this.decorations = buildHttpDecorations(view); }
-    update(update) {
-      if (update.docChanged || update.startState.facet !== update.state.facet) {
-        this.decorations = buildHttpDecorations(update.view);
-      }
+    constructor(view) { this.update({ view, docChanged: true }); }
+    update({ view, docChanged, viewportChanged }) {
+      if (docChanged) this.known = {};
+      if (docChanged || viewportChanged) this.decorations = buildHttpDecorations(view, this.known);
     }
   },
   { decorations: (v) => v.decorations },
 );
 
-/** Build decorations for hex dump (offset / bytes / ascii columns). */
+/** Build decorations for the lines of a hex dump that are drawn (offset / bytes / ascii columns). */
 function buildHexDecorations(view) {
-  const doc = view.state.doc;
-  const text = doc.toString();
-  if (!text) return CM.Decoration.none;
+  const { doc } = view.state;
   const builder = [];
-  let offset = 0;
-  for (const line of text.split("\n")) {
-    if (/^[0-9a-f]{8}  /i.test(line)) {
+  for (const { from, to } of view.visibleRanges) {
+    for (let at = from; at <= to;) {
+      const { text: line, from: offset, to: end } = doc.lineAt(at);
+      at = end + 1;
+      if (!/^[0-9a-f]{8}  /i.test(line)) continue;
       // offset column: "00000000" (8 chars), same as non-CM .hex-col-offset
       builder.push(CM.Decoration.mark({ class: "tok-hex-offset" }).range(offset, offset + 8));
       if (line.length > 10) {
@@ -37442,7 +40695,6 @@ function buildHexDecorations(view) {
         builder.push(CM.Decoration.mark({ class: "tok-hex-ascii" }).range(offset + 60, offset + line.length));
       }
     }
-    offset += line.length + 1;
   }
   return CM.Decoration.set(builder);
 }
@@ -37451,7 +40703,7 @@ const hexDecoPlugin = CM.ViewPlugin.fromClass(
   class {
     constructor(view) { this.decorations = buildHexDecorations(view); }
     update(update) {
-      if (update.docChanged) this.decorations = buildHexDecorations(update.view);
+      if (update.docChanged || update.viewportChanged) this.decorations = buildHexDecorations(update.view);
     }
   },
   { decorations: (v) => v.decorations },
@@ -38199,6 +41451,16 @@ class SniperCodeView {
       }),
       parent: container,
     });
+    // CodeMirror first draws what it leaves out of a long wrapped line as one
+    // box as wide as that text, and WebKit's layout of it takes time by the
+    // square of its length: 4 MB froze the app. A cursor inside changes the
+    // gaps, and they are then drawn as height.
+    const gap = this.view.viewState?.lineGaps?.[0];
+    if (gap) {
+      const { selection } = this.view.state;
+      this.view.dispatch({ selection: { anchor: (gap.from + gap.to) >> 1 } });
+      this.view.dispatch({ selection });
+    }
     const editorLabel = container?.getAttribute?.("data-editor-label");
     if (editorLabel?.trim()) this.view.contentDOM.setAttribute("aria-label", editorLabel);
   }
@@ -38220,15 +41482,7 @@ class SniperCodeView {
     if (lineEndings.text(view.state) === nextText) {
       return;
     }
-    cmProgrammaticViews.add(view);
-    try {
-      view.dispatch({
-        changes: { from: 0, to: view.state.doc.length, insert: nextText },
-        effects: lineEndings.record(nextText),
-      });
-    } finally {
-      cmProgrammaticViews.delete(view);
-    }
+    this.replaceText({ from: 0, to: view.state.doc.length, insert: nextText }, nextText);
   }
 
   setContentPreservingSelection(text) {
@@ -38247,14 +41501,23 @@ class SniperCodeView {
     let tail = 0;
     while (tail < before.length - from && tail < after.length - from
       && before[before.length - 1 - tail] === after[after.length - 1 - tail]) tail += 1;
+    this.replaceText({ from, to: before.length - tail, insert: after.slice(from, after.length - tail) }, nextText);
+  }
+
+  replaceText(changes, text) {
+    const { view } = this, { viewState } = view;
+    // CodeMirror keeps all of a text that comes while the editor is hidden as
+    // its viewport and draws every line of it: 1 MB froze the app for seconds.
+    // Taken as in view for this one change, it draws a screenful, and the next
+    // measure finds out again whether the editor is shown.
+    const hidden = viewState?.inView === false;
+    if (hidden) viewState.inView = true;
     cmProgrammaticViews.add(view);
     try {
-      view.dispatch({
-        changes: { from, to: before.length - tail, insert: after.slice(from, after.length - tail) },
-        effects: lineEndings.record(nextText),
-      });
+      view.dispatch({ changes, effects: lineEndings.record(text) });
     } finally {
       cmProgrammaticViews.delete(view);
+      if (hidden) viewState.inView = false;
     }
   }
 
@@ -38422,7 +41685,5 @@ function getCMView(key) {
 
 init().catch((error) => {
   console.error(error);
-  els.historyMeta.textContent = "Failed to load Sniper.";
-  els.liveStatus.textContent = "Error";
-  els.liveStatus.classList.remove("online");
+  els.historyMeta.textContent = "Could not load Sniper.";
 });

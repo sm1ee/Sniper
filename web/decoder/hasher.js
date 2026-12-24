@@ -79,7 +79,8 @@ function safeUriTransformResult(transform, input) {
 function parseDecoderBase64(input) {
   // CryptoJS accepts invalid characters and ignores everything after '='.
   // Validate only these Tools inputs; other CryptoJS consumers keep their behavior.
-  var normalized = input.replace(/\s/g, "");
+  // Tokens and cookies write + and / as - and _ (base64url).
+  var normalized = input.replace(/\s/g, "").replace(/-/g, "+").replace(/_/g, "/");
   var parts = /^([A-Za-z0-9+/]*)(={0,2})$/.exec(normalized);
   if (!parts || parts[0] !== normalized || parts[1].length % 4 === 1 ||
       (parts[2].length > 0 && normalized.length % 4 !== 0)) {
@@ -313,12 +314,17 @@ function buildDecoderElements() {
     return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
   }, okResult("e8"));
   add("e9", tabs.encode, "htmlspecialchars-d", "HTML special chars decode", function (s) {
-    var entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#039;": "'" };
+    var entities = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"' };
     // A decoded ampersand must not start a second decode in the same pass.
-    return s.replace(/&(?:amp|lt|gt|quot|#039);/g, function (entity) { return entities[entity]; });
+    return s.replace(/&(?:amp|lt|gt|quot|#(\d+)|#x([\da-f]+));/gi, function (entity, decimal, hex) {
+      var code = decimal ? parseInt(decimal, 10) : parseInt(hex, 16);
+      // A number that is no character stays as it was written.
+      if (decimal || hex) return code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) ? entity : String.fromCodePoint(code);
+      return entities[entity] || entity;
+    });
   }, okResult("e9"));
-  add("e10", tabs.encode, "unicode-encode", "convertToUnicode()", function (s) { return convertToUnicode(s); });
-  add("e11", tabs.encode, "unicode-decode", "convertFromUnicode()", function (s) { return convertFromUnicode(s); }, okResult("e11"));
+  add("e10", tabs.encode, "unicode-encode", "Unicode escape", function (s) { return convertToUnicode(s); });
+  add("e11", tabs.encode, "unicode-decode", "Unicode unescape", function (s) { return convertFromUnicode(s); }, okResult("e11"));
   add("e12", tabs.encode, "rot13", "ROT13 encode/decode", function (s) { return new Rot13().encode(s); }, okResult("e12"));
 
   // Morse, JWT, JSON, Password
@@ -327,16 +333,18 @@ function buildDecoderElements() {
   [
     ["jwt1", "jwt-encode", "Encode", function (s) { return customjwt.encode(s); }],
     ["jwt2", "jwt-decode", "Decode", function (s) { return customjwt.decode(s); }],
-    ["jwt3", "jwt-none-1", "none Payload", function (s) { return customjwt.none(s); }],
-    ["jwt4", "jwt-none-2", "NonE Payload", function (s) { return customjwt.NonE(s); }],
-    ["jwt5", "jwt-none-3", "NONE Payload", function (s) { return customjwt.NONE(s); }],
-    ["jwt6", "jwt-jke", "JKU Payload", function (s) { return customjwt.JKU(s, $("#input-url").val()); }],
-    ["jwt7", "jwt-x5u", "X5U Payload", function (s) { return customjwt.X5U(s, $("#input-url").val()); }],
-    ["jwt8", "jwt-kid", "KID Payload", function (s) { return customjwt.KID(s, $("#input-url").val()); }],
+    ["jwt9", "jwt-sign", "Sign", function (s) { return customjwt.sign(s, $("#input-key").val()); }],
+    ["jwt10", "jwt-sign-base64", "Sign, key in Base64", function (s) { return customjwt.signBase64(s, $("#input-key").val()); }],
+    ["jwt3", "jwt-none-1", "alg: none", function (s) { return customjwt.none(s); }],
+    ["jwt4", "jwt-none-2", "alg: NonE", function (s) { return customjwt.NonE(s); }],
+    ["jwt5", "jwt-none-3", "alg: NONE", function (s) { return customjwt.NONE(s); }],
+    ["jwt6", "jwt-jke", "jku", function (s) { return customjwt.JKU(s, $("#input-url").val()); }],
+    ["jwt7", "jwt-x5u", "x5u", function (s) { return customjwt.X5U(s, $("#input-url").val()); }],
+    ["jwt8", "jwt-kid", "kid", function (s) { return customjwt.KID(s, $("#input-url").val()); }],
   ].forEach(function (r) { add(r[0], tabs.jwt, r[1], r[2], r[3]); });
-  add("json1", tabs.json, "json-beautifier", "JSON Beautifier", function (s) { return customJson.jsonBeautifier(s); });
-  add("json2", tabs.json, "json-dictBeautifier", "Dict Beautifier", function (s) { return customJson.dictBeautifier(s); });
-  add("p1", tabs.password, "password-strength", "Password Strength", function (s) {
+  add("json1", tabs.json, "json-beautifier", "JSON beautifier", function (s) { return customJson.jsonBeautifier(s); });
+  add("json2", tabs.json, "json-dictBeautifier", "Dict beautifier", function (s) { return customJson.dictBeautifier(s); });
+  add("p1", tabs.password, "password-strength", "Password strength", function (s) {
     var result = checkPasswordStrength(s);
     return "Strength: " + result.strength + "\nScore: " + result.score + "/6\nEntropy: " +
       result.entropy.bits + " bits (" + result.entropy.strength + ")\n\nSuggestions:\n" +
@@ -344,18 +352,18 @@ function buildDecoderElements() {
   });
 
   // Base32 / Base45 / Base58
-  add("e_base32_encode", tabs.encode, "base32-encode", "Base32 Encode", function (s) { return base32Encode(s); });
-  addResult("e_base32_decode", tabs.encode, "base32-decode", "Base32 Decode", function (s) {
+  add("e_base32_encode", tabs.encode, "base32-encode", "Base32 encode", function (s) { return base32Encode(s); });
+  addResult("e_base32_decode", tabs.encode, "base32-decode", "Base32 decode", function (s) {
     try { return { value: base32Decode(s), success: true }; } catch (err) { return { value: "Invalid Base32 input", success: false }; }
   });
-  add("e_base45_encode", tabs.encode, "base45-encode", "Base45 Encode", function (s) { return base45Encode(s); });
-  addResult("e_base45_decode", tabs.encode, "base45-decode", "Base45 Decode", function (s) {
+  add("e_base45_encode", tabs.encode, "base45-encode", "Base45 encode", function (s) { return base45Encode(s); });
+  addResult("e_base45_decode", tabs.encode, "base45-decode", "Base45 decode", function (s) {
     try { return { value: base45Decode(s), success: true }; } catch (err) { return { value: "Invalid Base45 input", success: false }; }
   });
-  add("e_base58_encode", tabs.encode, "base58-encode", "Base58 Encode", function (s) {
+  add("e_base58_encode", tabs.encode, "base58-encode", "Base58 encode", function (s) {
     try { return base58Encode(stringToUint8Array(s)); } catch (err) { return "Error during Base58 encoding"; }
   });
-  addResult("e_base58_decode", tabs.encode, "base58-decode", "Base58 Decode", function (s) {
+  addResult("e_base58_decode", tabs.encode, "base58-decode", "Base58 decode", function (s) {
     try { return { value: bytesToUtf8String(base58Decode(s)), success: true }; } catch (err) { return { value: "Invalid Base58 input", success: false }; }
   });
   return elements;
@@ -510,8 +518,10 @@ var hasher = {
     }
 
     if (this.tab == tabs.jwt) {
+      $("#input-key-wrapper").show();
       $("#input-url-wrapper").show();
     } else {
+      $("#input-key-wrapper").hide();
       $("#input-url-wrapper").hide();
     }
     

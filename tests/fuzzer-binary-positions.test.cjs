@@ -28,10 +28,10 @@ function fixture() {
     renderFuzzerPayloadsEditor() {}, wireFuzzerMarkerSelection() {}, scheduleFuzzerSetupRender() {},
     scheduleWorkspaceStateSave() {}, fuzzerSetupNode: () => null,
   });
-  for (const name of ['renderFuzzer', 'updateFuzzerRequestText', 'markFuzzerDraftChanged', 'fuzzerBodyIsBinary',
+  for (const name of ['renderFuzzer', 'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'markFuzzerDraftChanged', 'fuzzerBodyIsBinary',
     'fuzzerShownText', 'fuzzerStoredText', 'fuzzerDraftShowsBytes', 'fuzzerMarkerDraft', 'fuzzerRequestTextForAction', 'parseFuzzerRequestTemplate',
     'fuzzerRawOffsetForEditorOffset', 'markFuzzerPosition', 'markFuzzerEditorSelection', 'fuzzerMarkerRemoval',
-    'renderFuzzerRemoveMarkerControl', 'removeFuzzerEditorPosition', 'clearFuzzerMarkers', 'undoFuzzerMarker']) {
+    'renderFuzzerMarkerControl', 'removeFuzzerEditorPosition', 'fuzzerPositionSelected', 'clearFuzzerMarkers']) {
     vm.runInContext(source(name), f.context);
   }
   f.state.fuzzerBaseRequest = {
@@ -70,7 +70,7 @@ test('a typed pair of § is a position and a lone § is byte A7', () => {
   assert.equal(f.state.fuzzerRequestText, `${head}${btoa(bytes)}§${btoa('q')}§`);
 });
 
-test('Add § marks the selected bytes; Undo, Remove and Clear give the bytes back', () => {
+test('Add § marks the selected bytes; Remove and Clear give the bytes back', () => {
   const f = fixture();
   const marked = `${head}${btoa('\x89')}§${btoa('\xa7\x00')}§${btoa('\r\nZ')}`;
   f.select(docHead + 1, docHead + 3);
@@ -85,12 +85,6 @@ test('Add § marks the selected bytes; Undo, Remove and Clear give the bytes bac
   assert.equal(checked.markerCount, 1);
   assert.equal(atob(checked.samples[0].request.body), '\x89\xc3\xa9\r\nZ');
 
-  f.context.undoFuzzerMarker();
-  assert.equal(f.state.fuzzerRequestText, head + btoa(bytes));
-  assert.equal(f.cv().getText(), `${head}\x89${A7}\x00\r\nZ`);
-
-  f.select(docHead + 1, docHead + 3);
-  f.context.markFuzzerEditorSelection();
   f.select(docHead + 3);
   f.context.removeFuzzerEditorPosition();
   assert.equal(f.state.fuzzerRequestText, head + btoa(bytes));
@@ -138,4 +132,30 @@ test('a CR byte and an LF byte brought together by an edit still mark the select
   f.select(c, c + 1);
   f.context.markFuzzerEditorSelection();
   assert.equal(f.state.fuzzerRequestText, `${head}${btoa('A\r\n')}§${btoa('C')}§${btoa('D')}`);
+});
+
+test("the editor's own undo takes back an added, a removed and all cleared positions, one at a time", async () => {
+  const f = fixture();
+  // Edits that follow one another within half a second are one step of the history.
+  const later = () => new Promise(resolve => setTimeout(resolve, 600));
+  const text = 'GET /a?one=1&two=2 HTTP/1.1\r\nHost: example.com\r\n\r\n';
+  f.state.fuzzerBaseRequest = { ...f.state.fuzzerBaseRequest, method: 'GET', body: '', body_encoding: 'utf8', headers: [{ name: 'Host', value: 'example.com' }] };
+  f.state.fuzzerRequestText = text;
+  f.render();
+  const seen = [text];
+  for (const act of [
+    () => { f.select(text.indexOf('1&'), text.indexOf('1&') + 1); f.context.markFuzzerEditorSelection(); },
+    () => { const at = f.cv().getContent().indexOf('2 HTTP'); f.select(at, at + 1); f.context.markFuzzerEditorSelection(); },
+    () => { f.select(f.cv().getContent().indexOf('§1§') + 1); f.context.removeFuzzerEditorPosition(); },
+    () => f.context.clearFuzzerMarkers(),
+  ]) {
+    await later();
+    act();
+    seen.push(f.state.fuzzerRequestText);
+  }
+  assert.deepEqual(seen.map(value => value.split(' ')[1]), ['/a?one=1&two=2', '/a?one=§1§&two=2', '/a?one=§1§&two=§2§', '/a?one=1&two=§2§', '/a?one=1&two=2']);
+  for (let step = seen.length - 2; step >= 0; step -= 1) {
+    assert.equal(f.undo(), true);
+    assert.equal(f.state.fuzzerRequestText, seen[step]);
+  }
 });

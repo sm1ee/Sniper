@@ -9,7 +9,7 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const rule = (extra = {}) => ({ id: 'rule-a', enabled: true, description: '', scope: 'response', target: 'body',
   search: 'example.com', replace: 'replacement.example.com', regex: false, case_sensitive: false, ...extra });
 const helpers = ['matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule',
-  'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite'];
+  'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleAddress', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite'];
 function fixture(rules = [rule()], pending = false) {
   const state = { activeSession: { id: 'session-a' }, matchReplaceRules: plain(rules), matchReplaceSavedRules: plain(rules),
     selectedMatchReplaceRuleId: rules[0]?.id ?? null, matchReplaceDirty: false, matchReplaceDraftVersion: 0,
@@ -17,20 +17,19 @@ function fixture(rules = [rule()], pending = false) {
   const classes = () => ({ toggle() {} });
   const field = () => ({ value: '', checked: false, disabled: false, listeners: {}, addEventListener(name, fn) { this.listeners[name] = fn; } });
   const els = Object.fromEntries(['Scope', 'Target', 'Search', 'Replace', 'ReplaceEnabled', 'AnnotationNote', 'AnnotationColor',
-    'Annotation', 'Regex', 'CaseSensitive'].map(name => [`matchReplace${name}`, field()]));
+    'Annotation', 'Regex', 'CaseSensitive', 'Host', 'Path', 'Address'].map(name => [`matchReplace${name}`, field()]));
   const toggles = new Map();
   const toggle = id => { if (!toggles.has(id)) toggles.set(id, { ...field(), dataset: { ruleToggle: id } }); return toggles.get(id); };
   Object.assign(els, { matchReplaceTableBody: { innerHTML: '', querySelectorAll(selector) {
     if (selector === '[data-rule-toggle]') return state.matchReplaceRules.map(r => toggle(r.id));
     return [];
   } }, matchReplaceEditorHeader: { classList: classes() }, matchReplaceForm: { classList: classes() },
-  matchReplaceEmpty: { classList: classes() }, matchReplaceEditorPath: {}, matchReplaceEditorTitle: {},
-  deleteMatchReplaceRuleButton: {}, saveMatchReplaceRuleButton: {} });
+  matchReplaceEditorPath: {}, matchReplaceEditorTitle: {}, saveMatchReplaceRuleButton: {} });
   const requests = [], toasts = [];
-  const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor',
+  const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'matchReplaceRulePlace', 'syncMatchReplaceEditor',
     'createNewMatchReplaceRule', 'updateMatchReplaceSaveState', 'matchReplaceRuleUnsaved', 'untouchedNewMatchReplaceRule',
     'saveMatchReplaceSwitch', 'saveMatchReplaceRules', 'loadMatchReplaceRules', 'jsonArray',
-    'followMatchReplaceChange',
+    'followMatchReplaceChange', 'readMatchReplaceRules',
     ...helpers.filter(name => appSource.includes(`function ${name}(`))], {
     state, els, TextEncoder, workspaceStateGeneration: 0,
     HTTP_COLOR_TAG_OPTIONS: new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']),
@@ -183,6 +182,24 @@ for (const ownership of ['reset', 'new session']) test(`switch-only acknowledgem
   assert.deepEqual(plain(f.state.matchReplaceSavedRules), before);
   assert.equal(f.state.matchReplaceRules[0].annotation_note, 'draft');
 });
+// The server writes a rule for one address as off, for an older version, and
+// says beside it whether it is on.
+test('a rule for one address shows whether it is on, and its switch saves that', async () => {
+  const on = rule({ enabled: false, host_pattern: 'shop.example.com', path_pattern: '/api/me', conditional_enabled: true });
+  const note = rule({ id: 'rule-b', enabled: false, annotation_only_enabled: false, host_pattern: 'shop.example.com', conditional_enabled: true });
+  const g = fixture([on, note], true);
+  const load = g.c.loadMatchReplaceRules(); g.respond(0, [on, note]); await load;
+  assert.deepEqual(plain(g.state.matchReplaceRules.map(g.c.matchReplaceRuleActivity)), [true, true]);
+  assert.equal(g.state.matchReplaceRules.some(g.c.matchReplaceRuleUnsaved), false);
+  assert.match(g.els.matchReplaceTableBody.innerHTML, /data-rule-toggle="rule-a" checked/);
+  g.on('rule-a', false);
+  const [sent] = g.requests[1].body.rules;
+  assert.deepEqual([sent.enabled, sent.conditional_enabled, sent.host_pattern], [false, undefined, 'shop.example.com']);
+  g.respond(1, [{ ...on, conditional_enabled: false }, note]); await tick();
+  assert.deepEqual(plain(g.state.matchReplaceSavedRules.map(g.c.matchReplaceRuleActivity)), [false, true]);
+  assert.equal(g.state.matchReplaceDirty, false);
+});
+
 test('late load cannot overwrite a new annotation draft', async () => {
   const f = fixture(undefined, true); const loading = f.c.loadMatchReplaceRules(); f.edit('AnnotationNote', 'new draft');
   f.respond(0); await loading; assert.equal(f.state.matchReplaceRules[0].annotation_note, 'new draft');
@@ -488,14 +505,13 @@ test('a refusal that is not about the rules says its own reason', async () => {
   const saving = f.c.saveMatchReplaceRules(); refuse(f, 0); await tick(); f.respond(1);
   await assert.rejects(saving, /synthetic save failure/); assert.equal(f.state.matchReplaceRules[0].replace, 'mine');
 });
-test('Replace on screen follows rules saved elsewhere, but not over a new rule', async () => {
+test('the window follows rules saved elsewhere, but not over a new rule', async () => {
   const f = fixture([rule()], true); const event = title => ({ data: JSON.stringify({ id: 'e', source: 'match_replace', title }) });
-  f.state.activeTool = 'proxy'; f.state.activeProxyTab = 'http-history';
-  f.c.followMatchReplaceChange(event('Rules updated')); assert.equal(f.requests.length, 0, 'not on screen');
-  f.state.activeProxyTab = 'replace';
+  // On any screen: the Fuzzer says whether rules change its requests.
+  f.state.activeTool = 'fuzzer'; let shown = 0; f.c.scheduleFuzzerSetupRender = () => { shown += 1; };
   f.c.followMatchReplaceChange(event('Rules applied')); assert.equal(f.requests.length, 0, 'logged for each request a rule changes');
   f.c.followMatchReplaceChange(event('Rules updated')); f.respond(0, [rule(), rule({ id: 'c' })]); await tick();
-  assert.deepEqual(f.state.matchReplaceRules.map(r => r.id), ['rule-a', 'c']);
+  assert.deepEqual(f.state.matchReplaceRules.map(r => r.id), ['rule-a', 'c']); assert.equal(shown, 1);
   // New rule is clicked while the rules are being read.
   f.c.followMatchReplaceChange(event('Rules updated')); f.c.createNewMatchReplaceRule(); f.respond(1, [rule()]); await tick();
   assert.equal(f.state.matchReplaceRules[0].id, 'new-rule');

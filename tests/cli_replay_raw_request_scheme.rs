@@ -151,6 +151,63 @@ async fn a_raw_request_follows_the_cli_scheme_on_an_ip_address_host() {
     }
 }
 
+/// The URL in a request line names where the request is to go. The `Host` of a
+/// request does not: a tab keeps its target under another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_file_with_a_whole_url_moves_the_tab_to_it() {
+    let fixture = Fixture::start("replay-whole-url").await;
+    let named = format!("127.0.0.1:{}", fixture.upstream_port);
+    let file = fixture.dir.join("request.txt");
+    let file = file.to_str().unwrap();
+    std::fs::write(file, format!("GET /raw HTTP/1.1\r\nHost: {named}\r\n\r\n")).unwrap();
+    let open = [
+        "replay",
+        "open",
+        "--request-file",
+        file,
+        "--scheme",
+        "http",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "9",
+        "--yes",
+    ];
+    let (ok, opened) = fixture.command(&open).await;
+    assert!(ok, "{opened}");
+    let tab = tab_id(&opened);
+
+    for (target, options, port) in [
+        ("/raw".to_string(), vec![], "9".to_string()),
+        (
+            format!("http://{named}/raw"),
+            vec![],
+            fixture.upstream_port.to_string(),
+        ),
+        (
+            format!("http://{named}/raw"),
+            vec!["--port", "9"],
+            "9".to_string(),
+        ),
+    ] {
+        std::fs::write(
+            file,
+            format!("GET {target} HTTP/1.1\r\nHost: {named}\r\n\r\n"),
+        )
+        .unwrap();
+        let mut update = vec!["replay", "update", "--tab-id", &tab, "--request-file", file];
+        update.extend(&options);
+        update.push("--yes");
+        let (ok, updated) = fixture.command(&update).await;
+        assert!(ok, "{updated}");
+        let updated = updated.get("data").unwrap_or(&updated);
+        assert_eq!(
+            updated["target_port"], port,
+            "{target} {options:?}: {updated}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fuzzer_template_follows_the_cli_scheme_on_an_ip_address_host() {
     let fixture = Fixture::start("fuzzer-scheme").await;

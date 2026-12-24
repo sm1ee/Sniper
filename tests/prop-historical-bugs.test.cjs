@@ -32,7 +32,7 @@ test("prop: splitRawHttpMessage splits on the FIRST blank line even when body ha
   }
 });
 
-test("prop: parseEditableRawRequest handles autoContentLength UTF-8 byte lengths, rejects mismatched Content-Length when manual, and preserves duplicate headers", () => {
+test("prop: parseEditableRawRequest handles autoContentLength UTF-8 byte lengths, keeps a mismatched Content-Length when manual, and preserves duplicate headers", () => {
   const c = loadFunctions(
     [
       "buildEditableRawRequest",
@@ -109,12 +109,10 @@ test("prop: parseEditableRawRequest handles autoContentLength UTF-8 byte lengths
     const autoCl = autoParsed.headers.find((h) => h.name.toLowerCase() === "content-length");
     assert.equal(autoCl?.value, String(exactBytes));
 
-    // When autoContentLength=false, mismatched Content-Length must throw instead of silently
-    // corrupting framing on the wire.
-    assert.throws(
-      () => c.parseEditableRawRequest(staleRaw, staleReq, false, { autoContentLength: false }),
-      /Content-Length/
-    );
+    // When autoContentLength=false, a mismatched Content-Length is what the
+    // person wrote, and it is kept.
+    const manual = c.parseEditableRawRequest(staleRaw, staleReq, false, { autoContentLength: false });
+    assert.equal(manual.headers.at(-1).value, staleReq.headers.at(-1).value);
   }
 });
 

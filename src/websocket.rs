@@ -9,9 +9,10 @@ use chrono::{DateTime, Utc};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
+use crate::agent::hidden::Unseen;
 use crate::model::{
-    websocket_total_frame_count, MessageRecord, WebSocketFrameRecord, WebSocketSessionRecord,
-    WebSocketSessionSummary,
+    websocket_total_frame_count, MessageRecord, WebSocketFrameKind, WebSocketFrameRecord,
+    WebSocketSessionRecord, WebSocketSessionSummary,
 };
 
 const MAX_WEBSOCKET_BROADCAST_CAPACITY: usize = 4096;
@@ -155,6 +156,8 @@ pub struct WebSocketListFilters {
     pub excluded_scope_patterns: Vec<String>,
     pub in_scope_only: bool,
     pub live_only: bool,
+    /// What the agent that asks is not shown.
+    pub unseen: Option<Unseen>,
 }
 
 impl WebSocketStore {
@@ -523,7 +526,9 @@ fn normalize_restored_frame_previews(frames: &mut [WebSocketFrameRecord]) {
 
 fn normalize_restored_utf8_frame(frame: &mut WebSocketFrameRecord) {
     let preview_len = frame.body_preview.len();
-    if frame.body_size < preview_len {
+    // The preview of a close frame is words for it, not its bytes.
+    let shows_bytes = !matches!(frame.kind, WebSocketFrameKind::Close);
+    if shows_bytes && frame.body_size < preview_len {
         frame.body_size = preview_len;
     }
     if preview_len <= WEBSOCKET_CAPTURE_PREVIEW_BYTES {
@@ -682,7 +687,9 @@ fn websocket_summary_matches_filters(
         return false;
     }
     if let Some(query) = normalized_query {
-        if !websocket_summary_search_haystack(summary).contains(query) {
+        let says = websocket_summary_search_haystack(summary);
+        let is_seen = |unseen: &Unseen| unseen.row(&says, &summary.path).contains(query);
+        if !says.contains(query) || !filters.unseen.as_ref().is_none_or(is_seen) {
             return false;
         }
     }

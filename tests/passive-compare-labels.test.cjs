@@ -10,7 +10,7 @@ function fixture(items = []) {
     compareLoadGeneration: 0, compareBaseId: null, compareBaseSessionId: null,
     compareBaseRecord: record("base", 1201), compareTargetRecord: record("target", 1302), compareActiveTab: "request",
     currentSessionId: () => "saved-session", getHistoryItem: id => itemMap.get(id),
-    document: { getElementById(id) { if (!nodes.has(id)) nodes.set(id, {}); return nodes.get(id); }, querySelectorAll: () => [] },
+    document: { getElementById(id) { if (!nodes.has(id)) nodes.set(id, { hidden: true, classList: { remove(name) { if (name === "hidden") nodes.get(id).hidden = false; } } }); return nodes.get(id); }, querySelectorAll: () => [] },
     buildRawRequest: row => `Saved request ${row.id}`, buildRawResponse: row => `Saved response ${row.id}`,
     computeUnifiedDiff: () => "Saved fixture diff", renderDiffHtml: text => text,
   });
@@ -33,7 +33,7 @@ test("choosing a base absent from the cache clears the previous base's button la
   await f.c.setCompareBase("old-base");
   await f.c.setCompareBase("uncached-base");
   assert.equal(f.nodes.get("compareWithBaseBtn").textContent, "Compare with base");
-  assert.equal(f.nodes.get("compareWithBaseBtn").disabled, false);
+  assert.equal(f.nodes.get("compareWithBaseBtn").hidden, false);
   assert.equal(f.c.compareBaseId, "uncached-base");
 });
 

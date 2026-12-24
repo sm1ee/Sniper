@@ -66,7 +66,7 @@ function fixture(overrides = {}) {
   ], {
     state, els, document, HTMLElement,
     activeConfirmDialog: null, compareLoadGeneration: 0, displaySettingsReturnFocus: null, filterSettingsReturnFocus: null, filterSettingsEditedControls: new Set(),
-    displaySettingsPreviewActive: false, displaySettingsEditedControls: new Set(), wsFrameContextMenuTarget: null, browserMenu: null,
+    displaySizeTyped: false, wsFrameContextMenuTarget: null, browserMenu: null,
     window: { getComputedStyle: () => ({ visibility: "visible" }) },
     hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {}, renderShortcutReference() {}, loadVulndataStatus() {}, selectSettingsTab() {},
     hydrateFilterForm() {}, saveDisplaySettingsFromForm() {}, applyFilterSettings() {}, closeCurlImportModal() {},
@@ -287,15 +287,13 @@ function paneCloseFixture() {
   const frameDetailPanel = element(), frameDetailClose = element(), frameChild = element();
   frameDetailPanel.children = [frameDetailClose, frameChild];
   const frames = element(-1, "-1"), fallback = element(), outside = element();
-  const railTabs = [element(), element()];
-  railTabs[0].dataset.inspectorTab = "inspector";
-  railTabs[1].dataset.inspectorTab = "notes";
-  const els = { closeInspectorButton, frameDetailPanel, frameDetailClose, frameDetailResizer: element(), websocketFramesBody: element() };
-  const state = { activeInspectorTab: "inspector", inspectorCollapsed: false, selectedFrameIdx: 7, wsKeyboardFocus: "frames" };
+  const inspectorRailButton = element();
+  const els = { closeInspectorButton, inspectorRailButton, frameDetailPanel, frameDetailClose, frameDetailResizer: element(), websocketFramesBody: element() };
+  const state = { inspectorCollapsed: false, selectedFrameIdx: 7, wsKeyboardFocus: "frames" };
   document.getElementById = id => { assert.equal(id, "websocketFramesColumn"); return frames; };
   document.querySelector = selector => { assert.equal(selector, ".main-tab.active"); return fallback; };
   const context = loadFunctions(["focusPaneCloseTarget", "restoreModalFocus", "hideFrameDetail"], {
-    document, els, state, railTabs,
+    document, els, state,
     window: { getComputedStyle: target => ({ visibility: target.visibility }) },
     renderInspectorPanels() { inspector.visible = false; },
   });
@@ -305,21 +303,19 @@ function paneCloseFixture() {
     assert.ok(start >= 0 && end > start);
     vm.runInContext(appSource.slice(start, end), context);
   }
-  return { document, context, els, state, railTabs, inspector, inspectorChild, frameChild, frames, fallback, outside, element };
+  return { document, context, els, state, inspector, inspectorChild, frameChild, frames, fallback, outside, element };
 }
 
-for (const tab of ["inspector", "notes"]) {
-  for (const origin of ["button", "descendant", "outside"]) {
-    test(`explicit Inspector Close returns ${origin} focus only when owned, to active ${tab} rail`, () => {
-      const f = paneCloseFixture(); f.state.activeInspectorTab = tab;
-      const before = origin === "button" ? f.els.closeInspectorButton : origin === "descendant" ? f.inspectorChild : f.outside;
-      before.focus(); f.els.closeInspectorButton.click();
-      assert.equal(f.state.inspectorCollapsed, true);
-      const expected = origin === "outside" ? before : f.railTabs.find(item => item.dataset.inspectorTab === tab);
-      assert.equal(f.document.activeElement, expected);
-      if (origin !== "outside") assert.equal(expected.focusOptions.preventScroll, true);
-    });
-  }
+for (const origin of ["button", "descendant", "outside"]) {
+  test(`explicit Inspector Close returns ${origin} focus only when owned, to the rail`, () => {
+    const f = paneCloseFixture();
+    const before = origin === "button" ? f.els.closeInspectorButton : origin === "descendant" ? f.inspectorChild : f.outside;
+    before.focus(); f.els.closeInspectorButton.click();
+    assert.equal(f.state.inspectorCollapsed, true);
+    const expected = origin === "outside" ? before : f.els.inspectorRailButton;
+    assert.equal(f.document.activeElement, expected);
+    if (origin !== "outside") assert.equal(expected.focusOptions.preventScroll, true);
+  });
 }
 for (const origin of ["button", "descendant", "outside"]) {
   test(`explicit frame Close restores ${origin} focus only when owned without changing navigation mode`, () => {
@@ -351,11 +347,20 @@ test("generic frame hiding never restores focus, including a focused detail desc
   assert.equal(f.document.activeElement, f.frameChild);
   assert.equal(f.state.wsKeyboardFocus, "frames");
 });
-test("pane Close captures active rail before rendering changes active Inspector state", () => {
-  const f = paneCloseFixture(); f.state.activeInspectorTab = "notes";
-  f.context.renderInspectorPanels = () => { f.state.activeInspectorTab = "inspector"; };
-  f.inspectorChild.focus(); f.els.closeInspectorButton.click();
-  assert.equal(f.document.activeElement, f.railTabs[1]);
+test("the rail opens and closes the Inspector, and is marked only while it is open", () => {
+  const button = { attributes: {}, classList: { toggle(name, on) { assert.equal(name, "active"); button.active = on; } },
+    setAttribute(name, value) { this.attributes[name] = value; }, addEventListener(type, run) { this.press = run; } };
+  const state = { inspectorCollapsed: true }, classes = new Set(["inspector-collapsed"]);
+  const context = loadFunctions(["renderInspectorPanels"], { state, slideIn() {}, els: { inspectorRailButton: button, lowerWorkbench: {
+    querySelector: () => null,
+    classList: { contains: name => classes.has(name), toggle(name, on) { if (on) classes.add(name); else classes.delete(name); } },
+  } } });
+  const start = appSource.indexOf('  els.inspectorRailButton.addEventListener("click", () => {');
+  vm.runInContext(appSource.slice(start, appSource.indexOf("\n  });", start) + 6), context);
+  for (const open of [true, false, true]) {
+    button.press();
+    assert.deepEqual([classes.has("inspector-collapsed"), button.active, button.attributes["aria-expanded"]], [!open, open, String(open)]);
+  }
 });
 test("explicit pane Close controls are named and Frames is programmatic-only with inset focus styling", () => {
   const fs = require("node:fs"), path = require("node:path");

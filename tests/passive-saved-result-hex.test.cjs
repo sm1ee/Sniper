@@ -29,7 +29,7 @@ function record(side, message) {
 }
 
 function head(side) {
-  return side === "request" ? "POST /saved HTTP/1.1\nhost: example.com" : "HTTP/2 200";
+  return side === "request" ? "POST /saved HTTP/1.1" : "HTTP/2 200";
 }
 
 function dumpBytes(text) {
@@ -59,7 +59,7 @@ for (const side of ["request", "response"]) {
       const expected = Buffer.concat([Buffer.from(head(side)), ...(body.length ? [Buffer.from("\n\n"), body] : [])]);
       assert.deepEqual(dumpBytes(pane.text), Array.from(expected));
       assert.equal(pane.options.mode, "hex");
-      assert.equal(pane.text.includes("\n\n[preview truncated]"), preview_truncated);
+      assert.equal(pane.text.includes("\n\n[body incomplete]"), preview_truncated);
       assert.equal(JSON.stringify(saved), original);
     });
   }
@@ -70,7 +70,7 @@ for (const side of ["request", "response"]) {
     f.c.renderFuzzerDetailPanes(saved);
     const pane = f.panes.get(side === "request" ? "fuzzerDetailReq" : "fuzzerDetailRes");
     assert.deepEqual(dumpBytes(pane.text), Array.from(Buffer.from(head(side))));
-    assert.match(pane.text, /\n\n\[Invalid base64 preview; body bytes unavailable\]\n\n\[preview truncated\]$/);
+    assert.match(pane.text, /\n\n\[Invalid base64 preview; body bytes unavailable\]\n\n\[body incomplete\]$/);
   });
 
   for (const mode of ["raw", "pretty"]) {

@@ -190,8 +190,9 @@ for (const stage of ['loading', 'loaded', 'error']) for (const shiftKey of [fals
   const f = fixture(), read = f.open();
   if (stage === 'loaded') await f.load(read);
   if (stage === 'error') { read.reject(new Error('Synthetic unavailable')); await tick(); }
-  const first = stage === 'loaded' ? f.modal.querySelector('summary') : f.control('close');
-  const last = f.control('close');
+  // The cross stands first; Copy and Open in Swagger Editor are off until there is a document.
+  const first = f.control('close');
+  const last = f.control(stage === 'loaded' ? 'editor' : 'close');
   (shiftKey ? first : last).focus();
   assert.equal(f.key('Tab', f.document.activeElement, { shiftKey }).defaultPrevented, true);
   assert.equal(f.document.activeElement, shiftKey ? last : first);
@@ -277,7 +278,7 @@ for (const reason of ['detached', 'hidden', 'disabled']) test(`API Docs Close fa
 for (const shiftKey of [false, true]) test(`API Docs recovers ${shiftKey ? 'Shift+Tab' : 'Tab'} from outside focus`, async () => {
   const f = fixture(); await f.load(f.open()); f.opener.focus();
   assert.equal(f.key('Tab', f.opener, { shiftKey }).defaultPrevented, true);
-  assert.equal(f.document.activeElement, shiftKey ? f.control('close') : f.modal.querySelector('summary'));
+  assert.equal(f.document.activeElement, f.control(shiftKey ? 'editor' : 'close'));
 });
 test('a confirmation keeps Escape priority even if focus was left in API Docs', async () => {
   const f = fixture(); await f.load(f.open()); let closed = 0;

@@ -32,10 +32,10 @@ test("both intercept queues use readable fixed columns and flexible Host/Path", 
     }
     if (id === "responseInterceptTable") assert.match(table, /<th class="iq-col-status">/);
   }
-  assert.equal(width(".iq-col-method"), 80);
+  assert.equal(width(".iq-col-method"), 72);
   assert.equal(width(".iq-col-status"), 70);
   // The time of day and no date.
-  assert.equal(width(".iq-col-time"), 88);
+  assert.equal(width(".iq-col-time"), 76);
   for (const name of ["host", "path"]) assert.match(rule(`.iq-col-${name}`), /width:\s*auto;/);
 });
 

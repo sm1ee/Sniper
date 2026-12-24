@@ -17,7 +17,7 @@ const c = loadFunctions([
   'encodeCurlDataUrlencode', 'curlDataBinaryBodyIsPlainText', 'appendCurlGetQuery',
   'parseEditableRawRequest', 'splitRawHttpMessage', 'parseReplayHttpVersionToken',
   'headerValue', 'normalizedHeaders', 'headerNameEquals', 'editableRequestBodyLength', 'validateRawHttpBodyFraming',
-  'replayRequestToFormat', 'replayRequestToCurl', 'replayExportBlockedReason', 'getReplayExportTarget',
+  'replayRequestToFormat', 'replayExportBlockedReason', 'getReplayExportTarget',
   'deriveRepeaterRequest', 'getRepeaterTargetConfig', 'cloneEditableRequest',
   'recordToFormat', 'historyRequestExportBlockedReason', 'buildRawRequest', 'buildRawRequestHead', 'renderBody', 'safeDecodeBase64', 'mergeHeaders',
 ], {
@@ -50,7 +50,7 @@ for (const newline of ['\n', '\r\n']) {
         assert.ok(output, `${format}: ${toasts.at(-1)?.[0]}`);
         assert.doesNotMatch(output, /--data-raw|data =|body:|-Body /);
       }
-      const imported = c.parseCurlCommand(c.replayRequestToCurl(replayTab));
+      const imported = c.parseCurlCommand(c.replayRequestToFormat('curl', replayTab));
       assert.equal(imported.method, method);
       assert.equal(imported.path, '/ordinary?key=one&key=two');
       assert.equal(c.parseRequestForExport(imported.requestText, imported.scheme, imported.host, imported.port).bodyProvided, false);

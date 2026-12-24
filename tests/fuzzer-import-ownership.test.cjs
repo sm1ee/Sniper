@@ -29,7 +29,7 @@ function fixture() {
   scheduleWorkspaceStateSave(){effects.push('save');},renderToolPanels(){els.fuzzerPayloadsEditor.value=state.fuzzerPayloadsText;effects.push('render-panels');},renderFuzzer(){els.fuzzerPayloadsEditor.value=state.fuzzerPayloadsText;},
   renderEmptyDetail(){effects.push('empty-history-detail');},renderDetail(r){effects.push('render-history:'+r.id);},
   fuzzerRequestTextForAction:()=>state.fuzzerRequestText,parseFuzzerRequestTemplate:()=>({...state.fuzzerBaseRequest}),
-  fuzzerPayloadTextWithinLimits:value=>value.split('\n'),SniperFuzzerWorkflow:{preflight:()=>({valid:true})},
+  fuzzerPayloadTextWithinLimits:value=>value.split('\n'),SniperFuzzerWorkflow:{...require('../web/fuzzer-workflow.js'),preflight:()=>({valid:true})},
   fuzzerTargetAuthorityFromRequestText:()=> 'https://example.com',activeFuzzerTargetForRequest:()=>state.fuzzerTarget,replayHttpVersionFromText:()=> 'HTTP/1.1',
   flushWorkspaceStateForReplayAction:async()=>1,expectedActiveSessionIdForWrite:v=>v,
   scheduleRefresh(){effects.push('refresh');},WorkspaceStateConflictError:class extends Error{},console,
@@ -51,10 +51,11 @@ const begin = (f, route) => {
 };
 const source = route => rec(route === 'findings' ? 'finding-a' : 'history-a');
 
-test('Findings import preserves prepared payload bytes, replaces request source and clears old target', async () => {
+test('Findings import preserves prepared payload bytes, replaces request source and old target', async () => {
  const f=fixture(),p=begin(f,'findings');f.reads[0].resolve(response(rec()));assert.equal(await p,true);
  assert.equal(f.state.fuzzerPayloadsText,'prepared-one\nprepared-two');assert.equal(f.els.fuzzerPayloadsEditor.value,f.state.fuzzerPayloadsText);
- assert.equal(f.state.fuzzerTarget,null);assert.equal(f.state.fuzzerTargetRequestText,null);assert.equal(f.state.fuzzerSourceTransactionId,'finding-a');
+ // The server the finding's own request went to.
+ assert.deepEqual({...f.state.fuzzerTarget},{scheme:'https',host:'example.com',port:'443'});assert.equal(f.state.fuzzerTargetRequestText,'https://example.com');assert.equal(f.state.fuzzerSourceTransactionId,'finding-a');
 });
 
 test('Findings cannot invalidate a running Fuzzer, and the original result remains owned', async () => {

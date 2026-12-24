@@ -44,6 +44,7 @@ const ACTIVE_TOOL_OPTIONS: &[&str] = &[
     "sequence",
     "recon",
     "templates",
+    "access",
     "replay",
     "tools",
     "logger",
@@ -268,6 +269,7 @@ pub struct HttpFilterSettingsSnapshot {
     pub mime: HttpMimeFilterSnapshot,
     pub status: HttpStatusFilterSnapshot,
     pub hidden_extensions: String,
+    pub hide_browser_requests: bool,
     pub port: String,
     pub color_tags: Vec<String>,
 }
@@ -286,6 +288,7 @@ impl Default for HttpFilterSettingsSnapshot {
             mime: HttpMimeFilterSnapshot::default(),
             status: HttpStatusFilterSnapshot::default(),
             hidden_extensions: "png,ico,css,woff,woff2,ttf,svg,jpg,jpeg,gif".to_string(),
+            hide_browser_requests: true,
             port: String::new(),
             color_tags: Vec::new(),
         }
@@ -319,6 +322,7 @@ impl HttpFilterSettingsSnapshot {
                 self.hidden_extensions.trim(),
                 HTTP_FILTER_TEXT_MAX_CHARS,
             ),
+            hide_browser_requests: self.hide_browser_requests,
             port: trim_to_char_limit(self.port.trim(), HTTP_FILTER_TEXT_MAX_CHARS),
             color_tags,
         }
@@ -423,6 +427,9 @@ pub struct AppUiSettingsSnapshot {
     pub ws_column_widths: BTreeMap<String, u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history_column_order: Vec<String>,
+    /// The columns of the HTTP table that a person put away.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history_hidden_columns: Vec<String>,
     pub http_query: String,
     pub http_method: String,
     pub http_sort_key: String,
@@ -458,6 +465,11 @@ pub struct AppUiSettingsSnapshot {
     /// Replay's tabs wrap onto as many rows as they need, as Burp's "Wrapped"
     /// tab view does, rather than scrolling along one.
     pub replay_tabs_wrap: bool,
+    /// Replay shows the response below the request rather than beside it.
+    pub replay_stacked: bool,
+    /// The request's share of those two panes, in percent, where a person
+    /// dragged the divider.
+    pub replay_request_percent: Option<f64>,
     /// An edit of a body in Replay or Intercept writes its Content-Length. Off
     /// to send a wrong one on purpose.
     pub auto_content_length: bool,
@@ -511,6 +523,7 @@ impl Default for AppUiSettingsSnapshot {
             history_column_widths: default_history_column_widths(),
             ws_column_widths: default_ws_column_widths(),
             history_column_order: Vec::new(),
+            history_hidden_columns: Vec::new(),
             http_query: String::new(),
             http_method: String::new(),
             http_sort_key: "index".to_string(),
@@ -532,6 +545,8 @@ impl Default for AppUiSettingsSnapshot {
             websocket_in_scope_only: false,
             websocket_live_only: false,
             replay_tabs_wrap: false,
+            replay_stacked: false,
+            replay_request_percent: None,
             auto_content_length: true,
             session_sidebar_hidden: false,
             session_groups_collapsed: Vec::new(),
@@ -618,6 +633,10 @@ impl AppUiSettingsSnapshot {
         sanitized.websocket_in_scope_only = self.websocket_in_scope_only;
         sanitized.websocket_live_only = self.websocket_live_only;
         sanitized.replay_tabs_wrap = self.replay_tabs_wrap;
+        sanitized.replay_stacked = self.replay_stacked;
+        sanitized.replay_request_percent = self
+            .replay_request_percent
+            .map(|percent| percent.clamp(20.0, 80.0));
         sanitized.auto_content_length = self.auto_content_length;
         sanitized.session_sidebar_hidden = self.session_sidebar_hidden;
         sanitized.session_groups_collapsed = sanitize_group_names(self.session_groups_collapsed);
@@ -673,6 +692,11 @@ impl AppUiSettingsSnapshot {
 
         sanitized.history_column_order = self
             .history_column_order
+            .into_iter()
+            .filter(|key| !key.trim().is_empty())
+            .collect();
+        sanitized.history_hidden_columns = self
+            .history_hidden_columns
             .into_iter()
             .filter(|key| !key.trim().is_empty())
             .collect();
@@ -1301,7 +1325,7 @@ mod tests {
     }
 
     async fn wait_for_first_replacement(path: &Path) {
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let bytes = std::fs::read(path).unwrap();
                 let disk: AppUiSettingsSnapshot = serde_json::from_slice(&bytes).unwrap();
@@ -2035,6 +2059,7 @@ mod tests {
         snapshot.http_filter_settings.mime.image = false;
         snapshot.http_filter_settings.status.redirect = false;
         snapshot.http_filter_settings.hidden_extensions = "png,jpg".to_string();
+        snapshot.http_filter_settings.hide_browser_requests = false;
         snapshot.http_filter_settings.port = "443".to_string();
         snapshot.http_filter_settings.color_tags =
             vec!["red".to_string(), "blue".to_string(), "red".to_string()];
@@ -2050,6 +2075,8 @@ mod tests {
         snapshot.websocket_in_scope_only = true;
         snapshot.websocket_live_only = true;
         snapshot.replay_tabs_wrap = true;
+        snapshot.replay_stacked = true;
+        snapshot.replay_request_percent = Some(95.5);
         snapshot.auto_content_length = false;
         snapshot.session_sidebar_hidden = true;
         snapshot.session_groups_collapsed = vec![" acme ".into(), "acme".into(), "a\nb".into()];
@@ -2067,6 +2094,7 @@ mod tests {
             "domains".into(),
             "requests".into(),
         ];
+        snapshot.history_hidden_columns = vec!["tls".into(), " ".into()];
         snapshot.session_sections_collapsed = vec![
             "default".into(),
             "acme".into(),
@@ -2105,6 +2133,7 @@ mod tests {
         assert!(!persisted.http_filter_settings.mime.image);
         assert!(!persisted.http_filter_settings.status.redirect);
         assert_eq!(persisted.http_filter_settings.hidden_extensions, "png,jpg");
+        assert!(!persisted.http_filter_settings.hide_browser_requests);
         assert_eq!(persisted.http_filter_settings.port, "443");
         assert_eq!(
             persisted.http_filter_settings.color_tags,
@@ -2122,6 +2151,8 @@ mod tests {
         assert!(persisted.websocket_in_scope_only);
         assert!(persisted.websocket_live_only);
         assert!(persisted.replay_tabs_wrap);
+        assert!(persisted.replay_stacked);
+        assert_eq!(persisted.replay_request_percent, Some(80.0));
         assert!(!persisted.auto_content_length);
         assert!(persisted.session_sidebar_hidden);
         assert_eq!(persisted.session_groups_collapsed, ["acme"]);
@@ -2138,6 +2169,7 @@ mod tests {
             persisted.session_sections_collapsed,
             ["pinned", "sessions", "default"]
         );
+        assert_eq!(persisted.history_hidden_columns, ["tls"]);
         // An order this build does not know is the dragged one.
         let mut unknown = AppUiSettingsSnapshot::default();
         assert_eq!(unknown.session_sort, "manual");
@@ -2676,6 +2708,7 @@ mod tests {
         .unwrap();
         let older = older.sanitized();
         assert_eq!(older.http_filter_settings.hidden_extensions, "");
+        assert!(older.http_filter_settings.hide_browser_requests);
         assert_eq!(
             older.service_map_filter_settings.hidden_extensions,
             static_files

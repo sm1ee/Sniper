@@ -184,6 +184,13 @@ pub fn host_matches_any(host: &str, patterns: &[String]) -> bool {
         .any(|pattern| host_matches_pattern(host, pattern))
 }
 
+/// Whether a request goes where a rule is for: its host by a pattern of Scope,
+/// and a part of its path. An empty one is any.
+pub(crate) fn is_at(host: &str, path: &str, host_pattern: &str, path_part: &str) -> bool {
+    (host_pattern.is_empty() || host_matches_pattern(host, host_pattern))
+        && path.contains(path_part)
+}
+
 /// Whether `host` is in scope given the include and exclude lists.
 ///
 /// An empty include list means every host is included, so an exclude list alone
@@ -191,6 +198,17 @@ pub fn host_matches_any(host: &str, patterns: &[String]) -> bool {
 pub fn is_host_in_scope(host: &str, include: &[String], exclude: &[String]) -> bool {
     let included = include.is_empty() || host_matches_any(host, include);
     included && !host_matches_any(host, exclude)
+}
+
+/// Whether a row is left out as one that a browser sent by itself. One to a
+/// host that the Scope names never is: that is the target, whoever sent it. An
+/// empty Scope is about every host and names none.
+pub(crate) fn is_the_browsers_own(
+    browser_request: bool,
+    include: &[String],
+    in_scope: impl FnOnce() -> bool,
+) -> bool {
+    browser_request && (include.is_empty() || !in_scope())
 }
 
 /// `*` matches any run of characters, including dots. Anchored at both ends, so

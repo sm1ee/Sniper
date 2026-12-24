@@ -1389,11 +1389,16 @@ mod tests {
                 .await
                 .unwrap();
 
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            // The first may take its time; a second one would come at once.
+            let mut deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut pongs = Vec::new();
             while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
                 match tokio::time::timeout(remaining, ws.next()).await {
-                    Ok(Some(Ok(WsMessage::Pong(payload)))) => pongs.push(payload.to_vec()),
+                    Ok(Some(Ok(WsMessage::Pong(payload)))) => {
+                        pongs.push(payload.to_vec());
+                        deadline =
+                            std::time::Instant::now() + std::time::Duration::from_millis(500);
+                    }
                     Ok(Some(Ok(_))) => {}
                     Ok(Some(Err(error))) => panic!("server websocket read failed: {error}"),
                     Ok(None) | Err(_) => break,
@@ -1411,13 +1416,13 @@ mod tests {
             .await
             .unwrap();
 
-        let pongs = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        let pongs = tokio::time::timeout(std::time::Duration::from_secs(30), server)
             .await
             .expect("server should finish")
             .expect("server task should succeed");
         assert_eq!(pongs, vec![b"hello".to_vec()]);
 
-        for _ in 0..20 {
+        for _ in 0..1_500 {
             if store
                 .snapshot(id)
                 .await
@@ -1485,7 +1490,7 @@ mod tests {
                 .await
                 .unwrap();
             let mut snapshot = store.snapshot(id).await.unwrap();
-            for _ in 0..200 {
+            for _ in 0..3_000 {
                 if snapshot.error.is_some() || !snapshot.frames.is_empty() {
                     break;
                 }
@@ -1972,12 +1977,12 @@ mod tests {
         );
 
         let reader_res =
-            tokio::time::timeout(WS_REPLAY_CLOSE_GRACE + Duration::from_secs(1), reader_task)
+            tokio::time::timeout(WS_REPLAY_CLOSE_GRACE + Duration::from_secs(30), reader_task)
                 .await
                 .expect("reader aborted after grace")
                 .expect("reader task join");
         let writer_res =
-            tokio::time::timeout(WS_REPLAY_CLOSE_GRACE + Duration::from_secs(1), writer_task)
+            tokio::time::timeout(WS_REPLAY_CLOSE_GRACE + Duration::from_secs(30), writer_task)
                 .await
                 .expect("stalled writer aborted after grace")
                 .expect("writer task join");

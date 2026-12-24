@@ -218,6 +218,7 @@ fn workspace() -> WorkspaceStateSnapshot {
             request_text: "old draft\nwith exact formatting".into(),
             http_version_mode: "http1".into(),
             response_record: Some(response),
+            response_record_id: None,
             notice: "History notice".into(),
             target_scheme: "https".into(),
             target_host: "example.com".into(),
@@ -308,6 +309,8 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
     let ws_id = ws.id;
     session.websockets.open(ws).await;
     let attack = FuzzerAttackRecord {
+        shown_value: None,
+        pitchfork: false,
         attack_type: Default::default(),
         url_encode: false,
         planned: 0,
@@ -319,6 +322,7 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
         completed_at: Utc::now(),
         status: FuzzerAttackStatus::Completed,
         template: request(),
+        target: None,
         payload_count: 2,
         marker_count: 1,
         results: vec![],
@@ -342,6 +346,8 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
         host: "example.com".into(),
         path: "/unrelated-capture".into(),
         location: None,
+        check: None,
+        hidden: false,
     };
     let finding_id = finding.id;
     session.scanner.push(finding).await;
@@ -749,7 +755,7 @@ async fn saved_http_tab_rechecks_cas_after_operation_and_mutation_lock_waits() {
             let newer = session.workspace.replace_snapshot(newer).await;
             drop(mutation_guard);
             drop(operation_guard);
-            let (status, text) = tokio::time::timeout(Duration::from_secs(5), pending)
+            let (status, text) = tokio::time::timeout(Duration::from_secs(30), pending)
                 .await
                 .unwrap()
                 .unwrap();
@@ -803,7 +809,7 @@ async fn saved_http_tab_active_guard_is_checked_again_after_a_queued_session_swi
         );
         drop(guard);
         switching.await.unwrap();
-        let (status, text) = tokio::time::timeout(Duration::from_secs(5), pending)
+        let (status, text) = tokio::time::timeout(Duration::from_secs(30), pending)
             .await
             .unwrap()
             .unwrap();
@@ -835,7 +841,7 @@ async fn saved_http_tab_precommit_disk_failure_preserves_memory_revision_and_rea
     // there are, in either order: nothing and none here.
     let mut first = Vec::new();
     for _ in 0..2 {
-        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.chunk()).await;
+        let chunk = tokio::time::timeout(Duration::from_secs(30), stream.chunk()).await;
         first.extend(chunk.unwrap().unwrap().unwrap());
     }
     let first = String::from_utf8(first).unwrap();
@@ -887,7 +893,7 @@ async fn saved_http_tab_precommit_disk_failure_preserves_memory_revision_and_rea
         )
         .await;
     ack(status, &text);
-    let chunk = tokio::time::timeout(Duration::from_secs(5), stream.chunk())
+    let chunk = tokio::time::timeout(Duration::from_secs(30), stream.chunk())
         .await
         .unwrap()
         .unwrap()

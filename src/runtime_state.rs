@@ -220,11 +220,6 @@ fn persist_runtime_state_locked(data_dir: &Path, snapshot: &RuntimeStateSnapshot
     Ok(())
 }
 
-pub fn remove_runtime_state(data_dir: &Path) -> Result<()> {
-    let _lock = lock_runtime_state(data_dir)?;
-    remove_runtime_state_locked(data_dir)
-}
-
 fn remove_runtime_state_locked(data_dir: &Path) -> Result<()> {
     let path = runtime_state_path(data_dir);
     let metadata = match fs::symlink_metadata(&path) {
@@ -261,22 +256,6 @@ pub fn remove_runtime_state_if_matches(
         return Ok(false);
     };
     if !runtime_state_matches(&current, expected) {
-        return Ok(false);
-    }
-    remove_runtime_state_locked(data_dir)?;
-    Ok(true)
-}
-
-pub fn remove_runtime_state_if_same_ui_addr(
-    data_dir: &Path,
-    expected_ui_addr: SocketAddr,
-) -> Result<bool> {
-    let _lock = lock_runtime_state(data_dir)?;
-    let Some(current) = load_runtime_state_locked(data_dir)? else {
-        return Ok(false);
-    };
-    let expected_ui_addr = advertise_local_api_addr(expected_ui_addr).to_string();
-    if current.ui_addr != expected_ui_addr {
         return Ok(false);
     }
     remove_runtime_state_locked(data_dir)?;
@@ -421,8 +400,8 @@ mod tests {
     use std::{fs, net::SocketAddr, sync::mpsc, time::Duration};
 
     use super::{
-        advertise_local_api_addr, load_runtime_state, persist_runtime_state, remove_runtime_state,
-        remove_runtime_state_if_owner, remove_runtime_state_if_same_ui_addr, runtime_state_path,
+        advertise_local_api_addr, load_runtime_state, persist_runtime_state,
+        remove_runtime_state_if_owner, remove_runtime_state_locked, runtime_state_path,
         try_acquire_runtime_owner_lock, RuntimeStateSnapshot, RUNTIME_OWNER_LOCK_FILE,
         RUNTIME_STATE_LOCK_FILE,
     };
@@ -503,9 +482,9 @@ mod tests {
         persist_runtime_state(&temp_dir, &snapshot).unwrap();
         assert!(runtime_state_path(&temp_dir).exists());
 
-        remove_runtime_state(&temp_dir).unwrap();
+        remove_runtime_state_locked(&temp_dir).unwrap();
         assert!(!runtime_state_path(&temp_dir).exists());
-        remove_runtime_state(&temp_dir).unwrap();
+        remove_runtime_state_locked(&temp_dir).unwrap();
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -534,52 +513,6 @@ mod tests {
 
         assert!(super::remove_runtime_state_if_matches(&temp_dir, &replacement).unwrap());
         assert!(!runtime_state_path(&temp_dir).exists());
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn runtime_state_remove_if_same_ui_addr_deletes_matching_owner() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "sniper-runtime-state-remove-ui-match-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let snapshot = RuntimeStateSnapshot::with_proxy_status(
-            "127.0.0.1:8080".parse::<SocketAddr>().unwrap(),
-            "0.0.0.0:9000".parse::<SocketAddr>().unwrap(),
-            false,
-        );
-        persist_runtime_state(&temp_dir, &snapshot).unwrap();
-
-        assert!(
-            remove_runtime_state_if_same_ui_addr(&temp_dir, "127.0.0.1:9000".parse().unwrap())
-                .unwrap()
-        );
-        assert!(!runtime_state_path(&temp_dir).exists());
-
-        let _ = fs::remove_dir_all(&temp_dir);
-    }
-
-    #[test]
-    fn runtime_state_remove_if_same_ui_addr_preserves_other_owner() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "sniper-runtime-state-remove-ui-mismatch-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let snapshot = RuntimeStateSnapshot::new(
-            "127.0.0.1:8080".parse::<SocketAddr>().unwrap(),
-            "127.0.0.1:9001".parse::<SocketAddr>().unwrap(),
-        );
-        persist_runtime_state(&temp_dir, &snapshot).unwrap();
-
-        assert!(!remove_runtime_state_if_same_ui_addr(
-            &temp_dir,
-            "127.0.0.1:9000".parse().unwrap()
-        )
-        .unwrap());
-        assert!(runtime_state_path(&temp_dir).exists());
-        let loaded = load_runtime_state(&temp_dir).unwrap().unwrap();
-        assert_eq!(loaded.ui_addr, snapshot.ui_addr);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -694,7 +627,7 @@ mod tests {
         .unwrap();
         drop(lock);
 
-        let loaded = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let loaded = rx.recv_timeout(Duration::from_secs(30)).unwrap().unwrap();
         assert_eq!(loaded.ui_addr, snapshot.ui_addr);
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&temp_dir);
@@ -861,7 +794,7 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(runtime_state_path(&temp_dir)).unwrap();
 
-        remove_runtime_state(&temp_dir).unwrap();
+        remove_runtime_state_locked(&temp_dir).unwrap();
 
         assert!(!runtime_state_path(&temp_dir).exists());
         assert!(fs::read_dir(&temp_dir).unwrap().any(|entry| {

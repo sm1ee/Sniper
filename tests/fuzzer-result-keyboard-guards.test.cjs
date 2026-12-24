@@ -133,7 +133,8 @@ function resultDetailFixture(count = 1) {
       Object.assign(this, { id, tagName: 'DIV', isContentEditable: false, handlers: new Map(),
         attributes: {}, innerHTML: '', textContent: '', scrollTop: 0, clientHeight: 180 });
       const classes = new Set();
-      this.classList = { add: x => classes.add(x), remove: x => classes.delete(x), contains: x => classes.has(x) };
+      this.classList = { add: x => classes.add(x), remove: x => classes.delete(x), contains: x => classes.has(x),
+        toggle: (x, on) => on ? classes.add(x) : classes.delete(x) };
     }
     addEventListener(type, callback) { this.handlers.set(type, callback); }
     setAttribute(name, value) { this.attributes[name] = value; }
@@ -228,7 +229,7 @@ for (const failure of ['HTTP 503', 'read rejection']) {
     if (failure === 'HTTP 503') f.requests[0].resolve({ ok: false, status: 503 });
     else f.requests[0].reject(new Error('Synthetic temporary read failure'));
     await tick();
-    assert.match(f.panes.get('fuzzerDetailReq'), /Failed to load transaction: 503|Synthetic temporary read failure/);
+    assert.match(f.panes.get('fuzzerDetailReq'), /Could not load the request: 503|Synthetic temporary read failure/);
     for (const key of ['ArrowUp', 'ArrowDown', ' ']) f.key(key);
     assert.equal(f.requests.length, 1);
     assert.equal(f.key('Enter').defaultPrevented, true);

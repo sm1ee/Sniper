@@ -58,7 +58,7 @@ function fixture() {
   const context = loadFunctions(['renderReplayTabs', 'toggleReplayTabPin', 'beginReplayTabRename', 'commitReplayTabRename', 'normalizeReplayTabCustomLabel', 'refreshReplayTabLabel'], {
     state, document, els, workspaceStateGeneration: 1, CSS: { escape: value => value },
     currentSessionId: () => sessionId, getReplayTabVisualOrder: () => state.replayTabs,
-    replayTabAutoLabel: tab => tab.customLabel, replayTabLabel: tab => tab.customLabel,
+    replayTabHosts() {}, replayTabAutoLabel: tab => tab.customLabel, replayTabStripLabel: tab => tab.customLabel,
     replayTabTooltipLabel: tab => tab.customLabel, escapeHtml: value => value,
     wireReplayTabDragReorder() {}, scrollActiveReplayTabIntoView() {}, scheduleWorkspaceStateSave() {},
     persistReplayTabMetadataEdit(tab, field, previous) { metadataEdits.push({ tab, field, previous, value: tab[field] }); },
@@ -249,9 +249,8 @@ function installSettingsControls(f) {
   f.els.closeDisplaySettingsButton = new f.Control('.settings-close');
   f.document.querySelector = () => f.els.openDisplaySettingsButton;
   Object.assign(f.context, {
-    compareLoadGeneration: 0, displaySettingsReturnFocus: null, displaySettingsPreviewActive: false,
-    displaySettingsEditedControls: new Set(), activeConfirmDialog: null,
-    hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {}, renderShortcutReference() {}, loadVulndataStatus() {},
+    compareLoadGeneration: 0, displaySettingsReturnFocus: null, displaySizeTyped: false, activeConfirmDialog: null,
+    hydrateDisplaySettingsForm() {}, applyDisplaySettingsState() {}, renderShortcutReference() {}, loadVulndataStatus() {}, loadCliPathStatus() {},
     saveDisplaySettingsFromForm() { assert.fail('No Settings Apply'); }, fetch() { assert.fail('No API request'); },
   });
   for (const name of ['openDisplaySettingsModal', 'closeDisplaySettingsModal', 'selectSettingsTab', 'isModalVisible', 'getActiveModalAction', 'restoreModalFocus']) {

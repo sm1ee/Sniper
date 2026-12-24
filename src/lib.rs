@@ -1,7 +1,10 @@
 #![allow(clippy::too_many_arguments)]
 
+pub mod access;
 pub mod agent;
 pub mod api;
+mod as_written;
+pub mod at_once;
 pub mod browser;
 pub mod certificate;
 pub mod cli_path;
@@ -13,11 +16,14 @@ pub mod history_selection;
 pub mod intercept;
 pub mod match_replace;
 pub mod model;
+pub mod not_called;
 pub mod oast;
 pub mod platform;
 pub mod proxy;
+pub mod recheck;
 pub mod recon;
 pub mod recon_sources;
+pub mod response_changes;
 pub mod runtime;
 pub mod runtime_state;
 pub mod saved_contract;
@@ -46,6 +52,7 @@ pub mod service_map_servers;
 pub mod service_map_technology;
 pub mod session;
 pub mod session_ports;
+pub mod sign_ins;
 pub mod skill_status;
 pub mod skills;
 pub mod special_host;
@@ -55,6 +62,7 @@ pub mod target;
 pub mod tcp_capture;
 pub mod templates;
 pub mod ui_settings;
+pub mod unread;
 pub mod upstream_peer_settings;
 pub mod upstream_proxy;
 pub mod vulndata;
@@ -114,11 +122,8 @@ pub async fn run_with_config(config: AppConfig) -> Result<()> {
             state
                 .log_info(
                     "runtime",
-                    "Sniper started",
-                    format!(
-                        "Proxy listener {} and UI listener {} are starting",
-                        proxy_addr, config.ui_addr
-                    ),
+                    "Started",
+                    format!("Proxy at {}, UI at {}", proxy_addr, config.ui_addr),
                 )
                 .await;
 
@@ -157,6 +162,7 @@ pub async fn run_with_config(config: AppConfig) -> Result<()> {
                         "Could not bind proxy to {}: {}. The UI is available but proxy capture is offline.",
                         config.proxy_addr, bind_error
                     ),
+                    "capture-settings",
                 )
                 .await;
 

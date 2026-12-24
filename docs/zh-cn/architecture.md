@@ -49,7 +49,7 @@ flowchart LR
 - `src/session_ports.rs`：按会话分配的回环代理端口，无论当前活动会话是谁都直接写入所属会话，从而支持多会话并行抓包。每个已开启端口持有该会话唯一的可写上下文，请求直接使用该上下文。端口号从 18081 起一次性分配，保存在 `session-ports.json` 中直至会话删除。该模块还维护 Sniper 自身监听器的唯一列表，所有防止连接回环回 Sniper 的守卫逻辑都读取此列表。设计细节见 [会话端口设计](../superpowers/specs/2026-11-19-session-proxy-ports-design.md)。
 - `src/model.rs`：代理、API 与其他工具共用的事务数据模型。
 - `src/scanner.rs`：被动漏洞扫描器。
-- `src/intercept.rs`、`src/match_replace.rs`：请求拦截队列与匹配替换规则。
+- `src/intercept.rs`、`src/match_replace.rs`：请求拦截队列与 Replace 规则。
 - `src/fuzzer.rs`、`src/websocket.rs`：Payload Fuzzer 引擎与 WebSocket 捕获。
 - `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP 与 UDP 中继。每个会话的监听器各自中继到一个目标，默认监听回环，在允许指定设备时可监听所有网卡，并可用 Sniper 的 CA 解密 TLS。代理会将非 TLS 且非 HTTP 的 CONNECT 隧道以及透传隧道交给它（`src/proxy.rs` 中的 `serve_connect_tunnel`）。它按有界预览记录双向读取、为 Intercept 暂留读取片段、支持对话重放，并在会话的 `tcp-history/` 下按连接各存一条记录。
 - `src/agent.rs`、`src/agent/run.rs`、`web/agent.js`：会话旁运行的代理程序。Sniper 运行已安装的 Claude Code 或 Codex，并关闭其自带工具；它只能凭该次运行的令牌通过 `sniper-cli mcp` 访问 Sniper。能否发送由服务端根据会话设置、Scope 和用户的答复决定，并在发送前再次检查，见 [Agent panel](../integrations/agent-panel.md)。
@@ -71,9 +71,11 @@ flowchart LR
 
 ### 中断的会话删除
 
-删除会话时，会先把存储目录移入 `.deleted-<session UUID>-<UUID>` 隔离目录，再提交注册表的墓碑记录。如果注册表写入与回滚同时失败，数据可能留在隔离目录中，而注册表仍列着该会话。此时下次启动会拒绝运行，并保持注册表、隔离目录以及任何正式目录原封不动。当缺失、损坏或不完整的注册表旁出现隔离目录，或存在格式异常的隔离目录名时，启动同样会中止。绝不能只因为目录看起来像残留垃圾就擅自补完一次状态不明的删除。对于注册表完好的正常删除残留，启动时仍会自动清理隔离目录。
+删除会话时，会先把存储目录移入 `.deleted-<session UUID>-<UUID>` 隔离目录，再提交注册表的墓碑记录。如果 Sniper 在两步之间结束，或注册表写入与回滚同时失败，注册表仍会列着该会话。这次删除从未提交，下次启动时会把目录放回原处。如果该会话已经又有了自己的目录，则保留该目录，被移走的那份会作为恢复的会话出现。已提交的删除所留下的隔离目录会被清理。
 
-恢复时，请先停止 Sniper 并备份整个 `sessions` 目录，因为直接删除隔离目录可能丢失原始数据。该检查只在启动时执行，因此回滚失败后仍在运行的进程仍可能重新生成部分正式存储；下次启动时会停下并同时保留两份数据。
+当注册表缺失、损坏或不完整时，无法判断删除是否已提交。此时启动会拒绝运行，并且不做任何更改。恢复时，请先停止 Sniper 并备份整个 `sessions` 目录。然后，若要保留该会话，把隔离目录改名为 `<session UUID>`；否则把它移到别处。
+
+某个会话打不开不会影响其他会话。如果它是活动会话，Sniper 会改用在它之前最后打开的会话启动。窗口加载时会说明这一点，Logger 中也会写明打不开的会话名称。除非期间激活了别的会话，下次启动时会先重新尝试打开它。
 
 ## HTTP 历史搜索
 
@@ -95,4 +97,4 @@ Sniper 生成一枚本地根 CA 并在重启间复用。GUI 与 `sniper` 主机�
 ## 已知权衡
 
 - 请求正文会先完整收集，再转发给上游。
-- HTTPS MITM 在客户端侧使用 HTTP/1.1。
+- HTTPS MITM 在客户端侧使用 HTTP/1.1，只提供 HTTP/2 的客户端（如 gRPC 客户端）除外。

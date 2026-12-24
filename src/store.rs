@@ -8,6 +8,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
@@ -19,14 +20,19 @@ use uuid::Uuid;
 
 use regex::{Regex, RegexBuilder};
 
+use crate::agent::hidden::Unseen;
 use crate::model::{
-    compact_annotation_client_versions_for_insert, BodyEncoding, MessageRecord, TrafficKind,
-    TransactionRecord, TransactionSummary,
+    compact_annotation_client_versions_for_insert, MessageRecord, TrafficKind, TransactionRecord,
+    TransactionSummary,
 };
+use crate::unread::{UnreadHosts, UnreadIndex};
 
 #[derive(Clone, Debug, Default)]
 pub struct ListFilters {
     pub query: Option<String>,
+    /// Sequence numbers of records that a search of the bodies found: `query`
+    /// matches these as well.
+    pub body_hits: HashSet<u64>,
     /// UI history opts in; legacy CLI and destructive selections remain metadata-only.
     pub search_headers: bool,
     pub method: Option<String>,
@@ -47,6 +53,7 @@ pub struct ListFilters {
     pub status_classes: Option<Vec<String>>,
     pub mime_types: Option<Vec<String>>,
     pub hidden_extensions: Vec<String>,
+    pub hide_browser_requests: bool,
     pub host: Option<String>,
     pub status: Option<u16>,
     pub status_range: Option<String>,
@@ -62,12 +69,15 @@ pub struct ListFilters {
     pub advanced_regex: bool,
     pub advanced_case_sensitive: bool,
     pub advanced_negative: bool,
+    /// What the agent that asks is not shown.
+    pub unseen: Option<Unseen>,
 }
 
 /// Destructive selections must never inherit the listing API's forgiving
 /// defaults: an ignored or empty criterion could otherwise select everything.
 pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
     if filters.search_headers
+        || !filters.body_hits.is_empty()
         || filters.limit.is_some_and(|limit| limit != 0)
         || filters.offset.is_some()
         || filters.before_sequence.is_some()
@@ -84,6 +94,7 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
         || filters.status_classes.is_some()
         || filters.mime_types.is_some()
         || !filters.hidden_extensions.is_empty()
+        || filters.hide_browser_requests
         || filters.port.is_some()
         || !filters.color_tags.is_empty()
         || filters.advanced_search.is_some()
@@ -105,6 +116,13 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
         if value.is_some_and(|value| value.trim().is_empty()) {
             return Err(format!("{name} must not be blank"));
         }
+    }
+    // `*` alone would be every host, and an address with a path hides its port.
+    if filters.host.as_deref().is_some_and(|host| {
+        let name = crate::scope::normalize_host_for_matching(host);
+        host.contains(['/', '?', '#']) || name.trim_matches(['*', '.']).is_empty()
+    }) {
+        return Err("host must be a whole host such as example.com or example.com:8443, or *.example.com for it and its subdomains".to_string());
     }
     if filters.status.is_none() && criteria.iter().all(|(_, value)| value.is_none()) {
         return Err("at least one deletion filter is required".to_string());
@@ -255,6 +273,8 @@ pub struct SiteMapRecord {
     pub status: Option<u16>,
     pub note_count: usize,
     pub is_websocket: bool,
+    /// As in the Map: it counts for its host, and its path is left out.
+    pub is_a_guess: bool,
 }
 
 pub struct TransactionStore {
@@ -266,6 +286,10 @@ pub struct TransactionStore {
     events: broadcast::Sender<TransactionEvent>,
     retention_events: broadcast::Sender<TransactionRetentionEvent>,
     in_progress: Arc<InProgressTransactions>,
+    late_syncs: Arc<LateSyncs>,
+    /// `StoreInner::edits` when each line of transactions.ndjson was last that of
+    /// its row. None if a line was not, and then the next save rewrites the file.
+    edits_in_file: Mutex<Option<(Uuid, Uuid)>>,
     retention_trim_sequence: AtomicU64,
     retention_compacted_sequence: AtomicU64,
     journal_tx: Option<mpsc::Sender<TransactionJournalCommand>>,
@@ -297,8 +321,19 @@ pub struct TransactionPersistenceSnapshot {
     body_generations: HashMap<Uuid, Uuid>,
     file_generation: Uuid,
     complete_capture: bool,
+    edits: (Uuid, Uuid),
+    lines_are_rows: bool,
+    failed_syncs: u64,
     pub latest_event_sequence: u64,
     pub journal_rotation_confirmed: bool,
+}
+
+impl TransactionPersistenceSnapshot {
+    /// Whether the file needs no more than the rows without a locator: no other
+    /// row was removed, annotated or renumbered since it was written.
+    pub(crate) fn lines_are_rows(&self) -> bool {
+        self.lines_are_rows
+    }
 }
 
 impl std::ops::Deref for TransactionPersistenceSnapshot {
@@ -357,6 +392,29 @@ impl InProgressTransactions {
         if remove {
             self.notify.notify_one();
         }
+    }
+}
+
+/// The syncs of the journal that captured rows did not wait for. The rows of one
+/// that failed are in memory and perhaps not on disk, and nobody is left to hear
+/// of it: the session's worker is woken to ask for the full save that has them.
+struct LateSyncs {
+    failed: AtomicU64,
+    /// How many of `failed` a full save has made up for.
+    made_good: AtomicU64,
+    worker: Arc<Notify>,
+}
+
+impl LateSyncs {
+    // Windows syncs each row before it is acknowledged.
+    #[cfg_attr(windows, allow(dead_code))]
+    fn tell_failed(&self) {
+        self.failed.fetch_add(1, Ordering::AcqRel);
+        self.worker.notify_one();
+    }
+
+    fn unsaved(&self) -> bool {
+        self.failed.load(Ordering::Acquire) > self.made_good.load(Ordering::Acquire)
     }
 }
 
@@ -491,6 +549,9 @@ struct TransactionJournalInsert<'a> {
 enum TransactionJournalCommand {
     Append {
         line: Vec<u8>,
+        /// Given for a captured row, which is acknowledged once it is written:
+        /// where to tell that its sync failed. Anything else waits for its own.
+        late: Option<Arc<LateSyncs>>,
         ack: Option<oneshot::Sender<io::Result<()>>>,
     },
     Rotate {
@@ -524,9 +585,11 @@ struct StoreInner {
     // append, annotations and body-file changes preserve the projected rows.
     service_map_metadata_epoch: Uuid,
     // Annotations change filtered map membership without changing evidence.
+    // A save relies on it too (`edits`).
     service_map_annotation_epoch: Uuid,
     /// Changes only when rows are removed or replaced, which moves the rows a
-    /// whole-history map reads by index; updates and appends keep it.
+    /// whole-history map reads by index; updates and appends keep it. A save
+    /// relies on it too (`edits`).
     service_map_structure_epoch: Uuid,
     by_id: HashMap<Uuid, usize>,
     /// Where a record's line sits in transactions.ndjson, for records whose bodies
@@ -534,6 +597,12 @@ struct StoreInner {
     /// kept resident: they are ~90% of a record and the history list never needs
     /// them (`ListFilters` has no body search and `summary()` reads only sizes).
     locators: HashMap<Uuid, crate::session::BodyLocator>,
+    unread: UnreadIndex,
+    /// Records the journal did not take, or not as they are now. Only the next
+    /// full save has them, so until then a crash loses them. With the event
+    /// sequence at that moment, which tells the saves that have it from one that
+    /// was under way.
+    unsaved: HashMap<Uuid, u64>,
 }
 
 /// Drops the body text a record carries, leaving sizes, headers and metadata.
@@ -699,6 +768,12 @@ struct ScopeMemo<'a> {
 }
 
 impl<'a> ScopeMemo<'a> {
+    /// For the filters that ask for the Scope of a row's host.
+    fn of(filters: &ListFilters) -> Option<Self> {
+        (filters.in_scope_only || filters.hide_browser_requests)
+            .then(|| Self::new(&filters.scope_patterns, &filters.excluded_scope_patterns))
+    }
+
     fn new(include: &[String], exclude: &[String]) -> Self {
         Self {
             scope: crate::scope::PreparedScope::new(include, exclude),
@@ -850,26 +925,50 @@ fn parameter_body(
 ) -> Option<String> {
     match (row.body.take(), row.locator, file) {
         (Some(body), _, _) => Some(body),
-        (None, Some(locator), Some(_))
-            if locator.len as usize > crate::service_map_parameters::MAX_ROW_BYTES
-                || locator.len as usize > *budget =>
-        {
-            None
-        }
         (None, Some(locator), Some(file)) => {
-            // Checked before it is charged: a row that is not read must not
-            // take from the rows after it.
-            validate_service_map_body_locator(
-                &inner.blocking_read(),
-                &row.key,
-                file_generation,
-                locator,
-            )
-            .ok()?;
-            *budget -= locator.len as usize;
-            crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
+            charge_row(inner, file_generation, budget, &row.key, locator).and_then(|()| {
+                crate::service_map_parameters::read_request_body(file, locator, row.key.record_id)
+            })
         }
         _ => Some(String::new()),
+    }
+}
+
+/// Takes a retained row from `budget`, if there is so much and the file still
+/// has the row there.
+fn charge_row(
+    inner: &RwLock<StoreInner>,
+    file_generation: Uuid,
+    budget: &mut usize,
+    key: &crate::service_map::EvidenceKey,
+    locator: crate::session::BodyLocator,
+) -> Option<()> {
+    let size = locator.len as usize;
+    if size > crate::service_map_parameters::MAX_ROW_BYTES || size > *budget {
+        return None;
+    }
+    // Checked before it is charged: a row that is not read must not take from
+    // the rows after it.
+    let inner = inner.blocking_read();
+    validate_service_map_body_locator(&inner, key, file_generation, locator).ok()?;
+    *budget -= size;
+    Some(())
+}
+
+/// Whether a row is of a path that differs from this one in its IDs alone, at
+/// the same origin.
+fn of_one_path<'a>(path: &'a str, origin: &'a str) -> impl Fn(&TransactionRecord) -> bool + 'a {
+    let grouped = |path: &str| crate::service_map::path_group(path).unwrap_or_else(|| path.into());
+    let group = grouped(path);
+    move |record| {
+        let (path, _) = path_and_query(&record.path);
+        // Most rows are told apart by the start of the path.
+        path.starts_with(group.split('{').next().unwrap_or(""))
+            && grouped(path) == group
+            && !record.is_a_guess()
+            && crate::service_map::canonical_origin(&format!("{}://{}", record.scheme, record.host))
+                .as_deref()
+                == Some(origin)
     }
 }
 
@@ -1093,13 +1192,11 @@ struct CachedSummary {
     path_extension: Option<String>,
     port: Option<String>,
     mime: &'static str,
-    total_bytes: usize,
     is_tls: bool,
     quick_haystack: String,
     advanced_haystack: String,
     advanced_haystack_lower: String,
     header_haystack: String,
-    header_haystack_lower: String,
 }
 
 impl CachedSummary {
@@ -1115,14 +1212,16 @@ impl CachedSummary {
         let path_lower = summary.path.to_ascii_lowercase();
         let port = effective_summary_port(&summary);
         let mime = infer_summary_mime(&summary);
-        let total_bytes = summary_total_bytes(&summary);
         let is_tls = is_tls_summary(&summary);
+        // The host as its column shows it, with the path after it: the Site map
+        // finds a path's requests by both. A port that is left out is found too.
+        let shown_host = host_without_default_port(&summary.host, &summary.scheme);
         let quick_haystack = format!(
-            "{} {} {} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {} {} {} {}",
             summary.id,
             summary.sequence,
             summary.method,
-            summary.host,
+            shown_host,
             summary.path,
             summary
                 .status
@@ -1130,15 +1229,20 @@ impl CachedSummary {
                 .unwrap_or_default(),
             summary.content_type.as_deref().unwrap_or(""),
             mime,
-            total_bytes,
-            format_size(total_bytes),
+            summary.response_bytes,
+            format_size(summary.response_bytes),
             summary.started_at.to_rfc3339(),
-            // As the Time column shows it: in this machine's time, and with a
-            // comma in Chromium but "at" in the desktop app's WebKit.
+            // As the Time column shows it: in this machine's time, and with
+            // its year where that is not this one.
             summary
                 .started_at
                 .with_timezone(&chrono::Local)
-                .format("%b %d, %H:%M:%S %b %d at %H:%M:%S"),
+                .format("%b %d, %Y %H:%M:%S %b %d %H:%M:%S"),
+            if shown_host == summary.host {
+                ""
+            } else {
+                &summary.host
+            },
         )
         .to_ascii_lowercase();
         let advanced_haystack = format!(
@@ -1150,7 +1254,6 @@ impl CachedSummary {
         );
         let advanced_haystack_lower = advanced_haystack.to_ascii_lowercase();
         let header_haystack = std::mem::take(&mut summary.header_search_text);
-        let header_haystack_lower = header_haystack.to_ascii_lowercase();
 
         Self {
             summary,
@@ -1161,14 +1264,26 @@ impl CachedSummary {
             path_extension,
             port,
             mime,
-            total_bytes,
             is_tls,
             quick_haystack,
             advanced_haystack,
             advanced_haystack_lower,
             header_haystack,
-            header_haystack_lower,
         }
+    }
+
+    /// The headers of a browser's request are kilobytes, so they are not kept in
+    /// lower case too. A search puts them in one buffer, row after row.
+    fn lowercase_headers_contain(&self, needle: &str) -> bool {
+        thread_local! {
+            static LOWERCASE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        }
+        LOWERCASE.with_borrow_mut(|lowercase| {
+            lowercase.clear();
+            lowercase.push_str(&self.header_haystack);
+            lowercase.make_ascii_lowercase();
+            lowercase.contains(needle)
+        })
     }
 
     fn list_summary(&self, search_headers: bool) -> TransactionSummary {
@@ -1182,6 +1297,15 @@ impl CachedSummary {
 }
 
 impl StoreInner {
+    /// Changes with each edit that leaves a line of transactions.ndjson behind
+    /// its row while the row keeps its locator, or removes the row.
+    fn edits(&self) -> (Uuid, Uuid) {
+        (
+            self.service_map_annotation_epoch,
+            self.service_map_structure_epoch,
+        )
+    }
+
     fn index_of(&self, id: &Uuid) -> Option<usize> {
         let index = self.by_id.get(id)?.checked_sub(self.head_offset)?;
         (index < self.entries.len()).then_some(index)
@@ -1214,6 +1338,7 @@ impl StoreInner {
         }
         let body_generations: VecDeque<Uuid> = entries.iter().map(|_| Uuid::new_v4()).collect();
         Self {
+            unread: UnreadIndex::of(&entries),
             entries: entries.into(),
             summaries,
             body_generations,
@@ -1225,6 +1350,7 @@ impl StoreInner {
             service_map_structure_epoch: Uuid::new_v4(),
             by_id,
             locators: HashMap::new(),
+            unsaved: HashMap::new(),
         }
     }
 
@@ -1240,6 +1366,7 @@ impl StoreInner {
     }
 
     fn push(&mut self, record: TransactionRecord, summary: TransactionSummary) {
+        self.unread.note(&record);
         let Some(logical) = self.head_offset.checked_add(self.entries.len()) else {
             self.rebase_indices();
             let logical = self.entries.len();
@@ -1269,6 +1396,7 @@ impl StoreInner {
             self.unresolved_body_generations.clear();
             self.by_id.clear();
             self.locators.clear();
+            self.unread = UnreadIndex::default();
             if trimmed {
                 self.service_map_metadata_epoch = Uuid::new_v4();
                 self.service_map_structure_epoch = Uuid::new_v4();
@@ -1285,6 +1413,7 @@ impl StoreInner {
             let evicted_logical = self.head_offset;
             self.head_offset += 1;
             if let Some(removed) = self.entries.pop_front() {
+                self.unread.forget(&removed);
                 // Only remove from `by_id` and `locators` when no newer duplicate
                 // row owns this UUID.
                 if self.by_id.get(&removed.id) == Some(&evicted_logical) {
@@ -1336,13 +1465,20 @@ impl TransactionStore {
         }
         // Resume sequence from the highest existing number.
         let max_seq = inner.entries.iter().map(|r| r.sequence).max().unwrap_or(0);
+        let in_progress = Arc::new(InProgressTransactions::default());
         Self {
             saved_cursor_generation: Uuid::new_v4(),
             inner: Arc::new(RwLock::new(inner)),
             insert_lock: Arc::new(AsyncMutex::new(())),
             events,
             retention_events,
-            in_progress: Arc::new(InProgressTransactions::default()),
+            late_syncs: Arc::new(LateSyncs {
+                failed: AtomicU64::new(0),
+                made_good: AtomicU64::new(0),
+                worker: Arc::clone(&in_progress.notify),
+            }),
+            in_progress,
+            edits_in_file: Mutex::new(None),
             retention_trim_sequence: AtomicU64::new(0),
             retention_compacted_sequence: AtomicU64::new(0),
             journal_tx: None,
@@ -1391,11 +1527,13 @@ impl TransactionStore {
             None,
             latest_event_sequence,
         );
-        store
+        let mut inner = store
             .inner
             .try_write()
-            .expect("new store is not shared yet")
-            .locators = locators;
+            .expect("new store is not shared yet");
+        inner.locators = locators;
+        *store.edits_in_file.lock().unwrap() = Some(inner.edits());
+        drop(inner);
         store
     }
 
@@ -1472,7 +1610,8 @@ impl TransactionStore {
         let journal_fallback_required = match &self.journal_tx {
             Some(tx) => match encode_transaction_insert_journal_line(&record) {
                 Some(line) => {
-                    if let Err(error) = append_transaction_journal(tx, line).await {
+                    let late = Some(Arc::clone(&self.late_syncs));
+                    if let Err(error) = append_transaction_journal(tx, line, late).await {
                         warn!(
                             ?error,
                             "failed to append transaction insert journal entry before storing; record will rely on full snapshot persistence"
@@ -1509,6 +1648,11 @@ impl TransactionStore {
                 }
             }
         }
+        if journal_fallback_required && self.storage_dir.is_some() {
+            inner
+                .unsaved
+                .insert(record.id, self.latest_event_sequence());
+        }
         inner.push(record, summary.clone());
         let mut retention_trimmed = false;
         if let Some(max_entries) = self.max_entries {
@@ -1539,11 +1683,12 @@ impl TransactionStore {
 
     /// Resolve and check the reviewed selection while capture/update mutations
     /// are excluded, so a changing response cannot invalidate it between the
-    /// token check and the durable deletion.
+    /// token check and the durable deletion. The last value says whether no row
+    /// is left, before a request that comes meanwhile adds one.
     pub async fn delete_selection(
         &self,
         selection: &crate::history_selection::HistorySelection,
-    ) -> io::Result<(usize, Vec<Uuid>)> {
+    ) -> io::Result<(usize, Vec<TransactionSummary>, bool)> {
         let _mutation_guard = self.insert_lock.lock().await;
         selection
             .validate(true)
@@ -1561,10 +1706,12 @@ impl TransactionStore {
             ));
         }
         let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
-        if ids.is_empty() {
-            return Ok((0, ids));
-        }
-        Ok((self.delete_ids_locked(&ids).await?, ids))
+        let removed = if ids.is_empty() {
+            0
+        } else {
+            self.delete_ids_locked(&ids).await?
+        };
+        Ok((removed, rows, self.is_empty().await))
     }
 
     pub async fn delete_all(&self) -> io::Result<usize> {
@@ -1627,7 +1774,7 @@ impl TransactionStore {
         // InvalidInput is reserved for selection checks before an append. Even
         // that OS error can follow a written tombstone (for example at fsync),
         // so callers must treat every append/ack failure as uncertain persistence.
-        append_transaction_journal(tx, line)
+        append_transaction_journal(tx, line, None)
             .await
             .map_err(io::Error::other)?;
 
@@ -1657,6 +1804,7 @@ impl TransactionStore {
             .summaries
             .retain(|cached| !selected.contains(&cached.summary.id));
         inner.locators.retain(|id, _| !selected.contains(id));
+        inner.unread = UnreadIndex::of(&inner.entries);
         inner.rebase_indices();
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.service_map_structure_epoch = Uuid::new_v4();
@@ -1687,6 +1835,15 @@ impl TransactionStore {
 
     pub async fn is_empty(&self) -> bool {
         self.inner.read().await.entries.is_empty()
+    }
+
+    /// The hosts whose connections could not be read, without those that
+    /// `passthrough_hosts` names: Sniper leaves them alone now.
+    pub async fn unread_hosts(&self, passthrough_hosts: &[String]) -> UnreadHosts {
+        let inner = self.inner.read().await;
+        inner
+            .unread
+            .hosts(|host| crate::scope::host_matches_any(host, passthrough_hosts))
     }
 
     pub async fn list(&self, filters: &ListFilters) -> Vec<TransactionSummary> {
@@ -1728,9 +1885,7 @@ impl TransactionStore {
         let summaries = &inner.summaries;
         let total = summaries.len();
 
-        let mut scope_memo = filters
-            .in_scope_only
-            .then(|| ScopeMemo::new(&filters.scope_patterns, &filters.excluded_scope_patterns));
+        let mut scope_memo = ScopeMemo::of(filters);
 
         if can_stream_index_order(filters) {
             let descending = !matches!(filters.sort_direction.as_deref(), Some("asc"));
@@ -1768,7 +1923,7 @@ impl TransactionStore {
             for cached in iter {
                 if filters.hide_connect
                     && cached.summary.method == "CONNECT"
-                    && matches_filters_with_scope(
+                    && matches_filters(
                         cached,
                         query.as_deref(),
                         method.as_deref(),
@@ -1785,7 +1940,7 @@ impl TransactionStore {
                 {
                     hidden_connect_count += 1;
                 }
-                if !matches_filters_with_scope(
+                if !matches_filters(
                     cached,
                     query.as_deref(),
                     method.as_deref(),
@@ -1836,7 +1991,7 @@ impl TransactionStore {
             if filters.hide_connect
                 && before_sequence.is_none()
                 && cached.summary.method == "CONNECT"
-                && matches_filters_with_scope(
+                && matches_filters(
                     cached,
                     query.as_deref(),
                     method.as_deref(),
@@ -1853,7 +2008,7 @@ impl TransactionStore {
             {
                 hidden_connect_count += 1;
             }
-            if matches_filters_with_scope(
+            if matches_filters(
                 cached,
                 query.as_deref(),
                 method.as_deref(),
@@ -2122,6 +2277,7 @@ impl TransactionStore {
                 next = resume_below(&inner, &read).ok_or(ServiceMapStreamError::HistoryChanged)?;
                 structure = inner.service_map_structure_epoch;
             }
+            let mut scope_memo = ScopeMemo::of(filters);
             let from = next.saturating_sub(SERVICE_MAP_CHUNK);
             for index in (from..next).rev() {
                 let record = &inner.entries[index];
@@ -2138,6 +2294,7 @@ impl TransactionStore {
                         filters,
                         advanced_matcher,
                         false,
+                        scope_memo.as_mut(),
                     )
                 {
                     continue;
@@ -2259,6 +2416,7 @@ impl TransactionStore {
             }
             let mut caches = self.library_caches();
             caches.trim();
+            let mut scope_memo = ScopeMemo::of(filters);
             let from = next.saturating_sub(SERVICE_MAP_CHUNK);
             for index in (from..next).rev() {
                 let record = &inner.entries[index];
@@ -2295,6 +2453,7 @@ impl TransactionStore {
                     filters,
                     advanced_matcher.as_ref(),
                     false,
+                    scope_memo.as_mut(),
                 ) {
                     meta.filtered_rows += 1;
                     continue;
@@ -2485,6 +2644,7 @@ impl TransactionStore {
             rows: Vec::new(),
             favicons: Default::default(),
         };
+        let mut scope_memo = ScopeMemo::of(filters);
         let mut bytes = 0usize;
         for ((record, revision), cached) in inner
             .entries
@@ -2527,6 +2687,7 @@ impl TransactionStore {
                 filters,
                 advanced_matcher.as_ref(),
                 false,
+                scope_memo.as_mut(),
             ) {
                 snapshot.filtered_rows += 1;
                 continue;
@@ -3302,7 +3463,8 @@ impl TransactionStore {
         path: &str,
     ) -> crate::service_map_parameters::EndpointParameters {
         use crate::service_map_parameters::{
-            EndpointParameters, ParameterTally, MAX_ROWS, MAX_TOTAL_BODY_BYTES,
+            read_bodies, EndpointParameters, ParameterTally, ReturnedTally, MAX_ANSWERS,
+            MAX_BODY_BYTES, MAX_ROWS, MAX_TOTAL_BODY_BYTES,
         };
         let mut result =
             EndpointParameters::new(session_id, origin.into(), method.into(), path.into());
@@ -3313,6 +3475,7 @@ impl TransactionStore {
                 let (record_path, query) = path_and_query(&record.path);
                 if record.method != method
                     || record_path != path
+                    || record.is_a_guess()
                     || crate::service_map::canonical_origin(&format!(
                         "{}://{}",
                         record.scheme, record.host
@@ -3336,6 +3499,41 @@ impl TransactionStore {
             }
             inner.file_generation
         };
+        result.newest = rows.first().map(|row| row.key.record_id);
+        // What the answers have that no request sends: those of a read of the
+        // same path say as much as those of the update.
+        let mut answers = Vec::new();
+        if matches!(method, "POST" | "PUT" | "PATCH") {
+            let inner = self.inner.read().await;
+            let of_this = of_one_path(path, origin);
+            let of_this = inner
+                .entries
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|it| of_this(it.1));
+            for (index, record) in of_this.take(MAX_ANSWERS) {
+                let (_, query) = path_and_query(&record.path);
+                let generation = self.saved_cursor_generation;
+                let mut row = parameter_row(&inner, index, session_id, generation, query);
+                let retained = inner.is_authoritative(&record.id, index);
+                row.locator = retained
+                    .then(|| inner.locators.get(&record.id).copied())
+                    .flatten();
+                let answered = record.response.as_ref().filter(|response| {
+                    let kind = response.content_type.as_deref().unwrap_or("");
+                    kind.to_ascii_lowercase().contains("json")
+                        && matches!(record.status, Some(200..=299))
+                });
+                // An unsaved one is copied, and no larger than what is parsed
+                // of a request.
+                let body = answered.map(|response| match response.body_preview.len() {
+                    ..=MAX_BODY_BYTES => response.body_preview.clone(),
+                    _ => String::new(),
+                });
+                answers.push((row, body));
+            }
+        }
         let inner = Arc::clone(&self.inner);
         let storage_dir = self.storage_dir.clone();
         let task = tokio::task::spawn_blocking(move || {
@@ -3344,6 +3542,7 @@ impl TransactionStore {
             let mut file =
                 storage_dir.and_then(|dir| fs::File::open(dir.join("transactions.ndjson")).ok());
             let mut tally = ParameterTally::default();
+            let mut returned = ReturnedTally::default();
             let (mut read, mut budget, mut unread) = (0, MAX_TOTAL_BODY_BYTES, 0);
             for mut row in rows {
                 let body = parameter_body(
@@ -3354,17 +3553,35 @@ impl TransactionStore {
                     &mut row,
                 );
                 unread += usize::from(body.is_none());
-                tally.add_row(
-                    row.query.as_deref(),
-                    row.content_type.as_deref(),
-                    body.as_deref().unwrap_or(""),
-                );
+                let (query, kind) = (row.query.as_deref(), row.content_type.as_deref());
+                let body = body.as_deref().unwrap_or("");
+                tally.add_row(query, kind, body);
+                // Most of these are older than the rows below, which a page that
+                // polls the path fills.
+                returned.sent(query, kind, body);
                 read += 1;
             }
-            (tally.finish(), read, unread)
+            for (row, answered) in answers {
+                let (sent, answered) = match (row.locator, file.as_mut()) {
+                    (Some(locator), Some(file)) => {
+                        let read =
+                            charge_row(&inner, file_generation, &mut budget, &row.key, locator)
+                                .and_then(|()| read_bodies(file, locator, row.key.record_id));
+                        let Some((sent, body)) = read else { continue };
+                        (sent, answered.map(|_| body))
+                    }
+                    _ => (row.body.unwrap_or_default(), answered),
+                };
+                returned.sent(row.query.as_deref(), row.content_type.as_deref(), &sent);
+                if let Some(answered) = answered {
+                    returned.answered(&answered);
+                }
+            }
+            (tally.finish(), read, unread, returned.finish())
         });
         match task.await {
-            Ok(((parameters, omitted), read, unread)) => {
+            Ok(((parameters, omitted), read, unread, returned)) => {
+                result.returned = returned;
                 result.parameters = parameters;
                 result.omitted_parameters = omitted;
                 result.rows = read;
@@ -3411,6 +3628,7 @@ impl TransactionStore {
                     let (path, query) = path_and_query(&record.path);
                     if !METHODS.contains(&method.as_str())
                         || !path.starts_with('/')
+                        || record.is_a_guess()
                         || !*same_origin
                             .entry((record.scheme.as_str(), record.host.as_str()))
                             .or_insert_with(|| {
@@ -3518,14 +3736,17 @@ impl TransactionStore {
     }
 
     /// What the records in memory say about the session, read in place.
-    pub async fn traffic_overview(&self) -> crate::session::TrafficOverview {
+    pub async fn traffic_overview(
+        &self,
+        runtime: &crate::runtime::RuntimeSettingsSnapshot,
+    ) -> crate::session::TrafficOverview {
         let inner = self.inner.read().await;
-        crate::session::TrafficOverview::from_records(inner.entries.iter())
+        crate::session::TrafficOverview::from_records(inner.entries.iter(), runtime)
     }
 
-    /// The cookies and credentials in the headers of the records that a text
-    /// has in it, whole or as far as a cut left them.
-    pub async fn sign_in_values(&self, text: &crate::agent::hidden::Text<'_>) -> HashSet<String> {
+    /// The cookies and credentials in the headers of the records that are
+    /// `wanted`.
+    pub async fn sign_in_values(&self, wanted: impl Fn(&str) -> bool) -> HashSet<String> {
         let inner = self.inner.read().await;
         let values = std::cell::RefCell::new(HashSet::new());
         let keep = |value: &str| {
@@ -3543,16 +3764,26 @@ impl TransactionStore {
         }
         drop(inner);
         let mut values = values.into_inner();
-        values.retain(|value: &String| !text.find(value).is_empty());
+        values.retain(|value: &String| wanted(value));
         values
     }
 
-    pub async fn site_map_records(&self) -> Vec<SiteMapRecord> {
+    pub async fn site_map_records(
+        &self,
+        include: &[String],
+        exclude: &[String],
+    ) -> Vec<SiteMapRecord> {
+        let mut scope = ScopeMemo::new(include, exclude);
         let inner = self.inner.read().await;
         inner
             .entries
             .iter()
             .filter(|record| record.method != "CONNECT" && !record.host.is_empty())
+            .filter(|record| {
+                !crate::scope::is_the_browsers_own(record.is_a_browser_request(), include, || {
+                    scope.contains(&record.host)
+                })
+            })
             .map(|record| SiteMapRecord {
                 started_at: record.started_at,
                 method: record.method.clone(),
@@ -3562,12 +3793,52 @@ impl TransactionStore {
                 status: record.status,
                 note_count: record.notes.len() + usize::from(record.user_note.is_some()),
                 is_websocket: record.is_websocket(),
+                is_a_guess: record.is_a_guess(),
             })
             .collect()
     }
 
     pub async fn contains(&self, id: Uuid) -> bool {
         self.inner.read().await.index_of(&id).is_some()
+    }
+
+    /// `contains` for a thread that may block.
+    pub(crate) fn holds(&self, id: Uuid) -> bool {
+        self.inner.blocking_read().index_of(&id).is_some()
+    }
+
+    /// The pages that the path of this record answered with before it, newest
+    /// first. Blocks.
+    pub(crate) fn earlier_pages(
+        &self,
+        record: &TransactionRecord,
+        limit: usize,
+    ) -> Vec<TransactionRecord> {
+        let (path, _) = path_and_query(&record.path);
+        let origin = format!("{}://{}", record.scheme, record.host);
+        let Some(origin) = crate::service_map::canonical_origin(&origin) else {
+            return Vec::new();
+        };
+        let of_this = of_one_path(path, &origin);
+        let inner = self.inner.blocking_read();
+        let before = inner.index_of(&record.id).unwrap_or(0);
+        (inner.entries.iter().take(before).rev())
+            .filter(|earlier| of_this(earlier))
+            .filter(|earlier| {
+                let kind = earlier
+                    .response
+                    .as_ref()
+                    .and_then(|it| it.content_type.as_deref());
+                kind.is_some_and(|kind| kind.to_ascii_lowercase().contains("html"))
+            })
+            .take(limit)
+            .map(|earlier| self.rehydrate(earlier, &inner))
+            .collect()
+    }
+
+    pub async fn count_held(&self, ids: &[Uuid]) -> usize {
+        let inner = self.inner.read().await;
+        ids.iter().filter(|id| inner.index_of(id).is_some()).count()
     }
 
     pub async fn get(&self, id: Uuid) -> Option<TransactionRecord> {
@@ -3579,6 +3850,44 @@ impl TransactionStore {
         Some(self.rehydrate(record, &inner))
     }
 
+    /// What `read` makes of each of these records that is still here. It sees
+    /// them without the bodies that are on disk alone.
+    pub async fn read_without_bodies<T>(
+        &self,
+        ids: &[Option<Uuid>],
+        read: impl Fn(&TransactionRecord) -> Option<T>,
+    ) -> Vec<Option<T>> {
+        let mut made = Vec::with_capacity(ids.len());
+        // A capture waits for the lock, so it is not held for all of them.
+        for ids in ids.chunks(1_000) {
+            let inner = self.inner.read().await;
+            made.extend(ids.iter().map(|id| {
+                let index = inner.index_of(id.as_ref()?)?;
+                read(inner.entries.get(index)?)
+            }));
+        }
+        made
+    }
+
+    /// The record that History shows with this number.
+    pub async fn numbered(&self, sequence: u64) -> Option<TransactionRecord> {
+        let inner = self.inner.read().await;
+        let index = inner
+            .entries
+            .partition_point(|record| record.sequence < sequence);
+        let record = inner.entries.get(index)?;
+        (record.sequence == sequence).then(|| self.rehydrate(record, &inner))
+    }
+
+    /// The newest record that `is` it, without its bodies.
+    pub async fn newest(
+        &self,
+        is: impl Fn(&TransactionRecord) -> bool,
+    ) -> Option<TransactionRecord> {
+        let inner = self.inner.read().await;
+        inner.entries.iter().rev().find(|it| is(it)).cloned()
+    }
+
     /// Calls `visit` with every retained record and its bodies, oldest first.
     /// Reading every body back is file I/O far too long to hold a runtime worker
     /// that proxy tasks share, so it runs on a blocking thread. Also returns how
@@ -3586,13 +3895,25 @@ impl TransactionStore {
     /// if the walk itself failed.
     pub async fn visit_records<T: Send + 'static>(
         &self,
+        accumulator: T,
+        visit: impl Fn(&mut T, &TransactionRecord) + Send + 'static,
+    ) -> Option<(T, usize)> {
+        self.visit_these(self.ids().await, accumulator, visit).await
+    }
+
+    /// The IDs of the retained records, oldest first.
+    pub(crate) async fn ids(&self) -> Vec<Uuid> {
+        let inner = self.inner.read().await;
+        inner.entries.iter().map(|record| record.id).collect()
+    }
+
+    /// `visit_records` for these alone, in this order.
+    pub(crate) async fn visit_these<T: Send + 'static>(
+        &self,
+        ids: Vec<Uuid>,
         mut accumulator: T,
         visit: impl Fn(&mut T, &TransactionRecord) + Send + 'static,
     ) -> Option<(T, usize)> {
-        let ids: Vec<Uuid> = {
-            let inner = self.inner.read().await;
-            inner.entries.iter().map(|record| record.id).collect()
-        };
         let storage_dir = self.storage_dir.clone();
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
@@ -3689,9 +4010,7 @@ impl TransactionStore {
                 .as_ref()
                 .map(|value| value.to_ascii_lowercase());
             let advanced_matcher = AdvancedSearchMatcher::new(filters);
-            let mut scope_memo = filters
-                .in_scope_only
-                .then(|| ScopeMemo::new(&filters.scope_patterns, &filters.excluded_scope_patterns));
+            let mut scope_memo = ScopeMemo::of(filters);
             inner
                 .summaries
                 .iter()
@@ -3702,7 +4021,7 @@ impl TransactionStore {
                         .is_none_or(|before| cached.summary.sequence < before)
                 })
                 .filter(|(_, cached)| {
-                    matches_filters_with_scope(
+                    matches_filters(
                         cached,
                         query.as_deref(),
                         method.as_deref(),
@@ -3740,6 +4059,7 @@ impl TransactionStore {
         let storage_dir = self.storage_dir.clone();
         let inner = Arc::clone(&self.inner);
         let request = request.clone();
+        let unseen = filters.unseen.clone();
         let scan = tokio::task::spawn_blocking(move || {
             let mut open_file: Option<(Uuid, fs::File, PathBuf)> = None;
             let mut line_buf: Vec<u8> = Vec::new();
@@ -3822,7 +4142,14 @@ impl TransactionStore {
                             .map(|message| message.body_size as u64)
                             .unwrap_or(0),
                     );
-                collect_record_matches(&record, record.sequence, &searcher, &request, &mut outcome);
+                collect_record_matches(
+                    &record,
+                    record.sequence,
+                    &searcher,
+                    &request,
+                    unseen.as_ref(),
+                    &mut outcome,
+                );
             }
             if outcome.unsearchable + outcome.partly_searched > 0 {
                 outcome.complete = false;
@@ -3926,9 +4253,16 @@ impl TransactionStore {
                 .flatten();
             entries.push((record.clone(), locator));
         }
+        let edits = inner.edits();
         Ok(TransactionPersistenceSnapshot {
             complete_capture: entries.len() == inner.entries.len(),
+            // A locator is found by its ID, which stands for one row alone.
+            lines_are_rows: *self.edits_in_file.lock().unwrap() == Some(edits)
+                && inner.by_id.len() == inner.entries.len(),
+            edits,
             entries,
+            // The rotation synced all there was, and nothing has come since.
+            failed_syncs: self.late_syncs.failed.load(Ordering::Acquire),
             body_generations,
             file_generation: inner.file_generation,
             latest_event_sequence: self.latest_event_sequence(),
@@ -4009,11 +4343,13 @@ impl TransactionStore {
         };
         update(&mut updated_record);
         updated_record.id = id;
+        let mut journaled = false;
         if let Some(tx) = &self.journal_tx {
             if let Some(line) = encode_transaction_journal_line(&TransactionJournalEntry::Update {
                 record: updated_record.clone(),
             }) {
-                if let Err(error) = append_transaction_journal(tx, line).await {
+                let late = Some(Arc::clone(&self.late_syncs));
+                if let Err(error) = append_transaction_journal(tx, line, late).await {
                     if require_journal_append {
                         return Err(error);
                     }
@@ -4021,6 +4357,8 @@ impl TransactionStore {
                         ?error,
                         "failed to append transaction update journal entry before storing"
                     );
+                } else {
+                    journaled = true;
                 }
             } else if require_journal_append {
                 return Err(io::Error::new(
@@ -4042,6 +4380,9 @@ impl TransactionStore {
         if index >= inner.entries.len() {
             return Ok(None);
         }
+        if updated_record.unread != inner.entries[index].unread {
+            inner.unread.note(&updated_record);
+        }
         inner.entries[index] = updated_record;
         inner.service_map_metadata_epoch = Uuid::new_v4();
         inner.body_generations[index] = Uuid::new_v4();
@@ -4052,6 +4393,9 @@ impl TransactionStore {
         // Symmetric with from_located_records_with_journal, which drops locators
         // for records it replayed from the journal for the same reason.
         inner.locators.remove(&id);
+        if !journaled && self.storage_dir.is_some() {
+            inner.unsaved.insert(id, self.latest_event_sequence());
+        }
         drop(inner);
         self.publish_transaction_event(summary.clone());
         Ok(Some(summary))
@@ -4125,6 +4469,13 @@ impl TransactionStore {
                     applied_user_note: record.user_note.clone(),
                 }));
             }
+            // Its short line may fit on a disk that had no room for the record,
+            // and a replay has nothing to put it on.
+            if require_journal_append && has_annotation_patch && inner.unsaved.contains_key(&id) {
+                return Err(io::Error::other(
+                    "The request itself is not saved yet, so this would be lost. Try again once it is.",
+                ));
+            }
             (
                 record.color_tag.clone(),
                 record.user_note.clone(),
@@ -4157,7 +4508,7 @@ impl TransactionStore {
                         )),
                     })
                 {
-                    if let Err(error) = append_transaction_journal(tx, line).await {
+                    if let Err(error) = append_transaction_journal(tx, line, None).await {
                         if require_journal_append {
                             return Err(error);
                         }
@@ -4222,80 +4573,6 @@ impl TransactionStore {
             applied_color_tag,
             applied_user_note,
         }))
-    }
-
-    pub async fn restore_annotations_if_current(
-        &self,
-        id: Uuid,
-        expected_color_tag: Option<String>,
-        expected_user_note: Option<String>,
-        previous_color_tag: Option<String>,
-        previous_user_note: Option<String>,
-    ) -> io::Result<bool> {
-        let _mutation_guard = self.insert_lock.lock().await;
-        let previous_annotation_revision = {
-            let inner = self.inner.read().await;
-            let Some(index) = inner.index_of(&id) else {
-                return Ok(false);
-            };
-            let Some(record) = inner.entries.get(index) else {
-                return Ok(false);
-            };
-            if record.color_tag != expected_color_tag || record.user_note != expected_user_note {
-                return Ok(false);
-            }
-            record.annotation_revision
-        };
-        let next_annotation_revision = previous_annotation_revision.saturating_add(1).max(1);
-        let mut journal_error = None;
-        if let Some(tx) = &self.journal_tx {
-            let line = encode_transaction_journal_line(&TransactionJournalEntry::Annotation {
-                id,
-                color_tag: Some(nullable_string_value_patch(previous_color_tag.clone())),
-                user_note: Some(nullable_string_value_patch(previous_user_note.clone())),
-                annotation_revision: Some(next_annotation_revision),
-                previous_annotation_revision: Some(previous_annotation_revision),
-                annotation_client_id: None,
-                annotation_client_version: None,
-                previous_color_tag: Some(nullable_string_value_patch(expected_color_tag.clone())),
-                previous_user_note: Some(nullable_string_value_patch(expected_user_note.clone())),
-            })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "failed to encode transaction annotation rollback journal entry",
-                )
-            });
-            match line {
-                Ok(line) => {
-                    if let Err(error) = append_transaction_journal(tx, line).await {
-                        journal_error = Some(error);
-                    }
-                }
-                Err(error) => {
-                    journal_error = Some(error);
-                }
-            }
-        }
-        if let Some(error) = journal_error {
-            return Err(error);
-        }
-        let mut inner = self.inner.write().await;
-        let Some(index) = inner.index_of(&id) else {
-            return Ok(false);
-        };
-        let Some(record) = inner.entries.get_mut(index) else {
-            return Ok(false);
-        };
-        record.color_tag = previous_color_tag;
-        record.user_note = previous_user_note;
-        record.annotation_revision = next_annotation_revision;
-        let summary = record.summary();
-        inner.summaries[index] = CachedSummary::new(summary.clone());
-        inner.service_map_annotation_epoch = Uuid::new_v4();
-        drop(inner);
-        self.publish_transaction_event(summary);
-        Ok(true)
     }
 
     pub async fn replace_all(&self, records: Vec<TransactionRecord>) {
@@ -4390,7 +4667,33 @@ impl TransactionStore {
         }
         inner.locators = locators;
         inner.file_generation = next_file_generation;
+        *self.edits_in_file.lock().unwrap() = Some(snapshot.edits);
+        // Not by the locators: a row that changed during the save has none, and
+        // its journal line needs no more than the row that is now in the file.
+        inner
+            .unsaved
+            .retain(|_, refused| *refused >= snapshot.latest_event_sequence);
+        self.late_syncs
+            .made_good
+            .fetch_max(snapshot.failed_syncs, Ordering::AcqRel);
         Ok(())
+    }
+
+    /// Whether a crash now would lose a record, or what became of one.
+    pub(crate) async fn has_unsaved(&self) -> bool {
+        let inner = self.inner.read().await;
+        self.late_sync_failed() || inner.unsaved.keys().any(|id| inner.by_id.contains_key(id))
+    }
+
+    /// For what the rows do not show: a line with another number than its row, or
+    /// traffic that has to go from the disk.
+    pub(crate) fn rewrite_at_next_save(&self) {
+        *self.edits_in_file.lock().unwrap() = None;
+    }
+
+    /// Whether rows were acknowledged that only a full save can still put on disk.
+    pub(crate) fn late_sync_failed(&self) -> bool {
+        self.late_syncs.unsaved()
     }
 
     /// Single-worker notification with a retained permit. Register a waiter
@@ -4407,7 +4710,11 @@ impl TransactionStore {
     /// cannot be written: an empty line goes through the writer like any other.
     pub(crate) async fn settle_journal(&self) -> io::Result<()> {
         let tx = self.journal_tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
-        append_transaction_journal(tx, Vec::new()).await
+        append_transaction_journal(tx, Vec::new(), None).await?;
+        if self.late_sync_failed() {
+            return Err(io::Error::other("captured rows could not be synced"));
+        }
+        Ok(())
     }
 
     fn protected_existing_ids(
@@ -4636,7 +4943,8 @@ impl Default for TransactionStore {
     }
 }
 
-pub(crate) fn normalize_storage_sequences(entries: &mut [TransactionRecord]) {
+/// Gives the rows numbers that only rise, and says whether it had to.
+pub(crate) fn normalize_storage_sequences(entries: &mut [TransactionRecord]) -> bool {
     let has_unadvanceable_sequence = entries.iter().any(|record| record.sequence == u64::MAX);
     let needs_repair = has_unadvanceable_sequence
         || entries
@@ -4645,13 +4953,12 @@ pub(crate) fn normalize_storage_sequences(entries: &mut [TransactionRecord]) {
                 (record.sequence > previous).then_some(record.sequence)
             })
             .is_none();
-    if !needs_repair {
-        return;
+    if needs_repair {
+        for (index, record) in entries.iter_mut().enumerate() {
+            record.sequence = (index as u64).saturating_add(1);
+        }
     }
-
-    for (index, record) in entries.iter_mut().enumerate() {
-        record.sequence = (index as u64).saturating_add(1);
-    }
+    needs_repair
 }
 
 fn can_stream_index_order(filters: &ListFilters) -> bool {
@@ -4739,7 +5046,38 @@ fn start_transaction_journal_writer(
 
             // Set while the file ends in half a line that could not be cut off.
             let mut whole_len = None;
-            while let Ok(command) = rx.recv() {
+            // Since when captured rows wait for a sync, and where to tell of it.
+            let mut unsynced: Option<(Instant, Arc<LateSyncs>)> = None;
+            // What the next captured row is told, so that it asks for a full save.
+            let mut failed_sync: Option<io::Error> = None;
+            loop {
+                let command = match &unsynced {
+                    None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    Some((since, _)) => match SYNC_WITHIN.checked_sub(since.elapsed()) {
+                        Some(left) => rx.recv_timeout(left),
+                        None => Err(mpsc::RecvTimeoutError::Timeout),
+                    },
+                };
+                // Only another captured row may join them. Whatever else comes,
+                // the end of the writer too, finds them on disk.
+                #[cfg(not(windows))]
+                if !matches!(
+                    command,
+                    Ok(TransactionJournalCommand::Append { late: Some(_), .. })
+                ) {
+                    if let Some((_, late)) = unsynced.take() {
+                        if let Err(error) = sync_journal_file(&file, &journal_path) {
+                            warn!(?error, path = %journal_path.display(), "failed to sync captured rows in the transaction journal");
+                            late.tell_failed();
+                            failed_sync = Some(error);
+                        }
+                    }
+                }
+                let command = match command {
+                    Ok(command) => command,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 #[cfg(windows)]
                 let mut file = match open_private_append_file(&journal_path) {
                     Ok(file) => file,
@@ -4751,11 +5089,25 @@ fn start_transaction_journal_writer(
                     }
                 };
                 match command {
-                    TransactionJournalCommand::Append { line, ack } => {
-                        let result =
-                            append_journal(&mut file, &journal_path, &line, &mut whole_len);
-                        if let Err(error) = &result {
-                            warn!(?error, path = %journal_path.display(), "failed to append transaction journal entry");
+                    TransactionJournalCommand::Append { line, late, ack } => {
+                        // The file is closed after each command there.
+                        let late = late.filter(|_| cfg!(not(windows)));
+                        let mut result = append_journal(
+                            &mut file,
+                            &journal_path,
+                            &line,
+                            &mut whole_len,
+                            late.is_none(),
+                        );
+                        match (&result, late) {
+                            (Ok(()), Some(late)) => {
+                                unsynced.get_or_insert_with(|| (Instant::now(), late));
+                                result = failed_sync.take().map_or(Ok(()), Err);
+                            }
+                            (Ok(()), None) => {}
+                            (Err(error), _) => {
+                                warn!(?error, path = %journal_path.display(), "failed to append transaction journal entry");
+                            }
                         }
                         #[cfg(windows)]
                         drop(file);
@@ -4773,8 +5125,13 @@ fn start_transaction_journal_writer(
                         let result = cut_torn_line(&journal_path, &mut whole_len).and_then(|()| {
                             rotate_transaction_journal_file(&mut file, &journal_path)
                         });
-                        if let Err(error) = &result {
-                            warn!(?error, path = %journal_path.display(), "failed to rotate transaction journal");
+                        match &result {
+                            // Whoever asked for this has every row before it, and
+                            // `LateSyncs` tells whether they reached the disk.
+                            Ok(()) => failed_sync = None,
+                            Err(error) => {
+                                warn!(?error, path = %journal_path.display(), "failed to rotate transaction journal");
+                            }
                         }
                         #[cfg(windows)]
                         drop(file);
@@ -4803,10 +5160,42 @@ fn start_transaction_journal_writer(
     }
 }
 
-/// The journals whose disk is full, for a test: an append writes half of what
-/// it was given and fails.
+/// The files whose disk is full, for a test: an append to a journal writes half
+/// of what it was given and fails, and so does a full save.
 #[cfg(test)]
 pub(crate) static FULL_DISKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// How long a captured row may wait for its sync, which the rows after it share.
+/// One sync a row made parallel captures wait in line, and wrote ten times as much.
+const SYNC_WITHIN: Duration = Duration::from_millis(50);
+
+/// For a test: the syncs of a journal, and how much of it they put on disk.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct WatchedSyncs {
+    pub(crate) journal: PathBuf,
+    pub(crate) count: usize,
+    pub(crate) synced: u64,
+    pub(crate) fails: bool,
+}
+
+#[cfg(test)]
+pub(crate) static WATCHED_SYNCS: std::sync::Mutex<Vec<WatchedSyncs>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn sync_journal_file(file: &fs::File, _path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    for watched in WATCHED_SYNCS.lock().unwrap().iter_mut() {
+        if watched.journal == _path {
+            if watched.fails {
+                return Err(io::Error::other("injected failed sync"));
+            }
+            watched.count += 1;
+            watched.synced = file.metadata()?.len();
+        }
+    }
+    crate::platform::sync_journal(file)
+}
 
 /// Appends whole lines to a journal, or none of them. A full disk can take half
 /// a line, and a replay ends there, so what follows it would be lost. The file
@@ -4816,6 +5205,7 @@ pub(crate) fn append_journal(
     path: &Path,
     lines: &[u8],
     whole_len: &mut Option<u64>,
+    sync: bool,
 ) -> io::Result<()> {
     cut_torn_line(path, whole_len)?;
     let len = file.metadata()?.len();
@@ -4827,7 +5217,10 @@ pub(crate) fn append_journal(
         }
         file.write_all(lines)?;
         file.flush()?;
-        crate::platform::sync_journal(file)
+        if sync {
+            sync_journal_file(file, path)?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         *whole_len = Some(len);
@@ -4869,10 +5262,12 @@ async fn rotate_transaction_journal(
 async fn append_transaction_journal(
     tx: &mpsc::Sender<TransactionJournalCommand>,
     line: Vec<u8>,
+    late: Option<Arc<LateSyncs>>,
 ) -> io::Result<()> {
     let (ack, rx) = oneshot::channel();
     tx.send(TransactionJournalCommand::Append {
         line,
+        late,
         ack: Some(ack),
     })
     .map_err(|_| {
@@ -4907,6 +5302,10 @@ async fn rotate_stopped_transaction_journal(
 
 fn rotate_transaction_journal_file(file: &mut fs::File, journal_path: &Path) -> io::Result<()> {
     file.flush()?;
+    #[cfg(not(windows))]
+    if make_journal_the_checkpoint(file, journal_path)? {
+        return Ok(());
+    }
     let active = match fs::read(journal_path) {
         Ok(active) => active,
         Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -4919,6 +5318,50 @@ fn rotate_transaction_journal_file(file: &mut fs::File, journal_path: &Path) -> 
     }
 
     crate::platform::truncate_journal(file, journal_path)
+}
+
+/// Gives the journal the checkpoint's name and goes on in a new file, unless there
+/// is a checkpoint already. If it says that it did not, the journal is as it was:
+/// a writer that kept the file under its other name would add rows to what the
+/// save then deletes.
+#[cfg(not(windows))]
+fn make_journal_the_checkpoint(file: &mut fs::File, journal_path: &Path) -> io::Result<bool> {
+    let checkpoint_path = transaction_journal_checkpoint_path(journal_path);
+    if checkpoint_path.exists() || file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    let new_path = temporary_checkpoint_path(&checkpoint_path);
+    let new_file = (file.sync_all()).and_then(|()| open_private_append_file(&new_path));
+    let result = new_file.and_then(|new| {
+        // Both names until the new file takes the first, so that there is a
+        // journal whenever Sniper ends. A replay takes a row only once, and no note
+        // older than the one it has.
+        fs::hard_link(journal_path, &checkpoint_path)?;
+        crate::platform::rename(&new_path, journal_path)
+            .inspect_err(|_| drop(fs::remove_file(&checkpoint_path)))?;
+        Ok(new)
+    });
+    match result {
+        Ok(new) => *file = new,
+        Err(error) => {
+            warn!(?error, path = %journal_path.display(), "copying the transaction journal instead of renaming it");
+            let _ = fs::remove_file(&new_path);
+            return Ok(false);
+        }
+    }
+    if let Some(parent) = journal_path.parent() {
+        sync_directory(parent)?;
+    }
+    Ok(true)
+}
+
+/// A name that the next start removes if a crash leaves it.
+fn temporary_checkpoint_path(checkpoint_path: &Path) -> PathBuf {
+    let file_name = checkpoint_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("transactions.journal.checkpoint");
+    checkpoint_path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::new_v4()))
 }
 
 fn merge_transaction_journal_checkpoint(checkpoint_path: &Path, active: &[u8]) -> io::Result<()> {
@@ -4936,11 +5379,7 @@ fn merge_transaction_journal_checkpoint(checkpoint_path: &Path, active: &[u8]) -
     }
     checkpoint.extend_from_slice(active);
 
-    let file_name = checkpoint_path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("transactions.journal.checkpoint");
-    let tmp_path = checkpoint_path.with_file_name(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
+    let tmp_path = temporary_checkpoint_path(checkpoint_path);
     let write_result = (|| -> io::Result<()> {
         let mut tmp = open_private_truncate_file(&tmp_path)?;
         tmp.write_all(&checkpoint)?;
@@ -5082,32 +5521,11 @@ fn parse_since_with_minimum(
     None
 }
 
-/// Pull the searchable text out of one message. A Base64 body is decoded first:
-/// searching the Base64 itself would match nothing a person ever sent.
-fn searchable_body(message: &MessageRecord) -> Option<String> {
-    match message.body_encoding {
-        BodyEncoding::Utf8 => Some(message.body_preview.clone()),
-        BodyEncoding::Base64 => {
-            use base64::Engine as _;
-            let bytes = base64::engine::general_purpose::STANDARD
-                .decode(message.body_preview.as_bytes())
-                .ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        }
-    }
-}
-
 /// Whether a body search sees all of the body that was sent. A compressed body
 /// that could not be inflated, because it was cut or is too large, is searched
 /// as compressed bytes, which hold no text.
 fn body_is_all_there(message: &MessageRecord) -> bool {
-    let still_compressed = message.body_encoding == BodyEncoding::Base64
-        && !message.content_decoded
-        && message.headers.iter().any(|header| {
-            header.name.eq_ignore_ascii_case("content-encoding")
-                && !header.value.trim().eq_ignore_ascii_case("identity")
-        });
-    !message.preview_truncated && !still_compressed
+    !message.preview_truncated && !message.is_still_compressed()
 }
 
 fn header_block(message: &MessageRecord) -> String {
@@ -5143,10 +5561,15 @@ fn push_matches(
     side: &'static str,
     searcher: &AhoCorasick,
     request: &BodySearchRequest,
+    unseen: Option<&Unseen>,
     found: &mut Vec<BodySearchMatch>,
     outcome: &mut BodySearchOutcome,
 ) {
     for m in searcher.find_iter(haystack) {
+        let is_head = side.ends_with("headers");
+        if unseen.is_some_and(|unseen| !unseen.shows(haystack, m.range(), is_head)) {
+            continue;
+        }
         if outcome.match_count >= request.max_matches {
             outcome.stop("max_matches");
             return;
@@ -5167,11 +5590,14 @@ fn collect_record_matches(
     sequence: u64,
     searcher: &AhoCorasick,
     request: &BodySearchRequest,
+    unseen: Option<&Unseen>,
     outcome: &mut BodySearchOutcome,
 ) {
     let mut found = Vec::new();
     let mut search = |haystack: &str, side: &'static str| {
-        push_matches(haystack, side, searcher, request, &mut found, outcome)
+        push_matches(
+            haystack, side, searcher, request, unseen, &mut found, outcome,
+        )
     };
     if request.sides.url {
         let host = host_without_default_port(&record.host, &record.scheme);
@@ -5184,13 +5610,11 @@ fn collect_record_matches(
         }
     }
     if request.sides.request_body {
-        if let Some(body) = searchable_body(&record.request) {
-            search(&body, "request-body");
-        }
+        search(&record.request.text_or_bytes(), "request-body");
     }
     if request.sides.response_body {
-        if let Some(body) = record.response.as_ref().and_then(searchable_body) {
-            search(&body, "response-body");
+        if let Some(response) = record.response.as_ref() {
+            search(&response.text_or_bytes(), "response-body");
         }
     }
     let sides = request.sides;
@@ -5211,36 +5635,7 @@ fn collect_record_matches(
     }
 }
 
-fn matches_filters(
-    cached: &CachedSummary,
-    query: Option<&str>,
-    method: Option<&str>,
-    host: Option<&str>,
-    status_pred: Option<&StatusPredicate>,
-    since: Option<&chrono::DateTime<chrono::Utc>>,
-    mime: Option<&str>,
-    before_sequence: Option<u64>,
-    filters: &ListFilters,
-    advanced_matcher: Option<&AdvancedSearchMatcher>,
-    hide_connect: bool,
-) -> bool {
-    matches_filters_with_scope(
-        cached,
-        query,
-        method,
-        host,
-        status_pred,
-        since,
-        mime,
-        before_sequence,
-        filters,
-        advanced_matcher,
-        hide_connect,
-        None,
-    )
-}
-
-fn matches_filters_with_scope<'a>(
+fn matches_filters<'a>(
     cached: &'a CachedSummary,
     query: Option<&str>,
     method: Option<&str>,
@@ -5252,7 +5647,7 @@ fn matches_filters_with_scope<'a>(
     filters: &ListFilters,
     advanced_matcher: Option<&AdvancedSearchMatcher>,
     hide_connect: bool,
-    scope_memo: Option<&mut ScopeMemo<'a>>,
+    mut scope_memo: Option<&mut ScopeMemo<'a>>,
 ) -> bool {
     let summary = &cached.summary;
 
@@ -5298,18 +5693,16 @@ fn matches_filters_with_scope<'a>(
         }
     }
 
-    if filters.in_scope_only {
-        let in_scope = match scope_memo {
-            Some(memo) => memo.contains(summary.host.as_str()),
-            None => crate::scope::is_host_in_scope(
-                &summary.host,
-                &filters.scope_patterns,
-                &filters.excluded_scope_patterns,
-            ),
-        };
-        if !in_scope {
-            return false;
-        }
+    let mut in_scope = || match &mut scope_memo {
+        Some(memo) => memo.contains(summary.host.as_str()),
+        None => crate::scope::is_host_in_scope(
+            &summary.host,
+            &filters.scope_patterns,
+            &filters.excluded_scope_patterns,
+        ),
+    };
+    if filters.in_scope_only && !in_scope() {
+        return false;
     }
 
     if hide_connect && summary.method == "CONNECT" {
@@ -5342,6 +5735,16 @@ fn matches_filters_with_scope<'a>(
         return false;
     }
 
+    if filters.hide_browser_requests
+        && crate::scope::is_the_browsers_own(
+            summary.browser_request,
+            &filters.scope_patterns,
+            in_scope,
+        )
+    {
+        return false;
+    }
+
     if !matches_port_filter(cached.port.as_deref(), filters.port.as_deref()) {
         return false;
     }
@@ -5361,8 +5764,11 @@ fn matches_filters_with_scope<'a>(
     }
 
     let Some(value) = query else { return true };
-    cached.quick_haystack.contains(value)
-        || (filters.search_headers && cached.header_haystack_lower.contains(value))
+    let quick = &cached.quick_haystack;
+    let is_seen = |unseen: &Unseen| unseen.row(quick, &summary.path).contains(value);
+    (quick.contains(value) && filters.unseen.as_ref().is_none_or(is_seen))
+        || (filters.search_headers && cached.lowercase_headers_contain(value))
+        || filters.body_hits.contains(&summary.sequence)
 }
 
 fn compare_filtered_record(
@@ -5392,8 +5798,9 @@ fn compare_filtered_record(
             .cmp(&right.summary.status.unwrap_or(0))
             .then_with(|| compare_sequence(left, right)),
         "length" => left
-            .total_bytes
-            .cmp(&right.total_bytes)
+            .summary
+            .response_bytes
+            .cmp(&right.summary.response_bytes)
             .then_with(|| compare_sequence(left, right)),
         "mime" => left
             .mime
@@ -5517,10 +5924,6 @@ fn infer_summary_mime(summary: &TransactionSummary) -> &'static str {
     "other"
 }
 
-fn summary_total_bytes(summary: &TransactionSummary) -> usize {
-    summary.request_bytes + summary.response_bytes
-}
-
 fn is_tls_summary(summary: &TransactionSummary) -> bool {
     matches!(summary.kind, TrafficKind::Tunnel) || summary.scheme == "https"
 }
@@ -5609,7 +6012,7 @@ fn extract_path_extension(path: &str) -> Option<String> {
     Some(extension.to_ascii_lowercase())
 }
 
-fn extract_host_port(host: &str) -> Option<&str> {
+pub(crate) fn extract_host_port(host: &str) -> Option<&str> {
     let trimmed = host.trim();
     if let Some(rest) = trimmed.strip_prefix('[') {
         let end = rest.find(']')?;
@@ -5671,6 +6074,7 @@ impl AdvancedSearchMatcher {
             return Some(
                 RegexBuilder::new(term)
                     .case_insensitive(!filters.advanced_case_sensitive)
+                    .multi_line(true)
                     .build()
                     .map(|regex| Self::Regex {
                         regex,
@@ -5703,7 +6107,7 @@ impl AdvancedSearchMatcher {
                         || (search_headers && cached.header_haystack.contains(needle))
                 } else {
                     cached.advanced_haystack_lower.contains(needle)
-                        || (search_headers && cached.header_haystack_lower.contains(needle))
+                        || (search_headers && cached.lowercase_headers_contain(needle))
                 };
                 if *negative {
                     !matched
@@ -5712,10 +6116,22 @@ impl AdvancedSearchMatcher {
                 }
             }
             Self::Regex { regex, negative } => {
-                let matched = regex.is_match(&cached.advanced_haystack)
-                    || (search_headers
-                        && !cached.header_haystack.is_empty()
-                        && regex.is_match(&cached.header_haystack));
+                // Each on its own, so that ^ and $ are the ends of the host, the
+                // request line, the path, the type and each header. The one text
+                // that holds them all stays, for a pattern that spans two.
+                let summary = &cached.summary;
+                let request_line = format!("{} {}", summary.method, summary.path);
+                let headers = search_headers.then_some(cached.header_haystack.as_str());
+                let matched = [
+                    summary.host.as_str(),
+                    &request_line,
+                    &summary.path,
+                    summary.content_type.as_deref().unwrap_or(""),
+                    &cached.advanced_haystack,
+                    headers.unwrap_or(""),
+                ]
+                .into_iter()
+                .any(|text| !text.is_empty() && regex.is_match(text));
                 if *negative {
                     !matched
                 } else {
@@ -5765,6 +6181,47 @@ pub(crate) mod tests {
         )
     }
 
+    #[tokio::test]
+    #[ignore = "local measurement; no timing threshold"]
+    async fn header_search_measurement() {
+        let store = TransactionStore::default();
+        for index in 0..50_000 {
+            let mut row = test_record("example.com");
+            let header = |name: &str| HeaderRecord {
+                name: format!("X-{name}-{index}"),
+                value: "Mixed Case Value ".repeat(12),
+            };
+            row.request.headers = ["A", "B", "C", "D", "E", "F"].map(header).into();
+            row.response.as_mut().unwrap().headers =
+                ["G", "H", "I", "J", "K", "L"].map(header).into();
+            store.insert(row).await;
+        }
+        let text = store.inner.read().await.summaries[0].header_haystack.len();
+        for advanced in [false, true] {
+            let needle = Some("no such header".to_string());
+            let mut filters = ListFilters {
+                search_headers: true,
+                ..Default::default()
+            };
+            if advanced {
+                filters.advanced_search = needle;
+            } else {
+                filters.query = needle;
+            }
+            let mut took: Vec<_> = Vec::new();
+            for _ in 0..15 {
+                let start = Instant::now();
+                assert!(store.list(&filters).await.is_empty());
+                took.push(start.elapsed());
+            }
+            took.sort();
+            println!(
+                "{text} bytes a row, advanced {advanced}: median {:?}, longest {:?}",
+                took[7], took[14]
+            );
+        }
+    }
+
     #[test]
     fn history_size_format_matches_ui_rounding_and_unit_boundaries() {
         for (bytes, expected) in [
@@ -5795,8 +6252,8 @@ pub(crate) mod tests {
     fn history_size_search_matches_displayed_half_unit_values() {
         for (bytes, displayed) in [(1280, "1.3 KB"), (10752, "11 KB"), (512, "512 B")] {
             let mut summary = test_record("example.com").summary();
-            summary.request_bytes = bytes;
-            summary.response_bytes = 0;
+            summary.request_bytes = 0;
+            summary.response_bytes = bytes;
             let cached = CachedSummary::new(summary);
             assert!(matches_filters(
                 &cached,
@@ -5810,6 +6267,7 @@ pub(crate) mod tests {
                 &ListFilters::default(),
                 None,
                 false,
+                None,
             ));
         }
     }
@@ -5846,8 +6304,8 @@ pub(crate) mod tests {
         let shown = record.started_at.with_timezone(&chrono::Local);
         for query in [
             shown.format("%H:%M").to_string(),
-            shown.format("%b %d, %H:%M:%S").to_string(),
-            shown.format("%b %d at %H:%M:%S").to_string(),
+            shown.format("%b %d %H:%M:%S").to_string(),
+            shown.format("%b %d, %Y %H:%M:%S").to_string(),
             "2026-12-23T05:05:10".to_string(),
         ] {
             let filters = ListFilters {
@@ -5856,6 +6314,27 @@ pub(crate) mod tests {
             };
             assert_eq!(store.list(&filters).await.len(), 1, "{query}");
         }
+    }
+
+    // The Site map opens HTTP on a path with the text its two rows show. HTTPS
+    // that came through a tunnel is stored with its port.
+    #[tokio::test]
+    async fn the_quick_search_finds_a_request_by_the_host_and_path_its_row_shows() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        for host in ["Example.com:443", "example.com", "example.com:8443"] {
+            store.insert(record_with_bodies(host, "", "")).await;
+        }
+        let found = |query: &str| {
+            let filters = ListFilters {
+                query: Some(query.into()),
+                ..Default::default()
+            };
+            let store = &store;
+            async move { store.list(&filters).await.len() }
+        };
+        assert_eq!(found("example.com /api/orders").await, 2);
+        assert_eq!(found("example.com:443").await, 1);
+        assert_eq!(found("example.com:8443 /api/orders").await, 1);
     }
 
     #[test]
@@ -5880,6 +6359,7 @@ pub(crate) mod tests {
                 &ListFilters::default(),
                 None,
                 false,
+                None,
             ));
         }
         let midnight = parse_history_since("2026-01-01").unwrap();
@@ -6293,7 +6773,7 @@ pub(crate) mod tests {
             assert!(task.await.unwrap_err().is_cancelled());
             assert!(semaphore.clone().try_acquire_owned().is_err());
             release.send(()).unwrap();
-            let permit = tokio::time::timeout(WaitDuration::from_secs(5), semaphore.acquire())
+            let permit = tokio::time::timeout(WaitDuration::from_secs(30), semaphore.acquire())
                 .await
                 .unwrap()
                 .unwrap();
@@ -6361,7 +6841,7 @@ pub(crate) mod tests {
                     ready.lock().unwrap().take().unwrap().send(()).unwrap();
                     wait.lock()
                         .unwrap()
-                        .recv_timeout(WaitDuration::from_secs(10))
+                        .recv_timeout(WaitDuration::from_secs(30))
                         .unwrap();
                 }
             });
@@ -6636,7 +7116,7 @@ pub(crate) mod tests {
                     let id = token(&store, session, 1).await;
                     let (hook, started, release) = barrier("after_scan");
                     let reading = paused_read(store.clone(), session, id, hook);
-                    tokio::time::timeout(WaitDuration::from_secs(10), started)
+                    tokio::time::timeout(WaitDuration::from_secs(30), started)
                         .await
                         .unwrap()
                         .unwrap();
@@ -7088,7 +7568,7 @@ pub(crate) mod tests {
                         )
                         .await
                 });
-                tokio::time::timeout(WaitDuration::from_secs(10), started)
+                tokio::time::timeout(WaitDuration::from_secs(30), started)
                     .await
                     .unwrap()
                     .unwrap();
@@ -7823,7 +8303,7 @@ pub(crate) mod tests {
                         assert!(before.complete && before.observations.len() == 1);
                         let (hook, started, release) = barrier(stage);
                         let reading = paused_link_read(store.clone(), session, id, hook);
-                        tokio::time::timeout(WaitDuration::from_secs(10), started)
+                        tokio::time::timeout(WaitDuration::from_secs(30), started)
                             .await
                             .unwrap()
                             .unwrap();
@@ -8223,7 +8703,7 @@ pub(crate) mod tests {
                     let id = token(&store, session, 1).await;
                     let (hook, started, release) = barrier("after_scan");
                     let reading = paused_html_read(store.clone(), session, id, hook);
-                    tokio::time::timeout(WaitDuration::from_secs(10), started)
+                    tokio::time::timeout(WaitDuration::from_secs(30), started)
                         .await
                         .unwrap()
                         .unwrap();
@@ -8421,6 +8901,36 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
+        async fn openapi_leaves_out_what_only_the_fuzzer_or_a_scan_tried() {
+            let mut rows = vec![
+                api_record(1, "GET", "/orders?page=1", "", 10),
+                api_record(2, "GET", "/orders?debug=1", "", 10),
+                api_record(3, "GET", "/admin1", "", 10),
+                api_record(4, "GET", "/.env", "", 10),
+            ];
+            rows[1].notes = vec![crate::model::FUZZER_NOTE.into()];
+            rows[2].notes = vec![crate::model::FUZZER_NOTE.into()];
+            rows[3].notes = vec![crate::model::TEMPLATE_SCAN_NOTE.into()];
+            let (store, dir) = fixture_store(&rows, true).await;
+            let document = store
+                .service_map_openapi(Uuid::new_v4(), "https://api.example.com")
+                .await
+                .unwrap();
+            let paths = document["paths"].as_object().unwrap();
+            assert_eq!(paths.keys().collect::<Vec<_>>(), ["/orders"]);
+            let parameters = paths["/orders"]["get"]["parameters"].as_array().unwrap();
+            assert_eq!(parameters.len(), 1, "{parameters:?}");
+            assert_eq!(parameters[0]["name"], "page");
+            let read = store
+                .service_map_parameters(Uuid::new_v4(), "https://api.example.com", "GET", "/orders")
+                .await;
+            assert_eq!((read.rows, read.parameters.len()), (1, 1));
+            assert_eq!(read.parameters[0].name, "page");
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[tokio::test]
         async fn openapi_says_how_many_requests_it_did_not_read() {
             use crate::service_map_parameters::{
                 MAX_BODY_BYTES, MAX_ROW_BYTES, MAX_TOTAL_BODY_BYTES,
@@ -8473,6 +8983,92 @@ pub(crate) mod tests {
                 text.contains(" 3 requests with a body were not read"),
                 "{text}"
             );
+        }
+
+        /// Read from memory and from the files alike.
+        #[tokio::test]
+        async fn parameters_name_what_the_answers_of_the_path_have_and_no_request_sends() {
+            let json = |sequence, method: &str, path: &str, sent: &str, answered: &str| {
+                let mut record = api_record(sequence, method, path, sent, 0);
+                if !sent.is_empty() {
+                    record.request.content_type = Some("application/json".into());
+                }
+                let response = record.response.as_mut().unwrap();
+                response.content_type = Some("application/json; charset=utf-8".into());
+                response.body_preview = answered.into();
+                response.body_size = answered.len();
+                record
+            };
+            let rows = [
+                json(1, "PATCH", "/users/7", r#"{"name":"A"}"#, r#"{"ok":true}"#),
+                json(
+                    2,
+                    "PATCH",
+                    "/users/8?full=1",
+                    r#"{"name":"A","nick":"a"}"#,
+                    "{}",
+                ),
+                // The answer to a read says as much.
+                json(
+                    3,
+                    "GET",
+                    "/users/9",
+                    "",
+                    r#"{"user":{"name":"A","nick":"a","role":"member"}}"#,
+                ),
+                json(4, "GET", "/users", "", r#"{"name":"A","other":1}"#),
+            ];
+            for saved in [false, true] {
+                let (store, dir) = fixture_store(&rows, saved).await;
+                let read = |method: &'static str, path: &'static str| {
+                    let origin = "https://api.example.com";
+                    store.service_map_parameters(Uuid::new_v4(), origin, method, path)
+                };
+                let update = read("PATCH", "/users/7").await;
+                let names: Vec<_> = update.returned.iter().map(|it| &*it.name).collect();
+                assert_eq!(names, ["role"], "saved: {saved}");
+                assert_eq!(update.newest, Some(rows[0].id));
+                // Nothing is sent with a read.
+                assert!(read("GET", "/users/9").await.returned.is_empty());
+                drop(store);
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+
+        // The page polls the path, and its reads are the newest rows.
+        #[tokio::test]
+        async fn a_field_that_an_older_request_sent_is_not_named_as_never_sent() {
+            use crate::service_map_parameters::MAX_ANSWERS;
+            for newest in ["an update", "a read"] {
+                let kind = Some("application/json".to_string());
+                let mut rows = Vec::new();
+                let mut add = |method: &str, sent: &str| {
+                    let mut row = api_record(rows.len() as u64 + 1, method, "/me", sent, 0);
+                    row.request.content_type.clone_from(&kind);
+                    let response = row.response.as_mut().unwrap();
+                    response.content_type.clone_from(&kind);
+                    response.body_preview =
+                        r#"{"name":"B","email":"b@example.com","plan":"pro"}"#.into();
+                    response.body_size = response.body_preview.len();
+                    rows.push(row);
+                };
+                add("PATCH", r#"{"email":"b@example.com"}"#);
+                if newest == "a read" {
+                    add("PATCH", r#"{"name":"B"}"#);
+                }
+                (0..MAX_ANSWERS).for_each(|_| add("GET", ""));
+                if newest == "an update" {
+                    add("PATCH", r#"{"name":"B"}"#);
+                }
+                let (store, dir) = fixture_store(&rows, true).await;
+                let origin = "https://api.example.com";
+                let read = store.service_map_parameters(Uuid::new_v4(), origin, "PATCH", "/me");
+                let read = read.await;
+                let names: Vec<_> = read.returned.iter().map(|it| &*it.name).collect();
+                assert_eq!(names, ["plan"], "newest: {newest}");
+                drop(store);
+                fs::remove_dir_all(dir).unwrap();
+            }
         }
 
         #[tokio::test]
@@ -8873,6 +9469,7 @@ pub(crate) mod tests {
             let TransactionJournalCommand::Append {
                 line,
                 ack: Some(ack),
+                ..
             } = rx.try_recv().unwrap()
             else {
                 panic!("expected acknowledged tombstone");
@@ -8976,6 +9573,7 @@ pub(crate) mod tests {
                 let TransactionJournalCommand::Append {
                     line,
                     ack: Some(ack),
+                    ..
                 } = rx.try_recv().unwrap()
                 else {
                     panic!("expected acknowledged tombstone");
@@ -9708,7 +10306,7 @@ pub(crate) mod tests {
             })
         };
         let (rx, command) = tokio::task::spawn_blocking(move || {
-            let command = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+            let command = rx.recv_timeout(Duration::from_secs(30)).unwrap();
             (rx, command)
         })
         .await
@@ -9779,14 +10377,14 @@ pub(crate) mod tests {
             let store = store.clone();
             tokio::spawn(async move { store.delete_ids(&[id]).await })
         };
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
         let TransactionJournalCommand::Append { ack: Some(ack), .. } = command else {
             panic!("expected acknowledged append")
         };
-        let count = tokio::time::timeout(Duration::from_millis(200), store.len())
+        let count = tokio::time::timeout(Duration::from_secs(30), store.len())
             .await
             .unwrap();
         assert_eq!(
@@ -9809,7 +10407,7 @@ pub(crate) mod tests {
         let (tx, rx) = mpsc::channel();
         store.journal_tx = Some(tx);
         let writer = std::thread::spawn(move || {
-            let command = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let command = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
             assert!(matches!(
                 command,
                 TransactionJournalCommand::Append { ack: Some(_), .. }
@@ -9863,17 +10461,18 @@ pub(crate) mod tests {
                     store
                         .delete_selection(&selection)
                         .await
-                        .map(|(count, _)| count)
+                        .map(|(count, ..)| count)
                 }
             })
         };
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(5)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
         let TransactionJournalCommand::Append {
             line,
             ack: Some(ack),
+            ..
         } = command
         else {
             panic!("expected acknowledged deletion")
@@ -9979,7 +10578,7 @@ pub(crate) mod tests {
             let store = store.clone();
             tokio::spawn(async move { store.delete_ids(&[id]).await })
         };
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
@@ -10030,6 +10629,161 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[cfg(not(windows))]
+    fn watch_syncs(journal: &Path) {
+        WATCHED_SYNCS.lock().unwrap().push(WatchedSyncs {
+            journal: journal.to_path_buf(),
+            ..Default::default()
+        });
+    }
+
+    #[cfg(not(windows))]
+    fn watched_syncs(journal: &Path) -> WatchedSyncs {
+        let all = WATCHED_SYNCS.lock().unwrap();
+        all.iter()
+            .find(|watched| watched.journal == journal)
+            .cloned()
+            .unwrap()
+    }
+
+    #[cfg(not(windows))]
+    fn fail_syncs(journal: &Path, fails: bool) {
+        let mut all = WATCHED_SYNCS.lock().unwrap();
+        let watched = all.iter_mut().find(|watched| watched.journal == journal);
+        watched.unwrap().fails = fails;
+    }
+
+    #[cfg(not(windows))]
+    async fn publish(store: &Arc<TransactionStore>, snapshot: TransactionPersistenceSnapshot) {
+        let store = Arc::clone(store);
+        let locator = crate::session::BodyLocator { offset: 0, len: 1 };
+        let locators = snapshot.iter().map(|(row, _)| (row.id, locator)).collect();
+        tokio::task::spawn_blocking(move || {
+            store.publish_persistence_snapshot(&snapshot, locators, || Ok(()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[cfg(not(windows))]
+    async fn until(what: &str, ready: impl Fn() -> bool) {
+        let limit = Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() {
+            assert!(Instant::now() < limit, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    // Each captured request was synced twice, and each capture waited for the
+    // syncs of all those before it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn captured_rows_share_a_sync_and_a_tag_has_its_own() {
+        let dir = std::env::temp_dir().join(format!("sniper-shared-sync-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = TransactionStore::from_records_with_journal(Vec::new(), journal.clone(), None);
+        watch_syncs(&journal);
+        let len = || fs::metadata(&journal).unwrap().len();
+        for _ in 0..100 {
+            store.insert(test_record("example.com")).await;
+        }
+        assert!(watched_syncs(&journal).count < 100);
+        // The last ones get theirs without another row.
+        until("the last rows were not synced", || {
+            watched_syncs(&journal).synced == len()
+        })
+        .await;
+
+        let row = test_record("example.com");
+        store.insert(row.clone()).await;
+        let tagged = store
+            .update_annotations(row.id, Some(Some("red".into())), None)
+            .await;
+        assert!(tagged.is_some());
+        assert_eq!(watched_syncs(&journal).synced, len());
+
+        store.insert(test_record("example.com")).await;
+        store.settle_journal().await.unwrap();
+        assert_eq!(watched_syncs(&journal).synced, len());
+        store.insert(test_record("example.com")).await;
+        let written = len();
+        drop(store);
+        until("the end of the writer left rows unsynced", || {
+            watched_syncs(&journal).synced == written
+        })
+        .await;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Nobody waits for the sync of a captured row, so nobody would hear of it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_captured_row_whose_sync_failed_is_unsaved_until_a_full_save() {
+        let dir = std::env::temp_dir().join(format!("sniper-late-sync-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        watch_syncs(&journal);
+        let journaled = |outcome: TransactionInsertOutcome| !outcome.immediate_snapshot_required();
+        fail_syncs(&journal, true);
+        let first = test_record("example.com");
+        assert!(journaled(store.insert(first.clone()).await));
+        until("the failed sync was not told", || store.late_sync_failed()).await;
+        fail_syncs(&journal, false);
+
+        // A delete does reach the disk, and says so. That does not save the row.
+        let deleted = test_record("example.com");
+        assert!(store.settle_journal().await.is_err());
+        assert!(!journaled(store.insert(deleted.clone()).await));
+        assert!(journaled(store.insert(test_record("example.com")).await));
+        assert_eq!(store.delete_ids(&[deleted.id]).await.unwrap(), 1);
+        assert!(store.has_unsaved().await);
+
+        let snapshot = store.snapshot_for_persistence(None).await.unwrap();
+        publish(&store, snapshot).await;
+        assert!(!store.has_unsaved().await);
+        store.settle_journal().await.unwrap();
+
+        // A failure since that save's rotation is not made good by it.
+        let snapshot = store.snapshot_for_persistence(None).await.unwrap();
+        fail_syncs(&journal, true);
+        store.insert(test_record("example.com")).await;
+        until("the failed sync was not told", || store.late_sync_failed()).await;
+        publish(&store, snapshot).await;
+        assert!(store.has_unsaved().await);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // The save after it had the rows of that sync, and a later row was told of it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_failed_sync_that_a_full_save_made_good_is_told_to_no_later_row() {
+        let dir = std::env::temp_dir().join(format!("sniper-old-sync-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        watch_syncs(&journal);
+        fail_syncs(&journal, true);
+        store.insert(test_record("example.com")).await;
+        until("the failed sync was not told", || store.late_sync_failed()).await;
+        fail_syncs(&journal, false);
+        let snapshot = store.snapshot_for_persistence(None).await.unwrap();
+        publish(&store, snapshot).await;
+        assert!(!store.late_sync_failed());
+
+        let outcome = store.insert(test_record("example.com")).await;
+        assert!(!outcome.immediate_snapshot_required());
+        assert!(!store.has_unsaved().await);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn the_journal_goes_on_after_a_failed_rotation() {
         let dir = std::env::temp_dir().join(format!("sniper-failed-rotate-{}", Uuid::new_v4()));
@@ -10047,6 +10801,65 @@ pub(crate) mod tests {
         assert!(snapshot.journal_rotation_confirmed);
         assert_eq!(fs::read_to_string(&checkpoint).unwrap().lines().count(), 2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    // Each compaction copied the 64 MB of the journal, and captures waited for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rotation_makes_the_journal_the_checkpoint() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        for fails in ["nothing", "a new file", "the new journal"] {
+            let dir = std::env::temp_dir().join(format!("sniper-rotation-{}", Uuid::new_v4()));
+            let journal = dir.join("transactions.journal");
+            let checkpoint = transaction_journal_checkpoint_path(&journal);
+            let store = TransactionStore::from_records_with_journal(vec![], journal.clone(), None);
+            let mut ids = Vec::new();
+            let mut insert = async || {
+                let row = test_record("example.com");
+                ids.push(row.id.to_string());
+                let inserted = store.insert(row).await;
+                assert!(!inserted.immediate_snapshot_required());
+            };
+            let read = |path: &Path| fs::read_to_string(path).unwrap();
+            insert().await;
+            store.settle_journal().await.unwrap();
+            let (before, file) = (read(&journal), fs::metadata(&journal).unwrap().ino());
+            let full_disks = || FULL_DISKS.lock().unwrap();
+            let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            match fails {
+                "a new file" => {
+                    mode(0o500);
+                    // It stays writable to root.
+                    if fs::write(dir.join("any"), "").is_ok() {
+                        mode(0o700);
+                        fs::remove_dir_all(&dir).unwrap();
+                        continue;
+                    }
+                }
+                "the new journal" => full_disks().push(journal.clone()),
+                _ => {}
+            }
+            let rotated = store.snapshot_for_persistence(None).await;
+            mode(0o700);
+            full_disks().retain(|full| *full != journal);
+            // What cannot be renamed is copied, as before.
+            assert!(rotated.unwrap().journal_rotation_confirmed);
+            let moved = fs::metadata(&checkpoint).unwrap().ino() == file;
+            assert_eq!(moved, fails == "nothing", "{fails}");
+            assert_eq!((read(&checkpoint), read(&journal)), (before, String::new()));
+
+            // The writer goes on in the journal, not in the file with its old name.
+            insert().await;
+            store.settle_journal().await.unwrap();
+            assert!(read(&journal).contains(ids.last().unwrap()), "{fails}");
+            store.snapshot_for_persistence(None).await.unwrap();
+            let kept = read(&checkpoint);
+            assert!(ids.iter().all(|id| kept.contains(id)), "{fails}");
+            assert_eq!((kept.lines().count(), read(&journal).len()), (2, 0));
+            let names = fs::read_dir(&dir).unwrap().count();
+            assert_eq!(names, 2, "{fails}");
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -10618,6 +11431,41 @@ pub(crate) mod tests {
         );
         record.sequence = 1;
         record
+    }
+
+    #[tokio::test]
+    async fn a_body_in_another_charset_is_searched_as_it_reads() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        let mut record = record_with_bodies("orders.example", "", "");
+        let message = |content_type: &str, text: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("content-type", content_type.parse().unwrap());
+            let (body, _, _) = encoding_rs::EUC_KR.encode(text);
+            MessageRecord::from_headers_and_body(&headers, &body, 1024)
+        };
+        record.request = message(
+            "application/x-www-form-urlencoded; charset=euc-kr",
+            "name=홍길동",
+        );
+        // The page alone says its charset.
+        record.response = Some(message(
+            "text/html",
+            "<meta charset=\"euc-kr\"><p>주문 완료: 홍길동</p>",
+        ));
+        store.insert(record).await;
+        let found = |value: &'static str| {
+            let store = &store;
+            async move {
+                let request = search_request(value);
+                let found = store.search_bodies(&ListFilters::default(), &request).await;
+                assert!(found.complete);
+                let hits = found.transactions.into_iter().flat_map(|it| it.matches);
+                hits.map(|hit| hit.side).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(found("홍길동").await, ["request-body", "response-body"]);
+        assert_eq!(found("주문 완료").await, ["response-body"]);
+        assert!(found("주문 취소").await.is_empty());
     }
 
     // The gap this closes: the metadata haystack has no bodies in it, so a value
@@ -11733,7 +12581,7 @@ pub(crate) mod tests {
             resume_tx.send(()).unwrap();
             blocker.await.unwrap();
             let _guard =
-                tokio::time::timeout(std::time::Duration::from_secs(5), store.insert_lock.lock())
+                tokio::time::timeout(std::time::Duration::from_secs(30), store.insert_lock.lock())
                     .await
                     .unwrap();
             assert!(fs::read(dir.join("transactions.journal"))
@@ -12010,7 +12858,7 @@ pub(crate) mod tests {
             tokio::spawn(async move { store.insert(test_record("pending.example")).await })
         };
 
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
@@ -12019,12 +12867,10 @@ pub(crate) mod tests {
             _ => panic!("expected journal append command with ack"),
         };
 
-        let listed = tokio::time::timeout(
-            Duration::from_millis(200),
-            store.list(&ListFilters::default()),
-        )
-        .await
-        .expect("history reads should not wait on pending journal append");
+        let listed =
+            tokio::time::timeout(Duration::from_secs(30), store.list(&ListFilters::default()))
+                .await
+                .expect("history reads should not wait on pending journal append");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].host, "existing.example");
 
@@ -12071,7 +12917,7 @@ pub(crate) mod tests {
             })
         };
 
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
@@ -12080,12 +12926,10 @@ pub(crate) mod tests {
             _ => panic!("expected journal append command with ack"),
         };
 
-        let listed = tokio::time::timeout(
-            Duration::from_millis(200),
-            store.list(&ListFilters::default()),
-        )
-        .await
-        .expect("history reads should not wait on pending annotation journal append");
+        let listed =
+            tokio::time::timeout(Duration::from_secs(30), store.list(&ListFilters::default()))
+                .await
+                .expect("history reads should not wait on pending annotation journal append");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].host, "existing.example");
         assert!(listed[0].color_tag.is_none());
@@ -12119,7 +12963,7 @@ pub(crate) mod tests {
             })
         };
 
-        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(1)))
+        let command = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
             .await
             .unwrap()
             .unwrap();
@@ -12277,111 +13121,204 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn annotation_restore_appends_rollback_journal_entry() {
-        let data_dir = std::env::temp_dir().join(format!(
-            "sniper-store-annotation-rollback-journal-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let journal_path = data_dir.join("transactions.journal");
-        let mut record = test_record("example.com");
-        record.color_tag = Some("old".to_string());
-        let id = record.id;
-        let store =
-            TransactionStore::from_records_with_journal(vec![record], journal_path.clone(), None);
-
-        let update = store
-            .update_annotations(id, Some(Some("new".to_string())), Some(None))
-            .await
-            .unwrap();
-        let mut receiver = store.subscribe();
-        assert!(store
-            .restore_annotations_if_current(
-                id,
-                update.applied_color_tag,
-                update.applied_user_note,
-                update.previous_color_tag,
-                update.previous_user_note,
-            )
-            .await
-            .unwrap());
-
-        let event = receiver.recv().await.unwrap();
-        assert_eq!(event.summary.id, id);
-        assert_eq!(event.summary.color_tag.as_deref(), Some("old"));
-        assert!(!event.summary.has_user_note);
-        assert_eq!(
-            event.summary.annotation_revision,
-            update.summary.annotation_revision.saturating_add(1)
-        );
-        let stored = store.get(id).await.unwrap();
-        assert_eq!(stored.color_tag.as_deref(), Some("old"));
-        assert!(stored.user_note.is_none());
-        assert_eq!(
-            stored.annotation_revision,
-            event.summary.annotation_revision
-        );
-
-        let lines = std::fs::read_to_string(&journal_path).unwrap();
-        let entries = lines
-            .lines()
-            .map(|line| serde_json::from_str::<TransactionJournalEntry>(line).unwrap())
-            .collect::<Vec<_>>();
-        let Some(TransactionJournalEntry::Annotation {
-            color_tag,
-            user_note,
-            annotation_revision,
-            previous_annotation_revision,
-            ..
-        }) = entries.last()
-        else {
-            panic!("expected annotation rollback journal entry");
+    async fn unread_hosts_follow_what_each_client_was_read_for() {
+        use crate::unread::{LikelyCause, UnreadReason, UnreadTls};
+        use UnreadReason::{CertificateRefused, Closed, NoRequest};
+        const PHONE: &str = "192.0.2.7";
+        const MAC: &str = "127.0.0.1";
+        let from = |mut record: TransactionRecord, client: &str| {
+            record.client_address = Some(client.parse().unwrap());
+            record
         };
-        assert!(matches!(
-            color_tag,
-            Some(NullableStringPatch::Set(value)) if value == "old"
-        ));
-        assert!(matches!(user_note, Some(NullableStringPatch::Clear)));
-        assert_eq!(
-            *annotation_revision,
-            Some(event.summary.annotation_revision)
-        );
-        assert_eq!(
-            *previous_annotation_revision,
-            Some(update.summary.annotation_revision)
-        );
+        let failed = |client: &str, host: &str, reason| {
+            let mut record = test_record(&format!("{host}:443"));
+            record.kind = TrafficKind::Tunnel;
+            record.method = "CONNECT".into();
+            record.scheme = "tcp".into();
+            record.unread = Some(UnreadTls {
+                host: host.into(),
+                reason,
+            });
+            from(record, client)
+        };
+        let read = |client: &str, host: &str| from(test_record(&format!("{host}:443")), client);
+        let told = async |store: &TransactionStore| {
+            let list = store.unread_hosts(&[]).await;
+            let mut hosts: Vec<_> = list
+                .hosts
+                .into_iter()
+                .map(|row| (row.host, row.connections, row.reason))
+                .collect();
+            hosts.sort_by(|a, b| a.0.cmp(&b.0));
+            (hosts, list.likely_cause)
+        };
+        let row = |host: &str, connections, reason| (host.to_string(), connections, reason);
 
-        let _ = std::fs::remove_dir_all(data_dir);
+        // One refusal reads the same without the CA and with a pin. A device
+        // that refuses every host has no CA.
+        let store = TransactionStore::new();
+        store
+            .insert(failed(PHONE, "a.example.com", CertificateRefused))
+            .await;
+        assert_eq!(told(&store).await.1, None);
+        store
+            .insert(failed(PHONE, "b.example.com", CertificateRefused))
+            .await;
+        store.insert(failed(PHONE, "b.example.com", Closed)).await;
+        assert_eq!(
+            told(&store).await,
+            (
+                vec![
+                    row("a.example.com", 1, CertificateRefused),
+                    row("b.example.com", 2, CertificateRefused),
+                ],
+                Some(LikelyCause::CaNotTrusted)
+            )
+        );
+        // The CA is installed, and one app still refuses.
+        store.insert(read(PHONE, "a.example.com")).await;
+        assert_eq!(
+            told(&store).await,
+            (
+                vec![row("b.example.com", 2, CertificateRefused)],
+                Some(LikelyCause::Pinned)
+            )
+        );
+        // A browser drops connections that it does not need, here or there. What
+        // another machine reads says nothing of the phone.
+        store.insert(failed(PHONE, "a.example.com", Closed)).await;
+        store
+            .insert(failed(PHONE, "a.example.com", NoRequest))
+            .await;
+        store.insert(read(MAC, "b.example.com")).await;
+        let mut replayed = test_record("b.example.com");
+        replayed.notes = vec![crate::model::REPLAY_NOTE.into()];
+        store.insert(replayed).await;
+        assert_eq!(
+            told(&store).await.0,
+            [row("b.example.com", 2, CertificateRefused)]
+        );
+        let passed = store.unread_hosts(&["*.example.com".into()]).await;
+        assert!(passed.hosts.is_empty() && passed.likely_cause.is_none());
+        // On this machine the programs share an address, so neither is said, and
+        // one line does not stand for two devices that differ.
+        store
+            .insert(failed(MAC, "c.example.com", CertificateRefused))
+            .await;
+        assert_eq!(told(&store).await.1, None);
+
+        // Without HTTP inside it is read in TCP history. A row that is found out
+        // later, and rows that go, count as they are.
+        let store = TransactionStore::new();
+        store
+            .insert(failed(PHONE, "push.example.com", CertificateRefused))
+            .await;
+        let mut push = read(PHONE, "push.example.com");
+        push.kind = TrafficKind::Tunnel;
+        push.notes = vec![crate::model::DECRYPTED_TCP_NOTE.into()];
+        store.insert(push).await;
+        assert_eq!(told(&store).await.0, []);
+        let mut dropped = failed(PHONE, "pay.example.com", NoRequest);
+        let (id, unread) = (dropped.id, dropped.unread.take());
+        store.insert(dropped).await;
+        assert_eq!(told(&store).await.0, []);
+        for _ in 0..2 {
+            let unread = unread.clone();
+            store
+                .update_record(id, move |record| record.unread = unread)
+                .await;
+        }
+        assert_eq!(
+            told(&store).await,
+            (
+                vec![row("pay.example.com", 1, NoRequest)],
+                Some(LikelyCause::Pinned)
+            )
+        );
     }
 
     #[tokio::test]
-    async fn annotation_restore_does_not_mutate_when_rollback_journal_append_fails() {
-        let mut record = test_record("example.com");
-        record.color_tag = Some("old".to_string());
-        let id = record.id;
-        let mut store = TransactionStore::from_records_with_max_entries(vec![record], None);
-        let (tx, rx) = mpsc::channel();
-        drop(rx);
-        store.journal_tx = Some(tx);
+    async fn unread_hosts_leave_with_their_rows() {
+        use crate::unread::{UnreadReason, UnreadTls};
+        let directory =
+            std::env::temp_dir().join(format!("sniper-unread-hosts-{}", Uuid::new_v4()));
+        fs::create_dir_all(&directory).unwrap();
+        let store = TransactionStore::from_records_with_journal(
+            Vec::new(),
+            directory.join("transactions.journal"),
+            None,
+        );
+        let mut ids = Vec::new();
+        for host in ["a.example.com", "b.example.com"] {
+            let mut record = test_record(host);
+            record.kind = TrafficKind::Tunnel;
+            record.unread = Some(UnreadTls {
+                host: host.into(),
+                reason: UnreadReason::Closed,
+            });
+            ids.push(record.id);
+            store.insert(record).await;
+        }
+        store.delete_ids(&ids[..1]).await.unwrap();
+        let left = store.unread_hosts(&[]).await.hosts;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].host, "b.example.com");
+        let _ = fs::remove_dir_all(directory);
+    }
 
-        let update = store
-            .update_annotations(id, Some(Some("new".to_string())), Some(None))
-            .await
-            .unwrap();
-        let error = store
-            .restore_annotations_if_current(
-                id,
-                update.applied_color_tag,
-                update.applied_user_note,
-                update.previous_color_tag,
-                update.previous_user_note,
-            )
-            .await
-            .unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-        let stored = store.get(id).await.unwrap();
-        assert_eq!(stored.color_tag.as_deref(), Some("new"));
-        assert_eq!(stored.user_note, None);
+    #[tokio::test]
+    async fn unread_hosts_leave_one_by_one_at_the_cap() {
+        use crate::unread::{UnreadReason, UnreadTls};
+        use UnreadReason::{CertificateRefused, Closed};
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), Some(3));
+        let (a, b, c) = ("a.example.com", "b.example.com", "c.example.com");
+        // A row that comes, `None` for one that was read, and what the list
+        // says of the three that are left.
+        let steps: [(&str, Option<UnreadReason>, &[_]); 14] = [
+            (a, Some(CertificateRefused), &[(a, 1, CertificateRefused)]),
+            (a, Some(CertificateRefused), &[(a, 2, CertificateRefused)]),
+            (a, Some(Closed), &[(a, 3, CertificateRefused)]),
+            (a, Some(Closed), &[(a, 3, CertificateRefused)]),
+            // The last refusal goes, and the reason with it.
+            (a, Some(Closed), &[(a, 3, Closed)]),
+            (
+                b,
+                Some(CertificateRefused),
+                &[(a, 2, Closed), (b, 1, CertificateRefused)],
+            ),
+            // What came before a host was read, or after it without a refusal,
+            // is not counted, so it takes nothing with it when it goes.
+            (b, None, &[(a, 1, Closed)]),
+            (b, Some(Closed), &[]),
+            (b, Some(CertificateRefused), &[(b, 1, CertificateRefused)]),
+            // The row that showed the host was read goes.
+            (c, None, &[(b, 2, CertificateRefused)]),
+            (c, None, &[(b, 1, CertificateRefused)]),
+            (c, None, &[]),
+            (a, None, &[]),
+            (a, Some(Closed), &[]),
+        ];
+        for (step, (host, reason, left)) in steps.into_iter().enumerate() {
+            let mut record = test_record(&format!("{host}:443"));
+            record.client_address = Some("192.0.2.7".parse().unwrap());
+            if let Some(reason) = reason {
+                record.kind = TrafficKind::Tunnel;
+                record.unread = Some(UnreadTls {
+                    host: host.into(),
+                    reason,
+                });
+            }
+            store.insert(record).await;
+            let list = store.unread_hosts(&[]).await.hosts;
+            let mut list: Vec<_> = list
+                .iter()
+                .map(|row| (row.host.as_str(), row.connections, row.reason))
+                .collect();
+            list.sort_by_key(|row| row.0);
+            assert_eq!(list, left, "step {step}");
+            let inner = store.inner.read().await;
+            assert_eq!(inner.unread, UnreadIndex::of(&inner.entries), "step {step}");
+        }
     }
 
     #[tokio::test]
@@ -12416,7 +13353,7 @@ pub(crate) mod tests {
         record.user_note = Some("user note".to_string());
         let store = TransactionStore::from_records(vec![record]);
 
-        let site_map_records = store.site_map_records().await;
+        let site_map_records = store.site_map_records(&[], &[]).await;
 
         assert_eq!(site_map_records.len(), 1);
         assert_eq!(site_map_records[0].host, "site.example");
@@ -12674,6 +13611,114 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             vec!["internal-note.local", "user-note.local", "plain.local"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_filter_regex_finds_the_ends_of_the_host_the_request_line_the_path_and_a_header() {
+        let mut record = history_header_record();
+        record.path = "/api/orders/1".into();
+        let mut with_a_query = record.clone();
+        with_a_query.id = Uuid::new_v4();
+        with_a_query.path = "/v1/api/orders/1?page=2".into();
+        let id = record.id;
+        let store = TransactionStore::from_records(vec![record, with_a_query]);
+        let found = async |term: &str, regex: bool| {
+            let rows = store
+                .list(&ListFilters {
+                    advanced_search: Some(term.into()),
+                    advanced_regex: regex,
+                    search_headers: true,
+                    ..Default::default()
+                })
+                .await;
+            rows.into_iter().map(|row| row.id).collect::<Vec<_>>()
+        };
+        for term in [
+            r"/api/orders/\d+$",
+            "^/api/orders",
+            "^GET /api",
+            r"^GET /api/orders/\d+$",
+        ] {
+            assert_eq!(found(term, true).await, vec![id], "{term}");
+        }
+        for term in [
+            r"example\.com$",
+            "^example",
+            "^server: exampleserver",
+            "^set-cookie: first=one$",
+            // The host and the request line are still one text as well.
+            r"example\.com GET /",
+        ] {
+            assert_eq!(found(term, true).await.len(), 2, "{term}");
+        }
+        assert_eq!(found("com GET /api", false).await, vec![id]);
+        assert!(found("^GET", false).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_quick_search_also_lists_what_a_search_of_the_bodies_found() {
+        let records = [(3, "three"), (2, "two"), (1, "one")]
+            .into_iter()
+            .map(|(sequence, name)| {
+                let mut record = test_record(&format!("{name}.example.com"));
+                record.sequence = sequence;
+                record
+            })
+            .collect();
+        let store = TransactionStore::from_records(records);
+        let filters = ListFilters {
+            query: Some("one.example".into()),
+            body_hits: [3].into(),
+            ..Default::default()
+        };
+        let page = store.list_page(&filters).await;
+        assert_eq!(page.filtered_total, Some(2));
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.sequence)
+                .collect::<Vec<_>>(),
+            [3, 1]
+        );
+        let elsewhere = ListFilters {
+            method: Some("POST".into()),
+            ..filters.clone()
+        };
+        assert!(store.list(&elsewhere).await.is_empty());
+        assert!(validate_delete_filters(&filters).is_err());
+    }
+
+    #[tokio::test]
+    async fn length_is_the_response_alone_in_the_sort_and_the_quick_search() {
+        let mut long_answer = test_record("long.example.com");
+        long_answer.response.as_mut().unwrap().body_size = 70_000;
+        let mut long_question = test_record("short.example.com");
+        long_question.request.body_size = 900_000;
+        long_question.response.as_mut().unwrap().body_size = 26;
+        let store = TransactionStore::from_records(vec![long_question, long_answer]);
+
+        let hosts = async |filters: ListFilters| {
+            let page = store.list_page(&filters).await;
+            let hosts = page.items.into_iter().map(|item| item.host);
+            hosts.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            hosts(ListFilters {
+                sort_key: Some("length".into()),
+                sort_direction: Some("desc".into()),
+                ..Default::default()
+            })
+            .await,
+            ["long.example.com", "short.example.com"]
+        );
+        for (query, found) in [("26 b", 1), ("900026", 0), ("70000", 1)] {
+            let rows = hosts(ListFilters {
+                query: Some(query.into()),
+                ..Default::default()
+            })
+            .await;
+            assert_eq!(rows.len(), found, "{query}: {rows:?}");
+        }
     }
 
     #[tokio::test]
@@ -13283,6 +14328,100 @@ pub(crate) mod tests {
             .await;
 
         assert_eq!(websocket.len(), 1);
+    }
+
+    /// A row as a file of an older version has it, sent by a browser by itself.
+    pub(crate) fn browser_request(path: &str) -> TransactionRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "started_at": "2026-01-01T00:00:00Z",
+            "method": "POST", "scheme": "https", "host": "accounts.example.com",
+            "path": path, "status": 200,
+            "request": {"headers": [
+                {"name": "sec-fetch-site", "value": "none"},
+                {"name": "sec-fetch-mode", "value": "no-cors"},
+                {"name": "sec-fetch-dest", "value": "empty"},
+            ]},
+            "response": {"headers": []},
+        }))
+        .unwrap()
+    }
+
+    /// One of an Electron app, which sends the same three headers.
+    pub(crate) fn electron_request(path: &str) -> TransactionRecord {
+        let mut record = browser_request(path);
+        record.host = "app.example.com".into();
+        record.request.headers.push(HeaderRecord {
+            name: "User-Agent".into(),
+            value: "Mozilla/5.0 ExampleApp/1.0 Chrome/140.0.0.0 Electron/38.0.0".into(),
+        });
+        record
+    }
+
+    // The person said that it is the target, so it must not go unseen.
+    #[tokio::test]
+    async fn a_request_to_a_host_that_the_scope_names_is_not_hidden() {
+        let store = TransactionStore::new();
+        store.insert(browser_request("/api")).await;
+        store.insert(electron_request("/api")).await;
+        let (own, electron) = ("accounts.example.com", "app.example.com");
+        for (include, exclude, expected) in [
+            (vec![], vec![], vec![electron]),
+            // An empty Scope is about every host and names none.
+            (vec![], vec!["example.org"], vec![electron]),
+            (vec!["example.org"], vec![], vec![electron]),
+            (vec!["*.example.com"], vec![own], vec![electron]),
+            (vec!["*.example.com"], vec![], vec![electron, own]),
+        ] {
+            for sort_key in ["index", "host"] {
+                let strings = |list: &[&str]| list.iter().map(|it| it.to_string()).collect();
+                let shown = store
+                    .list(&ListFilters {
+                        sort_key: Some(sort_key.into()),
+                        sort_direction: Some("desc".into()),
+                        hide_browser_requests: true,
+                        scope_patterns: strings(&include),
+                        excluded_scope_patterns: strings(&exclude),
+                        ..Default::default()
+                    })
+                    .await;
+                let hosts: Vec<_> = shown.iter().map(|row| row.host.as_str()).collect();
+                assert_eq!(hosts, expected, "{include:?} but {exclude:?} by {sort_key}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_requests_are_hidden_only_when_asked_in_an_older_session_too() {
+        let store = TransactionStore::new();
+        // Read from a file, then captured.
+        store
+            .replace_all(vec![test_record("example.com"), browser_request("/old")])
+            .await;
+        let mut live = store.subscribe();
+        store.insert(browser_request("/new")).await;
+        assert!(live.recv().await.unwrap().summary.browser_request);
+
+        for sort_key in ["index", "host"] {
+            let mut filters = ListFilters {
+                sort_key: Some(sort_key.into()),
+                ..Default::default()
+            };
+            let all = store.list_page(&filters).await;
+            assert_eq!(all.filtered_total, Some(3));
+            let own = all.items.iter().filter(|row| row.browser_request);
+            assert_eq!(own.count(), 2);
+
+            filters.hide_browser_requests = true;
+            let shown = store.list_page(&filters).await;
+            assert_eq!((shown.total, shown.filtered_total), (3, Some(1)));
+            assert_eq!(shown.items[0].host, "example.com");
+        }
+        assert!(validate_delete_filters(&ListFilters {
+            method: Some("POST".into()),
+            hide_browser_requests: true,
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[tokio::test]

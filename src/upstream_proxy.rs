@@ -173,7 +173,7 @@ impl UpstreamProxy {
 
     /// A request sent through one of Sniper's own proxy listeners comes back
     /// in and goes out through the chain again, until the process is out of
-    /// sockets.
+    /// sockets. The UI is no proxy at all. A relay may lead to one.
     fn refuse_own_listener(&self) -> Result<()> {
         // Parse with `self.parsed_url()` (WHATWG `url::Url`) — the exact same
         // parser used to dial the upstream proxy — so percent-encoded hosts
@@ -189,12 +189,13 @@ impl UpstreamProxy {
         let uri: http::Uri = format!("{}://{authority}/", parsed.scheme())
             .parse()
             .map_err(|_| anyhow::anyhow!("Invalid upstream proxy address"))?;
-        let loops = self
-            .own_listeners
-            .proxies()
-            .iter()
-            .any(|addr| crate::proxy::request_targets_own_listener(&uri, *addr));
-        if loops {
+        let own = &self.own_listeners;
+        let is_own = own
+            .ui()
+            .into_iter()
+            .chain(own.proxies())
+            .any(|addr| crate::proxy::request_targets_own_listener(&uri, addr));
+        if is_own {
             bail!("Upstream proxy cannot be Sniper's own listener");
         }
         Ok(())

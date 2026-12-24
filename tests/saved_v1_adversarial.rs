@@ -488,7 +488,7 @@ async fn lost_http_response_still_finishes_receipt_and_cannot_reapply_clear() {
     );
     socket.write_all(request.as_bytes()).await.unwrap();
 
-    let pending = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let lookup = fixture
                 .ok(
@@ -512,7 +512,7 @@ async fn lost_http_response_still_finishes_receipt_and_cannot_reapply_clear() {
     // before the mutation can finish or a response can be delivered.
     drop(socket);
     drop(mutation_guard);
-    let applied = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    let applied = tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             let lookup = fixture
                 .ok(

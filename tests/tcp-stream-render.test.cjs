@@ -62,7 +62,7 @@ test("direction, mode, empty capture, connection selection and session reset inv
   f.mode("hex"); assert.match(f.bytes(), /41 42/);
   f.set({ ...record(), id: "y", chunks: [chunk(C, 0, [71])] }); await f.controller.select("y");
   assert.match(f.bytes(), /47/);
-  f.session("b"); f.controller.reset(); assert.equal(f.get("tcpStreamBytes").textContent, "Select a connection.");
+  f.session("b"); f.controller.reset(); assert.equal(f.get("tcpStreamBytes").textContent, "Select a connection");
   f.set({ ...record(), id: "y", chunks: [chunk(C, 0, [72])] }); await f.controller.select("y");
   assert.match(f.bytes(), /48/);
 });

@@ -55,13 +55,12 @@ test("the tiles add up every session: disk, requests, findings by severity, and 
   assert.match(tiles, /Checkout review/);
 });
 
-test("a row names a session by its scope, or by its hosts without one, with its size and findings", () => {
+test("a row has a session's size and findings, and leaves its scope and hosts to the detail", () => {
   const [first, second] = render().dashboardSessionsBody.innerHTML.split("</tr>");
-  assert.match(first, /\*\.example\.com, api\.example\.net \+1/);
+  assert.doesNotMatch(first + second, /example\.(?:com|net)/);
   assert.match(first, /3\.0 MB/);
   assert.match(first, /<td class="dashboard-findings[^"]*">8<\/td>/);
   assert.match(first, /T\(2026-10-23T08:30:00Z\)/);
-  assert.match(second, /legacy\.example\.com/);
   assert.match(second, /<td class="dashboard-findings[^"]*">0<\/td>/);
 });
 
@@ -126,7 +125,8 @@ test("TCP-only sessions show retained connections without claiming HTTP requests
   assert.match(els.dashboardTiles.innerHTML, /4 TCP</);
   assert.match(els.dashboardDetail.innerHTML, /<p>4 connections<\/p>/);
   assert.doesNotMatch(els.dashboardDetail.innerHTML, /Nothing recorded/);
-  assert.match(els.dashboardTiles.innerHTML, /Last HTTP capture/);
+  assert.doesNotMatch(els.dashboardTiles.innerHTML, /Last HTTP capture/, "none yet, so no tile");
+  assert.match(els.dashboardSessionsBody.innerHTML, /<td>—<\/td>/, "one sign for none in every column");
 });
 
 test("unknown TCP counts stay unknown and legacy responses remain renderable", () => {

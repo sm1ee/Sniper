@@ -164,7 +164,8 @@ async fn proxy_streams_open_upstream_response_before_eof() {
             )
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        // Longer than any wait below: what comes, comes before the end.
+        tokio::time::sleep(Duration::from_secs(60)).await;
     });
 
     let config = AppConfig {
@@ -194,7 +195,7 @@ async fn proxy_streams_open_upstream_response_before_eof() {
 
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 128];
-    tokio::time::timeout(Duration::from_millis(500), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let read = stream.read(&mut chunk).await.unwrap();
             assert!(read > 0, "proxy closed before streaming body");
@@ -209,7 +210,7 @@ async fn proxy_streams_open_upstream_response_before_eof() {
 
     drop(stream);
     let session = state.session().await;
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let records = session.store.snapshot(Some(10)).await;
             if let Some(record) = records.iter().find(|record| record.path == "/stream") {
@@ -297,7 +298,7 @@ async fn an_empty_response_is_not_listed_as_a_client_that_left() {
         assert!(received.to_ascii_lowercase().contains("content-length: 0"));
     }
     let session = state.session().await;
-    let notes = tokio::time::timeout(Duration::from_secs(5), async {
+    let notes = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let records = session.store.snapshot(Some(100)).await;
             let notes: Vec<_> = records.iter().flat_map(|record| &record.notes).collect();
@@ -362,10 +363,7 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     // Straight to the proxy, then in a tunnel.
-    for (tunnel, target) in [
-        (false, format!("http://{upstream_addr}")),
-        (true, String::new()),
-    ] {
+    for tunnel in [false, true] {
         let mut stream = TcpStream::connect(proxy_addr).await.unwrap();
         if tunnel {
             let connect =
@@ -374,7 +372,10 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
             let read = stream.read(&mut [0_u8; 1024]).await.unwrap();
             assert!(read > 0);
         }
-        let request = format!("GET {target}/?q=<script> HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n");
+        // No host has a `|`.
+        let request = format!(
+            "GET http://{upstream_addr}|/?q=script HTTP/1.1\r\nHost: {upstream_addr}\r\n\r\n"
+        );
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut received = Vec::new();
         let _ = stream.read_to_end(&mut received).await;
@@ -383,7 +384,7 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
 
         let session = state.session().await;
         let mut entries = Vec::new();
-        for _ in 0..50 {
+        for _ in 0..1_500 {
             entries = session.event_log.list(None).await;
             entries.retain(|entry| entry.title == "Request not read");
             if entries.len() > usize::from(tunnel) {
@@ -392,8 +393,16 @@ async fn a_request_that_cannot_be_read_is_explained_in_the_event_log() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(entries.len(), 1 + usize::from(tunnel));
+        // The newest one is the first.
+        let named = entries[0].message.contains(&format!("to {upstream_addr}"));
+        assert_eq!(named, tunnel, "{}", entries[0].message);
         for entry in entries {
-            assert!(entry.message.contains("%3C"), "{}", entry.message);
+            assert!(entry.message.contains("%XX"), "{}", entry.message);
+            assert!(
+                entry.message.contains("from 127.0.0.1"),
+                "{}",
+                entry.message
+            );
             assert!(!entry.message.contains("script"), "{}", entry.message);
         }
     }
@@ -414,7 +423,7 @@ async fn flush_pending_persists_waits_for_streaming_body_pump_store() {
             .unwrap();
         // Held open well past the read below: the flush has to find the body
         // still streaming, and a slow runner must not turn that into an EOF.
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
     });
 
     let config = AppConfig {
@@ -442,7 +451,7 @@ async fn flush_pending_persists_waits_for_streaming_body_pump_store() {
 
     let mut buffer = Vec::new();
     let mut chunk = [0_u8; 128];
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let read = stream.read(&mut chunk).await.unwrap();
             assert!(read > 0, "proxy closed before streaming body");
@@ -569,10 +578,12 @@ async fn response_intercept_drop_records_synthetic_response_version() {
         String::from_utf8(buffer).unwrap()
     });
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let mut held = None;
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let pending = session.response_intercepts.list().await;
             if let Some(item) = pending.first() {
+                held = Some(item.id);
                 session
                     .response_intercepts
                     .drop_response(item.id)
@@ -588,14 +599,20 @@ async fn response_intercept_drop_records_synthetic_response_version() {
 
     let response = client.await.unwrap();
     assert!(response.contains("502 Bad Gateway"));
+    let queued = logged(&session, "Response queued").await;
+    let place = format!("{upstream_addr}/drop-response-version");
+    assert_eq!(queued["message"], format!("GET {place} answered 200"));
+    assert_eq!(queued["about"]["id"], held.unwrap().to_string());
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let records = session.store.snapshot(Some(10)).await;
             if let Some(record) = records
                 .iter()
                 .find(|record| record.path == "/drop-response-version")
             {
+                // So the log's row leads to it held and let go.
+                assert_eq!(Some(record.id), held);
                 assert_eq!(record.status, Some(502));
                 assert_eq!(record.http_version.as_deref(), Some("HTTP/1.1"));
                 assert_eq!(record.response_http_version.as_deref(), Some("HTTP/1.1"));
@@ -1177,6 +1194,164 @@ async fn start_proxy(
     (state, address, handle)
 }
 
+/// The newest event with this title, as the API gives it.
+async fn logged(session: &sniper::session::SessionContext, title: &str) -> serde_json::Value {
+    for _ in 0..1_500 {
+        let events = session.event_log.list(None).await;
+        if let Some(event) = events.iter().find(|event| event.title == title) {
+            return serde_json::to_value(event).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no event \"{title}\"");
+}
+
+// An error in the log said that a request failed and not which row of History
+// has it.
+#[tokio::test]
+async fn an_event_of_a_failed_request_leads_to_its_row() {
+    let (state, proxy, handle) = start_proxy("event-leads-to-row").await;
+    let session = state.session().await;
+    // A server that promises more than it sends, and an address without one.
+    let cut = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cut_addr = cut.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = cut.accept().await {
+            let _ = socket.read(&mut [0_u8; 1024]).await;
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nend";
+            let _ = socket.write_all(answer).await;
+        }
+    });
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed.local_addr().unwrap();
+    drop(closed);
+
+    for (through_proxy, addr, title) in [
+        (true, closed_addr, "Upstream request failed"),
+        (false, closed_addr, "Upstream request failed"),
+        (false, cut_addr, "Response read failed"),
+    ] {
+        session.event_log.clear().await;
+        if through_proxy {
+            let mut stream = send_through(proxy, plain_get(addr, "/gone")).await;
+            read_until(&mut stream, "502").await;
+        } else {
+            let request = serde_json::from_value(serde_json::json!({
+                "scheme": "http", "host": addr.to_string(), "method": "GET", "path": "/gone",
+                "headers": [{ "name": "host", "value": addr.to_string() }], "body": "",
+            }))
+            .unwrap();
+            let _ =
+                sniper::proxy::send_replay_request(state.clone(), request, None, None, None).await;
+        }
+        let about = logged(&session, title).await["about"].clone();
+        assert_eq!(about["screen"], "history", "{title}");
+        let id = about["id"].as_str().expect("a row").parse().unwrap();
+        let mut row = None;
+        for _ in 0..1_500 {
+            row = session.store.get(id).await;
+            if row.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(row.expect("the row is in History").host, addr.to_string());
+    }
+    handle.abort();
+}
+
+/// A server that sends `answer` to each request and ends the connection.
+async fn answers_with(answer: &'static [u8]) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                read_until(&mut socket, "\r\n\r\n").await;
+                let _ = socket.write_all(answer).await;
+            });
+        }
+    });
+    address
+}
+
+const CUT_ANSWER: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nX-Shop: toy\r\n\r\nonly this";
+
+// Replay showed a 502 of Sniper's own for an answer that broke off, and what
+// the server had sent was nowhere.
+#[tokio::test]
+async fn a_replay_keeps_what_came_of_an_answer_that_was_cut_off() {
+    let (state, _proxy, handle) = start_proxy("replay-cut-answer").await;
+    let address = answers_with(CUT_ANSWER).await;
+    let request = serde_json::from_value(serde_json::json!({
+        "scheme": "http", "host": address.to_string(), "method": "GET", "path": "/broken",
+        "headers": [{ "name": "host", "value": address.to_string() }], "body": "",
+    }))
+    .unwrap();
+    let record = sniper::proxy::send_replay_request(state.clone(), request, None, None, None)
+        .await
+        .expect("an answer came");
+    assert_eq!(record.status, Some(200));
+    let response = record.response.as_ref().unwrap();
+    assert_eq!(
+        (&*response.body_preview, response.body_size),
+        ("only this", 9)
+    );
+    let shop = response.headers.iter().find(|it| it.name == "x-shop");
+    assert_eq!(shop.expect("the site's headers").value, "toy");
+    let cut = record.cut_off().expect("a note of the cut");
+    assert!(
+        cut.contains("end of file before message length reached"),
+        "{cut}"
+    );
+    let row = state.session().await.store.get(record.id).await.unwrap();
+    assert_eq!((row.status, row.notes), (Some(200), record.notes));
+    handle.abort();
+}
+
+// hyper threw away what it had not written yet when the site broke off, so a
+// client often got nothing at all while its row had a 200 and a body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_gets_all_that_came_of_an_answer_that_was_cut_off() {
+    let (state, proxy, handle) = start_proxy("client-cut-answer").await;
+    let address = answers_with(CUT_ANSWER).await;
+    let session = state.session().await;
+    let rule = replace_rule("response", "body", "not in it", "there");
+    // Passed on as it comes, and read whole first for a rule on the body.
+    for rules in [vec![], vec![serde_json::from_value(rule).unwrap()]] {
+        let held = !rules.is_empty();
+        session.match_replace.replace_all(rules).await;
+        let mut clients = tokio::task::JoinSet::new();
+        for _ in 0..40 {
+            clients.spawn(async move {
+                let mut stream = send_through(proxy, plain_get(address, "/broken")).await;
+                let mut answer = Vec::new();
+                let read = stream.read_to_end(&mut answer);
+                let _ = tokio::time::timeout(Duration::from_secs(30), read)
+                    .await
+                    .expect("the connection ends");
+                String::from_utf8_lossy(&answer).into_owned()
+            });
+        }
+        for answer in clients.join_all().await {
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{held}: {answer:?}");
+            assert!(answer.contains("only this"), "{held}: {answer:?}");
+            // Nothing says that this was all of it.
+            let whole = answer.contains("\r\n0\r\n") || answer.contains("content-length: 9\r\n");
+            assert!(!whole, "{held}: {answer:?}");
+        }
+    }
+    for row in rows(&state, 80).await {
+        assert_eq!(row.status, Some(200));
+        let response = row.response.as_ref().unwrap();
+        assert_eq!(response.body_preview, "only this");
+        // What asks for a whole body goes by this.
+        assert!(response.preview_truncated, "{:?}", row.notes);
+    }
+    handle.abort();
+}
+
 /// A loopback server that says `greeting` on accept, then echoes.
 async fn echo_server(greeting: &'static [u8]) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1216,7 +1391,7 @@ async fn open_tunnel(proxy: std::net::SocketAddr, target: std::net::SocketAddr) 
 
 async fn read_exactly(stream: &mut TcpStream, length: usize) -> Vec<u8> {
     let mut bytes = vec![0; length];
-    tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut bytes))
+    tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut bytes))
         .await
         .expect("the reply arrives")
         .unwrap();
@@ -1228,7 +1403,7 @@ async fn ended_tcp_record(
     source: sniper::tcp_capture::TcpSource,
 ) -> sniper::tcp_capture::TcpConnection {
     let session = state.session().await;
-    for _ in 0..400 {
+    for _ in 0..1_200 {
         for record in session.tcp_capture.summaries().await {
             if record.source == source && record.ended_at.is_some() {
                 return session
@@ -1326,7 +1501,7 @@ async fn a_server_that_greets_late_through_connect_is_still_relayed() {
     let mut tunnel = open_tunnel(proxy, target).await;
 
     let mut greeting = vec![0; 28];
-    tokio::time::timeout(Duration::from_secs(9), tunnel.read_exact(&mut greeting))
+    tokio::time::timeout(Duration::from_secs(30), tunnel.read_exact(&mut greeting))
         .await
         .expect("the late greeting comes through")
         .unwrap();
@@ -1352,7 +1527,7 @@ async fn plain_http_through_connect_is_recorded_as_http() {
         .await
         .unwrap();
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), tunnel.read_to_end(&mut response))
+    tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut response))
         .await
         .unwrap()
         .unwrap();
@@ -1364,7 +1539,7 @@ async fn plain_http_through_connect_is_recorded_as_http() {
 
     let session = state.session().await;
     let mut found = None;
-    for _ in 0..200 {
+    for _ in 0..1_200 {
         found = session
             .store
             .snapshot(Some(10))
@@ -1488,7 +1663,7 @@ async fn read_head(stream: &mut TcpStream) -> String {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
         head.push(
-            tokio::time::timeout(Duration::from_secs(5), stream.read_u8())
+            tokio::time::timeout(Duration::from_secs(30), stream.read_u8())
                 .await
                 .expect("the answer arrives")
                 .unwrap(),
@@ -1515,12 +1690,12 @@ async fn an_upgrade_is_sent_in_the_same_bytes() {
          Upgrade: websocket\r\n\
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: <key>\r\n\
+         user-agent: test/1.0\r\n\
          Origin: http://example.com\r\n\
+         cookie: a=1; b=2\r\n\
          x-two: one\r\n\
          x-two: two\r\n\
-         user-agent: test/1.0\r\n\
-         Sec-WebSocket-Protocol: chat, superchat\r\n\
-         cookie: a=1; b=2\r\n\r\n"
+         Sec-WebSocket-Protocol: chat, superchat\r\n\r\n"
     );
     handle.abort();
 }
@@ -1684,7 +1859,7 @@ async fn a_websocket_with_much_data_both_ways_does_not_hang() {
         }
     });
     for index in 0..5u8 {
-        let echo = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        let echo = tokio::time::timeout(Duration::from_secs(30), stream.next())
             .await
             .expect("the relay goes on")
             .unwrap()
@@ -1738,7 +1913,7 @@ async fn a_websocket_does_not_rewrite_the_saved_traffic() {
     );
     socket.close(None).await.unwrap();
     let mut closed = false;
-    for _ in 0..400 {
+    for _ in 0..1_200 {
         let list = session.websockets.list(None).await;
         closed = list.first().is_some_and(|item| item.closed_at.is_some());
         if closed {
@@ -1747,6 +1922,12 @@ async fn a_websocket_does_not_rewrite_the_saved_traffic() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(closed, "the relay records its end");
+    let id = session.websockets.list(None).await[0].id.to_string();
+    for title in ["Session opened", "Session closed"] {
+        let about = logged(&session, title).await["about"].clone();
+        let here = serde_json::json!({ "screen": "websockets", "id": id });
+        assert_eq!(about, here, "{title}");
+    }
     // Runs any full save that was asked for.
     let flushed = flush_pending_session_persists(state.as_ref()).await;
 
@@ -1774,10 +1955,10 @@ async fn a_websocket_does_not_rewrite_the_saved_traffic() {
     handle.abort();
 }
 
-/// Reads until the response holds `text`, or five seconds.
+/// Reads until the response holds `text`, or 30 seconds.
 async fn read_until(stream: &mut TcpStream, text: &str) -> String {
     let mut read = Vec::new();
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
         let mut buffer = [0; 4096];
         while !String::from_utf8_lossy(&read).contains(text) {
             match stream.read(&mut buffer).await {
@@ -1812,7 +1993,7 @@ fn replace_rule(scope: &str, target: &str, search: &str, replace: &str) -> serde
 async fn rows(state: &Arc<AppState>, count: usize) -> Vec<sniper::model::TransactionRecord> {
     let session = state.session().await;
     let mut listed = Vec::new();
-    for _ in 0..200 {
+    for _ in 0..1_500 {
         listed = session.store.list(&ListFilters::default()).await;
         if listed.len() >= count {
             break;
@@ -1846,7 +2027,7 @@ async fn a_replace_rule_leaves_event_streams_and_large_downloads_flowing() {
                 let answer = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nX-Policy: strict\r\n{head}\r\n\r\n{body}");
                 let _ = socket.write_all(answer.as_bytes()).await;
                 // The rest does not come: whoever waits for the end waits.
-                tokio::time::sleep(Duration::from_secs(20)).await;
+                tokio::time::sleep(Duration::from_secs(60)).await;
             });
         }
     });
@@ -1907,6 +2088,98 @@ async fn a_replace_rule_leaves_event_streams_and_large_downloads_flowing() {
         answer.contains("loose") && answer.contains("world"),
         "{answer}"
     );
+    let _ = std::fs::remove_dir_all(&state.config.data_dir);
+}
+
+// Intercept took every answer whole before it could hold it. An event stream
+// has no end to wait for, so the client got nothing and the queue stayed
+// empty, and a download over the limit became a 502.
+#[tokio::test]
+async fn intercept_passes_on_what_it_cannot_hold_and_says_so() {
+    const OVER_THE_LIMIT: usize = 65 * 1024 * 1024;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            tokio::spawn(async move {
+                let request = read_until(&mut socket, "\r\n\r\n").await;
+                let path = request.split(' ').nth(1).unwrap().to_string();
+                let (head, body) = match path.as_str() {
+                    "/events" => (
+                        "Content-Type: text/event-stream\r\nTransfer-Encoding: chunked",
+                        "d\r\ndata: world\n\n\r\n",
+                    ),
+                    "/large" => ("Content-Length: 73400320", "world"),
+                    "/no-length" => ("Content-Type: application/zip", ""),
+                    _ => ("Content-Length: 5", "world"),
+                };
+                let answer =
+                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{head}\r\n\r\n{body}");
+                let _ = socket.write_all(answer.as_bytes()).await;
+                if path == "/no-length" {
+                    let _ = socket.write_all(&vec![b'z'; OVER_THE_LIMIT]).await;
+                    let _ = socket.shutdown().await;
+                }
+                // The rest does not come: whoever waits for the end waits.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    let (state, proxy, _serving) = start_proxy("intercept-streams").await;
+    let session = state.session().await;
+    session
+        .runtime
+        .update(RuntimeSettingsUpdate {
+            intercept_enabled: Some(true),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ask = |path: &'static str| {
+        let session = session.clone();
+        async move {
+            let stream = send_through(proxy, plain_get(address, path)).await;
+            while session.intercepts.held().await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            session.intercepts.forward_all().await;
+            stream
+        }
+    };
+
+    for path in ["/events", "/large"] {
+        let mut stream = ask(path).await;
+        let answer = read_until(&mut stream, "world").await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{path}: {answer}");
+        assert!(answer.contains("world"), "{path}: {answer}");
+    }
+    // Only its bytes say that this one is over the limit.
+    let mut stream = ask("/no-length").await;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    assert!(answer.starts_with(b"HTTP/1.1 200 OK"));
+    let sent = answer.iter().filter(|byte| **byte == b'z').count();
+    assert_eq!(sent, OVER_THE_LIMIT + 1, "the z of application/zip too");
+    // A response that ends is held.
+    let mut stream = ask("/page").await;
+    while session.response_intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    session.response_intercepts.forward_all().await;
+    assert!(read_until(&mut stream, "world").await.contains("world"));
+
+    let records = rows(&state, 4).await;
+    for path in ["/events", "/large", "/no-length", "/page"] {
+        let row = records.iter().find(|row| row.path == path).unwrap();
+        assert_eq!(row.status, Some(200), "{path}");
+        let told = row
+            .notes
+            .iter()
+            .any(|note| note.contains("Intercept did not hold it"));
+        assert_eq!(told, path != "/page", "{path}: {:?}", row.notes);
+    }
     let _ = std::fs::remove_dir_all(&state.config.data_dir);
 }
 

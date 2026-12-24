@@ -12,11 +12,11 @@ assert.ok(served.equals(fs.readFileSync(path.join(__dirname, '../web/app.js'))),
 const helpers = require('./frontend-test-helpers.cjs');
 const fixturePath = path.join(__dirname, 'fuzzer-results-workflow.test.cjs');
 const fixtureSource = fs.readFileSync(fixturePath, 'utf8');
-const boundary = fixtureSource.indexOf("\ntest('status, byte and time filters");
+const boundary = fixtureSource.indexOf("\nconst retainedNoticeRuns");
 assert.ok(boundary > 0, 'Fixture declaration boundary must remain explicit');
-const context = { TextEncoder, setImmediate, console, module: { exports: {} }, require(name) {
+const context = { TextEncoder, URL, setImmediate, console, module: { exports: {} }, require(name) {
   if (name === './frontend-test-helpers.cjs') return helpers;
-  assert.ok(['node:assert/strict', 'node:test', 'node:vm'].includes(name), `Unexpected fixture dependency: ${name}`);
+  assert.ok(['node:assert/strict', 'node:test', 'node:vm', '../web/fuzzer-workflow.js'].includes(name), `Unexpected fixture dependency: ${name}`);
   return require(name);
 } };
 vm.runInNewContext(fixtureSource.slice(0, boundary) + '\nmodule.exports = { fixture, response, draft };', context, { filename: fixturePath });
@@ -31,8 +31,8 @@ async function reuse(record, expected, subset = false, superseded = false) {
   assert.equal(draft(f.state), before, 'Fetching retained results must not replace the draft');
   assert.equal(f.confirmations.length, 1, f.state.fuzzerResultsWorkflow?.notice);
   const message = f.confirmations[0].message;
-  if (subset) assert.ok(message.includes('Only 2 of 3 original payload slots remain. Missing payloads will not be restored.'));
-  else assert.ok(!message.includes('original payload slots remain'));
+  if (subset) assert.ok(message.includes('Only 2 of its 3 payloads were saved.'));
+  else assert.ok(!message.includes('payloads were saved'));
   if (superseded) f.c.updateFuzzerPayloadsText('newer draft', { userEdit: true });
   const newer = draft(f.state);
   f.confirmations[0].confirm();

@@ -29,8 +29,47 @@ test("timestamp display accepts every server precision and equivalent UTC offset
   ]) assert.equal(c.formatTimestamp(timestamp), expected);
 });
 
+class In2026 extends Date {
+  constructor(...args) { super(...(args.length ? args : [2026, 11, 24])); }
+}
+
 test("the hour after midnight is 00, as the search reads it", () => {
-  assert.equal(fixture().formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 00:05:10");
+  assert.equal(fixture([], { Date: In2026 }).formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23 00:05:10");
+});
+
+// A saved run of a year ago read as one of last week.
+test("a time of another year says which", () => {
+  const c = fixture([], { Date: In2026 });
+  assert.equal(c.formatTimestamp(new Date(2025, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 2025 00:05:10");
+  assert.equal(c.formatTimestamp(new Date(2027, 0, 1, 9, 5, 10).toISOString()), "Jan 01, 2027 09:05:10");
+  // WebKit, which the app runs in, writes "at" between the day and the time.
+  const parts = Object.entries({ month: "Dec", literal: " at ", day: "23", hour: "00", minute: "05", second: "10" }).map(([type, value]) => ({ type, value }));
+  const webkit = loadFunctions(["formatTimestamp"], { Date: In2026, HISTORY_TIME_FORMATTER: { formatToParts: () => parts } });
+  assert.equal(webkit.formatTimestamp("2025-06-23T00:05:10Z"), "Dec 23, 2025 00:05:10");
+});
+
+test("a row says the time alone for today and its day from midnight on", () => {
+  let now = [2026, 11, 24, 23, 59, 0];
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : now)); }
+  }
+  const c = fixture(["prepareHistoryItem", "getHistoryTimeLabel"], { Date: Clock, observeAnnotationRevision() {}, inferMimeType: () => "" });
+  const today = { started_at: new Date(2026, 11, 24, 0, 5, 10).toISOString() };
+  const before = { started_at: new Date(2026, 11, 23, 23, 5, 10).toISOString() };
+  c.prepareHistoryItem(today);
+  c.prepareHistoryItem(before);
+  assert.deepEqual([c.getHistoryTimeLabel(today), c.getHistoryTimeLabel(before)], ["00:05:10", "Dec 23 23:05:10"]);
+  now = [2026, 11, 25, 0, 0, 1];
+  assert.equal(c.getHistoryTimeLabel(today), "Dec 24 00:05:10");
+  assert.equal(c.formatRowTime(undefined), "-");
+});
+
+// "expires Dec 20" of a root that lasts ten years read as four days ago.
+test("what says when the root certificate ends names the year", () => {
+  assert.equal(fixture(["certificateDay"]).certificateDay("2036-12-20T12:00:00Z"), "Dec 20, 2036");
+  assert.equal(fixture(["certificateDay"]).certificateDay(undefined), "-");
+  assert.equal([...appSource.matchAll(/certificate\.expires_at/g)].length, 1);
+  assert.equal([...appSource.matchAll(/certificateDay\([\w.]*certificate\.expires_at\)/g)].length, 1);
 });
 
 test("missing or unparseable timestamp metadata has a neutral fallback", () => {
@@ -65,16 +104,35 @@ test("history cells use the shared labels and refresh their derived time and siz
   });
   const item = { started_at: "2026-10-19T12:34:56.123456789Z", request_bytes: 1024, response_bytes: 512, status: null };
   c.prepareHistoryItem(item);
-  assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">1.5 KB</td>');
+  assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">512 B</td>');
   assert.equal(c.renderHistoryCell("status", item, {}), '<td><span class="status-pill-row none">n/a</span></td>');
-  assert.equal(c.renderHistoryCell("started_at", item, {}), `<td>${c.escapeHtml(c.formatTimestamp(item.started_at))}</td>`);
+  const time = () => `<td title="${c.escapeHtml(c.formatTimestamp(item.started_at))}">${c.escapeHtml(c.formatRowTime(item.started_at))}</td>`;
+  assert.equal(c.renderHistoryCell("started_at", item, {}), time());
   item.started_at = "2026-10-19T13:34:56Z";
   item.response_bytes = 1024;
   item.status = 204;
   c.prepareHistoryItem(item);
-  assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">2.0 KB</td>');
+  assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">1.0 KB</td>');
   assert.equal(c.renderHistoryCell("status", item, {}), '<td><span class="status-pill-row ok">204</span></td>');
-  assert.equal(c.renderHistoryCell("started_at", item, {}), `<td>${c.escapeHtml(c.formatTimestamp(item.started_at))}</td>`);
+  assert.equal(c.renderHistoryCell("started_at", item, {}), time());
+});
+
+test("Notes says in a word what Sniper noted, and the person's own note as it is", () => {
+  const c = fixture(["renderHistoryCell"], { state: {} });
+  const cell = (note_preview, has_user_note = false) => c.renderHistoryCell("notes", { note_preview, has_user_note, note_count: 1 }, {});
+  for (const [note, word] of [["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent at the same moment as others.", "At once"],
+    ["WebSocket upgrade proxied and mirrored into WebSockets history.", "WebSocket"]]) {
+    assert.match(cell(note), new RegExp(`<span class="note-preview is-own">${word}</span>`));
+    assert.ok(cell(note).includes(`title="${note}"`), "the sentence is in the tooltip");
+  }
+  const mine = cell("Sent from Replay. Try again as admin", true);
+  assert.match(mine, /<span class="note-icon" role="img" aria-label="Note"><\/span><span class="note-preview">Sent from Replay\. Try again as admin</);
+});
+
+test("the TLS column names only what went out in clear", () => {
+  const c = fixture(["renderHistoryCell", "isTlsRecord"]);
+  assert.equal(c.renderHistoryCell("tls", { scheme: "https" }, {}), '<td title="Sent over TLS"></td>');
+  assert.match(c.renderHistoryCell("tls", { scheme: "http" }, {}), />http</);
 });
 
 test("optional decoded body size falls back to wire size while an explicit zero stays zero", () => {
@@ -89,15 +147,17 @@ test("optional decoded body size falls back to wire size while an explicit zero 
 
 test("HTTP inspector renders zero duration and a missing response without invalid metadata", () => {
   const els = Object.fromEntries([
-    "detailTitle", "detailTags", "attributesCount", "protocolStrip", "summaryList", "requestHeaderCount",
+    "detailTitle", "detailTags", "summaryList", "requestHeaderCount",
     "responseHeaderCount", "requestHeadersBody", "responseHeadersBody", "notesCard",
   ].map(key => [key, node()]));
-  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList"], {
-    els, state: { showOriginal: {} }, cancelHistoryDetailLoading() {}, inferProtocolState: () => ({}),
-    renderProtocolStrip: () => "", renderViewTabs() {}, renderMessagePanes() {},
+  let notesHidden = null;
+  els.notesPanel = { classList: { toggle(name, on) { assert.equal(name, "hidden"); notesHidden = on; } } };
+  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList", "recordProtocol",
+    "displayHost", "extractHostPort", "defaultSummaryPortForScheme"], {
+    els, state: { showOriginal: {} }, cancelHistoryDetailLoading() {}, renderViewTabs() {}, renderMessagePanes() {},
   });
   const record = Object.freeze({
-    kind: "http", method: "GET", scheme: "https", host: "example.com", path: "/",
+    kind: "http", method: "GET", scheme: "https", host: "example.com:443", path: "/", http_version: "HTTP/1.1",
     started_at: "2026-10-19T12:34:56Z", status: null, duration_ms: 0, notes: [],
     request: { headers: [], body_size: 0, content_type: null }, response: null,
   });
@@ -106,12 +166,20 @@ test("HTTP inspector renders zero duration and a missing response without invali
   assert.match(els.summaryList.innerHTML, />Request size<[^]*?>0 B</);
   assert.match(els.summaryList.innerHTML, />Response size<[^]*?>0 B</);
   assert.match(els.summaryList.innerHTML, />MIME type<[^]*?>n\/a</);
+  assert.match(els.summaryList.innerHTML, />Host<[^]*?>https:\/\/example\.com</);
+  assert.match(els.summaryList.innerHTML, />Protocol<[^]*?>HTTP\/1\.1</);
+  assert.doesNotMatch(els.summaryList.innerHTML, />(Notes|User note)</);
+  assert.equal(notesHidden, true, "a request without a note has no Notes section");
+  c.renderDetail({ ...record, host: "example.com:8443", user_note: "retry <as admin>", notes: ["Sent from Replay."] });
+  assert.match(els.summaryList.innerHTML, />https:\/\/example\.com:8443</);
+  assert.equal(notesHidden, false);
+  assert.equal(els.notesCard.innerHTML, "<p>retry &lt;as admin&gt;</p><p>Sent from Replay.</p>");
   assert.doesNotMatch(els.summaryList.innerHTML, /undefined|NaN|Infinity|Invalid Date/);
 });
 
 for (const [closed_at, duration_ms, expected] of [
-  [null, null, "live"], ["2026-10-19T12:34:56Z", null, "closed"],
-  ["2026-10-19T12:34:56Z", 0, "0 ms"], ["2026-10-19T12:34:56Z", 1250, "1250 ms"],
+  [null, null, "Open"], ["2026-10-19T12:34:56Z", null, "Closed"],
+  ["2026-10-19T12:34:56Z", 0, "0.0 s"], ["2026-10-19T12:34:56Z", 1250, "1.3 s"],
 ]) {
   test(`WebSocket history presents optional duration as ${expected}`, () => {
     const session = Object.freeze({ id: "synthetic-session", host: "example.com", path: "/",
@@ -124,7 +192,7 @@ for (const [closed_at, duration_ms, expected] of [
       websocketSessionDisplayNumber: () => 1,
     });
     c.renderWebsocketSessionTable([{ session, index: 0 }]);
-    assert.match(els.websocketTableBody.innerHTML, new RegExp(`<td>${expected}</td>`));
+    assert.match(els.websocketTableBody.innerHTML, new RegExp(`<td${expected === "Open" ? ' class="tcp-status tcp-status-open"' : ""}>${expected}</td>`));
     assert.match(els.websocketTableBody.innerHTML, /<td>n\/a<\/td>/);
     assert.doesNotMatch(els.websocketTableBody.innerHTML, /undefined|NaN|Infinity|Invalid Date/);
   });

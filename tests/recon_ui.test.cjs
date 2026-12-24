@@ -172,7 +172,7 @@ class NodeFixture {
   addEventListener(name, callback) { this.listeners.set(name, callback); }
   removeEventListener(name) { this.listeners.delete(name); }
   emit(name, event = {}) { this.listeners.get(name)?.({ target: this, preventDefault() {}, ...event }); }
-  closest(selector) { return selector === "[data-stop-job]" && this.dataset.stopJob || selector === "[data-endpoint-key]" && this.dataset.endpointKey || selector === "[data-sort]" && this.dataset.sort || selector === "[data-copy-endpoint]" && this.dataset.copyEndpoint || selector === "[data-open-replay]" && this.dataset.openReplay ? this : null; }
+  closest(selector) { return selector === "[data-stop-job]" && this.dataset.stopJob || selector === "[data-endpoint-key]" && this.dataset.endpointKey || selector === "[data-sort]" && this.dataset.sort || selector === "[data-copy-endpoint]" && this.dataset.copyEndpoint || selector === "[data-open-replay]" && this.dataset.openReplay || selector === "[data-detail-close]" && this.dataset.detailClose !== undefined ? this : null; }
 }
 
 function controllerFixture(overrides = {}) {
@@ -374,7 +374,7 @@ for (const type of ["start", "stop"]) {
           assert.equal(f.calls.filter(call => call.method === "POST").length, 1);
           // A started job shows itself in Jobs; only a stop or a failure needs a line.
           if (succeeded && type === "start") assert.equal(f.node("ActionStatus").textContent, "");
-          else assert.match(f.node("ActionStatus").textContent, succeeded ? /Stop requested/ : /Refresh jobs to confirm/);
+          else assert.match(f.node("ActionStatus").textContent, succeeded ? /Stop requested/ : /Look at the jobs below/);
           if (completion === "hidden") {
             assert.equal(f.calls.length, callsBefore, "hidden mutation completion must not launch a GET");
             assert.equal(f.timers.size, 0);
@@ -478,6 +478,14 @@ for (const operation of ["read", "start", "stop"]) {
   }
 }
 
+test("a run says when it started as the rest of the app does", async () => {
+  const f = controllerFixture({ formatTime: value => `time of ${value}` }); await settled();
+  f.node("Target").value = "https://example.com/"; f.node("Crawler").checked = true;
+  f.node("Form").emit("submit"); await settled();
+  assert.match(f.node("Jobs").textContent, /time of 2026-10-14T10:00:00Z/);
+  f.controller.dispose();
+});
+
 test("controller renders bounded pages, search and text-only provenance", async () => {
   const f = controllerFixture(); await settled();
   assert.equal(f.node("Endpoints").childNodes.length, 50);
@@ -578,7 +586,7 @@ test("controller keeps and searches endpoints beyond the old 5,000 display cap",
     url: `https://example.com/large/${i}`, method: "GET", raw_urls: [], evidence: [],
   }));
   await f.controller.refresh();
-  assert.match(f.node("InventoryMeta").textContent, /^5,101 endpoints$/);
+  assert.match(f.node("InventoryMeta").textContent, /^5,101 endpoints · https:\/\/example\.com$/);
   f.node("Search").value = "/large/5100"; f.node("Search").emit("input");
   assert.equal(f.node("Endpoints").childNodes.length, 1);
   assert.match(f.node("Endpoints").textContent, /large\/5100/);
@@ -611,14 +619,66 @@ test("completed sources retain optional budget warnings and accurate counts", as
     warnings: ["Crawler request budget reached.", "Collection is partial; more evidence may exist."],
   }] }];
   await f.controller.refresh();
-  assert.match(f.node("Jobs").textContent, /completed.*3 requests.*1 discovered.*LIMIT REACHED \/ PARTIAL/);
+  assert.match(f.node("Jobs").textContent, /completed.*Crawler · 3 requests · 1 endpoint · partialCrawler request budget reached\.$/);
   assert.match(f.node("Jobs").textContent, /request budget reached/);
-  assert.match(f.node("InventoryMeta").textContent, /^1 endpoint$/);
+  assert.match(f.node("InventoryMeta").textContent, /^1 endpoint · https:\/\/example\.com$/);
   assert.equal(descendants(f.node("Jobs")).some(item => item.dataset.stopJob), false);
   f.snapshots.a.jobs[0].sources[0] = { source: "crawler", status: "completed", requests: 4, discovered: 2, truncated: false, warnings: [] };
   await f.controller.refresh();
-  assert.match(f.node("Jobs").textContent, /4 requests.*2 discovered/);
-  assert.doesNotMatch(f.node("Jobs").textContent, /LIMIT REACHED|request budget/);
+  assert.match(f.node("Jobs").textContent, /Crawler · 4 requests · 2 endpoints$/);
+  assert.doesNotMatch(f.node("Jobs").textContent, /partial|request budget/);
+  f.controller.dispose();
+});
+
+test("a job gives one line to a source and one to its cause", async () => {
+  const f = controllerFixture({ formatTime: value => value.slice(11, 16) }); await settled();
+  const said = "Static extraction only: no JavaScript execution, login, form submission, or live validation of archive results. GET requests may still have site-specific side effects.";
+  const partial = "Collection is partial; more evidence may exist.";
+  const job = { id: "j", status: "failed", target_url: "https://example.com/", started_at: "2026-12-24T05:38:00Z", finished_at: "2026-12-24T05:39:12Z",
+    error: "One or more sources failed; retained results may be incomplete.", sources: [
+      { source: "crawler", status: "failed", requests: 1, discovered: 0, truncated: true, warnings: [
+        "An out-of-scope host was not requested: the session blocks those.", "A scoped crawl request failed (network/TLS/timeout).", said,
+        "No crawl response was received; check target connectivity and TLS.", partial] },
+      { source: "wayback", status: "completed", requests: 2, discovered: 40, warnings: [] }] };
+  f.snapshots.a.jobs = [job];
+  await f.controller.refresh();
+  const lines = () => descendants(f.node("Jobs")).filter(node => node.tagName === "P").map(node => node.textContent);
+  assert.deepEqual(lines(), ["05:38 · 1 min 12 s", "Crawler · 1 request · 0 endpoints · partial",
+    "No answer from the target. Check the address and TLS.", "An out-of-scope host was not requested: the session blocks those.",
+    "Wayback history · completed · 2 requests · 40 endpoints"]);
+  // A quick one says when it started, and a crawl that went well nothing more.
+  Object.assign(job, { status: "completed", finished_at: "2026-12-24T05:38:01Z", error: null });
+  job.sources = [{ source: "crawler", status: "completed", requests: 68, discovered: 71, warnings: [said] }];
+  await f.controller.refresh();
+  assert.deepEqual(lines(), ["05:38", "Crawler · 68 requests · 71 endpoints"]);
+  f.controller.dispose();
+});
+
+test("endpoints of one origin show their paths, and it stands once beside the count", async () => {
+  const f = controllerFixture(); await settled();
+  const cell = () => f.node("Endpoints").childNodes[0].childNodes[1];
+  assert.equal(f.node("InventoryMeta").textContent, "111 endpoints · https://example.com");
+  assert.deepEqual([cell().textContent, cell().title], ["/api/0", "https://example.com/api/0"]);
+  f.snapshots.a.endpoints[5].url = "https://example.com.evil.example/";
+  await f.controller.refresh();
+  assert.equal(f.node("InventoryMeta").textContent, "111 endpoints");
+  assert.equal(cell().textContent, "https://example.com/api/0");
+  f.controller.dispose();
+});
+
+test("details name the endpoint, and leave out what repeats", async () => {
+  const f = controllerFixture({ formatTime: value => value.slice(11, 16) }); await settled();
+  Object.assign(f.snapshots.a.endpoints[0], { raw_urls: ["https://example.com/api/0"], first_seen: "2026-12-24T05:38:01Z", last_seen: "2026-12-24T05:38:44Z",
+    evidence: [{ source: "crawler", kind: "live", location: "HTTP response observed by crawler", status: 200, timestamp: "2026-12-24T05:38:01Z" },
+      { source: "crawler", kind: "candidate", location: "https://example.com/sitemap.xml" }] });
+  await f.controller.refresh();
+  selectEndpoint(f, f.snapshots.a.endpoints[0]);
+  assert.deepEqual(detailFields(f), { URL: "https://example.com/api/0", Seen: "05:38", "Found in": "Crawler · live · 200\nCrawler · candidate · /sitemap.xml" });
+  f.snapshots.a.endpoints[0].raw_urls.push("/API/0");
+  f.snapshots.a.endpoints[0].last_seen = "2026-12-24T06:00:00Z";
+  await f.controller.refresh();
+  assert.equal(detailFields(f)["Also written as"], "/API/0");
+  assert.equal(detailFields(f).Seen, "05:38 – 06:00");
   f.controller.dispose();
 });
 
@@ -672,10 +732,12 @@ test("read failures retain results with a stale warning and clear it after recov
   const f = controllerFixture(); await settled();
   f.failNext = "GET"; await f.controller.refresh();
   assert.match(f.node("LoadStatus").textContent, /Temporary failure.*status may be out of date/);
+  assert.equal(f.node("Refresh").classList.contains("hidden"), false, "Try again stands beside the failure");
   assert.equal(f.node("Endpoints").childNodes.length, 50);
   assert.equal(f.timers.size, 1);
   await f.controller.refresh();
   assert.equal(f.node("LoadStatus").textContent, "");
+  assert.equal(f.node("Refresh").classList.contains("hidden"), true);
   f.controller.dispose();
 });
 
@@ -684,7 +746,7 @@ test("failed mutations are never automatically repeated", async () => {
   f.node("Target").value = "https://example.com/";
   f.failNext = "POST"; f.node("Form").emit("submit"); await settled();
   assert.equal(f.calls.filter(call => call.method === "POST").length, 1);
-  assert.match(f.node("ActionStatus").textContent, /confirm the current state before trying again/);
+  assert.match(f.node("ActionStatus").textContent, /Look at the jobs below before you try again/);
   assert.equal(f.node("ActionStatus").classList.contains("recon-error"), true);
   f.controller.dispose();
 });
@@ -710,7 +772,7 @@ test("an uncertain start cannot be repeated until a fresh snapshot reconciles th
     throw new Error("Response lost");
   };
   f.node("Form").emit("submit"); await settled();
-  assert.match(f.node("ActionStatus").textContent, /confirm the current state/);
+  assert.match(f.node("ActionStatus").textContent, /Look at the jobs below/);
   assert.match(f.node("LoadStatus").textContent, /status may be out of date/);
   assert.equal(f.node("Start").disabled, true);
   f.node("Form").emit("submit"); await settled();
@@ -785,7 +847,7 @@ function panelsFixture(extra = {}) {
   const state = { activeTool: "dashboard" };
   const els = Object.fromEntries(names.map(name => [`${name}Shell`, new NodeFixture()]));
   return loadAppFunctions(["renderToolPanels"], { state, els, mainTabs: [], sanitizeActiveTool: tool => tool,
-    renderDashboard() {}, renderProxyPanels() {}, renderReplay() {}, renderFuzzer() {}, openFirstSequence() {}, renderSequencePanel() {}, renderTarget() {}, renderEventLog() {},
+    renderDashboard() {}, renderProxyPanels() {}, renderReplay() {}, renderFuzzer() {}, openFirstSequence() {}, openLastSequenceRun() {}, renderSequencePanel() {}, renderTarget() {}, renderEventLog() {},
     ensureDecoderWorkbench: async () => {}, ...extra });
 }
 
@@ -846,9 +908,9 @@ for (const hasController of [false, true]) {
   test(`settings hydration ${hasController ? "syncs the new Recon session" : "works without a Recon binding"}`, async () => {
     const state = { activeSession: { id: "old" } };
     const calls = [];
-    const els = Object.fromEntries(["proxyAddr", "uiAddr", "settingsSpecialHostHttp", "certificateName", "certificateExpiry", "certificatePemPath", "certificateDerPath", "specialHostHttps", "dataDir", "certificateNote"].map(id => [id, new NodeFixture()]));
+    const els = Object.fromEntries(["proxyAddr", "uiAddr", "certificateName", "certificateExpiry", "certificatePemPath", "certificateDerPath", "certificatePage", "dataDir"].map(id => [id, new NodeFixture()]));
     const context = loadAppFunctions(["_applySettings"], { state, els, document: { getElementById: () => null },
-      syncHttpCapturePill() {}, formatSize: value => String(value), formatTimestamp: value => value, escapeHtml: value => value,
+      syncHttpCapturePill() {}, formatSize: value => String(value), certificateDay: value => value, escapeHtml: value => value,
       updateProxyStatusIndicator() {}, updateRemoteUiIndicator() {}, renderInterceptStatus() {}, renderProxySettings() {}, renderDashboard() {},
       ...(hasController ? { reconController: { syncSession: () => calls.push(state.activeSession.id) } } : {}),
     });
@@ -891,8 +953,8 @@ function detailFields(f) {
 }
 
 function assertSelectedEndpoint(f, endpoint, visible = true) {
-  assert.equal(detailFields(f)?.Method, endpoint.method);
-  assert.equal(detailFields(f)?.["Normalized URL"], endpoint.url);
+  assert.equal(descendants(f.node("Detail")).find(node => node.id === "reconDetailTitle")?.textContent, `${endpoint.method} ${endpoint.url.replace("https://example.com", "")}`);
+  assert.equal(detailFields(f)?.URL, endpoint.url);
   const selected = descendants(f.node("Endpoints")).filter(item => item.attributes["aria-selected"] === "true");
   assert.deepEqual(selected.map(item => item.dataset.endpointKey), visible ? [recon.endpointKey(endpoint)] : []);
 }
@@ -992,6 +1054,21 @@ test("paging during an inventory read preserves the selected endpoint and clamps
   f.controller.dispose();
 });
 
+test("the details open with an endpoint and close by their ×, and a job shows under the form", async () => {
+  const f = controllerFixture(); await settled();
+  assert.equal(f.node("Detail").hidden, true);
+  assert.equal(f.node("Jobs").textContent, "");
+  selectEndpoint(f, f.snapshots.a.endpoints[0]);
+  assert.equal(f.node("Detail").hidden, false);
+  const close = descendants(f.node("Detail")).find(node => node.dataset.detailClose !== undefined);
+  f.node("Detail").emit("click", { target: close });
+  assert.equal(f.node("Detail").hidden, true);
+  assert.equal(detailFields(f), null);
+  f.snapshots.a.jobs = [{ id: "job-1", status: "completed", target_url: "https://example.com", sources: [] }];
+  await f.controller.refresh();
+  assert.match(f.node("Jobs").textContent, /https:\/\/example\.com.*completed/);
+});
+
 test("an empty current snapshot clears old detail and never substitutes a different endpoint", async () => {
   const f = controllerFixture(); await settled();
   const [selected, other] = f.snapshots.a.endpoints;
@@ -999,8 +1076,8 @@ test("an empty current snapshot clears old detail and never substitutes a differ
   f.snapshots.a.endpoints = [];
   await f.controller.refresh();
   assert.equal(detailFields(f), null);
-  assert.match(f.node("Detail").textContent, /Select an endpoint/);
-  assert.doesNotMatch(f.node("Detail").textContent, /api\/0/);
+  assert.equal(f.node("Detail").hidden, true);
+  assert.equal(f.node("Detail").textContent, "");
   assert.equal(f.node("PageMeta").textContent, "");
   f.snapshots.a.endpoints = [other];
   await f.controller.refresh();
@@ -1091,13 +1168,13 @@ for (const phase of ["fetch", "json", "error body"]) {
       const reachedLegacyReset = new Error("Unrelated reset cleanup boundary");
       const historyFailure = new Error("Synthetic history read failure");
       const forbidden = label => () => assert.fail(`Unexpected ${label}`);
-      const app = loadAppFunctions(["retireFindingActionProgress", "applyWorkspaceState", "fuzzerDraftOptions", "readFuzzerWorkspace", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "workspaceSnapshotValueChanged", "reloadSessionWorkspace", "resetSessionScopedUiState", "loadSessions", "loadWorkspaceState", "sessionQueryPath"], {
+      const app = loadAppFunctions(["retireFindingActionProgress", "applyWorkspaceState", "fuzzerDraftOptions", "readFuzzerWorkspace", "normalizeFuzzerTargetAuthority", "fuzzerAuthorityFromSavedValue", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "workspaceSnapshotValueChanged", "reloadSessionWorkspace", "resetSessionScopedUiState", "loadSessions", "loadWorkspaceState", "sessionQueryPath"], {
         state: { activeSession: { id: "a" }, replayTabs: [], activeTool: "recon" },
         workspaceLoaded: true, sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0,
         reconController: f.controller, currentSessionId: () => f.session,
         // The full production reset is stopped immediately after its UI owner
         // hooks, before unrelated replay cleanup or state-saving machinery.
-        clearReplaySendInFlight() { throw reachedLegacyReset; },
+        clearReplaySendInFlight() { throw reachedLegacyReset; }, takeBackReplaySends() {},
         fetch: async path => {
           assert.ok(["/api/sessions", "/api/workspace-state?session_id=a"].includes(path));
           return { ok: true, json: async () => path === "/api/sessions"
@@ -1400,7 +1477,7 @@ for (const flag of [undefined, null, "false", false, true]) {
     if (flag === undefined) delete f.snapshots.a.truncated; else f.snapshots.a.truncated = flag;
     await f.controller.refresh(); copy();
     assert.equal(JSON.parse(copies[0].text).coverage.inventory_truncated, typeof flag === "boolean" ? flag : null);
-    assert.equal(f.node("InventoryMeta").textContent.includes("Response truncated"), !!flag, "existing display normalization stays unchanged");
+    assert.equal(f.node("InventoryMeta").textContent.includes("List cut"), !!flag, "existing display normalization stays unchanged");
     f.controller.dispose();
   });
 }
@@ -1574,7 +1651,7 @@ test('scan layout lists every source under one Sources group without weakening c
 
 test('scan layout keeps runtime empty states concise while leaving errors available', () => {
   const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../web/recon.js'), 'utf8');
-  for (const copy of ['No jobs yet.', 'Select an endpoint.', 'No endpoints yet.', 'No matching endpoints.']) assert.ok(source.includes(copy), copy);
+  for (const copy of ['No endpoints yet.', 'No matching endpoints.']) assert.ok(source.includes(copy), copy);
   assert.ok(!source.includes('Choose a target and start discovery.'));
   assert.match(source, /showNotice\(els.ActionStatus, actionMessage, actionError\)/);
 });

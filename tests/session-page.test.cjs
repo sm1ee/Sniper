@@ -56,7 +56,7 @@ test("the page has two views, the session on screen first, and one way to make a
   }
   const all = page.slice(page.indexOf('id="sessionAllPanel"'));
   assert.match(page, /<section class="panel-card hidden" id="sessionAllPanel">/);
-  assert.match(all, /id="dashboardReloadSessionsButton"[^>]*>Reload sessions<\/button>/);
+  assert.match(page, /id="dashboardReloadSessionsButton"[^>]*>Reload sessions<\/button>/);
   assert.match(all, /<th data-sort-key="name"[^>]*>[^]*?<\/th>\s*<th data-sort-key="group" aria-sort="none"><button class="session-sort-button" type="button">Group<\/button><\/th>/);
   // The list's + is where a session is made.
   assert.doesNotMatch(page, /New session|dashboardCreateSession|dashboardNewSessionButton/);
@@ -109,17 +109,17 @@ test("a view's tab shows its panel and hides the other", () => {
   const state = { sessionPageView: "overview" };
   const els = {
     sessionPageTabs: [element({ sessionView: "overview" }), element({ sessionView: "all" })],
-    sessionOverviewPanel: element(), sessionAllPanel: element(),
+    sessionOverviewPanel: element(), sessionAllPanel: element(), dashboardSessionsMore: element(),
   };
   let drawn = 0;
   const context = loadFunctions(["setSessionPageView", "renderSessionPageView"], { state, els, renderDashboard: () => { drawn += 1; context.renderSessionPageView(); } });
   context.setSessionPageView("all");
   assert.equal(drawn, 1);
   assert.deepEqual(els.sessionPageTabs.map(tab => tab.classList.contains("active")), [false, true]);
-  assert.deepEqual([els.sessionOverviewPanel, els.sessionAllPanel].map(panel => panel.classList.contains("hidden")), [true, false]);
+  assert.deepEqual([els.sessionOverviewPanel, els.sessionAllPanel, els.dashboardSessionsMore].map(panel => panel.classList.contains("hidden")), [true, false, false]);
   context.setSessionPageView("overview");
   assert.deepEqual(els.sessionPageTabs.map(tab => tab.classList.contains("active")), [true, false]);
-  assert.deepEqual([els.sessionOverviewPanel, els.sessionAllPanel].map(panel => panel.classList.contains("hidden")), [false, true]);
+  assert.deepEqual([els.sessionOverviewPanel, els.sessionAllPanel, els.dashboardSessionsMore].map(panel => panel.classList.contains("hidden")), [false, true, true]);
   // A view that does not exist is the first one.
   context.setSessionPageView("nothing");
   assert.equal(state.sessionPageView, "overview");
@@ -154,7 +154,7 @@ test("the Overview is the session on screen: its name, folder, numbers and what 
     .map(match => match.slice(1, 4));
   assert.deepEqual(tiles, [
     ["11", "Requests", "2 WebSocket · 3 TCP"],
-    ["4", "Findings", "1 medium · 3 info"],
+    ["4", "Findings", undefined],
     ["at 16:02", "Last HTTP capture", undefined],
     ["2.0 KB", "On disk", undefined],
   ]);
@@ -162,7 +162,8 @@ test("the Overview is the session on screen: its name, folder, numbers and what 
   assert.doesNotMatch(detail, /<h3>/, "the title above already names the session");
   assert.match(detail, /<span class="dashboard-chip">shop\.example\.com<\/span>/);
   assert.doesNotMatch(detail, /other\.example\.com/);
-  assert.match(detail, /<p>3 connections<\/p>/);
+  assert.doesNotMatch(detail, /connections/, "the tile has the count");
+  assert.match(detail, /severity-medium[^]*severity-info/);
   // The table and its summary are built only when that view opens.
   assert.equal(f.els.dashboardDetail.innerHTML, "");
   assert.equal(f.els.dashboardSessionsBody.innerHTML, "");
@@ -175,7 +176,14 @@ test("a session that recorded nothing says so, and no session shows nothing", ()
   const empty = dashboardFixture([session("shown")]);
   empty.context.renderDashboard();
   assert.equal(empty.els.sessionOverviewDetail.innerHTML, '<p class="dashboard-dim">Nothing recorded yet.</p>');
-  assert.match(empty.els.sessionOverviewTiles.innerHTML, /<div class="dashboard-tile-value">None yet<\/div><div class="dashboard-tile-label">Last HTTP capture<\/div>/);
+  assert.doesNotMatch(empty.els.sessionOverviewTiles.innerHTML, /Last HTTP capture/);
+  const tcp = dashboardFixture([session("shown", { tcp_connection_count: 2 })]);
+  tcp.context.renderDashboard();
+  assert.match(tcp.els.sessionOverviewTiles.innerHTML, /2 TCP/);
+  assert.equal(tcp.els.sessionOverviewDetail.innerHTML, "", "two connections are something");
+  const unknown = dashboardFixture([session("shown", { tcp_connection_count: null })]);
+  unknown.context.renderDashboard();
+  assert.match(unknown.els.sessionOverviewTiles.innerHTML, /TCP count unavailable/);
   const none = dashboardFixture([], { shown: null });
   none.context.renderDashboard();
   assert.equal(none.state.overviewSessionId, null);
@@ -328,12 +336,13 @@ test("sessions sort by group as the list reads: those in none, then each group b
 test("the page keeps its tabs in place while a long list scrolls under them", () => {
   const rule = selector => css.match(new RegExp(`^${selector.replace(/[.>]/g, "\\$&")} \\{[^}]*\\}`, "m"))?.[0] || "";
   assert.match(rule(".session-page"), /display: flex;[^}]*flex-direction: column;/);
-  assert.match(rule(".session-page > .sub-tabs"), /flex: 0 0 auto;/);
+  assert.match(rule(".session-page-head"), /flex: 0 0 auto;/);
   assert.match(rule(".session-page > .dashboard-shell"), /flex: 1 1 auto;[^}]*height: auto;/);
   // Its card clips, so a view with less room than it needs has to grow: the
   // list and the selected session were out of reach in a small window.
   assert.match(rule(".dashboard-shell"), /grid-template-rows: minmax\(min-content, 1fr\);/);
-  assert.match(css, /#sessionPageButton\[aria-pressed="true"\]\s*\{[^}]*color: var\(--point\);/);
+  // So do the buttons of the two side panels while these are open.
+  assert.match(css, /#sessionPageButton\[aria-pressed="true"\],\s*#sessionSidebarToggle\[aria-expanded="true"\],\s*#agentToggle\[aria-expanded="true"\]\s*\{[^}]*color: var\(--point\);/);
 });
 
 test("background and Overview renders leave the table untouched until All sessions opens", () => {

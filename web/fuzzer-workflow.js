@@ -44,6 +44,20 @@
     return payloads.join("\n") + (payloads[payloads.length - 1] === "" ? "\n" : "");
   }
 
+  // Pitchfork's lists are parted by this line in the draft's text, as in
+  // src/fuzzer.rs. The other ways to attack have the first list.
+  const NEXT_LIST = "§ next position §";
+  const DIVIDER = `\n${NEXT_LIST}\n`;
+  const payloadLists = text => String(text ?? "").split(DIVIDER);
+
+  /** The draft's text with another list in place `at`. */
+  function withPayloadList(text, at, list) {
+    const lists = payloadLists(text);
+    while (lists.length < at) lists.push("");
+    lists[at] = list;
+    return lists.join(DIVIDER);
+  }
+
   function validatePayloads(input) {
     if (!Array.isArray(input) || input.some(value => typeof value !== "string")) {
       return { valid: false, errors: ["Payloads must be a list of strings."], count: 0, totalBytes: 0, maxPayloadBytes: 0, payloads: [] };
@@ -113,6 +127,9 @@
     }
   }
 
+  // The target may hold spaces, as the request is sent as it is written.
+  const REQUEST_LINE = /^(\S+[ \t]+)(\S.*?)(?:[ \t]+HTTP\/[\d.]+)?$/i;
+
   function candidates(raw, { bodyEncoding = "utf8", previewTruncated = false } = {}) {
     raw = String(raw ?? "");
     const output = [];
@@ -120,13 +137,13 @@
     // locates spans in the original string; it does not construct an HTTP model.
     const firstLineEnd = raw.search(/[\r\n]/);
     const firstLine = raw.slice(0, firstLineEnd === -1 ? raw.length : firstLineEnd);
-    const target = /^\S+[\t ]+(\S+)/.exec(firstLine);
+    const [, before, target] = REQUEST_LINE.exec(firstLine) || [];
     if (target) {
-      const targetStart = target[0].length - target[1].length;
-      const question = target[1].indexOf("?");
-      const fragment = target[1].indexOf("#");
+      const targetStart = before.length;
+      const question = target.indexOf("?");
+      const fragment = target.indexOf("#");
       if (question !== -1 && (fragment === -1 || question < fragment)) {
-        addValueCandidates(raw, targetStart + question + 1, targetStart + (fragment === -1 ? target[1].length : fragment), "query", output);
+        addValueCandidates(raw, targetStart + question + 1, targetStart + (fragment === -1 ? target.length : fragment), "query", output);
       }
     }
     const boundary = /\r?\n\r?\n/.exec(raw);
@@ -187,11 +204,11 @@
       const offset = line.index, text = line[0];
       if (first) {
         first = false;
-        const request = /^(\S+)([ \t]+)(\S+)/.exec(text);
+        const request = REQUEST_LINE.exec(text);
         if (!request) continue;
-        spans.push([offset, offset + request[1].length]);
-        const start = offset + request[1].length + request[2].length;
-        const target = request[3], absolute = /^https?:\/\//i.exec(target);
+        spans.push([offset, offset + request[1].trimEnd().length]);
+        const start = offset + request[1].length;
+        const target = request[2], absolute = /^https?:\/\//i.exec(target);
         if (absolute) {
           const authorityStart = start + absolute[0].length;
           const pathIndex = target.slice(absolute[0].length).search(/[/?]/);
@@ -283,6 +300,17 @@
     return encoded;
   }
 
+  // A lone `%` too: a password in a list can have one. Mirrors
+  // encode_form_payload in src/fuzzer.rs.
+  const encodeFormPayload = payload => encodeUrlPayload(payload).replace(/%(?![0-9A-Fa-f]{2})/g, "%25");
+
+  // `curl -d` calls JSON a form. Mirrors has_form_body in src/model.rs.
+  function hasFormBody(template) {
+    const type = template.headers.find(header => isHeader(header, "content-type"))?.value ?? "";
+    return type.split(";")[0].trim().toLowerCase() === "application/x-www-form-urlencoded"
+      && (template.body_encoding === "base64" || !/^\s*(?:\[|\{(?!\{))/.test(template.body));
+  }
+
   // Sending order: Sniper takes each position in turn through every payload.
   function planRequests(attackType, positionCount, payloadCount) {
     if (attackType !== "sniper") return Array.from({ length: payloadCount }, (_, payload) => [null, payload]);
@@ -346,25 +374,26 @@
   };
 
   /** A stored binary body as the editor shows it, or null when it is not
-   * Base64 around its positions. */
-  function showBinaryBody(body) {
+   * Base64 around its positions. `read` gives the text of bytes that are one. */
+  function showBinaryBody(body, read = bytes => bytes) {
     let parts;
     try {
       parts = binaryBodyParts(String(body ?? ""));
     } catch (_) {
       return null;
     }
-    const shown = value => value.replaceAll("\xa7", BYTE_A7).replace(/\$(?=payload)/g, BYTE_24);
+    const shown = value => read(value).replaceAll("\xa7", BYTE_A7).replace(/\$(?=payload)/g, BYTE_24);
     return parts.map(part => typeof part === "string" ? shown(part)
       : part.payload ? MARKER : `§${shown(part.original)}§`).join("");
   }
 
   /** The editor's text of a binary body, stored again. A character up to U+00FF
    * is that byte, BYTE_A7 is byte A7 and BYTE_24 is `$`; any other character can only have been
-   * typed, and goes as UTF-8. */
-  function storeBinaryBody(text) {
+   * typed, and goes as UTF-8. `write` is the inverse of `read`. */
+  function storeBinaryBody(text, write = null) {
     text = String(text ?? "");
     const piece = value => {
+      if (write) return btoa(write(value.replaceAll(BYTE_A7, "\xa7").replaceAll(BYTE_24, "$")));
       // Bytes alone, the usual case, go to btoa as they are: this runs on edits.
       if (!/[^\x00-\xff]/.test(value)) return btoa(value);
       let raw = "";
@@ -384,22 +413,27 @@
   }
 
   // The payload goes into `position`, or into every position when it is null
-  // (Battering ram); the others keep their originals. Positions count in the
+  // (Battering ram); the others keep their originals. An array is Pitchfork's,
+  // one payload for each position. Positions count in the
   // order build_request uses: method, path, the authority when no Host header
   // names it, headers, body.
-  function expandTemplate(template, payload, { position = null, urlEncode = false } = {}) {
+  // `setsLength` is the setting that sets Content-Length again, and
+  // `namesAServer` whether a request can go to a host.
+  function expandTemplate(template, payload, { position = null, urlEncode = false, setsLength = true, namesAServer = () => true } = {}) {
     templateShape(template);
-    if (typeof payload !== "string") throw new Error("Payload must be a string.");
+    if ([payload].flat().some(value => typeof value !== "string")) throw new Error("Payload must be a string.");
+    const at = here => Array.isArray(payload) ? payload[here] : payload;
     const request = { ...template, headers: template.headers.map(header => ({ ...header })) };
     const hasHost = request.headers.some(header => isHeader(header, "host"));
+    const inBody = value => urlEncode && hasFormBody(template) ? encodeFormPayload(value) : value;
     let next = 0;
-    const fill = (value, inUrl = false) => value.replace(POSITION, (_match, original) => {
+    const fill = (value, encode = payload => payload) => value.replace(POSITION, (_match, original) => {
       const here = next++;
-      if (position === null || position === here) return inUrl && urlEncode ? encodeUrlPayload(payload) : payload;
+      if (position === null || position === here) return encode(at(here));
       return original ?? "";
     });
     request.method = fill(request.method);
-    request.path = fill(request.path, true);
+    request.path = fill(request.path, urlEncode ? encodeUrlPayload : undefined);
     if (!hasHost) request.host = fill(request.host);
     for (const header of request.headers) {
       header.name = fill(header.name);
@@ -414,19 +448,19 @@
           continue;
         }
         const here = next++;
-        filled += position === null || position === here ? latin1(encoder.encode(payload)) : part.original;
+        filled += position === null || position === here ? latin1(encoder.encode(inBody(at(here)))) : part.original;
       }
       request.body = btoa(filled);
     } else {
-      request.body = fill(request.body);
+      request.body = fill(request.body, inBody);
     }
     const host = request.headers.find(header => isHeader(header, "host"));
-    if (host) request.host = host.value;
-    if (request.headers.some(header => isHeader(header, "content-length"))) {
+    if (host) request.host = namesAServer(host.value.trim()) ? host.value.trim() : clearPositions(template.host);
+    // A length that is a position is the payload's.
+    if (setsLength && !template.headers.some(header => isHeader(header, "content-length") && markerCount(header.value))) {
       const length = request.body_encoding === "base64" ? base64Length(request.body) : bytes(request.body);
-      if (length !== null) {
-        request.headers = request.headers.filter(header => !isHeader(header, "content-length"));
-        request.headers.push({ name: "Content-Length", value: String(length) });
+      for (const header of request.headers) {
+        if (length !== null && isHeader(header, "content-length")) header.value = String(length);
       }
     }
     return request;
@@ -436,12 +470,13 @@
     const hasHost = template.headers.some(header => isHeader(header, "host"));
     // Parse once in renderer position order. Admission keeps legacy authority
     // accounting before Host/Content-Length normalization; only the renderer's
-    // final field-byte check is authoritative. URL payloads retain the 3x bound.
+    // final field-byte check is authoritative. Encoded payloads retain the 3x bound.
     const fields = [[template.method, 1], [template.path, urlEncode ? 3 : 1]];
     if (!hasHost) fields.push([template.host, 1]);
     for (const header of template.headers) fields.push([header.name, 1], [header.value, 1]);
     // Base64 sends 4 bytes for every 3 a payload puts in the body.
-    fields.push([template.body, template.body_encoding === "base64" ? 2 : 1]);
+    const encoded = urlEncode && hasFormBody(template);
+    fields.push([template.body, template.body_encoding === "base64" ? (encoded ? 4 : 2) : (encoded ? 3 : 1)]);
     let base = bytes(template.scheme) + (hasHost ? bytes(template.host) : 0), originals = 0;
     const markers = [];
     for (const [value, multiplier] of fields) {
@@ -453,8 +488,9 @@
         markers.push({ original, multiplier });
       }
     }
+    // `payloadBytes` is an array for Pitchfork, one size for each position.
     const size = (payloadBytes, position = null) => position === null
-      ? markers.reduce((total, marker) => total + payloadBytes * marker.multiplier, base)
+      ? markers.reduce((total, marker, here) => total + (payloadBytes[here] ?? payloadBytes) * marker.multiplier, base)
       : base + originals - markers[position].original + payloadBytes * markers[position].multiplier;
     const maxSize = (payloadBytes, attackType) => attackType === "sniper" && markers.length
       ? markers.reduce((largest, _marker, position) => Math.max(largest, size(payloadBytes, position)), 0)
@@ -470,23 +506,30 @@
   }
 
   function effectiveTarget(template, target) {
-    const hostHeader = template.headers.find(header => isHeader(header, "host"));
-    const request = authorityParts((hostHeader ? hostHeader.value : template.host).trim());
+    const request = authorityParts(template.host.trim());
     const scheme = String(target?.scheme || template.scheme).trim();
     const destination = target?.host ? authorityParts(String(target.host).trim()) : request;
     const port = String(target?.port || destination.port || request.port || (scheme.toLowerCase() === "http" ? "80" : "443"));
     return `${scheme}://${destination.host}:${port}`;
   }
 
-  function preflight(template, payloads, { target = null, httpVersion = null, attackType = "battering_ram", urlEncode = false } = {}) {
+  /** `payloads` is a list, or for Pitchfork a list of lists: one for each
+   * position from the first on, those that lack are empty. */
+  function preflight(template, payloads, { target = null, httpVersion = null, attackType = "battering_ram", urlEncode = false, setsLength = true, namesAServer = undefined, replaceRules = false } = {}) {
     templateShape(template);
-    const validation = validatePayloads(payloads);
     const budget = requestBudget(template, urlEncode);
+    const lists = attackType === "pitchfork" ? Array.from({ length: budget.markers }, (_, at) => payloads[at] || []) : null;
+    const validation = validatePayloads(lists ? lists.flat() : payloads);
     const errors = validation.errors.slice();
-    const warnings = ["Match and Replace rules can still change what is sent."];
+    // Request N takes payload N of each list, until the shortest ends.
+    const lengths = (lists || []).map(list => list.length);
+    const rows = lists ? Array.from({ length: Math.min(...lengths, validation.count) }, (_, row) => lists.map(list => list[row])) : validation.payloads;
+    if (validation.count && lengths.includes(0)) errors.push(`Position ${lengths.indexOf(0) + 1} has no payloads.`);
+    const shortest = new Set(lengths).size > 1 ? lengths.indexOf(Math.min(...lengths)) : null;
+    const warnings = replaceRules ? ["Replace rules apply to these requests."] : [];
     if (!budget.markers) errors.push("Mark at least one position: choose a value and mark it, or write §value§ or $payload$ in the request.");
     if (budget.markers > limits.markers) errors.push(`Fuzzer request templates cannot contain more than ${limits.markers} positions`);
-    const plan = planRequests(attackType, budget.markers, validation.count);
+    const plan = planRequests(attackType, budget.markers, rows.length);
     if (plan.length > limits.requests) {
       errors.push(`This attack would send ${plan.length} requests; an attack sends at most ${limits.requests}. Use fewer payloads or positions.`);
     }
@@ -498,44 +541,141 @@
         errors.push(error.message);
       }
     }
-    const maxExpandedRequestBytes = budget.maxSize(validation.maxPayloadBytes, attackType);
+    const maxExpandedRequestBytes = lists ? rows.reduce((largest, row) => Math.max(largest, budget.size(row.map(bytes))), 0)
+      : budget.maxSize(validation.maxPayloadBytes, attackType);
     if (validation.count && maxExpandedRequestBytes > limits.expandedRequestBytes) {
       errors.push(`An expanded request exceeds the ${limits.expandedRequestBytes} byte limit.`);
     }
     const hostHeader = template.headers.find(header => isHeader(header, "host"));
     if (markerCount(hostHeader ? hostHeader.value : template.host)) {
-      warnings.push("Host markers can change the request authority by payload. Check the sample requests and connection target.");
+      warnings.push("Host markers can send payloads to other hosts. Check where each request goes.");
     }
     if (template.headers.some(header => markerCount(header.name))) {
-      warnings.push("Header-name markers can change request authority or framing. Check the expanded samples.");
+      warnings.push("Header-name markers can change the host or length headers. Check each request.");
     }
     const samples = [];
     let sampleBytes = 0, samplesOmitted = 0;
     if (!errors.length) {
       for (let index = 0; index < Math.min(limits.samples, plan.length); index += 1) {
         const [position, payloadIndex] = plan[index];
-        const payload = validation.payloads[payloadIndex];
-        const estimatedBytes = budget.size(bytes(payload), position);
+        const payload = rows[payloadIndex];
+        const estimatedBytes = budget.size(lists ? payload.map(bytes) : bytes(payload), position);
         // Host occurs both in the request model and headers after expansion.
         // Leave room for that copy and a normalized Content-Length record.
-        const previewBytes = 2 * estimatedBytes + bytes(payload) + 256 + 32 * template.headers.length;
+        const previewBytes = 2 * estimatedBytes + bytes([payload].flat().join("")) + 256 + 32 * template.headers.length;
         if (sampleBytes + previewBytes > limits.sampleBytes) { samplesOmitted += 1; continue; }
-        const request = expandTemplate(template, payload, { position, urlEncode });
+        const request = expandTemplate(template, payload, { position, urlEncode, setsLength, namesAServer });
         samples.push({ index, payload, position, request, estimatedBytes, effectiveTarget: effectiveTarget(request, target) });
         sampleBytes += previewBytes;
       }
     }
-    if (samplesOmitted) warnings.push(`${samplesOmitted} sample(s) omitted to keep the local preview bounded.`);
+    if (samplesOmitted) warnings.push(`${samplesOmitted} request${samplesOmitted === 1 ? " is" : "s are"} too large to preview.`);
     return {
       valid: !errors.length, errors, warnings,
-      markerCount: budget.markers, payloadCount: validation.count, requestCount: plan.length, attackType,
+      markerCount: budget.markers, payloadCount: validation.count, requestCount: plan.length, attackType, payloadLists: lists, shortest,
       totalPayloadBytes: validation.totalBytes, maxPayloadBytes: validation.maxPayloadBytes,
       maxExpandedRequestBytes, effectiveTarget: effectiveTarget(template, target),
       httpVersion: httpVersion || template.http_version || null, limits, samples, samplesOmitted,
     };
   }
 
-  const api = Object.freeze({ MARKER, BYTE_A7, BYTE_24, limits, presets, payloadLines, payloadText, validatePayloads, numericRange, candidates, replaceSelection, clearPositions, clearRequestPositions, removeRequestSelection, markRequestSelection, encodeUrlPayload, planRequests, showBinaryBody, storeBinaryBody, binaryBodyOriginals, expandTemplate, preflight });
+  // ── The value a column of the results shows ──
+
+  const NOT_FOUND = "This value cannot be found in other responses.";
+  const literally = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+
+  // What stands before a selected value, as a pattern: the name before a `:` or
+  // a `=`, the tag, or the last word or sign on its line. `open` is the quote
+  // the value stands in.
+  function valueLead(text, from) {
+    const before = text.slice(0, from), line = before.slice(before.lastIndexOf("\n") + 1).slice(-400);
+    const named = /([^\s"'<>&?;,=:{}()[\]]+)(["']?)\s*([:=])\s*(["']?)$/.exec(line);
+    if (named) {
+      const [found, name, quote, sign, open] = named;
+      return { name, open, at: from - found.length, pattern: `${/^\w/.test(name) ? "\\b" : ""}${literally(name)}${quote}\\s*${sign}\\s*` };
+    }
+    const found = (/<[^<>]*>\s*$/.exec(line) || /[\w-]+\s*$/.exec(line) || /[^\w\s]\s*$/.exec(line))?.[0]
+      // The first on its line. A pane lays JSON out anew, so there the sign counts.
+      || /(?:[[,]|\n)\s*$/.exec(before)?.[0];
+    if (!found) return { open: "", at: 0, pattern: "^\\s*" };
+    const lead = found[0] === "\n" ? "\\n" : literally(found.trimEnd()), isWord = /^\w/.test(found);
+    return { open: "", at: from - found.length, pattern: isWord ? `\\b${lead}${/\s$/.test(found) ? "\\s+" : ""}` : `${lead}\\s*` };
+  }
+
+  // Takes the text at `from`…`to` out of any response like this one: what
+  // stands before it, counted from the start, and then the value to its end.
+  // Where another kind of value stands at that place it takes none, and does
+  // not go on to a later one: that is somebody else's.
+  function valuePattern(text, from, to) {
+    const value = text.slice(from, to), next = text[to] ?? "\n", lead = valueLead(text, from);
+    let earlier = 0, at = -1;
+    for (const found of text.matchAll(new RegExp(lead.pattern, "g"))) {
+      at = found.index;
+      if (at >= lead.at) break;
+      earlier += 1;
+    }
+    if (at !== lead.at) throw new Error(NOT_FOUND);
+    // The server looks for each of them again in every response.
+    if (earlier > 100) throw new Error("Too many like it stand before this value. Select one nearer to the start.");
+    const ends = "\\s\"'<>,;&}\\])", isWord = !new RegExp(`[${ends}]`).test(value);
+    // `ann` of `ann@example.com` ends at the @.
+    const until = new RegExp(`[${ends}\\w]`).test(next) && (isWord || next === "\n") ? "" : next.replace(/[[\]\\^-]/, "\\$&");
+    const taken = next === '"' ? '(?:[^"\\\\]|\\\\.)*' : next === "'" || next === "<" ? `[^${next}]*`
+      : `[^${isWord ? ends : "\\r\\n"}${until}]+`;
+    const skipped = earlier ? `(?:${lead.pattern}[\\s\\S]*?){${earlier}}` : "";
+    const pattern = `${skipped}${lead.pattern}(?:${lead.open}(${taken})|)`;
+    // In a text with too few of them the pattern would try each way to find more.
+    const takes = other => (other.match(new RegExp(lead.pattern, "g"))?.length > earlier ? new RegExp(pattern).exec(other)?.[1] : undefined);
+    return { name: lead.name, pattern, takes };
+  }
+
+  // Where in `raw` the character stands that has `count` others before it, not
+  // counting spaces.
+  function placeAfter(raw, count) {
+    let at = 0;
+    for (; at < raw.length; at += 1) if (/\S/.test(raw[at]) && !count--) break;
+    return at;
+  }
+
+  /** The rule that takes the selected value out of a response, as a step of a
+   * Sequence has one. `text` is the response as its pane shows it, and `raw` as
+   * it came: Pretty changes only the space between its parts. */
+  function valueRule(text, from, to, raw = text) {
+    if (from < 0) from = to = 0;
+    while (from < to && /\s/.test(text[from])) from += 1;
+    while (from < to && /\s/.test(text[to - 1])) to -= 1;
+    // With its quotes or without them it is the same value.
+    if (to - from > 2 && text[from] === '"' && text[to - 1] === '"') { from += 1; to -= 1; }
+    if (from === to || text.slice(from, to).includes("\n")) throw new Error("Select one value on one line.");
+    const selected = text.slice(from, to), before = at => text.slice(0, at).replace(/\s+/g, "").length;
+    [text, from, to] = [raw, placeAfter(raw, before(from)), placeAfter(raw, before(to) - 1) + 1];
+    const blank = text.indexOf("\n\n"), headEnd = blank < 0 ? text.length : blank;
+    if (from >= headEnd) {
+      const body = headEnd + 2;
+      const { name, pattern, takes } = valuePattern(text.slice(body), from - body, to - body);
+      if (!takes(text.slice(body))?.startsWith(selected)) throw new Error(NOT_FOUND);
+      return { variable_name: name || "Value", source: "response_body", pattern, group: 1 };
+    }
+    const start = text.lastIndexOf("\n", from - 1) + 1, line = text.slice(start).split("\n", 1)[0];
+    const [head, header] = /^([^:\s]+):\s*/.exec(line) || [];
+    if (!start || !head || from < start + head.length) throw new Error("Select a value in a header or in the body.");
+    const rule = { variable_name: header, source: "response_header", pattern: header, group: 1 };
+    const isWhole = from === start + head.length && to === start + line.length;
+    const { name, pattern, takes } = isWhole ? { takes: value => value } : valuePattern(line.slice(head.length), from - start - head.length, to - start - head.length);
+    const own = takes(line.slice(head.length));
+    if (!own?.startsWith(selected)) throw new Error(NOT_FOUND);
+    // The server takes the first header of this name that the rule fits.
+    for (const other of text.slice(0, headEnd).split("\n").slice(1)) {
+      const [its, itsName] = /^([^:\s]+):\s*/.exec(other) || [];
+      if (itsName?.toLowerCase() !== header.toLowerCase()) continue;
+      const taken = takes(other.slice(its.length));
+      if (taken === own) break;
+      if (taken !== undefined) throw new Error(`The column would show an earlier ${header}.`);
+    }
+    return isWhole ? rule : { ...rule, variable_name: name || header, pattern: `${header}: ${pattern}` };
+  }
+
+  const api = Object.freeze({ MARKER, BYTE_A7, BYTE_24, limits, presets, NEXT_LIST, payloadLines, payloadText, payloadLists, withPayloadList, validatePayloads, numericRange, candidates, replaceSelection, clearPositions, clearRequestPositions, removeRequestSelection, markRequestSelection, encodeUrlPayload, planRequests, showBinaryBody, storeBinaryBody, binaryBodyOriginals, expandTemplate, preflight, valueRule });
   if (typeof module === "object" && module.exports) module.exports = api;
   if (root) root.SniperFuzzerWorkflow = api;
 })(typeof window !== "undefined" ? window : null);

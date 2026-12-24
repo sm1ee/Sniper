@@ -75,7 +75,7 @@ function fixture(mode, cm = true) {
     getActiveModalAction() { return c.modal; }, isInScopeHost: host => host === "example.com",
     getCMView: key => views.get(key), buildSearchMeta: () => "", escapeHtml: String, formatTimestamp: String,
     updateCodePaneCM(key, _container, text) {
-      if (!views.has(key)) views.set(key, { text: "", getContent() { return this.text; }, applySearch: () => ({ matchCount: 0 }), view: { state: { doc: { lines: 1 } } } });
+      if (!views.has(key)) views.set(key, { text: "", getContent() { return this.text; }, getText() { return this.text; }, applySearch: () => ({ matchCount: 0 }), view: { state: { doc: { lines: 1 } } } });
       views.get(key).text = text; return { lineCount: 1, matchCount: 0 };
     }, renderInterceptRequestHighlight() {}, renderInterceptResponseHighlight() {},
     requireOkResponse: async response => assert.equal(response.ok, true),
@@ -274,6 +274,15 @@ function ruleControlsFixture() {
   return { c, counts, row, list, document, control, click, key, listeners };
 }
 
+test('a part that a rule leaves open says so in its own column', () => {
+  const f = ruleControlsFixture(), rule = f.c.state.interceptRules[0];
+  f.c.renderInterceptRules();
+  assert.doesNotMatch(f.list.innerHTML, /is-any/);
+  rule.host_pattern = ''; rule.method_filter = [];
+  f.c.renderInterceptRules();
+  assert.match(f.list.innerHTML, /intercept-rule-methods is-any">Any<[^]*intercept-rule-host is-any">Any<[^]*intercept-rule-path" title="\/api"/);
+});
+
 test('the rule list says that everything is held when no rule in it is on', () => {
   const f = ruleControlsFixture(); f.c.renderInterceptRules();
   assert.doesNotMatch(f.list.innerHTML, /are held/);
@@ -331,10 +340,11 @@ test('Intercept rule plain text Enter is one save; native controls and guarded e
   assert.deepEqual(f.counts, { save: 2, delete: 2, toggle: 0 });
 });
 
-test('Intercept rule editor select, label and padding preserve drafts; summary click still opens', () => {
+test('Intercept rule editor select, label and padding preserve drafts; a double click on a rule opens it', () => {
   const f = ruleControlsFixture(); const summary = f.control('SPAN');
   const label = f.control('LABEL'); f.click(label); assert.equal(f.row.writes, 0);
-  f.click(summary); assert.equal(f.row.writes, 1); assert.equal(f.document.activeElement, null);
+  f.click(summary); assert.equal(f.row.writes, 0, 'one click selects nothing and opens nothing');
+  f.listeners.dblclick({ target: summary }); assert.equal(f.row.writes, 1);
   f.row.fields.host_pattern.value = 'draft.example.com'; const fields = f.row.fields;
   for (const target of [fields.scope, fields.host_pattern, label, summary, f.control('DIV')]) f.click(target);
   f.listeners.change({ target: fields.scope });
@@ -374,18 +384,21 @@ function ruleListFixture(rules) {
     set innerHTML(html) { document.activeElement = null; this.rows = [...html.matchAll(/data-rule-id="([^"]+)"/g)].map(([, id]) => new Row(id)); },
     querySelectorAll() { return this.rows.filter(row => row.dataset.ruleId); },
     querySelector(selector) { return this.rows.find(row => selector === `[data-rule-id="${row.dataset.ruleId}"]`) || null; } };
-  const f = { list, posts, server, document, refuse: false, errors: [] };
-  f.c = loadFunctions(['loadInterceptRules', 'renderInterceptRules', 'listedInterceptRules', 'addInterceptRule', 'editInterceptRule', 'saveInterceptRuleFromRow',
+  const f = { list, posts, server, document, refuse: false, errors: [], notices: [] };
+  f.c = loadFunctions(['loadInterceptRules', 'renderInterceptRules', 'listedInterceptRules', 'addInterceptRule', 'editInterceptRule', 'saveInterceptRuleFromRow', 'postInterceptRule',
     'deleteInterceptRule', 'toggleInterceptRuleEnabled', 'handleInterceptRuleError', 'closeInterceptRuleEdit', 'jsonArray'], {
     document, state: { interceptRules: [] }, escapeHtml: String, workspaceStateGeneration: 0, generateUuid: () => 'rule-new',
     currentSessionId: () => 'session-a', sessionQueryPath: path => path, sessionWritePath: path => path,
     requireOkResponse: async response => { if (!response.ok) throw new Error('refused'); },
-    console: { error() {} }, showToast: message => f.errors.push(message),
+    console: { error() {} }, showToast: message => f.errors.push(message), showActionToast: (...args) => f.notices.push(args),
     fetch: async (path, { method = 'GET', body } = {}) => {
       if (method === 'GET') return { ok: true, json: async () => structuredClone([...server.values()]) };
       if (f.refuse) return { ok: false };
       if (method === 'DELETE') server.delete(path.split('/').pop());
-      else { const rule = JSON.parse(body); posts.push(rule); server.set(rule.id, rule); }
+      else if (method === 'PATCH') {
+        const id = path.split('/').pop(), change = JSON.parse(body);
+        posts.push({ id, ...change }); server.set(id, { ...server.get(id), ...change });
+      } else { const rule = JSON.parse(body); posts.push(rule); server.set(rule.id, rule); }
       return { ok: true };
     } });
   const start = appSource.indexOf('  document.getElementById("interceptRulesList").addEventListener("click"');
@@ -449,6 +462,43 @@ test('Changing another rule, reading the rules again and a refused save keep the
   // A rule deleted elsewhere is gone, edited or not.
   f.c.editInterceptRule('rule-a'); f.server.delete('rule-a'); await f.c.loadInterceptRules();
   assert.equal(f.row('rule-a'), null);
+});
+
+// One click took the rule for good.
+test('Undo puts a deleted rule back, in the session it was deleted from', async () => {
+  const rule = { ...ruleOf('rule-a', 'a.example.com'), enabled: true, method_filter: ['POST'] };
+  const f = ruleListFixture([rule, ruleOf('rule-b', 'b.example.com')]); await f.c.loadInterceptRules();
+  await f.click('rule-a', { ruleDelete: 'rule-a' });
+  assert.equal(f.row('rule-a'), null);
+  const [message, label, undo] = f.notices[0]; assert.deepEqual([message, label], ['Rule deleted', 'Undo']);
+  f.refuse = true; await assert.rejects(undo(), /refused/); f.refuse = false;
+  await undo();
+  assert.deepEqual(f.server.get('rule-a'), rule); assert.ok(f.row('rule-a'));
+  // Another session on screen has its own rules, which stay on it.
+  await f.click('rule-a', { ruleDelete: 'rule-a' });
+  const paths = []; f.c.sessionWritePath = (path, id) => { paths.push([path, id]); return path; };
+  f.c.currentSessionId = () => 'session-b'; f.c.loadInterceptRules = () => assert.fail('read for another session');
+  await f.notices[1][2]();
+  assert.deepEqual(paths, [['/api/intercept-rules', 'session-a']]); assert.deepEqual(f.server.get('rule-a'), rule);
+});
+
+// Save sent the row as it was drawn, so it turned a rule on again that
+// sniper-cli had turned off meanwhile.
+test('Save and the box of a rule write only what was changed there', async () => {
+  const f = ruleListFixture([{ ...ruleOf('rule-a', 'a.example.com'), enabled: true }, ruleOf('rule-b', 'b.example.com')]);
+  await f.c.loadInterceptRules(); f.c.editInterceptRule('rule-a');
+  f.row('rule-a').fields.path_pattern.value = '/person';
+  Object.assign(f.server.get('rule-a'), { enabled: false, host_pattern: 'cli.example.com' });
+  // Another rule's change reads the list again while this row stays open.
+  f.server.get('rule-b').host_pattern = 'cli-b.example.com';
+  await f.tick('rule-b', true);
+  await f.click('rule-a', { ruleSave: 'rule-a' });
+  assert.deepEqual(f.posts, [{ id: 'rule-b', enabled: true }, { id: 'rule-a', path_pattern: '/person' }]);
+  assert.deepEqual(f.server.get('rule-a'), { ...ruleOf('rule-a', 'cli.example.com'), path_pattern: '/person' });
+  assert.equal(f.server.get('rule-b').host_pattern, 'cli-b.example.com');
+  // Nothing changed, nothing written.
+  f.c.editInterceptRule('rule-a'); await f.click('rule-a', { ruleSave: 'rule-a' });
+  assert.equal(f.posts.length, 2); assert.deepEqual(f.row('rule-a').fields, {});
 });
 
 test('Inactive intercept rules dim summary text, not editable fields or native actions', () => {

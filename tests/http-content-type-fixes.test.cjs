@@ -81,6 +81,7 @@ test("highlightBodyLine preserves JSON highlighting on single-line JSON arrays a
   assert.match(rendered, /token-json-key/);
   assert.match(rendered, /1e5/);
   assert.equal(c.highlightBodyLine("[preview truncated]", "json"), '<span class="token-meta">[preview truncated]</span>');
+  assert.equal(c.highlightBodyLine("[body incomplete]", "json"), '<span class="token-meta">[body incomplete]</span>');
 });
 
 test("prettyFormat inspects MIME essence rather than Content-Type parameters", () => {

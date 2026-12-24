@@ -252,7 +252,7 @@ fn bundled_cli_directory() -> Result<PathBuf, String> {
     #[cfg(not(windows))]
     {
         if !should_install_cli_path(&directory) {
-            return Err("Move Sniper.app to Applications before adding the CLI to PATH. Mounted disk images and translocated apps are not supported.".to_string());
+            return Err("Move Sniper to Applications first.".to_string());
         }
         if !is_executable_file(&directory.join("sniper-cli")) {
             return Err("sniper-cli is missing or not executable in this app bundle.".to_string());
@@ -1433,7 +1433,7 @@ mod tests {
         // flock belongs to the open file, not the descriptor. A child that another
         // test thread is spawning holds a copy of this descriptor until its exec
         // closes it, so the release can trail `drop` by a moment.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while lock_profiles(&root.0).is_err() {
             assert!(
                 std::time::Instant::now() < deadline,

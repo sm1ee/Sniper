@@ -31,3 +31,43 @@ test("they stay with the list, a field and a chord otherwise", () => {
   assert.deepEqual(fixture(["Copy"])("ArrowDown", { shiftKey: true }), [undefined, false]);
   assert.deepEqual(fixture(["Copy"])("Enter"), [undefined, false]);
 });
+
+// The ⋯ menus are <details>: Esc left them open, and in Settings it closed the
+// dialog around them instead.
+test("Esc closes an open ⋯ menu alone, before the dialog around it", () => {
+  let focused = "";
+  const menu = (name, drawn = true) => ({
+    name, open: true, getClientRects: () => (drawn ? [1] : []),
+    querySelector: () => ({ focus() { focused = name; } }),
+  });
+  const press = (menus, dialog = null, key = "Escape") => {
+    focused = "";
+    const c = loadFunctions(["onMoreMenuEscape"], {
+      document: { querySelectorAll: () => menus.filter((shown) => shown.open) }, getActiveModalAction: () => dialog,
+    });
+    let stopped = false;
+    c.onMoreMenuEscape({ key, preventDefault() {}, stopImmediatePropagation() { stopped = true; } });
+    return [focused, stopped, menus.map((shown) => shown.open)];
+  };
+  assert.deepEqual(press([menu("tcp")]), ["tcp", true, [false]]);
+  const settings = menu("settings");
+  assert.deepEqual(press([menu("replay"), settings], { modal: { contains: (shown) => shown === settings } }), ["settings", true, [true, false]]);
+  assert.deepEqual(press([menu("replay")], { modal: { contains: () => false } }), ["", false, [true]]);
+  assert.deepEqual(press([menu("on another screen", false)]), ["", false, [true]]);
+  assert.deepEqual(press([]), ["", false, []]);
+  assert.deepEqual(press([menu("tcp")], null, "Enter"), ["", false, [true]]);
+});
+
+test("a press on a row of a ⋯ menu closes it and leaves the focus on the ⋯, a tick in it does not", () => {
+  let focused = 0;
+  const row = { closest: (selector) => (selector === "button.context-menu-item" ? row : null) }, tick = { closest: () => null }, outside = { closest: () => null };
+  const menu = { open: true, contains: (target) => target !== outside, querySelector: () => ({ focus() { focused += 1; } }) };
+  const c = loadFunctions(["onMoreMenuClick"], { document: { querySelectorAll: () => (menu.open ? [menu] : []) } });
+  c.onMoreMenuClick({ target: tick });
+  assert.deepEqual([menu.open, focused], [true, 0]);
+  c.onMoreMenuClick({ target: row });
+  assert.deepEqual([menu.open, focused], [false, 1]);
+  menu.open = true;
+  c.onMoreMenuClick({ target: outside });
+  assert.deepEqual([menu.open, focused], [false, 1]);
+});

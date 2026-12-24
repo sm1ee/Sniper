@@ -23,7 +23,7 @@ function fixture({ realDialog = false } = {}) {
       contains: name => classes.has(name),
     },
   };
-  const els = { appVersionLabel: { textContent: "v...", title: "" }, openUpdateButton: button };
+  const els = { appVersionLabel: { textContent: "Loading…" }, openUpdateButton: button };
   const requests = [], toasts = [], dialogs = [], updates = [];
   const state = { appVersion: null };
   const modals = [];
@@ -80,7 +80,7 @@ test("Check for Updates… asks GitHub afresh and says the app is up to date", a
   f.requests[0].resolve({ ok: true, json: async () => UP_TO_DATE });
   await done;
   assert.deepEqual(f.toasts, [{ message: "Sniper v0.3.2 is up to date.", type: "success" }]);
-  assert.equal(f.els.appVersionLabel.textContent, "v0.3.2");
+  assert.equal(f.els.appVersionLabel.textContent, "0.3.2");
   assert.equal(f.els.openUpdateButton.classList.contains("hidden"), true);
 });
 

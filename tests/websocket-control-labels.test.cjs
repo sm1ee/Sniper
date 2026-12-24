@@ -42,14 +42,14 @@ for (const [id, name, className, type, placeholder] of [
   });
 }
 
-test("captured WebSocket search names the session filter rather than frame contents", () => {
+test("captured WebSocket search names the connections' filter rather than frame contents", () => {
   const matches = [...html.matchAll(/<input\b([^>]*\bid="websocketSearchInput"[^>]*)\/>/g)];
   assert.equal(matches.length, 1);
   const attrs = Object.fromEntries([...matches[0][1].matchAll(/([^\s=]+)(?:="([^"]*)")?/g)]
     .map(([, name, value]) => [name, value ?? ""]));
   assert.deepEqual(attrs, {
     id: "websocketSearchInput", type: "search", placeholder: "Host, path, status", autocomplete: "off",
-    "aria-label": "Search captured WebSocket sessions",
+    "aria-label": "Search captured WebSocket connections",
   });
 });
 
@@ -75,13 +75,13 @@ test("the named selectors retain their existing option order and implicit defaul
   }
 });
 
-test("the editable message is named by its existing visible MESSAGE caption", () => {
+test("the editable message is named by its existing visible Message caption", () => {
   const editor = elementById("wsMessageHighlight");
   assert.equal(editor.attrs["aria-labelledby"], "wsMessageLabel");
   const label = elementById(editor.attrs["aria-labelledby"]);
   assert.equal(label.tag, "label");
   assert.deepEqual(label.attrs, { id: "wsMessageLabel", class: "ws-editor-label" });
-  assert.equal(label.content.trim(), "MESSAGE");
+  assert.equal(label.content.trim(), "Message");
   assert.equal(editor.attrs["aria-label"], undefined);
   const rule = css.match(/\.ws-editor-label\s*\{([^}]+)\}/);
   assert.ok(rule, "The existing caption styles remain present");
@@ -222,7 +222,7 @@ test("the History toolbars wrap when they have no room for their fields", () => 
 test("toolbar change retains the original stack allocation and lower-pane minima", () => {
   assert.match(css, /\.stack-panel > \.panel-card-top\s*\{\s*flex: 0 1 25%;\s*min-height: 120px;\s*overflow: hidden;\s*\}/);
   assert.match(css, /\.stack-panel > \.websocket-workbench\s*\{\s*flex: 1 1 75%;\s*min-height: 220px;\s*\}/);
-  assert.match(css, /grid-template-rows: minmax\(240px, 0\.95fr\) minmax\(220px, 1\.05fr\);/);
+  assert.match(css, /grid-template-rows: minmax\(0, 0\.95fr\) minmax\(0, 1\.05fr\);/);
 });
 
 test("explicit WebSocket split preferences survive reapplication and reset restores CSS", () => {
