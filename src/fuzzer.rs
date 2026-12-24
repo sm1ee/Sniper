@@ -676,7 +676,7 @@ impl FuzzerStore {
     }
 
     /// Stops the running attack (that one only, when `id` is given): requests
-    /// in flight are dropped, and one being stored is finished unless that
+    /// in flight are dropped and listed as such, and one being stored is finished unless that
     /// takes longer than the grace period. True when an attack was running.
     /// Not under the session's mutation guard: storing an exchange persists
     /// the session, which takes it.
@@ -1264,7 +1264,7 @@ impl AttackRun {
         })
     }
 
-    /// One request: its result, or none when the attack stopped first.
+    /// One request: its result, or none when the attack stopped before it went.
     async fn send(
         &self,
         index: usize,
@@ -1313,6 +1313,9 @@ impl AttackRun {
                 return Some(result);
             }
         };
+        if *cancel.borrow() {
+            return None;
+        }
         let sent = tokio::select! {
             sent = proxy::try_send_replay_request_for_session(
                 Arc::clone(&self.state),
@@ -1325,7 +1328,10 @@ impl AttackRun {
                     by_agent: self.by_agent,
                 },
             ) => sent,
-            _ = cancel.wait_for(|stop| *stop) => return None,
+            _ = cancel.wait_for(|stop| *stop) => {
+                result.note = Some(STOPPED_BEFORE_ANSWER_NOTE.to_string());
+                return Some(result);
+            }
         };
         let record = match &sent {
             Ok(record) => {
@@ -1363,19 +1369,21 @@ impl AttackRun {
     }
 }
 
+/// On a request that was on its way when the attack stopped. The server may have
+/// acted on it, so it is listed, but it is no error of the attack.
+const STOPPED_BEFORE_ANSWER_NOTE: &str = "Stopped before the answer came.";
+
 /// Ends a running record: results in sending order, the first few distinct
-/// errors as its notes, and Failed if any request was not sent or failed.
+/// errors as its notes, and Failed if any request was not sent or failed. One
+/// that Stop cut off is neither.
 fn end_record(record: &mut FuzzerAttackRecord, stopped: bool) {
     record.results.sort_by_key(|result| result.index);
     record.running = false;
     record.stopped = stopped;
     record.completed_at = Utc::now();
     record.notes.clear();
-    for note in record
-        .results
-        .iter()
-        .filter_map(|result| result.note.as_ref())
-    {
+    let notes = record.results.iter().filter_map(|it| it.note.as_ref());
+    for note in notes.filter(|note| *note != STOPPED_BEFORE_ANSWER_NOTE) {
         if record.notes.len() >= MAX_FUZZER_NOTES {
             break;
         }
@@ -1383,10 +1391,9 @@ fn end_record(record: &mut FuzzerAttackRecord, stopped: bool) {
             record.notes.push(note.clone());
         }
     }
-    record.status = if record.results.iter().any(|result| result.note.is_some()) {
-        FuzzerAttackStatus::Failed
-    } else {
-        FuzzerAttackStatus::Completed
+    record.status = match record.notes.is_empty() {
+        true => FuzzerAttackStatus::Completed,
+        false => FuzzerAttackStatus::Failed,
     };
 }
 
@@ -3059,6 +3066,70 @@ mod tests {
             !session.fuzzer.stop(Some(started.id)).await,
             "nothing left to stop"
         );
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The server has these, and may have done what they ask: the results left
+    // them out, so nobody could tell which payloads had run.
+    #[tokio::test]
+    async fn a_stopped_attack_lists_the_requests_that_waited_for_their_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (arrived, mut arrives) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let arrived = arrived.clone();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buffer[..read]);
+                    let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let _ = arrived.send(path.clone());
+                    if !["/p0", "/p1"].contains(&path.as_str()) {
+                        std::future::pending::<()>().await;
+                    }
+                    let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(answer).await;
+                });
+            }
+        });
+        let (state, session, data_dir) = scratch_state("stop-in-flight").await;
+        let started = start_attack(
+            state,
+            Arc::clone(&session),
+            local_template(addr, "/$payload$"),
+            (0..20).map(|index| format!("p{index}")).collect::<Vec<_>>(),
+            None,
+            None,
+            None,
+            options_with(4, None, None),
+        )
+        .await
+        .unwrap();
+        let mut paths = Vec::new();
+        while paths.len() < 6 {
+            let next = tokio::time::timeout(Duration::from_secs(30), arrives.recv()).await;
+            paths.push(next.unwrap().unwrap());
+        }
+        paths.sort();
+
+        assert!(session.fuzzer.stop(Some(started.id)).await);
+
+        let attack = session.fuzzer.get(started.id).await.unwrap();
+        let listed: Vec<_> = attack
+            .results
+            .iter()
+            .map(|result| format!("/{}", result.payload))
+            .collect();
+        assert_eq!(listed, paths);
+        assert!(attack.results[2..]
+            .iter()
+            .all(|result| result.note.as_deref() == Some(STOPPED_BEFORE_ANSWER_NOTE)));
+        assert_eq!(attack.requests_sent(), "2 of 20 requests sent, 4 failed");
+        // Stop is no failure of the attack: `fuzzer run --stop-on-match` ends well.
+        assert!(attack.stopped);
+        assert_eq!(attack.status, FuzzerAttackStatus::Completed);
+        assert!(attack.notes.is_empty());
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
