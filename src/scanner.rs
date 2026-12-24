@@ -1171,19 +1171,18 @@ fn is_embedded_in_base64(body: &str, m: &regex::Match) -> bool {
 fn is_span_embedded_in_base64(body: &str, start: usize, end: usize) -> bool {
     let bytes = body.as_bytes();
 
-    // Count continuous base64 chars before the match
+    // With 20 Base64 chars on each side, the match is embedded in Base64 data.
+    // No more are read: the data can hold any number of matches.
     let pre = (0..start)
         .rev()
+        .take(20)
         .take_while(|&i| is_base64_char(bytes[i]))
         .count();
-
-    // Count continuous base64 chars after the match
     let post = (end..bytes.len())
+        .take(20)
         .take_while(|&i| is_base64_char(bytes[i]))
         .count();
-
-    // If 20+ base64 chars on each side, the match is embedded in base64 data
-    pre >= 20 && post >= 20
+    pre == 20 && post == 20
 }
 
 #[inline]
@@ -3155,7 +3154,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         }
     }
 
-    let mut target_repetitions = None;
+    let mut without_target = None;
     let mut token_grant = None;
     let aws_key = leaks::aws_key(body);
     // A connection string's password is reported with the string it opens.
@@ -3288,12 +3287,13 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 // A 404 that names the path it could not find repeats `/.svn`.
                 if label == "Sensitive file path"
                     && (sensitive_file_path_match_is_template(body, &m)
-                        || target_repetitions
+                        || without_target
                             .get_or_insert_with(|| {
-                                request_target_repetitions(record, &body.to_ascii_lowercase())
+                                without_request_target(record, body.to_ascii_lowercase())
                             })
-                            .iter()
-                            .any(|range| range.start <= m.start() && m.end() <= range.end))
+                            .as_bytes()[m.range()]
+                        .iter()
+                        .all(|byte| *byte == b' '))
                 {
                     continue;
                 }
@@ -6278,10 +6278,12 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
     // and body are looked at as sent and as a server decodes them.
     let mut ignored_spans: Option<Vec<std::ops::Range<usize>>> = None;
     let mut sent: Option<String> = None;
+    let mut left = MOST_SEARCHED;
     let mut is_the_servers = |start: usize, code: &str| {
         let spans =
             ignored_spans.get_or_insert_with(|| element_spans(body, &["textarea", "script"]));
-        if spans.iter().any(|span| span.contains(&start)) {
+        let next = spans.partition_point(|span| span.end <= start);
+        if spans.get(next).is_some_and(|span| span.start <= start) {
             return false;
         }
         let sent = sent.get_or_insert_with(|| {
@@ -6295,7 +6297,8 @@ fn check_source_code_disclosure(record: &TransactionRecord, findings: &mut Vec<S
             sent.push_str(&decoded);
             sent
         });
-        !sent.contains(code)
+        left = left.saturating_sub(sent.len());
+        left > 0 && !sent.contains(code)
     };
     // Every SOURCE_CODE pattern starts with one of the prefilter's literals
     // and every SERVER_SIDE_INCLUDE with `<!--`: a body without them skips
@@ -6860,6 +6863,8 @@ fn check_password_form_transport(record: &TransactionRecord, findings: &mut Vec<
         return;
     }
     let bytes = body.as_bytes();
+    // The form that is open, and up to where it was looked for.
+    let (mut open, mut from) = (None, 0);
     for input in PASSWORD_INPUT.find_iter(body) {
         if record.scheme == "http" {
             findings.push(make_finding(
@@ -6872,12 +6877,15 @@ fn check_password_form_transport(record: &TransactionRecord, findings: &mut Vec<
             ));
             return;
         }
-        let Some(form) = last_open_tag_before(bytes, input.start(), b"form") else {
+        open = last_open_tag_before(bytes, from, input.start(), b"form").or(open);
+        let since = open.map_or(from, |form| form.max(from));
+        if has_close_tag_between(bytes, since, input.start(), b"form") {
+            open = None;
+        }
+        from = input.start();
+        let Some(form) = open else {
             continue;
         };
-        if has_close_tag_between(bytes, form, input.start(), b"form") {
-            continue;
-        }
         if let Some(action) = FORM_ACTION_HTTP.find(&body[form..input.start()]) {
             findings.push(make_finding(
                 record,
@@ -6892,10 +6900,10 @@ fn check_password_form_transport(record: &TransactionRecord, findings: &mut Vec<
     }
 }
 
-fn last_open_tag_before(bytes: &[u8], limit: usize, tag: &[u8]) -> Option<usize> {
+fn last_open_tag_before(bytes: &[u8], from: usize, limit: usize, tag: &[u8]) -> Option<usize> {
     let mut pos = limit;
-    while pos > 0 {
-        let lt = bytes[..pos].iter().rposition(|&b| b == b'<')?;
+    while pos > from {
+        let lt = from + bytes[from..pos].iter().rposition(|&b| b == b'<')?;
         if matches_tag_at(bytes, lt + 1, tag) {
             return Some(lt);
         }
@@ -16191,6 +16199,69 @@ mod tests {
         let listed = found(&[failed("/a"), failed("/b")], title);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].severity, Severity::Info);
+    }
+
+    // Each has a mark that a rule looks at, at every few bytes, and none may
+    // make it read the rest of the exchange again.
+    #[test]
+    fn a_rule_reads_an_answer_in_a_time_that_grows_with_its_size() {
+        const CODE: &str = "<?php echo 1; ?>";
+        let sent = "x".repeat(4 << 20) + CODE;
+        let marks = |mark: &str| mark.repeat(100_000);
+        let cases = [
+            (
+                "a key in Base64",
+                "/",
+                "",
+                marks("LTAIabcdefghijklmnopqrst"),
+            ),
+            (
+                "the address that was asked for",
+                "/.git/",
+                "",
+                marks(" /.git/"),
+            ),
+            ("the code that was sent", "/", &sent, marks(CODE)),
+            (
+                "code in a script",
+                "/",
+                "",
+                marks(&format!("<script>{CODE}</script>")),
+            ),
+            (
+                "a password in no form",
+                "/",
+                "",
+                marks("<input type=password>"),
+            ),
+            (
+                "a password in a form",
+                "/",
+                "",
+                "<form action=/in>".to_string() + &marks("<input type=password>"),
+            ),
+        ];
+        let (send, came) = std::sync::mpsc::channel();
+        let mut late: HashSet<&str> = cases.iter().map(|it| it.0).collect();
+        for (why, path, sent, body) in cases {
+            let mut record = make_record(vec![], vec![("content-type", "text/html")], &body, 200);
+            record.path = path.into();
+            record.request.body_preview = sent.into();
+            record.request.body_size = sent.len();
+            let send = send.clone();
+            std::thread::spawn(move || {
+                scan_transaction(&record, &ScannerConfig::default());
+                let _ = send.send(why);
+            });
+        }
+        drop(send);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let Ok(why) =
+            came.recv_timeout(until.saturating_duration_since(std::time::Instant::now()))
+        {
+            late.remove(why);
+        }
+        assert!(late.is_empty(), "these take too long: {late:?}");
     }
 
     #[test]
