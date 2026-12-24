@@ -603,7 +603,8 @@ To see what a server does with a `Host` that is not its own, change the header:
 in Replay, the Fuzzer or Sequence, in a request that Intercept holds, or with a
 Replace rule. The request still goes to its server, with the server's name in TLS,
 and only `Host` is new. HTTP/2 calls it `:authority`. HTTP lists the request under
-the server, and its details show the `Host` that went out.
+the server, and its details show the `Host` that went out. A rule that adds a second
+`Host` sends both; over HTTP/2 only the first goes out, and the row says so.
 
 An IP address as the target is different over HTTPS: TLS then asks for the name in
 `Host`, which is how to ask the server behind a CDN for a site. A WebSocket tab asks

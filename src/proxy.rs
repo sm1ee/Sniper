@@ -1790,6 +1790,22 @@ pub(crate) async fn check_edit(
     check_read_one_way(proxy, request, None, by_agent, true).await
 }
 
+/// Whether a rule wrote what the relay has a way of its own with: a second
+/// `Host`, of which it sends one, or a `Connection`, which it takes out with what
+/// that names. Such a request goes out as one that was edited.
+fn rule_wrote_for_the_relay(client: &EditableRequest, changed: &EditableRequest) -> bool {
+    fn named<'a>(
+        request: &'a EditableRequest,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a String> + 'a {
+        let headers = request.headers.iter();
+        let named = headers.filter(move |header| header.name.eq_ignore_ascii_case(name));
+        named.map(|header| &header.value)
+    }
+    named(changed, "host").count() > 1
+        || !named(changed, "connection").eq(named(client, "connection"))
+}
+
 /// The bytes of an edited held request, as from Replay. `None` where the relay
 /// still writes it: HTTP/2 without TLS has bytes of its own, and a connection
 /// that is signed in, as NTLM does, is the one that the client's other requests
@@ -4115,6 +4131,42 @@ fn note_left_out_over_http2(notes: &mut Vec<String>, written: &HeaderMap, handed
     }
 }
 
+/// Says on the row of a relayed request which of its lines did not go on: a
+/// `Host` after the first, and a header that its client names in `Connection`.
+/// Each browser names what is of the connection alone, and that needs no word.
+fn note_kept_from_the_server(notes: &mut Vec<String>, written: &HeaderMap, sent: &HeaderMap) {
+    let mut hosts = written.get_all(HOST).iter().skip(1).peekable();
+    if hosts.peek().is_some() {
+        let hosts = hosts.map(|host| String::from_utf8_lossy(host.as_bytes()));
+        let hosts = hosts.collect::<Vec<_>>().join(", ");
+        notes.push(format!(
+            "Not sent: Host: {hosts}. Only the first Host went out."
+        ));
+    }
+    let of_connection = [
+        "http2-settings",
+        "keep-alive",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ];
+    let named = written.get_all(CONNECTION).iter();
+    let named = named.filter_map(|value| value.to_str().ok());
+    let named = named.flat_map(|value| value.split(',')).map(str::trim);
+    let kept = named.filter(|name| {
+        written.contains_key(*name)
+            && !sent.contains_key(*name)
+            && !of_connection.iter().any(|it| name.eq_ignore_ascii_case(it))
+    });
+    let kept = kept.collect::<Vec<_>>().join(", ");
+    if !kept.is_empty() {
+        notes.push(format!(
+            "Not sent: {kept}. The client's Connection header names it, so it was for the proxy alone."
+        ));
+    }
+}
+
 fn text_response(status: StatusCode, message: impl Into<String>) -> Response<Body> {
     text_response_for_method(status, message, "GET")
 }
@@ -6048,14 +6100,25 @@ async fn forward_http_request(
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
     let mut as_written = None;
-    if intercept_edited && !special_host::is_special_host(&forwarded_request.host) {
+    // An HTTP/2 client's server may speak nothing else, and a connection that is
+    // signed in is not left: there the row says what stayed here.
+    let by_a_rule = !intercept_edited
+        && original_request_capture.is_some()
+        && request_http_version != Version::HTTP_2
+        && rule_wrote_for_the_relay(&client_request, &forwarded_request)
+        && !needs_its_own_connection(session.id(), &forwarded_request);
+    if by_a_rule {
+        take_out_h2c_offer(&mut forwarded_request.headers);
+    }
+    if (intercept_edited || by_a_rule) && !special_host::is_special_host(&forwarded_request.host) {
         let written = edit_as_written(
             &state,
             &session,
             &upstream_proxy,
             &mut forwarded_request,
             request_http_version,
-            agent_asked,
+            // It chose nothing in a request that it let go as it came.
+            agent_asked.filter(|_| intercept_edited),
             &mut notes,
         );
         as_written = match written.await {
@@ -8037,6 +8100,8 @@ async fn execute_streaming_http_exchange(
     let mut left_out = Vec::new();
     if as_written.is_some() {
         note_left_out_over_http2(&mut left_out, &request_headers, &outbound_headers);
+    } else {
+        note_kept_from_the_server(&mut notes, &request_headers, &outbound_headers);
     }
     // hyper sends a GET without a body whose size it does not know, unless told.
     // It needs no word for a POST, as each gRPC call is, and HTTP/2 has none.
@@ -9197,6 +9262,9 @@ async fn execute_http_exchange_with_rules(
         host_override,
         !is_proxied && requested_http_version != Some(Version::HTTP_2),
     );
+    if as_written.is_none() {
+        note_kept_from_the_server(&mut notes, &request_headers, &outbound_headers);
+    }
     let build_outbound = |client: &ProxyClient| {
         let mut request_builder = client
             .request(method.clone(), absolute_uri.to_string())
@@ -10096,12 +10164,12 @@ async fn check_post_mutation_guards(
             ),
         ));
     }
-    // Also check the effective `Host` header when it differs from the
-    // dialed authority, so a virtual-host rewrite cannot target a guarded listener.
-    if let Some(host_hdr) = forwarded_request
+    // Also check each `Host` header that differs from the dialed authority, so a
+    // virtual-host rewrite cannot target a guarded listener.
+    for host_hdr in forwarded_request
         .headers
         .iter()
-        .find(|h| h.name.eq_ignore_ascii_case("host"))
+        .filter(|h| h.name.eq_ignore_ascii_case("host"))
         .map(|h| h.value.trim())
         .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(&forwarded_request.host))
     {

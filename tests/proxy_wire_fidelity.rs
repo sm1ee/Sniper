@@ -600,6 +600,58 @@ async fn a_rule_sees_and_writes_header_names_as_the_client_wrote_them() {
     }
 }
 
+// The row had both lines of a `Host` that a rule added, and a `Connection` with
+// what it names. The server got the first `Host` and neither of the others.
+#[tokio::test]
+async fn what_a_rule_writes_of_host_and_connection_goes_out() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-rule-host").await;
+    let target = origin.addr;
+    for (path, added, kept) in [
+        ("/host", "Host: second.example.com", "Connection: close\r\n"),
+        (
+            "/hop",
+            "Connection: X-Foo",
+            "Connection: close\r\nX-Foo: 1\r\n",
+        ),
+    ] {
+        name_rule(&state, "", added).await;
+        let page = format!("GET http://{target}{path} HTTP/1.1\r\nHost: {target}\r\n{kept}\r\n");
+        through_proxy(proxy, page).await;
+        let wanted = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\n{kept}{added}\r\n\r\n");
+        assert_eq!(origin.request(path).await, wanted);
+        let row = record_for(&state, path).await;
+        let listed = row.request.headers.iter();
+        let listed: String = listed
+            .map(|it| format!("{}: {}\r\n", it.name, it.value))
+            .collect();
+        assert!(wanted.contains(&format!("\r\n{listed}\r\n")), "{listed}");
+    }
+}
+
+// What the client itself names in `Connection` is for the proxy and stays here,
+// and the row had it with no word of that.
+#[tokio::test]
+async fn the_row_says_which_headers_connection_kept_from_the_server() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-hop").await;
+    let target = origin.addr;
+    for (path, connection, said) in [
+        ("/named", "close, X-Foo, X-Absent", true),
+        ("/plain", "close, TE, Keep-Alive", false),
+    ] {
+        let page = format!("GET http://{target}{path} HTTP/1.1\r\nHost: {target}\r\nConnection: {connection}\r\nKeep-Alive: 5\r\nX-Foo: 1\r\n\r\n");
+        through_proxy(proxy, page).await;
+        let kept = if said { "" } else { "X-Foo: 1\r\n" };
+        let wanted = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\n{kept}\r\n");
+        assert_eq!(origin.request(path).await, wanted);
+        let mut notes = record_for(&state, path).await.notes;
+        notes.retain(|note| note.starts_with("Not sent"));
+        let wanted = "Not sent: X-Foo. The client's Connection header names it, so it was for the proxy alone.";
+        assert_eq!(notes, vec![wanted; said.into()]);
+    }
+}
+
 // What came after a chunked body was dropped: the client did not get it, and
 // the row did not say so.
 #[tokio::test]
