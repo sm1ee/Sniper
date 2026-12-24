@@ -1295,6 +1295,9 @@ impl Tools {
         // Before it is cut: a value can lie across two parts.
         let body = self.hide(&marked(body, is_cut)).await?;
         let total = body.chars().count();
+        if from >= total {
+            return Ok(format!("(It ends at character {total}.)"));
+        }
         let part: String = body.chars().skip(from).take(BODY_PART).collect();
         let end = from + part.chars().count();
         if end >= total {

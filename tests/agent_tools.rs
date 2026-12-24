@@ -2233,6 +2233,7 @@ async fn a_page_in_another_charset_reads_as_the_window_shows_it() {
     let fixture = Fixture::start().await;
     let kind = [("content-type", "text/html; charset=euc-kr")];
     let page = format!("<p>로그인 실패</p>{}끝", "가".repeat(12_000));
+    let length = page.chars().count();
     let (page, _, _) = encoding_rs::EUC_KR.encode(&page);
     fixture.answer(200, &kind, &page).await;
     let (tools, _messages) = fixture.agent();
@@ -2243,6 +2244,10 @@ async fn a_page_in_another_charset_reads_as_the_window_shows_it() {
     let rest = json!({ "request": 1, "response_body_from": 12_000 });
     let rest = tools.call("request_read", rest).await.unwrap();
     assert!(rest.contains("가가끝"), "{rest}");
+    let behind = json!({ "request": 1, "response_body_from": 99_999 });
+    let behind = tools.call("request_read", behind).await.unwrap();
+    let ends = format!("\n\n(It ends at character {length}.)");
+    assert!(behind.ends_with(&ends), "{behind}");
     let found = tools
         .call("history_search", json!({ "contains": "로그인 실패" }))
         .await
