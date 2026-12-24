@@ -6053,7 +6053,7 @@ async fn forward_websocket_request(
     let client_request_headers = parts.headers.clone();
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
-    let (forwarded_request, ws_intercept_edited) = match maybe_intercept_request(
+    let (forwarded_request, ws_intercept_edited, agent_asked) = match maybe_intercept_request(
         &state,
         session.clone(),
         peer_addr,
@@ -6066,8 +6066,13 @@ async fn forward_websocket_request(
     {
         Err(_) => return cancelled_intercept_response(parts.method.as_str()),
         Ok(InterceptResolution::Forward {
-            request, edited, ..
-        }) => (request, edited),
+            request,
+            edited,
+            by_agent,
+        }) => {
+            let agent_asked = by_agent.then(|| destination(&request));
+            (request, edited, agent_asked)
+        }
         Ok(InterceptResolution::Drop(request)) => {
             let dropped = build_dropped_transaction(
                 state.as_ref(),
@@ -6097,6 +6102,23 @@ async fn forward_websocket_request(
         )
         .await;
     let original_request_capture = ws_intercept_original.or(match_replace_original);
+    // Where the agent's edit went was checked while it was held.
+    if agent_asked.is_some_and(|asked| asked != destination(&forwarded_request)) {
+        return record_http_rejection(
+            &state,
+            &session,
+            RejectedRequestIdentity::of_editable(&forwarded_request),
+            &header_map_from_records(&forwarded_request.headers),
+            &forwarded_request.body_bytes(),
+            Some(request_http_version),
+            started_at,
+            started,
+            StatusCode::BAD_REQUEST,
+            MOVED_BY_A_RULE.to_string(),
+            "edited websocket upgrade",
+        )
+        .await;
+    }
     // Intercept or a rule may have changed where it goes, as for HTTP.
     if original_request_capture.is_some() {
         if let Some(refusal) = refuse_mutated_request(

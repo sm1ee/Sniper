@@ -280,12 +280,22 @@ async fn send_held(
     request: &EditableRequest,
     by_agent: bool,
 ) -> String {
+    send_held_with(state, proxy, "Connection: close", request, by_agent).await
+}
+
+/// The same of a client whose request has these `headers` too.
+async fn send_held_with(
+    state: &Arc<AppState>,
+    proxy: SocketAddr,
+    headers: &'static str,
+    request: &EditableRequest,
+    by_agent: bool,
+) -> String {
     let session = state.session().await;
     let host = request.host.clone();
     let client = tokio::spawn(async move {
         let mut stream = TcpStream::connect(proxy).await.unwrap();
-        let page =
-            format!("GET http://{host}/held HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let page = format!("GET http://{host}/held HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n\r\n");
         stream.write_all(page.as_bytes()).await.unwrap();
         let mut answer = Vec::new();
         let read = stream.read_to_end(&mut answer);
@@ -389,6 +399,30 @@ async fn a_rule_leaves_a_path_that_can_be_sent() {
     assert_eq!(origin.came(), [""; 0]);
     let row = session.store.snapshot(None).await.pop().unwrap();
     assert_eq!(row.status, Some(400));
+}
+
+// The agent's edit of an upgrade goes where it was checked, or nowhere.
+#[tokio::test]
+async fn a_rule_does_not_move_an_upgrade_that_the_agent_edited() {
+    let origin = Origin::start().await;
+    let state = state("written-rule-upgrade");
+    let proxy = proxy_that_holds(&state).await;
+    let session = state.session().await;
+    let host = origin.addr.to_string();
+    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+    let elsewhere = host.replace("127.0.0.1", "localhost");
+    rule(&state, "header_value", &host, &elsewhere).await;
+    for kept in [upgrade, "X-A: 1"] {
+        let text = format!("GET /edited HTTP/1.1\r\nHost: {host}\r\n{kept}\r\n\r\n");
+        origin.expect("", OK);
+        let (request, _) = read(&text, &host);
+        let answer = send_held_with(&state, proxy, upgrade, &request, true).await;
+        assert!(answer.contains("somewhere else"), "{kept}: {answer}");
+        assert_eq!(origin.came(), [""; 0], "{kept}");
+        let row = session.store.snapshot(None).await.pop().unwrap();
+        assert_eq!(row.status, Some(400), "{kept}");
+        session.store.delete_all().await.unwrap();
+    }
 }
 
 /// Runs an attack to its end.
