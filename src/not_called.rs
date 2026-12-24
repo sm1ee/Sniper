@@ -23,7 +23,7 @@ use crate::{
     recon_sources::{extract_named, is_javascript_document},
     scanner::{origin_is_same_site, percent_decode},
     scope::is_host_in_scope,
-    service_map::{canonical_origin, path_group, request_kind},
+    service_map::{canonical_origin, has_unfilled_name, path_group, request_kind},
     service_map_openapi::static_path,
     session::SessionContext,
 };
@@ -381,6 +381,8 @@ struct Row {
     graphql: Option<graphql::Operations>,
     /// It has a body in JSON, and an older version did not say of what kind.
     is_untold: bool,
+    /// It was sent with `{id}` as it is in the list.
+    is_unfilled: bool,
 }
 
 /// A captured script, page or API description.
@@ -428,6 +430,7 @@ impl Row {
             is_file: record.status == Some(101)
                 || matches!(request_kind(record), "script" | "static"),
             path: path.to_string(),
+            is_unfilled: has_unfilled_name(path),
             graphql: record.graphql.clone().filter(|_| in_scope),
             is_untold: in_scope
                 && record.graphql.is_none()
@@ -523,8 +526,10 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         } else if row.is_untold {
             untold.push((row.origin.clone(), row.path, id));
         }
-        let key = (row.origin, row.parts);
-        called.entry(key).or_default().insert(row.method);
+        if !row.is_unfilled {
+            let key = (row.origin, row.parts);
+            called.entry(key).or_default().insert(row.method);
+        }
     }
 
     // A path in a script is one of the page that has it, whatever host the
@@ -931,6 +936,39 @@ mod tests {
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
         list
+    }
+
+    // It opens in Replay as the script has it, and a press on Send with the
+    // braces still there took it off the list.
+    #[tokio::test]
+    async fn a_path_that_still_has_a_name_in_braces_was_not_called() {
+        let script = "get(`/api/v2/orders/${id}`)";
+        for (sent, is_left) in [
+            ("/api/v2/orders/{id}", true),
+            ("/api/v2/orders/{id}?page=2", true),
+            ("/api/v2/orders/%7Bid%7D", true),
+            ("/api/v2/orders/{{order_id}}", true),
+            ("/api/v2/orders/7", false),
+            ("/api/v2/orders/blue", false),
+            // Some servers write an id so.
+            (
+                "/api/v2/orders/{0f8fad5b-d9cb-469f-a165-70867728950e}",
+                false,
+            ),
+            ("/api/v2/orders/{}", false),
+        ] {
+            let list = list_of(vec![
+                ("/app.js".into(), "text/javascript", script.into()),
+                (sent.into(), "application/json", "{}".into()),
+            ]);
+            let left: Vec<_> = list.await.endpoints.into_iter().map(|it| it.path).collect();
+            let expected: &[&str] = if is_left {
+                &["/api/v2/orders/{id}"]
+            } else {
+                &[]
+            };
+            assert_eq!(left, expected, "{sent}");
+        }
     }
 
     // Each of them is within the limits of one.

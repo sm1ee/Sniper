@@ -314,11 +314,12 @@ documents, for the hosts in Scope. Where the site had a GraphQL request, it list
 operations too whose text a script has, such as `mutation ImpersonateUser`: one opens
 with its text, the fragments it uses and null for each variable. `{id}` is where a script puts a value. A row
 opens in Replay with the headers of the newest request to that origin; nothing is
-sent. A script names strings, not endpoints, so Sniper leaves out static files,
-other sites, routes such as `/orders/:id`, a path that is the end of a called one
-(`/me` of `/api/v2/me`) and one that called paths only start with (`/api/v2`). A
-page address of the app's own router, or the half of a path that a script puts
-together, can still be in the list.
+sent. Put a value in the place of `{id}` before you send it: a request that still has
+the braces does not count as a call. A script names strings, not endpoints, so Sniper
+leaves out static files, other sites, routes such as `/orders/:id`, a path that is the
+end of a called one (`/me` of `/api/v2/me`) and one that called paths only start with
+(`/api/v2`). A page address of the app's own router, or the half of a path that a
+script puts together, can still be in the list.
 
 An app loads the code of a screen when it is opened, so the endpoints of a screen that
 your account does not have are in a script that nobody requested. Where a captured

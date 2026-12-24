@@ -506,8 +506,8 @@ pub struct ServiceMapRow {
     /// it: a request someone chose, whose answer is read whatever its status.
     #[serde(skip)]
     pub sent_from_replay: bool,
-    /// Its path is a guess of the Fuzzer or a scan, so it makes no endpoint and
-    /// counts for none.
+    /// Its path is a guess of the Fuzzer or a scan, or has a name for a value, so
+    /// it makes no endpoint and counts for none.
     #[serde(skip)]
     pub is_a_guess: bool,
     /// The address the client connected to the proxy from, when kept.
@@ -919,7 +919,8 @@ pub(crate) fn project_record_for_catalog(
         client: None,
         unnamed: Vec::new(),
         sent_from_replay: record.is_sent_by_sniper(),
-        is_a_guess: record.is_a_guess(),
+        is_a_guess: record.is_a_guess()
+            || has_unfilled_name(record.path.split(['?', '#']).next().unwrap_or("")),
         client_address: record.client_address,
         initiated: false,
         auth: Vec::new(),
@@ -1281,6 +1282,21 @@ fn declared_header_origin(value: &str, origin_header: bool) -> Option<String> {
         return None;
     }
     Some(url.origin().ascii_serialization())
+}
+
+/// Whether a path still has a name in braces where a value goes, as in
+/// `/orders/{id}`: it was sent as a script or a description writes it, and is
+/// no call of the endpoint. Some servers write an id as `{<uuid>}`.
+pub(crate) fn has_unfilled_name(path: &str) -> bool {
+    let path = crate::scanner::percent_decode(path);
+    path.split('{').skip(1).any(|rest| {
+        let name = rest.split_once('}').map_or("", |(name, _)| name);
+        name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            && Uuid::parse_str(name).is_err()
+    })
 }
 
 pub fn path_group(path: &str) -> Option<String> {
@@ -2366,6 +2382,27 @@ mod tests {
                 ("/api/asked", 1, &[200][..]),
                 ("/api/orders", 1, &[200]),
                 ("/api/replayed", 1, &[200]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_that_still_has_a_name_in_braces_is_no_endpoint() {
+        let sent = [
+            "/api/orders/{id}",
+            "/api/orders/%7Bid%7D",
+            "/api/orders/7",
+            "/api/{0f8fad5b-d9cb-469f-a165-70867728950e}",
+        ];
+        let result = map(sent.map(record).into()).await;
+        let origin = &result.origins[0];
+        assert_eq!(origin.request_count, 4);
+        let endpoints: Vec<_> = origin.endpoints.iter().map(|it| &*it.path).collect();
+        assert_eq!(
+            endpoints,
+            [
+                "/api/orders/7",
+                "/api/{0f8fad5b-d9cb-469f-a165-70867728950e}"
             ]
         );
     }
