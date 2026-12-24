@@ -29,6 +29,7 @@ use crate::{
 
 pub use requests::Described;
 use requests::Examples;
+pub(crate) use scripts::request_for;
 pub use scripts::{first_to_get, NotLoaded};
 
 pub const MAX_ROWS: usize = 2_000;

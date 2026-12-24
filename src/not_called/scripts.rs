@@ -583,7 +583,7 @@ async fn get(
 
 /// The request for a script, as a browser makes it for the page that has the
 /// script which names it.
-fn request_for(named_by: &TransactionRecord, url: &Url) -> EditableRequest {
+pub(crate) fn request_for(named_by: &TransactionRecord, url: &Url) -> EditableRequest {
     let mut request = named_by.editable_request();
     request.method = "GET".to_string();
     request.body.clear();

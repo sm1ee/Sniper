@@ -533,12 +533,63 @@ async fn the_agent_gets_them_after_one_card() {
     let (got, (title, detail)) = tokio::join!(fixture.get(Some(&token)), answer);
     assert_eq!(got.unwrap()["says"], "2 scripts read, 2 endpoints more");
     assert_eq!(title, format!("Get 2 scripts from {}?", fixture.shop));
-    assert_eq!(detail, "GET /assets/users.js\nGET /assets/roles.js");
+    let whom = "Signed in as the captured requests were, but not at another origin";
+    assert_eq!(
+        detail,
+        format!("{whom}\nGET /assets/users.js\nGET /assets/roles.js")
+    );
     assert_eq!(fixture.lines().len(), 2);
 
     fixture.capture_names(&["./3.js"]).await;
     agents.set_mode(fixture.session, Mode::Look);
     let refused = fixture.get(Some(&token)).await.unwrap_err();
     assert!(refused.contains("Look only"), "{refused}");
+    assert!(fixture.lines().is_empty());
+}
+
+// The names come from the site, which can put its harmless ones first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_says_as_whom_and_where_and_how_many_it_does_not_show() {
+    let fixture = Fixture::start().await;
+    let (shop, files) = (&fixture.shop, &fixture.files);
+    let long = "a".repeat(60);
+    let mut names: Vec<_> = (0..120).map(|at| format!("./{at}-{long}.js")).collect();
+    names.push(format!("http://{files}/last.js"));
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    fixture.capture_names(&names).await;
+    let first = json!({ "session_id": fixture.session, "request": "1", "name": "Ann" });
+    let (status, text) = fixture.call(None, "/api/sign-ins", first).await;
+    assert_eq!(status, 200, "{text}");
+
+    let agents = &fixture.state.agents;
+    let token = agents.begin(fixture.session, Kind::Claude).0;
+    let answer = async {
+        let (card, title, detail) = fixture.card().await;
+        assert!(agents.answer(fixture.session, card, Answer::Skip));
+        (title, detail)
+    };
+    let (got, (title, detail)) = tokio::join!(fixture.get(Some(&token)), answer);
+    assert!(got.is_err(), "{got:?}");
+    assert!(fixture.lines().is_empty());
+    assert_eq!(title, "Get 121 scripts from 2 hosts?");
+    let lines: Vec<_> = detail.lines().collect();
+    let mut hosts = [format!("http://{shop}"), format!("http://{files}")];
+    hosts.sort();
+    assert_eq!(lines[0], "As Ann");
+    assert!(lines[1].starts_with("Signed in as "), "{detail}");
+    assert_eq!(lines[2..4], hosts);
+    let shown = lines[4..].iter().filter(|line| line.starts_with("GET "));
+    let more = format!("and {} more", 121 - shown.count());
+    assert_eq!(lines.last(), Some(&&*more));
+    assert!((3_500..=4_010).contains(&detail.len()), "{}", detail.len());
+
+    // A host that has no room is not left out.
+    let names: Vec<_> = (20_000..20_200)
+        .map(|port| format!("http://127.0.0.1:{port}/a.js"))
+        .collect();
+    let names: Vec<_> = names.iter().map(String::as_str).collect();
+    fixture.capture_names(&names).await;
+    let refused = fixture.get(Some(&token)).await.unwrap_err();
+    assert!(refused.contains("more than a card can name"), "{refused}");
     assert!(fixture.lines().is_empty());
 }

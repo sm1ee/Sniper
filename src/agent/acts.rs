@@ -1084,38 +1084,68 @@ async fn check_inputs(
 
 /// One card for all the scripts that the app names and did not load.
 async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
-    let list = crate::not_called::read_aside(session).await;
+    let list = crate::not_called::read_aside(session.clone()).await;
     let list = list.map_err(|_| "The captured scripts could not be read.")?;
     let scripts = crate::not_called::first_to_get(list.scripts);
     if scripts.is_empty() {
         return Err("No script is named that HTTP does not have.".to_string());
     }
-    let urls: Vec<_> = scripts
-        .iter()
-        .filter_map(|it| url::Url::parse(&it.url).ok())
-        .collect();
-    let origins: BTreeSet<_> = urls
-        .iter()
-        .map(|it| it.origin().ascii_serialization())
-        .collect();
-    let sends = origins.iter().map(|origin| Destination::url(origin));
-    let sends = sends.collect::<Result<Vec<_>, _>>()?;
+    let (mut urls, mut sends) = (Vec::new(), Vec::new());
+    let (mut origins, mut asked) = (BTreeSet::new(), BTreeSet::new());
+    for script in &scripts {
+        let Ok(url) = url::Url::parse(&script.url) else {
+            continue;
+        };
+        let origin = url.origin().ascii_serialization();
+        // As whom it goes there is in the request that brought its name.
+        if asked.insert((script.named_in, origin.clone())) {
+            let mut to = Destination::url(&origin)?;
+            let request = |named_by: &_| Some(crate::not_called::request_for(named_by, &url));
+            let of = [Some(script.named_in)];
+            let request = session.store.read_without_bodies(&of, request).await;
+            to.says = request.into_iter().flatten().next().unwrap_or(to.says);
+            sends.push(to);
+        }
+        origins.insert(origin);
+        urls.push(url);
+    }
     let hosts = match &*sends {
-        [host] => host.request.host.clone(),
-        many => count_of(many.len(), "host"),
+        [host, ..] if origins.len() == 1 => host.request.host.clone(),
+        _ => count_of(origins.len(), "host"),
     };
     let what = format!("{} from {hosts}", count_of(scripts.len(), "script"));
-    let line = |url: &url::Url| match sends.len() {
-        1 => format!("GET {}", &url[url::Position::BeforePath..]),
-        _ => format!("GET {url}"),
-    };
-    let lines: Vec<_> = urls.iter().map(|url| cut(&line(url), VALUE)).collect();
+    let mut detail =
+        "Signed in as the captured requests were, but not at another origin".to_string();
+    if origins.len() > 1 {
+        let origins: Vec<_> = origins.iter().map(String::as_str).collect();
+        detail += &format!("\n{}", origins.join("\n"));
+    }
+    // The site chose the names, and could hide one behind the others.
+    let mut room = DETAIL.saturating_sub(detail.chars().count() + "\nand 300 more".len());
+    if room == 0 {
+        return Err(format!(
+            "These are {hosts}, more than a card can name. A smaller Scope has fewer."
+        ));
+    }
+    for (at, url) in urls.iter().enumerate() {
+        let line = match origins.len() {
+            1 => format!("GET {}", &url[url::Position::BeforePath..]),
+            _ => format!("GET {url}"),
+        };
+        let line = format!("\n{}", cut(&line, VALUE));
+        let Some(left) = room.checked_sub(line.chars().count()) else {
+            detail += &format!("\nand {} more", urls.len() - at);
+            break;
+        };
+        room = left;
+        detail += &line;
+    }
     let mut act = Act::asks(
         format!("Get {what}?"),
         "Get",
         format!("Fetched scripts from {hosts}"),
     )
-    .detail(cut(&lines.join("\n"), DETAIL))
+    .detail(detail)
     .on("map")
     .sending(sends);
     act.always_asks = true;
