@@ -270,6 +270,7 @@
               <div class="editor-shell">
                 <div id="requestViewCM" class="cm-container" data-editor-label="Captured request"></div>
               </div>
+              <p class="pane-empty">Select a request</p>
               <footer class="pane-footer">
                 <label class="pane-search" aria-label="Search request">
                   <input id="requestSearchInput" type="search" placeholder="Search request" />
@@ -321,13 +322,15 @@
                     <button class="pane-close" id="closeInspectorButton" type="button" aria-label="Close inspector">&times;</button>
                   </header>
                   <div class="inspector-content" id="inspectorContent">
+                    <div class="notes-panel hidden" id="notesPanel">
+                      <h3>Notes</h3>
+                      <div id="notesCard"></div>
+                    </div>
                     <section class="inspector-section">
                       <button class="section-toggle" type="button">
                         <span>Attributes</span>
-                        <span class="section-count" id="attributesCount">0</span>
                       </button>
                       <div class="section-body">
-                        <div class="protocol-strip" id="protocolStrip"></div>
                         <dl class="summary-list" id="summaryList"></dl>
                       </div>
                     </section>
@@ -345,16 +348,11 @@
                       </button>
                       <div class="section-body" id="responseHeadersBody"></div>
                     </section>
-                    <div class="notes-panel" id="notesPanel">
-                      <h3>Notes</h3>
-                      <div id="notesCard"><p>No notes.</p></div>
-                    </div>
                   </div>
                 </div>
-                <nav class="inspector-rail">
-                  <button class="rail-tab active" data-inspector-tab="inspector" type="button">Inspector</button>
-                  <button class="rail-tab" data-inspector-tab="notes" type="button">Notes</button>
-                </nav>
+                <div class="inspector-rail">
+                  <button class="rail-tab" id="inspectorRailButton" type="button" aria-expanded="false" aria-controls="inspectorContent">Inspector</button>
+                </div>
               </div>
             </section>
 
@@ -2568,7 +2566,7 @@
 
     <details class="history-recovered-notes hidden" id="historyRecoveredNotes">
       <summary id="historyRecoveredNotesSummary">Recovered unsaved notes</summary>
-      <p role="status">The original record is no longer available. This unsaved text is only kept in this window, across tabs and sessions. Select and copy anything you need before discarding it or reloading. It will not be saved back to HTTP History.</p>
+      <p role="status">The original record is no longer available. This unsaved text is only kept in this window, across tabs and sessions. Select and copy anything you need before discarding it or reloading. It will not be saved back to its request.</p>
       <div id="historyRecoveredNotesList"></div>
     </details>
 

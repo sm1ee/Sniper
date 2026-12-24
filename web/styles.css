@@ -4351,6 +4351,34 @@ input.switch-input:focus-visible {
   font-weight: 600;
 }
 
+/* With nothing selected a workbench says so once, in its first pane, and hides
+   what works on a message. Hidden, not gone: nothing moves with the first click. */
+.pane-empty {
+  display: none;
+}
+
+.is-empty .pane-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--font-sm);
+  pointer-events: none;
+}
+
+.message-column,
+.websocket-handshake-column,
+#interceptDetailPanel {
+  position: relative;
+}
+
+.is-empty :is(.editor-shell, .editor-panel, .render-view, .view-tabs, .mr-toggle, .ws-handshake-tabs, .pane-footer, .inspector-content, #interceptDetailActions),
+#websocketWorkbench.is-empty .websocket-frames-column .history-table-shell {
+  visibility: hidden;
+}
+
 /* Pretty, Raw, Hex and Render switch a message pane's view. They are drawn as
    the tabs above them are, a little tighter to fit a pane's header. */
 .view-tabs {
@@ -4724,6 +4752,8 @@ body.pane-resizing-y {
 
 .inspector-layout {
   display: grid;
+  /* All the column's rows: in the first alone the rail ended below its tab. */
+  grid-row: 1 / -1;
   grid-template-columns: minmax(0, 1fr) 46px;
   height: 100%;
   min-height: 0;
@@ -4812,51 +4842,9 @@ body.pane-resizing-y {
 
 .summary-list {
   display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
+  grid-template-columns: 84px minmax(0, 1fr);
   gap: 10px 12px;
   margin: 0;
-}
-
-.protocol-strip {
-  display: grid;
-  gap: 8px;
-  margin-bottom: 14px;
-}
-
-.protocol-strip-label {
-  color: var(--text-dim);
-  font-size: var(--font-xs);
-  font-weight: 600;
-}
-
-.protocol-pill-group {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.protocol-pill {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 24px;
-  padding: 0 10px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.04);
-  color: var(--text-soft);
-  font-size: var(--font-xs);
-  font-weight: 600;
-}
-
-.protocol-pill.active {
-  border-color: var(--point-border);
-  background: var(--point-soft);
-  color: var(--text);
-}
-
-.protocol-pill.muted {
-  opacity: 0.58;
 }
 
 .summary-list dt,
@@ -4949,13 +4937,14 @@ body.pane-resizing-y {
 }
 
 .notes-panel {
-  padding: 14px;
-  background: var(--panel-soft);
+  padding: 12px 14px 16px;
+  border-bottom: 1px solid var(--line);
 }
 
 .notes-panel h3 {
-  margin: 0 0 12px;
-  font-size: var(--font-lg);
+  margin: 0 0 8px;
+  font-size: inherit;
+  font-weight: inherit;
 }
 
 .inspector-rail {
@@ -4963,20 +4952,14 @@ body.pane-resizing-y {
      display:none and therefore not a grid item, so an auto-placed rail would
      drop into the first track and leave the 46px track empty beside it. */
   grid-column: 2;
-  /* Fixed-size grid rows rather than flex sizing: the tabs use vertical
-     writing-mode, where engines disagree on how min-height feeds a flex item's
-     main size, and the two buttons came out unequal. Explicit tracks size them
-     identically everywhere. */
+  /* A fixed grid row: engines disagree on how a flex item in vertical
+     writing-mode takes its height. */
   display: grid;
-  grid-template-rows: repeat(2, 7.5em);
+  grid-template-rows: 7.5em;
   align-content: start;
   border-left: 1px solid var(--line);
 }
 
-/* Equal, compact buttons packed at the top. Sizing each to its own label left
-   them visibly ragged (Inspector taller than Notes); stretching them to fill
-   the pane made two oversized blocks. The em floor keeps them matched and
-   scales with the UI size setting. */
 .rail-tab {
   min-width: 0;
   min-height: 0;
@@ -4987,7 +4970,6 @@ body.pane-resizing-y {
   transform: rotate(180deg);
   padding: 14px 10px;
   border: none;
-  border-bottom: 1px solid var(--line);
   background: transparent;
   color: var(--text-dim);
   cursor: pointer;
@@ -4995,8 +4977,8 @@ body.pane-resizing-y {
   font-weight: 600;
 }
 
-.rail-tab:last-child {
-  border-bottom: none;
+.rail-tab:hover {
+  color: var(--text);
 }
 
 .rail-tab.active {
@@ -9354,6 +9336,7 @@ button.utility-button.replay-tab-add {
   .lower-workbench > .request-column {
     grid-column: 1;
     grid-row: 1;
+    border-right: 0;
   }
 
   .lower-workbench > .response-column {
@@ -9366,13 +9349,17 @@ button.utility-button.replay-tab-add {
     grid-row: 1 / -1;
   }
 
-  /* Too narrow to also show the expanded panel beside the panes. */
-  .lower-workbench:not(.inspector-collapsed) .inspector-main {
-    display: none;
+  /* Too narrow to lie beside the panes, so the open inspector covers them. */
+  .lower-workbench:not(.inspector-collapsed) > .inspector-column {
+    grid-column: 1 / -1;
   }
 
-  .lower-workbench:not(.inspector-collapsed) .inspector-layout {
-    grid-template-columns: 0 46px;
+  .lower-workbench:not(.inspector-collapsed) > :is(.request-column, .response-column) {
+    visibility: hidden;
+  }
+
+  .sub-tab {
+    padding-inline: 8px;
   }
 
   .message-column {
@@ -10424,11 +10411,7 @@ button.utility-button.replay-tab-add {
 .context-menu-notes {
   max-height: 180px;
   overflow-y: auto;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: var(--panel-code);
-  color: var(--text);
+  color: var(--text-dim);
   font-size: var(--font-sm);
   line-height: 1.5;
 }

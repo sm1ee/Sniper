@@ -147,15 +147,17 @@ test("optional decoded body size falls back to wire size while an explicit zero 
 
 test("HTTP inspector renders zero duration and a missing response without invalid metadata", () => {
   const els = Object.fromEntries([
-    "detailTitle", "detailTags", "attributesCount", "protocolStrip", "summaryList", "requestHeaderCount",
+    "detailTitle", "detailTags", "summaryList", "requestHeaderCount",
     "responseHeaderCount", "requestHeadersBody", "responseHeadersBody", "notesCard",
   ].map(key => [key, node()]));
-  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList"], {
-    els, state: { showOriginal: {} }, cancelHistoryDetailLoading() {}, inferProtocolState: () => ({}),
-    renderProtocolStrip: () => "", renderViewTabs() {}, renderMessagePanes() {},
+  let notesHidden = null;
+  els.notesPanel = { classList: { toggle(name, on) { assert.equal(name, "hidden"); notesHidden = on; } } };
+  const c = fixture(["renderDetail", "renderSummaryRows", "normalizedHeaders", "renderHeaderList", "recordProtocol",
+    "displayHost", "extractHostPort", "defaultSummaryPortForScheme"], {
+    els, state: { showOriginal: {} }, cancelHistoryDetailLoading() {}, renderViewTabs() {}, renderMessagePanes() {},
   });
   const record = Object.freeze({
-    kind: "http", method: "GET", scheme: "https", host: "example.com", path: "/",
+    kind: "http", method: "GET", scheme: "https", host: "example.com:443", path: "/", http_version: "HTTP/1.1",
     started_at: "2026-10-19T12:34:56Z", status: null, duration_ms: 0, notes: [],
     request: { headers: [], body_size: 0, content_type: null }, response: null,
   });
@@ -164,6 +166,14 @@ test("HTTP inspector renders zero duration and a missing response without invali
   assert.match(els.summaryList.innerHTML, />Request size<[^]*?>0 B</);
   assert.match(els.summaryList.innerHTML, />Response size<[^]*?>0 B</);
   assert.match(els.summaryList.innerHTML, />MIME type<[^]*?>n\/a</);
+  assert.match(els.summaryList.innerHTML, />Host<[^]*?>https:\/\/example\.com</);
+  assert.match(els.summaryList.innerHTML, />Protocol<[^]*?>HTTP\/1\.1</);
+  assert.doesNotMatch(els.summaryList.innerHTML, />(Notes|User note)</);
+  assert.equal(notesHidden, true, "a request without a note has no Notes section");
+  c.renderDetail({ ...record, host: "example.com:8443", user_note: "retry <as admin>", notes: ["Sent from Replay."] });
+  assert.match(els.summaryList.innerHTML, />https:\/\/example\.com:8443</);
+  assert.equal(notesHidden, false);
+  assert.equal(els.notesCard.innerHTML, "<p>retry &lt;as admin&gt;</p><p>Sent from Replay.</p>");
   assert.doesNotMatch(els.summaryList.innerHTML, /undefined|NaN|Infinity|Invalid Date/);
 });
 

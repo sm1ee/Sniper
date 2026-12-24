@@ -755,7 +755,6 @@ const state = {
   startupTool: null,
   startupProxyTab: null,
   pendingView: null,
-  activeInspectorTab: "inspector",
   inspectorCollapsed: true,
   query: "",
   method: "",
@@ -1008,7 +1007,7 @@ for (const id of `
   historyRetentionRefresh requestView requestLines responseView responseLines requestViewCM
   responseViewCM responseRenderView replayResponseRenderView requestSearchInput responseSearchInput
   requestSearchMeta responseSearchMeta requestMrToggle responseMrToggle requestResponseResizer
-  responseInspectorResizer detailTitle detailTags protocolStrip summaryList attributesCount
+  responseInspectorResizer detailTitle detailTags summaryList inspectorRailButton
   requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
   notesPanel notesCard loggerTab displaySettingsModal
   openDisplaySettingsButton closeDisplaySettingsButton applyDisplaySettingsButton
@@ -1074,7 +1073,6 @@ for (const id of `
 const mainTabs = Array.from(document.querySelectorAll(".main-tab"));
 const proxyTabs = Array.from(document.querySelectorAll(".sub-tab[data-proxy-tab]"));
 const viewTabs = Array.from(document.querySelectorAll(".view-tab[data-target][data-view]"));
-const railTabs = Array.from(document.querySelectorAll(".rail-tab"));
 const sectionToggles = Array.from(document.querySelectorAll(".section-toggle"));
 let sortHeaders = Array.from(document.querySelectorAll(".sort-header"));
 let historyColumnHandles = Array.from(document.querySelectorAll(".column-resize-handle"));
@@ -1502,31 +1500,10 @@ function bindEvents() {
     });
   });
 
-  railTabs.forEach((tab) => {
-    tab.addEventListener("click", () => {
-      state.activeInspectorTab = tab.dataset.inspectorTab;
-      state.inspectorCollapsed = false;
-      inspectorScrollIntent = true;
-      renderInspectorPanels();
-    });
+  els.inspectorRailButton.addEventListener("click", () => {
+    state.inspectorCollapsed = !state.inspectorCollapsed;
+    renderInspectorPanels();
   });
-
-  // Scrolling the panel by hand should move the rail highlight too; without
-  // this the tabs keep pointing at a section that scrolled out of view.
-  if (els.inspectorContent) {
-    let inspectorScrollFrame = 0;
-    els.inspectorContent.addEventListener(
-      "scroll",
-      () => {
-        if (inspectorScrollFrame) return;
-        inspectorScrollFrame = window.requestAnimationFrame(() => {
-          inspectorScrollFrame = 0;
-          syncInspectorTabToScroll();
-        });
-      },
-      { passive: true },
-    );
-  }
 
   sectionToggles.forEach((toggle) => {
     toggle.addEventListener("click", () => {
@@ -2228,10 +2205,9 @@ function bindEvents() {
 
   els.closeInspectorButton?.addEventListener("click", () => {
     const ownsFocus = els.closeInspectorButton.closest(".inspector-main")?.contains(document.activeElement);
-    const returnFocus = railTabs.find((tab) => tab.dataset.inspectorTab === state.activeInspectorTab);
     state.inspectorCollapsed = true;
     renderInspectorPanels();
-    if (ownsFocus) focusPaneCloseTarget(returnFocus);
+    if (ownsFocus) focusPaneCloseTarget(els.inspectorRailButton);
   });
 
   document.getElementById("addInterceptRuleButton").addEventListener("click", addInterceptRule);
@@ -15642,27 +15618,6 @@ function renderProxyPanels() {
   if (showFindings || (showHistory && state.httpShowFindings)) loadFindings();
 }
 
-// Set by a rail-tab click so the next render scrolls to that section once.
-let inspectorScrollIntent = false;
-
-// Highlight the rail tab for whichever section the user has scrolled to. Only
-// the button state is touched — calling renderInspectorPanels here would
-// scroll the panel again and fight the scroll in progress.
-function syncInspectorTabToScroll() {
-  if (state.inspectorCollapsed || !els.inspectorContent || !els.notesPanel) return;
-  const container = els.inspectorContent.getBoundingClientRect();
-  const notes = els.notesPanel.getBoundingClientRect();
-  // Notes is the trailing section and is often short, so scrolling to the very
-  // bottom still leaves its top well down the viewport. Treat it as current as
-  // soon as it comes into view rather than when it reaches some fraction.
-  const tab = notes.top < container.bottom - 8 ? "notes" : "inspector";
-  if (tab === state.activeInspectorTab) return;
-  state.activeInspectorTab = tab;
-  railTabs.forEach((railTab) => {
-    railTab.classList.toggle("active", railTab.dataset.inspectorTab === tab);
-  });
-}
-
 function renderInspectorPanels() {
   if (!els.lowerWorkbench) {
     return;
@@ -15671,25 +15626,8 @@ function renderInspectorPanels() {
   els.lowerWorkbench.classList.toggle("inspector-collapsed", state.inspectorCollapsed);
   // From the rail it is opened by.
   if (opens) slideIn(els.lowerWorkbench.querySelector(".inspector-layout"), "12px, 0");
-  railTabs.forEach((tab) => {
-    tab.classList.toggle("active", tab.dataset.inspectorTab === state.activeInspectorTab);
-  });
-  // Both tabs render into the same scroller, so selecting one scrolls to it.
-  // Inspector previously had no target and so did nothing when clicked. Only a
-  // click asks for this: the scroll spy also sets activeInspectorTab, and
-  // scrolling again from here would drag the view back to the section the user
-  // just scrolled away from.
-  if (!state.inspectorCollapsed && els.inspectorContent && inspectorScrollIntent) {
-    inspectorScrollIntent = false;
-    const target = state.activeInspectorTab === "notes" ? els.notesPanel : null;
-    window.requestAnimationFrame(() => {
-      if (target) {
-        target.scrollIntoView({ block: "start", behavior: "smooth" });
-      } else {
-        els.inspectorContent.scrollTo({ top: 0, behavior: "smooth" });
-      }
-    });
-  }
+  els.inspectorRailButton.classList.toggle("active", !state.inspectorCollapsed);
+  els.inspectorRailButton.setAttribute("aria-expanded", String(!state.inspectorCollapsed));
 }
 
 function renderInterceptStatus() {
@@ -16814,7 +16752,6 @@ function renderDetail(record, options = {}) {
   els.detailTitle.textContent = "Inspector";
   els.detailTags.innerHTML = "";
 
-  const protocolState = inferProtocolState(record);
   const request = record.request || {};
   const response = record.response || null;
   const requestHeaders = normalizedHeaders(request.headers);
@@ -16826,17 +16763,14 @@ function renderDetail(record, options = {}) {
     { label: "Path", value: record.path || "/" },
     ["Started", formatTimestamp(record.started_at)],
     ["Duration", `${record.duration_ms} ms`],
-    ["Host", record.host],
+    ["Host", `${record.scheme}://${displayHost(record.host, record.scheme)}`],
+    ["Protocol", recordProtocol(record)],
     ["Request size", formatSize(request.body_size)],
     ["Response size", formatSize(response?.body_size ?? 0)],
     ["MIME type", response?.content_type || request.content_type || "n/a"],
-    ["Notes", `${notes.length}`],
     ...(record.color_tag ? [["Color tag", record.color_tag]] : []),
-    ...(record.user_note ? [["User note", record.user_note]] : []),
   ];
 
-  els.attributesCount.textContent = String(attributes.length);
-  els.protocolStrip.innerHTML = renderProtocolStrip(protocolState);
   els.summaryList.innerHTML = renderSummaryRows(attributes);
 
   els.requestHeaderCount.textContent = String(requestHeaders.length);
@@ -16846,16 +16780,9 @@ function renderDetail(record, options = {}) {
     ? renderHeaderList(responseHeaders)
     : "<p class=\"empty-copy\">No response headers.</p>";
 
-  const noteParts = [];
-  if (record.user_note) {
-    noteParts.push(`<p class="user-note-display"><strong>Note:</strong> ${escapeHtml(record.user_note)}</p>`);
-  }
-  if (notes.length) {
-    noteParts.push(...notes.map((note) => `<p>${escapeHtml(note)}</p>`));
-  }
-  els.notesCard.innerHTML = noteParts.length
-    ? noteParts.join("")
-    : "<p>No notes.</p>";
+  const shownNotes = [record.user_note, ...notes].filter(Boolean);
+  els.notesCard.innerHTML = shownNotes.map((note) => `<p>${escapeHtml(note)}</p>`).join("");
+  els.notesPanel.classList.toggle("hidden", !shownNotes.length);
 
   renderViewTabs();
   renderMessagePanes();
@@ -16868,28 +16795,23 @@ function renderEmptyDetail(errorMessage = "") {
   state.historyDetailError = errorMessage;
   els.detailTitle.textContent = "Inspector";
   els.detailTags.innerHTML = "";
-  els.protocolStrip.innerHTML = renderProtocolStrip({ current: "HTTP/1", supportsHttp2: false });
-  els.attributesCount.textContent = "0";
   els.requestHeaderCount.textContent = "0";
   els.responseHeaderCount.textContent = "0";
-  els.summaryList.innerHTML = renderSummaryRows([
-    { label: "Status", value: errorMessage || "Select a transaction to inspect it." },
-  ]);
-  els.requestHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage || "Select a transaction from HTTP.")}</p>`;
-  els.responseHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage || "No response selected.")}</p>`;
-  els.notesCard.innerHTML = "<p>No notes.</p>";
+  // With no error the panes are blank: see .is-empty.
+  els.summaryList.innerHTML = renderSummaryRows([{ label: "Status", value: errorMessage }]);
+  els.requestHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage)}</p>`;
+  els.responseHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(errorMessage)}</p>`;
+  els.notesPanel.classList.add("hidden");
   renderViewTabs();
   renderMessagePanes();
 }
 
-function renderLoadingDetail(message = "Loading selected transaction…") {
+function renderLoadingDetail(message = "Loading the request…") {
   state.selectedRecord = null;
   state.loadingDetailId = state.selectedId;
   state.historyDetailError = "";
   els.detailTitle.textContent = "Inspector";
   els.detailTags.innerHTML = "";
-  els.protocolStrip.innerHTML = renderProtocolStrip({ current: "HTTP/1", supportsHttp2: false });
-  els.attributesCount.textContent = "1";
   els.requestHeaderCount.textContent = "0";
   els.responseHeaderCount.textContent = "0";
   els.summaryList.innerHTML = renderSummaryRows([
@@ -16897,7 +16819,7 @@ function renderLoadingDetail(message = "Loading selected transaction…") {
   ]);
   els.requestHeadersBody.innerHTML = `<p class="empty-copy">${escapeHtml(message)}</p>`;
   els.responseHeadersBody.innerHTML = "<p class=\"empty-copy\">Loading response details.</p>";
-  els.notesCard.innerHTML = "<p>No notes.</p>";
+  els.notesPanel.classList.add("hidden");
   renderViewTabs();
   renderMessagePanes();
 }
@@ -17055,12 +16977,13 @@ function renderMessagePanes() {
   const responseRecord = record && state.showOriginal.response && record.original_response
     ? originalResponseRecord(record)
     : record;
+  els.lowerWorkbench?.classList.toggle("is-empty", !record && !detailLoading && !state.historyDetailError);
   const requestText = requestRecord
     ? buildMessagePresentation("request", requestRecord)
-    : (state.historyDetailError || (detailLoading ? "Loading selected transaction…" : "Select a transaction from HTTP."));
+    : (state.historyDetailError || (detailLoading ? "Loading the request…" : ""));
   const responseText = responseRecord
     ? buildMessagePresentation("response", responseRecord)
-    : (state.historyDetailError || (detailLoading ? "Loading response details." : "No response selected."));
+    : (state.historyDetailError || (detailLoading ? "Loading response details." : ""));
 
   const reqMode = state.messageViews.request;
   const resMode = shownResponseView(state.messageViews.response, responseRecord?.response);
@@ -17098,7 +17021,7 @@ function renderMessagePanes() {
     evidenceRanges: responseEvidence,
     renderSubject: responseRecord ? { response: responseRecord.response || null,
       key: `${responseRecord.id}:${state.showOriginal.response}`, url: recordPageUrl(responseRecord) }
-      : { note: state.historyDetailError || (detailLoading ? "Loading response details." : "No response selected.") } });
+      : { note: state.historyDetailError || (detailLoading ? "Loading response details." : "") } });
 
 }
 
@@ -34206,40 +34129,11 @@ function renderSummaryRows(rows) {
     .join("");
 }
 
-function inferProtocolState(record) {
-  let current;
-  switch (record.http_version) {
-    case "HTTP/1.0":
-    case "HTTP/1.1":
-      current = "HTTP/1";
-      break;
-    case "HTTP/0.9":
-    case "HTTP/2":
-    case "HTTP/3":
-      current = record.http_version;
-      break;
-    default: {
-      const headerNames = normalizedHeaders(record.request?.headers).map((header) => header.name);
-      current = headerNames.some((name) => name.startsWith(":")) ? "HTTP/2" : "HTTP/1";
-    }
-  }
-  return {
-    current,
-    supportsHttp2: current === "HTTP/2",
-  };
-}
-
-function renderProtocolStrip(protocolState) {
-  const current = protocolState?.current || "HTTP/1";
-  const supportsHttp2 = Boolean(protocolState?.supportsHttp2);
-  return `
-    <div class="protocol-strip-label">Protocol</div>
-    <div class="protocol-pill-group" aria-label="Captured protocol">
-      <span class="protocol-pill ${current === "HTTP/1" ? "active" : ""}">HTTP/1</span>
-      <span class="protocol-pill ${current === "HTTP/2" ? "active" : ""} ${supportsHttp2 ? "" : "muted"}">HTTP/2</span>
-      ${current !== "HTTP/1" && current !== "HTTP/2" ? `<span class="protocol-pill active">${escapeHtml(current)}</span>` : ""}
-    </div>
-  `;
+// The version as it was recorded. An older record has none, and its headers
+// tell only which of the two families it was.
+function recordProtocol(record) {
+  if (/^HTTP\/(0\.9|1\.[01]|2|3)$/.test(record.http_version)) return record.http_version;
+  return normalizedHeaders(record.request?.headers).some(({ name }) => name.startsWith(":")) ? "HTTP/2" : "HTTP/1";
 }
 
 function inferMimeType(item) {
