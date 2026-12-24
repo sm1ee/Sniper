@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    agent::hidden::CUT,
+    agent::{acts, hidden::CUT},
     api::{
         agent_token, begin_session_proxy_operation, guard_session_write_operation,
         resolve_session_for_optional_id, validate_runnable_editable_request,
@@ -132,8 +132,8 @@ impl FindingCheck {
         let control = control.ok_or("History does not have the control request.")?;
         // It goes out by the button of the person, so it must not lead to a
         // place that the finding does not name.
-        let place = sign_ins::place_of(&control)?;
-        if control.method != attack.method || sign_ins::place_of(attack)? != place {
+        let is_there = sign_ins::place_of(&control)? == sign_ins::place_of(attack)?;
+        if control.method != attack.method || !is_there {
             return Err(
                 "The control has to be the same request, with the same method and host.".into(),
             );
@@ -154,7 +154,7 @@ impl FindingCheck {
         };
         Ok(Some(Self {
             control_id,
-            control: format!("{} {place}{}", control.method, control.path),
+            control: acts::line(&control.editable_request(), None),
             shows,
             sign_in: carried(attack),
             control_sign_in: carried(&control),

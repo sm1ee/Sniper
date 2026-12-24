@@ -595,7 +595,7 @@ fn other_host(request: &EditableRequest, target: Option<&RequestTargetOverride>)
 }
 
 /// A request in one line.
-fn line(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
+pub(crate) fn line(request: &EditableRequest, target: Option<&RequestTargetOverride>) -> String {
     let place = origin(request, target);
     let host = other_host(request, target).map_or(String::new(), |host| format!(" ({host})"));
     let url = url_as_written(&place, &request.path);

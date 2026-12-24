@@ -752,6 +752,27 @@ async fn the_control_goes_to_the_same_host_and_is_named() {
         json!(finding)["check"]["control"],
         format!("GET http://{}/orders/1001", fixture.shop)
     );
+
+    // The same server can have another site under another name.
+    let mut other = json!({
+        "session_id": fixture.session,
+        "request": {
+            "scheme": "http", "host": fixture.shop, "method": "GET", "path": "/orders/1001",
+            "headers": [{ "name": "Host", "value": "admin.example.com" }, { "name": "Cookie", "value": ALICE }],
+        },
+    });
+    other = serde_json::from_str(&fixture.call(None, "/api/replay/send", other).await.1).unwrap();
+    let control = other["id"].as_str().unwrap().parse().unwrap();
+    let finding = fixture.finding(attack, control, shows);
+    let id = fixture.add(&token, finding).await.unwrap();
+    let finding = fixture.state.session().await.scanner.get(id).await;
+    assert_eq!(
+        json!(finding)["check"]["control"],
+        format!(
+            "GET http://{}/orders/1001 (Host: admin.example.com)",
+            fixture.shop
+        )
+    );
 }
 
 // It was saved again with a cookie more, which the requests do not have.
