@@ -13275,6 +13275,7 @@ const BUILTIN_RULE_LABELS = {
   info: "Exposed info",
   auth: "Sign-in",
   known_cve: "Known CVE",
+  input: "Unescaped input",
 };
 
 const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));

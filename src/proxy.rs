@@ -7071,6 +7071,9 @@ fn scan_record_for_session(
         if config.is_rule_enabled("jwt") {
             findings.extend(known_jwt_secret_findings(&scanner, &record).await);
         }
+        if config.is_rule_enabled(crate::scanner::returned_input::CATEGORY) {
+            findings.extend(returned_input_findings(&scan_session, &record).await);
+        }
         if config.enabled {
             findings.extend(passive_template_findings(&templates, &scan_session, record).await);
         }
@@ -7132,6 +7135,28 @@ async fn known_jwt_secret_findings(
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         scanner.jwt_secrets.findings(&record)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The parameters whose value comes back in the page unescaped, on the
+/// blocking pool too: earlier pages of the endpoint are read for them.
+async fn returned_input_findings(
+    session: &Arc<SessionContext>,
+    record: &TransactionRecord,
+) -> Vec<crate::scanner::ScannerFinding> {
+    use crate::scanner::returned_input::{findings, may_come_back, permit};
+    if !may_come_back(record) {
+        return Vec::new();
+    }
+    let permit = permit().await;
+    let (session, record) = (Arc::clone(session), record.clone());
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        findings(&session.store, &record, |finding| {
+            session.scanner.is_listed(finding, &session.store)
+        })
     })
     .await
     .unwrap_or_default()

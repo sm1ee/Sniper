@@ -21,6 +21,7 @@ use crate::{
 };
 
 pub(crate) mod jwt_secrets;
+pub(crate) mod returned_input;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
@@ -48,6 +49,7 @@ pub const BUILTIN_RULES: &[(&str, &str)] = &[
     ("info", "Information disclosure"),
     ("auth", "Authentication issues"),
     ("known_cve", "Known vulnerabilities"),
+    ("input", "Unescaped input"),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -452,6 +454,19 @@ impl ScannerStore {
         true
     }
 
+    /// Whether the same issue is listed, with a request that is still kept.
+    /// Blocks.
+    pub(crate) fn is_listed(
+        &self,
+        finding: &ScannerFinding,
+        store: &crate::store::TransactionStore,
+    ) -> bool {
+        let seen = self.seen.blocking_read();
+        let request = seen.get(&finding_dedup_key(finding)).copied();
+        drop(seen);
+        request.is_some_and(|request| store.holds(request))
+    }
+
     /// The request that the listed finding of the same issue points at.
     pub async fn listed_request(&self, finding: &ScannerFinding) -> Option<Uuid> {
         let seen = self.seen.read().await;
@@ -743,7 +758,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("error", title) if not_found_stack_trace(title, &finding.detail) => String::new(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
-        ("auth", "Possible open redirect") => endpoint(),
+        ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
         // A public policy is an endpoint's own mistake. A missing one is the
         // host's, as a missing security header is: an API has hundreds of
         // endpoints and one cache policy.
@@ -805,6 +820,7 @@ pub struct Rescan {
     templates: Option<RescanTemplates>,
     known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     jwt_secrets: jwt_secrets::Tried,
+    history: Option<std::sync::Arc<crate::store::TransactionStore>>,
 }
 
 /// The passive Nuclei templates a rescan runs, with the scope they apply to,
@@ -825,6 +841,7 @@ impl Rescan {
             templates: None,
             known: None,
             jwt_secrets: Default::default(),
+            history: None,
         }
     }
 
@@ -846,6 +863,15 @@ impl Rescan {
         index: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     ) -> Self {
         self.known = index;
+        self
+    }
+
+    /// Where the records are from, for what only their neighbours can tell.
+    pub fn with_history(
+        mut self,
+        history: Option<std::sync::Arc<crate::store::TransactionStore>>,
+    ) -> Self {
+        self.history = history;
         self
     }
 
@@ -880,6 +906,17 @@ impl Rescan {
         if self.config.is_rule_enabled("jwt") && jwt_secrets::may_have_a_token(record) {
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.jwt_secrets.findings(record)
+            })) {
+                found.extend(more);
+            }
+        }
+        if let Some(history) = self.history.as_ref().filter(|_| {
+            self.config.is_rule_enabled(returned_input::CATEGORY)
+                && returned_input::may_come_back(record)
+        }) {
+            let listed = |finding: &ScannerFinding| self.seen.contains(&finding_dedup_key(finding));
+            if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                returned_input::findings(history, record, listed)
             })) {
                 found.extend(more);
             }

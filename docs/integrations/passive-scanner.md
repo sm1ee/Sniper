@@ -73,6 +73,19 @@ The list is tried once for a host, algorithm, key ID and issuer until Sniper
 restarts, and **Rescan** tries it again. Of the requests you send from Sniper only
 the response counts, since a token in them can be one you signed.
 
+## Input that comes back unescaped
+
+The `input` rule compares what a request sent with the HTML it got. Send `x"<b>`
+in a field, a Replay tab or a Fuzzer list, and a **Medium** finding such as
+`q comes back unescaped` names each parameter that the page has as it was sent,
+where a browser reads the `<` as markup or the quote ends the attribute or the
+script string around it. There is one for each endpoint and parameter. Values are
+read from the query, a form or JSON.
+
+A value that comes back harmless is no finding, nor is text that an earlier page
+of the endpoint had without the parameter. A field that is meant to take HTML, as
+a page editor's is, gives one too. Pages over 1 MiB are not read.
+
 ## `call` operations
 
 The operations are `scanner.config.get`, `scanner.config.set_enabled`,

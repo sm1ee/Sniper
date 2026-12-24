@@ -5726,7 +5726,8 @@ async fn rescan_findings(
         .visit_records(
             crate::scanner::Rescan::new(config)
                 .with_templates(rescan_templates)
-                .with_known_vulnerabilities(state.vulndata.index()),
+                .with_known_vulnerabilities(state.vulndata.index())
+                .with_history(Some(Arc::clone(&session.store))),
             |rescan, record| rescan.scan(record),
         )
         .await
@@ -26108,6 +26109,74 @@ mod tests {
         let (_, hosts) = hosts_after_a_start().await;
         assert_eq!(hosts.into_iter().collect::<Vec<_>>(), ["three.example.com"]);
 
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    // The person types `x"<b>` in a field: the row is read as it comes in, and
+    // the same by a rescan, which has the bodies from the file.
+    #[tokio::test]
+    async fn input_that_comes_back_unescaped_is_found_as_it_comes_and_by_a_rescan() {
+        let (state, path) = test_state("findings-returned-input");
+        let session = state.session().await;
+        let page = |path: &str, body: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("content-type", "text/html".parse().unwrap());
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "https".into(),
+                "example.com".into(),
+                path.into(),
+                Some(200),
+                1,
+                MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096),
+                Some(MessageRecord::from_headers_and_body(
+                    &headers,
+                    format!("<b>Search</b><p>{body}</p>").as_bytes(),
+                    4096,
+                )),
+                vec![],
+                None,
+                None,
+            )
+        };
+        let plain = page("/search", "");
+        let tag = page("/search?page=%3Cb%3E", "");
+        let probe = page("/search?q=x%22%3Cb%3E", "x\"<b>");
+        let last = page("/other", "");
+        let found = || async {
+            let all = session.scanner.list(None).await;
+            let of_this = all.into_iter().filter(|it| it.category == "input");
+            of_this
+                .map(|it| (it.title, it.record_id))
+                .collect::<Vec<_>>()
+        };
+        for record in [&plain, &tag, &probe, &last] {
+            crate::proxy::store_record_and_scan_unconditionally(&state, &session, record.clone())
+                .await;
+        }
+        let expected = vec![("q comes back unescaped".to_string(), probe.id)];
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while found().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the finding comes");
+        assert_eq!(found().await, expected);
+        // The bodies are in the file from here on.
+        session.persist().await.unwrap();
+        session.scanner.clear().await;
+        let rescan = "/api/findings/rescan";
+        let (status, text) = api_route_json(
+            state.clone(),
+            reqwest::Method::POST,
+            rescan,
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{text}");
+        assert_eq!(found().await, expected);
         let _ = std::fs::remove_dir_all(path);
     }
 

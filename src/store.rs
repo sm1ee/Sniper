@@ -3776,6 +3776,40 @@ impl TransactionStore {
         self.inner.read().await.index_of(&id).is_some()
     }
 
+    /// `contains` for a thread that may block.
+    pub(crate) fn holds(&self, id: Uuid) -> bool {
+        self.inner.blocking_read().index_of(&id).is_some()
+    }
+
+    /// The pages that the path of this record answered with before it, newest
+    /// first. Blocks.
+    pub(crate) fn earlier_pages(
+        &self,
+        record: &TransactionRecord,
+        limit: usize,
+    ) -> Vec<TransactionRecord> {
+        let (path, _) = path_and_query(&record.path);
+        let origin = format!("{}://{}", record.scheme, record.host);
+        let Some(origin) = crate::service_map::canonical_origin(&origin) else {
+            return Vec::new();
+        };
+        let of_this = of_one_path(path, &origin);
+        let inner = self.inner.blocking_read();
+        let before = inner.index_of(&record.id).unwrap_or(0);
+        (inner.entries.iter().take(before).rev())
+            .filter(|earlier| of_this(earlier))
+            .filter(|earlier| {
+                let kind = earlier
+                    .response
+                    .as_ref()
+                    .and_then(|it| it.content_type.as_deref());
+                kind.is_some_and(|kind| kind.to_ascii_lowercase().contains("html"))
+            })
+            .take(limit)
+            .map(|earlier| self.rehydrate(earlier, &inner))
+            .collect()
+    }
+
     pub async fn count_held(&self, ids: &[Uuid]) -> usize {
         let inner = self.inner.read().await;
         ids.iter().filter(|id| inner.index_of(id).is_some()).count()
