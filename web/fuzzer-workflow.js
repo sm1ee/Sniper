@@ -619,7 +619,7 @@
     if (earlier > 100) throw new Error("Too many like it stand before this value. Select one nearer to the start.");
     const ends = "\\s\"'<>,;&}\\])", isWord = !new RegExp(`[${ends}]`).test(value);
     // `ann` of `ann@example.com` ends at the @.
-    const until = new RegExp(`[${ends}\\w]`).test(next) && (isWord || next === "\n") ? "" : next.replace(/[\]\\^-]/, "\\$&");
+    const until = new RegExp(`[${ends}\\w]`).test(next) && (isWord || next === "\n") ? "" : next.replace(/[[\]\\^-]/, "\\$&");
     const taken = next === '"' ? '(?:[^"\\\\]|\\\\.)*' : next === "'" || next === "<" ? `[^${next}]*`
       : `[^${isWord ? ends : "\\r\\n"}${until}]+`;
     const skipped = earlier ? `(?:${lead.pattern}[\\s\\S]*?){${earlier}}` : "";

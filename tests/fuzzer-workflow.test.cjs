@@ -567,6 +567,8 @@ test("the rule for a selected value finds the same place in the other responses,
   // Each one before it costs the server time on every response it reads.
   assert.throws(() => rule(`${'"a":1,'.repeat(101)}"a":77`, "77"), /Too many/);
   assert.deepEqual(taken(rule(`${'"a":1,'.repeat(100)}"a":77`, "77"), `${'"a":1,'.repeat(100)}"a":78`), ["78"]);
+  // In a class, Rust reads a bare [ as the start of another.
+  assert.match(rule("item: foo[1]", "foo").pattern, /\[\^[^[]*\\\[\]\+/);
 });
 
 // Pretty shows a page by its tags and JSON by its fields. The rule once counted
