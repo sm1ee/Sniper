@@ -82,15 +82,15 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3
 const HISTORY_COLUMN_RULES = {
   index: { default: 48, min: 40, max: 88 },
   host: { default: 320, min: 160, max: 720 },
-  method: { default: 110, min: 90, max: 180 },
+  method: { default: 110, min: 72, max: 180 },
   path: { default: 420, min: 180, max: 4096 },
-  status: { default: 110, min: 94, max: 180 },
-  length: { default: 104, min: 82, max: 180 },
-  mime: { default: 128, min: 100, max: 260 },
+  status: { default: 110, min: 64, max: 180 },
+  length: { default: 104, min: 72, max: 180 },
+  mime: { default: 128, min: 76, max: 260 },
   notes: { default: 220, min: 74, max: 640 },
   tls: { default: 92, min: 48, max: 140 },
   edited: { default: 96, min: 72, max: 160 },
-  started_at: { default: 176, min: 92, max: 260 },
+  started_at: { default: 176, min: 76, max: 260 },
 };
 const HISTORY_COLUMN_DEFS = {
   index: { label: "#", cssClass: "col-index", sortKey: "index" },

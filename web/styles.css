@@ -6204,6 +6204,9 @@ button.target-path-item:focus-visible {
 #websocketTable .ws-col-started_at,
 #websocketTable td:nth-child(7) { width: var(--ws-col-started_at); }
 
+/* Half of it would stand outside the table, which then scrolls sideways. */
+#websocketTable th:last-child .ws-col-resize-handle { right: 0; }
+
 /* The columns with a width of their own took all of it, and the path had none. */
 @container workspace (max-width: 800px) {
   #websocketTable { min-width: 620px; }
@@ -8965,9 +8968,9 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-xs);
   /* Keep identity columns readable in both queues; narrower panes scroll
      inside their existing table shell instead of crushing every column. The
-     queue's box is 472px beside the session list in a window 1280 wide, so
-     that window shows every column with no scroll. */
-  min-width: 452px;
+     queue's box is 395px between the session list and the agent in a window
+     1440 wide, so that window shows every column with no scroll. */
+  min-width: 394px;
 }
 
 .intercept-queue-table td,
