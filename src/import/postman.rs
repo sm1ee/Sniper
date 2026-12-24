@@ -68,13 +68,16 @@ fn endpoint(
     if text.is_empty() {
         return None;
     }
-    let after_scheme = text.split_once("://").map_or(text, |(_, rest)| rest);
+    // One in the path or the query is a value, such as where a sign-in goes back to.
+    let scheme = text.find("://");
+    let scheme = scheme.filter(|at| !text[..*at].contains(['/', '?']));
+    let after_scheme = scheme.map_or(text, |at| &text[at + 3..]);
     let at = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
     let (host, rest) = after_scheme.split_at(at);
     let address = if host.is_empty() || host.contains("{{") {
         // Its host is in an environment, which is another file.
         place("")?
-    } else if text.contains("://") {
+    } else if scheme.is_some() {
         Url::parse(&text[..text.len() - rest.len()]).ok()?
     } else {
         // As Postman takes it.
@@ -294,6 +297,35 @@ mod tests {
         ));
         assert!(!shown[3].contains("passwd") && shown[3].contains("filename=\"file\""));
         assert_eq!(shown[4], "GET http://localhost:3000/plain -> /plain ");
+    }
+
+    // Those that sign in have the address to go back to in their query.
+    #[test]
+    fn a_url_in_the_query_is_not_the_address() {
+        for (url, expected) in [
+            (
+                "{{baseUrl}}/authorize?client_id=1&redirect_uri=https://app.example.com/cb",
+                "GET https://shop.example.com/api/authorize -> /api/authorize?client_id=1&redirect_uri=https://app.example.com/cb ",
+            ),
+            (
+                "localhost:3000/login?next=https://app.example.com/",
+                "GET http://localhost:3000/login -> /login?next=https://app.example.com/ ",
+            ),
+            (
+                "example.com?next=https://app.example.com",
+                "GET http://example.com/ -> /?next=https://app.example.com ",
+            ),
+            (
+                "https://example.com/go/http://app.example.com/",
+                "GET https://example.com/go/http://app.example.com/ -> /go/http://app.example.com/ ",
+            ),
+        ] {
+            let (shown, unread) = shown(
+                json!([{ "request": { "url": url } }]),
+                Some("https://shop.example.com/api/"),
+            );
+            assert_eq!((shown, unread), (vec![expected.to_string()], 0), "{url}");
+        }
     }
 
     // One long variable can stand in any number of places of a request.
