@@ -138,4 +138,12 @@ test("an open HTTP list takes a Scope that another client set, and is read again
   f.c._lastRuntimePoll = 0;
   await f.c.pollAuxiliaryData();
   assert.deepEqual([f.reads.length, reloads], [2, 1], "the same Scope is no reason to read the list");
+
+  // Where another screen learns of it first, HTTP has to know by the time it is opened.
+  const g = fixture([scope]);
+  Object.assign(g.state.runtime, { scope_patterns: [], excluded_scope_patterns: [] });
+  let marked = 0;
+  g.c.scheduleRefresh = () => { marked += 1; };
+  await g.c.pollAuxiliaryData();
+  assert.deepEqual([g.state.activeProxyTab, marked], ["intercept", 1]);
 });

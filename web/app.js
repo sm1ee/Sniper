@@ -9756,9 +9756,9 @@ async function pollAuxiliaryData() {
     _lastRuntimePoll = now;
     const scope = () => JSON.stringify([state.runtime?.scope_patterns, state.runtime?.excluded_scope_patterns]);
     const before = scope();
-    // Which rows HTTP has depends on Scope.
+    // Which rows HTTP has depends on Scope. Where it is not shown it is read when it is.
     tasks.push(loadRuntimeSettings().then(() => {
-      if (historyShown && scope() !== before) scheduleRefresh();
+      if (scope() !== before) scheduleRefresh();
     }));
   }
 
@@ -28182,7 +28182,7 @@ function sendReplayTabsAtOnce(tabs, summary) {
       };
     });
   } catch (error) {
-    showToast(error.message || "Failed to parse request.", "error");
+    showToast(error.message || "Could not parse the request.", "error");
     return;
   }
   const [{ request, target }] = requests;
