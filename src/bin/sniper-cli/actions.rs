@@ -38,6 +38,8 @@ const NOT_OFFERED: &[&str] = &[
     "capture.http.get",
     "capture.http.compare",
     "capture.http.search",
+    // It names a file of this machine.
+    "capture.http.import",
     "capture.http.replay",
     "capture.http.fuzzer",
     // One it opened could not be driven: browser_do opens its own.
@@ -1580,6 +1582,7 @@ mod tests {
         for operation in [
             "replay.send",
             "capture.browser.open",
+            "capture.http.import",
             "skills.install",
             "saved.v1",
             "schema",

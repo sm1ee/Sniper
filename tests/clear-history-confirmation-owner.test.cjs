@@ -31,7 +31,8 @@ function fixture() {
     return el;
   }
   const button = node(); document.activeElement = button;
-  document.getElementById = id => id === "clearHistoryButton" ? button : null;
+  // The ring of the row in the ⋯ menu turns on the ⋯: one button stands for both.
+  document.getElementById = id => ["clearHistoryButton", "historyMoreButton"].includes(id) ? button : null;
   document.querySelector = () => button;
   document.body = { appendChild() {} };
   document.createElement = () => {

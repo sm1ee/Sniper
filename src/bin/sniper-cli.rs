@@ -2597,10 +2597,39 @@ enum HistoryCommand {
     Delete(HistorySelectionArgs),
     /// Delete every saved HTTP record in the selected session.
     Clear(SessionIdArgs),
+    /// Bring in the requests of a HAR file or of Burp's Save items. With
+    /// --dry-run, count them.
+    Import(HistoryImportArgs),
     Replay(HistoryTargetActionArgs),
     Fuzzer(HistoryTargetActionArgs),
     Annotate(HistoryAnnotateArgs),
 }
+
+#[derive(Args, Debug, Serialize)]
+struct HistoryImportArgs {
+    /// The file, at most 64 MiB. Sniper tells what it is by its content.
+    file: PathBuf,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
+}
+
+impl HistoryImportArgs {
+    fn path(&self, session_id: Option<Uuid>, expected: Option<Uuid>) -> String {
+        let path = session_query_path_with_expected_active(IMPORT_PATH, session_id, expected);
+        let name = self.file.file_name().unwrap_or_default().to_string_lossy();
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        query.append_pair("name", &name);
+        query.append_pair("dry_run", &self.dry_run.to_string());
+        let separator = if path.contains('?') { '&' } else { '?' };
+        format!("{path}{separator}{}", query.finish())
+    }
+}
+
+const IMPORT_PATH: &str = "/api/import";
+const MAX_IMPORT_FILE_MIB: u64 = 64;
 
 #[derive(Subcommand, Debug)]
 enum UpstreamPeerCommand {
@@ -5023,6 +5052,7 @@ impl HistoryCommand {
             HistoryCommand::Compare(_) => "capture.http.compare",
             HistoryCommand::Search(_) => "capture.http.search",
             HistoryCommand::Clear(_) => "capture.http.clear",
+            HistoryCommand::Import(_) => "capture.http.import",
             HistoryCommand::Unread(_) => "capture.http.unread",
             HistoryCommand::Select(_) => "capture.http.select",
             HistoryCommand::Delete(_) => "capture.http.delete",
@@ -5198,6 +5228,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.select", "capture http select --session-id <uuid> [--id <uuid>|filters]", "Preview exactly which saved HTTP records match IDs or nonempty metadata filters. Returns count, the hosts with how many records of each, IDs and a session-bound selection_token; writes nothing.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","host":"example.com"})]);
         ("capture.http.delete", "capture http delete --session-id <uuid> [--id <uuid>|filters --selection-token <token>]", "Delete selected saved HTTP records. IDs and filters are exclusive; filtered deletion requires a reviewed selection_token from capture.http.select. Missing IDs or a changed selection delete nothing.", Write, true, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","ids":["11111111-1111-1111-1111-111111111111"]})]);
         ("capture.http.clear", "capture http clear [--session-id <uuid>]", "Delete every saved HTTP transaction in one session. Omitted session_id pins the active session; filters and IDs are not accepted. WebSockets, findings and workspace tabs are retained.", Write, true, &[], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
+        ("capture.http.import", "capture http import <file> [--session-id <uuid>]", "Bring in a file from this machine, at most 64 MiB: the requests of a HAR file or of Burp's Save items (XML) become rows of HTTP with their own times and the note `Imported`. Sniper tells what the file is by its content and sends nothing. `unread` counts the entries that could not be read. With --dry-run, Sniper reads the file and says what would come in.", Write, true, &["file"], vec![json!({"file":"traffic.har"}), json!({"file":"items.xml","dry_run":true})]);
         ("capture.http.replay", "capture http replay --id <uuid>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.fuzzer", "capture http fuzzer --id <uuid>", "Seed the Fuzzer from a captured HTTP transaction.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.annotate", "capture http annotate --id <uuid>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
@@ -7582,6 +7613,16 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
     if let Some(schema) = history_retention_input_schema(operation) {
         return schema;
     }
+    if operation == "capture.http.import" {
+        return json!({
+            "type":"object", "additionalProperties":false, "required":required_fields,
+            "properties":{
+                "file":{"type":"string","minLength":1,"description":"Path to the file on this machine, at most 64 MiB."},
+                "session_id":legacy_uuid_input_schema(true, "Bring it into this session without switching it; omitted or null pins the active session."),
+                "dry_run":{"type":"boolean","default":false,"description":"Read the file, say what would come in, and take nothing."}
+            }
+        });
+    }
     if matches!(operation, "skills.install" | "skills.status") {
         return json!({
             "type":"object", "additionalProperties":false, "required":[],
@@ -7997,6 +8038,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "scanner.custom.create" => "session_id rule file stdin",
         "scanner.custom.update" => "session_id id patch file stdin",
         "capture.http.clear" | "capture.http.unread" => "session_id",
+        "capture.http.import" => "file session_id dry_run",
         "capture.http.select" | "capture.http.delete" => "session_id ids query method host status status_range since mime selection_token",
         "session.switch" => "id force",
         "session.delete"
@@ -8235,6 +8277,7 @@ fn history_input_preview(command: &HistoryCommand) -> Value {
         HistoryCommand::List(args) => json_preview(args),
         HistoryCommand::Get(args) => json_preview(args),
         HistoryCommand::Compare(args) => json_preview(args),
+        HistoryCommand::Import(args) => json_preview(args),
         HistoryCommand::Search(args) => json_preview(args),
         HistoryCommand::Replay(args) | HistoryCommand::Fuzzer(args) => json_preview(args),
         HistoryCommand::Annotate(args) => json_preview(args),
@@ -8609,6 +8652,11 @@ fn history_api_preview(command: &HistoryCommand) -> Result<Value> {
             "DELETE",
             session_query_path("/api/transactions", args.session_id),
             None,
+        ),
+        HistoryCommand::Import(args) => api_preview(
+            "POST",
+            args.path(args.session_id, None),
+            Some(json!({ "note": "the file" })),
         ),
         HistoryCommand::Unread(args) => api_preview(
             "GET",
@@ -9475,6 +9523,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             },
         },
         "capture.http.clear" => cap_http(HistoryCommand::Clear(call_session_id(operation, input)?)),
+        "capture.http.import" => cap_http(HistoryCommand::Import(HistoryImportArgs {
+            file: call_required::<String>(operation, input, "file")?.into(),
+            session_id: call_optional(operation, input, "session_id")?,
+            dry_run: call_bool(operation, input, "dry_run")?,
+        })),
         "capture.http.unread" => {
             cap_http(HistoryCommand::Unread(call_session_id(operation, input)?))
         }
@@ -11212,13 +11265,20 @@ async fn run(cli: Cli) -> Result<()> {
 
     prepare_scanner_command(&mut command)?;
     validate_command_preflight(&command)?;
-    // What a check of access would send only Sniper can count.
+    // What a check of access would send, and what a file holds, only Sniper can
+    // count.
     let counts = match &mut command {
         Command::Access {
-            command: AccessCommand::Check(args),
+            command: AccessCommand::Check(AccessCheckArgs { dry_run: asked, .. }),
+        }
+        | Command::Capture {
+            command:
+                CaptureCommand::Http {
+                    command: HistoryCommand::Import(HistoryImportArgs { dry_run: asked, .. }),
+                },
         } => {
-            args.dry_run |= dry_run;
-            args.dry_run
+            *asked |= dry_run;
+            *asked
         }
         _ => false,
     };
@@ -11640,7 +11700,7 @@ fn browser_open_body(args: &BrowserOpenArgs) -> Value {
 /// How long a download or import may take before the CLI stops waiting; the
 /// server keeps going and `templates library status` reports the outcome.
 const TEMPLATE_LIBRARY_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
-const MAX_TEMPLATE_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TEMPLATE_ARCHIVE_MIB: u64 = 64;
 
 async fn wait_for_template_library(api: &ApiClient) -> Result<Value> {
     let deadline = std::time::Instant::now() + TEMPLATE_LIBRARY_WAIT;
@@ -11662,7 +11722,7 @@ async fn wait_for_template_library(api: &ApiClient) -> Result<Value> {
 }
 
 const VULNDATA_UPDATE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
-const MAX_VULNDATA_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_VULNDATA_FILE_MIB: u64 = 16;
 
 async fn handle_vulndata(api: ApiClient, command: VulndataCommand) -> Result<()> {
     match command {
@@ -11685,31 +11745,9 @@ async fn handle_vulndata(api: ApiClient, command: VulndataCommand) -> Result<()>
             }
         }
         VulndataCommand::Import(args) => {
-            let size = std::fs::metadata(&args.file)
-                .with_context(|| format!("cannot read {}", args.file.display()))?
-                .len();
-            if size > MAX_VULNDATA_FILE_BYTES {
-                bail!("{} is larger than 16 MiB", args.file.display());
-            }
-            let bytes = std::fs::read(&args.file)
-                .with_context(|| format!("cannot read {}", args.file.display()))?;
             const PATH: &str = "/api/vulndata/import";
-            let response = api
-                .long_client
-                .post(api.url(PATH))
-                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                .body(bytes)
-                .send()
-                .await
-                .with_context(|| format!("failed to POST {PATH}"))?;
-            let status = response.status();
-            if !status.is_success() {
-                let message = response.text().await.unwrap_or_default();
-                bail!(
-                    "request to {PATH} failed ({status}): {}",
-                    api_failure_detail(status, message)
-                );
-            }
+            let kind = "application/octet-stream";
+            let response = upload_file(&api, PATH, &args.file, MAX_VULNDATA_FILE_MIB, kind).await?;
             print_json(&response.json::<Value>().await?)
         }
         VulndataCommand::AutoUpdate(args) => print_json(
@@ -11723,6 +11761,40 @@ async fn handle_vulndata(api: ApiClient, command: VulndataCommand) -> Result<()>
             print_json(&api.get_json::<Value>(&vulndata_lookup_path(&args)).await?)
         }
     }
+}
+
+/// Sends a file of this machine to Sniper.
+async fn upload_file(
+    api: &ApiClient,
+    path: &str,
+    file: &Path,
+    max_mib: u64,
+    kind: &str,
+) -> Result<reqwest::Response> {
+    let size = std::fs::metadata(file)
+        .with_context(|| format!("cannot read {}", file.display()))?
+        .len();
+    if size > max_mib * 1024 * 1024 {
+        bail!("{} is larger than {max_mib} MiB", file.display());
+    }
+    let bytes = std::fs::read(file).with_context(|| format!("cannot read {}", file.display()))?;
+    let response = api
+        .long_client
+        .post(api.url(path))
+        .header(reqwest::header::CONTENT_TYPE, kind)
+        .body(bytes)
+        .send()
+        .await
+        .with_context(|| format!("failed to POST {path}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let message = response.text().await.unwrap_or_default();
+        bail!(
+            "request to {path} failed ({status}): {}",
+            api_failure_detail(status, message)
+        );
+    }
+    Ok(response)
 }
 
 async fn handle_tcp(api: ApiClient, command: TcpCommand) -> Result<()> {
@@ -11936,31 +12008,9 @@ async fn handle_templates(api: ApiClient, command: TemplatesCommand) -> Result<(
                 print_json(&wait_for_template_library(&api).await?)
             }
             TemplatesLibraryCommand::Import(args) => {
-                let size = std::fs::metadata(&args.file)
-                    .with_context(|| format!("cannot read {}", args.file.display()))?
-                    .len();
-                if size > MAX_TEMPLATE_ARCHIVE_BYTES {
-                    bail!("{} is larger than 64 MiB", args.file.display());
-                }
-                let bytes = std::fs::read(&args.file)
-                    .with_context(|| format!("cannot read {}", args.file.display()))?;
                 const PATH: &str = "/api/templates/library/import";
-                let response = api
-                    .long_client
-                    .post(api.url(PATH))
-                    .header(reqwest::header::CONTENT_TYPE, "application/gzip")
-                    .body(bytes)
-                    .send()
-                    .await
-                    .with_context(|| format!("failed to POST {PATH}"))?;
-                let status = response.status();
-                if !status.is_success() {
-                    let message = response.text().await.unwrap_or_default();
-                    bail!(
-                        "request to {PATH} failed ({status}): {}",
-                        api_failure_detail(status, message)
-                    );
-                }
+                let limit = MAX_TEMPLATE_ARCHIVE_MIB;
+                upload_file(&api, PATH, &args.file, limit, "application/gzip").await?;
                 print_json(&wait_for_template_library(&api).await?)
             }
             TemplatesLibraryCommand::AutoUpdate(args) => {
@@ -12434,6 +12484,13 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
             );
             let result: Value = api.delete_json(&path).await?;
             print_json_with_session(&result, session_id)
+        }
+        HistoryCommand::Import(args) => {
+            let (session_id, expected) = runtime_write_session_ids(&api, args.session_id).await?;
+            let path = args.path(session_id, expected);
+            let kind = "application/octet-stream";
+            let done = upload_file(&api, &path, &args.file, MAX_IMPORT_FILE_MIB, kind).await?;
+            print_json(&done.json::<Value>().await?)
         }
         HistoryCommand::Unread(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
@@ -25953,6 +26010,26 @@ mod tests {
             );
             assert!(plan["notes"].to_string().contains("may send traffic"));
         }
+    }
+
+    // --dry-run has the server read the file, so it has to reach it.
+    #[test]
+    fn an_import_says_which_file_it_is_and_whether_it_is_a_dry_run() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        let line = ["sniper-cli", "capture", "http", "import", "/tmp/a b.har"];
+        let typed = Cli::try_parse_from(line.iter().chain(&["--session-id", id])).unwrap();
+        let called = json!({"file":"/tmp/a b.har","session_id":id,"dry_run":true});
+        let called = command_from_operation_input("capture.http.import", &called).unwrap();
+        for (command, dry_run) in [(typed.command, false), (called, true)] {
+            assert!(command.requires_confirmation());
+            let plan = dry_run_command(&command).unwrap();
+            assert_eq!(
+                plan["api"]["path"],
+                format!("/api/import?session_id={id}&name=a+b.har&dry_run={dry_run}")
+            );
+        }
+        let none = command_from_operation_input("capture.http.import", &json!({})).unwrap_err();
+        assert!(none.to_string().contains("file"), "{none}");
     }
 
     #[test]

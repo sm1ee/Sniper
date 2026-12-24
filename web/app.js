@@ -1780,8 +1780,9 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("clearHistoryButton")?.addEventListener("click", (e) => {
-    const button = e.currentTarget;
+  document.getElementById("clearHistoryButton")?.addEventListener("click", () => {
+    // Its row is gone with the menu, so the ring turns on the ⋯.
+    const button = document.getElementById("historyMoreButton");
     const sessionId = currentSessionId();
     const workspaceGeneration = workspaceStateGeneration;
     if (!sessionId) {
@@ -1794,7 +1795,7 @@ function bindEvents() {
       && workspaceGeneration === workspaceStateGeneration;
     const sessionName = state.activeSession?.id === sessionId && typeof state.activeSession.name === "string"
       ? state.activeSession.name.trim() || sessionId : sessionId;
-    // Irreversible and easy to hit beside Filter, so it asks first — through the
+    // Irreversible, so it asks first — through the
     // app's own dialog. window.confirm is useless here: the desktop webview
     // shows no native JS panel, so it returned false and Clear did nothing at
     // all. Every other destructive action in this file already uses this.
@@ -1924,6 +1925,14 @@ function bindEvents() {
   });
 
   els.openFilterSettingsButton.addEventListener("click", openFilterModal);
+  const importInput = document.getElementById("importFile");
+  document.getElementById("importButton")?.addEventListener("click", () => importInput.click());
+  importInput?.addEventListener("change", () => {
+    const [file] = importInput.files;
+    // The same file again is a change too.
+    importInput.value = "";
+    if (file) withButtonProgress(document.getElementById("historyMoreButton"), () => importFile(file));
+  });
   els.historyFirst?.addEventListener("click", () => {
     const first = historyBodySearch()?.first;
     if (first) jumpToTransaction(first.id);
@@ -14707,6 +14716,24 @@ function extractFindingKeywords(finding) {
   if (title.includes("cookie") && !keywords.length) keywords.push("set-cookie", "cookie");
 
   return keywords;
+}
+
+// Sniper tells what the file is by its content.
+async function importFile(file) {
+  const sessionId = currentSessionId();
+  try {
+    if (file.size > 64 * 1024 * 1024) throw new Error("Choose a file of at most 64 MiB.");
+    const response = await fetch(sessionWritePath(`/api/import?${new URLSearchParams({ name: file.name })}`, sessionId), {
+      method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
+    });
+    await requireOkResponse(response, "Could not import the file.");
+    const { count, unread, last_id: lastId } = await response.json();
+    showToast(`Imported ${count.toLocaleString()} request${count === 1 ? "" : "s"}${unread ? `, ${unread.toLocaleString()} could not be read` : ""}`);
+    if (sessionId === currentSessionId()) jumpToTransaction(lastId);
+  } catch (error) {
+    console.error(error);
+    showToast(error?.message || "Could not import the file.", "error");
+  }
 }
 
 function jumpToTransaction(recordId) {

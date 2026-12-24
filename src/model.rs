@@ -657,6 +657,9 @@ pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
 /// The note a row that Check access sent carries.
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
 
+/// The note a row carries that came in from a file. Sniper did not send it.
+pub const IMPORTED_NOTE: &str = "Imported";
+
 /// The note a row the agent beside the session sent carries. The event log
 /// says which agent.
 pub const AGENT_NOTE: &str = "Sent by the agent.";

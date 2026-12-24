@@ -222,12 +222,18 @@
               <button class="scope-pill" id="httpInScopeToggle" type="button" title="Show only in-scope hosts">In scope</button>
               <button class="scope-pill active" id="httpFindingsToggle" type="button" aria-pressed="true" title="Mark findings in the list">Findings</button>
               <button class="scope-pill scope-pill-run" id="httpCaptureToggle" type="button" title="Pause recording proxied traffic">Capturing</button>
-              <button class="secondary-action" id="clearHistoryButton" type="button" title="Remove every captured request in this session">
-                Clear
-              </button>
               <button class="secondary-action" id="openFilterSettingsButton" type="button">
                 Filter
               </button>
+              <details class="more-menu" id="historyMore">
+                <summary class="secondary-action" id="historyMoreButton" aria-label="More">⋯</summary>
+                <div class="context-menu more-menu-list" role="menu">
+                  <button class="context-menu-item" id="importButton" type="button" role="menuitem" title="A HAR file, or what Burp saved with Save items">Import…</button>
+                  <div class="context-menu-divider"></div>
+                  <button class="context-menu-item" id="clearHistoryButton" type="button" role="menuitem" title="Remove every captured request in this session">Clear history…</button>
+                </div>
+              </details>
+              <input class="hidden" id="importFile" type="file" aria-label="File to import" />
             </div>
           </section>
 

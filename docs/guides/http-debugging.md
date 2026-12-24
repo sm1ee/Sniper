@@ -353,6 +353,22 @@ beside the count goes to the oldest of them, which tells you where the value cam
 from. A body that was cut or could not be read is not searched, and the button's tooltip
 says so. When there are too many matches, the button is missing.
 
+## Bringing in a file
+
+**⋯ ▸ Import…** in HTTP takes the requests of a HAR file or of Burp's **Save
+items** (XML, up to 64 MiB). Each becomes a row with its own time and the note
+`Imported`, and Findings, Map and search work on it as on a captured one. An entry
+without a response is a row without one, and one that cannot be read is counted in
+the message. Nothing is sent. From the CLI, with `--dry-run` to see what would
+come in:
+
+```bash
+./target/release/sniper-cli --api http://127.0.0.1:18901 capture http import traffic.har --yes
+```
+
+The messages of a WebSocket in a HAR file and the names of time zones that only Java
+knows are not read: such a time is taken for that of this computer.
+
 ## Reading one transaction
 
 Click a row in the UI to open the detail panel. From the CLI:
