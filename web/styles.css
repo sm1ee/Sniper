@@ -4682,9 +4682,9 @@ body.pane-resizing-y {
   width: 28px;
   height: 28px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.03);
+  border: 0;
+  border-radius: 6px;
+  background: none;
   color: var(--text-soft);
   font-size: 18px;
   line-height: 1;
@@ -4692,7 +4692,6 @@ body.pane-resizing-y {
 }
 
 .pane-close:hover {
-  border-color: var(--line-strong);
   background: color-mix(in srgb, var(--text) 7%, transparent);
   color: var(--text);
 }
@@ -4714,14 +4713,14 @@ body.pane-resizing-y {
   width: 100%;
   padding: 12px 14px;
   border: none;
-  background: rgba(255, 255, 255, 0.03);
+  background: none;
   color: var(--text);
   cursor: pointer;
   text-align: left;
 }
 
 .section-body {
-  padding: 12px 14px 16px;
+  padding: 0 14px 16px;
 }
 
 .section-count {
@@ -4737,7 +4736,8 @@ body.pane-resizing-y {
 
 .summary-list {
   display: grid;
-  grid-template-columns: 84px minmax(0, 1fr);
+  /* As wide as the names, so that a host keeps its line. */
+  grid-template-columns: max-content minmax(0, 1fr);
   gap: 10px 12px;
   margin: 0;
 }
