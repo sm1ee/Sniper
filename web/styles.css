@@ -11246,9 +11246,10 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .recon-notice { margin: 0; padding: 10px; color: var(--info); overflow-wrap: anywhere; }
 .recon-notice.recon-error, .recon-warning { color: var(--warning); }
 .recon-jobs { overflow: auto; }
-.recon-job { padding: 10px 16px; border-top: 1px solid var(--line); }
-.recon-job-header { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; }
-.recon-job-target { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: var(--font-xs); font-weight: 500; user-select: text; -webkit-user-select: text; }
+.recon-job { padding: 10px 14px; border-top: 1px solid var(--line); }
+/* The address keeps its line: a status that does not fit beside it goes under it. */
+.recon-job-header { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 6px; margin-bottom: 2px; }
+.recon-job-target { flex: 1 1 auto; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: var(--font-xs); font-weight: 500; user-select: text; -webkit-user-select: text; }
 .recon-load-status { display: flex; align-items: center; gap: 10px; padding-right: 10px; }
 .recon-load-status > .recon-notice { flex: 1; }
 .recon-warning { margin: 4px 0; overflow-wrap: anywhere; }
@@ -11424,7 +11425,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 :is(.templates-shell, .access-form) .recon-check input { margin: 0; }
 .templates-shell .templates-actions select { flex: 1 1 110px; width: auto; }
 .templates-version { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.templates-version strong { font-family: var(--mono); font-weight: 600; }
+.templates-version strong { font-weight: 500; }
 .templates-update { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .templates-update .switch { margin-left: auto; }
 .vulndata-update { display: flex; align-items: center; gap: 8px; min-width: 0; }
@@ -11438,6 +11439,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .vulndata-error { grid-column: 1 / -1; color: var(--danger); font-size: var(--font-xs); overflow-wrap: anywhere; }
 .templates-auto-fields { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 10px; align-items: start; }
 .templates-options[open] > summary { margin-bottom: 10px; }
+.templates-options > .recon-check { margin-top: 10px; }
 .templates-limits { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 /* Risks a scan may also send, as chips that light up when allowed. */
 .templates-risks { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
@@ -11463,8 +11465,8 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .templates-yaml-comment { color: var(--text-dim); font-style: italic; }
 /* Templates | Results, there only once a scan has results to show. */
 .templates-views { display: flex; gap: 4px; }
-.templates-results-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.templates-shell .secondary-action.active { color: var(--point); border-color: var(--point-border); background: var(--point-soft); }
+.templates-results-title { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.templates-shell .secondary-action.active { color: var(--point-text, var(--point)); border-color: var(--point-border); background: var(--point-soft); }
 .templates-results-table th[data-result-sort="status"] { width: 64px; }
 .templates-results-table th[data-result-sort="method"] { width: 72px; }
 .templates-results-table th[data-result-sort="template"] { width: 26%; }
@@ -11517,7 +11519,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 }
 .templates-table th[data-sort="on"] { width: 52px; }
 .templates-table th[data-sort="severity"] { width: 96px; }
-.templates-table th[data-sort="mode"] { width: 130px; }
+.templates-table th[data-sort="mode"] { width: 104px; }
 .templates-table th[data-sort="tags"] { width: 26%; }
 /* One line per value keeps rows level; the detail beside shows the rest. */
 .templates-table td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
@@ -11533,6 +11535,9 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 }
 @container workspace (max-width: 1100px) {
   .templates-shell { grid-template-columns: minmax(230px, 27%) minmax(0, 1fr); }
+  /* The tabs and what is on share a line, and the filters have the next. */
+  .templates-views:not(.hidden) ~ #templatesListActions { margin-left: auto; }
+  .templates-views:not(.hidden) ~ .recon-search-controls { order: 1; flex-basis: 100%; }
 }
 @container workspace (max-width: 600px) {
   .templates-shell { display: flex; flex-direction: column; overflow: auto; }

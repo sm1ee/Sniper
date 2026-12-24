@@ -893,9 +893,12 @@
         card.dataset.openScan = job.id;
         card.title = `Started ${formatTime(job.started_at)} · ${plural(job.templates, "template")}`;
         const header = element("div", "recon-job-header");
-        header.append(element("strong", "recon-job-target", (job.targets || []).join(", ") || "Manual scan"));
+        const target = element("strong", "recon-job-target", (job.targets || []).join(", ") || "Manual scan");
+        target.title = target.textContent;
+        header.append(target);
         if (job.auto) header.append(element("span", "detail-chip", "auto"));
-        header.append(element("span", `detail-chip ${job.status === "running" ? "info" : job.status === "completed" ? "ok" : "warn"}`, job.status));
+        // The counts say that a scan is through; only another end is news.
+        if (job.status !== "completed") header.append(element("span", `detail-chip ${job.status === "running" ? "info" : "warn"}`, job.status));
         if (job.status === "running") {
           const stop = element("button", "secondary-action", "Stop");
           stop.type = "button";

@@ -413,8 +413,10 @@
         const card = element("article", "recon-job");
         const header = element("div", "recon-job-header");
         const title = element("strong", "recon-job-target", job.target_url || "Discovery job");
-        const status = element("span", `detail-chip ${ACTIVE_STATUSES.has(job.status) ? "info" : job.status === "completed" ? "ok" : "warn"}`, job.status || "unknown");
-        header.append(title, status);
+        title.title = title.textContent;
+        header.append(title);
+        // The counts say that a job is through; only another end is news.
+        if (job.status !== "completed") header.append(element("span", `detail-chip ${ACTIVE_STATUSES.has(job.status) ? "info" : "warn"}`, job.status || "unknown"));
         if (ACTIVE_STATUSES.has(job.status)) {
           const stop = element("button", "secondary-action", mutation?.id === job.id ? "Stopping…" : "Stop");
           stop.type = "button";

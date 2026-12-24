@@ -619,7 +619,7 @@ test("completed sources retain optional budget warnings and accurate counts", as
     warnings: ["Crawler request budget reached.", "Collection is partial; more evidence may exist."],
   }] }];
   await f.controller.refresh();
-  assert.match(f.node("Jobs").textContent, /completed.*Crawler · 3 requests · 1 endpoint · partialCrawler request budget reached\.$/);
+  assert.match(f.node("Jobs").textContent, /^https:\/\/example\.com\/tags(?!.*completed).*Crawler · 3 requests · 1 endpoint · partialCrawler request budget reached\.$/);
   assert.match(f.node("Jobs").textContent, /request budget reached/);
   assert.match(f.node("InventoryMeta").textContent, /^1 endpoint · https:\/\/example\.com$/);
   assert.equal(descendants(f.node("Jobs")).some(item => item.dataset.stopJob), false);
@@ -784,7 +784,7 @@ test("an uncertain start cannot be repeated until a fresh snapshot reconciles th
   assert.equal(f.node("Start").disabled, true);
   assert.equal(f.calls.filter(call => call.method === "POST").length, 1);
   pending.succeed(f.snapshots.a); await read;
-  assert.match(f.node("Jobs").textContent, /completed/);
+  assert.match(f.node("Jobs").textContent, /^https:\/\/example\.com\//);
   assert.equal(f.node("LoadStatus").textContent, "");
   assert.equal(f.node("Start").disabled, false);
   f.controller.dispose();
@@ -1066,7 +1066,7 @@ test("the details open with an endpoint and close by their ×, and a job shows u
   assert.equal(detailFields(f), null);
   f.snapshots.a.jobs = [{ id: "job-1", status: "completed", target_url: "https://example.com", sources: [] }];
   await f.controller.refresh();
-  assert.match(f.node("Jobs").textContent, /https:\/\/example\.com.*completed/);
+  assert.match(f.node("Jobs").textContent, /https:\/\/example\.com/);
 });
 
 test("an empty current snapshot clears old detail and never substitutes a different endpoint", async () => {
