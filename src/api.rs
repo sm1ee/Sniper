@@ -51,7 +51,7 @@ use crate::{
     history_selection::{host_counts, selection_token, HistorySelection},
     match_replace::{MatchReplaceRule, MatchReplaceRulesPayload},
     model::{
-        BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, MessageRecord,
+        places_in, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord, MessageRecord,
         RequestTargetOverride,
     },
     proxy,
@@ -3538,6 +3538,10 @@ struct InterceptForwardPayload {
     /// it came and dropped the change.
     #[serde(default)]
     edited: Option<bool>,
+    /// The places of the headers that the edit has without a space after the
+    /// colon.
+    #[serde(default)]
+    unspaced: Vec<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8839,9 +8843,10 @@ async fn forward_intercept(
         return there_is_no("held request", id);
     };
     let by_agent = agent_token(&headers).is_some();
-    let payload_edited = payload
-        .edited
-        .unwrap_or_else(|| payload.request != intercept_record.request);
+    let payload_edited = payload.edited.unwrap_or_else(|| {
+        payload.request != intercept_record.request || !payload.unspaced.is_empty()
+    });
+    let typed = payload.request.headers.clone();
     let request = if payload_edited {
         let mut edited = payload.request;
         keep_held_destination(&intercept_record.request, &mut edited);
@@ -8865,6 +8870,7 @@ async fn forward_intercept(
         // path; avoid rejecting non-editable headers/framing on unedited forwards.
         intercept_record.request
     };
+    let unspaced = places_in(&request.headers, &typed, &payload.unspaced);
     let forwarded = proxy::request_for_the_log(&request.method, &request.host, &request.path);
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, require_active).await);
@@ -8876,7 +8882,7 @@ async fn forward_intercept(
     // Its client can be gone by now: this has waited for a save of the session.
     if session
         .intercepts
-        .forward_from(id, request, payload_edited, by_agent)
+        .forward_from(id, request, payload_edited, by_agent, unspaced)
         .await
         .is_err()
     {
@@ -10486,6 +10492,7 @@ async fn run_fuzzer_attack(
             delay: payload.delay,
             stop_match: payload.stop_match,
             by_agent: is_from_agent(&headers),
+            unspaced: payload.unspaced,
         },
     )
     .await;
@@ -21899,6 +21906,7 @@ mod tests {
                 session_id: Some(original_id),
                 request: test_editable_request("/conflict"),
                 edited: Some(true),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -21917,6 +21925,7 @@ mod tests {
                 session_id: Some(original_id),
                 request: test_editable_request("/forwarded"),
                 edited: Some(true),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -22636,6 +22645,7 @@ mod tests {
                 session_id: None,
                 request: test_editable_request("/stale"),
                 edited: Some(true),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -30530,6 +30540,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -30584,6 +30595,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -30778,6 +30790,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: (0..10).map(|index| format!("p{index}")).collect(),
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -30845,6 +30858,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["a/b".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: Some(RequestTargetOverride {
@@ -30914,6 +30928,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -30986,6 +31001,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -31049,6 +31065,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -31114,6 +31131,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: Vec::new(),
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: Some("HTTP/3".to_string()),
                 target: None,
@@ -31167,6 +31185,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["bad\nbreak".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -31239,6 +31258,7 @@ mod tests {
                     preview_truncated: false,
                 },
                 payloads: vec!["EC".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,
@@ -31317,6 +31337,7 @@ mod tests {
                     preview_truncated: true,
                 },
                 payloads: vec!["one".to_string()],
+                unspaced: Vec::new(),
                 source_transaction_id: None,
                 http_version: None,
                 target: None,

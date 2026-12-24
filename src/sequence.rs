@@ -110,6 +110,15 @@ pub struct SequenceStep {
     pub extractions: Vec<ExtractionRule>,
 }
 
+impl SequenceStep {
+    /// The headers that were typed without a space after the colon, by their
+    /// place. Only the text of the step says it.
+    pub fn unspaced(&self) -> Vec<usize> {
+        let text = self.request_text.as_deref().unwrap_or_default();
+        self.request.unspaced_in(text)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SequenceDefinition {
     pub id: Uuid,
@@ -1109,6 +1118,7 @@ pub async fn run_sequence(
             proxy::SentFrom::Sequence {
                 by_agent: agent.is_some(),
             },
+            &step.unspaced(),
         )
         .await
         // The next step must not send half a value.

@@ -646,6 +646,7 @@ async fn get(
             None,
             None,
             SentFrom::Script,
+            &[],
         );
         came.got.sent += 1;
         match sent.await {

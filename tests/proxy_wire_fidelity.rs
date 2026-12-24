@@ -1324,6 +1324,7 @@ async fn a_request_of_a_stopped_attack_keeps_its_row() {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         },
     )
     .await

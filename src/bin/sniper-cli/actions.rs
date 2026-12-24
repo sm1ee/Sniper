@@ -11,6 +11,7 @@ use sniper::{
         acts,
         hidden::{tells, Unseen},
     },
+    model::places_in,
     sequence::{ExtractionRule, ExtractionSource, SequenceStep},
     session::SessionListing,
     tcp_capture::{Direction, Protocol, TcpConnection, TcpSource},
@@ -780,6 +781,7 @@ impl Tools {
                     target: keep_captured_target(&mut request)?,
                     request,
                     http_version: record.http_version.clone(),
+                    unspaced: Vec::new(),
                 };
                 Ok((going, Some(record.id)))
             }
@@ -837,16 +839,20 @@ impl Tools {
         step: StepSave,
         had: Option<&SequenceDefinition>,
     ) -> Result<SequenceStep> {
-        let mut made = match (step.step, step.request, step.tab) {
-            (Some(number), None, None) => had
-                .context("`step` needs the `id` of a sequence")?
-                .steps
-                .get(number.wrapping_sub(1))
-                .cloned()
-                .with_context(|| format!("the sequence has no step {number}"))?,
+        let (mut made, unspaced) = match (step.step, step.request, step.tab) {
+            (Some(number), None, None) => {
+                let step = had
+                    .context("`step` needs the `id` of a sequence")?
+                    .steps
+                    .get(number.wrapping_sub(1))
+                    .cloned()
+                    .with_context(|| format!("the sequence has no step {number}"))?;
+                let unspaced = step.unspaced();
+                (step, unspaced)
+            }
             (None, request, tab) => {
                 let (going, source) = self.start(request, tab).await?;
-                SequenceStep {
+                let step = SequenceStep {
                     id: Uuid::new_v4(),
                     label: String::new(),
                     request: going.request,
@@ -856,7 +862,8 @@ impl Tools {
                     request_text: None,
                     request_parse_error: None,
                     extractions: Vec::new(),
-                }
+                };
+                (step, going.unspaced)
             }
             _ => bail!("give one of `request`, `tab` and `step`"),
         };
@@ -868,6 +875,7 @@ impl Tools {
             ..Default::default()
         };
         let host = made.request.host.clone();
+        let typed = made.request.headers.clone();
         change(&mut made.request, &open, None, &self.secrets)?;
         // A step whose target is not its host can name that host in the URL.
         let whole = open.url.as_deref().map(str::trim);
@@ -875,8 +883,13 @@ impl Tools {
             made.target = None;
         }
         keep_step_server(&mut made)?;
-        // It would win over the request that was just changed.
-        made.request_text = None;
+        // The old one would win over the request that was just changed. It alone
+        // says which headers have no space after the colon.
+        let unspaced = places_in(&made.request.headers, &typed, &unspaced);
+        let text =
+            build_editable_raw_request_with_version(&made.request, made.http_version.as_deref());
+        let text = without_space(&text, &made.request, &unspaced);
+        made.request_text = Some(text).filter(|_| !unspaced.is_empty());
         made.request_parse_error = None;
         if let Some(label) = step.label {
             made.label = label;
@@ -936,12 +949,15 @@ impl Tools {
         let mut lists: Vec<_> = run.positions.iter().zip(run.payload_lists).collect();
         lists.sort_by_key(|(position, _)| text.find(position.as_str()));
         run.payload_lists = lists.into_iter().map(|(_, list)| list).collect();
+        // Not before: the agent names its positions as it was shown the request.
+        let text = without_space(&text, &going.request, &going.unspaced);
         let template = parse_fuzzer_template(&text, Some(&going.request))?;
         let payload = FuzzerRunPayload {
             session_id: Some(self.session),
             expected_active_session_id: None,
             expected_workspace_revision: None,
             template: template.request.clone(),
+            unspaced: template.request.unspaced_in(&text),
             payloads: run.payloads.clone(),
             payload_lists: run.payload_lists.clone(),
             source_transaction_id: source,

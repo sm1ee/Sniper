@@ -25125,6 +25125,7 @@ async function runFuzzerAttack() {
         expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
         expected_workspace_revision: expectedWorkspaceRevision,
         template,
+        unspaced: unspacedHeaders(fuzzerReqText),
         payloads: setupCheck.payloadLists ? [] : payloads,
         payload_lists: setupCheck.payloadLists || undefined,
         source_transaction_id: sourceTransactionId,
@@ -27040,7 +27041,7 @@ function interceptForwardPayload(queue, record, { text, bytes, edited }) {
     validateRawHttpBodyFraming(request.headers, editableRequestBodyLength(request.body, request.body_encoding));
     if (request.body) throw new Error("WebSocket upgrade requests must not include a request body.");
   }
-  return { request, edited };
+  return { request, edited, unspaced: unspacedHeaders(text) };
 }
 
 async function forwardSelectedIntercept() {
@@ -33799,7 +33800,7 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
 }
 
 // Which headers of a request text have no space after the colon, by their place.
-// A parsed header cannot say it, and Replay sends them as they are typed.
+// A parsed header cannot say it, and they go out as they are typed.
 function unspacedHeaders(text) {
   const lines = splitRawHttpMessage(text).head.split("\n").filter((line) => line.length > 0).slice(1);
   return lines.flatMap((line, index) => (line[line.indexOf(":") + 1] === " " ? [] : [index]));

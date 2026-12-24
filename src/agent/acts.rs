@@ -827,6 +827,7 @@ async fn attack(state: &AppState, session: &SessionContext, body: &Value) -> Res
         delay: attack.delay,
         stop_match: attack.stop_match,
         by_agent: true,
+        unspaced: attack.unspaced,
     };
     let plan =
         plan_attack(&attack.template, payloads, &options).map_err(|error| error.to_string())?;

@@ -189,6 +189,13 @@ test('unchanged run posts exactly one captured request with original protocol, s
   assert.equal(f.state.fuzzerRunning, false);
 });
 
+test('a run says which headers were typed without a space after the colon', async () => {
+  const f = fixture(); f.state.fuzzerRequestText = raw.replace('one', '$payload$').replace('Host: ', 'Host:');
+  const job = f.c.runFuzzerAttack(); f.pending.resolve(7); await job;
+  const { template, unspaced } = f.requests[0].body;
+  assert.deepEqual(unspaced.map((place) => template.headers[place].name), ['Host']);
+});
+
 test('a finished binary run keeps a base request whose body is still Base64', async () => {
   const f = fixture(), btoa = value => Buffer.from(value, 'binary').toString('base64');
   const marked = raw.replace('a=1', `${btoa('a=')}§${btoa('1')}§`);

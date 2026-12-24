@@ -5111,6 +5111,7 @@ struct FuzzerRunPayload {
     expected_active_session_id: Option<Uuid>,
     expected_workspace_revision: Option<u64>,
     template: EditableRequest,
+    unspaced: Vec<usize>,
     payloads: Vec<String>,
     /// Pitchfork's, in place of `payloads`. A server that predates it finds no
     /// payloads and refuses.
@@ -5156,6 +5157,7 @@ struct InterceptForwardPayload {
     /// the original and marks the row modified only when told: without this an
     /// edit from a file replaced the captured request with no trace.
     edited: bool,
+    unspaced: Vec<usize>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -15315,7 +15317,7 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 requests.push(json!({
                     "request": request, "target": target, "http_version": http_version,
                     "source_transaction_id": tab.source_transaction_id,
-                    "unspaced": unspaced_headers(&tab.request_text),
+                    "unspaced": request.unspaced_in(&tab.request_text),
                 }));
             }
             let body = json!({
@@ -15336,11 +15338,11 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                         args.session_id,
                     ),
                     expected_workspace_revision: Some(workspace.revision),
+                    unspaced: request.unspaced_in(&tab.request_text),
                     request,
                     target,
                     source_transaction_id: tab.source_transaction_id,
                     http_version,
-                    unspaced: unspaced_headers(&tab.request_text),
                 })
             };
             let send = async |payload: &ReplaySendPayload| api.send_replay(payload, None).await;
@@ -15934,6 +15936,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                         args.session_id,
                     ),
                     expected_workspace_revision: Some(workspace.revision),
+                    unspaced: template.unspaced_in(&workspace.fuzzer.request_text),
                     template,
                     payloads,
                     payload_lists: lists_of_each,
@@ -16437,14 +16440,11 @@ async fn handle_intercept(api: ApiClient, command: InterceptCommand) -> Result<(
             let detail_path =
                 session_query_path(&format!("/api/intercepts/{}", args.id), read_session_id);
             let intercept: InterceptRecord = api.get_json(&detail_path).await?;
-            let (request, edited) = if args.request_file.is_some() || args.stdin {
-                let parsed = read_raw_request_input(
-                    args.request_file,
-                    args.stdin,
-                    Some(&intercept.request),
-                )?
-                .0
-                .request;
+            let (request, edited, unspaced) = if args.request_file.is_some() || args.stdin {
+                let held = Some(&intercept.request);
+                let (parsed, text) = read_raw_request_input(args.request_file, args.stdin, held)?;
+                let parsed = parsed.request;
+                let unspaced = parsed.unspaced_in(&text);
                 // The held request as its raw text parses back: parsing normalises
                 // headers, so an unchanged file must not count as an edit.
                 let held = parse_editable_raw_request_with_version(
@@ -16453,18 +16453,24 @@ async fn handle_intercept(api: ApiClient, command: InterceptCommand) -> Result<(
                 )
                 .map(|held| held.request)
                 .unwrap_or_else(|_| intercept.request.clone());
-                let edited = parsed != held && parsed != intercept.request;
-                (parsed, edited)
+                // What is held reads as one with a space after each colon.
+                let edited =
+                    (parsed != held && parsed != intercept.request) || !unspaced.is_empty();
+                (parsed, edited, unspaced)
             } else {
-                (intercept.request, false)
+                (intercept.request, false, Vec::new())
             };
             let action_path = session_query_path_with_expected_active(
                 &format!("/api/intercepts/{}/forward", args.id),
                 read_session_id,
                 expected_active_session_id,
             );
-            api.post_status(&action_path, &InterceptForwardPayload { request, edited })
-                .await?;
+            let payload = InterceptForwardPayload {
+                request,
+                edited,
+                unspaced,
+            };
+            api.post_status(&action_path, &payload).await?;
             print_json(&InterceptActionResult {
                 ok: true,
                 action: "forward",
@@ -19625,12 +19631,14 @@ fn raw_request_input(
     ensure_raw_http_input_not_empty(&bytes, "request")?;
     let bytes = bytes[empty_lines(&bytes)..].to_vec();
     let parsed = parse_editable_raw_request_bytes_with_version(&bytes, fallback)?;
-    let request_text = if parsed.request.body_encoding == BodyEncoding::Utf8 {
-        String::from_utf8(bytes.clone()).unwrap_or_else(|_| {
-            build_editable_raw_request_with_version(&parsed.request, parsed.http_version.as_deref())
-        })
-    } else {
-        build_editable_raw_request_with_version(&parsed.request, parsed.http_version.as_deref())
+    let request_text = match String::from_utf8(bytes.clone()) {
+        Ok(text) if parsed.request.body_encoding == BodyEncoding::Utf8 => text,
+        _ => {
+            let (request, version) = (&parsed.request, parsed.http_version.as_deref());
+            let text = build_editable_raw_request_with_version(request, version);
+            let unspaced = request.unspaced_in(&String::from_utf8_lossy(&bytes));
+            without_space(&text, request, &unspaced)
+        }
     };
     Ok((parsed, request_text))
 }
@@ -20122,6 +20130,20 @@ fn build_editable_raw_request_with_version(
     } else {
         format!("{}\n\n{}", head, request.body)
     }
+}
+
+/// The text of a request, which has a space after each colon, without those that
+/// were not typed: `unspaced` has the places of their headers.
+fn without_space(text: &str, request: &EditableRequest, unspaced: &[usize]) -> String {
+    let head = text.split("\n\n").next().unwrap_or_default();
+    // The text begins with a Host where the request has none.
+    let before = head.lines().count().saturating_sub(request.headers.len());
+    let line = |(at, line): (usize, &str)| match at.checked_sub(before) {
+        Some(place) if unspaced.contains(&place) => line.replacen(": ", ":", 1),
+        _ => line.to_string(),
+    };
+    let lines: Vec<_> = text.split('\n').enumerate().map(line).collect();
+    lines.join("\n")
 }
 
 #[derive(Debug)]
@@ -20620,18 +20642,6 @@ fn replay_tab_request(
     let http_version = replay_send_http_version(tab, &parsed);
     let target = replay_send_target_for_tab(tab, &parsed.request)?;
     Ok((parsed.request, target, http_version))
-}
-
-/// Which headers of a request text have no space after the colon, by their
-/// place. A parsed header cannot say it, and Replay sends them as they are typed.
-fn unspaced_headers(text: &str) -> Vec<usize> {
-    let (head, _) = split_raw_http_message(after_empty_lines(text));
-    let headers = head.lines().skip(1).filter(|line| !line.is_empty());
-    let unspaced = headers.enumerate().filter(|(_, line)| {
-        let value = line.split_once(':').map_or("", |(_, value)| value);
-        !value.starts_with(' ')
-    });
-    unspaced.map(|(place, _)| place).collect()
 }
 
 fn replay_send_http_version(
@@ -23910,12 +23920,6 @@ mod tests {
                 "{line}: {error}"
             );
         }
-    }
-
-    #[test]
-    fn a_header_typed_without_a_space_is_counted() {
-        let text = "\r\nGET / HTTP/1.1\r\nHost:a.example.com\r\nX-A: 1\r\nX-B:  2\r\nX-C:\t3\r\nX-D:\r\n\r\nX-E:4";
-        assert_eq!(super::unspaced_headers(text), [0, 3, 4]);
     }
 
     #[test]

@@ -51,6 +51,23 @@ pub struct HeaderRecord {
     pub value: String,
 }
 
+/// The places that the `unspaced` headers of `was` have in `now`, after a rule
+/// or Sniper took one out. Of several with one name none is told from the others
+/// once their number changed: those are left out.
+pub fn places_in(now: &[HeaderRecord], was: &[HeaderRecord], unspaced: &[usize]) -> Vec<usize> {
+    let of = |headers: &[HeaderRecord], name: &str| -> Vec<usize> {
+        let is_it = |place: &usize| headers[*place].name == name;
+        (0..headers.len()).filter(is_it).collect()
+    };
+    let place = |place: &usize| {
+        let name = &was.get(*place)?.name;
+        let (now, was) = (of(now, name), of(was, name));
+        let nth = was.iter().position(|at| at == place)?;
+        (now.len() == was.len()).then(|| now[nth])
+    };
+    unspaced.iter().filter_map(place).collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditableRequest {
     pub scheme: String,
@@ -123,6 +140,19 @@ pub struct RequestTargetOverride {
 }
 
 impl EditableRequest {
+    /// Which headers have no space after the colon in the text that this was read
+    /// from, by their place. No `HeaderRecord` says it, and it goes out as typed.
+    pub fn unspaced_in(&self, text: &str) -> Vec<usize> {
+        let lines = text.trim_start_matches(['\r', '\n']).lines().skip(1);
+        let headers = lines.take_while(|line| !line.is_empty()).zip(&self.headers);
+        let unspaced = headers.enumerate().filter(|(_, (line, header))| {
+            let value = line.strip_prefix(&*header.name);
+            let value = value.and_then(|rest| rest.strip_prefix(':'));
+            value.is_some_and(|value| !value.starts_with(' '))
+        });
+        unspaced.map(|(place, _)| place).collect()
+    }
+
     pub fn from_headers_and_body(
         scheme: impl Into<String>,
         host: impl Into<String>,
@@ -1446,6 +1476,34 @@ fn utf8_preview_len(sample: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_header_typed_without_a_space_is_counted() {
+        let text = "\r\nGET / HTTP/1.1\r\nHost:a.example.com\r\nX-A: 1\r\nX-B:  2\r\nX-C:\t3\r\nX-D:\r\n\r\nX-E:4";
+        let named = |names: &[&str]| -> Vec<HeaderRecord> {
+            let header = |name: &&str| serde_json::json!({ "name": name });
+            let headers = names.iter().map(header).collect::<Vec<_>>();
+            serde_json::from_value(headers.into()).unwrap()
+        };
+        let typed = ["Host", "X-A", "X-B", "X-C", "X-D", "X-E"];
+        let mut request: EditableRequest = serde_json::from_value(serde_json::json!({
+            "scheme": "http", "host": "", "method": "GET", "path": "/",
+        }))
+        .unwrap();
+        request.headers = named(&typed);
+        assert_eq!(request.unspaced_in(text), [0, 3, 4]);
+        // A text that is not of these headers says nothing of them.
+        request.headers = named(&["Host", "X-A", "X-B", "X-New", "X-C"]);
+        assert_eq!(request.unspaced_in(text), [0]);
+
+        let was = named(&typed);
+        let now = named(&["X-B", "Host", "X-D", "X-A"]);
+        assert_eq!(places_in(&now, &was, &[0, 3, 4, 9]), [1, 2]);
+        // Which of two was taken out is not known.
+        let (two, one) = (named(&["X-A", "X-A", "X-B"]), named(&["X-A", "X-B"]));
+        assert_eq!(places_in(&one, &two, &[0, 2]), [1]);
+        assert_eq!(places_in(&two, &two, &[1]), [1]);
+    }
 
     #[test]
     fn a_request_is_the_browsers_own_by_three_headers_together() {

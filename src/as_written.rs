@@ -23,6 +23,8 @@ use crate::{
 pub(crate) struct AsWritten {
     bytes: Bytes,
     answer: Arc<Mutex<Vec<u8>>>,
+    /// Whether it says what only HTTP/1.1 has, see `is_for_http1`.
+    pub(crate) for_http1: bool,
     /// Keeps back its end, for requests that go out at once: also in the retry
     /// over an older TLS, which makes a client of its own.
     pub(crate) holds: Option<reqwest::HoldsEach>,
@@ -62,6 +64,7 @@ impl AsWritten {
         Self {
             bytes: bytes.into(),
             answer: Arc::default(),
+            for_http1: is_for_http1(request, unspaced),
             holds: None,
         }
     }

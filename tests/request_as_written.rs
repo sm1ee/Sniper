@@ -308,7 +308,7 @@ async fn send_held_with(
     }
     let id = session.intercepts.list().await[0].id;
     let queue = &session.intercepts;
-    let edited = queue.forward_from(id, request.clone(), true, by_agent);
+    let edited = queue.forward_from(id, request.clone(), true, by_agent, Vec::new());
     edited.await.unwrap();
     client.await.unwrap()
 }
@@ -430,6 +430,100 @@ async fn a_header_without_its_space_goes_over_http1_when_nobody_chose() {
     let sent = client.post(format!("{api}/at-once")).json(&sends);
     let sent = sent.send().await.unwrap().text().await.unwrap();
     assert_eq!(origin.came(), [typed.clone(), typed], "{sent}");
+}
+
+// Only Replay had the places of such headers. The Fuzzer, a step of a Sequence
+// and an edit in Intercept wrote a space that nobody typed, and said nothing.
+#[tokio::test]
+async fn the_other_screens_send_a_header_without_the_space_that_was_not_typed() {
+    let origin = Origin::start().await;
+    let state = state("written-space-elsewhere");
+    let session = state.session().await;
+    let proxy = proxy_that_holds(&state).await;
+    let (client, api) = replay_api(&state).await;
+    let api = api.replace("/replay", "");
+    let host = origin.addr.to_string();
+    let typed =
+        format!("GET /x HTTP/1.1\r\nHost:{host}\r\nZ: a\r\nZ:a\r\nW:\tb\r\nX-Empty:\r\n\r\n");
+    let (request, _) = read(&typed, &host);
+    origin.expect(&typed, OK);
+    let note = "Sent with no space after the colon: Host, Z, W, X-Empty.";
+    let is_sent = async |wanted: &str| {
+        while session.store.is_empty().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let row = session.store.snapshot(None).await.pop().unwrap();
+        session.store.delete_all().await.unwrap();
+        assert_eq!(origin.came(), [wanted]);
+        assert!(row.notes.iter().any(|it| it == note), "{:?}", row.notes);
+    };
+
+    let mut template = request.clone();
+    template.path = "/\u{a7}y\u{a7}".into();
+    template.headers[1].value = "\u{a7}a\u{a7}".into();
+    let attack = serde_json::json!({
+        "session_id": session.id(), "template": template, "unspaced": [0, 2, 3, 4],
+        "payload_lists": [["x", "x"], ["a", "a\r\nX-B: 1"]], "http_version": "HTTP/1.1",
+    });
+    let started = client.post(format!("{api}/fuzzer/attacks")).json(&attack);
+    let started = started.send().await.unwrap().text().await.unwrap();
+    let mut record: FuzzerAttackRecord = serde_json::from_str(&started).expect(&started);
+    while record.running {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        record = session.fuzzer.get(record.id).await.unwrap();
+    }
+    is_sent(&typed).await;
+    // So no payload moves the headers after it.
+    let split = record.results[1].note.as_deref().unwrap();
+    assert!(split.starts_with("Not sent: "), "{split}");
+
+    let step = SequenceStep {
+        id: Uuid::new_v4(),
+        label: "written".into(),
+        request: request.clone(),
+        source_transaction_id: None,
+        http_version: None,
+        target: None,
+        request_text: Some(typed.clone()),
+        request_parse_error: None,
+        extractions: Vec::new(),
+    };
+    let sequence = SequenceDefinition {
+        id: Uuid::new_v4(),
+        name: "written".into(),
+        steps: vec![step],
+    };
+    let run = run_sequence(state.clone(), session.clone(), sequence, None, None);
+    assert_eq!(run.await.unwrap().step_results[0].error, None);
+    is_sent(&typed).await;
+
+    // Sniper leaves the extension out, which moves the headers after it.
+    let extension = "Sec-WebSocket-Extensions: permessage-deflate\r\n";
+    let upgrade = typed.replace("Z:a", &format!("{extension}Z:a"));
+    let upgrade = upgrade.replace("\r\n\r\n", &format!("\r\n{UPGRADE}\r\n\r\n"));
+    for (headers, edited, unspaced) in [
+        ("Connection: close", typed, [0, 2, 3, 4]),
+        (UPGRADE, upgrade, [0, 3, 4, 5]),
+    ] {
+        let mut held = TcpStream::connect(proxy).await.unwrap();
+        let page = format!("GET http://{host}/held HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n\r\n");
+        held.write_all(page.as_bytes()).await.unwrap();
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let id = session.intercepts.list().await[0].id;
+        let wanted = edited.replace(extension, "");
+        origin.expect(&wanted, OK);
+        let edit = serde_json::json!({
+            "session_id": session.id(), "request": read(&edited, &host).0,
+            "edited": true, "unspaced": unspaced,
+        });
+        let edit = client
+            .post(format!("{api}/intercepts/{id}/forward"))
+            .json(&edit);
+        assert!(edit.send().await.unwrap().status().is_success());
+        is_sent(&wanted).await;
+    }
 }
 
 // A WebSocket tab sent another handshake than the one in it: the last `Host`
@@ -675,6 +769,7 @@ async fn attack(
         delay: None,
         stop_match: None,
         by_agent: false,
+        unspaced: Vec::new(),
     };
     let started = start_attack(
         state.clone(),
@@ -1108,6 +1203,7 @@ async fn send_each_way(
         None,
         version(),
         from,
+        &[],
     )
     .await
     .err()
@@ -1122,6 +1218,7 @@ async fn send_each_way(
         delay: None,
         stop_match: None,
         by_agent,
+        unspaced: Vec::new(),
     };
     let payloads = vec![request.path.clone()];
     let started = start_attack(

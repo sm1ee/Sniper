@@ -437,6 +437,34 @@ async fn a_wrong_file_is_told_what_is_wrong_and_the_schema_shows_a_right_one() {
     }
 }
 
+// A binary body is kept as Base64, so the text of its template is a new one,
+// with a space after each colon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_template_of_a_binary_request_adds_no_space_after_a_colon() {
+    let fixture = Fixture::start().await;
+    fixture.prepare_attack(axum::Router::new(), &["one"]).await;
+    let (_, draft) = fixture
+        .command(&["fuzzer", "set-payloads", "--payload", "one", "--yes"])
+        .await;
+    let text = draft["request_text"].as_str().unwrap().trim_end();
+    let text = text.replace("Host: ", "Host:") + "\r\nX-A:1\r\nX-B: 2\r\n\r\n";
+    let file = fixture.dir.join("binary.txt");
+    std::fs::write(&file, [text.as_bytes(), b"\xff\xfe"].concat()).unwrap();
+    let set = ["fuzzer", "set-template", "--scheme", "http", "--yes"];
+    let set = [&set[..], &["--request-file", file.to_str().unwrap()]].concat();
+    let (exit, draft) = fixture.command(&set).await;
+    assert_eq!(exit, 0, "{draft}");
+    let (exit, record) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(exit, 0, "{record}");
+    let row = record["results"][0]["transaction_id"].as_str().unwrap();
+    let (_, row) = fixture
+        .command(&["capture", "http", "get", "--id", row])
+        .await;
+    let notes = row["notes"].as_array().unwrap();
+    let note = "Sent with no space after the colon: Host, X-A.";
+    assert!(notes.iter().any(|it| it == note), "{notes:?}");
+}
+
 // Two files are a list for each position. A run without a type then sends them
 // as they were given, not the first list into both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

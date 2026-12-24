@@ -4623,6 +4623,92 @@ async fn the_agent_fuzzes_the_server_of_a_tab_under_another_host() {
     assert_eq!(place, fixture.shop);
 }
 
+/// What the person typed in a tab, and what the agent types for Intercept, goes
+/// out without a space that was not typed. A parsed header does not say that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_adds_no_space_after_a_colon() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1").await;
+    let (tools, _messages) = fixture.agent();
+    tools
+        .call("replay_open", json!({ "from": 1 }))
+        .await
+        .unwrap();
+    let shop = &fixture.shop;
+    let text = format!("GET /orders/1 HTTP/1.1\nHost:{shop}\nX-Old: 1\nX-A:1");
+    let typed = text.clone();
+    fixture
+        .save_as_the_window(|workspace| {
+            workspace["replay"]["tabs"][0]["request_text"] = json!(typed)
+        })
+        .await;
+    let session = fixture.state.session().await;
+    let is_noted = async || {
+        let row = session.store.snapshot(None).await.remove(0);
+        let note = "Sent with no space after the colon: Host, X-A.";
+        assert!(row.notes.iter().any(|it| it == note), "{:?}", row.notes);
+    };
+
+    // It names a position as it was shown the header, with the space.
+    let run = json!({
+        "tab": 1, "positions": ["X-A: §1§", "/orders/§1§"], "payload_lists": [["9"], ["2"]],
+    });
+    let (_, told) = fixture.asked(&tools, "fuzzer_run", run, Answer::Send).await;
+    let told = told.unwrap();
+    assert!(told.contains("2 + 9 → 200"), "{told}");
+    is_noted().await;
+    let draft = fixture.get("/api/workspace-state").await["fuzzer"].clone();
+    let marked = text.replace("/1 ", "/§1§ ").replace("A:1", "A:§1§");
+    assert_eq!(draft["request_text"], marked);
+
+    // A header that the agent takes out moves the one after it.
+    let step = json!({ "tab": 1, "headers": { "X-Old": null } });
+    let save = json!({ "name": "Orders", "steps": [step] });
+    let saved = tools.call("sequence_save", save).await.unwrap();
+    let id = saved.split("id is ").nth(1).unwrap()[..36].to_string();
+    // The same step, saved once more.
+    let save = json!({ "id": id, "name": "Orders", "steps": [{ "step": 1 }] });
+    let (_, told) = fixture
+        .asked(&tools, "sequence_save", save, Answer::Send)
+        .await;
+    told.unwrap();
+    let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+    let (_, told) = fixture.asked(&tools, "action", run, Answer::Send).await;
+    told.unwrap();
+    is_noted().await;
+
+    let record: sniper::intercept::InterceptRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+        "is_websocket": false,
+        "request": {
+            "scheme": "http", "host": shop, "method": "GET", "path": "/orders/1",
+            "headers": [{ "name": "Host", "value": shop }],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        },
+    }))
+    .unwrap();
+    // What the agent reads of it has the space: to take that out is an edit.
+    let forward = json!({
+        "operation": "capture.intercept.forward", "input": { "id": record.id },
+        "content": format!("GET /orders/1 HTTP/1.1\nHost:{shop}\n\n"),
+    });
+    let queue = session.clone();
+    let went = tokio::spawn(async move { queue.intercepts.enqueue(record).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (_, told) = fixture.asked(&tools, "action", forward, Answer::Send).await;
+    told.unwrap();
+    let went = went.await.unwrap();
+    let sniper::intercept::InterceptResolution::Forward {
+        edited, unspaced, ..
+    } = went
+    else {
+        panic!("it was dropped");
+    };
+    assert_eq!((edited, unspaced), (true, vec![0]));
+}
+
 /// An edit that leaves `Host` alone goes where the held request went, which
 /// `Host` does not say: the card does, and Scope looks at it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

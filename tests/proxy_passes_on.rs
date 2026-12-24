@@ -101,6 +101,7 @@ impl Proxy {
             None,
             None,
             sniper::proxy::SentFrom::Replay,
+            &[],
         );
         match sent.await {
             Ok(record) => record,
@@ -486,6 +487,7 @@ async fn an_upstream_proxy_that_is_down_is_named() {
         None,
         None,
         sniper::proxy::SentFrom::Replay,
+        &[],
     );
     let overridden = sent.await.unwrap_err().record().unwrap().clone();
     for row in [direct, named, overridden] {

@@ -93,12 +93,13 @@ test("Forward lets a request out as it is written, and an upgrade only as a clie
     parseEditableRawRequest: (...args) => c.parseEditableRawRequest(...args.slice(0, 3), { autoContentLength: false }),
     validateRawHttpBodyFraming: c.validateRawHttpBodyFraming, editableRequestBodyLength: c.editableRequestBodyLength,
   });
-  const head = "POST /pay HTTP/1.1\r\nHost: example.com\r\n";
+  const head = "POST /pay HTTP/1.1\r\nHost:example.com\r\n";
   for (const [framing, body] of [["Transfer-Encoding: chunked", "5\r\nhello\r\n0\r\n\r\n"], ["Content-Length: 3", "hello"], ["Content-Length: 5\r\nContent-Length: 3", "hello"]]) {
     const text = `${head}${framing}\r\n\r\n${body}`;
     const forward = upgrade => interceptForwardPayload("request", { ...held(""), is_websocket: upgrade }, { text, bytes: true, edited: true });
-    const { request } = forward(false);
+    const { request, unspaced } = forward(false);
     assert.equal(request.body, body);
+    assert.deepEqual([...unspaced], [0], "Host was typed without a space after the colon");
     assert.equal(request.headers.slice(1).map(({ name, value }) => `${name}: ${value}`).join("\r\n"), framing);
     assert.throws(() => forward(true), /Transfer-Encoding|Content-Length/);
   }

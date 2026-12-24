@@ -53,7 +53,7 @@ function loadFunctions(names, globals = {}) {
   }
   if (names.includes("loadFindings")) context.refreshFindingCheck ??= async () => {};
   // A send says which headers were typed without a space after the colon.
-  if (names.includes("sendReplayTabsAtOnce")) {
+  if (["sendReplayTabsAtOnce", "runFuzzerAttack", "interceptForwardPayload"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["unspacedHeaders", "splitRawHttpMessage"].filter(name => !(name in globals))])];
   }
   if (names.includes("replayChangesHost")) names = [...new Set([...names, "compareResponses"])];
@@ -370,7 +370,7 @@ function loadFunctions(names, globals = {}) {
     "forwardSelectedResponseIntercept", "dropSelectedResponseIntercept",
   ];
   if (names.some(name => interceptQueueCallers.includes(name))) {
-    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "interceptForwardPayload"])];
+    names = [...new Set([...names, "interceptQueueSpec", "loadInterceptQueue", "loadInterceptQueueDetail", "performSelectedInterceptAction", "takeHeldMessageOffScreen", "interceptForwardPayload", "unspacedHeaders", "splitRawHttpMessage"])];
   }
   // The list asks what a search of the bodies found.
   if (names.some(name => ["createHistoryQueryState", "summaryMatchesActiveHistoryFilters", "historyEmptyMessage"].includes(name))) {

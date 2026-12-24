@@ -410,6 +410,10 @@ pub struct FuzzerAttackPayload {
     #[serde(default)]
     pub expected_workspace_revision: Option<u64>,
     pub template: EditableRequest,
+    /// The places of the template's headers that were typed without a space after
+    /// the colon.
+    #[serde(default)]
+    pub unspaced: Vec<usize>,
     #[serde(default)]
     pub payloads: Vec<String>,
     /// Pitchfork: a list for each position, in place of `payloads`.
@@ -468,6 +472,9 @@ pub struct FuzzerAttackOptions {
     pub stop_match: Option<FuzzerStopMatch>,
     /// Whether the agent started it, which may send only where it asked to.
     pub by_agent: bool,
+    /// The headers of the template that go out without a space after the colon,
+    /// by their place. A payload moves none: a line end in one is refused.
+    pub unspaced: Vec<usize>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1079,6 +1086,7 @@ pub async fn start_attack(
         stop: cancel.clone(),
         unsaved: Notify::new(),
         by_agent: options.by_agent,
+        unspaced: options.unspaced,
     });
     let spawned = {
         // Hold the slot mutex across spawn + store so a fast-finishing worker
@@ -1138,6 +1146,7 @@ struct AttackRun {
     /// A result came that no save was asked for yet.
     unsaved: Notify,
     by_agent: bool,
+    unspaced: Vec<usize>,
 }
 
 /// Ends an attack's record with its worker, however the worker goes. One that
@@ -1327,6 +1336,7 @@ impl AttackRun {
                 proxy::SentFrom::Fuzzer {
                     by_agent: self.by_agent,
                 },
+                &self.unspaced,
             ) => sent,
             _ = cancel.wait_for(|stop| *stop) => {
                 result.note = Some(STOPPED_BEFORE_ANSWER_NOTE.to_string());
@@ -2070,6 +2080,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         for body in ["QUJD§not base64§", "QUJ§QQ==§", "QUJD§QQ==§x"] {
             let error = plan_attack(
@@ -2235,6 +2246,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let error = plan_attack(&request, vec!["demo".to_string()], &options)
             .err()
@@ -2289,6 +2301,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let started = start_attack(
             state,
@@ -2552,6 +2565,7 @@ mod tests {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .await
@@ -2630,6 +2644,7 @@ mod tests {
                 }),
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .await
@@ -2682,6 +2697,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let template = local_template(addr, "/login?user=§a§&password=$payload$&again=1");
         let lists = vec![list(&["ann", "ben", "zoe"]), list(&["p&w", ""])];
@@ -2813,6 +2829,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let started = start_attack(
             state,
@@ -2886,6 +2903,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let started = start_attack(
             state,
@@ -3027,6 +3045,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
         let template = local_template(addr, "/$payload$");
@@ -3147,6 +3166,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let payloads: Vec<String> = (0..20).map(|index| format!("p{index}")).collect();
         let template = local_template(addr, "/$payload$");
@@ -3230,6 +3250,7 @@ mod tests {
             delay,
             stop_match,
             by_agent: false,
+            unspaced: Vec::new(),
         }
     }
 
@@ -3604,6 +3625,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let target = RequestTargetOverride {
             scheme: "http".to_string(),
@@ -3785,6 +3807,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let plan = plan_attack(&template, vec![payload.clone()], &options)
             .expect("each selected-position request fits the existing limit");
@@ -3862,6 +3885,7 @@ mod tests {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .unwrap();
@@ -3945,6 +3969,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         plan_attack(&template, vec!["x".to_string()], &options).unwrap();
         let rendered = build_request(&template, "x", Some(0), false).unwrap();
@@ -3968,6 +3993,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         assert!(plan_attack(&template, vec!["x".to_string()], &options).is_err());
         options.attack_type = FuzzerAttackType::BatteringRam;
@@ -3998,6 +4024,7 @@ mod tests {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         )
         .unwrap();
@@ -4027,6 +4054,7 @@ mod tests {
             delay: None,
             stop_match: None,
             by_agent: false,
+            unspaced: Vec::new(),
         };
         plan_attack(&template, vec![payload.clone()], &options)
             .expect("legacy pre-normalization admission fits exactly");
@@ -4059,6 +4087,7 @@ mod tests {
             stop: cancel,
             unsaved: Notify::new(),
             by_agent: false,
+            unspaced: Vec::new(),
         };
         let result = tokio::time::timeout(
             Duration::from_secs(30),
@@ -4139,6 +4168,7 @@ mod tests {
                 delay: None,
                 stop_match: None,
                 by_agent: false,
+                unspaced: Vec::new(),
             },
         );
         assert!(starting.now_or_never().is_none());

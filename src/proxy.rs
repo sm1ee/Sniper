@@ -69,8 +69,8 @@ use crate::{
     },
     match_replace::{self, MatchReplaceRule},
     model::{
-        decode_content_encoding, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
-        MessageRecord, ObservedSocketPeer, ObservedSocketPeerRoute, OriginalRequest,
+        decode_content_encoding, places_in, BodyEncoding, EditableRequest, EditableResponse,
+        HeaderRecord, MessageRecord, ObservedSocketPeer, ObservedSocketPeerRoute, OriginalRequest,
         RequestTargetOverride, TransactionRecord, WebSocketFrameDirection, WebSocketFrameKind,
         WebSocketFrameRecord, WebSocketSessionRecord, CUT_OFF_NOTE,
     },
@@ -734,6 +734,7 @@ pub async fn send_replay_request_for_session(
         source_transaction_id,
         http_version,
         SentFrom::Replay,
+        &[],
     )
     .await
     .map_err(ReplaySendError::into_error)
@@ -830,6 +831,9 @@ impl std::fmt::Display for ReplaySendError {
 
 impl std::error::Error for ReplaySendError {}
 
+/// `unspaced` has the places of the headers that were typed without a space
+/// after the colon.
+#[allow(clippy::too_many_arguments)]
 pub async fn try_send_replay_request_for_session(
     state: Arc<AppState>,
     session: Arc<SessionContext>,
@@ -838,6 +842,7 @@ pub async fn try_send_replay_request_for_session(
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
     sent_from: SentFrom,
+    unspaced: &[usize],
 ) -> std::result::Result<TransactionRecord, ReplaySendError> {
     send_replay_at_once(
         state,
@@ -848,14 +853,13 @@ pub async fn try_send_replay_request_for_session(
         http_version,
         sent_from,
         None,
-        &[],
+        unspaced,
     )
     .await
 }
 
 /// The same for one of several that go out at the same moment: `at_once` is
-/// its place among them. `unspaced` has the places of the headers that were
-/// typed without a space after the colon.
+/// its place among them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_replay_at_once(
     state: Arc<AppState>,
@@ -961,12 +965,7 @@ pub(crate) async fn send_replay_at_once(
     let mut as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
         notes.extend(as_written::wrong_length_note(&request));
         notes.extend(as_written::no_host_note(&request.headers));
-        // A rule that took a header out has moved the rest.
-        let is_there = |place: &usize| {
-            let (now, was) = (request.headers.get(*place), written.get(*place));
-            now.zip(was).is_some_and(|(now, was)| now.name == was.name)
-        };
-        let unspaced: Vec<_> = unspaced.iter().copied().filter(is_there).collect();
+        let unspaced = places_in(&request.headers, &written, unspaced);
         notes.extend(as_written::unspaced_note(&request.headers, &unspaced));
         AsWritten::new(
             &request,
@@ -1387,7 +1386,7 @@ fn forward_route(
     changed: bool,
 ) -> Result<ForwardRoute> {
     let over = match as_written {
-        Some(_) if as_written::is_for_http1(request, &[]) => RelayedOver::Http1,
+        Some(written) if written.for_http1 => RelayedOver::Http1,
         _ => RelayedOver::for_client(client_version, request, proxy),
     };
     // A server takes so many calls at once on an HTTP/2 connection, and the next
@@ -1864,7 +1863,8 @@ fn rule_wrote_for_the_relay(client: &EditableRequest, changed: &EditableRequest)
 /// The bytes of an edited held request, as from Replay. `None` where the relay
 /// still writes it: HTTP/2 without TLS has bytes of its own, and a connection
 /// that is signed in, as NTLM does, is the one that the client's other requests
-/// use. `agent_asked` is where the agent's edit went before the rules.
+/// use. `agent_asked` is where the agent's edit went before the rules, and
+/// `typed` has its headers then, with the places of those without a space.
 async fn edit_as_written(
     state: &AppState,
     session: &SessionContext,
@@ -1872,6 +1872,7 @@ async fn edit_as_written(
     request: &mut EditableRequest,
     client_version: Version,
     agent_asked: Option<Vec<String>>,
+    (typed, unspaced): (&[HeaderRecord], &[usize]),
     notes: &mut Vec<String>,
 ) -> Result<Option<AsWritten>> {
     let by_agent = agent_asked.is_some();
@@ -1901,12 +1902,14 @@ async fn edit_as_written(
     }
     notes.extend(as_written::wrong_length_note(request));
     notes.extend(as_written::no_host_note(&request.headers));
+    let unspaced = places_in(&request.headers, typed, unspaced);
+    notes.extend(as_written::unspaced_note(&request.headers, &unspaced));
     let chain = chain_asked_for(proxy, request, None)?;
     Ok(Some(AsWritten::new(
         request,
         Version::HTTP_11,
         chain.as_deref().map(|server| (proxy, server)),
-        &[],
+        &unspaced,
     )))
 }
 
@@ -6044,6 +6047,7 @@ async fn forward_http_request(
             request: editable_request,
             edited: false,
             by_agent: false,
+            unspaced: Vec::new(),
         }),
         None => {
             maybe_intercept_request(
@@ -6058,13 +6062,14 @@ async fn forward_http_request(
             .await
         }
     };
-    let (intercepted_request, intercept_edited, by_agent) = match resolution {
+    let (intercepted_request, intercept_edited, by_agent, unspaced) = match resolution {
         Err(_) => return cancelled_intercept_response(parts.method.as_str()),
         Ok(InterceptResolution::Forward {
             request,
             edited,
             by_agent,
-        }) => (request, edited, by_agent),
+            unspaced,
+        }) => (request, edited, by_agent, unspaced),
         Ok(InterceptResolution::Drop) => {
             let mut dropped = build_dropped_transaction(
                 state.as_ref(),
@@ -6080,6 +6085,8 @@ async fn forward_http_request(
         }
     };
     let agent_asked = by_agent.then(|| destination(&intercepted_request));
+    let typed = intercept_edited.then(|| intercepted_request.headers.clone());
+    let typed = typed.unwrap_or_default();
     let intercept_original = intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
     let (mut forwarded_request, mut notes, match_replace_original, request_color) = match &live {
@@ -6176,6 +6183,7 @@ async fn forward_http_request(
             request_http_version,
             // It chose nothing in a request that it let go as it came.
             agent_asked.filter(|_| intercept_edited),
+            (&typed, &unspaced),
             &mut notes,
         );
         as_written = match written.await {
@@ -6401,46 +6409,49 @@ async fn forward_websocket_request(
     let client_request_headers = parts.headers.clone();
     let editable_request = editable_request_from_parts(&parts, &request_bytes, &absolute_uri);
     let client_request = editable_request.clone();
-    let (forwarded_request, ws_intercept_edited, agent_asked) = match maybe_intercept_request(
-        &state,
-        session.clone(),
-        peer_addr,
-        editable_request,
-        true,
-        (started_at, started),
-        Some(&parts),
-    )
-    .await
-    {
-        Err(_) => return cancelled_intercept_response(parts.method.as_str()),
-        Ok(InterceptResolution::Forward {
-            request,
-            edited,
-            by_agent,
-        }) => {
-            let agent_asked = by_agent.then(|| destination(&request));
-            (request, edited, agent_asked)
-        }
-        Ok(InterceptResolution::Drop) => {
-            let mut dropped = build_dropped_transaction(
-                state.as_ref(),
-                client_request,
-                started_at,
-                started,
-                "WebSocket upgrade dropped in intercept.",
-                Some(request_http_version),
-            );
-            name_headers_as_the_client(&mut dropped.record.request.headers, &parts).await;
-            insert_and_persist_quiet(
-                &state,
-                &session,
-                dropped.record,
-                "dropped websocket upgrade",
-            )
-            .await;
-            return dropped.response;
-        }
-    };
+    let (forwarded_request, ws_intercept_edited, agent_asked, unspaced) =
+        match maybe_intercept_request(
+            &state,
+            session.clone(),
+            peer_addr,
+            editable_request,
+            true,
+            (started_at, started),
+            Some(&parts),
+        )
+        .await
+        {
+            Err(_) => return cancelled_intercept_response(parts.method.as_str()),
+            Ok(InterceptResolution::Forward {
+                request,
+                edited,
+                by_agent,
+                unspaced,
+            }) => {
+                let agent_asked = by_agent.then(|| destination(&request));
+                (request, edited, agent_asked, unspaced)
+            }
+            Ok(InterceptResolution::Drop) => {
+                let mut dropped = build_dropped_transaction(
+                    state.as_ref(),
+                    client_request,
+                    started_at,
+                    started,
+                    "WebSocket upgrade dropped in intercept.",
+                    Some(request_http_version),
+                );
+                name_headers_as_the_client(&mut dropped.record.request.headers, &parts).await;
+                insert_and_persist_quiet(
+                    &state,
+                    &session,
+                    dropped.record,
+                    "dropped websocket upgrade",
+                )
+                .await;
+                return dropped.response;
+            }
+        };
+    let typed = ws_intercept_edited.then(|| forwarded_request.headers.clone());
     let ws_intercept_original = ws_intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
     let (mut forwarded_request, mut request_notes, match_replace_original, request_color) =
@@ -6685,9 +6696,11 @@ async fn forward_websocket_request(
         note_kept_from_the_server(&mut request_notes, &request_headers, &sent);
     }
     request_notes.extend(as_written::settle_upgrade(&mut handshake, ""));
+    let unspaced = places_in(&handshake, &typed.unwrap_or_default(), &unspaced);
+    request_notes.extend(as_written::unspaced_note(&handshake, &unspaced));
     let connected = connect_upstream_websocket(
         &forwarded_request,
-        &handshake,
+        (&handshake, &unspaced),
         &client_request_headers,
         session.runtime.upstream_insecure().await,
         &session.runtime.upstream_proxy().await,
@@ -6986,6 +6999,7 @@ async fn maybe_intercept_request(
             request,
             edited: false,
             by_agent: false,
+            unspaced: Vec::new(),
         });
     }
 
@@ -7041,6 +7055,7 @@ async fn maybe_intercept_request(
             request,
             edited: false,
             by_agent: false,
+            unspaced: Vec::new(),
         },
         other => other,
     });
@@ -10695,7 +10710,7 @@ fn first_line(read: &[u8]) -> String {
 
 async fn connect_upstream_websocket(
     request: &EditableRequest,
-    handshake: &[HeaderRecord],
+    handshake: (&[HeaderRecord], &[usize]),
     came: &HeaderMap,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
@@ -10709,12 +10724,12 @@ async fn connect_upstream_websocket(
 /// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
 /// tungstenite's own handshake: that drops the connection of a refused upgrade
 /// with what is left of the body, takes `Connection: Upgrade` alone, and writes
-/// headers of its own. The `handshake` goes out as it is, and `came` is what a
-/// client sent of it. `tls_name` is the name to ask for in TLS, when that is not
-/// the host to connect to.
+/// headers of its own. The `handshake` goes out as it is, with the places that
+/// `as_written::head` takes, and `came` is what a client sent of it. `tls_name`
+/// is the name to ask for in TLS, when that is not the host to connect to.
 pub(crate) async fn open_upstream_websocket(
     url: &Uri,
-    handshake: &[HeaderRecord],
+    (handshake, unspaced): (&[HeaderRecord], &[usize]),
     came: &HeaderMap,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
@@ -10747,7 +10762,8 @@ pub(crate) async fn open_upstream_websocket(
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let path = url.path_and_query().map_or("/", |path| path.as_str());
-        let mut head = as_written::head(&format!("GET {path} HTTP/1.1"), handshake, &[], came);
+        let line = format!("GET {path} HTTP/1.1");
+        let mut head = as_written::head(&line, handshake, unspaced, came);
         head.extend_from_slice(b"\r\n");
         let mut stream = if secure {
             let name = tls_name.unwrap_or(host.trim_matches(['[', ']'])).to_owned();
@@ -17657,7 +17673,8 @@ mod tests {
         as_written::settle_upgrade(&mut handshake, "");
         let came = HeaderMap::new();
         let Err(UpstreamWebSocketConnectError::Unreadable(refused, _)) =
-            connect_upstream_websocket(&request, &handshake, &came, false, &direct, None).await
+            connect_upstream_websocket(&request, (&handshake, &[]), &came, false, &direct, None)
+                .await
         else {
             panic!("the certificate is taken");
         };
@@ -17666,7 +17683,8 @@ mod tests {
             "TLS handshake failed: invalid peer certificate: UnknownIssuer"
         );
         let Ok(connected) =
-            connect_upstream_websocket(&request, &handshake, &came, true, &direct, None).await
+            connect_upstream_websocket(&request, (&handshake, &[]), &came, true, &direct, None)
+                .await
         else {
             panic!("the WebSocket does not open");
         };

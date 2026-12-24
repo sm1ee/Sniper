@@ -475,6 +475,7 @@ async fn host_changed_by(ways: &[By]) {
                             delay: None,
                             stop_match: None,
                             by_agent: false,
+                            unspaced: Vec::new(),
                         };
                         let attack = start_attack(
                             bench.state.clone(),

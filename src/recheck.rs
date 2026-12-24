@@ -423,6 +423,7 @@ async fn check(
                 Some(source),
                 version,
                 from,
+                &[],
             );
             let record = sent.await.map_err(|error| error.to_string())?;
             let shows = holds(&state, &session, &known.shows, &record).await;

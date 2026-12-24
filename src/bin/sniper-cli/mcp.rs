@@ -1877,7 +1877,7 @@ impl Tools {
                 target: going.target.clone(),
                 source_transaction_id: tab.source_transaction_id,
                 http_version: going.http_version.clone(),
-                unspaced: unspaced_headers(&tab.request_text),
+                unspaced: going.unspaced.clone(),
             };
             let revision = payload.expected_workspace_revision;
             let is_another = |tried| {
@@ -1967,12 +1967,15 @@ struct Outgoing {
     request: EditableRequest,
     target: Option<RequestTargetOverride>,
     http_version: Option<String>,
+    /// The headers that the tab has without a space after the colon.
+    unspaced: Vec<usize>,
 }
 
 fn outgoing(tab: &ReplayTabState) -> Result<Outgoing> {
     ensure_http_replay_tab(tab, &tab.sequence.to_string())?;
     let (request, target, http_version) = replay_tab_request(tab)?;
     Ok(Outgoing {
+        unspaced: request.unspaced_in(&tab.request_text),
         request,
         target,
         http_version,

@@ -422,7 +422,7 @@ impl WsReplayStore {
                 let came = Default::default();
                 let opened = open_upstream_websocket(
                     &server,
-                    &handshake,
+                    (&handshake, &[]),
                     &came,
                     upstream_insecure,
                     &proxy,

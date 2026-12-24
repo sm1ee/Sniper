@@ -184,6 +184,8 @@ pub enum InterceptResolution {
         edited: bool,
         /// Whether the edit is the agent's: what one may hide in it is refused.
         by_agent: bool,
+        /// The headers that the edit has without a space after the colon.
+        unspaced: Vec<usize>,
     },
     Drop,
 }
@@ -372,6 +374,7 @@ impl Held for InterceptRecord {
             request: self.request,
             edited: false,
             by_agent: false,
+            unspaced: Vec::new(),
         }
     }
 }
@@ -384,7 +387,8 @@ impl InterceptQueue {
     }
 
     pub async fn forward(&self, id: Uuid, request: EditableRequest, edited: bool) -> Result<()> {
-        self.forward_from(id, request, edited, false).await
+        self.forward_from(id, request, edited, false, Vec::new())
+            .await
     }
 
     pub async fn forward_from(
@@ -393,11 +397,13 @@ impl InterceptQueue {
         request: EditableRequest,
         edited: bool,
         by_agent: bool,
+        unspaced: Vec<usize>,
     ) -> Result<()> {
         let resolution = InterceptResolution::Forward {
             request,
             edited,
             by_agent,
+            unspaced,
         };
         self.release(id, resolution, "forward").await
     }
