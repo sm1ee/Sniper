@@ -26834,8 +26834,7 @@ async function followRedirect() {
       currentTarget.scheme || currentRequest.scheme || "https",
       currentTarget.host || currentRequest.host || "localhost",
       currentTarget.port || "",
-      // The server that answered, also where the request line held a whole URL.
-      String(currentRequest.path || "/").replace(/^https?:\/\/[^/?#]*/i, "") || "/",
+      currentRequest.path || "/",
     ));
     redirectUrl = new URL(location, currentUrl);
   } catch (_error) {
@@ -28741,10 +28740,8 @@ function isDefaultPortForScheme(scheme, port) {
 
 function buildUrlFromTarget(scheme, host, port, path = "/") {
   const normalizedScheme = scheme || "https";
-  const rawPath = String(path || "/");
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath)) {
-    return rawPath;
-  }
+  // A target that is a whole URL can name another server than the one that is asked.
+  const rawPath = String(path || "/").replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "");
   const target = normalizeRepeaterTargetInput(host, port, normalizedScheme);
   const normalizedPort = isDefaultPortForScheme(normalizedScheme, target.port) ? "" : target.port;
   const authority = joinAuthority(target.host, normalizedPort);
@@ -38802,9 +38799,7 @@ function copyReplayUrl(tab = getActiveReplayTab()) {
   const scheme = target.scheme || "https";
   const host = target.host || "localhost";
   const port = target.port || "";
-  const text = tab.requestText || "";
-  const match = text.match(/^[A-Z]+\s+(\S+)/i);
-  const path = match ? match[1] : "/";
+  const path = String(deriveRepeaterRequest(tab).path || "/").replace(/ /g, "%20");
   const url = buildUrlFromTarget(scheme, host, port, path);
   copyTextToClipboard(url).then(() => showToast("Copied URL")).catch(() => showToast("Failed to copy", "error"));
 }

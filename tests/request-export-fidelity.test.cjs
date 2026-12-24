@@ -116,3 +116,27 @@ test("headers that no copied command sends as written are left out of a copy, wi
     delete c.state.autoContentLength;
   }
 });
+
+test("Copy URL names the server that the request goes to, with the whole target", () => {
+  const copied = [];
+  const url = loadFunctions([
+    "copyReplayUrl", "transactionUrlFromSource", "deriveRepeaterRequest", "parseEditableRawRequest", "splitRawHttpMessage", "headerValue",
+    "parseReplayHttpVersionToken", "editableRequestBodyLength", "buildUrlFromTarget", "normalizeRepeaterTargetInput", "authorityToTargetState",
+    "stripIpv6Brackets", "normalizePortValue", "defaultHttpPortForScheme", "isDefaultPortForScheme", "joinAuthority",
+    "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority", "normalizedHeaders", "headerNameEquals", "normalizeReplayHttpVersion",
+  ], {
+    URL, TextEncoder, document: { getElementById: () => null }, state: {}, showToast() {}, getActiveReplayTab: () => null,
+    getReplayExportTarget: () => ({ scheme: "https", host: "shop.example.com", port: "443" }),
+    copyTextToClipboard: async (text) => { copied.push(text); },
+  });
+  const copy = (line) => {
+    url.copyReplayUrl({ baseRequest: { scheme: "https", host: "shop.example.com" }, requestText: `${line}\nHost: shop.example.com\n\n` });
+    return copied.pop();
+  };
+  assert.equal(copy("GET /a?x=1 HTTP/1.1"), "https://shop.example.com/a?x=1");
+  assert.equal(copy("GET http://internal.example.com/a?x=1 HTTP/1.1"), "https://shop.example.com/a?x=1");
+  assert.equal(copy("GET /a b?x=1 HTTP/1.1"), "https://shop.example.com/a%20b?x=1");
+  assert.equal(copy("\nGET /a HTTP/1.1"), "https://shop.example.com/a");
+  const row = { scheme: "https", host: "shop.example.com", path: "http://internal.example.com" };
+  assert.equal(url.transactionUrlFromSource(row), "https://shop.example.com/");
+});

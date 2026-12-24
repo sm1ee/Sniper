@@ -218,6 +218,7 @@ function replayCopyFixture(action, options = {}) {
     getReplayExportTarget: selected => {
       assert.equal(selected, tab); return { scheme: "https", host: "example.com", port: "" };
     },
+    deriveRepeaterRequest: () => ({ path: "/synthetic" }),
     buildUrlFromTarget: (...args) => { urls.push(args); return "https://example.com/synthetic"; },
     replayRequestToFormat: (format, selected) => {
       assert.equal(selected, tab); exports.push(format); return `synthetic ${format} export text`;
