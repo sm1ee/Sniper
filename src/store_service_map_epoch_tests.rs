@@ -338,6 +338,19 @@ fn whole_history_read_resumes_below_the_oldest_retained_row_it_read() {
     assert_eq!(resume_below(&replaced, &read), None);
 }
 
+// More rows than one hold of the lock folds are remembered, or a purge of that
+// many during a read would end it.
+#[test]
+fn whole_history_read_resumes_after_losing_all_of_its_last_hold() {
+    let mut inner = StoreInner::from_newest_first((0..600).rev().map(row).collect());
+    let mut read = VecDeque::new();
+    note_folded(&mut read, &inner, 600 - SERVICE_MAP_CHUNK..600);
+    let next = 600 - SERVICE_MAP_CHUNK;
+    note_folded(&mut read, &inner, next - SERVICE_MAP_CHUNK..next);
+    inner.trim_to_max_entries(200);
+    assert_eq!(resume_below(&inner, read.make_contiguous()), Some(0));
+}
+
 // Auto-refresh asks for freshness after an event, without throwing away the
 // whole-history cache when that event did not change this store's data.
 #[test]

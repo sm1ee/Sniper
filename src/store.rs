@@ -1176,10 +1176,26 @@ pub(crate) enum ServiceMapStreamError {
     ScopeWorkLimit,
 }
 
-const SERVICE_MAP_CHUNK: usize = 8_192;
+/// Rows that a whole-history read folds in one hold of the store's lock, about
+/// 1.5 ms. A capture takes the lock some ten times, and waits for one hold at
+/// each: at 8,192 rows an answer took 0.3 s longer while a map was made.
+const SERVICE_MAP_CHUNK: usize = 256;
+
+/// Keeps the last rows a whole-history read has folded, oldest first, by ID and
+/// body generation: more than any removal takes at once.
+fn note_folded(
+    read: &mut VecDeque<(Uuid, Uuid)>,
+    inner: &StoreInner,
+    rows: std::ops::Range<usize>,
+) {
+    for index in rows.rev() {
+        read.push_front((inner.entries[index].id, inner.body_generations[index]));
+    }
+    read.truncate(8_192);
+}
 
 /// Where the rows a whole-history read has yet to fold end, after rows were
-/// removed: at the oldest row of its last chunk that is still retained, found
+/// removed: at the oldest of the last rows it read that is still retained, found
 /// by ID and body generation. Nothing read yet starts again from the newest.
 fn resume_below(inner: &StoreInner, read: &[(Uuid, Uuid)]) -> Option<usize> {
     if read.is_empty() {
@@ -2334,11 +2350,12 @@ impl TransactionStore {
     ) -> Result<HashSet<String>, ServiceMapStreamError> {
         use crate::service_map::{request_target, MAX_ORIGINS};
         let mut origins = HashSet::new();
-        let mut read = Vec::new();
+        let mut read = VecDeque::new();
         while next > 0 {
             let inner = self.inner.blocking_read();
             if inner.service_map_structure_epoch != structure {
-                next = resume_below(&inner, &read).ok_or(ServiceMapStreamError::HistoryChanged)?;
+                next = resume_below(&inner, read.make_contiguous())
+                    .ok_or(ServiceMapStreamError::HistoryChanged)?;
                 structure = inner.service_map_structure_epoch;
             }
             let mut scope_memo = ScopeMemo::of(filters);
@@ -2383,10 +2400,7 @@ impl TransactionStore {
                     return Ok(origins);
                 }
             }
-            read.clear();
-            read.extend(
-                (from..next).map(|index| (inner.entries[index].id, inner.body_generations[index])),
-            );
+            note_folded(&mut read, &inner, from..next);
             next = from;
         }
         Ok(origins)
@@ -2398,7 +2412,7 @@ impl TransactionStore {
     /// updates during the read wait for the next map. Retention at its limit
     /// removes a row with every capture, which moves the rows not yet read, so
     /// the read continues below the oldest row it read that is still retained;
-    /// only losing all of its last chunk ends it as HistoryChanged. The flag says
+    /// only losing all of the last rows it read ends it as HistoryChanged. The flag says
     /// whether every script and page body was read, or some wait for a later map.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn service_map_all_rows_blocking(
@@ -2462,12 +2476,12 @@ impl TransactionStore {
         let mut budget = LibraryBudget::default();
         let mut pending = Vec::new();
         let mut next = retained;
-        // The last chunk's rows, oldest first, by ID and body generation.
-        let mut read = Vec::new();
+        let mut read = VecDeque::new();
         while next > 0 {
             let inner = self.inner.blocking_read();
             if inner.service_map_structure_epoch != structure {
-                next = resume_below(&inner, &read).ok_or(ServiceMapStreamError::HistoryChanged)?;
+                next = resume_below(&inner, read.make_contiguous())
+                    .ok_or(ServiceMapStreamError::HistoryChanged)?;
                 structure = inner.service_map_structure_epoch;
                 if read.is_empty() {
                     // Nothing was read yet, so this is a read of the history
@@ -2579,10 +2593,7 @@ impl TransactionStore {
                     pending.extend(waiting);
                 }
             }
-            read.clear();
-            read.extend(
-                (from..next).map(|index| (inner.entries[index].id, inner.body_generations[index])),
-            );
+            note_folded(&mut read, &inner, from..next);
             next = from;
         }
         let mut file = self.transactions_file();
