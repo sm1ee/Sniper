@@ -20515,7 +20515,7 @@ function renderMatchReplaceRules() {
             <tr class="history-row ${active}" data-id="${rule.id}">
               <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
               <td>${escapeHtml(rule.scope)}</td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(target)}</button></td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(target)}</button><small class="match-replace-unsaved">Unsaved</small></td>
               <td class="text-truncate" title="${escapeHtml(rule.search || "")}">${escapeHtml(rule.search || "—")}</td>
               <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
               <td>${rule.regex ? "✓" : ""}</td>
@@ -22173,9 +22173,7 @@ function updateMatchReplaceSaveState() {
     || !state.matchReplaceRules.some(matchReplaceRuleUnsaved);
   els.matchReplaceTableBody.querySelectorAll("tr[data-id]").forEach((row) => {
     const rule = state.matchReplaceRules.find((item) => item.id === row.dataset.id);
-    const unsaved = !!rule && matchReplaceRuleUnsaved(rule);
-    row.classList.toggle("unsaved", unsaved);
-    row.title = unsaved ? "Not saved yet" : "";
+    row.classList.toggle("unsaved", !!rule && matchReplaceRuleUnsaved(rule));
   });
 }
 
@@ -22328,7 +22326,6 @@ function renderTargetScopeBlock() {
   const hasScope = Boolean(runtime?.scope_patterns?.length || runtime?.excluded_scope_patterns?.length);
   els.targetScopeBlock.disabled = !hasScope;
   els.targetScopeBlock.checked = hasScope && Boolean(runtime.block_out_of_scope);
-  els.targetScopeBlock.title = hasScope ? "" : "Save a host in or out of scope first";
 }
 
 /** Scope and the Auto scan list keep a host alone, so the field says what an

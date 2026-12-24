@@ -2,12 +2,15 @@
 // answers. What the switch does to traffic is in tests/scope_block.rs.
 const assert = require("node:assert/strict");
 const test = require("node:test");
+const { readFileSync } = require("node:fs");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
+
+const [page, css] = ["index.html", "styles.css"].map((name) => readFileSync(`${__dirname}/../web/${name}`, "utf8"));
 
 function fixture(runtime) {
   const writes = [], toasts = [];
   const state = { activeSession: { id: "session-a" }, runtime: { scope_patterns: [], excluded_scope_patterns: [], ...runtime } };
-  const els = { targetScopeBlock: { checked: false, disabled: false, title: "" } };
+  const els = { targetScopeBlock: { checked: false, disabled: false } };
   const c = loadFunctions([
     "renderTargetScopeBlock", "saveTargetScopeBlock", "postRuntimeSettings", "currentSessionId",
     "requireOkResponse", "readApiErrorMessage", "formatStructuredApiErrorMessage",
@@ -27,10 +30,12 @@ test("the switch cannot be turned on until a host makes an outside", () => {
   const f = fixture({ block_out_of_scope: true });
   // Saved as on, and with both lists empty it blocks nothing: shown as off.
   assert.deepEqual([f.input.disabled, f.input.checked], [true, false]);
-  assert.match(f.input.title, /host/);
+  // The row says why, not a title of a switch that is off.
+  assert.match(page, /Block out-of-scope requests <small>Needs a host in or out of scope<\/small>/);
+  assert.match(css, /:has\(> #targetScopeBlock:enabled\) small \{\s*display: none/);
   for (const list of ["scope_patterns", "excluded_scope_patterns"]) {
     const set = fixture({ [list]: ["example.com"], block_out_of_scope: true });
-    assert.deepEqual([set.input.disabled, set.input.checked, set.input.title], [false, true, ""]);
+    assert.deepEqual([set.input.disabled, set.input.checked], [false, true]);
   }
 });
 

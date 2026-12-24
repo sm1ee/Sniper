@@ -3069,10 +3069,14 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 }
 
 /* A replace rule edited but not saved yet. */
-.mini-table .history-row.unsaved td:nth-child(2)::before {
-  content: "•";
-  margin-right: 4px;
+.match-replace-unsaved {
+  margin-left: 8px;
   color: var(--point);
+  font-size: var(--font-xs);
+}
+
+.history-row:not(.unsaved) .match-replace-unsaved {
+  display: none;
 }
 
 /* Tools has no view strip either: its one workbench fills the shell, however
@@ -5843,6 +5847,21 @@ body.pane-resizing-y {
 
 .target-scope-field + .target-scope-field {
   margin-top: 14px;
+}
+
+/* Why the switch is off, on its own line: nothing moves when it goes. */
+.target-scope-field > .capture-settings-label {
+  display: block;
+}
+
+.target-scope-field > .capture-settings-label small {
+  margin-left: 8px;
+  color: var(--text-dim);
+  font-size: var(--font-xs);
+}
+
+.target-scope-field:has(> #targetScopeBlock:enabled) small {
+  display: none;
 }
 
 .target-scope-card {
