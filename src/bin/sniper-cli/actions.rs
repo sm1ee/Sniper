@@ -7,7 +7,10 @@
 use std::process::Stdio;
 
 use sniper::{
-    agent::{acts, hidden::Unseen},
+    agent::{
+        acts,
+        hidden::{tells, Unseen},
+    },
     sequence::{ExtractionRule, ExtractionSource, SequenceStep},
     session::SessionListing,
 };
@@ -1264,20 +1267,16 @@ impl Tools {
             Value::Object(fields) => fields,
             _ => return,
         };
-        if let (Some(name), Some(header)) = (
-            fields.get("name").and_then(Value::as_str),
-            fields.get("value").and_then(Value::as_str),
-        ) {
-            let shown = mask(name, header, &|value| self.stand_in(value));
-            fields.insert("value".to_string(), json!(shown));
-        }
-        // A parameter, with a few of the values it was sent with.
+        // The name is a field of its own: a header, a parameter with a few of
+        // the values it was sent with, a field that answers had.
         if let Some(name) = fields.get("name").and_then(Value::as_str) {
             let name = name.to_string();
-            let sent = fields.get_mut("examples").and_then(Value::as_array_mut);
-            for value in sent.into_iter().flatten() {
-                if let Some(text) = value.as_str() {
-                    *value = json!(mask(&name, text, &|value| self.stand_in(value)));
+            let is_header = fields.len() == 2;
+            let place = fields.get("location").and_then(Value::as_str);
+            let typed = place.is_some_and(|place| matches!(place, "query" | "form"));
+            for field in ["value", "examples"] {
+                if let Some(value) = fields.get_mut(field) {
+                    self.mask_named(&name, value, is_header, typed);
                 }
             }
         }
@@ -1304,6 +1303,27 @@ impl Tools {
             } else if matches!(name.as_str(), "request_text" | "raw_data" | "replace") {
                 *text = self.raw_text(text, name == "raw_data");
             }
+        }
+    }
+
+    /// A value, or each of a list, by a name that stands in another field.
+    fn mask_named(&self, name: &str, value: &mut Value, is_header: bool, typed: bool) {
+        let text = match value {
+            Value::Array(items) => {
+                return items
+                    .iter_mut()
+                    .for_each(|item| self.mask_named(name, item, is_header, typed))
+            }
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            _ => return,
+        };
+        let shown = match !is_header && tells(name, &text, typed) {
+            true => self.stand_in(&text),
+            false => mask(name, &text, &|value| self.stand_in(value)),
+        };
+        if shown != text {
+            *value = json!(shown);
         }
     }
 

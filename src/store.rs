@@ -202,6 +202,10 @@ pub struct BodySearchMatch {
     /// Byte offset of the match inside that side, not inside the file.
     pub offset: usize,
     pub context: String,
+    /// For the agent alone: which bytes of `context` it is not shown. The name
+    /// that tells of a value can be too far from it to be in there.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<std::ops::Range<usize>>,
 }
 
 /// One transaction and every place in it the value turned up. Grouped because
@@ -5698,7 +5702,7 @@ fn header_block(message: &MessageRecord) -> String {
 /// boundaries: slicing inside a multi-byte character panics, and bodies are
 /// not ASCII. The trailing width is counted from the end of the match, so the
 /// matched value itself is never what gets cut off.
-fn match_context(haystack: &str, at: usize, len: usize, width: usize) -> String {
+fn match_context(haystack: &str, at: usize, len: usize, width: usize) -> std::ops::Range<usize> {
     let mut start = at.saturating_sub(width);
     while !haystack.is_char_boundary(start) {
         start -= 1;
@@ -5710,7 +5714,7 @@ fn match_context(haystack: &str, at: usize, len: usize, width: usize) -> String 
     while !haystack.is_char_boundary(end) {
         end += 1;
     }
-    haystack[start..end].to_string()
+    start..end
 }
 
 fn push_matches(
@@ -5724,19 +5728,26 @@ fn push_matches(
 ) {
     for m in searcher.find_iter(haystack) {
         let is_head = side.ends_with("headers");
-        if unseen.is_some_and(|unseen| !unseen.shows(haystack, m.range(), is_head)) {
+        let words = match_context(haystack, m.start(), m.len(), request.context_bytes);
+        let words = match unseen {
+            Some(unseen) => unseen.around(haystack, m.range(), words, is_head),
+            None => Some((words, Vec::new())),
+        };
+        let Some((words, mut hidden)) = words else {
             continue;
+        };
+        for place in &mut hidden {
+            *place = place.start - words.start..place.end - words.start;
         }
         if outcome.match_count >= request.max_matches {
             outcome.stop("max_matches");
             return;
         }
-        let at = m.start();
-        let len = m.end() - m.start();
         found.push(BodySearchMatch {
             side,
-            offset: at,
-            context: match_context(haystack, at, len, request.context_bytes),
+            offset: m.start(),
+            context: haystack[words].to_string(),
+            hidden,
         });
         outcome.match_count += 1;
     }
@@ -11986,10 +11997,10 @@ pub(crate) mod tests {
         let body = "주문번호 A-9931 확인";
         let at = body.find("A-9931").unwrap();
         for width in 0..8 {
-            let context = super::match_context(body, at, "A-9931".len(), width);
+            let context = &body[super::match_context(body, at, "A-9931".len(), width)];
             assert!(context.contains("A-9931"), "width {width}: {context}");
         }
-        assert_eq!(super::match_context(body, at, 6, 1000), body);
+        assert_eq!(super::match_context(body, at, 6, 1000), 0..body.len());
     }
 
     #[tokio::test]

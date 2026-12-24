@@ -15,7 +15,7 @@ use std::{
 use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
-        hidden::{encoded, in_headers, named, Text, CUT},
+        hidden::{encoded, in_headers, named, tells, Text, CUT},
         pictures, File,
     },
     browser::drive,
@@ -23,8 +23,7 @@ use sniper::{
     not_called::{NotCalled, NotCalledList, NotLoaded},
     recheck::Shows,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
-    service_map_auth::mask,
-    sign_ins,
+    service_map_auth, sign_ins,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -859,7 +858,8 @@ impl Tools {
                 ..Default::default()
             };
             let path = history_search_path(Some(self.session), &args);
-            let found: Value = self.get(&(path + without_tunnels)).await?;
+            let mut found: Value = self.get(&(path + without_tunnels)).await?;
+            self.mask_places(&mut found);
             let matched = found["records_considered"] != 0;
             return Ok((matches_text(&found, limit, search.around()), matched));
         }
@@ -874,6 +874,26 @@ impl Tools {
             text += &format!("There may be more: `before`: {last} goes on.\n");
         }
         Ok((text, true))
+    }
+
+    /// Hides what the server says is hidden in the words around each hit. Those
+    /// in headers are read by their lines, which `around_in_headers` does.
+    fn mask_places(&self, found: &mut Value) {
+        let hits = found["transactions"].as_array_mut().into_iter().flatten();
+        for place in hits.flat_map(|hit| hit["matches"].as_array_mut().into_iter().flatten()) {
+            let side = place["side"].as_str().unwrap_or_default();
+            let hidden = place.get("hidden").filter(|_| !side.ends_with("headers"));
+            let Some(hidden) = hidden.and_then(Value::as_array) else {
+                continue;
+            };
+            let mut words = place["context"].as_str().unwrap_or_default().to_string();
+            for it in hidden.iter().rev() {
+                let at = |end: &str| it[end].as_u64().unwrap_or_default() as usize;
+                let shown = self.stand_in(&words[at("start")..at("end")]);
+                words.replace_range(at("start")..at("end"), &shown);
+            }
+            place["context"] = json!(words);
+        }
     }
 
     /// What a search says of the CONNECT tunnels it left out, as the History
@@ -1347,11 +1367,17 @@ impl Tools {
             Ok(record) => format!("request #{}", record.sequence),
             Err(_) => "its request is no longer in HTTP".to_string(),
         };
+        let returned = finding.title.strip_suffix(" comes back unescaped");
         // The check of a cookie's flags quotes its whole header.
         let evidence = match finding.rule_id.is_empty() && finding.category == "cookie" {
             true => mask("set-cookie", &finding.evidence, &|value| {
                 self.stand_in(value)
             }),
+            // What came back is a value, and its name is in the title alone.
+            _ if returned.is_some_and(|name| tells(name, &finding.evidence, true)) => {
+                let count = finding.evidence.chars().count();
+                format!("({count} characters of the page. Read the response to see it.)")
+            }
             false => actions::shown_evidence(
                 !finding.rule_id.is_empty(),
                 finding
@@ -1862,6 +1888,16 @@ fn picture_text(bytes: &[u8]) -> Option<String> {
     Some(format!(
         "({kind}, {width} × {height} pixels, {length} bytes{why})"
     ))
+}
+
+/// The value of a header as the agent sees it. A short password is told by the
+/// name alone, and nothing finds it later where the name is not beside it.
+fn mask(name: &str, value: &str, stand_in: &dyn Fn(&str) -> String) -> String {
+    let shown = service_map_auth::mask(name, value, stand_in);
+    match shown == value.trim() && tells(name, &shown, true) {
+        true => stand_in(&shown),
+        false => shown,
+    }
 }
 
 fn cut(text: &str, longest: usize) -> String {

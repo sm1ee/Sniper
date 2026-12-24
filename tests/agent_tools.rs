@@ -2550,6 +2550,280 @@ async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {
     assert!(text.contains(&format!("x-example-auth: {asked}")), "{text}");
 }
 
+// The name of each value stands in another field, tag or line than the value,
+// and it is too short to look like anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_value_is_judged_by_its_name_wherever_that_stands() {
+    let fixture = Fixture::start().await;
+    let session = fixture.state.session().await;
+    let part = |head: &str| format!("--b\r\n{head}\r\n\r\n<>\r\n--b--\r\n");
+    let named = "Content-Disposition: form-data; name=\"password\"";
+    let bodies = [
+        ("query", "?user=alice&newPassword=<>", "", String::new()),
+        (
+            "form",
+            "",
+            "application/x-www-form-urlencoded",
+            "user=alice&password=<>".into(),
+        ),
+        (
+            "form-in-form",
+            "",
+            "application/x-www-form-urlencoded",
+            "user%5Bpassword_confirmation%5D=<>&a=1".into(),
+        ),
+        (
+            "json",
+            "",
+            "application/json",
+            r#"{"user":"alice","newPassword":"<>"}"#.into(),
+        ),
+        (
+            "json-token",
+            "",
+            "application/json",
+            r#"{"user":"alice","token":"<>"}"#.into(),
+        ),
+        (
+            "json-in-json",
+            "",
+            "application/json",
+            r#"{"user":{"id":7,"password":"<>"}}"#.into(),
+        ),
+        (
+            "pairs",
+            "",
+            "application/json",
+            r#"[{"name":"user","value":"alice"},{"name":"password","value":"<>"}]"#.into(),
+        ),
+        (
+            "turned",
+            "",
+            "application/json",
+            r#"{"fields":[{"value":"<>","type":"text","name":"token"}],"user":"alice"}"#.into(),
+        ),
+        (
+            "in-a-text",
+            "",
+            "application/json",
+            r#"{"q":"[{\"name\":\"password\",\"value\":\"<>\"}]","user":"alice"}"#.into(),
+        ),
+        (
+            "xml",
+            "",
+            "application/xml",
+            "<user>alice</user><s:Password Type=\"text\"><></s:Password>".into(),
+        ),
+        (
+            "page",
+            "",
+            "text/html",
+            "alice <input name=\"token\" type=hidden value=\"<>\">".into(),
+        ),
+        (
+            "part",
+            "",
+            "multipart/form-data; boundary=b",
+            part(named) + "alice",
+        ),
+        (
+            "typed-part",
+            "",
+            "multipart/form-data; boundary=b",
+            part(&format!("{named}\r\nContent-Type: text/plain")) + "alice",
+        ),
+        (
+            "bare-part",
+            "",
+            "multipart/form-data; boundary=b",
+            part("Content-Disposition: form-data; name=password") + "alice",
+        ),
+    ];
+    let mut secrets = Vec::new();
+    let mut insert = Vec::new();
+    for (at, (place, query, kind, body)) in bodies.iter().enumerate() {
+        let its = char::from(b'A' + at as u8);
+        let sent = format!("Vb7{its}kQ{its}2s");
+        let (header, returned) = (format!("Xy9{its}pL{its}4h"), format!("Zt5{its}mR{its}8r"));
+        secrets.extend([&sent, &header, &returned].map(|it| (*place, it.clone())));
+        let message = |headers: &[(&'static str, &str)], body: &str| {
+            let mut map = HeaderMap::new();
+            for (name, value) in headers {
+                map.append(*name, value.parse().unwrap());
+            }
+            MessageRecord::from_headers_and_body(&map, body.as_bytes(), 4096)
+        };
+        insert.push(TransactionRecord::http(
+            chrono::Utc::now(),
+            "POST".into(),
+            "https".into(),
+            "example.com".into(),
+            format!("/{place}{}", query.replace("<>", &sent)),
+            Some(200),
+            1,
+            message(
+                &[("content-type", kind), ("x-new-password", &header)],
+                &body.replace("<>", &sent),
+            ),
+            Some(message(
+                &[
+                    ("content-type", "application/json"),
+                    ("x-password", &header),
+                ],
+                &format!(r#"{{"id":{at},"apiKey":"{returned}"}}"#),
+            )),
+            vec![],
+            None,
+            None,
+        ));
+    }
+    let count = insert.len();
+    for record in insert {
+        session.store.insert(record).await;
+    }
+
+    let (tools, _messages) = fixture.agent();
+    let mut answers = Vec::new();
+    for (at, (place, ..)) in bodies.iter().enumerate() {
+        let (number, other) = (at + 1, (at + 1) % count + 1);
+        let read = json!({ "operation": "target.service_map.parameters.get", "input":
+            { "origin": "https://example.com", "method": "POST", "path": format!("/{place}") } });
+        for (tool, arguments) in [
+            ("request_read", json!({ "request": number })),
+            (
+                "request_read",
+                json!({ "request": number, "compared_to": other }),
+            ),
+            ("replay_open", json!({ "from": number })),
+            ("action", read),
+        ] {
+            let answer = tools.call(tool, arguments.clone()).await.unwrap();
+            answers.push((format!("{place}: {tool} {arguments}"), answer));
+        }
+    }
+    let map = fixture.get("/api/target/service-map").await.to_string();
+    let evidence = map.split('"').filter(|text| text.starts_with("v1."));
+    let evidence: std::collections::BTreeSet<_> = evidence.collect();
+    for id in evidence {
+        let read = json!({ "operation": "target.service_map.packet.get", "input":
+            { "evidence_id": id, "variant": "current" } });
+        answers.push((
+            "packet".to_string(),
+            tools.call("action", read).await.unwrap(),
+        ));
+    }
+    // The same in what no request of HTTP has.
+    let pairs = |its: char| format!(r#"[{{"name":"token","value":"Vb7{its}kQ{its}2s"}}]"#);
+    let of = |place: &'static str, its: char| (place, format!("Vb7{its}kQ{its}2s"));
+    secrets.extend([
+        of("a frame", 'W'),
+        of("a connection", 'T'),
+        of("a step", 'Q'),
+    ]);
+    let socket = json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "closed_at": null,
+        "duration_ms": null, "scheme": "wss", "host": "example.com", "path": "/live",
+        "status": 101, "notes": [], "response": null,
+        "request": { "headers": [], "body_preview": "", "body_encoding": "utf8", "body_size": 0,
+            "preview_truncated": false, "content_type": null },
+        "frames": [{ "captured_at": "2026-12-23T00:00:00Z", "direction": "client_to_server",
+            "kind": "text", "body_preview": pairs('W') }],
+    });
+    let socket: sniper::model::WebSocketSessionRecord = serde_json::from_value(socket).unwrap();
+    let mut read = vec![("capture.websocket.get", json!(socket.id))];
+    session.websockets.open(socket).await;
+    let (host, port) = fixture.shop.split_once(':').unwrap();
+    let relayed = json!({
+        "target_host": host, "target_port": port.parse::<u16>().unwrap(), "tls": false,
+        "wait_ms": 50, "messages": [STANDARD.encode(pairs('T'))],
+    });
+    let relay = format!("/api/tcp/replay?session_id={}", fixture.session);
+    let relayed: Value = fixture.post(&relay, &relayed).await.json().await.unwrap();
+    read.push(("tcp.get", relayed["id"].clone()));
+    let id = Uuid::new_v4();
+    let step = json!({ "id": Uuid::new_v4(), "label": "Log in", "request": {
+        "scheme": "https", "host": "example.com", "method": "POST", "path": "/login",
+        "headers": [{ "name": "X-New-Password", "value": of("", 'Q').1 }], "body": pairs('Q'),
+        "body_encoding": "utf8", "preview_truncated": false,
+    } });
+    let sequence = json!({ "session_id": fixture.session, "id": id, "name": "Log in",
+        "steps": [step] });
+    let saved = fixture.post("/api/sequences", &sequence).await;
+    assert!(
+        saved.status().is_success(),
+        "{}",
+        saved.text().await.unwrap()
+    );
+    read.push(("sequence.get", json!(id)));
+    for (operation, id) in read {
+        let read = json!({ "operation": operation, "input": { "id": id } });
+        let answer = tools.call("action", read).await.unwrap();
+        assert!(answer.contains(HIDDEN), "{operation}: {answer}");
+        answers.push((operation.to_string(), answer));
+    }
+    // The words around a hit begin in the middle of a value.
+    for (contains, around) in [
+        ("alice", 40),
+        ("alice", 60),
+        ("\",\"", 6),
+        ("--b--", 6),
+        (",\"type", 5),
+        ("\"id\"", 30),
+        ("</s:", 5),
+        ("&a=1", 5),
+    ] {
+        let search = json!({ "contains": contains, "around": around });
+        let answer = tools.call("history_search", search.clone()).await.unwrap();
+        answers.push((format!("history_search {search}"), answer));
+    }
+    let mut told = Vec::new();
+    for (place, answer) in &answers {
+        for (of, secret) in &secrets {
+            // As much of one tells the rest to who guesses.
+            if answer.contains(&secret[secret.len() - 5..]) || answer.contains(&secret[..6]) {
+                told.push(format!(
+                    "{place}\n    {secret} of {of}: {}",
+                    answer.chars().take(1500).collect::<String>()
+                ));
+            }
+        }
+    }
+    assert!(
+        told.is_empty(),
+        "{} are told:\n{}",
+        told.len(),
+        told.join("\n")
+    );
+}
+
+/// The title of a finding names what its evidence is the value of.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_came_back_in_a_page_is_judged_by_the_name_in_the_title() {
+    let fixture = Fixture::start().await;
+    let session = fixture.state.session().await;
+    let html = [("content-type", "text/html")];
+    let id = fixture
+        .answer(200, &html, "<p>Hello Vb7<b>kQ2, <i>Zt5<b>mR8</p>")
+        .await;
+    let mut record = session.store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    record.path = "/hello?password=Vb7%3Cb%3EkQ2&nick=Zt5%3Cb%3EmR8".to_string();
+    session.store.insert(record).await;
+    let rescan = format!("/api/findings/rescan?session_id={}", fixture.session);
+    let rescan = fixture.post(&rescan, &json!({})).await;
+    assert!(rescan.status().is_success());
+    let (tools, _messages) = fixture.agent();
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    for (name, value, is_shown) in [("password", "kQ2", false), ("nick", "mR8", true)] {
+        let title = format!("{name} comes back unescaped");
+        let line = list.lines().find(|line| line.contains(&title));
+        let id = line.unwrap_or_else(|| panic!("{list}")).split(' ').next();
+        let read = json!({ "id": id });
+        let finding = tools.call("findings_read", read).await.unwrap();
+        assert_eq!(finding.contains(value), is_shown, "{finding}");
+    }
+}
+
 /// Sniper keeps the beginning of a very long body, and a value can lie across
 /// where that ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

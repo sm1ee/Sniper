@@ -155,23 +155,51 @@ impl Unseen {
         String::from_utf8(bytes).expect("whole letters")
     }
 
-    /// Whether nothing of a place in a text is hidden.
-    pub fn shows(&self, text: &str, place: Range<usize>, is_head: bool) -> bool {
+    /// The words around a place in a text, and what of them is hidden. They end
+    /// before a value that they would cut, for a part of a short one is told by
+    /// nothing. None when something of the place itself is hidden.
+    pub fn around(
+        &self,
+        text: &str,
+        place: Range<usize>,
+        mut words: Range<usize>,
+        is_head: bool,
+    ) -> Option<(Range<usize>, Vec<Range<usize>>)> {
         // A value that goes on for longer is told by the cut.
         const AROUND: usize = 4 * 1024;
         let (from, to) = match is_head {
             true => (0, text.len()),
             false => (
-                text.floor_char_boundary(place.start.saturating_sub(AROUND)),
-                text.ceil_char_boundary(place.end + AROUND),
+                text.floor_char_boundary(words.start.saturating_sub(AROUND)),
+                text.ceil_char_boundary(words.end + AROUND),
             ),
         };
         let mut part = String::from_iter((from > 0).then_some(CUT));
-        let at = part.len() + place.start - from;
+        let skipped = part.len();
         part += &text[from..to];
         part.extend((to < text.len()).then_some(CUT));
         let head = if is_head { part.len() } else { 0 };
-        self.blank(&part, head)[at..].starts_with(&text[place])
+        let shown = self.blank(&part, head);
+        let is_hidden = |at: usize| {
+            shown.as_bytes().get(at - from + skipped) == Some(&0) && text.as_bytes()[at] != 0
+        };
+        if place.clone().any(is_hidden) {
+            return None;
+        }
+        while words.start > from && is_hidden(words.start - 1) && is_hidden(words.start) {
+            words.start += 1;
+        }
+        while words.end < to && is_hidden(words.end - 1) && is_hidden(words.end) {
+            words.end -= 1;
+        }
+        let mut hidden = Vec::<Range<usize>>::new();
+        for at in words.clone().filter(|at| is_hidden(*at)) {
+            match hidden.last_mut().filter(|last| last.end == at) {
+                Some(last) => last.end += 1,
+                None => hidden.push(at..at + 1),
+            }
+        }
+        Some((words, hidden))
     }
 
     /// Whether a place in a text begins or ends inside of what is hidden.
@@ -266,8 +294,31 @@ static SIGNS_IN: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A field of a multipart form, up to its value.
 static PART: LazyLock<Regex> = LazyLock::new(|| {
-    let part = r#"(?i)[ ;]name=\\*"([^"\\\r\n]+)\\*"(?:\r?\n|\\r\\n){2}"#;
-    Regex::new(part).expect("a valid pattern")
+    let name = r#"(?i)[ ;]name=(?:\\*"([^"\\\r\n]+)\\*"|([a-z0-9_.-]+))(?:;[^\r\n]*?)?"#;
+    let end = r"(?:\r?\n|\\r\\n)";
+    let part = format!(r"{name}(?:{end}[a-z-]+:[^\r\n]*?)*{end}{{2}}");
+    Regex::new(&part).expect("a valid pattern")
+});
+/// The value of an object, or of a tag, whose name is another field of it.
+static VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    let value = r#"(?i)[\s,{"'\\]value\\*["']?\s*[:=]\s*((?:\\*["'])?)"#;
+    Regex::new(value).expect("a valid pattern")
+});
+static ITS_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    let name = r#"(?i)[\s,{"'\\](?:name|key)\\*["']?\s*[:=]\s*\\*["']?([^\s"'\\<>{},]+)"#;
+    Regex::new(name).expect("a valid pattern")
+});
+/// An element of XML, and what it holds.
+static ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    let element = r"(?i)<(?:[a-z0-9_-]+:)?([a-z][a-z0-9_.-]*)(?:\s[^<>]*)?>([^<>…]+)(?:<|…)";
+    Regex::new(element).expect("a valid pattern")
+});
+/// A field of a page in the browser, as `drive::tree` and ego lite write it.
+static ON_A_PAGE: LazyLock<Regex> = LazyLock::new(|| {
+    let role = "(?:textbox|searchbox|combobox|spinbutton)";
+    let sign = r#"(?:@[0-9]+ = "|\[ref=[0-9]+\]: "?)"#;
+    let field = format!(r#"{role} "([^"\n]+)" {sign}((?:[^"\\\n]|\\.)+)"#);
+    Regex::new(&field).expect("a valid pattern")
 });
 /// Where that ends.
 static PART_END: LazyLock<Regex> =
@@ -297,6 +348,8 @@ const LONGEST_LABEL: usize = 1024;
 const DEEPEST: usize = 64;
 /// How far beside it an AWS secret key has its id or its name.
 const BESIDE: usize = 200;
+/// How long an object or a tag is on either side of its value.
+const OBJECT: usize = 1024;
 
 /// How long the value of a field is at least when it signs in, by the name of
 /// the field. None for a name that says nothing of the kind.
@@ -375,6 +428,28 @@ pub fn says_nothing(value: &str, password: bool) -> bool {
         || "string text null none true false undefined required optional hidden function"
             .split(' ')
             .any(|word| word == lower)
+}
+
+/// Whether a value signs in under a name, whose shortest one is given. One that
+/// was `typed` stood in a form or a URL, and nobody sends a label.
+fn is_told(shortest: usize, value: &str, typed: bool) -> bool {
+    let password = shortest < SHORTEST_PART;
+    let counts =
+        password || value.len() >= SHORTEST || !value.bytes().all(|byte| byte.is_ascii_digit());
+    let nothing = match password && typed {
+        true => is_to_fill_in(value),
+        false => says_nothing(value, password),
+    };
+    value.len() >= shortest && counts && !nothing
+}
+
+/// Whether a value signs in by its name, where the two do not stand beside each
+/// other in a text.
+pub fn tells(name: &str, value: &str, typed: bool) -> bool {
+    // `user[password]`
+    let name = name.trim_end_matches(['[', ']']).rsplit('[').next();
+    let shortest = shortest(name.unwrap_or_default(), typed, false);
+    shortest.is_some_and(|shortest| is_told(shortest, value, typed))
 }
 
 /// Whether a text looks like a credential and not like a word, a time, a count
@@ -494,22 +569,13 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         for _ in 0..field.get(7).map_or(1, |depth| depth.len() / 2 + 1) {
             meant = percent_decode(&meant);
         }
-        let counts = shortest < SHORTEST / 2
-            || meant.len() >= SHORTEST
-            || !meant.bytes().all(|byte| byte.is_ascii_digit());
         let shortest = match text[value.end..].starts_with(CUT) {
             true => shortest.min(SHORTEST_PART),
             false => shortest,
         };
-        let password = shortest < SHORTEST_PART;
-        // A form has what somebody typed, and no label. A script's `;a.b=c` and
-        // `a = b` are none.
+        // A script's `;a.b=c` and `a = b` are none that was typed.
         let typed = in_url && spaced.is_empty() && !before.ends_with(';');
-        let nothing = match password && typed {
-            true => is_to_fill_in(&meant),
-            false => says_nothing(&meant, password),
-        };
-        if meant.len() >= shortest && counts && !nothing {
+        if is_told(shortest, &meant, typed) {
             found.push(value);
         }
     }
@@ -529,7 +595,8 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         let from = part.get(0).expect("whole").end();
         let rest = &text[from..];
         let end = PART_END.find(rest).map_or(rest.len(), |end| end.start());
-        if shortest(&part[1], true, false).is_some_and(|shortest| end >= shortest)
+        let name = part.get(1).or(part.get(2)).map_or("", |name| name.as_str());
+        if shortest(name, true, false).is_some_and(|shortest| end >= shortest)
             && !is_to_fill_in(&rest[..end])
         {
             found.push(from..from + end);
@@ -539,6 +606,39 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         let value = cookie.get(1).expect("a value");
         if !says_nothing(value.as_str(), false) {
             found.push(value.range());
+        }
+    }
+    for value in VALUE.captures_iter(text) {
+        let (all, opened) = (value.get(0).expect("whole"), &value[1]);
+        let from = text.floor_char_boundary(all.start().saturating_sub(OBJECT));
+        let before = &text[from..=all.start()];
+        let before = &before[before.rfind(['{', '<']).unwrap_or(before.len())..];
+        let rest = &text[all.end()..];
+        let end = match (opened, before.starts_with('<')) {
+            ("", true) => rest.find(|letter: char| letter.is_whitespace() || letter == '>'),
+            // Code, or a number.
+            ("", false) => None,
+            _ => quoted(rest, opened),
+        };
+        let Some(end) = end else {
+            continue;
+        };
+        let after = &rest[end..rest.ceil_char_boundary(end + OBJECT)];
+        let after = &after[..after.find(['}', '>']).unwrap_or(after.len())];
+        let mut names = [before, after]
+            .into_iter()
+            .flat_map(|part| ITS_NAME.captures_iter(part));
+        if names.any(|name| tells(&name[1], &rest[..end], false)) {
+            found.push(all.end()..all.end() + end);
+        }
+    }
+    let apart = ELEMENT.captures_iter(text).map(|it| (it, false));
+    for (field, typed) in apart.chain(ON_A_PAGE.captures_iter(text).map(|it| (it, true))) {
+        let value = field.get(2).expect("a value");
+        let start = value.end() - value.as_str().trim_start().len();
+        let its = value.as_str().trim();
+        if tells(&field[1], its, typed) {
+            found.push(start..start + its.len());
         }
     }
     // The end of a value whose name was cut off.
@@ -708,11 +808,11 @@ fn without_scheme(text: &str, value: Range<usize>) -> Range<usize> {
     }
 }
 
-/// A name without the end of an escape before it: `%3Fcode`, `\u0026code`,
-/// `\ncode`.
+/// A name without the end of an escape before it: `%3Fcode`, `%5Bcode`,
+/// `\u0026code`, `\ncode`.
 fn without_escape(text: &str, name: Range<usize>) -> Range<usize> {
     let (before, its) = (&text[..name.start], &text[name.clone()]);
-    let encoded = before.strip_suffix('3').is_some_and(|before| {
+    let encoded = before.strip_suffix(['3', '5']).is_some_and(|before| {
         its.starts_with(['f', 'F', 'b', 'B']) && before.trim_end_matches("25").ends_with('%')
     });
     let escape = match its.as_bytes() {
@@ -964,20 +1064,36 @@ mod tests {
         let unseen = Unseen::default();
         let shows = |part: &str| {
             let at = text.find(part).unwrap();
-            unseen.shows(&text, at..at + part.len(), false)
+            let place = at..at + part.len();
+            unseen.around(&text, place.clone(), place, false).is_some()
         };
         assert!(shows("some words") && shows("access_token\":\"") && shows("alice"));
         assert!(!shows("a1B2a1B2") && !shows("token\":\"a1B2"));
         let end = text.rfind("a1B2\"").unwrap();
         let middle = text.find(&long).unwrap() + long.len() / 2;
         for at in [end, middle] {
-            assert!(!unseen.shows(&text, at..at + 4, false), "{at}");
+            let around = unseen.around(&text, at..at + 4, at..at + 4, false);
+            assert!(around.is_none(), "{at}");
         }
         // A short value is told by the name of its header alone.
         let head = format!("X-Note: {words}\nCookie: theme=dark");
         let at = head.len() - 4;
-        assert!(!unseen.shows(&head, at..at + 2, true));
-        assert!(unseen.shows(&head, at - 6..at, true));
+        let around = |place: Range<usize>| unseen.around(&head, place.clone(), place, true);
+        assert!(around(at..at + 2).is_none());
+        assert!(around(at - 6..at).is_some());
+        // The words around a place end before a value they would cut.
+        let text = r#"{"password":"Vb7kQ2","a":1,"token":"Zt5mR8rr"}"#;
+        let at = text.find("\"a\"").unwrap();
+        for width in 1..text.len() {
+            let words = at.saturating_sub(width)..(at + 3 + width).min(text.len());
+            let (words, hidden) = unseen.around(text, at..at + 3, words, false).unwrap();
+            for place in [13..19, 36..44] {
+                let is_whole = words.start <= place.start && place.end <= words.end;
+                let is_out = place.end <= words.start || words.end <= place.start;
+                assert!(is_whole || is_out, "{width}: {words:?}");
+                assert_eq!(hidden.contains(&place), is_whole, "{width}: {hidden:?}");
+            }
+        }
     }
 
     #[test]
@@ -1061,6 +1177,62 @@ mod tests {
         assert_eq!(told(&cut), [HEX]);
         let cut = format!("…{}\",\"expires_in\":3600…", &HEX[4..]);
         assert_eq!(told(&cut), [&HEX[4..]]);
+    }
+
+    #[test]
+    fn a_name_in_another_field_tells_as_one_beside_the_value() {
+        for (name, value, typed, tells) in [
+            ("password", "Vb7kQ2", false, true),
+            ("newPassword", "Xy9pL4sW1", false, true),
+            ("user[password_confirmation]", "Vb7kQ2", true, true),
+            ("tokens[token][]", "tk81Lmz0", true, true),
+            ("X-Password", "correct-horse-battery", true, true),
+            // A label, a place to fill in, one too short, a count, another name.
+            ("password", "Password", false, false),
+            ("password", "Password", true, true),
+            ("password", "<password>", true, false),
+            ("token", "tk81Lmz", false, false),
+            ("token", "20261224", false, false),
+            ("csrf_token", "tk81Lmz0", false, false),
+            ("user[name]", "tk81Lmz0", true, false),
+            ("password_hint", "tk81Lmz0", true, false),
+        ] {
+            assert_eq!(super::tells(name, value, typed), tells, "{name}: {value}");
+        }
+        for text in [
+            r#"[{"name":"user","value":"alice"},{"name":"password","value":"<>"}]"#,
+            r#"[{"value":"<>","type":"text","name":"token"},{"name":"user","value":"alice"}]"#,
+            r#"{ "key" : "api_key", "name" : "Key", "value" : "<>" }"#,
+            r#"{"body":"{\"name\":\"password\",\"value\":\"<>\"}"}"#,
+            "f({name:'password',value:'<>'})",
+            "<input name=\"token\" type=hidden value=\"<>\"> <b>alice</b>",
+            "<input value='<>' name='token'/>",
+            "<input type=hidden name=token value=<>>",
+            "<password><></password>",
+            "<s:Envelope><wsse:Password Type=\"a#b\">\n <>\n</wsse:Password></s:Envelope>",
+            "…<password><>…",
+            "--b\r\nContent-Type: text/plain\r\nContent-Disposition: form-data; name=password\r\n\r\n<>\r\n",
+            "; name=\"password\"; charset=utf-8\r\nContent-Type: text/plain\r\n\r\n<>\r\n--b--",
+            r#"{"body":"; name=\"token\"\r\nContent-Type: text/plain\r\n\r\n<>\r\n--b"}"#,
+            "?user%5Bpassword_confirmation%5D=<>&a=1",
+            "textbox \"API token\" @12 = \"<>\" required",
+            "- textbox \"Your password\" [ref=24]: <>\n- button \"Save\"",
+        ] {
+            let text = text.replace("<>", "Vb7kQ2mZ");
+            assert_eq!(told(&text), ["Vb7kQ2mZ"], "{text}");
+        }
+        for text in [
+            r#"[{"name":"password","value":"Password"},{"name":"user","value":"Vb7kQ2mZ"}]"#,
+            r#"{"name":"password","label":"x"},{"name":"user","value":"Vb7kQ2mZ"}"#,
+            "f({name:'password',value:e.pass1})",
+            "<input name=password type=password><input name=q value=Vb7kQ2mZ>",
+            "<password>Your password</password><td>password</td><td>Vb7kQ2mZ</td>",
+            "<token></token><user>Vb7kQ2mZ</user>",
+            "heading \"Change password\" [ref=4]: Vb7kQ2mZ",
+            "; name=\"password\"\r\n\r\n\r\nVb7kQ2mZ",
+        ] {
+            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
     }
 
     #[test]
