@@ -13660,7 +13660,8 @@ mod tests {
             .iter()
             .flat_map(|text| [text.as_str(), text.as_str()])
             .collect();
-        expected.push("close");
+        // The client's, and the server's answer to it.
+        expected.extend(["close", "close"]);
         assert_eq!(frames, expected.into_iter().enumerate().collect::<Vec<_>>());
         // A replay of the journal drops what is out of order.
         let reloaded = state.sessions.load_context(session.id()).unwrap();
@@ -13734,16 +13735,21 @@ mod tests {
             (WebSocketMessage::text("late"), false),
             (WebSocketMessage::Close(None), true),
         ] {
-            let mut from = futures_util::stream::iter([Ok(message)]);
+            // Open after it, as a socket is.
+            let mut from =
+                futures_util::stream::iter([Ok(message)]).chain(futures_util::stream::pending());
+            let not_passed_on = AtomicUsize::new(0);
             let relay = relay_websocket_frames(
                 &mut from,
                 &mut near,
                 WebSocketFrameDirection::ClientToServer,
                 None,
+                &not_passed_on,
             );
             let ended = tokio::time::timeout(Duration::from_millis(100), relay).await;
             assert_eq!(matches!(ended, Ok(Ok(None))), ends, "{ended:?}");
             assert_eq!(ended.is_err(), !ends);
+            assert_eq!(not_passed_on.into_inner(), usize::from(!ends));
         }
     }
 
