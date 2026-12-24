@@ -61,13 +61,16 @@ function fixture() {
     "syncCaptureSettingsForm", "proxySettingsDirty", "proxySettingsFormValues",
     "postRuntimeSettings", "currentSessionId", "strictIntegerInRange", "isValidIpLiteral",
     "normalizeIpLiteralForSettings", "validateOastServerUrlForSettings",
+    "putChangesOnTopOfStored", "listOnTopOfStored", "requireOkResponse",
   ], {
+    sessionQueryPath: (url) => url,
     state, els, document,
     localStorage: { getItem: () => null }, OAST_TOKEN_REDACTION: "********",
     renderUpstreamPeerSettings() {}, renderHistoryRetentionSettings() {}, formatSize: String, formatTimestamp: String,
     expectedActiveSessionIdForWrite: (id) => id, renderInterceptStatus() {}, invalidateVisibleEntriesCache() {},
     scheduleRefresh() {}, loadSettings: async () => {}, URL,
     fetch: async (url, init) => {
+      if (!init) return { ok: true, json: async () => structuredClone(state.runtime) };
       const body = JSON.parse(init.body);
       posts.push({ url, body });
       return { ok: true, json: async () => ({ ...state.runtime, ...body }) };
@@ -287,7 +290,8 @@ function serverFixture() {
   const server = { ...f.state.settings, runtime: { ...f.state.runtime, oast_token: "********" }, active_session: { id: "s-1" }, proxy_online: true };
   const other = loadFunctions(["loadSettings", "_applySettings", "renderProxySettings", "renderOastSettingsControls", "proxySettingsFromRuntime",
     "saveProxySettings", "syncCaptureSettingsForm", "proxySettingsDirty", "proxySettingsFormValues", "postRuntimeSettings", "currentSessionId",
-    "strictIntegerInRange", "isValidIpLiteral", "normalizeIpLiteralForSettings", "validateOastServerUrlForSettings"], {
+    "strictIntegerInRange", "isValidIpLiteral", "normalizeIpLiteralForSettings", "validateOastServerUrlForSettings",
+    "putChangesOnTopOfStored", "listOnTopOfStored", "requireOkResponse"], {
     ...Object.fromEntries(["renderUpstreamPeerSettings", "renderHistoryRetentionSettings", "renderInterceptStatus", "invalidateVisibleEntriesCache",
       "scheduleRefresh", "syncHttpCapturePill", "updateProxyStatusIndicator", "updateRemoteUiIndicator", "renderDashboard", "renderSessionFeed",
       "resetFindingsUiState"].map(name => [name, () => {}])),
@@ -295,7 +299,7 @@ function serverFixture() {
     formatSize: String, formatTimestamp: String, escapeHtml: String, expectedActiveSessionIdForWrite: (id) => id,
     sessionQueryPath: (path) => path, URL, WorkspaceSessionMismatchError: class extends Error {},
     fetch: async (url, init) => {
-      if (!init) return { ok: true, json: async () => structuredClone(server) };
+      if (!init) return { ok: true, json: async () => structuredClone(url === "/api/runtime" ? server.runtime : server) };
       const body = JSON.parse(init.body);
       f.posts.push({ url, body });
       if (url === "/api/startup-settings") {
@@ -373,7 +377,40 @@ test("a new read of the settings keeps what was typed and shows what others chan
   assert.equal(f.value("proxyChainBypassHosts"), "agent.example.com");
   await f.c.saveProxySettings();
   const { session_id, expected_active_session_id, ...sent } = f.posts[0].body;
-  assert.deepEqual(sent, { upstream_insecure: false, passthrough_hosts: ["typed.example.com"] });
+  assert.deepEqual(sent, { upstream_insecure: false, passthrough_hosts: ["typed.example.com", "other.example.com"] });
+});
+
+// `sniper-cli` adds to a list while the screen is open. The form was filled
+// before that, and its Save put back the old list with one more entry.
+test("a save changes a list that another client changed, and does not put the old one back", async () => {
+  const f = serverFixture();
+  const to = (host, server = "192.0.2.10") => ({ host, server });
+  f.server.runtime.connect_elsewhere = [to("one.example.com"), to("two.example.com"), to("*.example.com")];
+  f.server.runtime.passthrough_hosts = ["one.example.com"];
+  f.server.runtime.upstream_bypass_hosts = ["one.example.com", "two.example.com"];
+  Object.assign(f.element("connectElsewhereRows"), { children: [] });
+  await f.c.loadSettings();
+  const elsewhere = f.element("connectElsewhere");
+  // Here: the first goes to another server, the second goes away, one is added.
+  elsewhere.value = JSON.stringify([to("one.example.com", "192.0.2.20"), to("*.example.com"), to("mine.example.org")]);
+  f.element("proxySettingPassthroughHosts").value = "one.example.com\nmine.example.com";
+  f.element("proxyChainBypassHosts").value = "two.example.com";
+  f.element("proxyChainEnabled").checked = true;
+  // There: two are added, one of them above the pattern that would take it.
+  Object.assign(f.server.runtime, {
+    connect_elsewhere: [to("one.example.com"), to("two.example.com"), to("cli.example.com"), to("*.example.com"), to("cli.example.org")],
+    passthrough_hosts: ["one.example.com", "cli.example.com"],
+    upstream_bypass_hosts: ["one.example.com", "two.example.com", "cli.example.com"],
+    upstream_proxy: { enabled: false, url: "http://proxy.example.com:3128", username: "cli", password: "********" },
+  });
+  await f.c.saveProxySettings();
+  assert.deepEqual(f.server.runtime.connect_elsewhere, [to("one.example.com", "192.0.2.20"), to("cli.example.com"), to("*.example.com"),
+    to("mine.example.org"), to("cli.example.org")]);
+  assert.deepEqual(f.server.runtime.passthrough_hosts, ["one.example.com", "mine.example.com", "cli.example.com"]);
+  assert.deepEqual(f.server.runtime.upstream_bypass_hosts, ["two.example.com", "cli.example.com"]);
+  assert.deepEqual(f.server.runtime.upstream_proxy, { enabled: true, url: "http://proxy.example.com:3128", username: "cli", password: "********" });
+  assert.equal(f.value("proxySettingPassthroughHosts"), "one.example.com\nmine.example.com\ncli.example.com", "the form shows what is stored");
+  assert.equal(f.c.proxySettingsDirty(), false);
 });
 
 test("Revert drops what was typed, and typing during a save is not part of it", async () => {

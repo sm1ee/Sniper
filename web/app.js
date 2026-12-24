@@ -19793,9 +19793,9 @@ function renderProxySettings() {
 
 // The proxy form as it stands, in the shape proxySettingsFromRuntime gives,
 // so a form left alone compares equal to what was loaded.
-function proxySettingsFormValues() {
-  const value = (id) => document.getElementById(id)?.value ?? "";
-  const checked = (id) => Boolean(document.getElementById(id)?.checked);
+function proxySettingsFormValues(field = (input) => input) {
+  const value = (id) => field(document.getElementById(id))?.value ?? "";
+  const checked = (id) => Boolean(field(document.getElementById(id))?.checked);
   const list = (id) => value(id).split("\n").map((line) => line.trim()).filter(Boolean);
   return {
     websocket_capture_enabled: checked("proxySettingWebsocketCapture"),
@@ -19814,6 +19814,39 @@ function proxySettingsFormValues() {
     oast_server_url: value("proxySettingOastServerUrl"),
     oast_polling_interval_secs: Number(value("proxySettingOastInterval").trim()) || 5,
   };
+}
+
+// What the person changed in a list since it was filled, on top of what is
+// stored now. An entry that another client added keeps its place before the one
+// it stood above, as the first that fits a host decides.
+function listOnTopOfStored(filled, form, stored) {
+  const has = (list, entry) => list.some((other) => JSON.stringify(other) === JSON.stringify(entry));
+  const list = form.filter((entry) => !has(filled, entry) || has(stored, entry));
+  let at = list.length;
+  for (const entry of [...stored].reverse()) {
+    const place = list.findIndex((other) => (other.host ?? other) === (entry.host ?? entry));
+    if (place >= 0) at = place;
+    else if (!has(filled, entry)) list.splice(at, 0, entry);
+  }
+  return list;
+}
+
+// A write replaces these whole, and sniper-cli may have changed them since the
+// form was filled.
+async function putChangesOnTopOfStored(update, sessionId) {
+  const lists = ["passthrough_hosts", "upstream_bypass_hosts", "connect_elsewhere"].filter((key) => update[key]);
+  if (!lists.length && !update.upstream_proxy) return;
+  const response = await fetch(sessionQueryPath("/api/runtime", sessionId));
+  await requireOkResponse(response, "Could not load the runtime settings.");
+  const stored = proxySettingsFromRuntime(await response.json());
+  const filled = proxySettingsFormValues((input) => {
+    const { key, value } = state.proxySettingsFilled?.get(input) || {};
+    return { [key]: value };
+  });
+  for (const key of lists) update[key] = listOnTopOfStored(filled[key], update[key], stored[key]);
+  for (const key of Object.keys(update.upstream_proxy || {})) {
+    if (update.upstream_proxy[key] === filled.upstream_proxy[key]) update.upstream_proxy[key] = stored.upstream_proxy[key];
+  }
 }
 
 function proxySettingsDirty() {
@@ -26500,6 +26533,7 @@ async function saveProxySettings() {
   } else if (oastProvider !== "boast" && oastTokenValue && oastTokenValue !== OAST_TOKEN_REDACTION) {
     runtimeUpdate.oast_token = oastTokenValue;
   }
+  await putChangesOnTopOfStored(runtimeUpdate, sessionId);
 
   let startupResult = currentStartup;
   if (startupChanged) {
