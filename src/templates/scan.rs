@@ -2066,7 +2066,9 @@ impl Run {
                         job.sent += 1;
                         job.failed += 1;
                         job.log(ScanLogEntry {
-                            error: Some(message.chars().take(200).collect()),
+                            // The address is at its end, and Windows needs
+                            // 190 characters to say "connection refused".
+                            error: Some(message.chars().take(400).collect()),
                             record_id,
                             ..entry
                         });
@@ -4370,7 +4372,8 @@ mod tests {
             assert_eq!(job.recent.len(), 2);
             for entry in &job.recent {
                 let error = entry.error.as_deref().unwrap();
-                let reason = match entry.url.contains(":1/") {
+                // Windows takes two seconds to refuse a connection.
+                let reason = match entry.url.contains(":1/") && !cfg!(windows) {
                     true => "Upstream request failed",
                     false => "timed out after 300ms",
                 };
