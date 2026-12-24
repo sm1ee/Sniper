@@ -69,6 +69,40 @@ test("what is pasted into a step keeps its CRLFs", () => {
   assert.equal(step.request.body, body.replace("v", "1\r\n2"));
 });
 
+test("a step has its CRLFs again after Undo and Redo, and keeps those of a drop", () => {
+  const lf = (text) => text.replace(/\r\n?/g, "\n");
+  const raw = "POST / HTTP/1.1\nHost: example.com\n\nold", body = "--x\r\n\r\nv\r\n--x--\r\n", pasted = raw.replace("old", body);
+  const opened = (text) => {
+    const f = fixture([{ id: "1", label: "", request: { raw: text }, extractions: [] }], [lf(text)]);
+    const area = Object.assign(f.cards[0].parts[".step-request-text"],
+      { classList: { contains: (name) => name === "step-request-text" }, closest: () => ({ dataset: { stepIdx: "0" } }) });
+    const input = (value, inputType) => {
+      area.value = lf(value);
+      f.context.keepSequencePaste({ type: "input", target: area, inputType });
+      f.context.syncSequenceStepFromDom();
+      return f.state.editingSequence.steps[0].request_text;
+    };
+    return { ...f, area, input };
+  };
+
+  const f = opened(raw);
+  Object.assign(f.area, { selectionStart: 0, selectionEnd: raw.length });
+  f.context.keepSequencePaste({ type: "paste", target: f.area, clipboardData: { getData: () => pasted } });
+  assert.equal(f.input(pasted, "insertFromPaste"), pasted);
+  assert.equal(f.input(raw, "historyUndo"), raw);
+  assert.equal(f.input(pasted, "historyRedo"), pasted);
+
+  const captured = opened(pasted);
+  assert.equal(captured.input("", "deleteContentBackward"), "");
+  assert.equal(captured.input(pasted, "historyUndo"), pasted);
+
+  // The field selects what was dropped, and says only then where it went.
+  const drop = opened(raw), at = raw.indexOf("old");
+  drop.context.keepSequencePaste({ type: "drop", target: drop.area, dataTransfer: { getData: () => body } });
+  Object.assign(drop.area, { selectionStart: at, selectionEnd: at + lf(body).length });
+  assert.equal(drop.input(raw.replace("old", `${body}old`), "insertFromDrop"), raw.replace("old", `${body}old`));
+});
+
 test("a step says where it connects when that is not its host", () => {
   const request = { raw: "GET / HTTP/1.1\nHost: www.example.com", scheme: "https", host: "www.example.com" };
   const target = { scheme: "https", host: "origin.example.com", port: "443" };

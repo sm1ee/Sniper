@@ -25725,14 +25725,23 @@ function sequenceStoredText(step, before, shown) {
 }
 
 // A text field makes every break "\n". This is the text with those of what is
-// pasted, for the sync of the input that follows.
+// pasted or dropped, for the sync of the input that follows.
 function keepSequencePaste(event) {
-  const area = event.target, pasted = event.clipboardData?.getData("text/plain");
+  const area = event.target, dropped = event.inputType === "insertFromDrop" && area._dropped;
+  if (event.type === "drop") area._dropped = event.dataTransfer?.getData("text/plain");
+  const pasted = dropped || event.clipboardData?.getData("text/plain");
   if (!pasted?.includes("\r") || !area.classList.contains("step-request-text")) return;
   const step = state.editingSequence.steps[Number(area.closest(".sequence-step-card").dataset.stepIdx)];
   const source = sequenceShownText(step, step.request_text ?? buildEditableRawRequest(step.request));
-  const shown = withLineEndingsOf(source, area.value);
-  const [from, to] = [area.selectionStart, area.selectionEnd].map((at) => fuzzerRawOffsetForEditorOffset(shown, at));
+  let { value, selectionStart: start, selectionEnd: end } = area;
+  if (dropped) {
+    // Its input alone says where it went: it is in the text and ends at the caret.
+    start = end - dropped.replace(/\r\n?/g, "\n").length;
+    value = value.slice(0, start) + value.slice(end);
+    end = start;
+  }
+  const shown = withLineEndingsOf(source, value);
+  const [from, to] = [start, end].map((at) => fuzzerRawOffsetForEditorOffset(shown, at));
   area._pastedText = shown.slice(0, from) + pasted + shown.slice(to);
 }
 
@@ -25750,7 +25759,11 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
       const previousText = step.request_text ?? buildEditableRawRequest(step.request);
-      const shown = reqTextarea._pastedText ?? sequenceShownText(step, previousText);
+      const source = sequenceShownText(step, previousText);
+      // Undo and Redo bring back a text whose CRs the one before them lacks.
+      if (source.includes("\r")) reqTextarea._hadCr = source;
+      const back = reqTextarea._hadCr?.replace(/\r\n?/g, "\n") === reqTextarea.value;
+      const shown = reqTextarea._pastedText ?? (back ? reqTextarea._hadCr : source);
       delete reqTextarea._pastedText;
       const text = step.binary_body_blocked ? reqTextarea.value
         : sequenceStoredText(step, previousText, withLineEndingsOf(shown, reqTextarea.value));
@@ -26272,7 +26285,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
         syncSequenceStepFromDom({ allowInvalidRequests: true });
         markSequenceDraftDirty();
       };
-      stepsContainer.addEventListener("paste", keepSequencePaste);
+      for (const type of ["paste", "drop", "input"]) stepsContainer.addEventListener(type, keepSequencePaste);
       stepsContainer.addEventListener("input", markSequenceDirty);
       stepsContainer.addEventListener("change", markSequenceDirty);
     }
