@@ -648,7 +648,8 @@ Check the owner.
             (
                 "Connection string with password detected in response",
                 "Server=db",
-                "Server=db.example.com;User ID=sa;Password=Sunshine;Encrypt=True".to_string(),
+                "Server=db.example.com;User ID=sa;Password=Sunshine2Sunshine2;Encrypt=True"
+                    .to_string(),
                 "Server=db.example.com;User ID=sa;Password=[hidden];Encrypt=True".to_string(),
             ),
             (
@@ -661,7 +662,7 @@ Check the owner.
                 "Password detected in response",
                 "password",
                 "{\"password\":\"correct horse 9 battery\",\"id\":1}".to_string(),
-                "{\"password\":\"corr[hidden]\",\"id\":1}".to_string(),
+                "{\"password\":\"[hidden]\",\"id\":1}".to_string(),
             ),
             (
                 "Azure Storage/SAS Key detected in response",

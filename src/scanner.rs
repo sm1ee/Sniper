@@ -2903,11 +2903,17 @@ pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>>
             }
             let goes_on = |letter: char| letter.is_ascii_alphanumeric() || "_-+/=".contains(letter);
             let more = rest.find(|letter| !goes_on(letter)).unwrap_or(rest.len());
-            found.push(start..secret.end() + more);
+            // The beginning of a password tells no kind, and helps to guess it.
+            let to = if label == "Password" {
+                &mut whole
+            } else {
+                &mut found
+            };
+            to.push(start..secret.end() + more);
         }
     }
     let passwords = CONNECTION_STRING_PASSWORD.captures_iter(text);
-    found.extend(passwords.map(|it| it.name("value").expect("a password").range()));
+    whole.extend(passwords.map(|it| it.name("value").expect("a password").range()));
     found.extend(JWT.find_iter(text).map(|it| it.range()));
     found.extend(leaks::aws_key(text).map(|(_, secret)| secret));
     if title == leaks::RESIDENT_NUMBER {
