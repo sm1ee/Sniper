@@ -15,7 +15,7 @@ For installation see [README.md](../../README.md); for design see
 the same server without the window. Both take proxy traffic on `127.0.0.1:8080`.
 `sniper` serves the UI and local API on `127.0.0.1:23001`. `sniper-desktop` takes
 a free port on each run unless `SNIPER_UI_ADDR` sets one, and shows it as
-**UI listener** under **Capture ▸ Settings ▸ Runtime details**.
+**UI listener** under **Capture ▸ Settings ▸ Runtime**.
 
 Sniper locks its data directory, so a second instance on it exits with
 `another Sniper runtime is already using data dir ...`. Try the steps below on a

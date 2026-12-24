@@ -17,7 +17,7 @@ proceso. `sniper` es el mismo servidor sin ventana. Ambos aceptan tráfico del
 proxy en `127.0.0.1:8080`. `sniper` sirve la interfaz y la API local en
 `127.0.0.1:23001`. `sniper-desktop` toma un puerto libre en cada arranque salvo
 que `SNIPER_UI_ADDR` fije uno, y lo muestra como **UI listener** en
-**Capture ▸ Settings ▸ Runtime details**.
+**Capture ▸ Settings ▸ Runtime**.
 
 Sniper bloquea su directorio de datos, así que una segunda instancia sobre el
 mismo directorio sale con

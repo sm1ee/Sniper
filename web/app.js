@@ -1033,8 +1033,8 @@ for (const id of `
   websocketDetailTitle websocketRequestView websocketResponseView websocketFramesBody
   frameDetailPanel frameDetailResizer frameDetailMeta frameDetailBody frameDetailClose
   refreshWebsocketsButton websocketWorkbench websocketHandshakeColumn websocketFramesColumn
-  websocketSplitResizer websocketStackResizer proxySettingIntercept proxySettingWebsocketCapture
-  proxySettingUpstreamInsecure proxySettingScopePatterns proxySettingPassthroughHosts
+  websocketSplitResizer websocketStackResizer proxySettingWebsocketCapture
+  proxySettingUpstreamInsecure proxySettingPassthroughHosts
   proxyChainBypassHosts proxySettingOastClearToken proxySettingOastTokenHint proxySettingBindHost
   proxySettingPort proxySettingListenerHelp saveProxySettingsButton reloadProxySettingsButton
   openCertFolderButton proxySettingsProxyAddr proxySettingsNextProxyAddr proxySettingsUiAddr
@@ -1188,7 +1188,6 @@ const WEBSOCKET_STACK_MIN_HEIGHTS = {
 
 const LAYOUT_TEXTAREA_IDS = [
   "interceptRequestEditor",
-  "proxySettingScopePatterns",
   "proxySettingPassthroughHosts",
   "proxyChainBypassHosts",
   "fuzzerPayloadsEditor",
@@ -19024,10 +19023,8 @@ function renderProxySettings() {
   for (const [id, key] of [["proxyChainUrl", "url"], ["proxyChainUsername", "username"], ["proxyChainPassword", "password"]]) {
     fillProxySetting(document.getElementById(id), chain[key] || "");
   }
-  fillProxySetting(els.proxySettingIntercept, Boolean(state.runtime.intercept_enabled));
   fillProxySetting(els.proxySettingWebsocketCapture, Boolean(state.runtime.websocket_capture_enabled));
   fillProxySetting(els.proxySettingUpstreamInsecure, state.runtime.upstream_insecure !== false);
-  fillProxySetting(els.proxySettingScopePatterns, (state.runtime.scope_patterns || []).join("\n"));
   fillProxySetting(els.proxySettingPassthroughHosts, (state.runtime.passthrough_hosts || []).join("\n"));
   fillProxySetting(els.proxyChainBypassHosts, (state.runtime.upstream_bypass_hosts || []).join("\n"));
   if (startup) {
@@ -19060,7 +19057,6 @@ function proxySettingsFormValues() {
   const checked = (id) => Boolean(document.getElementById(id)?.checked);
   const list = (id) => value(id).split("\n").map((line) => line.trim()).filter(Boolean);
   return {
-    intercept_enabled: checked("proxySettingIntercept"),
     websocket_capture_enabled: checked("proxySettingWebsocketCapture"),
     upstream_insecure: checked("proxySettingUpstreamInsecure"),
     upstream_proxy: {
@@ -19069,7 +19065,6 @@ function proxySettingsFormValues() {
       username: value("proxyChainUsername"),
       password: value("proxyChainPassword"),
     },
-    scope_patterns: list("proxySettingScopePatterns"),
     passthrough_hosts: list("proxySettingPassthroughHosts"),
     upstream_bypass_hosts: list("proxyChainBypassHosts"),
     oast_enabled: checked("proxySettingOastEnabled"),
@@ -19106,7 +19101,6 @@ function proxySettingsFromRuntime(runtime) {
   const chain = runtime?.upstream_proxy || {};
   const list = (values) => (values || []).map((value) => String(value).trim()).filter(Boolean);
   return {
-    intercept_enabled: Boolean(runtime?.intercept_enabled),
     websocket_capture_enabled: Boolean(runtime?.websocket_capture_enabled),
     upstream_insecure: runtime?.upstream_insecure !== false,
     upstream_proxy: {
@@ -19115,7 +19109,6 @@ function proxySettingsFromRuntime(runtime) {
       username: chain.username || "",
       password: chain.password || "",
     },
-    scope_patterns: list(runtime?.scope_patterns),
     passthrough_hosts: list(runtime?.passthrough_hosts),
     upstream_bypass_hosts: list(runtime?.upstream_bypass_hosts),
     oast_enabled: Boolean(runtime?.oast_enabled),
@@ -25111,7 +25104,6 @@ async function saveProxySettings() {
   // Accepted, these are what the form was filled with. What is typed while the
   // save runs is not part of it.
   const submitted = new Map([...(state.proxySettingsFilled || [])].map(([input, { key }]) => [input, { key, value: input[key] }]));
-  const scopePatterns = scopePatternLines(els.proxySettingScopePatterns.value);
   const passthroughHosts = els.proxySettingPassthroughHosts.value
     .split("\n")
     .map((line) => line.trim())
@@ -25161,7 +25153,6 @@ async function saveProxySettings() {
   const runtimeUpdate = {
     session_id: sessionId,
     expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
-    intercept_enabled: els.proxySettingIntercept.checked,
     websocket_capture_enabled: els.proxySettingWebsocketCapture.checked,
     upstream_insecure: els.proxySettingUpstreamInsecure.checked,
     upstream_proxy: {
@@ -25170,7 +25161,6 @@ async function saveProxySettings() {
       username: document.getElementById("proxyChainUsername").value,
       password: document.getElementById("proxyChainPassword").value,
     },
-    scope_patterns: scopePatterns,
     passthrough_hosts: passthroughHosts,
     upstream_bypass_hosts: bypassHosts,
     oast_enabled: document.getElementById("proxySettingOastEnabled")?.checked ?? false,
@@ -25179,16 +25169,9 @@ async function saveProxySettings() {
     oast_polling_interval_secs: oastInterval,
   };
   // Only what was changed in this form: a setting another client changed since
-  // it was filled, sniper-cli turning intercept on or an agent's scope edit,
-  // would otherwise be put back by a save of something else.
+  // it was filled would otherwise be put back by a save of something else.
   for (const [key, shown] of Object.entries(state.proxySettingsShown || {})) {
     if (JSON.stringify(runtimeUpdate[key]) === JSON.stringify(shown)) delete runtimeUpdate[key];
-  }
-  // The Scope screen, sniper-cli and an agent change this list as well. Typed in,
-  // the field keeps what it was filled with, and the save began from that.
-  const scopeFilled = state.proxySettingsFilled?.get(els.proxySettingScopePatterns);
-  if (runtimeUpdate.scope_patterns && scopeFilled) {
-    runtimeUpdate.expected_scopes = [{ scope_patterns: scopePatternLines(scopeFilled.value) }];
   }
   if (
     state.oastTokenClearPending ||
@@ -25198,11 +25181,6 @@ async function saveProxySettings() {
     runtimeUpdate.oast_token = "";
   } else if (oastProvider !== "boast" && oastTokenValue && oastTokenValue !== OAST_TOKEN_REDACTION) {
     runtimeUpdate.oast_token = oastTokenValue;
-  }
-
-  if (runtimeUpdate.intercept_enabled === false) {
-    await forwardInterceptEdits();
-    if (sessionId !== currentSessionId()) return currentStartup;
   }
 
   let startupResult = currentStartup;

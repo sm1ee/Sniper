@@ -85,7 +85,6 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["saveTargetScope", "renderTarget"].includes(name))) {
     names = [...new Set([...names, ...["scopeLists", "scopePatternLines", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
   }
-  if (names.includes("saveProxySettings")) names = [...new Set([...names, "scopePatternLines"])];
   // A refused save of the Replace rules reads them again.
   if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
     names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
@@ -287,9 +286,9 @@ function loadFunctions(names, globals = {}) {
   context.HISTORY_BODY_HITS_MAX = 5000;
   // Forward and the queue's menu read a held message from its editor, and
   // whatever changes the selection keeps an edit that is there.
-  for (const name of ["toggleIntercept", "saveProxySettings"]) {
-    if (names.includes(name) && !names.includes("loadIntercepts")) context.forwardInterceptEdits ??= async () => {};
-    else if (names.includes(name)) names = [...new Set([...names, "forwardInterceptEdits"])];
+  if (names.includes("toggleIntercept")) {
+    if (!names.includes("loadIntercepts")) context.forwardInterceptEdits ??= async () => {};
+    else names = [...new Set([...names, "forwardInterceptEdits"])];
   }
   const interceptDraftCallers = [...interceptQueueCallers, "runInterceptMenuAction", "selectInterceptQueueItem",
     "takeInterceptDraftRecovery", "handleInterceptDraftReadFailure", "reconcileRequestInterceptSelection", "reconcileResponseInterceptSelection"];

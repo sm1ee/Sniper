@@ -919,7 +919,6 @@
           <section class="proxy-panel hidden capture-settings" id="proxySettingsPanel">
             <nav class="capture-settings-nav" aria-label="Capture settings sections">
               <button type="button" data-settings-jump="captureSettingsProxy">Proxy</button>
-              <button type="button" data-settings-jump="captureSettingsScope">Scope</button>
               <button type="button" data-settings-jump="captureSettingsChain">Proxy chain</button>
               <button type="button" data-settings-jump="captureSettingsOast">OAST</button>
               <button type="button" data-settings-jump="tcpSettingsSection">TCP</button>
@@ -942,18 +941,9 @@
                   <option value="0.0.0.0">Other devices too</option>
                   <option value="::1">This machine only</option>
                 </datalist>
-                <label class="capture-settings-row"><span class="capture-settings-label">Intercept requests</span><input class="switch-input" id="proxySettingIntercept" type="checkbox" role="switch" /></label>
                 <label class="capture-settings-row"><span class="capture-settings-label">Capture WebSocket frames</span><input class="switch-input" id="proxySettingWebsocketCapture" type="checkbox" role="switch" /></label>
                 <label class="capture-settings-row"><span class="capture-settings-label">Update Content-Length after a body edit</span><input class="switch-input" id="proxySettingAutoContentLength" type="checkbox" role="switch" checked /></label>
                 <label class="capture-settings-row"><span class="capture-settings-label">Accept invalid upstream TLS certificates</span><input class="switch-input" id="proxySettingUpstreamInsecure" type="checkbox" role="switch" /></label>
-              </section>
-
-              <section class="capture-settings-section" id="captureSettingsScope" aria-labelledby="captureSettingsScopeTitle">
-                <h2 id="captureSettingsScopeTitle">Scope</h2>
-                <label class="capture-settings-row capture-settings-stacked">
-                  <span class="capture-settings-label">In scope</span>
-                  <textarea id="proxySettingScopePatterns" rows="3" placeholder="All hosts"></textarea>
-                </label>
                 <label class="capture-settings-row capture-settings-stacked">
                   <span class="capture-settings-label">TLS passthrough</span>
                   <textarea id="proxySettingPassthroughHosts" rows="2" placeholder="None"></textarea>
