@@ -239,6 +239,24 @@ impl Bench {
             .await;
     }
 
+    /// Sends what follows through a chain of that kind, which leads all of it to
+    /// `site`, and gives what the chain is asked for.
+    async fn goes_through(&self, through: &str, site: &Site) -> Arc<Mutex<Vec<String>>> {
+        let (proxy, asked) = match through {
+            "http" => chain_to(site.addr).await,
+            _ => socks_to(site.addr).await,
+        };
+        let url = match through {
+            "no proxy" => String::new(),
+            _ => format!("{through}://{proxy}"),
+        };
+        let chain = json!({ "upstream_proxy": {
+            "enabled": !url.is_empty(), "url": url, "username": "", "password": "",
+        }});
+        self.post("/api/runtime", chain).await;
+        asked
+    }
+
     async fn holds(&self, holds: bool) {
         let holds = json!({ "intercept_enabled": holds, "intercept_scope_only": false });
         self.post("/api/runtime", holds).await;
@@ -529,7 +547,8 @@ async fn a_send_to_a_target_asks_it_by_its_own_name_whatever_host_says() {
 }
 
 // A client that looks names up itself opens its tunnel to an address and asks
-// for the site by name in TLS. Both stay, whatever `Host` becomes.
+// for the site by name in TLS. Both stay, whatever `Host` becomes: through a
+// chain as without one, and in the second try with the platform's TLS.
 #[tokio::test]
 async fn a_tunnel_to_an_address_keeps_the_name_that_its_client_asked_for() {
     let bench = Bench::start("host-in-a-tunnel").await;
@@ -537,23 +556,51 @@ async fn a_tunnel_to_an_address_keeps_the_name_that_its_client_asked_for() {
         let site = Site::start(over).await;
         let host = "evil.example.com";
         let (tunnel, place) = (site.addr.to_string(), site.place());
-        for by in [By::Rule, By::Intercept] {
-            let what = format!("{by:?} over {over:?}");
-            let status = if let By::Rule = by {
-                bench.rules(host_rule(&place, host)).await;
-                let status = bench.browse_in(over, &tunnel, &place).await;
-                bench.rules(json!([])).await;
-                status
-            } else {
-                let page = bench.browse_in(over, &tunnel, &place);
-                bench.edit_host_of(page, host).await
+        for through in ["no proxy", "http", "socks5"] {
+            let asked = bench.goes_through(through, &site).await;
+            for by in [By::Rule, By::Intercept] {
+                let what = format!("{by:?} over {over:?} through {through}");
+                let status = if let By::Rule = by {
+                    bench.rules(host_rule(&place, host)).await;
+                    let status = bench.browse_in(over, &tunnel, &place).await;
+                    bench.rules(json!([])).await;
+                    status
+                } else {
+                    let page = bench.browse_in(over, &tunnel, &place);
+                    bench.edit_host_of(page, host).await
+                };
+                assert_eq!(status, 200, "{what}");
+                let came = format!("{} | localhost | {host}", over.on_the_wire());
+                assert_eq!(site.came(), [came], "{what}");
+                let row = bench.row().await;
+                assert_eq!((&*row.host, host_of(&row)), (&*tunnel, host), "{what}");
+            }
+            let wanted = match through {
+                "no proxy" => vec![],
+                "http" => vec![format!("CONNECT {tunnel} HTTP/1.1")],
+                _ => vec![tunnel.clone()],
             };
-            assert_eq!(status, 200, "{what}");
-            let came = format!("{} | localhost | {host}", over.on_the_wire());
-            assert_eq!(site.came(), [came], "{what}");
+            let mut asked = std::mem::take(&mut *asked.lock().unwrap());
+            asked.dedup();
+            assert_eq!(asked, wanted, "{over:?} through {through}");
+            if over == Over::Http2 {
+                continue;
+            }
+            // Its first handshake fails, as with a server that has old TLS only.
+            let old = Site::start(over).await;
+            old.cuts.store(1, Ordering::SeqCst);
+            let asked = bench.goes_through(through, &old).await;
+            let (tunnel, place) = (old.addr.to_string(), old.place());
+            let status = bench.browse_in(over, &tunnel, &place).await;
             let row = bench.row().await;
-            assert_eq!((&*row.host, host_of(&row)), (&*tunnel, host), "{what}");
+            assert_eq!(status, 200, "{through}: {:?}", row.notes);
+            assert_eq!(old.cuts.load(Ordering::SeqCst), 0, "{through}");
+            let came = format!("HTTP/1.1 | localhost | {place}");
+            assert_eq!(old.came(), [came], "{through}");
+            let tunnels = if through == "no proxy" { 0 } else { 2 };
+            assert_eq!(asked.lock().unwrap().len(), tunnels, "{through}");
         }
+        bench.goes_through("no proxy", &site).await;
     }
 }
 
@@ -727,19 +774,26 @@ async fn an_upstream_proxy_is_asked_for_the_server_and_not_for_the_new_host() {
 async fn the_second_try_of_a_handshake_keeps_the_server_and_the_host() {
     let bench = Bench::start("host-in-a-second-try").await;
     let host = "evil.example.com";
-    for with_target in [true, false] {
+    // An address is asked for the site in `Host`, in the second try too.
+    for (target, tls) in [
+        (Some("localhost"), "localhost"),
+        (None, "localhost"),
+        (Some("127.0.0.1"), host),
+    ] {
         let site = Site::start(Over::Https).await;
         site.cuts.store(1, Ordering::SeqCst);
         let mut request = get(Over::Https, host);
-        let target = with_target.then(|| site.as_target(Over::Https, "localhost"));
-        if !with_target {
+        if target.is_none() {
             request.host = site.place();
         }
-        let sent = send_replay_request(bench.state.clone(), request, target, None, None);
-        assert_eq!(sent.await.unwrap().status, Some(200), "{with_target}");
+        let to = target.map(|target| site.as_target(Over::Https, target));
+        let sent = send_replay_request(bench.state.clone(), request, to, None, None);
+        let sent = sent.await;
+        let row = sent.unwrap_or_else(|error| panic!("{target:?}: {error:#}"));
+        assert_eq!(row.status, Some(200), "{target:?}");
         assert_eq!(site.cuts.load(Ordering::SeqCst), 0);
-        let came = format!("HTTP/1.1 | localhost | {host}");
-        assert_eq!(site.came(), [came], "{with_target}");
+        let came = format!("HTTP/1.1 | {tls} | {host}");
+        assert_eq!(site.came(), [came], "{target:?}");
     }
 }
 
@@ -876,17 +930,7 @@ async fn a_host_that_is_led_elsewhere_is_asked_there_by_its_own_name() {
         let same_port = format!("{name}:{}", site.addr.port());
         let other_port = format!("{name}:8443");
         for through in ["no proxy", "http", "socks5"] {
-            let (proxy, asked) = match through {
-                "http" => chain_to(site.addr).await,
-                _ => socks_to(site.addr).await,
-            };
-            let chain = json!({ "upstream_proxy": {
-                "enabled": through != "no proxy", "url": format!("{through}://{proxy}"),
-                "username": "", "password": "",
-            }});
-            if through != "no proxy" {
-                bench.post("/api/runtime", chain).await;
-            }
+            let asked = bench.goes_through(through, &site).await;
             for (place, server, reached) in [
                 (&same_port, "localhost".to_string(), site.place()),
                 (&same_port, "127.0.0.1".to_string(), site.addr.to_string()),
@@ -951,10 +995,7 @@ async fn a_host_that_is_led_elsewhere_is_asked_there_by_its_own_name() {
         let [now, loaded] = [&session, &loaded].map(|it| it.runtime.snapshot());
         let (now, loaded) = (now.await.connect_elsewhere, loaded.await.connect_elsewhere);
         assert_eq!((now.len(), now), (2, loaded));
-        let direct = json!({
-            "connect_elsewhere": [],
-            "upstream_proxy": { "enabled": false, "url": "", "username": "", "password": "" },
-        });
-        bench.post("/api/runtime", direct).await;
+        let none = json!({ "connect_elsewhere": [] });
+        bench.post("/api/runtime", none).await;
     }
 }

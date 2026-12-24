@@ -1247,7 +1247,7 @@ fn build_client_to(
         RelayedOver::Http2 => builder.http2_prior_knowledge(),
     };
     if let Some(dialed) = &key.dialed {
-        builder = crate::upstream_proxy::dial_only(builder.no_proxy(), dialed)?;
+        builder = crate::upstream_proxy::dial_only(builder, dialed)?;
     }
     if let Some(server) = &key.connects_to {
         builder = builder.connects_to(server.parse().context("invalid upstream server")?);
@@ -1352,10 +1352,10 @@ struct ForwardRoute {
 
 /// The server picks its certificate and its site by the name in TLS, so a
 /// request that goes where its tunnel does gets the name the client asked for.
-/// Through a chain it does not: the chain looks a name up itself, and could
-/// lead the request to another server than the client chose. One whose `Host`
-/// was `changed` on the way names that in HTTP/2, on a connection that is as it
-/// was.
+/// A chain is asked for the host of the tunnel: it looks a name up itself, and
+/// could lead the request to another server than the client chose. One whose
+/// `Host` was `changed` on the way names that in HTTP/2, on a connection that is
+/// as it was.
 #[allow(clippy::too_many_arguments)]
 fn forward_route(
     session: Uuid,
@@ -1379,12 +1379,10 @@ fn forward_route(
     let (mut dialed, mut named, mut peer) = (None, None, proxy.route_snapshot());
     if let Some(AskedName(name)) = asked.filter(|_| in_url) {
         let (host, port) = host_and_port(&request.host, &request.scheme)?;
-        if !proxy.is_way_to(&host, port) {
-            let (server, its_port) = proxy.elsewhere(&host, port).unwrap_or((host, port));
-            dialed = Some(crate::upstream_proxy::authority_of(&server, its_port));
-            named = Some(format!("{name}:{port}"));
-            peer = crate::upstream_proxy::UpstreamProxy::default().route_snapshot();
-        }
+        let (server, its_port) = proxy.elsewhere(&host, port).unwrap_or((host, port));
+        dialed = Some(crate::upstream_proxy::authority_of(&server, its_port));
+        named = Some(format!("{name}:{port}"));
+        peer = proxy.route_snapshot_to(&server);
     }
     let server = named.as_deref().unwrap_or(&request.host);
     let connects_to =
@@ -2010,6 +2008,7 @@ fn build_legacy_tls_client(
     timeouts: Option<RequestTimeouts>,
     as_written: Option<&AsWritten>,
     connects_to: Option<&Uri>,
+    dialed: Option<&Uri>,
 ) -> Option<ProxyClient> {
     // A TLS compatibility retry must use the configured chain as well, and the
     // limits of the attempt it repeats: browser traffic has none, a Replay has
@@ -2029,6 +2028,9 @@ fn build_legacy_tls_client(
     }
     if let Some(server) = connects_to {
         builder = builder.connects_to(server.clone());
+    }
+    if let Some(server) = dialed.and_then(Uri::authority) {
+        builder = crate::upstream_proxy::dial_only(builder, server.as_str()).ok()?;
     }
     match timeouts {
         Some(timeouts) => timeouts.apply(builder),
@@ -8090,21 +8092,23 @@ async fn execute_streaming_http_exchange(
     let mut over_legacy_tls = false;
     let mut first_hint = "";
     if let Err(error) = &send_result {
-        // Not under another name: that client would look it up.
-        if outbound_uri_authority.is_none()
-            && heard.is_none()
-            && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
-        {
+        if heard.is_none() && should_retry_over_legacy_tls(error, absolute_uri.scheme_str()) {
             let upstream_insecure = session.runtime.upstream_insecure().await;
             let upstream_proxy = session.runtime.upstream_proxy().await;
+            // The server of the first try, which the URL can have another name for.
+            let dialed = client.dials(&absolute_uri);
             if let Some(legacy_client) = build_legacy_tls_client(
                 upstream_insecure,
                 &upstream_proxy,
                 None,
                 as_written.as_ref(),
                 client.connects_to_one().then_some(&absolute_uri),
+                dialed.as_ref(),
             ) {
-                peer_capture.use_attempt(upstream_proxy.route_snapshot());
+                peer_capture.use_attempt(match dialed.as_ref().and_then(Uri::host) {
+                    Some(server) => upstream_proxy.route_snapshot_to(server),
+                    None => upstream_proxy.route_snapshot(),
+                });
                 let retried = build_outbound(&legacy_client).send().await;
                 over_legacy_tls = retried.is_ok();
                 first_hint = client_certificate_hint(error);
@@ -9197,24 +9201,26 @@ async fn execute_http_exchange_with_rules(
     }
     let mut first_hint = "";
     if let Err(error) = &send_result {
-        // Never retry on the generic legacy TLS client when a Replay target
-        // override dials an address under another name (that client does not have
-        // the address and would leak the request to the real host) or when HTTP/2
-        // was explicitly requested (legacy client is http1_only).
-        if (outbound_uri_authority.is_none() || outbound_uri_authority == sent_to)
-            && requested_http_version != Some(Version::HTTP_2)
+        // Not when HTTP/2 was explicitly requested (legacy client is http1_only).
+        if requested_http_version != Some(Version::HTTP_2)
             && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
         {
             let upstream_insecure = session.runtime.upstream_insecure().await;
             let upstream_proxy = session.runtime.upstream_proxy().await;
+            // The server of the first try, which the URL can have another name for.
+            let dialed = client.dials(&absolute_uri);
             if let Some(legacy_client) = build_legacy_tls_client(
                 upstream_insecure,
                 &upstream_proxy,
                 retry_timeouts,
                 as_written.as_ref(),
                 client.connects_to_one().then_some(&absolute_uri),
+                dialed.as_ref(),
             ) {
-                peer_capture.use_attempt(upstream_proxy.route_snapshot());
+                peer_capture.use_attempt(match dialed.as_ref().and_then(Uri::host) {
+                    Some(server) => upstream_proxy.route_snapshot_to(server),
+                    None => upstream_proxy.route_snapshot(),
+                });
                 let retried = build_outbound(&legacy_client).send().await;
                 if retried.is_ok() {
                     notes.push(
@@ -13442,10 +13448,12 @@ mod tests {
     #[test]
     fn a_legacy_tls_client_can_be_built() {
         assert!(
-            super::build_legacy_tls_client(true, &Default::default(), None, None, None).is_some()
+            super::build_legacy_tls_client(true, &Default::default(), None, None, None, None)
+                .is_some()
         );
         assert!(
-            super::build_legacy_tls_client(false, &Default::default(), None, None, None).is_some()
+            super::build_legacy_tls_client(false, &Default::default(), None, None, None, None)
+                .is_some()
         );
     }
 
@@ -13519,6 +13527,7 @@ mod tests {
             false,
             &Default::default(),
             Some(SHORT_LIMITS),
+            None,
             None,
             None,
         )
@@ -18465,7 +18474,8 @@ mod tests {
     }
 
     // A chain looks a name up itself, and could lead it to another server than
-    // the address the client chose. A host on the bypass list is dialed here.
+    // the address the client chose: it is asked for the address, which is what
+    // the bypass list and the row look at, too.
     #[test]
     fn a_chain_is_given_the_address_and_not_the_asked_name() {
         let request = editable_request("192.0.2.10:8443");
@@ -18476,25 +18486,31 @@ mod tests {
             bypass_hosts: bypass.iter().map(|host| host.to_string()).collect(),
             ..Default::default()
         };
-        let named = |proxy: &crate::upstream_proxy::UpstreamProxy| {
+        use ObservedSocketPeerRoute::{Direct, HttpProxy};
+        for (proxy, peer) in [
+            (Default::default(), Direct),
+            (chain(&["192.0.2.10"]), Direct),
+            (chain(&["shop.example.com"]), HttpProxy),
+        ] {
             let version = Version::HTTP_11;
-            forward_route(
+            let route = forward_route(
                 Uuid::new_v4(),
                 true,
-                proxy,
+                &proxy,
                 &request,
                 Some(&asked),
                 version,
                 None,
                 false,
             )
-            .unwrap()
-            .named
-        };
-        let there = Some("shop.example.com:8443".to_string());
-        assert_eq!(named(&Default::default()), there);
-        assert_eq!(named(&chain(&["192.0.2.10"])), there);
-        assert_eq!(named(&chain(&["shop.example.com"])), None);
+            .unwrap();
+            let named = route.named.unwrap();
+            assert_eq!(named, "shop.example.com:8443");
+            let url = format!("https://{named}/");
+            let dialed = route.client.dials(&url.parse().unwrap()).unwrap();
+            assert_eq!(dialed, "https://192.0.2.10:8443/");
+            assert_eq!(route.peer.route_for(&url.parse().unwrap()), peer);
+        }
     }
 
     #[tokio::test]

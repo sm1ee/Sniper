@@ -312,6 +312,19 @@ impl UpstreamProxy {
         }
     }
 
+    /// The same where every connection goes to `server`, whatever a URL names.
+    pub(crate) fn route_snapshot_to(&self, server: &str) -> UpstreamProxyRouteSnapshot {
+        let mut snapshot = UpstreamProxyRouteSnapshot {
+            bypass_hosts: Vec::new(),
+            connect_elsewhere: Vec::new(),
+            ..self.route_snapshot()
+        };
+        if self.bypasses(server) {
+            snapshot.route = ObservedSocketPeerRoute::Direct;
+        }
+        snapshot
+    }
+
     /// Verifies an enabled upstream proxy is still well-formed and does not loop
     /// back into one of Sniper's own listeners (including session ports opened
     /// after a pooled HTTP client was first built).
