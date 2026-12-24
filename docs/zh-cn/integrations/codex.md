@@ -57,7 +57,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 
 **“在 Replay 里打开这条请求并重发。”** `replay open` 返回供 `replay send` 使用的标签页 `id`。目标覆盖只改变连接地址，不修改请求文本中的 `Host:` 头；当捕获请求的主机是 IP 地址时，目标覆盖会被拒绝。
 
-Findings 和事件日志均为只读：`findings list`、`findings get --id <uuid>`、`findings count` 和 `event-log list` 无需 `--yes`。列表默认返回最新 100 条，传入 `--session-id` 可在不切换活动会话的情况下读取其他会话。
+`findings list`、`findings get --id <uuid>`、`findings count` 和 `event-log list` 只读取数据，无需 `--yes`。`findings retest` 会发送请求，需要 `--yes`。列表默认返回最新 100 条，传入 `--session-id` 可在不切换活动会话的情况下读取其他会话。
 
 其他操作均可通过 `sniper-cli manifest` 列出，用 `sniper-cli schema input <operation>` 查看其 JSON Schema，用 `sniper-cli examples <operation>` 获取示例输入。`sniper-cli call <operation> --input '<json>'` 可执行任意操作并将结果放在 `data` 字段中；传统子命令则直接返回原始 JSON。详见 [CLI 契约](../guides/cli.md#reads-writes-and-the-manifest)。
 

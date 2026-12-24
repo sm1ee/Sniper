@@ -92,7 +92,7 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Findings와 이벤트 로그
 
-`findings`와 `event-log` 명령은 읽기 전용이라 `--yes`가 필요 없다. 기본으로 활성 세션을 읽고 `--session-id <uuid>`를 주면 전환 없이 다른 세션을 읽는다. `call`은 실제 조회한 세션 ID를 `meta.session_id`로 돌려준다. 목록은 기본으로 최신 100건을 반환하고 `--limit`은 양수여야 하며 페이징은 없다. `findings get`은 캡처된 근거를 가리지 않고 그대로 돌려주므로 에이전트에 넘기거나 저장하기 전에 직접 확인한다.
+`findings`와 `event-log` 명령은 `findings retest`, `hide`, `unhide`를 빼면 읽기만 하므로 `--yes`가 필요 없다. 기본으로 활성 세션을 읽고 `--session-id <uuid>`를 주면 전환 없이 다른 세션을 읽는다. `call`은 실제 조회한 세션 ID를 `meta.session_id`로 돌려준다. 목록은 기본으로 최신 100건을 반환하고 `--limit`은 양수여야 하며 페이징은 없다. `findings get`은 캡처된 근거를 가리지 않고 그대로 돌려주므로 에이전트에 넘기거나 저장하기 전에 직접 확인한다.
 
 ## 에이전트 스킬
 

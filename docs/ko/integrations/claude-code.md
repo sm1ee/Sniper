@@ -90,7 +90,7 @@ sniper-cli --output compact replay send --tab-id <tab-id> --yes
 
 `replay open`은 `request_text`와 별도의 `target_host`/`target_port`가 담긴 탭을 만든다. target은 연결 주소일 뿐이며 요청 원문의 `Host:` 헤더와는 독립적이다. `replay send`는 `"notes": ["Sent from Replay."]`가 붙은 전체 트랜잭션 기록을 돌려준다.
 
-Finding과 이벤트 로그는 읽기 전용이라 `findings list`, `findings get --id <uuid>`, `findings count`, `event-log list`에는 `--yes`가 필요 없다. 목록은 기본 최신 100건을 반환하고 `--session-id`로 전환 없이 다른 세션을 읽는다([CLI 계약](../guides/cli.md#reads-writes-and-the-manifest)).
+`findings list`, `findings get --id <uuid>`, `findings count`, `event-log list`는 읽기만 하므로 `--yes`가 필요 없다. `findings retest`는 요청을 보내므로 `--yes`가 필요하다. 목록은 기본 최신 100건을 반환하고 `--session-id`로 전환 없이 다른 세션을 읽는다([CLI 계약](../guides/cli.md#reads-writes-and-the-manifest)).
 
 ## 승인이 필요한 작업
 

@@ -157,12 +157,13 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 ## Hallazgos y registro de eventos
 
-Los comandos `findings` y `event-log` son de solo lectura y no necesitan
-`--yes`. Leen la sesión activa, u otra con `--session-id <uuid>` sin cambiar a
-ella; `call` devuelve el ID usado en `meta.session_id`. Las listas devuelven las
-100 entradas más recientes por defecto, `--limit` debe ser positivo y no hay
-paginación. `findings get` devuelve la evidencia tal como se capturó, sin
-redacción, así que revísala antes de pasarla a un agente o guardarla.
+Los comandos `findings` y `event-log`, salvo `findings retest`, `hide` y
+`unhide`, solo leen y no necesitan `--yes`. Leen la sesión activa, u otra con
+`--session-id <uuid>` sin cambiar a ella; `call` devuelve el ID usado en
+`meta.session_id`. Las listas devuelven las 100 entradas más recientes por
+defecto, `--limit` debe ser positivo y no hay paginación. `findings get`
+devuelve la evidencia tal como se capturó, sin redacción, así que revísala antes
+de pasarla a un agente o guardarla.
 
 ## Skills de agente
 
