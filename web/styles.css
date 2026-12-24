@@ -6326,7 +6326,8 @@ button.target-path-item:focus-visible {
 .replay-tab-strip {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  /* + and the gear stay level with the tabs when a scrollbar opens under them. */
+  align-items: flex-start;
   gap: 6px;
   min-height: 34px;
   min-width: 0;
@@ -6391,6 +6392,8 @@ button.target-path-item:focus-visible {
 .replay-tab-rows.all-pinned > .replay-tab-list-pinned,
 .replay-tab-rows.agent-last > .replay-tab-list-agent {
   flex: 0 1 auto;
+  /* Room for + and the gear: more tabs than the line holds scroll in it. */
+  max-width: calc(100% - 82px);
 }
 
 /* While an agent's tab is dragged its row stays up, at the height it has with
