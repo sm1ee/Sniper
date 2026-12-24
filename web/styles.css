@@ -6385,6 +6385,11 @@ button.target-path-item:focus-visible {
   #websocketTable .ws-col-host { width: min(var(--ws-col-host), 24cqi); }
   #websocketTable .ws-col-started_at { width: min(var(--ws-col-started_at), 120px); }
 }
+@container workspace (max-width: 620px) {
+  #websocketTable { min-width: 0; }
+  #websocketTable tr:not(.empty-row) > :nth-child(n + 6),
+  #websocketTable .ws-col-frame_count .ws-col-resize-handle { display: none; }
+}
 
 /* WS column resize handles */
 .ws-col-resize-handle {
@@ -7792,7 +7797,6 @@ button.utility-button.replay-tab-add {
   --fc-path: 120px;
   --fc-time: 140px;
   table-layout: fixed;
-  min-width: 0;
   width: max(100%, var(--findings-table-width, 800px));
 }
 .findings-table td {
@@ -7808,6 +7812,15 @@ button.utility-button.replay-tab-add {
 .findings-col-host { width: var(--fc-host); }
 .findings-col-path { width: var(--fc-path); }
 .findings-col-time { width: var(--fc-time); }
+
+/* The title says what the category does. */
+@container workspace (max-width: 800px) {
+  .findings-table { width: 100%; }
+  .findings-table :is(.findings-col-category, .findings-col-time) { display: none; }
+  .findings-table .findings-col-title { width: auto; }
+  .findings-table .findings-col-host { width: min(var(--fc-host), 24cqi); }
+  .findings-table .findings-col-path .findings-col-resize { display: none; }
+}
 
 .findings-col-resize,
 .table-col-resize {
@@ -11437,7 +11450,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .scan-shell > .recon-shell, .scan-shell > .templates-shell { flex: 1 1 auto; height: auto; }
 /* Beside the detail the list is about 600px wide in a 1440px window; at the
    640px every table keeps elsewhere, its last column sat out of sight. */
-.scan-shell .mini-table { min-width: 520px; }
+.scan-shell .mini-table { min-width: 480px; }
 /* Access: the endpoints over the two responses of the one that is open. */
 .access-shell { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .access-shell > .panel-toolbar { flex: 0 0 auto; flex-wrap: wrap; gap: 6px 12px; }
