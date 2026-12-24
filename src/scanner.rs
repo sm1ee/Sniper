@@ -473,10 +473,10 @@ impl ScannerStore {
     }
 
     async fn push_inner(&self, finding: ScannerFinding, generation: Option<u64>) -> bool {
-        let dedup_key = finding_dedup_key(&finding);
         let summary = finding.summary();
         let mut entries = self.entries.write().await;
         let mut seen = self.seen.write().await;
+        let dedup_key = listed_key(&seen, &finding);
         if generation.is_some_and(|expected| self.clear_generation() != expected) {
             return false;
         }
@@ -503,7 +503,7 @@ impl ScannerStore {
         store: &crate::store::TransactionStore,
     ) -> bool {
         let seen = self.seen.blocking_read();
-        let request = seen.get(&finding_dedup_key(finding)).copied();
+        let request = seen.get(&listed_key(&seen, finding)).copied();
         drop(seen);
         request.is_some_and(|request| store.holds(request))
     }
@@ -511,7 +511,7 @@ impl ScannerStore {
     /// The request that the listed finding of the same issue points at.
     pub async fn listed_request(&self, finding: &ScannerFinding) -> Option<Uuid> {
         let seen = self.seen.read().await;
-        seen.get(&finding_dedup_key(finding)).copied()
+        seen.get(&listed_key(&seen, finding)).copied()
     }
 
     /// The listed finding of the same issue.
@@ -528,9 +528,10 @@ impl ScannerStore {
         if !is_one_cause_for_a_site(finding) {
             return false;
         }
-        let key = finding_dedup_key(finding);
         let mut entries = self.entries.write().await;
-        let Some(listed) = self.seen.read().await.get(&key).copied() else {
+        let seen = self.seen.read().await;
+        let key = listed_key(&seen, finding);
+        let Some(listed) = seen.get(&key).copied() else {
             return false;
         };
         let added = self.clear_generation() == generation
@@ -554,12 +555,12 @@ impl ScannerStore {
         gone: Uuid,
         generation: u64,
     ) -> Option<Uuid> {
-        let dedup_key = finding_dedup_key(&finding);
         let mut entries = self.entries.write().await;
         let mut seen = self.seen.write().await;
         if self.clear_generation() != generation {
             return None;
         }
+        let dedup_key = listed_key(&seen, &finding);
         let index = entries.iter().position(|listed| {
             listed.record_id == gone && finding_dedup_key(listed) == dedup_key
         })?;
@@ -567,7 +568,8 @@ impl ScannerStore {
         (finding.id, finding.hidden) = (listed.id, listed.hidden);
         finding.seen_also_at(&listed);
         let id = finding.id;
-        seen.insert(dedup_key, finding.record_id);
+        seen.remove(&dedup_key);
+        seen.insert(finding_dedup_key(&finding), finding.record_id);
         entries.push_front(finding);
         self.revision.store(next_revision(), Ordering::Relaxed);
         Some(id)
@@ -834,6 +836,43 @@ fn finding_dedup_key(finding: &ScannerFinding) -> FindingDedupKey {
     }
 }
 
+/// In the evidence of a private key, on a line of its own behind its first
+/// letters: what tells it from others. Those letters say what kind of key it
+/// is, and most keys of a kind have the same.
+const KEY_DIGEST: &str = "\nsha256:";
+
+/// The digest of the private key that `body` has at `span`, however its lines
+/// are broken there. Nothing for what is no such key, or has no end.
+fn key_digest(body: &str, span: std::ops::Range<usize>) -> String {
+    use rsa::sha2::{Digest, Sha256};
+    let Some(key) = body[span.start..].strip_prefix("-----BEGIN ") else {
+        return String::new();
+    };
+    let mut parts = key.splitn(3, "-----").skip(1);
+    let (Some(key), Some(_)) = (parts.next(), parts.next()) else {
+        return String::new();
+    };
+    let mut key = key.replace("\\n", "").replace("\\r", "").into_bytes();
+    key.retain(|byte| is_base64_char(*byte));
+    let digest = Sha256::digest(&key);
+    let digest = digest[..4].iter().map(|byte| format!("{byte:02x}"));
+    KEY_DIGEST.to_string() + &digest.collect::<String>()
+}
+
+/// The key that `seen` has the issue of `finding` under. An earlier version saved
+/// a private key by its first letters alone. Such a one stands for each key
+/// that begins with them, or what a person hid would come back.
+fn listed_key<T>(seen: &HashMap<FindingDedupKey, T>, finding: &ScannerFinding) -> FindingDedupKey {
+    let mut key = finding_dedup_key(finding);
+    if let Some((letters, _)) = finding.evidence.rsplit_once(KEY_DIGEST) {
+        let digest = std::mem::replace(&mut key.scope, letters.to_string());
+        if !seen.contains_key(&key) {
+            key.scope = digest;
+        }
+    }
+    key
+}
+
 /// One finding per issue, not per request. A missing header or a cookie's
 /// flags belong to the host; an open redirect, an error page, an exposed
 /// document or endpoint, or a caching policy to one endpoint, with ID segments
@@ -863,7 +902,10 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         | ("info", "Email address in response") => endpoint(),
         // Each sign-in makes another token; its detail names the claims.
         ("jwt", NO_EXPIRATION) => finding.detail.clone(),
-        ("disclosure" | "jwt", _) => finding.evidence.clone(),
+        ("disclosure" | "jwt", _) => match finding.evidence.rsplit_once(KEY_DIGEST) {
+            Some((_, digest)) => digest.to_string(),
+            None => finding.evidence.clone(),
+        },
         // Its detail names the API and a path of it. The title alone can be the
         // framework's own.
         ("info", API_DESCRIPTION) => finding.detail.clone(),
@@ -1081,7 +1123,8 @@ impl Rescan {
             }
         }
         for finding in found {
-            match self.seen.entry(finding_dedup_key(&finding)) {
+            let key = listed_key(&self.seen, &finding);
+            match self.seen.entry(key) {
                 Entry::Vacant(new) => {
                     new.insert(Some(self.findings.len()));
                     self.findings.push(finding);
@@ -1109,7 +1152,17 @@ pub(crate) fn distinct_findings(findings: Vec<ScannerFinding>) -> Vec<ScannerFin
     let mut seen = HashMap::new();
     let mut distinct: Vec<ScannerFinding> = Vec::new();
     for finding in findings {
-        match seen.entry(finding_dedup_key(&finding)) {
+        let key = listed_key(&seen, &finding);
+        // A private key of an earlier version that was found again.
+        let is_found_again = |it: &ScannerFinding| {
+            let rest = it.evidence.strip_prefix(&finding.evidence);
+            rest.is_some_and(|rest| rest.starts_with(KEY_DIGEST))
+                && finding_dedup_key(it).host == key.host
+        };
+        if finding.evidence.starts_with("-----BEGIN ") && distinct.iter().any(is_found_again) {
+            continue;
+        }
+        match seen.entry(key) {
             Entry::Vacant(new) => {
                 new.insert(distinct.len());
                 distinct.push(finding);
@@ -2433,7 +2486,7 @@ fn list_secret(
     };
     let body = &response.body_preview;
     let start = span.start;
-    let evidence = truncate_evidence(&body[span], 80);
+    let evidence = truncate_evidence(&body[span.clone()], 80) + &key_digest(body, span);
     if !findings[listed..]
         .iter()
         .any(|secret| secret.evidence == evidence)
@@ -16262,6 +16315,104 @@ mod tests {
             late.remove(why);
         }
         assert!(late.is_empty(), "these take too long: {late:?}");
+    }
+
+    // The first letters of a key in PKCS#8 say that it is one of RSA, and are
+    // the same in most of them.
+    fn private_key(rest: &str) -> String {
+        format!(
+            "{}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj\nAgEAAoIBAQ{rest}\n{}\n",
+            concat!("-----BEGIN ", "PRIVATE KEY-----"),
+            concat!("-----END ", "PRIVATE KEY-----"),
+        )
+    }
+
+    #[test]
+    fn two_private_keys_are_two_findings() {
+        let title = "Private Key detected in response";
+        let (one, two) = (private_key("C7sample"), private_key("Dq9sample"));
+        let of = |host: &str, body: &str| {
+            at(
+                host,
+                "/backup",
+                make_record(vec![], vec![("content-type", "text/plain")], body, 200),
+            )
+        };
+        let both = of("www.example.com", &format!("{one}{two}"));
+        assert_eq!(found(&[both.clone()], title).len(), 2);
+        // The same key on another host, as text and in JSON.
+        let in_json = serde_json::json!({ "key": one }).to_string();
+        let listed = found(&[both, of("api.example.com", &in_json)], title);
+        assert_eq!(listed.len(), 2);
+        let also_at: Vec<_> = listed.iter().map(|it| it.also_at.len()).collect();
+        assert_eq!(also_at, [0, 1]);
+        // It is shown where the key begins, and not with a part of it that only
+        // this one has.
+        let line = one.lines().next().unwrap();
+        assert_eq!(listed[0].evidence.lines().next(), Some(line));
+        assert_eq!(column_of_finding(&format!("  {line}"), &listed[0]), 2);
+        assert!(!listed.iter().any(|it| it.evidence.contains("sample")));
+
+        let account = |key: &str| {
+            let account = serde_json::json!({ "type": "service_account", "private_key": key });
+            json_answer(&account.to_string())
+        };
+        let title = "Google Cloud service account key detected in response";
+        assert_eq!(found(&[account(&one), account(&two)], title).len(), 2);
+    }
+
+    // A session of an earlier version has it without what tells it from others.
+    #[tokio::test]
+    async fn a_private_key_that_was_listed_before_is_listed_once() {
+        let title = "Private Key detected in response";
+        let new = |rest: &str| {
+            let answer = vec![("content-type", "text/plain")];
+            let record = make_record(vec![], answer, &private_key(rest), 200);
+            found(&[record], title).remove(0)
+        };
+        let old = || {
+            let mut old = new("C7sample");
+            let evidence: Vec<_> = old.evidence.lines().take(2).collect();
+            old.evidence = evidence.join("\n");
+            old.id = Uuid::new_v4();
+            old
+        };
+        // One that is hidden stays so when it is found again.
+        let mut hidden = old();
+        hidden.hidden = true;
+        let store = ScannerStore::from_findings(10, vec![hidden.clone()]);
+        assert!(!store.push(new("C7sample")).await);
+        store
+            .replace_all(vec![hidden.clone(), new("C7sample")])
+            .await;
+        assert_eq!((store.count().await, store.hidden_count().await), (0, 1));
+        let mut again = Rescan::new(ScannerConfig::default()).beside(&[hidden]);
+        let answer = vec![("content-type", "text/plain")];
+        again.scan(&make_record(vec![], answer, &private_key("C7sample"), 200));
+        assert!(!again.finish().0.iter().any(|it| it.title == title));
+
+        // The one that is found again is the one that a rescan keeps.
+        let (found, listed) = (new("C7sample"), old());
+        store
+            .replace_all(vec![found.clone(), new("Dq9sample"), listed])
+            .await;
+        assert_eq!(store.count().await, 2);
+        assert_eq!(store.snapshot(None).await[0].id, found.id);
+
+        // It takes the place of one whose request is gone.
+        let listed = old();
+        let store = ScannerStore::from_findings(10, vec![listed.clone()]);
+        let found = new("C7sample");
+        assert_eq!(store.listed_request(&found).await, Some(listed.record_id));
+        let generation = store.clear_generation();
+        let id = store
+            .replace_listed(found.clone(), listed.record_id, generation)
+            .await;
+        assert_eq!(id, Some(listed.id));
+        assert_eq!(store.listed_request(&found).await, Some(found.record_id));
+        assert!(store.push(new("Dq9sample")).await);
+        assert!(!store.push(found).await);
+        assert_eq!(store.count().await, 2);
     }
 
     #[test]
