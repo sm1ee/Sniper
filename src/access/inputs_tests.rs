@@ -358,6 +358,52 @@ async fn a_value_that_reacts_is_told_with_its_proof() {
     }
 }
 
+// It said "Gone" of what a check had found a moment ago.
+#[tokio::test]
+async fn a_fault_that_is_found_again_is_still_there() {
+    let app = serve(|q, _| between_quotes(q, '\'').map_or_else(sql_error, |q| results(&q))).await;
+    let id = app.walk("/search?q=shoe", &[("cookie", ADA)]).await;
+    run(&app, id, json!({})).await.unwrap();
+    let found = listed(&app).await.remove(0);
+    // Nobody has checked it by then: that is what a check of its own does.
+    assert_eq!(found.check.as_ref().unwrap().last, None);
+    let gone = crate::recheck::Checked {
+        at: Utc::now() - chrono::Duration::hours(1),
+        result: crate::recheck::Outcome::Gone,
+        says: "Gone (200)".to_string(),
+        sent: 3,
+        reproduced: 0,
+        sign_in: None,
+        attack_id: id,
+        control_id: None,
+    };
+    let scanner = &app.session.scanner;
+    assert!(scanner.set_checked(&found, gone.clone()).await);
+
+    let again = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(again["values"][0]["finding"], json!(found.id), "{again}");
+    let last = scanner.get(found.id).await.unwrap().check.unwrap().last;
+    let last = last.unwrap();
+    assert_eq!(last.says, "Still there", "{last:?}");
+    assert_eq!(last.result, crate::recheck::Outcome::StillThere);
+    assert!(last.at > gone.at);
+    // The two that show it now, beside each other.
+    let sent = |id: Uuid| app.session.store.get(id);
+    let attack = sent(last.attack_id).await.unwrap();
+    let control = sent(last.control_id.unwrap()).await.unwrap();
+    assert_eq!((attack.status, control.status), (Some(500), Some(200)));
+    assert!(attack.sequence > found_sequence(&app, &found).await);
+}
+
+async fn found_sequence(app: &App, finding: &ScannerFinding) -> u64 {
+    app.session
+        .store
+        .get(finding.record_id)
+        .await
+        .unwrap()
+        .sequence
+}
+
 #[tokio::test]
 async fn nothing_is_written_in_doubt() {
     fn clock(at: usize) -> String {

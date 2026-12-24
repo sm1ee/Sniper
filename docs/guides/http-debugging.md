@@ -827,7 +827,9 @@ A value that reacts is asked again with other signs, and has to react in the sam
 each time. What comes back unescaped is seen in one answer. At the end the request goes
 out as it is once more, up to eight times after a reaction. Then the value is in
 **Findings**, and its line in the dialog opens it. Where the two answers have different
-statuses, **Retest** works too. **Stop** ends the check, and nothing is written.
+statuses, **Retest** works too, and a later check that finds the fault again puts
+**Still there** in the place of what Retest said. **Stop** ends the check, and nothing is
+written.
 
 `2 values unclear` means that nothing is written, for example because the page changes
 by itself. A 403 or 406 for a sign counts as a filter and not as the app. A 429 or 503

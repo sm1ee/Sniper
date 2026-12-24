@@ -34,7 +34,7 @@ use crate::{
     at_once::AtOnceRequest,
     event_log::count_of,
     model::{percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord},
-    recheck::{FindingCheck, Shows},
+    recheck::{self, FindingCheck, Shows},
     response_changes::{compare, members, text, Stopped},
     scanner::{
         percent_decode, returned_input, ScannerFinding, Severity, AGENT_RULE_PREFIX, INPUTS,
@@ -1032,12 +1032,22 @@ impl Run {
             finding.check = check.await.ok().flatten();
         }
         let generation = session.scanner.clear_generation();
-        let id = session.list_finding(finding.clone(), generation).await;
-        session.schedule_state_persist();
-        match id {
-            Some(id) => Some(id),
-            None => session.scanner.listed_as(&finding).await,
+        let mut id = session.list_finding(finding.clone(), generation).await;
+        if id.is_none() {
+            id = session.scanner.listed_as(&finding).await;
+            // A retest can have said "Gone" of it since.
+            if let Some(listed) = session.scanner.get(id?).await {
+                let shown_by = &found.shown_by;
+                let sign_in = place_of(shown_by)
+                    .ok()
+                    .and_then(|place| state.sign_ins.carried(&shown_by.request.headers, &place));
+                let control = found.control.as_ref().map(|(id, _)| *id);
+                let again = recheck::Checked::found_again(shown_by.id, control, sign_in);
+                session.scanner.set_checked(&listed, again).await;
+            }
         }
+        session.schedule_state_persist();
+        id
     }
 }
 

@@ -102,6 +102,28 @@ pub enum Outcome {
     SignedOut,
 }
 
+impl Checked {
+    /// Of a finding that a check which looks for bugs has come upon again, by
+    /// the answers that show it.
+    pub(crate) fn found_again(
+        attack_id: Uuid,
+        control_id: Option<Uuid>,
+        sign_in: Option<String>,
+    ) -> Self {
+        let (result, says) = outcome(false, true, (1, 1), None, false, false);
+        Self {
+            at: Utc::now(),
+            result,
+            says,
+            sent: 1,
+            reproduced: 1,
+            sign_in,
+            attack_id,
+            control_id,
+        }
+    }
+}
+
 impl FindingCheck {
     /// The check of a finding that `attack` shows, if both parts of it are
     /// given. The condition has to tell the two responses apart now. An error
