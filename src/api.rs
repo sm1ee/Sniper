@@ -32220,6 +32220,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
+    // A save leaves the history file alone when no row changed since the last one.
+    // A purge is asked for because of what is on disk, not of the rows.
+    #[tokio::test]
+    async fn a_purge_writes_the_history_file_again_though_no_row_changed() {
+        let (state, data_dir) = test_state("sniper-purge-rewrites");
+        let session = state.session().await;
+        session
+            .store
+            .insert(test_replay_response_record("/kept", 200))
+            .await;
+        session.persist().await.unwrap();
+        let file = session.storage_dir().join("transactions.ndjson");
+        let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
+        let saved = written();
+        session.persist().await.unwrap();
+        assert_eq!(written(), saved);
+
+        // The time of a file ticks slowly on some systems.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _mutation_guard = session.mutation_guard().await;
+        let purged = state
+            .purge_deleted_transactions_mutation_locked(&session, false)
+            .await;
+        assert!(purged);
+        assert_ne!(written(), saved);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // Only one of the four took the copy along, which holds what was captured.
     #[tokio::test]
     async fn every_way_to_clear_a_history_takes_its_damaged_copy_along() {

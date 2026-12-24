@@ -285,6 +285,9 @@ pub struct TransactionStore {
     retention_events: broadcast::Sender<TransactionRetentionEvent>,
     in_progress: Arc<InProgressTransactions>,
     late_syncs: Arc<LateSyncs>,
+    /// `StoreInner::edits` when each line of transactions.ndjson was last that of
+    /// its row. None if a line was not, and then the next save rewrites the file.
+    edits_in_file: Mutex<Option<(Uuid, Uuid)>>,
     retention_trim_sequence: AtomicU64,
     retention_compacted_sequence: AtomicU64,
     journal_tx: Option<mpsc::Sender<TransactionJournalCommand>>,
@@ -316,9 +319,19 @@ pub struct TransactionPersistenceSnapshot {
     body_generations: HashMap<Uuid, Uuid>,
     file_generation: Uuid,
     complete_capture: bool,
+    edits: (Uuid, Uuid),
+    lines_are_rows: bool,
     failed_syncs: u64,
     pub latest_event_sequence: u64,
     pub journal_rotation_confirmed: bool,
+}
+
+impl TransactionPersistenceSnapshot {
+    /// Whether the file needs no more than the rows without a locator: no other
+    /// row was removed, annotated or renumbered since it was written.
+    pub(crate) fn lines_are_rows(&self) -> bool {
+        self.lines_are_rows
+    }
 }
 
 impl std::ops::Deref for TransactionPersistenceSnapshot {
@@ -570,9 +583,11 @@ struct StoreInner {
     // append, annotations and body-file changes preserve the projected rows.
     service_map_metadata_epoch: Uuid,
     // Annotations change filtered map membership without changing evidence.
+    // A save relies on it too (`edits`).
     service_map_annotation_epoch: Uuid,
     /// Changes only when rows are removed or replaced, which moves the rows a
-    /// whole-history map reads by index; updates and appends keep it.
+    /// whole-history map reads by index; updates and appends keep it. A save
+    /// relies on it too (`edits`).
     service_map_structure_epoch: Uuid,
     by_id: HashMap<Uuid, usize>,
     /// Where a record's line sits in transactions.ndjson, for records whose bodies
@@ -1239,6 +1254,15 @@ impl CachedSummary {
 }
 
 impl StoreInner {
+    /// Changes with each edit that leaves a line of transactions.ndjson behind
+    /// its row while the row keeps its locator, or removes the row.
+    fn edits(&self) -> (Uuid, Uuid) {
+        (
+            self.service_map_annotation_epoch,
+            self.service_map_structure_epoch,
+        )
+    }
+
     fn index_of(&self, id: &Uuid) -> Option<usize> {
         let index = self.by_id.get(id)?.checked_sub(self.head_offset)?;
         (index < self.entries.len()).then_some(index)
@@ -1411,6 +1435,7 @@ impl TransactionStore {
                 worker: Arc::clone(&in_progress.notify),
             }),
             in_progress,
+            edits_in_file: Mutex::new(None),
             retention_trim_sequence: AtomicU64::new(0),
             retention_compacted_sequence: AtomicU64::new(0),
             journal_tx: None,
@@ -1459,11 +1484,13 @@ impl TransactionStore {
             None,
             latest_event_sequence,
         );
-        store
+        let mut inner = store
             .inner
             .try_write()
-            .expect("new store is not shared yet")
-            .locators = locators;
+            .expect("new store is not shared yet");
+        inner.locators = locators;
+        *store.edits_in_file.lock().unwrap() = Some(inner.edits());
+        drop(inner);
         store
     }
 
@@ -4067,8 +4094,13 @@ impl TransactionStore {
                 .flatten();
             entries.push((record.clone(), locator));
         }
+        let edits = inner.edits();
         Ok(TransactionPersistenceSnapshot {
             complete_capture: entries.len() == inner.entries.len(),
+            // A locator is found by its ID, which stands for one row alone.
+            lines_are_rows: *self.edits_in_file.lock().unwrap() == Some(edits)
+                && inner.by_id.len() == inner.entries.len(),
+            edits,
             entries,
             // The rotation synced all there was, and nothing has come since.
             failed_syncs: self.late_syncs.failed.load(Ordering::Acquire),
@@ -4550,6 +4582,7 @@ impl TransactionStore {
         }
         inner.locators = locators;
         inner.file_generation = next_file_generation;
+        *self.edits_in_file.lock().unwrap() = Some(snapshot.edits);
         // Not by the locators: a row that changed during the save has none, and
         // its journal line needs no more than the row that is now in the file.
         inner
@@ -4565,6 +4598,12 @@ impl TransactionStore {
     pub(crate) async fn has_unsaved(&self) -> bool {
         let inner = self.inner.read().await;
         self.late_sync_failed() || inner.unsaved.keys().any(|id| inner.by_id.contains_key(id))
+    }
+
+    /// For what the rows do not show: a line with another number than its row, or
+    /// traffic that has to go from the disk.
+    pub(crate) fn rewrite_at_next_save(&self) {
+        *self.edits_in_file.lock().unwrap() = None;
     }
 
     /// Whether rows were acknowledged that only a full save can still put on disk.
@@ -4819,7 +4858,8 @@ impl Default for TransactionStore {
     }
 }
 
-pub(crate) fn normalize_storage_sequences(entries: &mut [TransactionRecord]) {
+/// Gives the rows numbers that only rise, and says whether it had to.
+pub(crate) fn normalize_storage_sequences(entries: &mut [TransactionRecord]) -> bool {
     let has_unadvanceable_sequence = entries.iter().any(|record| record.sequence == u64::MAX);
     let needs_repair = has_unadvanceable_sequence
         || entries
@@ -4828,13 +4868,12 @@ pub(crate) fn normalize_storage_sequences(entries: &mut [TransactionRecord]) {
                 (record.sequence > previous).then_some(record.sequence)
             })
             .is_none();
-    if !needs_repair {
-        return;
+    if needs_repair {
+        for (index, record) in entries.iter_mut().enumerate() {
+            record.sequence = (index as u64).saturating_add(1);
+        }
     }
-
-    for (index, record) in entries.iter_mut().enumerate() {
-        record.sequence = (index as u64).saturating_add(1);
-    }
+    needs_repair
 }
 
 fn can_stream_index_order(filters: &ListFilters) -> bool {

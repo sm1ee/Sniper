@@ -2493,6 +2493,8 @@ impl AppState {
             // bring them back.
             return true;
         }
+        // A purge that is tried again finds nothing left to delete.
+        session.store.rewrite_at_next_save();
         let metadata = match session.persist_mutation_locked().await {
             Ok(metadata) => metadata,
             Err(error) => {

@@ -571,6 +571,10 @@ struct StoredSessionSnapshot {
     /// the file we just read, not the session.
     #[serde(skip)]
     transaction_locators: HashMap<Uuid, BodyLocator>,
+    /// That file has other rows than these besides those without a locator, or
+    /// other numbers, or its metadata is of no use.
+    #[serde(skip)]
+    transaction_lines_differ: bool,
     #[serde(skip)]
     replayed_transaction_journal: bool,
     #[serde(skip)]
@@ -626,6 +630,7 @@ enum SessionSnapshotLoadMode {
 }
 
 struct TransactionJournalReplayResult {
+    lines_differ: bool,
     replayed_transaction_ids: HashSet<Uuid>,
     replayed_deletion: bool,
     mutated_snapshot: bool,
@@ -942,6 +947,9 @@ impl SessionContext {
                 transaction_event_sequence,
             )
         });
+        if snapshot.transaction_lines_differ {
+            store.rewrite_at_next_save();
+        }
         if !enable_journal && snapshot.replayed_transaction_deletion {
             store.mark_retention_compaction_pending(transaction_event_sequence);
         }
@@ -1784,6 +1792,7 @@ impl SessionContext {
             oast_registration: self.oast.snapshot_registration().await,
             workspace,
             transaction_locators: HashMap::new(),
+            transaction_lines_differ: false,
             replayed_transaction_journal: false,
             replayed_transaction_deletion: false,
             replayed_transaction_ids: HashSet::new(),
@@ -2012,14 +2021,16 @@ impl SessionContext {
             let _persist_guard = persist_guard;
             let _full_save = full_save;
             ensure_existing_private_session_dir(&storage_dir)?;
-            let mut prepared = prepare_transactions_file_streaming(
-                &transactions_file,
+            let mut prepared = prepare_transactions_save(
                 &transactions_file,
                 &transactions,
+                transactions.lines_are_rows(),
             )?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::Prepared);
-            invalidate_transactions_meta(&storage_dir)?;
+            if prepared.temp.is_some() {
+                invalidate_transactions_meta(&storage_dir)?;
+            }
             let locators = prepared.locators.clone();
             store.publish_persistence_snapshot(&transactions, locators, || {
                 #[cfg(test)]
@@ -3162,6 +3173,7 @@ impl SessionRegistry {
             // snapshot.json without them. Writing `snapshot` whole here would put
             // the ~1.2 GB of records back where they were just moved out of.
             let transactions = std::mem::take(&mut snapshot.transactions);
+            let repeated_ids = repeated_transaction_ids(&transactions);
             let entries: Vec<_> = transactions
                 .into_iter()
                 .map(|record| {
@@ -3178,31 +3190,44 @@ impl SessionRegistry {
             // Journal deletion can leave metadata-only survivors. Copy their
             // existing body lines and adopt the new offsets before truncating
             // the journal, rather than serializing empty bodies over the file.
-            snapshot.transaction_locators =
-                write_transactions_file_streaming(&path, &path, &entries).map_err(|error| {
-                    if !io_cause(&error).is_some_and(is_disk_full) {
-                        return error;
-                    }
-                    let journal = transaction_journal_path(&storage_dir);
-                    let checkpoint = transaction_journal_checkpoint_path(&journal);
-                    let bytes: u64 = [&path, &journal, &checkpoint]
-                        .iter()
-                        .filter_map(|path| fs::metadata(path).ok())
-                        .map(|metadata| metadata.len())
-                        .sum();
-                    // Without the path and the cause: a window shows this.
-                    warn!(?error, session_id = %id, "no room to open a session");
-                    anyhow!(
-                        "opening the session needs about {} MB of free disk space",
-                        bytes / 1_000_000 + 1
-                    )
-                })?;
+            let same_lines =
+                !snapshot.transaction_lines_differ && damaged_history.is_none() && !repeated_ids;
+            snapshot.transaction_locators = write_transactions_file_streaming(
+                &path, &entries, same_lines,
+            )
+            .map_err(|error| {
+                if !io_cause(&error).is_some_and(is_disk_full) {
+                    return error;
+                }
+                let journal = transaction_journal_path(&storage_dir);
+                let checkpoint = transaction_journal_checkpoint_path(&journal);
+                let bytes: u64 = [&path, &journal, &checkpoint]
+                    .iter()
+                    .filter_map(|path| fs::metadata(path).ok())
+                    .map(|metadata| metadata.len())
+                    .sum();
+                // Without the path and the cause: a window shows this.
+                warn!(?error, session_id = %id, "no room to open a session");
+                anyhow!(
+                    "opening the session needs about {} MB of free disk space",
+                    bytes / 1_000_000 + 1
+                )
+            })?;
             write_json(&snapshot_path(&storage_dir), &snapshot)?;
             // Keep state.json at least as fresh as snapshot.json so recovered
             // scanner findings and closed websockets are not overwritten by a
             // stale state.json on the next load (even with equal mtimes).
             write_state_without_traffic(&storage_dir, &snapshot)?;
+            snapshot.transaction_lines_differ = false;
             snapshot.transactions = entries.into_iter().map(|(record, _)| record).collect();
+            if !repeated_ids {
+                // What the journal held is in the file now. With its bodies still
+                // here, the next save would take each of these rows for a new one.
+                snapshot.replayed_transaction_ids.clear();
+                for record in &mut snapshot.transactions {
+                    crate::store::strip_transaction_bodies(record);
+                }
+            }
         } else if cleared_row_is_gone {
             let transactions = std::mem::take(&mut snapshot.transactions);
             write_state_without_traffic(&storage_dir, &snapshot)?;
@@ -4128,8 +4153,7 @@ pub(crate) fn rewrite_transactions_file_for_test(
     storage_dir: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    let path = transactions_path(storage_dir);
-    write_transactions_file_streaming(&path, &path.clone(), entries)
+    write_transactions_file_streaming(&transactions_path(storage_dir), entries, false)
 }
 
 #[cfg(test)]
@@ -4162,6 +4186,10 @@ fn transactions_meta_path(storage_dir: &Path) -> PathBuf {
 struct TransactionsMetaHeader {
     source_len: u64,
     records: usize,
+    /// When the transactions file was written, in nanoseconds. A build that
+    /// leaves this out can have left a line with another number than its row.
+    #[serde(default)]
+    source_written: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -4192,6 +4220,7 @@ fn write_transactions_meta(
                 &TransactionsMetaHeader {
                     source_len,
                     records: entries.len(),
+                    source_written: last_written(&transactions_path(storage_dir)),
                 },
             )?;
             writer.write_all(b"\n")?;
@@ -4221,13 +4250,34 @@ fn write_transactions_meta(
     Ok(())
 }
 
-/// The length of the transactions file that the metadata file was written for.
-fn transactions_meta_source_len(storage_dir: &Path) -> Option<u64> {
+fn last_written(path: &Path) -> Option<u64> {
+    let written = fs::metadata(path).ok()?.modified().ok()?;
+    let since = written.duration_since(std::time::UNIX_EPOCH).ok()?;
+    since.as_nanos().try_into().ok()
+}
+
+fn read_transactions_meta_header(storage_dir: &Path) -> Option<TransactionsMetaHeader> {
     let file = fs::File::open(transactions_meta_path(storage_dir)).ok()?;
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
-    let header: TransactionsMetaHeader = serde_json::from_str(&line).ok()?;
-    Some(header.source_len)
+    serde_json::from_str(&line).ok()
+}
+
+/// The length of the transactions file that the metadata file was written for.
+fn transactions_meta_source_len(storage_dir: &Path) -> Option<u64> {
+    read_transactions_meta_header(storage_dir).map(|header| header.source_len)
+}
+
+/// Whether nobody wrote the transactions file since its metadata was written.
+/// The length alone does not show that a line was damaged or replaced.
+fn transactions_file_is_as_saved(storage_dir: &Path) -> bool {
+    let path = transactions_path(storage_dir);
+    let Some(header) = read_transactions_meta_header(storage_dir) else {
+        return false;
+    };
+    header.source_written.is_some()
+        && header.source_written == last_written(&path)
+        && fs::metadata(&path).is_ok_and(|file| file.len() == header.source_len)
 }
 
 /// Reads the metadata file, or `None` when it is absent or does not describe the
@@ -4494,7 +4544,8 @@ fn rows_only_in_metadata(
 /// holding the whole 1.2 GB in memory to write it straight back out. Records that
 /// have not changed since the last rewrite are copied byte for byte.
 struct PreparedTransactionsFile {
-    temp: TempJsonFile,
+    /// None where the file stays as it is.
+    temp: Option<TempJsonFile>,
     locators: HashMap<Uuid, BodyLocator>,
     metadata: Vec<(TransactionRecord, BodyLocator)>,
     bytes: u64,
@@ -4505,12 +4556,17 @@ impl PreparedTransactionsFile {
     /// Once rename succeeds, the caller must publish its locators before doing
     /// anything else that can fail or wait.
     fn rename_into_place(&mut self, path: &Path) -> io::Result<()> {
-        crate::platform::rename(&self.temp.path, path)?;
-        self.temp.commit();
+        if let Some(temp) = &mut self.temp {
+            crate::platform::rename(&temp.path, path)?;
+            temp.commit();
+        }
         Ok(())
     }
 
     fn finalize(&self, path: &Path) -> Result<()> {
+        if self.temp.is_none() {
+            return Ok(());
+        }
         // The private temporary file already had its permissions and contents
         // synced. Directory durability is deliberately outside the store lock.
         if let Some(storage_dir) = path.parent() {
@@ -4540,9 +4596,34 @@ fn invalidate_transactions_meta(storage_dir: &Path) -> Result<()> {
     }
 }
 
+/// Leaves the file alone if `lines_are_rows` and no row is missing from it. A
+/// quit and a new session save everything, and most often there is nothing new.
+fn prepare_transactions_save(
+    path: &Path,
+    entries: &[(TransactionRecord, Option<BodyLocator>)],
+    lines_are_rows: bool,
+) -> Result<PreparedTransactionsFile> {
+    let in_file: Option<HashMap<_, _>> = entries
+        .iter()
+        .map(|(record, locator)| locator.map(|locator| (record.id, locator)))
+        .collect();
+    match in_file {
+        Some(locators)
+            if lines_are_rows && path.parent().is_some_and(transactions_file_is_as_saved) =>
+        {
+            Ok(PreparedTransactionsFile {
+                temp: None,
+                locators,
+                metadata: Vec::new(),
+                bytes: 0,
+            })
+        }
+        _ => prepare_transactions_file_streaming(path, entries),
+    }
+}
+
 fn prepare_transactions_file_streaming(
     path: &Path,
-    source: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
 ) -> Result<PreparedTransactionsFile> {
     if let Some(parent) = path.parent() {
@@ -4554,7 +4635,7 @@ fn prepare_transactions_file_streaming(
     let mut reader = if needs_source {
         Some(BufReader::with_capacity(
             64 * 1024,
-            fs::File::open(source)
+            fs::File::open(path)
                 .context("failed to open stored transaction bodies for snapshot")?,
         ))
     } else {
@@ -4618,13 +4699,16 @@ fn prepare_transactions_file_streaming(
                         // An annotation changes without materializing the body. Its
                         // durable line must still carry the snapshot's annotations:
                         // the optional metadata cache cannot be their sole copy.
-                        let annotations_changed = stored.notes != record.notes
+                        // Nor of the number, if a load gave the row another one.
+                        let row_changed = stored.sequence != record.sequence
+                            || stored.notes != record.notes
                             || stored.color_tag != record.color_tag
                             || stored.user_note != record.user_note
                             || stored.annotation_revision != record.annotation_revision
                             || stored.annotation_client_versions
                                 != record.annotation_client_versions;
-                        if annotations_changed {
+                        if row_changed {
+                            stored.sequence = record.sequence;
                             stored.notes.clone_from(&record.notes);
                             stored.color_tag.clone_from(&record.color_tag);
                             stored.user_note.clone_from(&record.user_note);
@@ -4642,7 +4726,7 @@ fn prepare_transactions_file_streaming(
                         // it was goes aside first: nothing this rewrite drops
                         // is lost.
                         if !kept_aside {
-                            keep_damaged_transactions_file_aside(source);
+                            keep_damaged_transactions_file_aside(path);
                             kept_aside = true;
                         }
                         warn!(
@@ -4686,7 +4770,7 @@ fn prepare_transactions_file_streaming(
     // Close the old source before publication on every platform.
     drop(reader);
     Ok(PreparedTransactionsFile {
-        temp,
+        temp: Some(temp),
         locators,
         metadata,
         bytes: offset,
@@ -4695,10 +4779,13 @@ fn prepare_transactions_file_streaming(
 
 fn write_transactions_file_streaming(
     path: &Path,
-    source: &Path,
     entries: &[(TransactionRecord, Option<BodyLocator>)],
+    lines_are_rows: bool,
 ) -> Result<HashMap<Uuid, BodyLocator>> {
-    let mut prepared = prepare_transactions_file_streaming(path, source, entries)?;
+    let mut prepared = prepare_transactions_save(path, entries, lines_are_rows)?;
+    if prepared.temp.is_none() {
+        return Ok(prepared.locators);
+    }
     let storage_dir = path
         .parent()
         .context("the transactions file has no directory")?;
@@ -4992,7 +5079,9 @@ fn load_session_snapshot_with_mode(
     let mut damaged_history = None;
     let mut without_bodies = Vec::new();
     let mut lost_ids = HashSet::new();
-    let located = match read_transactions_meta(storage_dir) {
+    let known = read_transactions_meta(storage_dir);
+    let without_metadata = known.is_none();
+    let located = match known {
         Some(located) => Some(located),
         None => {
             let mut lines = read_transaction_lines(storage_dir)?;
@@ -5112,6 +5201,7 @@ fn load_session_snapshot_with_mode(
         &mut snapshot,
         mode == SessionSnapshotLoadMode::Writable,
     )?;
+    snapshot.transaction_lines_differ = without_metadata || replay_result.lines_differ;
     snapshot.transaction_event_sequence = replay_result.transaction_event_sequence;
     snapshot.replayed_transaction_ids = replay_result.replayed_transaction_ids;
     snapshot.replayed_transaction_journal = replay_result.mutated_snapshot;
@@ -5300,12 +5390,16 @@ fn replay_transaction_journal(
     let journal_path = transaction_journal_path(storage_dir);
     let checkpoint_path = transaction_journal_checkpoint_path(&journal_path);
     let checkpoint_consumed = checkpoint_path.exists();
-
-    if repeated_transaction_ids(&snapshot.transactions) {
+    let repeated_ids = repeated_transaction_ids(&snapshot.transactions);
+    if repeated_ids {
         // A by-ID replay map would silently discard older repeated rows.
         ensure_empty_duplicate_recovery_journals(storage_dir)?;
-        normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
+    }
+    let mut lines_differ = normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
+
+    if repeated_ids {
         return Ok(TransactionJournalReplayResult {
+            lines_differ,
             replayed_transaction_ids: HashSet::new(),
             replayed_deletion: false,
             mutated_snapshot: false,
@@ -5319,8 +5413,6 @@ fn replay_transaction_journal(
             ),
         });
     }
-
-    normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
 
     // Fast path for a cleanly saved session: when neither checkpoint nor active
     // journal carries any bytes, skip building replay maps over the whole history.
@@ -5338,6 +5430,7 @@ fn replay_transaction_journal(
             .max()
             .unwrap_or(0);
         return Ok(TransactionJournalReplayResult {
+            lines_differ,
             replayed_transaction_ids: HashSet::new(),
             replayed_deletion: false,
             mutated_snapshot: false,
@@ -5443,6 +5536,7 @@ fn replay_transaction_journal(
             // The record keeps its replayed annotations, and the rewrite this
             // replay leads to judges the line as it judges any other.
             snapshot.transaction_locators.insert(*id, locator);
+            lines_differ = true;
             continue;
         };
         full.notes = std::mem::take(&mut record.notes);
@@ -5458,6 +5552,9 @@ fn replay_transaction_journal(
         .filter_map(|id| records.remove(&id))
         .take(max_entries)
         .collect();
+    // As the store will number them: the lines that this load writes have the
+    // numbers of the rows.
+    lines_differ |= normalize_snapshot_transaction_sequences(&mut snapshot.transactions);
     let retained_ids: HashSet<Uuid> = snapshot
         .transactions
         .iter()
@@ -5471,6 +5568,7 @@ fn replay_transaction_journal(
             .iter()
             .any(|id| retained_ids.contains(id));
     Ok(TransactionJournalReplayResult {
+        lines_differ: lines_differ || replayed_deletion,
         replayed_transaction_ids,
         replayed_deletion,
         mutated_snapshot,
@@ -5883,10 +5981,11 @@ fn move_unreadable_websocket_journal_aside(journal_path: &Path) {
     }
 }
 
-fn normalize_snapshot_transaction_sequences(records: &mut [TransactionRecord]) {
+fn normalize_snapshot_transaction_sequences(records: &mut [TransactionRecord]) -> bool {
     records.reverse();
-    normalize_storage_sequences(records);
+    let renumbered = normalize_storage_sequences(records);
     records.reverse();
+    renumbered
 }
 
 fn replay_transaction_journal_file(
@@ -12446,9 +12545,10 @@ mod tests {
         std::fs::write(&journal_path, lines).unwrap();
 
         let loaded = registry.load_context(active.id()).unwrap();
-        let restored = loaded.store.snapshot(Some(10)).await;
+        assert_eq!(loaded.store.len().await, 1);
+        // The load has written the row, so its body is read from the file.
+        let restored = [loaded.store.get(record_id).await.unwrap()];
 
-        assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].id, record_id);
         assert_eq!(restored[0].status, Some(200));
         assert_eq!(restored[0].duration_ms, 42);
@@ -13130,6 +13230,212 @@ mod tests {
             &[super::DAMAGED_TRANSACTIONS_PREFIX],
         );
         (ids, whole, events, copies.unwrap().len())
+    }
+
+    /// Every row with its number in the list and as it opens, bodies and all,
+    /// newest first.
+    async fn whole_rows(session: &super::SessionContext) -> Vec<String> {
+        let mut rows = Vec::new();
+        for row in session.store.snapshot(None).await {
+            let whole = session.store.get(row.id).await.unwrap();
+            let whole = serde_json::to_string(&whole).unwrap();
+            rows.push(format!("{} {whole}", row.sequence));
+        }
+        rows
+    }
+
+    /// The history file and its metadata, with the times they were written.
+    fn history_files(dir: &std::path::Path) -> Vec<(std::time::SystemTime, Vec<u8>)> {
+        // What is written next has another time also where that ticks slowly.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        [
+            super::transactions_path(dir),
+            super::transactions_meta_path(dir),
+        ]
+        .iter()
+        .map(|path| {
+            let written = std::fs::metadata(path).unwrap().modified().unwrap();
+            (written, std::fs::read(path).unwrap())
+        })
+        .collect()
+    }
+
+    // A quit and a new session save everything, and wrote the whole history again
+    // for it: 540 MB and three seconds with 10,000 requests, and nothing new.
+    #[tokio::test]
+    async fn a_save_with_nothing_new_leaves_the_history_files_alone() {
+        let (data_dir, registry, session, _) = six_saved_rows().await;
+        let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+        let rows = whole_rows(&session).await;
+        let saved = history_files(&dir);
+        session.persist().await.unwrap();
+        assert!(history_files(&dir) == saved);
+        assert_eq!(whole_rows(&session).await, rows);
+        drop(session);
+
+        let session = registry.load_context(id).unwrap();
+        session.persist().await.unwrap();
+        assert!(history_files(&dir) == saved, "after a restart");
+        assert_eq!(whole_rows(&session).await, rows);
+
+        // What a load took from the journal is in the file with that load.
+        session.store.insert(deletion_test_record(7)).await;
+        let rows = whole_rows(&session).await;
+        drop(session);
+        let session = registry.load_context(id).unwrap();
+        let saved = history_files(&dir);
+        session.persist().await.unwrap();
+        assert!(history_files(&dir) == saved, "after a replay");
+        assert_eq!(whole_rows(&session).await, rows);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// Opens the session with its metadata and without: the rows are the same.
+    async fn assert_opens_with(registry: &SessionRegistry, id: Uuid, rows: &[String], what: &str) {
+        for without_metadata in [false, true] {
+            let opened = registry.load_context(id).unwrap();
+            if without_metadata {
+                let dir = opened.storage_dir().to_path_buf();
+                drop(opened);
+                std::fs::remove_file(super::transactions_meta_path(&dir)).unwrap();
+                let opened = registry.load_context(id).unwrap();
+                assert_eq!(whole_rows(&opened).await, rows, "{what}, without metadata");
+            } else {
+                assert_eq!(whole_rows(&opened).await, rows, "{what}");
+            }
+        }
+    }
+
+    // The metadata may go at any time, so the file alone has to give the rows too.
+    #[tokio::test]
+    async fn a_save_writes_each_change_to_the_history_file() {
+        for change in [
+            "add",
+            "finish",
+            "annotate",
+            "take a note back",
+            "delete",
+            "replace",
+            "purge",
+            "no metadata",
+        ] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let note = Some("a note".to_string());
+            if change == "take a note back" {
+                let noted = session
+                    .store
+                    .update_annotations(ids[2], None, Some(note.clone()));
+                noted.await.unwrap();
+                session.persist().await.unwrap();
+            }
+            let saved = history_files(&dir);
+            match change {
+                "add" => {
+                    session.store.insert(deletion_test_record(7)).await;
+                }
+                "finish" => {
+                    let finish = session.store.update_record(ids[2], |row| {
+                        row.status = Some(201);
+                        row.response = row.original_response.take();
+                    });
+                    finish.await.unwrap();
+                }
+                "annotate" => {
+                    let noted = session.store.update_annotations(ids[2], None, Some(note));
+                    noted.await.unwrap();
+                }
+                "take a note back" => {
+                    let back = session
+                        .store
+                        .restore_annotations_if_current(ids[2], None, note, None, None);
+                    assert!(back.await.unwrap());
+                }
+                "delete" => {
+                    session.store.delete_ids(&ids[2..3]).await.unwrap();
+                }
+                "replace" => {
+                    let mut rows = vec![session.store.get(ids[2]).await.unwrap()];
+                    rows.push(session.store.get(ids[4]).await.unwrap());
+                    session.store.replace_all(rows).await;
+                }
+                "purge" => session.store.rewrite_at_next_save(),
+                "no metadata" => std::fs::remove_file(super::transactions_meta_path(&dir)).unwrap(),
+                _ => unreachable!(),
+            }
+            let rows = whole_rows(&session).await;
+            session.persist().await.unwrap();
+            assert!(history_files(&dir)[0] != saved[0], "{change}");
+            assert_eq!(whole_rows(&session).await, rows, "{change}");
+            drop(session);
+            assert_opens_with(&registry, id, &rows, change).await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // A load can find that the file does not hold the rows as it lists them.
+    #[tokio::test]
+    async fn a_save_puts_right_what_the_load_found_in_the_history_files() {
+        for found in [
+            "metadata of no use",
+            "lines of an older build",
+            "a second load",
+        ] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            // A gap, which no count of the lines gives.
+            session.store.delete_ids(&ids[2..3]).await.unwrap();
+            session.persist().await.unwrap();
+            drop(session);
+            let saved = history_files(&dir);
+            let meta = super::transactions_meta_path(&dir);
+            if found == "metadata of no use" {
+                let header = String::from_utf8(saved[1].1.clone()).unwrap();
+                let header = header.lines().next().unwrap().to_string();
+                std::fs::write(&meta, header + "\n{damaged\n").unwrap();
+            } else {
+                // Such a build gave the rows other numbers, and only the metadata
+                // had them.
+                let known = super::read_transactions_meta(&dir).unwrap();
+                let lines: Vec<_> = known
+                    .iter()
+                    .map(|(_, locator)| super::read_transaction_at(&dir, *locator).unwrap())
+                    .map(|line| TransactionRecord {
+                        sequence: 9,
+                        ..line
+                    })
+                    .collect();
+                let locators =
+                    super::write_transactions_file(&super::transactions_path(&dir), &lines);
+                let locators = locators.unwrap();
+                let known: Vec<_> = known
+                    .into_iter()
+                    .map(|(row, _)| (row.clone(), locators[&row.id]))
+                    .collect();
+                let len = std::fs::metadata(super::transactions_path(&dir))
+                    .unwrap()
+                    .len();
+                super::write_transactions_meta(&dir, len, &known).unwrap();
+                let written = std::fs::read_to_string(&meta).unwrap();
+                let (header, rows) = written.split_once('\n').unwrap();
+                let header = header.split_once(",\"source_written\"").unwrap().0;
+                std::fs::write(&meta, format!("{header}}}\n{rows}")).unwrap();
+            }
+            if found == "a second load" {
+                // The numbers are the metadata's until a save has written them.
+                drop(registry.load_context(id).unwrap());
+            }
+            let session = registry.load_context(id).unwrap();
+            session.persist().await.unwrap();
+            let listed = session.store.snapshot(None).await;
+            let numbers: Vec<_> = listed.iter().map(|row| row.sequence).collect();
+            assert_eq!(numbers, [6, 5, 3, 2, 1], "{found}");
+            let rows = whole_rows(&session).await;
+            assert!(super::read_transactions_meta(&dir).is_some(), "{found}");
+            drop(session);
+            assert_opens_with(&registry, id, &rows, found).await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
     }
 
     // Rows that were cleared since the save counted as lost, and one that the
