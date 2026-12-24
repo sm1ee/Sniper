@@ -171,8 +171,8 @@ several files under the session's storage directory:
 | File | Holds |
 | --- | --- |
 | `snapshot.json` | Session metadata |
-| `state.json` | Small, frequently-changing components |
-| `workspace.json` | UI workspace: replay tabs, layout |
+| `state.json` | Small, frequently-changing components. The workspace is in it only while `workspace.json` is missing or older (`write_state` in `src/session.rs`) |
+| `workspace.json` | UI workspace: replay tabs, layout. `snapshot.json` has a copy, as old as the last full save, for when this file is damaged |
 | `transactions.ndjson` | Captured transactions, one JSON object per line |
 | `transactions.meta.ndjson` | The same records without bodies — the load path |
 | `transactions.journal`, `websockets.journal` | Append-only, compacted on size |

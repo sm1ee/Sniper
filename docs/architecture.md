@@ -136,7 +136,8 @@ the file.
 
 The loader checks the workspace copies in descending revision order and uses
 the first valid one. At the same revision, `workspace.json` wins, followed by
-`state.json` and the copy in `snapshot.json`. A `state.json` older than
+`state.json` and the copy in `snapshot.json`. `state.json` has a copy only
+while `workspace.json` is missing or older. A `state.json` older than
 `snapshot.json` stays excluded for compatibility with older builds. A valid
 newer workspace with no tabs keeps them closed.
 

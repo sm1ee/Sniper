@@ -1867,7 +1867,7 @@ impl SessionContext {
             #[cfg(test)]
             wait_snapshot_gate(&mut state_gate, SnapshotTestPhase::Prepared);
             ensure_existing_private_session_dir(&storage_dir)?;
-            write_json(&state_path(&storage_dir), &state)
+            write_state(&storage_dir, state)
         })
         .await
         .context("session state writer failed")?
@@ -1913,7 +1913,7 @@ impl SessionContext {
         tokio::task::spawn_blocking(move || {
             let _persist_guard = persist_guard;
             ensure_existing_private_session_dir(&storage_dir)?;
-            write_json(&state_path(&storage_dir), &state)
+            write_state(&storage_dir, state)
         })
         .await
         .context("session state writer failed")??;
@@ -2032,7 +2032,7 @@ impl SessionContext {
             // its locators. Even a later failure must leave readers on this file.
             prepared.finalize(&transactions_file)?;
             write_json(&snapshot_file, &snapshot)?;
-            write_json(&state_path(&storage_dir), &state)?;
+            write_state(&storage_dir, state)?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::BeforeCleanup);
             if transactions.journal_rotation_confirmed {
@@ -2142,6 +2142,29 @@ fn left_out_connections(set_aside: &[PathBuf]) -> Option<EventLogEntry> {
         format!("{records} kept as tcp-history/{}.", name.to_string_lossy()),
         None,
     ))
+}
+
+/// Writes `state.json` without the workspace, which `workspace.json` holds:
+/// Replay's answers are megabytes, and every held request wrote them again.
+/// While that file is missing or older, the copy may be the newest there is.
+fn write_state(storage_dir: &Path, mut state: StoredSessionSnapshot) -> Result<()> {
+    if saved_workspace_revision(storage_dir).is_some_and(|saved| saved >= state.workspace.revision)
+    {
+        state.workspace = WorkspaceStateSnapshot::default();
+    }
+    write_json(&state_path(storage_dir), &state)
+}
+
+/// The revision is the first thing in `workspace.json`. Any other start is no
+/// file of ours to rely on.
+fn saved_workspace_revision(storage_dir: &Path) -> Option<u64> {
+    let mut head = [0; 64];
+    let mut file = fs::File::open(workspace_path(storage_dir)).ok()?;
+    let read = file.read(&mut head).ok()?;
+    let head = std::str::from_utf8(&head[..read]).ok()?;
+    let head = head.strip_prefix('{')?.trim_start();
+    let revision = head.strip_prefix("\"revision\":")?.split_once(',')?.0;
+    revision.trim().parse().ok()
 }
 
 /// Writes `state.json` for a snapshot whose transactions are taken out. The
@@ -4821,8 +4844,13 @@ fn recover_workspace(
 ) -> Result<WorkspaceStateSnapshot> {
     let path = workspace_path(storage_dir);
     let mut copies = vec![(SNAPSHOT_FILE, snapshot)];
+    // What `state.json` leaves out reads as an empty workspace of revision 0,
+    // and a copy of an older build with tabs in it can have that revision too.
+    let empty = serde_json::to_value(WorkspaceStateSnapshot::default())?;
     if let Some(state) = state {
-        copies.push((STATE_FILE, state));
+        if state.revision > 0 || serde_json::to_value(&state)? != empty {
+            copies.push((STATE_FILE, state));
+        }
     }
     if let Some(workspace) = read_session_json(&path, "workspace", mode)? {
         copies.push((WORKSPACE_FILE, workspace));
@@ -7321,6 +7349,147 @@ mod tests {
             );
 
             let _ = std::fs::remove_dir_all(storage_dir);
+        }
+    }
+
+    fn workspace_with_tab(revision: u64, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "revision": revision,
+            "replay": {"tabs": [{"id": id, "sequence": 1, "pinned": true}], "active_tab_id": id, "tab_sequence": 1}
+        })
+    }
+
+    /// `state.json` as it stands, with whether a Replay tab is in it.
+    fn stored_state(session: &super::SessionContext) -> (serde_json::Value, bool) {
+        let bytes = std::fs::read(super::state_path(session.storage_dir())).unwrap();
+        let state: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let has_tab = state["workspace"]["replay"]["tabs"]
+            .as_array()
+            .is_some_and(|tabs| !tabs.is_empty());
+        (state, has_tab)
+    }
+
+    /// Replay's tabs hold whole answers, and every switch of Intercept, every
+    /// held request and every finding wrote them all again.
+    #[tokio::test]
+    async fn state_saves_leave_the_workspace_to_its_own_file() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let workspace = serde_json::from_value(workspace_with_tab(0, "kept")).unwrap();
+        session
+            .replace_workspace_snapshot_checked_and_persist(workspace)
+            .await
+            .unwrap();
+
+        session.persist_state_only().await.unwrap();
+        assert!(!stored_state(&session).1, "a small save");
+        let metadata = session.persist_state_mutation_locked().await.unwrap();
+        assert!(!stored_state(&session).1, "a settings change");
+        assert_eq!(
+            metadata.overview.pinned_replay_count, 1,
+            "the list still counts it"
+        );
+        session.persist().await.unwrap();
+        assert!(!stored_state(&session).1, "a full save");
+
+        // One more copy than the file itself, for the day that it is damaged.
+        let id = session.id();
+        let dir = session.storage_dir().to_path_buf();
+        drop(session);
+        for damaged in [false, true] {
+            if damaged {
+                std::fs::write(super::workspace_path(&dir), b"{incomplete").unwrap();
+            }
+            let loaded = registry
+                .load_context(id)
+                .unwrap()
+                .workspace
+                .snapshot()
+                .await;
+            assert_eq!(loaded.replay.tabs.len(), 1, "damaged: {damaged}");
+            assert_eq!(loaded.replay.tabs[0].id, "kept", "damaged: {damaged}");
+        }
+        drop(registry);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A session of an older build has no workspace.json before its first edit,
+    /// and after a downgrade it has an old one. Then the copy in state.json may
+    /// be the only one of the newest.
+    #[tokio::test]
+    async fn workspace_recovery_keeps_the_copy_in_state_until_its_file_is_as_new() {
+        for file_revision in [None, Some(3), Some(8)] {
+            let (root, registry, session) = snapshot_correction_fixture().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            drop(session);
+            let _ = std::fs::remove_file(super::workspace_path(&dir));
+            if let Some(revision) = file_revision {
+                let file: crate::workspace::WorkspaceStateSnapshot =
+                    serde_json::from_value(workspace_with_tab(revision, "file")).unwrap();
+                super::write_json(&super::workspace_path(&dir), &file).unwrap();
+            }
+            for (path, revision, tab) in [
+                (super::snapshot_path(&dir), 5, "snapshot"),
+                (super::state_path(&dir), 7, "state"),
+            ] {
+                let bytes = std::fs::read(&path).unwrap_or(b"{}".to_vec());
+                let mut stored: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                stored["workspace"] = workspace_with_tab(revision, tab);
+                super::write_json(&path, &stored).unwrap();
+            }
+
+            let expected = if file_revision == Some(8) {
+                "file"
+            } else {
+                "state"
+            };
+            for start in 0..2 {
+                let session = registry.load_context(id).unwrap();
+                let tabs = session.workspace.snapshot().await.replay.tabs;
+                assert_eq!(
+                    tabs[0].id, expected,
+                    "file {file_revision:?}, start {start}"
+                );
+                session.persist_state_only().await.unwrap();
+                session.persist_state_mutation_locked().await.unwrap();
+                assert_eq!(stored_state(&session).1, file_revision != Some(8));
+            }
+            drop(registry);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    /// What `state.json` leaves out reads as an empty workspace of revision 0,
+    /// and so may a copy with tabs in it: older builds counted no revisions.
+    #[test]
+    fn workspace_recovery_does_not_take_what_state_leaves_out_for_an_empty_workspace() {
+        for snapshot_revision in [0, 6] {
+            let dir =
+                std::env::temp_dir().join(format!("sniper-workspace-left-out-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            super::write_json(
+                &super::snapshot_path(&dir),
+                &serde_json::json!({"workspace": workspace_with_tab(snapshot_revision, "kept")}),
+            )
+            .unwrap();
+            super::write_json(
+                &super::state_path(&dir),
+                &super::StoredSessionSnapshot::default(),
+            )
+            .unwrap();
+            std::fs::write(super::workspace_path(&dir), b"{incomplete").unwrap();
+            for loaded in [
+                super::load_session_snapshot_read_only(&dir, 32, 32).unwrap(),
+                super::load_session_snapshot(&dir, 32, 32).unwrap(),
+                super::load_session_snapshot(&dir, 32, 32).unwrap(),
+            ] {
+                assert_eq!(loaded.workspace.revision, snapshot_revision);
+                assert_eq!(
+                    loaded.workspace.replay.active_tab_id.as_deref(),
+                    Some("kept"),
+                    "revision {snapshot_revision}"
+                );
+            }
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
