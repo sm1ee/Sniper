@@ -50,7 +50,9 @@ is a line in the conversation. Click it to look at it, and **Save** puts it on y
 computer as the agent wrote it. A page is drawn without its scripts, and nothing in it
 sends a request there. Once you have saved it and open it in a browser, it is a page
 like any other. The agent makes text files of 2 MB at most, 50 in a conversation, and
-none that a double click runs, such as `.command` or `.exe`.
+none that is a program, such as `.command` or `.exe`. A script it can make, such as
+`.js` or `.py`: read it before you open it, as Windows runs a `.js` file on a double
+click.
 
 You can write while the agent works. It reads that at its next step, and the
 message is dim until then. OMP and OpenCode cannot take a message in between, so
