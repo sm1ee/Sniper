@@ -512,6 +512,7 @@ async fn the_agent_gets_its_tools_only_from_the_panel() {
             "replay_send",
             "finding_add",
             "file_write",
+            "file_read",
             "browser_read",
             "browser_do",
             "show",
@@ -702,6 +703,113 @@ async fn a_file_of_the_agent_stands_in_the_conversation_and_is_saved_as_it_wrote
     let file = json!({ "name": "a.md", "text": "a", "session_id": fixture.session });
     let refused = fixture.post("/api/agent/file", &file).await;
     assert_eq!(refused.status(), 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_reads_a_file_in_parts_and_without_what_signs_in() {
+    let fixture = Fixture::start().await;
+    // The value of a cookie of this session, which has no name in the file.
+    fixture.capture("/me").await;
+    let (tools, _messages) = fixture.agent();
+    let read = async |arguments: Value| tools.call("file_read", arguments).await;
+    let write = async |name: &str, text: String| {
+        let file = json!({ "name": name, "text": text });
+        tools.call("file_write", file).await.unwrap()
+    };
+    let log = format!(
+        "started\nthe user came with {SESSION}\n\
+         2026-12-25 00:00:01 INFO authorization: Bearer eyJhbGciOiJub25lIn0.log1\n\
+         > Cookie: theme=dark; sid=5f2c9a71log2\n\
+         curl -H 'X-Api-Key: 9d1f7c2alog3' http://example.com/a?access_token=77ab10fclog4\n\
+         {{\"name\":\"Cookie\",\"value\":\"sid=c0ffee12log5\"}}\n\
+         Set-Cookie: remember=8844aa10log6; Path=/\n\
+         it failed: 7 of 9\n"
+    );
+    write("app.log", log.clone()).await;
+    let text = read(json!({ "file": "app.log" })).await.unwrap();
+    assert!(!text.contains(SESSION), "{text}");
+    for value in 1..=6 {
+        assert!(!text.contains(&format!("log{value}")), "{value}: {text}");
+    }
+    // What is around them is there, by name.
+    for shown in [
+        "app.log, 8 lines",
+        "the user came with [hidden",
+        "2026-12-25 00:00:01 INFO authorization: Bearer [hidden",
+        "> Cookie: theme=[hidden",
+        "curl -H 'X-Api-Key: [hidden",
+        "' http://example.com/a?access_token=[hidden",
+        "it failed: 7 of 9",
+    ] {
+        assert!(text.contains(shown), "{shown}: {text}");
+    }
+    assert!(!text.contains("goes on"), "{text}");
+    let (_, step) = fixture.lines().pop().unwrap();
+    assert!(matches!(step, What::Step(step) if step.text == "Read app.log"));
+
+    // The next part begins where the last one ended, and nothing is left out.
+    let lines: Vec<_> = (1..=3000).map(|at| format!("line {at} of it")).collect();
+    write("long.txt", lines.join("\n")).await;
+    let (mut from, mut all) = (1, Vec::new());
+    loop {
+        let part = read(json!({ "file": "long.txt", "from_line": from }))
+            .await
+            .unwrap();
+        assert!(part.len() < 13_000, "{}", part.len());
+        all.extend(
+            part.lines()
+                .filter(|line| line.starts_with("line "))
+                .map(str::to_string),
+        );
+        let Some((_, next)) = part.split_once("`from_line`: ") else {
+            break;
+        };
+        from = next.split(' ').next().unwrap().parse().unwrap();
+        assert_eq!(from, all.len() + 1);
+    }
+    assert_eq!(all, lines);
+    let some = json!({ "file": "long.txt", "from_line": 2000, "lines": 2 });
+    let some = read(some).await.unwrap();
+    assert!(
+        some.contains("\nline 2000 of it\nline 2001 of it\n["),
+        "{some}"
+    );
+    assert!(some.contains("Lines 2000 to 2001 of 3000"), "{some}");
+    let past = read(json!({ "file": "long.txt", "from_line": 3001 })).await;
+    assert!(past.unwrap_err().contains("3000 lines"));
+
+    // One line can be longer than a part.
+    let wide = format!("a\n{}\nz", "가나".repeat(10_000));
+    write("wide.json", wide.clone()).await;
+    let (mut arguments, mut all) = (
+        json!({ "file": "wide.json", "from_line": 2 }),
+        String::new(),
+    );
+    loop {
+        let part = read(arguments.clone()).await.unwrap();
+        all.extend(part.chars().filter(|letter| "가나".contains(*letter)));
+        let Some((_, next)) = part.split_once("`from_character`: ") else {
+            assert!(part.contains("\nz"), "{part}");
+            break;
+        };
+        let next: usize = next.split(' ').next().unwrap().parse().unwrap();
+        arguments["from_character"] = json!(next);
+    }
+    assert_eq!(all, "가나".repeat(10_000));
+
+    // The last one of a name.
+    write("app.log", "again".to_string()).await;
+    assert!(read(json!({ "file": "app.log" }))
+        .await
+        .unwrap()
+        .contains("again"));
+    write("empty.txt", String::new()).await;
+    assert!(read(json!({ "file": "empty.txt" }))
+        .await
+        .unwrap()
+        .contains("empty"));
+    let none = read(json!({ "file": "../agent.json" })).await.unwrap_err();
+    assert!(none.contains("no such file"), "{none}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::{
     pictures::{self, Picture},
-    About, Agents, AskState, Choice, Conversation, Kind, Mode, Run, Step, Unread, What,
+    About, Agents, AskState, Choice, Conversation, File, Kind, Mode, Run, Step, Unread, What,
 };
 use crate::platform::user_home_dir;
 
@@ -202,6 +202,7 @@ pub struct Message {
     pub language: Option<String>,
     /// The names of the pictures that go with it, which `say` gives them.
     pub pictures: Vec<Uuid>,
+    pub files: Vec<File>,
 }
 
 /// A message on its way to the program, and what goes with it.
@@ -2057,9 +2058,13 @@ impl Conversation {
                     text,
                     from,
                     pictures,
+                    files,
                     ..
                 } => {
                     let mut line = text.clone();
+                    for file in files.iter().rev() {
+                        line = format!("[file {}] {line}", file.told());
+                    }
                     for id in pictures.iter().rev() {
                         let given = names.len() < most;
                         names.extend(given.then_some(*id));
@@ -2162,6 +2167,7 @@ impl Agents {
             about,
             language,
             pictures,
+            files,
         } = message;
         let (id, start) = self.change(|sessions, revision| {
             let conversation = sessions
@@ -2196,6 +2202,12 @@ impl Agents {
                      you could not do.)\n\n{said}"
                 );
             }
+            if !files.is_empty() {
+                // Their text goes through `hide`, which this does not.
+                let files: Vec<_> = files.iter().map(File::told).collect();
+                let files = files.join(", ");
+                said += &format!("\n\n(The person sent with it: {files}. file_read reads them.)");
+            }
             if let Some(about) = &about {
                 let what = about.what();
                 said += &match &from {
@@ -2225,6 +2237,7 @@ impl Agents {
                 from,
                 about: about.map(|about| about.label),
                 pictures,
+                files,
             };
             let run = conversation.run.as_mut();
             let helpers = choice.agent.has_helpers() && choice.helpers == Some(true);
@@ -2501,7 +2514,7 @@ async fn run(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::agent::{acts::Act, pictures::tests::png};
+    use crate::agent::{acts::Act, files, pictures::tests::png};
 
     struct Fixture {
         agents: Arc<Agents>,
@@ -2597,18 +2610,27 @@ mod tests {
             text: &str,
             pictures: Vec<Vec<u8>>,
         ) -> Result<Uuid, String> {
+            self.give(kind, text, pictures, &[]).await
+        }
+
+        async fn give(
+            &self,
+            kind: Kind,
+            text: &str,
+            pictures: Vec<Vec<u8>>,
+            files: &[(&str, &str)],
+        ) -> Result<Uuid, String> {
             let message = Message {
                 text: text.to_string(),
                 ..Message::default()
             };
+            let files = files
+                .iter()
+                .map(|(name, text)| (name.to_string(), text.to_string()));
+            let files = files::given(files)?;
+            let last = choice(kind, None, None);
             self.agents
-                .say(
-                    self.session,
-                    message,
-                    pictures,
-                    choice(kind, None, None),
-                    self.place(),
-                )
+                .say(self.session, message, pictures, files, last, self.place())
                 .await
         }
 
@@ -2717,6 +2739,7 @@ mod tests {
             message: None,
             about: None,
             pictures: Vec::new(),
+            files: Vec::new(),
         }
     }
 
@@ -2844,6 +2867,7 @@ mod tests {
                 message: Some(sent),
                 about: None,
                 pictures: Vec::new(),
+                files: Vec::new(),
             };
             assert_eq!(items[0], expected);
             let (told, _) = given(&it.log()).pop().unwrap();
@@ -3267,6 +3291,89 @@ mod tests {
         assert!(told.contains("(You made the file page.html.)"), "{told}");
     }
 
+    #[tokio::test]
+    async fn a_file_of_the_person_is_named_to_every_program_and_its_text_is_not() {
+        for kind in [Kind::Claude, Kind::Codex, Kind::Omp, Kind::Opencode] {
+            let it = Fixture::new();
+            let text = "one\ntwo secret words\n";
+            let files = [
+                ("app.log", text),
+                ("a/config.json", "{}"),
+                ("a/config.json", "[]"),
+            ];
+            it.give(kind, "What failed?", vec![png(1, 1)], &files)
+                .await
+                .unwrap();
+            it.answer().await;
+            let (told, pictures) = given(&it.log()).remove(0);
+            assert_eq!(pictures.len(), 1, "{kind:?}");
+            let named = "(The person sent with it: “app.log” (2 lines, 21 bytes), “a_config.json” \
+                         (1 lines, 2 bytes), “(2) a_config.json” (1 lines, 2 bytes). file_read \
+                         reads them.)";
+            assert!(told.contains("What failed?"), "{kind:?}: {told}");
+            assert!(told.contains(named), "{kind:?}: {told}");
+            assert!(!told.contains("secret"), "{kind:?}: {told}");
+            let read = async |name: &str| {
+                let read = it.agents.file(it.session, name).await;
+                read.map(|(_, text)| String::from_utf8(text).unwrap())
+            };
+            assert_eq!(read("app.log").await.as_deref(), Some(text));
+            assert_eq!(read("(2) a_config.json").await.as_deref(), Some("[]"));
+
+            // Without words, and to a program that takes over.
+            it.give(kind, "", Vec::new(), &[("next.log", "x")])
+                .await
+                .unwrap();
+            it.answer().await;
+            it.agents.stop(it.session);
+            it.write(kind, "Go on");
+            it.answer().await;
+            let told = given(&it.log()).pop().unwrap().0;
+            let first = "Person: [picture] [file “app.log” (2 lines, 21 bytes)] ";
+            let first = told.contains(first)
+                || told.contains(&first.replace("picture]", "picture not given to you]"));
+            assert!(first, "{kind:?}: {told}");
+            assert!(
+                told.contains("Person: [file “next.log” (1 lines, 1 bytes)]"),
+                "{told}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_of_the_person_is_there_before_the_program_has_come_to_it() {
+        let mut it = Fixture::new();
+        let folder = it.dir.join(it.session.to_string()).join("agent-files");
+        let kept = || std::fs::read_dir(&folder).into_iter().flatten().count();
+        let file = [("app.log", "one")];
+        it.write(Kind::Omp, "wait");
+        it.until(|_, items| items.last() == Some(&agent("Working on it")))
+            .await;
+        it.give(Kind::Omp, "Read it", Vec::new(), &file)
+            .await
+            .unwrap();
+        let changes = it.agents.changes_since(it.session, 0).unwrap().1;
+        assert_eq!(changes.unread[0].files[0].name, "app.log");
+        assert!(it.agents.file(it.session, "app.log").await.is_some());
+
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        assert!(it.agents.file(it.session, "app.log").await.is_some());
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), 1);
+        it.write(Kind::Omp, "Go on");
+        it.answer().await;
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), 0);
+
+        std::fs::remove_dir_all(it.dir.join(it.session.to_string())).unwrap();
+        let refused = it.give(Kind::Omp, "Read it", Vec::new(), &file).await;
+        assert!(refused.unwrap_err().starts_with("The file was not kept: "));
+        assert!(!folder.exists());
+    }
+
     /// The messages the stand-ins were given: the words of each, and the
     /// pictures as (type, base64), in the way of its protocol.
     fn given(log: &[Value]) -> Vec<(String, Vec<(String, String)>)> {
@@ -3349,9 +3456,14 @@ mod tests {
             ..Message::default()
         };
         let last = choice(Kind::Codex, None, None);
-        let said = it
-            .agents
-            .say(it.session, message, vec![png(1, 1)], last, it.place());
+        let said = it.agents.say(
+            it.session,
+            message,
+            vec![png(1, 1)],
+            Vec::new(),
+            last,
+            it.place(),
+        );
         said.await.unwrap();
         it.answer().await;
         let (words, _) = given(&it.log()).remove(0);
@@ -3857,6 +3969,7 @@ mod tests {
                 message: None,
                 about: None,
                 pictures: vec![id],
+                files: Vec::new(),
             };
             conversation.push(what, 1);
         }

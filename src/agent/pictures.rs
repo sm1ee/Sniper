@@ -11,7 +11,7 @@ use std::{
 use base64::Engine as _;
 use uuid::Uuid;
 
-use super::{files, Agents, Choice, Kind, Message, Place, Read, Said, What};
+use super::{files, Agents, Choice, File, Kind, Message, Place, Read, Said, What};
 
 /// Beside `agent.json`, whose lines name the files in it.
 const FOLDER: &str = "agent-pictures";
@@ -144,6 +144,9 @@ fn write(folder: &Path, files: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> {
 
 /// The same off the runtime, which it would hold up.
 pub(super) async fn keep(folder: PathBuf, files: Vec<(PathBuf, Vec<u8>)>) -> anyhow::Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
     tokio::task::spawn_blocking(move || write(&folder, &files)).await?
 }
 
@@ -154,17 +157,18 @@ impl Agents {
         Some(folder.join(session.to_string()).join(name))
     }
 
-    /// Gives the agent what the person wrote, with the pictures they put
-    /// beside it. The error is for the person, who has it all still.
+    /// Gives the agent what the person wrote, with the pictures and the files
+    /// they put beside it. The error is for the person, who has it all still.
     pub async fn say(
         self: &Arc<Self>,
         session: Uuid,
         mut message: Message,
         pictures: Vec<Vec<u8>>,
+        files: Vec<(File, String)>,
         last: Choice,
         place: Place,
     ) -> Result<Uuid, String> {
-        if pictures.is_empty() {
+        if pictures.is_empty() && files.is_empty() {
             return self.message(session, message, last, place);
         }
         let chosen = self
@@ -173,30 +177,48 @@ impl Agents {
             .and_then(|it| it.choice.clone());
         let choice = chosen.unwrap_or_else(|| last.clone());
         // These two say which models take pictures, once they were asked.
-        if matches!(choice.agent, Kind::Codex | Kind::Omp)
+        if !pictures.is_empty()
+            && matches!(choice.agent, Kind::Codex | Kind::Omp)
             && !self.programs.has_listed(choice.agent)
         {
             self.installed(Read::Old, &place.folder).await;
         }
         // A no can be an old one, or come from a question that failed.
-        if choice.agent == Kind::Omp && self.programs.refuses_pictures(&choice).is_some() {
+        if !pictures.is_empty()
+            && choice.agent == Kind::Omp
+            && self.programs.refuses_pictures(&choice).is_some()
+        {
             self.programs.ask_omp(Duration::ZERO, &place.folder).await;
         }
-        let folder = self.folder_of(session, FOLDER);
-        let folder = folder.ok_or("No image is kept here.")?;
+        let folder = |name| self.folder_of(session, name).ok_or("Nothing is kept here.");
+        let (images, texts) = (folder(FOLDER)?, folder(files::FOLDER)?);
         message.pictures = pictures.iter().map(|_| Uuid::new_v4()).collect();
         let paths = message
             .pictures
             .iter()
-            .map(|id| folder.join(id.to_string()));
-        let files: Vec<_> = paths.zip(pictures).collect();
-        let written: Vec<_> = files.iter().map(|(path, _)| path.clone()).collect();
+            .map(|id| images.join(id.to_string()));
+        let pictures: Vec<_> = paths.zip(pictures).collect();
+        let paths = files
+            .iter()
+            .map(|(file, _)| texts.join(file.id.to_string()));
+        let paths: Vec<_> = paths.collect();
+        let (named, files): (_, Vec<_>) = files.into_iter().unzip();
+        message.files = named;
+        let files = paths
+            .into_iter()
+            .zip(files.into_iter().map(String::into_bytes));
+        let files: Vec<_> = files.collect();
+        let written = pictures.iter().chain(&files);
+        let written: Vec<_> = written.map(|(path, _)| path.clone()).collect();
         // Held until the message names them: what nothing names is swept away
         // when a conversation is written.
         let _saving = self.saving.lock().await;
-        keep(folder, files)
+        keep(images, pictures)
             .await
             .map_err(|error| format!("The image was not kept: {error}"))?;
+        keep(texts, files)
+            .await
+            .map_err(|error| format!("The file was not kept: {error}"))?;
         let said = self.message(session, message, last, place);
         if said.is_err() {
             let remove = move || {

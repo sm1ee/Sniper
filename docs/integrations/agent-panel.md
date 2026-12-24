@@ -27,13 +27,19 @@ before. A line such as *Sent GET /orders/1002 200* opens
 that request in HTTP, as does its number in an answer, such as **#12**, and
 *Changed Scope* opens Scope.
 
-Paste an image or drop one on the panel to send it, with words or without. **Add
-image** in **⋯** opens a file instead, for a Linux window where a paste gives
-nothing. Cells copied from a spreadsheet are pasted as text. A message takes five,
-as PNG, JPEG, GIF or WebP, and Sniper makes a large one smaller first; of a moving
-one that leaves the first picture. A click shows an image large, and a right click
-there copies it. If the model takes no images, as Codex and OMP tell Sniper, the
-panel says so and the message stays in the field.
+Paste an image or a text file, or drop it on the panel, to send it with words or
+without. **Add file** in **⋯** opens one instead, for a Linux window where a paste
+gives nothing. Cells copied from a spreadsheet are pasted as text. A message takes
+five in all.
+
+An image is a PNG, JPEG, GIF or WebP, and Sniper makes a large one smaller first; of a
+moving one that leaves the first picture. A click shows an image large, and a right
+click there copies it. If the model takes no images, as Codex and OMP tell Sniper,
+the panel says so and the message stays in the field.
+
+A text file, such as a log, a HAR file or source code, has 2 MB at most. Sniper goes by
+what is in it and not by its ending. The agent is told its name and size, and reads
+the parts that it needs. PDF, Word and archives are not taken.
 
 The agent can show images too: a drawing it makes, such as the steps of a sign-in,
 and the picture that a response in HTTP is. A drawing is made of plain shapes,
@@ -114,8 +120,9 @@ note on a request that has none, a Replay tab, a finding. **Look only** lets the
 agent do that too, and make a file. It sends nothing and changes nothing that waits on a card.
 To hide a finding always waits on one, and **Never ask** leaves that to you.
 
-The agent cannot reach the files on your computer, delete Findings, install templates,
-or work in another session. For those it tells you that you can, in the app.
+The agent sees no file on your computer but those you send it. It cannot delete
+Findings, install templates, or work in another session. For those it tells you that
+you can, in the app.
 
 ## Checking a finding
 
@@ -334,6 +341,10 @@ and is sent too.
 Binary data is shown as hex with its text beside it, 256 bytes at a time, and where
 something in it is hidden, as text or by its size alone. Nothing in such data may
 name a password, as in a protobuf message. One that Sniper cannot tell is sent.
+
+In a text file you send, the same values are hidden as in the traffic, and those of
+headers wherever they stand in a line: in a log, a `curl` command or a HAR file. What
+the agent does not read of the file stays on your computer.
 
 **Nothing in an image is hidden**: not in one you send, and not in a response that
 is one, which the agent sees when it reads that request.

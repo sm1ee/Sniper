@@ -222,6 +222,18 @@ static FIELD: LazyLock<Regex> = LazyLock::new(|| {
     let field = format!(r"(?i)([a-z][a-z0-9_.$-]*)(?:\]|%5D)?(?:{sign}|%((?:25)*)3D)");
     Regex::new(&field).expect("a valid pattern")
 });
+/// A header up to its value: `Cookie: `, `"Cookie": "`, or the two fields of a
+/// HAR file, `"name":"Cookie","value":"`.
+static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    let value = r#"(?:\s*,\s*\\*"value\\*")?\s*:[ \t]*(\\*["'])?"#;
+    let header = format!(r#"(?i)([a-z][a-z0-9_-]*)(?:\\*["'])?{value}"#);
+    Regex::new(&header).expect("a valid pattern")
+});
+/// What the name of each header has that `mask` hides the value of.
+static SIGNS_IN: LazyLock<Regex> = LazyLock::new(|| {
+    let words = "(?i)cookie|auth|token|secret|session|jwt|key|credential|password";
+    Regex::new(words).expect("a valid pattern")
+});
 /// A field of a multipart form, up to its value.
 static PART: LazyLock<Regex> = LazyLock::new(|| {
     let part = r#"(?i)[ ;]name=\\*"([^"\\\r\n]+)\\*"(?:\r?\n|\\r\\n){2}"#;
@@ -486,6 +498,60 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
     found
 }
 
+/// Where a file has the value of a header that signs in. The head of a request
+/// has one on each line; a log, a command or a HAR file has them anywhere.
+pub fn in_headers(text: &str) -> Vec<Range<usize>> {
+    // No server takes a longer one, and a file can be a single line.
+    const LONGEST: usize = 64 * 1024;
+    let found = RefCell::new(Vec::new());
+    let mut done = 0;
+    for header in HEADER.captures_iter(text) {
+        let (all, name) = (
+            header.get(0).expect("whole"),
+            header.get(1).expect("a name"),
+        );
+        let name = without_escape(text, name.range());
+        let is_one = SIGNS_IN.is_match(&text[name.clone()]);
+        if !is_one || all.start() < done {
+            continue;
+        }
+        let rest = &text[all.end()..text.floor_char_boundary(all.end() + LONGEST)];
+        let line = &rest[..rest.find(['\r', '\n']).unwrap_or(rest.len())];
+        let end = match header.get(2) {
+            Some(opened) => quoted(line, opened.as_str()),
+            // It can stand in the quotes of an argument, or of a whole line.
+            None => {
+                let from = text.ceil_char_boundary(name.start.saturating_sub(LONGEST));
+                let before = &text[from..name.start];
+                let before = before.rsplit('\n').next().unwrap_or_default();
+                let is_open = |quote: &char| before.matches(*quote).count() % 2 == 1;
+                let open = ['"', '\''].into_iter().filter(is_open);
+                open.filter_map(|quote| line.find(quote)).min()
+            }
+        };
+        let value = &line[..end.unwrap_or(line.len())];
+        // A line that is in a text of JSON ends so.
+        let ends = ["\\r", "\\n"].map(|end| value.find(end));
+        let value = &value[..ends.into_iter().flatten().min().unwrap_or(value.len())];
+        done = all.end() + value.len();
+        mask(&text[name], value, &|part| {
+            let word = part.split_whitespace().next().unwrap_or_default();
+            // A log goes on behind a value, and a sentence has none.
+            let part = match part.contains(char::is_whitespace) {
+                true if looks_random(word) => word,
+                true if !part.contains('=') => "",
+                _ => part,
+            };
+            if !part.is_empty() {
+                let start = part.as_ptr() as usize - text.as_ptr() as usize;
+                found.borrow_mut().push(start..start + part.len());
+            }
+            String::new()
+        });
+    }
+    found.into_inner()
+}
+
 /// A name without the end of an escape before it: `%3Fcode`, `\u0026code`,
 /// `\ncode`.
 fn without_escape(text: &str, name: Range<usize>) -> Range<usize> {
@@ -529,6 +595,70 @@ mod tests {
     // Split so secret scanning does not take a test sample for a leaked key.
     const HEX: &str = "3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c";
     const AWS: &str = concat!("wJalrXUtnFEMI/K7MDENG", "/bPxRfiCYzzzzzz1234");
+
+    #[test]
+    fn the_headers_in_a_file_are_found_wherever_they_stand() {
+        for (text, values) in [
+            (
+                "GET / HTTP/1.1\r\nCookie: a=1; b=2\r\n\r\nCookie: c=3",
+                vec!["1", "2", "3"],
+            ),
+            (
+                "> authorization: Bearer x.y\n< set-cookie: a=1; Path=/",
+                vec!["x.y", "1"],
+            ),
+            (
+                r#"curl -H 'Cookie: a="1"; b=2' -H "X-Api-Key: k1" http://a/"#,
+                vec!["\"1\"", "2", "k1"],
+            ),
+            (
+                r#"{"Cookie": "a=1", "Accept": "*/*", "x-api-key":"k1"}"#,
+                vec!["1", "k1"],
+            ),
+            (
+                r#"{"name": "Cookie", "value": "a=\"1\"; b=2"}, {"name": "Host", "value": "a"}"#,
+                vec!["\\\"1\\\"", "2"],
+            ),
+            (
+                r#""{\"Authorization\":\"Basic YTpi\",\"a\":\"b\"}""#,
+                vec!["YTpi"],
+            ),
+            (
+                r#"{"raw":"GET / HTTP/1.1\r\nCookie: a=1\r\nHost: a\r\n"}"#,
+                vec!["1"],
+            ),
+            (r#"{"msg":"sent Cookie: a=1","status":500}"#, vec!["1"]),
+            (
+                "http://a/ Authorization: Bearer 5f2c9a71d0e84b63aa status=500",
+                vec!["5f2c9a71d0e84b63aa"],
+            ),
+            (
+                "Authorization: Digest username=\"a\", response=\"b\"",
+                vec!["username=\"a\", response=\"b\""],
+            ),
+            // What says something about one, or has no value of its own.
+            (
+                "Cookie: the browser keeps it. Authorization: Users need a role.",
+                vec![],
+            ),
+            (
+                "Cookie: a=[hidden by Sniper: value 1]\nAuthorization: Bearer {{token}}",
+                vec![],
+            ),
+            ("a: b, monkey: banana, keys: 3, next_token: null", vec![]),
+        ] {
+            let found: Vec<_> = in_headers(text).into_iter().map(|at| &text[at]).collect();
+            assert_eq!(found, values, "{text}");
+        }
+        // Many lines of them are read in a moment, and one long line is.
+        let begun = std::time::Instant::now();
+        assert_eq!(
+            in_headers(&"INFO Cookie: a=1\n".repeat(120_000)).len(),
+            120_000
+        );
+        in_headers(&"token:x,key:y ".repeat(150_000));
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+    }
 
     #[test]
     fn a_text_is_searched_without_what_is_hidden_in_it() {

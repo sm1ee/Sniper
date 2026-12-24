@@ -40,12 +40,21 @@ impl File {
             lines: text.lines().count(),
         }
     }
+
+    /// As a program is told of one.
+    pub(super) fn told(&self) -> String {
+        let Self {
+            name, lines, size, ..
+        } = self;
+        format!("“{name}” ({lines} lines, {size} bytes)")
+    }
 }
 
 /// The files that a line of the conversation names.
 pub(super) fn of(line: &What) -> &[File] {
     match line {
         What::File { file } => std::slice::from_ref(file),
+        What::You { files, .. } => files,
         _ => &[],
     }
 }
@@ -93,6 +102,30 @@ fn check_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The files that the person puts beside a message, by name and text. The error
+/// is for them.
+pub fn given(
+    files: impl IntoIterator<Item = (String, String)>,
+) -> Result<Vec<(File, String)>, String> {
+    let mut given: Vec<(File, String)> = Vec::new();
+    for (name, text) in files {
+        check_text(&text)?;
+        if text.contains('\0') {
+            return Err("Only text files and images can be sent.".to_string());
+        }
+        let no_name = |letter| is_unseen(letter) || matches!(letter, '/' | '\\');
+        let name = name.replace(no_name, "_");
+        // No file system has a longer one.
+        let bare: String = name.chars().take(255).collect();
+        // The agent asks for one by its name.
+        let is_free = |name: &String| given.iter().all(|(file, _)| file.name != *name);
+        let others = (2..).map(|number| format!("({number}) {bare}"));
+        let name = std::iter::once(bare.clone()).chain(others).find(is_free);
+        given.push((File::new(name.unwrap_or_default(), &text), text));
+    }
+    Ok(given)
+}
+
 impl Agents {
     /// Keeps a file that the agent of a run made, and shows it in its
     /// conversation. The error is for the agent.
@@ -131,9 +164,11 @@ impl Agents {
     pub async fn file(&self, session: Uuid, which: &str) -> Option<(File, Vec<u8>)> {
         let file = {
             let sessions = self.sessions();
-            let lines = sessions.get(&session)?.items.iter();
-            let mut files = lines.flat_map(|item| of(&item.what)).rev();
-            files
+            let conversation = sessions.get(&session)?;
+            let read = conversation.items.iter().flat_map(|item| of(&item.what));
+            let unread = conversation.unread.iter().flat_map(|it| &it.files);
+            read.chain(unread)
+                .rev()
                 .find(|file| file.name == which || file.id.to_string() == which)?
                 .clone()
         };

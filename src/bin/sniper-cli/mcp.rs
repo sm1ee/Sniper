@@ -15,7 +15,7 @@ use std::{
 use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
-        hidden::{encoded, named, Text, CUT},
+        hidden::{encoded, in_headers, named, Text, CUT},
         pictures, File,
     },
     browser::drive,
@@ -309,6 +309,19 @@ fn tool_list() -> Vec<Value> {
                 "text": text("All that is in it."),
             }),
             &["name", "text"],
+        ),
+        tool(
+            "file_read",
+            true,
+            "A text file of this conversation, in parts: one that the person sent, or one you made. \
+             Its values that sign in are hidden.",
+            json!({
+                "file": text("Its name. Of two with the same name it is the last one."),
+                "from_line": number("Read on from this line."),
+                "lines": number("How many lines at most."),
+                "from_character": number("Read on in a line that is longer than a part."),
+            }),
+            &["file"],
         ),
         tool(
             "browser_read",
@@ -629,6 +642,15 @@ struct FileWrite {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct FileRead {
+    file: String,
+    from_line: Option<usize>,
+    lines: Option<usize>,
+    from_character: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BrowserRead {
     from: Option<usize>,
     tab: Option<usize>,
@@ -682,6 +704,7 @@ impl Tools {
             "replay_send" => self.replay_send(input(params)?).await,
             "finding_add" => self.finding_add(input(params)?).await,
             "file_write" => self.file_write(input(params)?).await,
+            "file_read" => self.file_read(input(params)?).await,
             "browser_read" => self.browser_read(input(params)?).await,
             "browser_do" => self.browser_do(input(params)?).await,
             "show" => self.show(input(params)?).await,
@@ -1440,13 +1463,18 @@ impl Tools {
 
     /// An answer of the server, or its own words on why there is none.
     async fn told<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
+        let text = self.told_text(request).await?;
+        serde_json::from_str(&text).context("Sniper's answer cannot be read")
+    }
+
+    async fn told_text(&self, request: reqwest::RequestBuilder) -> Result<String> {
         let response = request.send().await.context("Sniper did not answer")?;
         let done = response.status().is_success();
         let text = response.text().await.context("Sniper did not answer")?;
         if !done {
             bail!(text);
         }
-        serde_json::from_str(&text).context("Sniper's answer cannot be read")
+        Ok(text)
     }
 
     /// The panel shows the file itself, so no step says it.
@@ -1457,6 +1485,59 @@ impl Tools {
         Ok(format!(
             "Made {} ({} lines, {} bytes). The person has it in the conversation, and can save it.",
             file.name, file.lines, file.size
+        ))
+    }
+
+    /// A part of a file, which says how to read on.
+    async fn file_read(&self, read: FileRead) -> Result<String> {
+        let name = &read.file;
+        let request = self.api.long_client.get(self.api.url("/api/agent/file"));
+        let request = request.query(&[("session_id", &self.session.to_string()), ("file", name)]);
+        let (whole, mut text, mut end) = (self.told_text(request).await?, String::new(), 0);
+        for at in in_headers(&whole) {
+            text += &whole[end..at.start];
+            text += &self.stand_in(&whole[at.clone()]);
+            end = at.end;
+        }
+        // Before it is cut: a value can lie across two parts.
+        let text = self.hide(&(text + &whole[end..])).await?;
+        self.step(&format!("Read {name}"), None, None).await;
+        let lines: Vec<_> = text.lines().collect();
+        let total = lines.len();
+        if total == 0 {
+            return Ok(format!("{name} is empty."));
+        }
+        let first = read.from_line.unwrap_or(1).max(1);
+        if first > total {
+            bail!("{name} has {total} lines");
+        }
+        let (mut part, mut room) = (String::new(), BODY_PART);
+        let mut last = first;
+        let mut skipped = read.from_character.unwrap_or(0);
+        let mut goes_on = String::new();
+        let most = read.lines.unwrap_or(total).max(1);
+        for (line, number) in lines[first - 1..].iter().zip(first..).take(most) {
+            let from = std::mem::take(&mut skipped);
+            let length = line.chars().skip(from).count();
+            if length > room && part.is_empty() {
+                part.extend(line.chars().skip(from).take(room));
+                let end = from + room;
+                goes_on = format!(" `from_line`: {number}, `from_character`: {end} goes on.");
+                break;
+            }
+            if length > room {
+                break;
+            }
+            part.extend(line.chars().skip(from).chain(['\n']));
+            room = room.saturating_sub(length + 1);
+            last = number;
+        }
+        if goes_on.is_empty() && last < total {
+            goes_on = format!(" `from_line`: {} goes on.", last + 1);
+        }
+        Ok(format!(
+            "{name}, {total} lines\n\n{}\n[Lines {first} to {last} of {total}.{goes_on}]",
+            part.strip_suffix('\n').unwrap_or(&part)
         ))
     }
 

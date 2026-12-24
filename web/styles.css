@@ -1620,7 +1620,7 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   object-fit: cover;
 }
 
-.agent-foot .agent-images > span {
+.agent-foot .agent-images > span:not(.agent-chip) {
   position: relative;
   width: 56px;
   height: 56px;
@@ -1633,7 +1633,7 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   height: 100%;
 }
 
-.agent-foot .agent-images > span > button:last-child {
+.agent-foot .agent-images > span:not(.agent-chip) > button:last-child {
   position: absolute;
   top: -5px;
   right: -5px;
@@ -1648,7 +1648,7 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   line-height: 1;
 }
 
-.agent-foot .agent-images > span > button:last-child:hover {
+.agent-foot .agent-images > span:not(.agent-chip) > button:last-child:hover {
   background: color-mix(in srgb, var(--text) 9%, var(--panel));
   color: var(--text);
 }
@@ -1677,6 +1677,10 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 
 .agent-file + .agent-file {
   margin-top: -8px;
+}
+
+.agent-you .agent-file {
+  margin: 0 0 4px;
 }
 
 .agent-file-open {
@@ -1710,6 +1714,7 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 }
 
 .agent-file > a {
+  flex: none;
   margin-left: auto;
   color: var(--text-soft);
   text-decoration: none;

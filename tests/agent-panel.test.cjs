@@ -1434,22 +1434,22 @@ test("the conversation before this one can be gone back to", async () => {
   const menu = async () => { more.fire("click"); await settle(); return f.menus.at(-1).flatMap(({ rows }) => rows); };
   const said = [{ id: 1, kind: "you", text: "Hello" }];
   f.say(said, { working: false });
-  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Add image", "Keep steps open"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Add file", "Keep steps open"]);
   f.say([], { conversation: "c2", working: false, previous: true });
   const rows = await menu();
-  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation", "Add image", "Keep steps open"], "an empty one has a way back too");
+  assert.deepEqual(rows.map((row) => row.label), ["Previous conversation", "Add file", "Keep steps open"], "an empty one has a way back too");
   rows[0].pick();
   await settle();
   assert.deepEqual(f.posts(), [["/api/agent/previous", { session_id: "s1" }]]);
 
   f.say([{ id: 1, kind: "you", text: "Other" }], { conversation: "c2", working: false, previous: true });
-  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation", "Add image", "Keep steps open"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["New conversation", "Previous conversation", "Add file", "Keep steps open"]);
   // It opens at its end, wherever the other was scrolled to.
   Object.assign(log, { scrollHeight: 1000, scrollTop: 100 });
   f.say(said, { working: false, previous: true });
   assert.deepEqual([f.shown(), log.scrollTop], [["Hello"], 1000]);
   f.controller.show("s2");
-  assert.deepEqual((await menu()).map((row) => row.label), ["Add image", "Keep steps open"]);
+  assert.deepEqual((await menu()).map((row) => row.label), ["Add file", "Keep steps open"]);
 });
 
 // The clipboard as a browser gives it: an item for each file, and the same
@@ -1505,7 +1505,10 @@ test("an image that is pasted or dropped goes with the message, and words are no
 
   // A file beside the panel does not open in the place of Sniper, and what
   // takes a file or a dragged tab does so still.
-  const beside = { closest: () => null }, editor = { closest: (selector) => (selector.includes("textarea") ? {} : null) };
+  const beside = { closest: () => null }, editor = { closest: (selector) => (selector.includes(":read-write") ? {} : null) };
+  // One that cannot be written in takes none: WebKit leaves the page for it.
+  const locked = { closest: (selector) => (/(^|, )input(,|$)/.test(selector) ? {} : null) };
+  assert.ok(drop("drop", locked, ["Files"], [png("e")]).prevented);
   const other = drop("dragover", beside, ["Files"], []);
   assert.deepEqual([other.prevented, other.dataTransfer.dropEffect], [true, "none"]);
   assert.ok(drop("drop", beside, ["Files"], [png("e")]).prevented);
@@ -1519,8 +1522,90 @@ test("words are pasted as ever", async () => {
   const f = fixture();
   const text = { items: [{ kind: "string", type: "text/plain" }], files: [], types: ["text/plain"] };
   assert.ok(!(await paste(f, text)).prevented);
-  assert.ok(!(await paste(f, clipboard(new Blob(["%PDF"], { type: "application/pdf" })))).prevented);
-  assert.deepEqual([held(f), f.failures], [[], []]);
+  // Words that are copied out of a document come with a page of it.
+  const page = { ...clipboard(new File(["%PDF"], "page.pdf", { type: "application/pdf" })), getData: () => "A few words" };
+  assert.ok(!(await paste(f, page)).prevented);
+  assert.deepEqual([held(f), chips(f), f.failures], [[], [], []]);
+});
+
+const chips = (f) => f.get("agentImages").children.filter((node) => node.className === "agent-chip").map((node) => node.children[0].textContent);
+const files = (f) => f.posts().filter(([url]) => url === "/api/agent/message").map(([, body]) => [body.text, body.files, body.pictures]);
+
+test("a text file that is pasted, dropped or chosen goes with the message, beside its images", async () => {
+  const f = fixture();
+  const log = new File(["one\ntwo"], "app.log"), names = (words) => ({ getData: (type) => (type === "text/plain" ? words : "") });
+  assert.ok((await paste(f, clipboard(log))).prevented);
+  // Chrome gives the name of a copied file as words.
+  assert.ok((await paste(f, { ...clipboard(new File(["{}"], "a.json")), ...names("a.json") })).prevented);
+  f.get("agentAddFile").files = [png("a"), new File(["<svg/>"], "a.svg", { type: "image/svg+xml" })];
+  f.get("agentAddFile").fire("change");
+  await settle();
+  assert.deepEqual([chips(f), held(f), f.failures], [["app.log", "a.json", "a.svg"], [inUrl("a")], []]);
+  const remove = (name) => f.get("agentImages").all((node) => node.attributes["aria-label"] === "Remove " + name)[0].fire("click");
+  remove("a.json");
+  assert.deepEqual(chips(f), ["app.log", "a.svg"]);
+  await send(f, "What failed?");
+  assert.deepEqual(files(f), [["What failed?", [{ name: "app.log", text: "one\ntwo" }, { name: "a.svg", text: "<svg/>" }], [inBody("a")]]]);
+  assert.deepEqual([chips(f), held(f)], [[], []]);
+  // Words are not needed.
+  await paste(f, clipboard(new File([""], "empty.txt")));
+  await send(f);
+  assert.deepEqual(files(f)[1], ["", [{ name: "empty.txt", text: "" }], undefined]);
+});
+
+test("a file is told by what is in it, and one that is no text is said", async () => {
+  const f = fixture(), bytes = (...all) => new Uint8Array(all);
+  const kept = [
+    ["utf8.csv", [bytes(0xEF, 0xBB, 0xBF), "ㄱ,1"], "ㄱ,1"],
+    // PowerShell writes a log so.
+    ["le.log", [bytes(0xFF, 0xFE, 0x41, 0, 0x31, 0x31)], "A\u3131"],
+    ["be.log", [bytes(0xFE, 0xFF, 0, 0x41)], "A"],
+    ["program.exe", ["a text"], "a text"],
+    ["two.txt", ["\ufeff\ufeffa"], "\ufeffa"],
+  ];
+  await paste(f, clipboard(...kept.map(([name, parts]) => new File(parts, name))));
+  await send(f);
+  assert.deepEqual(files(f)[0][1], kept.map(([name, , text]) => ({ name, text })));
+
+  const only = "Only text files and images can be sent.", large = "A file has 2 MB at most.", mega = 1024 * 1024;
+  for (const [parts, why] of [
+    [["%PDF-1.7\n%", bytes(0xE2, 0xE3, 0xCF, 0xD3)], only],
+    [["PK\x03\x04\0\0"], only],
+    // Zeros without the two bytes that say so.
+    [[bytes(0x41, 0, 0x42, 0)], only],
+    [["a".repeat(2 * mega + 1)], large],
+    // As UTF-8 it is larger than the file.
+    [[bytes(0xFF, 0xFE), new Uint16Array(mega - 1).fill(0xAC00)], large],
+    // It is what it is, however large.
+    [["%PDF", bytes(0xE2, 0xE3), "a".repeat(2 * mega)], only],
+    // The end of what is looked at goes through a letter.
+    [["a", "가".repeat(mega)], large],
+  ]) {
+    await paste(f, clipboard(new File(parts, "a.txt")));
+    assert.deepEqual([f.failures.splice(0), chips(f)], [[why], []]);
+  }
+  const folder = { name: "logs", type: "", size: 96, slice: () => ({ arrayBuffer: async () => { throw new Error("NotReadableError"); } }) };
+  await paste(f, clipboard(folder));
+  assert.deepEqual([f.failures.splice(0), chips(f)], [["This file cannot be read."], []]);
+});
+
+test("a message shows its files as those of the agent, and Try again sends them once more", async () => {
+  const f = fixture(), log = file("app.log"), says = { text: "What failed?", files: [log] };
+  f.say([{ id: 1, kind: "you", ...says, pictures: ["p1"] }], { unread: [{ text: "", files: [file("b.csv")] }] });
+  const rows = f.get("agentLog").all((node) => node.className === "agent-file");
+  assert.deepEqual(rows.map((row) => row.textContent), ["app.log12 BSave", "b.csv12 BSave"]);
+  f.app.request = async (url, options) => {
+    f.calls.push([url, options && JSON.parse(options.body)]);
+    return { ok: true, status: 204, text: async () => "one", blob: async () => png("a"), json: async () => ({}) };
+  };
+  f.press("app.log12 B");
+  await settle();
+  assert.deepEqual(f.app.files.map(({ name, text }) => [name, text]), [["app.log", "one"]]);
+  f.say([{ id: 1, kind: "you", ...says, pictures: ["p1"] }, { id: 2, kind: "error", text: "Overloaded" }], { working: false });
+  f.press("Try again");
+  await settle();
+  assert.deepEqual(files(f), [["What failed?", [{ name: "app.log", text: "one" }], [inBody("a")]]]);
+  assert.deepEqual(f.failures, []);
 });
 
 test("cells of a spreadsheet are pasted as their words, and any other picture as one", async () => {
@@ -1536,13 +1621,13 @@ test("cells of a spreadsheet are pasted as their words, and any other picture as
 
 test("what is no image, or one too many, is said and the others stay", async () => {
   const f = fixture();
-  await paste(f, clipboard(png("a"), new Blob(["<svg/>"], { type: "image/svg+xml" }), new Blob(["MZ"], { type: "image/png" })));
-  assert.deepEqual(held(f), [inUrl("a")]);
   const other = "Only PNG, JPEG, GIF and WebP images can be sent.";
-  assert.deepEqual(f.failures.splice(0), [other, other]);
+  await paste(f, clipboard(png("a"), new Blob(["BM\0"], { type: "image/bmp" })));
+  assert.deepEqual(held(f), [inUrl("a")]);
+  assert.deepEqual(f.failures.splice(0), [other]);
   await paste(f, clipboard(..."bcdefg".split("").map((name) => png(name))));
   assert.deepEqual(held(f), ["a", "b", "c", "d", "e"].map((name) => inUrl(name)));
-  assert.deepEqual(f.failures.splice(0), ["A message takes 5 images at most."]);
+  assert.deepEqual(f.failures.splice(0), ["A message takes 5 images and files at most."]);
   f.app.openImage = async () => { throw new Error("EncodingError"); };
   f.get("agentImages").all((node) => node.attributes["aria-label"] === "Remove image 2")[0].fire("click");
   assert.deepEqual(held(f), ["a", "c", "d", "e"].map((name) => inUrl(name)));

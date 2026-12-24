@@ -9656,14 +9656,12 @@ struct AgentMessagePayload {
     /// In base64.
     #[serde(default)]
     pictures: Vec<String>,
+    #[serde(default)]
+    files: Vec<AgentFilePayload>,
 }
 
 /// The bytes of the pictures of a message, or why they are not taken.
 fn read_agent_pictures(pictures: &[String]) -> Result<Vec<Vec<u8>>, String> {
-    if pictures.len() > pictures::MOST {
-        let most = pictures::MOST;
-        return Err(format!("A message takes {most} images at most."));
-    }
     let read = pictures.iter().map(|picture| {
         let bytes = base64::engine::general_purpose::STANDARD.decode(picture);
         let bytes = bytes.unwrap_or_default();
@@ -9681,11 +9679,20 @@ async fn message_agent(
         return (StatusCode::NOT_FOUND, "There is no such session.").into_response();
     }
     let from = named_actor(&headers).or_else(|| actor_label(payload.from.as_deref()?));
-    if payload.text.trim().is_empty() && payload.pictures.is_empty() {
+    let beside = payload.pictures.len() + payload.files.len();
+    if payload.text.trim().is_empty() && beside == 0 {
         return (StatusCode::BAD_REQUEST, "The message is empty.").into_response();
     }
-    let pictures = match read_agent_pictures(&payload.pictures) {
-        Ok(pictures) => pictures,
+    if beside > pictures::MOST {
+        let most = pictures::MOST;
+        let why = format!("A message takes {most} images and files at most.");
+        return (StatusCode::BAD_REQUEST, why).into_response();
+    }
+    let files = payload.files.into_iter().map(|file| (file.name, file.text));
+    let taken = agent::files::given(files)
+        .and_then(|files| Ok((read_agent_pictures(&payload.pictures)?, files)));
+    let (pictures, files) = match taken {
+        Ok(taken) => taken,
         Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
     let folder = agent_folder(&state);
@@ -9733,7 +9740,7 @@ async fn message_agent(
     };
     let said = state
         .agents
-        .say(session_id, message, pictures, last, place)
+        .say(session_id, message, pictures, files, last, place)
         .await;
     match said {
         Ok(message) if told => Json(serde_json::json!({ "message": message })).into_response(),
@@ -9862,7 +9869,7 @@ async fn agent_file(
 }
 
 #[derive(Debug, Deserialize)]
-struct AgentMakeFilePayload {
+struct AgentFilePayload {
     name: String,
     text: String,
 }
@@ -9872,7 +9879,7 @@ struct AgentMakeFilePayload {
 async fn make_agent_file(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(payload): Json<AgentMakeFilePayload>,
+    Json(payload): Json<AgentFilePayload>,
 ) -> Response {
     let Some(token) = agent_token(&headers) else {
         return (StatusCode::FORBIDDEN, "Only Sniper's agent makes a file.").into_response();
@@ -14892,7 +14899,7 @@ mod tests {
         for (pictures, why) in [
             (
                 vec![png(1, 1); MOST + 1],
-                "A message takes 5 images at most.",
+                "A message takes 5 images and files at most.",
             ),
             (
                 vec![
@@ -14908,6 +14915,45 @@ mod tests {
             ),
         ] {
             let (status, body) = refused(pictures).await;
+            assert_eq!((status.as_u16(), body.as_str()), (400, why));
+        }
+        assert!(state.agents.changes_since(session, 0).is_none());
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_message_takes_no_more_files_and_no_others_than_the_agent_can_read() {
+        let (state, data_dir) = test_state("sniper-route-agent-files");
+        let session = state.session().await.id();
+        let png = crate::agent::pictures::tests::png(1, 1);
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.encode(png);
+        let large = "x".repeat(2 * 1024 * 1024 + 1);
+        for (pictures, texts, why) in [
+            (
+                4,
+                vec!["a", "b"],
+                "A message takes 5 images and files at most.",
+            ),
+            (
+                0,
+                vec!["a"; 6],
+                "A message takes 5 images and files at most.",
+            ),
+            (0, vec!["a", large.as_str()], "A file has 2 MB at most."),
+            (0, vec!["a\0b"], "Only text files and images can be sent."),
+        ] {
+            let files = texts
+                .iter()
+                .map(|text| serde_json::json!({ "name": "a.log", "text": text }));
+            // Without words, so that none of these could start a program.
+            let message = serde_json::json!({
+                "session_id": session, "text": "", "pictures": vec![&png; pictures],
+                "files": files.collect::<Vec<_>>(),
+            });
+            let path = "/api/agent/message";
+            let (status, body) =
+                api_route_json(state.clone(), reqwest::Method::POST, path, message).await;
             assert_eq!((status.as_u16(), body.as_str()), (400, why));
         }
         assert!(state.agents.changes_since(session, 0).is_none());

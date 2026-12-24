@@ -23,7 +23,7 @@ use crate::{
 };
 
 pub mod acts;
-mod files;
+pub mod files;
 pub mod hidden;
 mod kept;
 pub mod pictures;
@@ -273,6 +273,8 @@ pub enum What {
         /// The names of the pictures that went with it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pictures: Vec<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<File>,
     },
     /// What the agent answered.
     Agent {
@@ -383,6 +385,8 @@ pub struct Unread {
     pub about: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<File>,
 }
 
 /// The person's answer to a request that waits.
@@ -534,6 +538,7 @@ impl Conversation {
                 from: it.from,
                 about: it.about,
                 pictures: it.pictures,
+                files: it.files,
             };
             self.push(you, revision);
             self.asked_at = Instant::now();
