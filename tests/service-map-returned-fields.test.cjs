@@ -26,6 +26,17 @@ for (const [what, type, body, expected] of [
   assert.equal(header('content-type'), type ? `${type}; charset=utf-8` : json);
 });
 
+// A server that looks for `role` beside `preferences` ignores it inside, and
+// then seems to refuse it.
+for (const [body, expected] of [
+  ['{"preferences": {"theme":"dark"} }\n', '{"preferences": {"theme":"dark","beta":1} ,"role":"member"}\n'],
+  ['{"preferences":{}}', '{"preferences":{"beta":1},"role":"member"}'],
+  ['{"name":"A"}', '{"name":"A","role":"member","beta":1}'],
+]) test(`a field goes where the answer has it: ${body.trim()}`, () => {
+  const request = { headers: [{ name: 'Content-Type', value: json }], body, body_encoding: 'utf8' };
+  assert.equal(requestWithFields(request, [['role', 'member', true], ['beta', 1, false]]).body, expected);
+});
+
 for (const [what, request] of [
   ['a file', { headers: [{ name: 'content-type', value: 'multipart/form-data; boundary=a' }], body: '--a', body_encoding: 'utf8' }],
   ['bytes', { headers: [{ name: 'content-type', value: json }], body: 'AAA=', body_encoding: 'base64' }],

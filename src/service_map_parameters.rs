@@ -77,6 +77,10 @@ pub struct ReturnedField {
     pub rows: usize,
     /// As the newest of them had it.
     pub value: serde_json::Value,
+    /// It stood beside an object that the requests send, as `user` in
+    /// `{"user": {…}}`, and not in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beside_wrapper: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -437,6 +441,8 @@ impl ParameterTally {
 #[derive(Default)]
 pub(crate) struct ReturnedTally {
     sent: BTreeSet<String>,
+    /// Those of them that were sent with an object.
+    wrappers: BTreeSet<String>,
     answers: Vec<serde_json::Value>,
 }
 
@@ -447,9 +453,12 @@ impl ReturnedTally {
         self.sent.extend(tally.by_key.into_keys().map(|key| key.1));
         // `{"user": {"name": …}}` sends the name too.
         if let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(body) {
-            let wrapped = fields.values().filter_map(|value| value.as_object());
-            self.sent
-                .extend(wrapped.flat_map(|fields| fields.keys().cloned()));
+            for (name, value) in fields {
+                if let serde_json::Value::Object(fields) = value {
+                    self.sent.extend(fields.into_iter().map(|field| field.0));
+                    self.wrappers.insert(name);
+                }
+            }
         }
     }
 
@@ -467,36 +476,58 @@ impl ReturnedTally {
                 _ => Vec::new(),
             }
         }
-        let mut found: BTreeMap<&str, (usize, &Value)> = BTreeMap::new();
+        let read = |value| {
+            let mut fields: BTreeMap<&str, &Value> = BTreeMap::new();
+            for object in objects(value) {
+                for (name, value) in object {
+                    fields.entry(name).or_insert(value);
+                }
+            }
+            let known = fields.keys().filter(|name| self.sent.contains(**name));
+            (known.count(), fields)
+        };
+        let is_wrapper = |name: &str| self.wrappers.contains(name);
+        let mut found: BTreeMap<&str, (usize, &Value, bool)> = BTreeMap::new();
         for answer in &self.answers {
             // What was asked about is the object with the most of the names
             // that were sent: the answer, or what a wrapper of it has.
-            let wrapped = answer.as_object().into_iter().flat_map(Map::values);
-            let about = std::iter::once(answer).chain(wrapped).map(|value| {
-                let mut fields: BTreeMap<&str, &Value> = BTreeMap::new();
-                for object in objects(value) {
-                    for (name, value) in object {
-                        fields.entry(name).or_insert(value);
-                    }
-                }
-                let known = fields.keys().filter(|name| self.sent.contains(**name));
-                (known.count(), fields)
+            let whole = read(answer);
+            let parts: Vec<_> = (answer.as_object().into_iter().flatten())
+                .map(|(name, value)| (name, read(value)))
+                .collect();
+            let most = (parts.iter().map(|part| part.1 .0)).fold(whole.0, usize::max);
+            if most == 0 {
+                continue;
+            }
+            // `{"user": {"name": …}}` has one name of each. That is about the
+            // user, and about what stands beside it.
+            let mut known = whole.1.keys().filter(|name| self.sent.contains(**name));
+            let both = known.all(|name| is_wrapper(name));
+            let part = (parts.into_iter()).find(|(name, (known, _))| {
+                *known == most && (whole.0 < most || both && is_wrapper(name))
             });
-            // The first of the best ones, so the answer before its parts.
-            let best = about.reduce(|best, it| if it.0 > best.0 { it } else { best });
-            for (name, value) in best.filter(|it| it.0 > 0).into_iter().flat_map(|it| it.1) {
-                found.entry(name).or_insert((0, value)).0 += 1;
+            let about = part.map(|part| part.1).into_iter().chain([whole]);
+            let mut fields = BTreeMap::new();
+            for (_, object) in about.filter(|it| it.0 == most) {
+                let beside = object.keys().any(|name| is_wrapper(name));
+                for (name, value) in object {
+                    fields.entry(name).or_insert((value, beside));
+                }
+            }
+            for (name, (value, beside)) in fields {
+                found.entry(name).or_insert((0, value, beside)).0 += 1;
             }
         }
         let mut returned: Vec<_> = found
             .into_iter()
-            .filter(|(name, (_, value))| {
+            .filter(|(name, (_, value, _))| {
                 !self.sent.contains(*name) && value.to_string().len() <= MAX_RETURNED_VALUE_BYTES
             })
-            .map(|(name, (rows, value))| ReturnedField {
+            .map(|(name, (rows, value, beside_wrapper))| ReturnedField {
                 name: name.into(),
                 rows,
                 value: value.clone(),
+                beside_wrapper,
             })
             .collect();
         returned.sort_by_key(|field| std::cmp::Reverse(field.rows));
@@ -744,6 +775,40 @@ mod tests {
                 vec![r#"{"user":{"name":"A","plan":"pro","role":"member"}}"#],
                 r#"role="member""#,
             ),
+            (
+                "the one field of a wrapper",
+                vec![(json, r#"{"user":{"name":"B"}}"#)],
+                vec![r#"{"user":{"id":7,"name":"B","admin":false}}"#],
+                "admin=false id=7",
+            ),
+            (
+                "beside an object that was sent, and in it",
+                vec![(json, r#"{"preferences":{"theme":"dark"}}"#)],
+                vec![r#"{"name":"A","preferences":{"theme":"dark","beta":1},"role":"member"}"#],
+                r#"beta=1 +name="A" +role="member""#,
+            ),
+            (
+                "that object is one name of many",
+                vec![
+                    (json, r#"{"preferences":{"theme":"dark"}}"#),
+                    (json, r#"{"name":"A"}"#),
+                ],
+                vec![r#"{"name":"A","preferences":{"theme":"dark"},"role":"member"}"#],
+                r#"+role="member""#,
+            ),
+            // The server takes `{"user": {…}}` and answers with the user.
+            (
+                "without the wrapper",
+                vec![(json, r#"{"user":{"name":"B"}}"#)],
+                vec![r#"{"id":7,"name":"B","admin":false}"#],
+                "admin=false id=7",
+            ),
+            (
+                "one name in both, and another object with the name that was sent",
+                vec![(json, r#"{"user":{"name":"B"}}"#)],
+                vec![r#"{"id":1,"team":{"name":"C","size":3},"user":{"id":7,"name":"B"}}"#],
+                r#"id=7 +team={"name":"C","size":3}"#,
+            ),
             // The answer is about something else than what was sent.
             (
                 "a sign-in",
@@ -766,7 +831,10 @@ mod tests {
                 tally.answered(answer);
             }
             let found: Vec<_> = (tally.finish().iter())
-                .map(|it| format!("{}={}", it.name, it.value))
+                .map(|it| {
+                    let beside = if it.beside_wrapper { "+" } else { "" };
+                    format!("{beside}{}={}", it.name, it.value)
+                })
                 .collect();
             assert_eq!(found.join(" "), expected, "{why}");
         }

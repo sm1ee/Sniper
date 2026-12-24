@@ -3362,7 +3362,7 @@ test('what the server returns and no request sends is one line, and what is chos
   f.controller.selectOrigin(originA, 0);
   const answer = { schema_version: 1, session_id: 'session-one', available: true, origin: originA, method: 'PATCH', path: '/me', rows: 1, more_rows: false, omitted_parameters: 0,
     parameters: [{ name: 'name', location: 'json', rows: 1, examples: ['A'] }], newest: 'newest',
-    returned: [{ name: 'is_admin', rows: 2, value: false }, { name: '<b>role', rows: 1, value: 'member' }] };
+    returned: [{ name: 'is_admin', rows: 2, value: false, beside_wrapper: true }, { name: '<b>role', rows: 1, value: 'member' }] };
   f.parameterRequests.at(-1).resolve(response(answer));
   await flush();
   const click = (dataset) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset }) } });
@@ -3373,8 +3373,10 @@ test('what the server returns and no request sends is one line, and what is chos
   click({ serviceReturned: 'is_admin' });
   assert.match(line(), /data-service-returned="is_admin"[^>]*aria-pressed="true"/);
   assert.match(line(), /Open in Replay/);
+  click({ serviceReturned: '<b>role' });
   click({ serviceReturnedReplay: '' });
-  assert.equal(JSON.stringify([sent[0][0], sent[0][2]]), JSON.stringify(['newest', { fields: [['is_admin', false]] }]));
+  assert.equal(JSON.stringify([sent[0][0], sent[0][2]]), JSON.stringify(['newest', { fields: [['is_admin', false, true], ['<b>role', 'member', false]] }]));
+  click({ serviceReturned: '<b>role' });
   click({ serviceReturned: 'is_admin' });
   assert.doesNotMatch(line(), /Open in Replay/);
 });

@@ -3183,7 +3183,7 @@
           items: array(result.parameters).filter((item) => typeof item?.name === "string" && ["query", "form", "json", "multipart"].includes(item.location))
             .map((item) => ({ name: item.name, location: item.location, rows: count(item.rows), examples: array(item.examples).filter((value) => typeof value === "string") })),
           newest: typeof result.newest === "string" ? result.newest : null,
-          returned: array(result.returned).filter((item) => typeof item?.name === "string").map(({ name, value }) => ({ name, value })),
+          returned: array(result.returned).filter((item) => typeof item?.name === "string").map(({ name, value, beside_wrapper: beside }) => ({ name, value, beside: beside === true })),
         } : null;
         state.parametersError = result.available === true ? "" : array(result.reasons).includes("inactive_session") ? "Parameters are read only in the session the proxy records into." : "Parameters unavailable.";
       } catch {
@@ -4512,7 +4512,7 @@
         renderDetail();
       } else if (data.serviceReturnedReplay !== undefined) {
         const { newest, returned } = state.parameters || {}, actionId = replayActionId;
-        const fields = (returned || []).filter(({ name }) => returnedChosen.has(name)).map(({ name, value }) => [name, value]);
+        const fields = (returned || []).filter(({ name }) => returnedChosen.has(name)).map(({ name, value, beside }) => [name, value, beside]);
         if (fields.length) sendToReplay?.(newest, () => actionId === replayActionId && visible, { fields });
       } else if (data.serviceNotCalled !== undefined) openNotCalled(Number(data.serviceNotCalled));
       else if (data.serviceEndpoint !== undefined) {

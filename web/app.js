@@ -27531,7 +27531,8 @@ function openLikeRequestInReplay(record, { method, path, fields }, isCurrent) {
 }
 
 // The request with these names and values in its body, which is not written
-// anew: a number too long for JavaScript would come out as another one.
+// anew: a number too long for JavaScript would come out as another one. The
+// third of a field says that it goes beside the `user` of `{"user": {…}}`.
 function requestWithFields(request, fields) {
   const body = request.body || "";
   const type = headerValue(request.headers, "content-type") || (body ? "" : "application/json");
@@ -27545,11 +27546,15 @@ function requestWithFields(request, fields) {
     try { sent = JSON.parse(body || "{}"); } catch (_) { sent = null; }
     const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
     if (isObject(sent)) {
-      const more = fields.map(([name, value]) => `${JSON.stringify(name)}:${JSON.stringify(value)}`).join(",");
-      // `{"user": {…}}` has its fields one level down.
       const inner = Object.values(sent), wrapped = inner.length === 1 && isObject(inner[0]);
-      const empty = !Object.keys(wrapped ? inner[0] : sent).length;
-      changed = (body || "{}").replace(wrapped ? /\}\s*\}\s*$/ : /\}\s*$/, (end) => `${empty ? "" : ","}${more}${end}`);
+      changed = body || "{}";
+      for (const [object, end, some] of [
+        [inner[0], /\}\s*\}\s*$/, fields.filter(([, , beside]) => wrapped && !beside)],
+        [sent, /\}\s*$/, fields.filter(([, , beside]) => !wrapped || beside)],
+      ]) {
+        const more = some.map(([name, value]) => `${JSON.stringify(name)}:${JSON.stringify(value)}`).join(",");
+        if (more) changed = changed.replace(end, (rest) => `${Object.keys(object).length ? "," : ""}${more}${rest}`);
+      }
     }
   }
   if (changed === null) throw new Error("Fields can be put into JSON or a form, and this body is neither.");

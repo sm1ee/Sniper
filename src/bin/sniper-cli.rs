@@ -5386,11 +5386,13 @@ fn service_map_parameters_output_schema() -> Value {
         "rows":{"type":"integer","minimum":1,"maximum":MAX_ROWS},
         "examples":{"type":"array","maxItems":MAX_EXAMPLES,"items":{"type":"string"},"description":"Distinct values as captured, each cut to 80 characters."}
     }));
-    let returned = service_map_object(json!({
+    let mut returned = service_map_object(json!({
         "name":{"type":"string"},
         "rows":{"type":"integer","minimum":1,"maximum":MAX_ANSWERS},
-        "value":{"description":"As the newest answer that has it shows it."}
+        "value":{"description":"As the newest answer that has it shows it."},
+        "beside_wrapper":{"type":"boolean","enum":[true],"description":"The answer has it beside an object that the requests send, such as user in {\"user\": {}}, so it belongs there in a request too. Absent when it belongs in that object, or the requests send none."}
     }));
+    returned["required"] = json!(["name", "rows", "value"]);
     let mut result = service_map_object(json!({
         "schema_version":{"type":"integer","enum":[1]},
         "session_id":{"type":"string"},
@@ -25226,6 +25228,7 @@ mod tests {
             name: "is_admin".into(),
             rows: 1,
             value: json!(false),
+            beside_wrapper: true,
         }];
         assert!(super::validate_service_map_parameters_response(&returned, &args).is_ok());
         returned.returned[0].rows = 0;
