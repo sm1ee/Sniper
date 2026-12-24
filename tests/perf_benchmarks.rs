@@ -142,6 +142,8 @@ async fn bench_all_hot_paths() {
                 replace: "replaced".into(),
                 regex: i % 2 == 0,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             })
             .collect();
         let store = MatchReplaceStore::from_rules(rules);

@@ -79,7 +79,9 @@ const CONTENT: &[(&str, &str)] = &[
          {id: a new UUID, enabled: true, description, scope: request or response, target: path, \
          header_name, header_value, body or any, search, replace, regex, case_sensitive}. It changes \
          text that is there. To add a header: target header_name, an empty search, and \
-         “Name: value” as replace.",
+         “Name: value” as replace. For one place alone, add host_pattern (such as \
+         *.example.com) and path_pattern (a part of the path): such a rule is listed with \
+         enabled false, and conditional_enabled is whether it is on.",
     ),
     (
         "capture.proxy.configure",

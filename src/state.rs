@@ -5968,6 +5968,8 @@ mod tests {
                 replace: "/new".to_string(),
                 regex: false,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 

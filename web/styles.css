@@ -3093,6 +3093,15 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   font-size: var(--font-xs);
 }
 
+/* The host and path a rule is for, on a line of its own under what it changes. */
+.match-replace-address {
+  display: block;
+  overflow: hidden;
+  color: var(--text-soft);
+  font-size: var(--font-xs);
+  text-overflow: ellipsis;
+}
+
 .history-row:not(.unsaved) .match-replace-unsaved {
   display: none;
 }
@@ -9019,7 +9028,7 @@ button.utility-button.replay-tab-add {
   cursor: pointer;
 }
 
-.match-replace-annotation summary {
+:is(.match-replace-annotation, #matchReplaceAddress) summary {
   cursor: pointer;
   color: var(--text-soft);
 }

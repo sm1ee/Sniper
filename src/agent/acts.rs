@@ -500,8 +500,13 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
         },
     ]
     .join(" ");
+    let at = address(&rule.host_pattern, &rule.path_pattern).join(", ");
+    let at = match rule.has_address() {
+        true => format!(" at {at}"),
+        false => String::new(),
+    };
     let mut line = format!(
-        "{}{place}: {}{}",
+        "{}{place}{at}: {}{}",
         match rule.description.trim() {
             "" => String::new(),
             description => format!("{description}, "),
@@ -533,21 +538,32 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
     line
 }
 
+/// The host and the path that a rule is for.
+fn address(host: &str, path: &str) -> Vec<String> {
+    let mut parts = vec![match host {
+        "" => "any host".to_string(),
+        host => host.to_string(),
+    }];
+    if !path.is_empty() {
+        parts.push(format!("path with {path}"));
+    }
+    parts
+}
+
 fn intercept_rule_line(rule: &InterceptRule) -> String {
-    let some = |text: &str, none: &str| match text {
-        "" => none.to_string(),
-        text => cut(text, VALUE),
-    };
     let mut parts = vec![match rule.scope {
         InterceptScope::Request => "Requests".to_string(),
         InterceptScope::Response => "Responses".to_string(),
         InterceptScope::Both => "Requests and responses".to_string(),
     }];
-    parts.push(some(&rule.method_filter.join(" "), "any method"));
-    parts.push(some(&rule.host_pattern, "any host"));
-    if !rule.path_pattern.is_empty() {
-        parts.push(format!("path with {}", cut(&rule.path_pattern, VALUE)));
-    }
+    parts.push(match rule.method_filter.join(" ") {
+        methods if methods.is_empty() => "any method".to_string(),
+        methods => cut(&methods, VALUE),
+    });
+    parts.extend(address(
+        &cut(&rule.host_pattern, VALUE),
+        &cut(&rule.path_pattern, VALUE),
+    ));
     let off = if rule.enabled { "" } else { " (off)" };
     format!("{}{off}", parts.join(", "))
 }

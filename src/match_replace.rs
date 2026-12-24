@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use bytes::Bytes;
 use http::HeaderMap;
 use regex::{Regex, RegexBuilder};
-use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
+use serde::{ser::SerializeStruct, Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -45,6 +45,7 @@ pub enum MatchReplaceTarget {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(remote = "Self")]
 pub struct MatchReplaceRule {
     pub id: Uuid,
     pub enabled: bool,
@@ -61,20 +62,54 @@ pub struct MatchReplaceRule {
     pub replace: String,
     pub regex: bool,
     pub case_sensitive: bool,
+    /// The host and a part of the path that the rule is for, as an Intercept
+    /// rule has them. Empty is any.
+    #[serde(default)]
+    pub host_pattern: String,
+    #[serde(default)]
+    pub path_pattern: String,
+}
+
+// `conditional_enabled` is whether a rule with a host or a path is on: see
+// where it is written.
+impl<'de> Deserialize<'de> for MatchReplaceRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Written {
+            #[serde(default)]
+            conditional_enabled: Option<bool>,
+            #[serde(flatten, deserialize_with = "MatchReplaceRule::deserialize")]
+            rule: MatchReplaceRule,
+        }
+        let mut written = <Written as Deserialize>::deserialize(deserializer)?;
+        let rule = &mut written.rule;
+        // Without its address it stays off: a version that dropped the address
+        // may have written the rule.
+        if written.conditional_enabled == Some(true) && rule.has_address() {
+            match &mut rule.annotation_only_enabled {
+                Some(on) => *on = true,
+                None => rule.enabled = true,
+            }
+        }
+        Ok(written.rule)
+    }
 }
 
 // An old binary ignores the new fields. Every typed output must therefore
-// leave annotation-only rules disabled for the legacy replacement engine.
+// leave annotation-only rules disabled for the legacy replacement engine, and
+// a rule for one address off in every field that an older one reads.
 impl Serialize for MatchReplaceRule {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let has_address = self.has_address();
         let mut out = serializer.serialize_struct(
             "MatchReplaceRule",
             9 + usize::from(self.annotation_only_enabled.is_some())
                 + usize::from(self.annotation_note.is_some())
-                + usize::from(self.annotation_color.is_some()),
+                + usize::from(self.annotation_color.is_some())
+                + 3 * usize::from(has_address),
         )?;
         out.serialize_field("id", &self.id)?;
-        out.serialize_field("enabled", &self.replacement_enabled())?;
+        out.serialize_field("enabled", &(self.replacement_enabled() && !has_address))?;
         out.serialize_field("description", &self.description)?;
         out.serialize_field("scope", &self.scope)?;
         out.serialize_field("target", &self.target)?;
@@ -83,13 +118,18 @@ impl Serialize for MatchReplaceRule {
         out.serialize_field("regex", &self.regex)?;
         out.serialize_field("case_sensitive", &self.case_sensitive)?;
         if let Some(enabled) = self.annotation_only_enabled {
-            out.serialize_field("annotation_only_enabled", &enabled)?;
+            out.serialize_field("annotation_only_enabled", &(enabled && !has_address))?;
         }
         if let Some(note) = &self.annotation_note {
             out.serialize_field("annotation_note", note)?;
         }
         if let Some(color) = &self.annotation_color {
             out.serialize_field("annotation_color", color)?;
+        }
+        if has_address {
+            out.serialize_field("host_pattern", &self.host_pattern)?;
+            out.serialize_field("path_pattern", &self.path_pattern)?;
+            out.serialize_field("conditional_enabled", &self.is_enabled())?;
         }
         out.end()
     }
@@ -102,6 +142,11 @@ impl MatchReplaceRule {
 
     pub fn replacement_enabled(&self) -> bool {
         self.annotation_only_enabled.is_none() && self.enabled
+    }
+
+    /// Whether it is for one host or path alone.
+    pub(crate) fn has_address(&self) -> bool {
+        !self.host_pattern.is_empty() || !self.path_pattern.is_empty()
     }
 
     fn stage(&self) -> &'static str {
@@ -403,8 +448,17 @@ impl MatchReplaceStore {
         current.clone()
     }
 
+    /// The rules for a request to this host and path, and for its response.
+    pub async fn applying_to(&self, host: &str, path: &str) -> Vec<MatchReplaceRule> {
+        let rules = self.rules.read().await;
+        let there = |rule: &&MatchReplaceRule| {
+            crate::scope::is_at(host, path, &rule.host_pattern, &rule.path_pattern)
+        };
+        rules.iter().filter(there).cloned().collect()
+    }
+
     pub async fn apply_request(&self, request: EditableRequest) -> AppliedRequest {
-        let rules = self.rules.read().await.clone();
+        let rules = self.applying_to(&request.host, &request.path).await;
         apply_request_rules(request, rules)
     }
 
@@ -454,6 +508,8 @@ fn valid_restored_match_replace_rule(rule: &MatchReplaceRule) -> bool {
     if rule.description.len() > MAX_MATCH_REPLACE_FIELD_BYTES
         || rule.search.len() > MAX_MATCH_REPLACE_FIELD_BYTES
         || rule.replace.len() > MAX_MATCH_REPLACE_FIELD_BYTES
+        || rule.host_pattern.len() > MAX_MATCH_REPLACE_FIELD_BYTES
+        || rule.path_pattern.len() > MAX_MATCH_REPLACE_FIELD_BYTES
     {
         return false;
     }
@@ -1214,6 +1270,8 @@ mod tests {
             replace: "changed".into(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         }
     }
 
@@ -1546,6 +1604,90 @@ mod tests {
         assert!(wire.get("annotation_only_enabled").is_none());
         let legacy: LegacyRule = serde_json::from_value(wire).unwrap();
         assert!(legacy.enabled);
+    }
+
+    // What a version with annotation-only rules knew, and no condition.
+    #[derive(Serialize, Deserialize)]
+    struct RuleWithoutCondition {
+        #[serde(flatten)]
+        rule: LegacyRule,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        annotation_only_enabled: Option<bool>,
+        #[serde(default)]
+        annotation_note: Option<String>,
+    }
+
+    // Either would run the rule on every site of the session.
+    #[test]
+    fn a_rule_for_one_address_is_off_for_a_version_that_does_not_know_addresses() {
+        let place = (
+            MatchReplaceScope::Response,
+            "\"is_admin\":false",
+            "\"is_admin\":true",
+        );
+        let replacing = replacing_rule(place.0, place.1, place.2);
+        let annotating = annotation_rule(MatchReplaceScope::Response, MatchReplaceTarget::Body);
+        for (rule, host, path) in [
+            (&replacing, "shop.example.com", "/api/me"),
+            (&replacing, "", "/api/me"),
+            (&annotating, "*.example.com", ""),
+        ] {
+            for on in [true, false] {
+                let mut rule = MatchReplaceRule {
+                    host_pattern: host.into(),
+                    path_pattern: path.into(),
+                    ..rule.clone()
+                };
+                match &mut rule.annotation_only_enabled {
+                    Some(enabled) => *enabled = on,
+                    None => rule.enabled = on,
+                }
+                let saved = serde_json::to_string(&vec![&rule]).unwrap();
+
+                let old: Vec<LegacyRule> = serde_json::from_str(&saved).unwrap();
+                assert!(!old[0].enabled, "{saved}");
+                let old: Vec<RuleWithoutCondition> = serde_json::from_str(&saved).unwrap();
+                assert!(!old[0].rule.enabled, "{saved}");
+                assert_ne!(old[0].annotation_only_enabled, Some(true), "{saved}");
+                // It saves what it knew, and the address is gone: off as well.
+                let again = serde_json::to_string(&old).unwrap();
+                let again: Vec<MatchReplaceRule> = serde_json::from_str(&again).unwrap();
+                assert!(!again[0].is_enabled(), "{saved}");
+
+                let read: Vec<MatchReplaceRule> = serde_json::from_str(&saved).unwrap();
+                let read = &sanitize_match_replace_rules(read)[0];
+                assert_eq!(read.is_enabled(), on, "{saved}");
+                assert_eq!(read.replacement_enabled(), rule.replacement_enabled());
+                assert_eq!(read.annotation_only_enabled, rule.annotation_only_enabled);
+                assert_eq!((&*read.host_pattern, &*read.path_pattern), (host, path));
+            }
+        }
+        // A writer that says `enabled` means it.
+        let mut written = serde_json::to_value(&replacing).unwrap();
+        written["host_pattern"] = "shop.example.com".into();
+        let read: MatchReplaceRule = serde_json::from_value(written).unwrap();
+        assert!(read.replacement_enabled());
+    }
+
+    #[tokio::test]
+    async fn a_rule_is_for_the_requests_of_its_host_and_path() {
+        for (host, path, there) in [
+            ("", "", true),
+            ("shop.example.com", "/api/me", true),
+            ("*.example.com", "", true),
+            ("", "/api/", true),
+            ("shop.example.com", "/api/orders", false),
+            ("stats.example.org", "/api/me", false),
+            ("example.com", "", false),
+        ] {
+            let mut rule = replacing_rule(MatchReplaceScope::Request, "old", "new");
+            (rule.host_pattern, rule.path_pattern) = (host.into(), path.into());
+            let store = MatchReplaceStore::from_rules(vec![rule]);
+            let rules = store
+                .applying_to("shop.example.com:8443", "/api/me?full=1")
+                .await;
+            assert_eq!(rules.len(), usize::from(there), "{host} {path}");
+        }
     }
 
     #[test]
@@ -1890,6 +2032,8 @@ mod tests {
             replace: "changed".to_string(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         };
         let mut headers = HeaderMap::new();
         headers.insert("content-encoding", "gzip".parse().unwrap());
@@ -1965,6 +2109,8 @@ mod tests {
             replace: "/new".to_string(),
             regex: false,
             case_sensitive: false,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         }
     }
 
@@ -2012,6 +2158,8 @@ mod tests {
                 replace: "internal.local".to_string(),
                 regex: false,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2054,6 +2202,8 @@ mod tests {
                 replace: "larger-body".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2102,6 +2252,8 @@ mod tests {
                 replace: "larger-body".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2164,6 +2316,8 @@ mod tests {
                 replace: "larger-body".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2221,6 +2375,8 @@ mod tests {
                 replace: "999".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2269,6 +2425,8 @@ mod tests {
                 replace: "Bad Header".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2309,6 +2467,8 @@ mod tests {
                 replace: "larger-body".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2339,6 +2499,8 @@ mod tests {
                 replace: "999".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2370,6 +2532,8 @@ mod tests {
                 replace: "larger-body".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2405,6 +2569,8 @@ mod tests {
                 replace: "larger-body".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2440,6 +2606,8 @@ mod tests {
                 replace: "larger-body".to_string(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             }])
             .await;
 
@@ -2478,6 +2646,8 @@ mod tests {
             replace: "orig-two".to_string(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         }];
         let mut headers = HeaderMap::new();
         headers.insert("x-orig", "orig-one".parse().unwrap());
@@ -2529,6 +2699,8 @@ mod tests {
             replace: String::new(),
             regex: false,
             case_sensitive: false,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
             annotation_only_enabled: Some(true),
             annotation_note: Some("matched".to_string()),
             annotation_color: Some("blue".to_string()),
@@ -2567,6 +2739,8 @@ mod tests {
                     replace: "after".into(),
                     regex: false,
                     case_sensitive: true,
+                    host_pattern: String::new(),
+                    path_pattern: String::new(),
                     annotation_only_enabled: None,
                     annotation_note: None,
                     annotation_color: None,
@@ -2581,6 +2755,8 @@ mod tests {
                     replace: "FABRICATED".into(),
                     regex: true,
                     case_sensitive: true,
+                    host_pattern: String::new(),
+                    path_pattern: String::new(),
                     annotation_only_enabled: None,
                     annotation_note: None,
                     annotation_color: None,

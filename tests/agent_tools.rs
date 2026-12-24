@@ -4187,6 +4187,36 @@ async fn a_rule_that_replaces_is_not_set_without_the_person() {
             .await
             .len()
     };
+    // The card says where a rule for one address runs, and the agent sees that
+    // it is on: `enabled` is for a version that knows no addresses.
+    let mut there = rule("\"beta\":false", "\"beta\":true", false);
+    there["host_pattern"] = json!("shop.example.com");
+    there["path_pattern"] = json!("/api/me");
+    let of_there = set(json!([there]));
+    let (card, told) = fixture
+        .asked(&tools, "action", of_there.clone(), Answer::Send)
+        .await;
+    told.unwrap();
+    let place = "response body at shop.example.com, path with /api/me: ";
+    let What::Allow { detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert!(detail.contains(place), "{detail}");
+    let list = json!({ "operation": "capture.auto_replace.list" });
+    let listed = tools.call("action", list).await.unwrap();
+    assert!(listed.contains("\"conditional_enabled\":true"), "{listed}");
+    let session = fixture.state.session().await;
+    let rules = &session.match_replace;
+    assert!(rules.snapshot().await[0].replacement_enabled());
+    rules.replace_all(Vec::new()).await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    there["enabled"] = json!(false);
+    there["conditional_enabled"] = json!(true);
+    for rules in [of_there, set(json!([there]))] {
+        let told = tools.call("action", rules).await.unwrap_err();
+        assert!(told.contains("In Never ask no rule may replace"), "{told}");
+    }
+
     // The first leaves the other half of a value, with no name beside it.
     let patterns = [
         ("session=.{16}", "", true),

@@ -50,13 +50,8 @@ impl InterceptRule {
 
         // Scope's matcher, as everywhere else: this copy knew only `*.x` and
         // exact hosts, so a rule for `*` or `api-*.example.com` held nothing.
-        if !self.host_pattern.is_empty()
-            && !crate::scope::host_matches_pattern(&request.host, &self.host_pattern)
-        {
-            return false;
-        }
-
-        if !self.path_pattern.is_empty() && !request.path.contains(&self.path_pattern) {
+        let (host, path) = (&self.host_pattern, &self.path_pattern);
+        if !crate::scope::is_at(&request.host, &request.path, host, path) {
             return false;
         }
 

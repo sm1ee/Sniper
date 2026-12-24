@@ -12323,6 +12323,8 @@ mod tests {
                 replace: "/new".to_string(),
                 regex: false,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             })
             .collect();
         let mut metadata = super::default_session_metadata("counts");
@@ -16502,6 +16504,8 @@ mod tests {
                 replace: "Bearer other".into(),
                 regex: false,
                 case_sensitive: false,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             };
         snapshot.match_replace_rules = vec![
             rule("Strip CSP", true, MatchReplaceTarget::HeaderName),
@@ -16969,6 +16973,8 @@ mod tests {
                         replace: "synthetic-replacement-value".into(),
                         regex: false,
                         case_sensitive: false,
+                        host_pattern: String::new(),
+                        path_pattern: String::new(),
                     })
                     .collect(),
             )

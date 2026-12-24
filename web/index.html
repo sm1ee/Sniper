@@ -705,6 +705,19 @@
                     <label class="match-replace-replace-head"><span>Replace</span><input class="switch-input" id="matchReplaceReplaceEnabled" type="checkbox" role="switch" checked /></label>
                     <input id="matchReplaceReplace" type="text" aria-label="Replacement" placeholder="bar.example.com" />
                   </div>
+                  <details id="matchReplaceAddress">
+                    <summary>Host and path</summary>
+                    <div class="match-replace-annotation-fields">
+                      <label class="settings-field">
+                        <span>Host</span>
+                        <input id="matchReplaceHost" type="text" placeholder="*.example.com" />
+                      </label>
+                      <label class="settings-field">
+                        <span>Path contains</span>
+                        <input id="matchReplacePath" type="text" placeholder="/api/me" />
+                      </label>
+                    </div>
+                  </details>
                   <details class="match-replace-annotation" id="matchReplaceAnnotation">
                     <summary>Note and color</summary>
                     <div class="match-replace-annotation-fields">
@@ -2515,6 +2528,12 @@
         <div class="context-menu-section">
           <button class="context-menu-item" data-pane-action="compare-set-base">Set as compare base</button>
           <button class="context-menu-item" data-pane-action="compare-with-base">Compare with base</button>
+        </div>
+      </div>
+      <div class="hidden" id="paneReplaceItems">
+        <div class="context-menu-divider"></div>
+        <div class="context-menu-section">
+          <button class="context-menu-item" data-pane-action="replace-in-response">Replace in this response…</button>
         </div>
       </div>
       <div class="hidden" id="paneFindingItems">

@@ -1051,6 +1051,7 @@ for (const id of `
   matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
   matchReplaceAnnotationColor matchReplaceAnnotation matchReplaceRegex matchReplaceCaseSensitive
+  matchReplaceAddress matchReplaceHost matchReplacePath
   saveMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
   targetScopeEditor targetScopeExcludeEditor targetScopeBlock saveTargetScopeButton targetTree
   fuzzerRequestHighlight fuzzerRequestEditor fuzzerPayloadsEditor fuzzerMeta
@@ -2368,6 +2369,8 @@ function bindEvents() {
       offerMenuEdits(paneCtx, event.target);
       paneCtx.querySelector?.("#paneCompareItems")?.classList.toggle("hidden", !target.compares);
       paneCtx.querySelector?.("#paneFindingItems")?.classList.toggle("hidden", !target.findings);
+      target.place = side === "response" && target.kind !== "retained-packet" ? paneMenuPlace(event) : null;
+      paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
       const hideFinding = paneCtx.querySelector?.('[data-pane-action="hide-finding"]');
       if (hideFinding) hideFinding.textContent = state._hiddenFindings ? "Show again" : "Hide";
       const compareWithBase = paneCtx.querySelector?.('[data-pane-action="compare-with-base"]');
@@ -2489,13 +2492,14 @@ function bindEvents() {
       } else if (action === "send-to-fuzzer") {
         openFuzzerFromRecordLoader(() => loadMenuTargetRecord(target))
           .catch(handleSendActionError);
-      } else if (action === "send-to-sequence") {
+      } else if (action === "send-to-sequence" || action === "replace-in-response") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;
         loadMenuTargetRecord(target)
           .then((record) => {
             if (!isCurrent()) return;
             if (!record) throw new Error("The request could not be loaded.");
+            if (action === "replace-in-response") return openReplaceForResponse(record, target.place);
             return sendRecordToSequence(record, isCurrent);
           })
           .catch((error) => {
@@ -2582,6 +2586,8 @@ function bindEvents() {
     els.matchReplaceAnnotationColor,
     els.matchReplaceRegex,
     els.matchReplaceCaseSensitive,
+    els.matchReplaceHost,
+    els.matchReplacePath,
   ].forEach((element) => {
     const edit = () => {
       syncMatchReplaceEditor();
@@ -9400,6 +9406,15 @@ async function clearEventLog() {
   }
 }
 
+// A rule for one address is written as off, for a version that would run it on
+// every one. `conditional_enabled` says whether it is on; here `enabled` does.
+function readMatchReplaceRules(rules) {
+  return jsonArray(rules).map(({ conditional_enabled: on, ...rule }) => {
+    if (on != null) setMatchReplaceRuleActivity(rule, on);
+    return rule;
+  });
+}
+
 async function loadMatchReplaceRules() {
   const sessionId = currentSessionId();
   const workspaceGeneration = workspaceStateGeneration;
@@ -9413,7 +9428,7 @@ async function loadMatchReplaceRules() {
   }
   const response = await fetch(sessionQueryPath("/api/match-replace", sessionId));
   await requireOkResponse(response, "Failed to load Replace rules.");
-  const rules = jsonArray(await response.json());
+  const rules = readMatchReplaceRules(await response.json());
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration
     || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken
     || draftVersion !== (state.matchReplaceDraftVersion || 0)) {
@@ -9452,7 +9467,7 @@ async function adoptNewerMatchReplaceRules(response, write) {
   if (!matchReplaceWriteIsCurrent(write)) return false;
   const read = await fetch(sessionQueryPath("/api/match-replace", write.owner.sessionId));
   if (!read.ok) return false;
-  const rules = jsonArray(await read.json());
+  const rules = readMatchReplaceRules(await read.json());
   // Another refused save of this window has read them already.
   if (!matchReplaceWriteIsCurrent(write)) return true;
   const before = state.matchReplaceSavedRules;
@@ -9499,7 +9514,7 @@ async function saveMatchReplaceRules(options = {}) {
     });
     if (sessionId === currentSessionId() && await adoptNewerMatchReplaceRules(response, write)) return false;
     await requireOkResponse(response, "Failed to save Replace rules.");
-    const rules = jsonArray(await response.json());
+    const rules = readMatchReplaceRules(await response.json());
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
     // Acknowledged server state is distinct from a newer unsaved editor draft.
@@ -21079,12 +21094,13 @@ function renderMatchReplaceRules() {
           const active = rule.id === state.selectedMatchReplaceRuleId ? "selected" : "";
           const place = matchReplaceRulePlace(rule);
           const controlContext = escapeHtml(`rule ${index + 1}: ${place}`);
+          const address = matchReplaceRuleAddress(rule);
           const marks = (rule.search ? [rule.regex && ["Regex", ".*"], rule.case_sensitive && ["Case sensitive", "Aa"]] : []).filter(Boolean)
             .map(([name, mark]) => ` <span class="match-replace-mark" title="${name}" aria-label="${name}" role="img">${mark}</span>`).join("");
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
               <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small></td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small>${address ? `<small class="match-replace-address" title="${escapeHtml(address)}">${escapeHtml(address)}</small>` : ""}</td>
               <td class="text-truncate" title="${escapeHtml(rule.search || "")}"><span class="match-replace-find"><span>${escapeHtml(rule.search || "—")}</span>${marks}</span></td>
               <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
             </tr>
@@ -21155,6 +21171,9 @@ function renderMatchReplaceRules() {
   // already uses them or does nothing else.
   els.matchReplaceAnnotation.open = !els.matchReplaceReplaceEnabled.checked
     || Boolean(selected.annotation_note || selected.annotation_color);
+  els.matchReplaceHost.value = selected.host_pattern ?? "";
+  els.matchReplacePath.value = selected.path_pattern ?? "";
+  els.matchReplaceAddress.open = Boolean(matchReplaceRuleAddress(selected));
   els.matchReplaceRegex.checked = Boolean(selected.regex);
   els.matchReplaceCaseSensitive.checked = Boolean(selected.case_sensitive);
 }
@@ -22719,6 +22738,10 @@ function canonicalMatchReplaceRule(rule) {
   else canonical.enabled = false; // An older server must never replace annotation-only traffic.
   if (canonical.annotation_note == null || canonical.annotation_note === "") delete canonical.annotation_note;
   if (canonical.annotation_color == null || canonical.annotation_color === "") delete canonical.annotation_color;
+  for (const part of ["host_pattern", "path_pattern"]) {
+    canonical[part] = canonical[part]?.trim();
+    if (!canonical[part]) delete canonical[part];
+  }
   return canonical;
 }
 
@@ -22754,6 +22777,11 @@ function matchReplaceRulePlace(rule) {
   return rule.target === "any" ? message : `${message} ${rule.target.replace("_", " ")}`;
 }
 
+// The host and the path it is for, "" where it is for all of them.
+function matchReplaceRuleAddress(rule) {
+  return `${rule.host_pattern || ""}${rule.path_pattern || ""}`;
+}
+
 function matchReplaceRuleTitle(rule) {
   if (!state.matchReplaceSavedRules.some((saved) => saved.id === rule.id)) return "New rule";
   if (matchReplaceRuleAddsHeader(rule) && rule.replace) return rule.replace;
@@ -22769,7 +22797,7 @@ function matchReplaceRuleActions(rule) {
   return actions.join(" · ") || "—";
 }
 
-function createNewMatchReplaceRule() {
+function createNewMatchReplaceRule(filled = {}) {
   const rule = {
     id: generateUuid(),
     enabled: true,
@@ -22780,11 +22808,70 @@ function createNewMatchReplaceRule() {
     replace: "",
     regex: false,
     case_sensitive: false,
+    ...filled,
   };
   state.matchReplaceRules = [rule, ...state.matchReplaceRules];
   state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
   state.selectedMatchReplaceRuleId = rule.id;
   renderMatchReplaceRules();
+}
+
+// Where in a pane its menu was opened.
+function paneMenuPlace(event) {
+  const view = getCMView(menuEdit?.key)?.view;
+  return view && {
+    text: view.state.doc.toString(), selected: menuEdit.text,
+    at: view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.from,
+  };
+}
+
+// What a rule for this place of a response looks for and what it puts there:
+// the JSON value at it with its name, true and false turned round, or the text
+// that is selected. `picks` is the part of it that a person types over.
+function replaceAtInResponse(text, at, selected) {
+  if (at < text.search(/\n\n/)) {
+    const value = selected.includes("\n") ? "" : selected.trim();
+    return { target: "header_value", search: value, replace: value, regex: false, picks: [0, value.length] };
+  }
+  const start = text.lastIndexOf("\n", at - 1) + 1;
+  const line = text.slice(start).split("\n", 1)[0];
+  const pairs = [...line.matchAll(/("[^"\\]*(?:\\.[^"\\]*)*")\s*:\s*(true|false|null|-?\d[\d.eE+-]*|"[^"\\]*(?:\\.[^"\\]*)*")/g)];
+  // Beside it counts where the line has nothing else.
+  const pair = pairs.find((item) => (start + item.index <= at && at <= start + item.index + item[0].length)
+    || item[0] === line.trim().replace(/,$/, ""));
+  if (!pair) {
+    const literal = selected.includes("\n") ? "" : selected;
+    return { target: "body", search: literal, replace: literal, regex: false, picks: [0, literal.length] };
+  }
+  const [, name, value] = pair;
+  const exactly = (part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const inReplace = (part) => part.replaceAll("$", "$$$$");
+  const next = inReplace({ true: "false", false: "true" }[value] || value);
+  const replace = `${inReplace(name)}:${next}`;
+  const quote = value.startsWith('"') ? 1 : 0;
+  return {
+    // The pane lays JSON out anew, so the space at the colon is not the response's.
+    target: "body", search: `${exactly(name)}\\s*:\\s*${exactly(value)}${/\d$/.test(value) ? "\\b" : ""}`,
+    replace, regex: true, picks: [replace.length - next.length + quote, replace.length - quote],
+  };
+}
+
+// A new rule in the editor, for the address that gave the response. It is the
+// person who saves it.
+function openReplaceForResponse(record, { text, at, selected }) {
+  const { picks, ...found } = replaceAtInResponse(text, at, selected);
+  openAgentScreen("replace");
+  const isSaved = (rule) => state.matchReplaceSavedRules.some((saved) => saved.id === rule.id);
+  state.matchReplaceRules = state.matchReplaceRules.filter((rule) => rule.search || rule.replace || rule.annotation_note || isSaved(rule));
+  createNewMatchReplaceRule({
+    scope: "response", ...found, case_sensitive: true,
+    host_pattern: hostWithoutPort(record.host), path_pattern: String(record.path || "").split("?")[0],
+  });
+  state.matchReplaceDirty = true;
+  state.matchReplaceEditorSessionId = currentSessionId();
+  if (!found.search) return els.matchReplaceSearch.focus();
+  els.matchReplaceReplace.focus();
+  els.matchReplaceReplace.setSelectionRange(...picks);
 }
 
 function getSelectedMatchReplaceRule() {
@@ -22797,7 +22884,7 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
   if (!saved) return true;
   const current = canonicalMatchReplaceRule(rule), previous = canonicalMatchReplaceRule(saved);
   return ["enabled", "scope", "target", "search", "replace", "regex", "case_sensitive",
-    "annotation_only_enabled", "annotation_note", "annotation_color"]
+    "annotation_only_enabled", "annotation_note", "annotation_color", "host_pattern", "path_pattern"]
     .some((field) => (previous[field] ?? null) !== (current[field] ?? null));
 }
 
@@ -22820,6 +22907,7 @@ function updateMatchReplaceSaveState() {
 function untouchedNewMatchReplaceRule() {
   const rule = getSelectedMatchReplaceRule();
   return rule && !rule.search && !rule.replace && !rule.annotation_note && !rule.annotation_color
+    && !matchReplaceRuleAddress(rule)
     && rule.annotation_only_enabled == null
     && !state.matchReplaceSavedRules.some((item) => item.id === rule.id) ? rule : null;
 }
@@ -22865,7 +22953,7 @@ async function saveMatchReplaceSwitch(ruleId, enabled) {
     });
     if (await adoptNewerMatchReplaceRules(response, write)) return false;
     await requireOkResponse(response, "Failed to save Replace rules.");
-    const rules = jsonArray(await response.json());
+    const rules = readMatchReplaceRules(await response.json());
     if (!matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
     state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
@@ -22900,6 +22988,8 @@ function syncMatchReplaceEditor() {
     scope: els.matchReplaceScope.value,
     target: addsHeader ? "header_name" : els.matchReplaceTarget.value,
     replace: read(els.matchReplaceReplace, rule.replace),
+    host_pattern: read(els.matchReplaceHost, rule.host_pattern),
+    path_pattern: read(els.matchReplacePath, rule.path_pattern),
   };
   if (!addsHeader) {
     Object.assign(next, {
@@ -23303,7 +23393,9 @@ function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   const payloads = splitFuzzerPayloadLines(payloadText);
   const target = activeFuzzerTargetForRequest(raw);
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
-  const replaceRules = jsonArray(state.matchReplaceSavedRules).some((rule) => rule.enabled && rule.scope !== "response");
+  const replaceRules = jsonArray(state.matchReplaceSavedRules).some((rule) => rule.enabled && rule.scope !== "response"
+    && (!rule.host_pattern || hostMatchesScopePattern(normalizeHostForMatching(template.host), rule.host_pattern))
+    && template.path.includes(rule.path_pattern || ""));
   const options = {
     target, httpVersion, replaceRules, attackType: state.fuzzerAttackType || "sniper", urlEncode: state.fuzzerUrlEncode !== false,
     setsLength: state.autoContentLength !== false, namesAServer: namesARequestHost,

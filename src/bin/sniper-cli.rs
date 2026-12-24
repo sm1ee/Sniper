@@ -21484,6 +21484,25 @@ mod label_rule_tests {
 
 #[cfg(test)]
 mod tests {
+    // An older Sniper must read it as off, whatever the file says.
+    #[test]
+    fn a_replace_rule_for_one_address_is_sent_as_off_for_an_older_version() {
+        let mut rule = serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "enabled": true, "description": "", "scope": "response",
+            "target": "body", "search": "a", "replace": "b", "regex": false,
+            "case_sensitive": true, "host_pattern": "shop.example.com",
+        });
+        for (enabled, conditional_enabled) in [(true, true), (false, false)] {
+            rule["enabled"] = enabled.into();
+            let input = serde_json::json!([rule]).to_string();
+            let rules = super::parse_auto_replace_rules(&input).unwrap().rules;
+            let sent = serde_json::to_value(&rules[0]).unwrap();
+            assert_eq!(sent["enabled"], false);
+            assert_eq!(sent["conditional_enabled"], conditional_enabled);
+            assert_eq!(sent["host_pattern"], "shop.example.com");
+        }
+    }
+
     #[test]
     fn auto_replace_typed_input_preserves_legacy_disabled_annotation_wire() {
         for active in [false, true] {

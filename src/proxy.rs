@@ -3093,7 +3093,9 @@ impl LiveBody {
             return false;
         }
         let request = editable_request_from_parts(parts, &Bytes::new(), absolute_uri);
-        let rules = session.match_replace.snapshot().await;
+        let rules = (session.match_replace)
+            .applying_to(&request.host, &request.path)
+            .await;
         !holds_request(session, &request).await
             && !special_host::is_special_host(&request.host)
             && !should_buffer_for_response_intercept(session, &request).await
@@ -5887,7 +5889,11 @@ async fn forward_http_request(
             )
         }
     };
-    let response_rules = session.match_replace.snapshot().await;
+    // Told apart here once: whether an answer waits for its whole body depends
+    // on them too.
+    let response_rules = (session.match_replace)
+        .applying_to(&forwarded_request.host, &forwarded_request.path)
+        .await;
     if !special_host::is_special_host(&forwarded_request.host) {
         return execute_streaming_http_exchange(
             state.clone(),
@@ -6394,10 +6400,13 @@ async fn forward_websocket_request(
         &[],
         state.config.body_preview_bytes,
     );
+    let rules = (session.match_replace)
+        .applying_to(&forwarded_request.host, &forwarded_request.path)
+        .await;
     let applied_response = match_replace::apply_response_rules_with_bodyless(
         response_headers,
         Bytes::new(),
-        session.match_replace.snapshot().await,
+        rules,
         response_must_not_include_body(StatusCode::SWITCHING_PROTOCOLS, &forwarded_request.method),
     );
     let response_color = applied_response
@@ -8511,7 +8520,11 @@ async fn execute_http_exchange(
 ) -> ExecutedExchange {
     let rules = match response_rules {
         Some(rules) => rules,
-        None => session.match_replace.snapshot().await,
+        None => {
+            (session.match_replace)
+                .applying_to(&request.host, &request.path)
+                .await
+        }
     };
     let mut exchange = execute_http_exchange_with_rules(
         state,
@@ -12115,6 +12128,8 @@ mod tests {
                     replace: "unused".into(),
                     regex: false,
                     case_sensitive: true,
+                    host_pattern: String::new(),
+                    path_pattern: String::new(),
                 }]
             } else {
                 Vec::new()
@@ -13814,6 +13829,8 @@ mod tests {
             replace: "changed".into(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         }
     }
 
@@ -17850,6 +17867,86 @@ mod tests {
             check_post_mutation_guards(&state, &session, local_peer, &relay_req, false).await;
         assert!(local.is_none());
 
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A rule for one address changes what that address answers, and the answers
+    // of the others go on to the client as they arrive.
+    #[tokio::test]
+    async fn a_rule_for_one_path_neither_changes_nor_holds_the_answer_of_another() {
+        let (state, data_dir) = test_proxy_state("sniper-rule-for-one-path");
+        let session = state.session().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let rule = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "enabled": true, "description": "",
+            "scope": "response", "target": "body",
+            "search": "false", "replace": "true", "regex": false, "case_sensitive": true,
+            "host_pattern": "127.0.0.1", "path_pattern": "/me",
+        }))
+        .unwrap();
+        session.match_replace.replace_all(vec![rule]).await;
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let site = tokio::spawn(async move {
+            let mut finished = Some(finished);
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"is_admin\":";
+                stream.write_all(answer.as_bytes()).await.unwrap();
+                if head.starts_with(b"GET /other") {
+                    finished.take().unwrap().await.unwrap();
+                }
+                stream.write_all(b"false}").await.unwrap();
+            }
+        });
+        let get = |path: &'static str| {
+            let (state, session) = (state.clone(), session.clone());
+            async move {
+                let request = Request::get(format!("http://{address}{path}"))
+                    .header(HOST, address.to_string())
+                    .body(())
+                    .unwrap();
+                let (parts, _) = request.into_parts();
+                let uri = parts.uri.clone();
+                let client = "127.0.0.1:40123".parse().unwrap();
+                let (at, clock) = (Utc::now(), Instant::now());
+                let answer = forward_http_request(
+                    parts,
+                    Bytes::new(),
+                    None,
+                    uri,
+                    state,
+                    session,
+                    client,
+                    at,
+                    clock,
+                    false,
+                );
+                tokio::time::timeout(Duration::from_secs(30), answer)
+                    .await
+                    .expect("the answer is not held")
+                    .into_body()
+            }
+        };
+        let changed = get("/api/me").await.collect().await.unwrap().to_bytes();
+        assert_eq!(changed.as_ref(), b"{\"is_admin\":true}");
+        let mut other = get("/other").await;
+        let first = tokio::time::timeout(Duration::from_secs(30), other.frame());
+        let first = first.await.expect("it comes as it arrives").unwrap();
+        let first = first.unwrap().into_data().unwrap();
+        assert_eq!(first.as_ref(), b"{\"is_admin\":");
+        finish.send(()).unwrap();
+        assert_eq!(
+            other.collect().await.unwrap().to_bytes().as_ref(),
+            b"false}"
+        );
+        site.await.unwrap();
         drop(session);
         drop(state);
         let _ = std::fs::remove_dir_all(data_dir);

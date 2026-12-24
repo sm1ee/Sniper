@@ -3219,6 +3219,12 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
             &rule.replace,
             MAX_MATCH_REPLACE_FIELD_BYTES,
         )?;
+        for (label, value) in [
+            ("Replace rule host", &rule.host_pattern),
+            ("Replace rule path", &rule.path_pattern),
+        ] {
+            validate_text_field(label, value, MAX_MATCH_REPLACE_FIELD_BYTES)?;
+        }
         if rule.regex && !rule.search.is_empty() {
             RegexBuilder::new(&rule.search)
                 .case_insensitive(!rule.case_sensitive)
@@ -16875,6 +16881,8 @@ mod tests {
             replace: "x".to_string(),
             regex: true,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         };
 
         assert!(validate_match_replace_rules(&[rule.clone()]).is_err());
@@ -16897,6 +16905,8 @@ mod tests {
             replace: String::new(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         };
         assert!(validate_match_replace_rules(&[rule])
             .unwrap_err()
@@ -16916,6 +16926,8 @@ mod tests {
                 replace: String::new(),
                 regex: false,
                 case_sensitive: true,
+                host_pattern: String::new(),
+                path_pattern: String::new(),
             })
             .collect::<Vec<_>>();
         assert!(validate_match_replace_rules(&rules)
@@ -16965,6 +16977,8 @@ mod tests {
                         replace: "x".to_string(),
                         regex: true,
                         case_sensitive: true,
+                        host_pattern: String::new(),
+                        path_pattern: String::new(),
                     }],
                 },
             }),
@@ -21168,6 +21182,8 @@ mod tests {
             replace: "/new".to_string(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         };
         let match_response = super::update_match_replace_rules(
             State(state.clone()),
@@ -25651,6 +25667,8 @@ mod tests {
             replace: "/new".to_string(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         };
         let response = super::update_match_replace_rules(
             State(state.clone()),
@@ -26816,6 +26834,8 @@ mod tests {
             replace: "/after".to_string(),
             regex: false,
             case_sensitive: true,
+            host_pattern: String::new(),
+            path_pattern: String::new(),
         };
         let response = super::update_match_replace_rules(
             State(state.clone()),

@@ -184,6 +184,13 @@ pub fn host_matches_any(host: &str, patterns: &[String]) -> bool {
         .any(|pattern| host_matches_pattern(host, pattern))
 }
 
+/// Whether a request goes where a rule is for: its host by a pattern of Scope,
+/// and a part of its path. An empty one is any.
+pub(crate) fn is_at(host: &str, path: &str, host_pattern: &str, path_part: &str) -> bool {
+    (host_pattern.is_empty() || host_matches_pattern(host, host_pattern))
+        && path.contains(path_part)
+}
+
 /// Whether `host` is in scope given the include and exclude lists.
 ///
 /// An empty include list means every host is included, so an exclude list alone

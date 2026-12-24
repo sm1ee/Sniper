@@ -31,12 +31,14 @@ function fixture(saved = []) {
     matchReplaceReplace: field(), matchReplaceReplaceEnabled: { ...field(), checked: true },
     matchReplaceAnnotationNote: field(), matchReplaceAnnotationColor: field(), matchReplaceAnnotation: { open: false },
     matchReplaceRegex: field(), matchReplaceCaseSensitive: field(),
+    matchReplaceHost: field(), matchReplacePath: field(), matchReplaceAddress: { open: false },
     saveMatchReplaceRuleButton: { disabled: false, hidden: true },
   };
   const requests = [];
-  const c = loadFunctions(["renderMatchReplaceRules", "getSelectedMatchReplaceRule", "matchReplaceRuleAddsHeader", "matchReplaceRulePlace", "syncMatchReplaceEditor", "matchReplaceRuleActivity", "setMatchReplaceRuleActivity", "canonicalMatchReplaceRule", "matchReplaceRulesPayload", "matchReplaceRuleActions", "matchReplaceRuleTitle", "getMatchReplaceSaveOwner", "beginMatchReplaceWrite", "matchReplaceWriteIsCurrent", "acknowledgeMatchReplaceRules", "finishMatchReplaceWrite",
+  const c = loadFunctions(["renderMatchReplaceRules", "getSelectedMatchReplaceRule", "matchReplaceRuleAddsHeader", "matchReplaceRulePlace", "syncMatchReplaceEditor", "matchReplaceRuleActivity", "setMatchReplaceRuleActivity", "canonicalMatchReplaceRule", "matchReplaceRulesPayload", "matchReplaceRuleActions", "matchReplaceRuleAddress", "matchReplaceRuleTitle", "getMatchReplaceSaveOwner", "beginMatchReplaceWrite", "matchReplaceWriteIsCurrent", "acknowledgeMatchReplaceRules", "finishMatchReplaceWrite",
     "createNewMatchReplaceRule", "updateMatchReplaceSaveState", "matchReplaceRuleUnsaved",
-    "untouchedNewMatchReplaceRule", "saveMatchReplaceSwitch", "jsonArray"], {
+    "untouchedNewMatchReplaceRule", "saveMatchReplaceSwitch", "jsonArray",
+    "openReplaceForResponse", "replaceAtInResponse", "hostWithoutPort", "readMatchReplaceRules"], {
     state, els, TextEncoder, HTTP_COLOR_TAG_OPTIONS: new Set(["red", "orange", "yellow", "green", "blue", "purple"]), workspaceStateGeneration: 0, escapeHtml: (value) => String(value).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`), generateUuid: () => "new-rule",
     currentSessionId: () => "session-a", sessionWritePath: (path) => path,
     requireOkResponse: async () => {}, saveMatchReplaceRules: async () => requests.push("full save"),
@@ -209,6 +211,82 @@ test("only a new rule with nothing typed in it counts as untouched", () => {
   assert.equal(f.c.untouchedNewMatchReplaceRule(), null);
 });
 
+test("Host and path say what a rule is for, and stay folded where it has neither", () => {
+  const f = fixture([rule("a"), rule("b", { host_pattern: "<i>.example.com", path_pattern: "/api/me" })]);
+  f.c.renderMatchReplaceRules();
+  assert.equal(f.els.matchReplaceAddress.open, false);
+  const html = f.els.matchReplaceTableBody.innerHTML;
+  assert.deepEqual([...html.matchAll(/match-replace-address"[^>]*>([^<]*)</g)].map((match) => match[1]),
+    ["&#60;i&#62;.example.com/api/me"]);
+  f.edit("matchReplaceHost", " shop.example.com ");
+  f.edit("matchReplacePath", "/api/me");
+  assert.equal(f.row("a").classList.contains("unsaved"), true);
+  const [sent] = f.c.matchReplaceRulesPayload(f.state.matchReplaceRules);
+  assert.deepEqual([sent.host_pattern, sent.path_pattern, sent.enabled], ["shop.example.com", "/api/me", true]);
+  f.edit("matchReplaceHost", "");
+  f.edit("matchReplacePath", "");
+  assert.equal(f.row("a").classList.contains("unsaved"), false, "an empty one is any");
+  f.state.selectedMatchReplaceRuleId = "b";
+  f.c.renderMatchReplaceRules();
+  assert.deepEqual([f.els.matchReplaceAddress.open, f.els.matchReplaceHost.value], [true, "<i>.example.com"]);
+  // A rule that adds a header can be for one address too.
+  f.edit("matchReplaceReplace", "X-Test: 1");
+  f.edit("matchReplaceTarget", "new_header");
+  assert.equal(f.state.matchReplaceRules[1].path_pattern, "/api/me");
+  f.c.createNewMatchReplaceRule();
+  f.edit("matchReplaceHost", "shop.example.com");
+  assert.equal(f.c.untouchedNewMatchReplaceRule(), null);
+});
+
+test("Replace in this response… fills in what stands at the pointer", () => {
+  const { replaceAtInResponse } = loadFunctions(["replaceAtInResponse"]);
+  const head = "HTTP/1.1 200 OK\nX-Beta: false\n\n";
+  const at = (body, mark, selected = "") => {
+    const { picks, ...fill } = replaceAtInResponse(head + body, (head + body).indexOf(mark), selected);
+    return [fill.search, fill.replace, fill.replace.slice(...picks), fill.regex, fill.target].join(" | ");
+  };
+  const laidOut = '{\n  "user": {\n    "is_admin": false,\n    "role": "member",\n    "credit": 50,\n    "a.b$c": null\n  }\n}';
+  for (const [mark, filled] of [
+    ["is_admin", '"is_admin"\\s*:\\s*false | "is_admin":true | true'],
+    ["false,", '"is_admin"\\s*:\\s*false | "is_admin":true | true'],
+    ["member", '"role"\\s*:\\s*"member" | "role":"member" | member'],
+    ["50", '"credit"\\s*:\\s*50\\b | "credit":50 | 50'],
+    ["  \"credit", '"credit"\\s*:\\s*50\\b | "credit":50 | 50'],
+    ["a.b", '"a\\.b\\$c"\\s*:\\s*null | "a.b$$c":null | null'],
+  ]) assert.equal(at(laidOut, mark, "the word"), `${filled} | true | body`, mark);
+  // On one line the pair under the pointer counts, and not the first.
+  assert.equal(at('{"a":true,"note":"x, \\"b\\": 1","b":false}', '"b":f'), '"b"\\s*:\\s*false | "b":true | true | true | body');
+  assert.equal(at('{"a":true,"b":[1,2]}', "2]", "2"), "2 | 2 | 2 | false | body");
+  // What is no JSON is taken as it is selected; a selection of more lines is
+  // not how the response has them.
+  assert.equal(at("<b>Free plan</b>", "Free", "Free plan"), "Free plan | Free plan | Free plan | false | body");
+  assert.equal(at("<b>Free plan</b>", "Free", "Free\nplan"), " |  |  | false | body");
+  assert.equal(at(laidOut, "0 OK", ""), " |  |  | false | header_value");
+  assert.equal(at("", "false", "false"), "false | false | false | false | header_value");
+});
+
+test("Replace in this response… opens a rule for that address, not saved yet", () => {
+  const f = fixture([rule("a")]);
+  f.state.matchReplaceRules[0].replace = "a draft";
+  const opened = [];
+  Object.assign(f.els.matchReplaceReplace, { setSelectionRange: (...range) => opened.push(range) });
+  const c = Object.assign(f.c, { openAgentScreen: (name) => opened.push(name) });
+  const text = 'HTTP/1.1 200 OK\n\n{"is_admin": false}';
+  c.openReplaceForResponse({ host: "shop.example.com:8443", path: "/api/me?full=1" }, { text, at: text.indexOf("is_admin"), selected: "" });
+  assert.deepEqual(opened, ["replace", [11, 15]]);
+  const [added, draft] = f.state.matchReplaceRules;
+  const { id, description, case_sensitive, ...filled } = added;
+  assert.deepEqual({ ...filled }, { enabled: true, scope: "response", target: "body", search: '"is_admin"\\s*:\\s*false',
+    replace: '"is_admin":true', regex: true, host_pattern: "shop.example.com", path_pattern: "/api/me" });
+  assert.equal(draft.replace, "a draft");
+  assert.deepEqual([f.state.matchReplaceDirty, f.els.saveMatchReplaceRuleButton.disabled, f.requests.length], [true, false, 0]);
+  // With nothing to fill in, the person says what to look for; an empty new rule is not stacked.
+  c.openReplaceForResponse({ host: "shop.example.com", path: "/" }, { text: "", at: 0, selected: "" });
+  assert.equal(f.els.matchReplaceSearch.focused, true);
+  c.openReplaceForResponse({ host: "shop.example.com", path: "/" }, { text: "", at: 0, selected: "" });
+  assert.equal(f.state.matchReplaceRules.filter((item) => !item.search).length, 1);
+});
+
 // Only local selection is exercised here: any request/save path fails closed.
 function localSelectionFixture(saved) {
   const f = fixture(saved);
@@ -304,7 +382,7 @@ test("search options wrap without imposing fixed widths", () => {
 });
 
 
-test("the rule editor has five single-line fields, as tall as every other control", () => {
+test("the rule editor has seven single-line fields, as tall as every other control", () => {
   const fs = require("node:fs");
   const path = require("node:path");
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
@@ -313,7 +391,8 @@ test("the rule editor has five single-line fields, as tall as every other contro
   const fields = [...form.matchAll(/<(input|select)\b([^>]+)>/g)]
     .filter(([, tag, attrs]) => tag === "select" || /type="text"/.test(attrs))
     .map(([, , attrs]) => attrs.match(/id="([^"]+)"/)[1]);
-  assert.deepEqual(fields, ["matchReplaceScope", "matchReplaceTarget", "matchReplaceSearch", "matchReplaceReplace", "matchReplaceAnnotationColor"]);
+  assert.deepEqual(fields, ["matchReplaceScope", "matchReplaceTarget", "matchReplaceSearch", "matchReplaceReplace",
+    "matchReplaceHost", "matchReplacePath", "matchReplaceAnnotationColor"]);
   assert.match(css, /\.settings-field select \{[^}]*min-height: var\(--control-h\);\s*padding: 4px 10px;/);
   assert.match(css, /--control-h: max\(22px, calc\(var\(--ui-root-size\) \+ 14px\)\);/);
 });

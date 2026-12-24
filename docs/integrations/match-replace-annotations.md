@@ -35,6 +35,22 @@ header as `replace`, for example `X-Test: 1`. In the editor this is the target
 **New header**. A message that already has that header with that value stays as
 it is.
 
+## One host or path
+
+**Host and path** in the editor limits a rule to the requests that go there, and
+to their responses. The host is a pattern as in Scope, such as `*.example.com`,
+and the path is a part of the path, such as `/api/me`. A response from another
+place is not held for the rule.
+
+**Replace in this response…** in the menu of a response opens a new rule for its
+host and path. On a JSON value it looks for that name and value, and `true` and
+`false` are turned round. Change what you want and save it.
+
+In rule JSON these are `host_pattern` and `path_pattern`. A rule with either is
+written with `enabled` and `annotation_only_enabled` off, because an older
+Sniper would run it everywhere, and `conditional_enabled` says whether it is on.
+To turn one off, set `conditional_enabled` to `false`.
+
 ## Order
 
 Rules run in saved order. The last matching color wins, and response colors come

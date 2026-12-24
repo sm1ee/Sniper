@@ -339,6 +339,7 @@ function loadFunctions(names, globals = {}) {
   }
   // The panes' menus ask the editor for its selection; these fixtures have none.
   context.offerMenuEdits ??= () => {};
+  context.paneMenuPlace ??= () => null;
   context.hidePortNotes ??= () => {};
   context.HISTORY_TEXT_NOT_FOUND = "Not found in hosts, paths and headers.";
   context.HISTORY_BODY_HITS_MAX = 5000;
