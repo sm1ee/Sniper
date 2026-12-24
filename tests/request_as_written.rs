@@ -354,6 +354,84 @@ async fn an_edited_held_request_goes_out_as_written() {
 
 const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
 
+// A WebSocket tab sent another handshake than the one in it: the last `Host`
+// alone, names in lower case, two cookies as one, a key and a version of its
+// own. It said nothing of that.
+#[tokio::test]
+async fn a_websocket_tab_sends_its_handshake_as_written() {
+    let origin = Origin::start().await;
+    let state = state("written-websocket");
+    let session = state.session().await.id();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/api/replay", listener.local_addr().unwrap());
+    let app = sniper::api::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let host = origin.addr.to_string();
+
+    let odd = format!("x-b: 1\r\nHost: {host}\r\nHost: second.example.com\r\nX-Aa:  two\r\nCookie: a=1\r\nCookie: b=2\r\nX-Odd : 1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: short\r\n");
+    let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(b"short");
+    let opens = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+    let own = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: <key>\r\n";
+    let named = "Sniper added Connection, Upgrade, Sec-WebSocket-Version, Sec-WebSocket-Key.";
+    for (what, written, sent, notes) in [
+        ("odd", odd.clone(), odd, vec![]),
+        (
+            "an extension",
+            format!("Host: {host}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n{UPGRADE}\r\n"),
+            format!("Host: {host}\r\n{UPGRADE}\r\n"),
+            vec!["Not sent: Sec-WebSocket-Extensions. Sniper reads frames that no extension changed."],
+        ),
+        (
+            NO_HOST,
+            "X-A: 1\r\n".to_string(),
+            format!("X-A: 1\r\n{own}"),
+            vec![named, "No Host header went out."],
+        ),
+        (
+            "nothing",
+            String::new(),
+            format!("Host: {host}\r\n{own}"),
+            vec!["Sniper added Host, Connection, Upgrade, Sec-WebSocket-Version, Sec-WebSocket-Key."],
+        ),
+    ] {
+        let wanted = format!("GET /live?x=1 HTTP/1.1\r\n{sent}\r\n");
+        origin.expect(&wanted, opens.as_bytes());
+        let id = Uuid::new_v4();
+        let headers = written.lines().map(|line| line.split_once(':').unwrap());
+        let headers = headers.map(|(name, value)| {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            HeaderRecord { name: name.into(), value: value.into() }
+        });
+        let tab = serde_json::json!({
+            "session_id": session, "id": id, "scheme": "ws", "host": "127.0.0.1",
+            "port": origin.addr.port(), "path": "/live?x=1",
+            "headers": headers.collect::<Vec<_>>(),
+        });
+        let asked = client.post(format!("{api}/ws-connect")).json(&tab).send();
+        let asked = asked.await.unwrap();
+        assert!(asked.status().is_success(), "{what}: {}", asked.text().await.unwrap());
+        // It ends with the connection, or with what the answer has to say.
+        let tab: serde_json::Value = loop {
+            let tab = client.get(format!("{api}/ws-snapshot/{id}?session_id={session}"));
+            let tab: serde_json::Value = tab.send().await.unwrap().json().await.unwrap();
+            if ["disconnected", "error"].contains(&tab["status"].as_str().unwrap()) {
+                break tab;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let mut came = origin.came().concat();
+        if sent.contains("<key>") {
+            let at = came.find("Sec-WebSocket-Key: ").expect("a key") + 19;
+            came.replace_range(at..at + 24, "<key>");
+        }
+        assert_eq!(came, wanted, "{what}");
+        assert_eq!(tab["notes"], serde_json::json!(notes), "{what}");
+        let opened = !tab["error"].to_string().contains("Accept");
+        assert_eq!(opened, what == "odd", "{what}: {tab}");
+    }
+}
+
 /// The one rule of the session, for what it sends.
 async fn rule(state: &AppState, target: &str, search: &str, replace: &str) {
     let rule = serde_json::json!({

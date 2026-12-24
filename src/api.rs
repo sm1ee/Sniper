@@ -1819,28 +1819,36 @@ fn validate_request_as_written(
     if request.path.is_empty() {
         return Err("request path is required".to_string());
     }
-    // A break would start a line that no check of where a request goes has
-    // seen as a header.
-    let breaks = |text: &String| text.contains(['\r', '\n']);
-    if breaks(&request.path) {
+    if has_a_break(&request.path) {
         return Err("request path must not have a line break".to_string());
     }
-    for header in &request.headers {
-        if header.name.is_empty() {
-            return Err("request header name is required".to_string());
-        }
-        if breaks(&header.name) || header.name.contains(':') {
-            return Err(format!("invalid request header name: {}", header.name));
-        }
-        if breaks(&header.value) {
-            return Err(format!("invalid request header value for {}", header.name));
-        }
-    }
+    validate_headers_as_written(&request.headers)?;
     // A template placeholder like {{var}} in a Base64 body decodes only after
     // variable substitution.
     let decodes_later = stored_draft && request.body.contains("{{") && request.body.contains("}}");
     if request.try_body_bytes().is_err() && !decodes_later {
         return Err("request body is not valid base64".to_string());
+    }
+    Ok(())
+}
+
+/// A break would start a line that no check of where a request goes has seen as
+/// a header.
+fn has_a_break(text: &str) -> bool {
+    text.contains(['\r', '\n'])
+}
+
+fn validate_headers_as_written(headers: &[HeaderRecord]) -> std::result::Result<(), String> {
+    for header in headers {
+        if header.name.is_empty() {
+            return Err("request header name is required".to_string());
+        }
+        if has_a_break(&header.name) || header.name.contains(':') {
+            return Err(format!("invalid request header name: {}", header.name));
+        }
+        if has_a_break(&header.value) {
+            return Err(format!("invalid request header value for {}", header.name));
+        }
     }
     Ok(())
 }
@@ -2860,7 +2868,8 @@ fn validate_workspace_ws_tab(
             .map_err(|_| format!("invalid WebSocket header at index {index}"))?;
         headers.push(header);
     }
-    validate_ws_replay_headers(&headers)?;
+    validate_ws_replay_header_limits(&headers)?;
+    validate_headers_as_written(&headers)?;
 
     if !tab.ws_message_type.trim().is_empty() {
         validate_ws_message_kind(&tab.ws_message_type)?;
@@ -10570,10 +10579,9 @@ async fn ws_replay_connect(
         Ok(url) => url,
         Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
     };
-    let extra_headers = match validate_ws_replay_headers(&payload.headers) {
-        Ok(headers) => headers,
-        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
-    };
+    if let Err(error) = validate_headers_as_written(&payload.headers) {
+        return (StatusCode::BAD_REQUEST, error).into_response();
+    }
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
 
@@ -10587,7 +10595,7 @@ async fn ws_replay_connect(
             payload.id,
             session.id(),
             &url,
-            extra_headers,
+            payload.headers,
             upstream_insecure,
             upstream_proxy,
             Some(Arc::clone(&session)),
@@ -10651,38 +10659,6 @@ fn validate_ws_replay_header_limits(
         }
     }
     Ok(())
-}
-
-fn validate_ws_replay_headers(
-    headers: &[crate::model::HeaderRecord],
-) -> std::result::Result<Vec<(String, String)>, String> {
-    validate_ws_replay_header_limits(headers)?;
-    for header in headers {
-        let name = header.name.trim();
-        if name != header.name {
-            return Err(format!(
-                "WebSocket replay header name must not include surrounding whitespace: {}",
-                header.name
-            ));
-        }
-        HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| format!("invalid WebSocket replay header name: {name}"))?;
-        HeaderValue::from_str(&header.value)
-            .map_err(|_| format!("invalid WebSocket replay header value for {name}"))?;
-    }
-    let sanitized = proxy::websocket_forward_headers_from_records(headers);
-    let extra_headers = sanitized
-        .iter()
-        .map(|(name, value)| {
-            Ok((
-                name.as_str().to_string(),
-                std::str::from_utf8(value.as_bytes())
-                    .map_err(|_| format!("invalid WebSocket replay header value for {name}"))?
-                    .to_string(),
-            ))
-        })
-        .collect::<std::result::Result<Vec<_>, String>>()?;
-    Ok(extra_headers)
 }
 
 fn build_ws_replay_url(
@@ -11682,8 +11658,8 @@ mod tests {
         persist_bound_runtime_state, sequence_run_error_status, validate_annotations_payload,
         validate_editable_request, validate_editable_response, validate_match_replace_rules,
         validate_since, validate_status_code, validate_status_range, validate_transaction_query,
-        validate_ws_replay_headers, validate_ws_replay_text_payload, AnnotationsPayload,
-        TransactionQuery, MAX_WS_REPLAY_OUTBOUND_MESSAGE_BYTES,
+        validate_ws_replay_text_payload, AnnotationsPayload, TransactionQuery,
+        MAX_WS_REPLAY_OUTBOUND_MESSAGE_BYTES,
     };
     use crate::agent::{Mode, What};
     use crate::{
@@ -17802,45 +17778,6 @@ mod tests {
         assert!(build_ws_replay_url("wss", "example.test:notaport", 443, "/").is_err());
         assert!(build_ws_replay_url("wss", "[not-ip]", 443, "/").is_err());
         assert!(build_ws_replay_url("wss", "[2001:db8::1]:70000", 443, "/").is_err());
-    }
-
-    #[test]
-    fn ws_replay_header_validation_rejects_invalid_values() {
-        assert!(validate_ws_replay_headers(&[HeaderRecord {
-            name: "Authorization".to_string(),
-            value: "Bearer abc\ndef".to_string(),
-        }])
-        .is_err());
-        assert!(validate_ws_replay_headers(&[HeaderRecord {
-            name: " Authorization ".to_string(),
-            value: "Bearer abc".to_string(),
-        }])
-        .is_err());
-
-        let headers = validate_ws_replay_headers(&[
-            HeaderRecord {
-                name: "Connection".to_string(),
-                value: "Upgrade, X-Hop".to_string(),
-            },
-            HeaderRecord {
-                name: "Sec-WebSocket-Key".to_string(),
-                value: "ignored".to_string(),
-            },
-            HeaderRecord {
-                name: "Proxy-Authorization".to_string(),
-                value: "Basic secret".to_string(),
-            },
-            HeaderRecord {
-                name: "X-Hop".to_string(),
-                value: "secret".to_string(),
-            },
-            HeaderRecord {
-                name: "X-Test".to_string(),
-                value: "ok".to_string(),
-            },
-        ])
-        .expect("valid replay headers should pass");
-        assert_eq!(headers, vec![("x-test".to_string(), "ok".to_string())]);
     }
 
     #[test]

@@ -10179,6 +10179,11 @@ button.utility-button.replay-tab-add {
   resize: vertical;
 }
 
+.ws-handshake-notes {
+  padding-top: 6px;
+  white-space: pre-line;
+}
+
 .ws-handshake-editor:focus {
   outline: none;
   border-color: var(--point-border);

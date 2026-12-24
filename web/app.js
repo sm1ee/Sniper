@@ -1062,7 +1062,7 @@ for (const id of `
   contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
-  wsSendButton wsMessageType wsHandshakeHeaders wsFrameList wsFrameCount wsFrameDetailPath
+  wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameCount wsFrameDetailPath
   wsFrameDetail wsFrameDetailClose wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
   wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
   websocketHandshakeCM interceptRequestCM interceptResponseCM replayRequestCM fuzzerRequestCM
@@ -36492,6 +36492,7 @@ async function wsConnect() {
   tab.wsStatus = "connecting";
   tab.wsConnectedAt = Date.now();
   tab.wsError = null;
+  tab.wsNotes = "";
   tab.wsSetupPending = Array.isArray(tab.wsSetupQueue)
     && tab.wsSetupQueue.some((item) => item.autoSend && !item.sent);
   tab.wsSetupRunning = false;
@@ -36670,13 +36671,14 @@ function parseWsHandshakeHeaders(tab) {
         continue;
       }
       const colonIdx = line.indexOf(":");
-      const name = colonIdx > 0 ? line.slice(0, colonIdx).trim() : "";
-      if (!name) {
+      // It goes out as it is written, spaces too.
+      const name = line.slice(0, Math.max(colonIdx, 0));
+      if (!name.trim()) {
         throw new Error(`Invalid WebSocket handshake header: ${line.trim()}`);
       }
       headers.push({
         name,
-        value: line.slice(colonIdx + 1).trim(),
+        value: line.slice(colonIdx + 1).replace(/^ /, ""),
       });
     }
   }
@@ -37049,6 +37051,13 @@ function startWsPoll(tab) {
 }
 
 function applyWsReplayFramePollResponse(tab, data, sinceIndex) {
+  const notes = (data?.notes || []).join("\n");
+  if (notes !== (tab.wsNotes || "")) {
+    tab.wsNotes = notes;
+    if (state.activeReplayTabId === tab.id) {
+      renderWsStatus();
+    }
+  }
   const incomingFrames = normalizeWebsocketFrames(data?.frames);
   const firstRetainedIndex = Number(data?.first_retained_index);
   const serverGap = typeof data?.gap === "boolean"
@@ -37331,6 +37340,10 @@ function renderWsStatus() {
   els.wsPathInput.disabled = targetLocked;
   if (els.wsHandshakeHeaders) {
     els.wsHandshakeHeaders.disabled = targetLocked;
+  }
+  if (els.wsHandshakeNotes) {
+    els.wsHandshakeNotes.textContent = tab.wsNotes || "";
+    els.wsHandshakeNotes.hidden = !tab.wsNotes;
   }
 }
 

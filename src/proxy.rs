@@ -47,13 +47,8 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
     tungstenite::{
-        client::IntoClientRequest,
         error::ProtocolError,
-        handshake::{
-            client::{generate_request, Response as HandshakeResponse},
-            derive_accept_key,
-            machine::TryParse,
-        },
+        handshake::{client::Response as HandshakeResponse, derive_accept_key, machine::TryParse},
         protocol::{
             frame::{coding::CloseCode, CloseFrame},
             Message as WebSocketMessage, Role,
@@ -955,7 +950,7 @@ pub(crate) async fn send_replay_at_once(
         .map_err(ReplaySendError::without_record)?;
     let mut as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
         notes.extend(as_written::wrong_length_note(&request));
-        notes.extend(as_written::no_host_note(&request));
+        notes.extend(as_written::no_host_note(&request.headers));
         AsWritten::new(
             &request,
             requested_http_version.unwrap_or(Version::HTTP_11),
@@ -1844,7 +1839,7 @@ async fn edit_as_written(
         return Ok(None);
     }
     notes.extend(as_written::wrong_length_note(request));
-    notes.extend(as_written::no_host_note(request));
+    notes.extend(as_written::no_host_note(&request.headers));
     let chain = chain_asked_for(proxy, request, None)?;
     Ok(Some(AsWritten::new(
         request,
@@ -2449,10 +2444,10 @@ fn address_under_host_name(
 
 /// The same name for a WebSocket of Replay, which makes its connection itself and
 /// so gets there through an upstream proxy too. `None` if TLS has no such name.
-pub(crate) fn websocket_name_at_address(request: &http::Request<()>) -> Option<String> {
-    let address = request.uri().host()?.trim_matches(['[', ']']);
+pub(crate) fn websocket_name_at_address(url: &Uri, handshake: &[HeaderRecord]) -> Option<String> {
+    let address = url.host()?.trim_matches(['[', ']']);
     address.parse::<IpAddr>().ok()?;
-    let host = request.headers().get(HOST)?.to_str().ok()?;
+    let host = as_written::named(handshake, "host")?.value.trim();
     let named = parse_request_authority(host, "https").ok()?.host;
     let name = rustls::pki_types::ServerName::try_from(&*named);
     matches!(name, Ok(rustls::pki_types::ServerName::DnsName(_))).then_some(named)
@@ -4135,7 +4130,8 @@ fn note_left_out_over_http2(notes: &mut Vec<String>, written: &HeaderMap, handed
 /// Each browser names what is of the connection alone, and that needs no word.
 fn note_kept_from_the_server(notes: &mut Vec<String>, written: &HeaderMap, sent: &HeaderMap) {
     let mut hosts = written.get_all(HOST).iter().skip(1).peekable();
-    if hosts.peek().is_some() {
+    // The upgrade of a WebSocket has them all.
+    if hosts.peek().is_some() && sent.get_all(HOST).iter().count() < 2 {
         let hosts = hosts.map(|host| String::from_utf8_lossy(host.as_bytes()));
         let hosts = hosts.collect::<Vec<_>>().join(", ");
         notes.push(format!(
@@ -6385,7 +6381,7 @@ async fn forward_websocket_request(
     };
     let ws_intercept_original = ws_intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
-    let (forwarded_request, request_notes, match_replace_original, request_color) =
+    let (mut forwarded_request, mut request_notes, match_replace_original, request_color) =
         apply_request_match_replace(
             session.as_ref(),
             forwarded_request,
@@ -6501,18 +6497,25 @@ async fn forward_websocket_request(
         };
     }
 
+    // Put back where a rule took it out, as in HTTP. An edit goes out as it is.
+    if !ws_intercept_edited && as_written::named(&forwarded_request.headers, "host").is_none() {
+        let host = HeaderRecord {
+            name: "Host".to_string(),
+            value: forwarded_request.host.clone(),
+        };
+        forwarded_request.headers.insert(0, host);
+    }
     let request_headers = header_map_from_records(&forwarded_request.headers);
-    let request_headers = with_the_clients_host(request_headers, &forwarded_request, None);
     let mut request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
         &forwarded_request.body_bytes(),
         state.config.body_preview_bytes,
     );
-    if original_request_capture.is_some() {
-        let names = forwarded_request.headers.iter().map(|it| &*it.name);
-        name_headers(&mut request_capture.headers, names);
-    } else {
-        name_headers_as_the_client(&mut request_capture.headers, &parts).await;
+    // As they were written: a map has them in lower case.
+    let written = &mut request_capture.headers;
+    written.clone_from(&forwarded_request.headers);
+    if original_request_capture.is_none() {
+        name_headers_as_the_client(written, &parts).await;
     }
     let request_path = normalize_request_path(&forwarded_request.path);
     if let Some(message) =
@@ -6607,14 +6610,27 @@ async fn forward_websocket_request(
         Some(request_http_version),
     );
     if_cut(|cut| cut.note = Some(CLIENT_LEFT_BEFORE_ANSWER_NOTE));
+    let mut handshake = request_capture.headers.clone();
+    if !ws_intercept_edited && !rule_wrote_for_the_relay(&client_request, &forwarded_request) {
+        // What the client's own Connection names is between it and the proxy.
+        let named = request_headers.get_all(CONNECTION).iter();
+        let named = named.filter_map(|value| value.to_str().ok());
+        let named = named.flat_map(|value| value.split(',')).map(str::trim);
+        let named = named.filter(|name| !["host", "upgrade"].contains(&&*name.to_lowercase()));
+        let named = named.collect::<Vec<_>>();
+        handshake.retain(|it| !named.iter().any(|name| it.name.eq_ignore_ascii_case(name)));
+        let sent = header_map_from_records(&handshake);
+        note_kept_from_the_server(&mut request_notes, &request_headers, &sent);
+    }
+    request_notes.extend(as_written::settle_upgrade(&mut handshake, ""));
     let connected = connect_upstream_websocket(
         &forwarded_request,
+        &handshake,
         session.runtime.upstream_insecure().await,
         &session.runtime.upstream_proxy().await,
         asked.as_ref().map(|AskedName(name)| &**name),
     )
     .await;
-    let mut request_notes = request_notes;
     if let Ok(_) | Err(UpstreamWebSocketConnectError::Http { .. }) = &connected {
         let (scheme, host) = (&forwarded_request.scheme, &forwarded_request.host);
         request_notes.extend(led_tunnel_note(&session, scheme, host).await);
@@ -10613,58 +10629,44 @@ fn first_line(read: &[u8]) -> String {
 
 async fn connect_upstream_websocket(
     request: &EditableRequest,
+    handshake: &[HeaderRecord],
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     tls_name: Option<&str>,
 ) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
-    let url = websocket_url(request).map_err(UpstreamWebSocketConnectError::Other)?;
-    let mut upstream_request = url
-        .into_client_request()
-        .map_err(|error| UpstreamWebSocketConnectError::Other(anyhow!(error)))?;
-    {
-        let forwarded_headers = websocket_forward_headers_from_records(&request.headers);
-        let headers = upstream_request.headers_mut();
-        for (name, value) in forwarded_headers.iter() {
-            if name == HOST {
-                headers.insert(HOST, value.clone());
-            } else {
-                headers.append(name.clone(), value.clone());
-            }
-        }
-    }
-
-    open_upstream_websocket(upstream_request, upstream_insecure, proxy, tls_name).await
+    let url = websocket_url(request).and_then(|url| Ok(url.parse()?));
+    let url = url.map_err(UpstreamWebSocketConnectError::Other)?;
+    open_upstream_websocket(&url, handshake, upstream_insecure, proxy, tls_name).await
 }
 
 /// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
 /// tungstenite's own handshake: that drops the connection of a refused upgrade
-/// with what is left of the body, and takes `Connection: Upgrade` alone. The
-/// request it writes is kept. `tls_name` is the name to ask for in TLS, when
-/// that is not the host to connect to.
+/// with what is left of the body, takes `Connection: Upgrade` alone, and writes
+/// headers of its own. The `handshake` goes out as it is. `tls_name` is the name
+/// to ask for in TLS, when that is not the host to connect to.
 pub(crate) async fn open_upstream_websocket(
-    mut upstream_request: http::Request<()>,
+    url: &Uri,
+    handshake: &[HeaderRecord],
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     tls_name: Option<&str>,
 ) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
-    let host = upstream_request
-        .uri()
+    let host = url
         .host()
         .ok_or_else(|| UpstreamWebSocketConnectError::Other(anyhow!("Missing WebSocket host")))?
         .to_string();
-    let secure = upstream_request.uri().scheme_str() == Some("wss");
-    let port = upstream_request
-        .uri()
-        .port_u16()
-        .unwrap_or(if secure { 443 } else { 80 });
-    let offered_protocols = upstream_request
-        .headers()
-        .get(SEC_WEBSOCKET_PROTOCOL)
-        .cloned();
-    for named in upstream_request.headers().get_all(HOST) {
-        let named = String::from_utf8_lossy(named.as_bytes());
+    let secure = url.scheme_str() == Some("wss");
+    let port = url.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    let of = |name: &'static str| {
+        let headers = handshake.iter();
+        let named = headers.filter(move |it| it.name.trim().eq_ignore_ascii_case(name));
+        named.map(|header| header.value.trim())
+    };
+    let key = of("sec-websocket-key").next().unwrap_or_default();
+    let offered_protocols = of("sec-websocket-protocol").collect::<Vec<_>>().join(",");
+    for named in of("host") {
         proxy
-            .check_asked_name(crate::scope::host_without_port(named.trim()))
+            .check_asked_name(crate::scope::host_without_port(named))
             .map_err(|refusal| UpstreamWebSocketConnectError::Other(refusal.into()))?;
     }
     let stream = proxy
@@ -10675,17 +10677,9 @@ pub(crate) async fn open_upstream_websocket(
     let handshake = async {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-        // This writes its own five first and takes them out with `remove`, which
-        // moves the others about unless its own are the last ones.
-        let headers = std::mem::take(upstream_request.headers_mut());
-        let (own, others): (Vec<_>, Vec<_>) = headers.iter().partition(|(name, _)| {
-            [HOST, CONNECTION, UPGRADE].contains(name)
-                || [SEC_WEBSOCKET_VERSION, SEC_WEBSOCKET_KEY].contains(name)
-        });
-        *upstream_request.headers_mut() = (others.into_iter().chain(own))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        let (upstream_request, key) = generate_request(upstream_request)?;
+        let path = url.path_and_query().map_or("/", |path| path.as_str());
+        let mut head = as_written::head(&format!("GET {path} HTTP/1.1"), handshake);
+        head.extend_from_slice(b"\r\n");
         let mut stream = if secure {
             let name = tls_name.unwrap_or(host.trim_matches(['[', ']'])).to_owned();
             let name = rustls::pki_types::ServerName::try_from(name)?;
@@ -10696,7 +10690,7 @@ pub(crate) async fn open_upstream_websocket(
         } else {
             MaybeTlsStream::Plain(stream)
         };
-        stream.write_all(&upstream_request).await?;
+        stream.write_all(&head).await?;
         stream.flush().await?;
         loop {
             if stream.read_buf(&mut read).await? == 0 {
@@ -10705,7 +10699,7 @@ pub(crate) async fn open_upstream_websocket(
             // Its chain says the same thing three times.
             let parsed = HandshakeResponse::try_parse(&read).map_err(|error| anyhow!("{error}"))?;
             if let Some((head, response)) = parsed {
-                return Ok((stream, key, response, head));
+                return Ok((stream, response, head));
             }
             if read.len() > MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES {
                 bail!("the response head exceeds {MAX_WEBSOCKET_HANDSHAKE_HEAD_BYTES} bytes");
@@ -10716,7 +10710,7 @@ pub(crate) async fn open_upstream_websocket(
         .await
         .unwrap_or_else(|_| Err(anyhow!("upstream WebSocket handshake timed out")));
     let line = first_line(&read);
-    let (stream, key, response, head) = match answered {
+    let (stream, response, head) = match answered {
         Ok(answered) => answered,
         Err(error) if line.is_empty() => return Err(UpstreamWebSocketConnectError::Other(error)),
         Err(error) => return Err(UpstreamWebSocketConnectError::Unreadable(error, line)),
@@ -10749,7 +10743,7 @@ pub(crate) async fn open_upstream_websocket(
             cut,
         });
     }
-    if let Some(error) = websocket_accept_error(&headers, &key, offered_protocols.as_ref()) {
+    if let Some(error) = websocket_accept_error(&headers, key, &offered_protocols) {
         return Err(UpstreamWebSocketConnectError::Unreadable(
             anyhow!(error),
             line,
@@ -10769,7 +10763,7 @@ pub(crate) async fn open_upstream_websocket(
 fn websocket_accept_error(
     headers: &HeaderMap,
     key: &str,
-    offered_protocols: Option<&HeaderValue>,
+    offered_protocols: &str,
 ) -> Option<&'static str> {
     if !is_websocket_upgrade_headers(headers) {
         return Some("missing WebSocket upgrade response headers");
@@ -10781,14 +10775,10 @@ fn websocket_accept_error(
     {
         return Some("invalid Sec-WebSocket-Accept");
     }
-    let chosen = headers.get(SEC_WEBSOCKET_PROTOCOL);
-    let agreed = match (offered_protocols, chosen) {
-        (_, None) => true,
-        (Some(offered), Some(chosen)) => offered
-            .to_str()
-            .is_ok_and(|offered| offered.split(',').any(|one| *chosen == *one.trim())),
-        _ => false,
-    };
+    let agreed = headers.get(SEC_WEBSOCKET_PROTOCOL).is_none_or(|chosen| {
+        let mut offered = offered_protocols.split(',').map(str::trim);
+        offered.any(|one| !one.is_empty() && *chosen == *one)
+    });
     (!agreed).then_some("Sec-WebSocket-Protocol does not match what was offered")
 }
 
@@ -10849,50 +10839,6 @@ async fn read_refused_upgrade_body(
         Err(_) => Some(anyhow!("the server did not send the rest")),
     };
     (body.into(), cut)
-}
-
-pub(crate) fn websocket_forward_headers_from_records(records: &[HeaderRecord]) -> HeaderMap {
-    let mut headers = header_map_from_records(records);
-    strip_hop_by_hop_headers(&mut headers);
-    let remove = headers
-        .keys()
-        .filter(|name| !should_forward_websocket_header(name.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
-    for name in remove {
-        take_out_header(&mut headers, &name);
-    }
-    // RFC 6455 §4.1 allows multiple Sec-WebSocket-Protocol headers, but
-    // tungstenite validates the server's chosen subprotocol against `.get()`
-    // (first header only). Join them into one comma-separated header.
-    let subprotocols: Vec<String> = headers
-        .get_all(http::header::SEC_WEBSOCKET_PROTOCOL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect();
-    if subprotocols.len() > 1 {
-        if let Ok(joined) = HeaderValue::from_str(&subprotocols.join(", ")) {
-            headers.insert(http::header::SEC_WEBSOCKET_PROTOCOL, joined);
-        }
-    }
-    headers
-}
-
-fn should_forward_websocket_header(name: &str) -> bool {
-    !matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "upgrade"
-            | "proxy-connection"
-            | "content-length"
-            | "sec-websocket-key"
-            | "sec-websocket-version"
-            | "sec-websocket-extensions"
-            | "sec-websocket-accept"
-    )
 }
 
 fn websocket_url(request: &EditableRequest) -> Result<String> {
@@ -17511,34 +17457,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn websocket_forwarding_preserves_host_header_override() {
-        assert!(should_forward_websocket_header("Host"));
-    }
-
-    #[test]
-    fn websocket_forwarding_strips_hop_by_hop_and_proxy_headers() {
-        let records = vec![
-            record("Host", "upstream.example"),
-            record("Connection", "Upgrade, X-Hop"),
-            record("Upgrade", "websocket"),
-            record("X-Hop", "secret"),
-            record("Proxy-Authorization", "Basic abc"),
-            record("Sec-WebSocket-Key", "client-key"),
-            record("X-End-To-End", "keep"),
-        ];
-
-        let headers = websocket_forward_headers_from_records(&records);
-
-        assert_eq!(headers.get(HOST).unwrap(), "upstream.example");
-        assert_eq!(headers.get("x-end-to-end").unwrap(), "keep");
-        assert!(!headers.contains_key(CONNECTION));
-        assert!(!headers.contains_key(UPGRADE));
-        assert!(!headers.contains_key("x-hop"));
-        assert!(!headers.contains_key("proxy-authorization"));
-        assert!(!headers.contains_key(SEC_WEBSOCKET_KEY));
-    }
-
     #[tokio::test]
     async fn a_refused_upgrade_keeps_what_came_of_a_body_that_was_cut() {
         for (header, sent, closes, why) in [
@@ -17608,8 +17526,10 @@ mod tests {
         });
 
         let direct = Default::default();
+        let mut handshake = request.headers.clone();
+        as_written::settle_upgrade(&mut handshake, "");
         let Err(UpstreamWebSocketConnectError::Other(refused)) =
-            connect_upstream_websocket(&request, false, &direct, None).await
+            connect_upstream_websocket(&request, &handshake, false, &direct, None).await
         else {
             panic!("the certificate is taken");
         };
@@ -17617,7 +17537,9 @@ mod tests {
             format!("{refused:#}"),
             "TLS handshake failed: invalid peer certificate: UnknownIssuer"
         );
-        let Ok(connected) = connect_upstream_websocket(&request, true, &direct, None).await else {
+        let Ok(connected) =
+            connect_upstream_websocket(&request, &handshake, true, &direct, None).await
+        else {
             panic!("the WebSocket does not open");
         };
         assert_eq!(
@@ -18223,8 +18145,6 @@ mod tests {
 
     #[test]
     fn websocket_extension_header_is_not_forwarded_or_reflected() {
-        assert!(!should_forward_websocket_header("Sec-WebSocket-Extensions"));
-
         let mut request_headers = HeaderMap::new();
         request_headers.insert(
             SEC_WEBSOCKET_KEY,

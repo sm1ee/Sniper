@@ -1714,7 +1714,9 @@ async fn a_passthrough_tunnel_lands_in_tcp_history() {
     handle.abort();
 }
 
-const UPGRADE_HEADERS: &str = "Connection: keep-alive, Upgrade\r\n\
+const UPGRADE_HEADERS: &str = "Connection: keep-alive, X-Hop, Upgrade\r\n\
+     X-Hop: 1\r\n\
+     Proxy-Authorization: Basic x\r\n\
      Upgrade: websocket\r\n\
      User-Agent: test/1.0\r\n\
      Sec-WebSocket-Version: 13\r\n\
@@ -1803,20 +1805,19 @@ async fn an_upgrade_is_sent_in_the_same_bytes() {
         true,
     )
     .await;
+    // As its client wrote it, but for what is the proxy's and for what would
+    // press the frames together.
+    let mut written = UPGRADE_HEADERS.replace("dGhlIHNhbXBsZSBub25jZQ==", "<key>");
+    for kept in [
+        "X-Hop: 1\r\n",
+        "Proxy-Authorization: Basic x\r\n",
+        "Sec-WebSocket-Extensions: permessage-deflate\r\n",
+    ] {
+        written = written.replace(kept, "");
+    }
     assert_eq!(
         sent,
-        "GET /live?x=1 HTTP/1.1\r\n\
-         Host: <host>\r\n\
-         Connection: Upgrade\r\n\
-         Upgrade: websocket\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: <key>\r\n\
-         user-agent: test/1.0\r\n\
-         Origin: http://example.com\r\n\
-         cookie: a=1; b=2\r\n\
-         x-two: one\r\n\
-         x-two: two\r\n\
-         Sec-WebSocket-Protocol: chat, superchat\r\n\r\n"
+        format!("GET /live?x=1 HTTP/1.1\r\nHost: <host>\r\n{written}\r\n")
     );
     handle.abort();
 }
@@ -1875,7 +1876,11 @@ async fn a_refused_upgrade_keeps_its_whole_body() {
         assert_eq!(row.response.unwrap().body_size, body.len(), "{framing}");
         assert_eq!(
             row.notes,
-            ["Upstream WebSocket handshake returned HTTP 403 Forbidden"],
+            [
+                "Not sent: X-Hop. The client's Connection header names it, so it was for the proxy alone.",
+                "Not sent: Sec-WebSocket-Extensions. Sniper reads frames that no extension changed.",
+                "Upstream WebSocket handshake returned HTTP 403 Forbidden",
+            ],
             "{framing}"
         );
         handle.abort();
@@ -1886,7 +1891,9 @@ async fn a_refused_upgrade_keeps_its_whole_body() {
 async fn why_no_websocket(state: &AppState) -> (String, String) {
     let session = state.session().await;
     let row = session.store.list(&ListFilters::default()).await[0].id;
-    let notes = session.store.get(row).await.unwrap().notes.join(" | ");
+    let mut notes = session.store.get(row).await.unwrap().notes;
+    notes.retain(|note| !note.starts_with("Not sent: "));
+    let notes = notes.join(" | ");
     let logged = session.event_log.snapshot(None).await;
     let logged: Vec<_> = (logged.into_iter())
         .filter(|entry| entry.title == "WebSocket connect failed")

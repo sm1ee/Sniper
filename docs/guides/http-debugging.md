@@ -610,6 +610,11 @@ An IP address as the target is different over HTTPS: TLS then asks for the name 
 `Host`, which is how to ask the server behind a CDN for a site. A WebSocket tab asks
 in the same way.
 
+A WebSocket tab sends its **Handshake headers** as you wrote them. Sniper reads no
+compressed frames, so it leaves out `Sec-WebSocket-Extensions`, and it adds the
+headers that make an upgrade, such as `Sec-WebSocket-Key`, where they are missing.
+The tab says below the headers what it changed.
+
 ### Requests at the same moment
 
 A coupon that can be redeemed once may be redeemed twice when two requests meet

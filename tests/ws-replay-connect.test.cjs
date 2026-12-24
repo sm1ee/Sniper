@@ -37,6 +37,23 @@ test("one button connects, then disconnects, and the state shows only while ther
   assert.deepEqual(shown("error", "refused"), ["Connect", "Error: refused"]);
 });
 
+test("the handshake goes out as it is typed, and the tab says what Sniper changed", () => {
+  const tab = { id: "tab", type: "websocket", wsHandshakeEdited: true, wsNextFrameIndex: 1 };
+  const wsHandshakeNotes = element();
+  const wsHandshakeHeaders = { value: "Host: a.example.com\nHost:  b.example.com\nX-Odd : 1 \nx-empty:\n" };
+  const context = loadFunctions(["parseWsHandshakeHeaders", "applyWsReplayFramePollResponse"], {
+    els: { wsHandshakeHeaders }, state: { activeReplayTabId: "tab" }, normalizeWebsocketFrames: () => [],
+    updateWsReplayNextFrameIndex() {}, renderWsStatus: () => { wsHandshakeNotes.textContent = tab.wsNotes; },
+  });
+  const typed = Array.from(context.parseWsHandshakeHeaders(tab), ({ name, value }) => `${name}|${value}`);
+  assert.deepEqual(typed, ["Host|a.example.com", "Host| b.example.com", "X-Odd |1 ", "x-empty|"]);
+  wsHandshakeHeaders.value = " : 1";
+  assert.throws(() => context.parseWsHandshakeHeaders(tab), /Invalid WebSocket handshake header/);
+
+  context.applyWsReplayFramePollResponse(tab, { frames: [], notes: ["No Host header went out."] }, 0);
+  assert.equal(wsHandshakeNotes.textContent, "No Host header went out.");
+});
+
 test("a second click that follows at once does not close what the first opened", () => {
   const tab = { type: "websocket", wsStatus: "disconnected" };
   const f = setup(tab);

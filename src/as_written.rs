@@ -43,21 +43,13 @@ impl AsWritten {
             Some(server) if path == "*" => server,
             _ => path.clone(),
         };
-        let mut bytes = format!("{method} {target} {version:?}\r\n").into_bytes();
-        let mut write = |name: &str, value: &str| {
-            for part in [name, ": ", value, "\r\n"] {
-                bytes.extend_from_slice(part.as_bytes());
-            }
-        };
-        for header in &request.headers {
-            write(&header.name, &header.value);
-        }
+        let mut bytes = head(&format!("{method} {target} {version:?}"), &request.headers);
         let signs_in = chain.map(|(chain, _)| chain).filter(|chain| {
             !chain.username.is_empty() && named(&request.headers, "proxy-authorization").is_none()
         });
         if let Some(chain) = signs_in {
             let user = STANDARD.encode(format!("{}:{}", chain.username, chain.password));
-            write("Proxy-Authorization", &format!("Basic {user}"));
+            bytes.extend(format!("Proxy-Authorization: Basic {user}\r\n").bytes());
         }
         bytes.extend_from_slice(b"\r\n");
         bytes.extend(request.body_bytes());
@@ -87,9 +79,62 @@ impl AsWritten {
     }
 }
 
+/// A request line and the headers after it as they are written, up to where more
+/// of them or the empty line can follow.
+pub(crate) fn head(line: &str, headers: &[HeaderRecord]) -> Vec<u8> {
+    let mut bytes = format!("{line}\r\n").into_bytes();
+    for HeaderRecord { name, value } in headers {
+        for part in [name, ": ", value, "\r\n"] {
+            bytes.extend_from_slice(part.as_bytes());
+        }
+    }
+    bytes
+}
+
+/// Makes what was written for an upgrade to a WebSocket one that Sniper can go
+/// on from, and gives a note of each thing it changed. The rest goes out as it
+/// is, a version that no server has too. `server` is for a caller who wrote no
+/// header at all.
+pub(crate) fn settle_upgrade(headers: &mut Vec<HeaderRecord>, server: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    let key = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+    let own = [
+        ("Host", server),
+        ("Connection", "Upgrade"),
+        ("Upgrade", "websocket"),
+        ("Sec-WebSocket-Version", "13"),
+        ("Sec-WebSocket-Key", &key),
+    ];
+    let own = &own[usize::from(!headers.is_empty())..];
+    let written = headers.len();
+    let extension = "sec-websocket-extensions";
+    headers.retain(|header| !header.name.trim().eq_ignore_ascii_case(extension));
+    if headers.len() < written {
+        notes.push(
+            "Not sent: Sec-WebSocket-Extensions. Sniper reads frames that no extension changed."
+                .to_string(),
+        );
+    }
+    let mut added = Vec::new();
+    for (name, value) in own {
+        if named(headers, name).is_none() {
+            added.push(*name);
+            headers.push(HeaderRecord {
+                name: name.to_string(),
+                value: value.to_string(),
+            });
+        }
+    }
+    if !added.is_empty() {
+        notes.push(format!("Sniper added {}.", added.join(", ")));
+    }
+    notes.extend(no_host_note(headers));
+    notes
+}
+
 /// The header that a server may read as `name`: some take a space before the
 /// colon.
-fn named<'a>(headers: &'a [HeaderRecord], name: &str) -> Option<&'a HeaderRecord> {
+pub(crate) fn named<'a>(headers: &'a [HeaderRecord], name: &str) -> Option<&'a HeaderRecord> {
     let mut headers = headers.iter();
     headers.find(|header| header.name.trim().eq_ignore_ascii_case(name))
 }
@@ -150,8 +195,8 @@ pub(crate) fn wrong_length_note(request: &EditableRequest) -> Option<String> {
 
 /// Says that no header names the host. It goes out like that from a caller of
 /// the API who left it to Sniper too, and most servers answer 400.
-pub(crate) fn no_host_note(request: &EditableRequest) -> Option<String> {
-    let named = named(&request.headers, "host").is_some();
+pub(crate) fn no_host_note(headers: &[HeaderRecord]) -> Option<String> {
+    let named = named(headers, "host").is_some();
     (!named).then(|| "No Host header went out.".to_string())
 }
 
