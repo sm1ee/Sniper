@@ -2663,6 +2663,40 @@ async fn a_finding_with_a_control_is_checked_as_it_is_written() {
     assert_eq!(fixture.last_step().screen.as_deref(), Some("findings"));
 }
 
+// The server refuses it to the agent each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_is_told_that_only_the_person_sends_some_findings_again() {
+    let fixture = Fixture::start().await;
+    for order in ["order 1002", "order 1001"] {
+        let request = json!({
+            "scheme": "http", "host": fixture.shop, "method": "POST", "path": "/search",
+            "headers": [{ "name": "Host", "value": fixture.shop }], "body": order,
+        });
+        let send = json!({ "session_id": fixture.session, "request": request });
+        let sent = fixture.post("/api/replay/send", &send).await;
+        assert!(sent.status().is_success());
+    }
+    let (tools, _messages) = fixture.agent();
+    let finding = json!({
+        "request": 1, "title": "Any order can be paid", "severity": "high",
+        "detail": "No owner check.", "control": 2, "shows": [{ "text": "order 1002" }],
+    });
+    let told = tools.call("finding_add", finding).await.unwrap();
+    assert!(
+        told.contains("so only the person sends it again."),
+        "{told}"
+    );
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let line = list.lines().find(|line| line.contains("can be paid"));
+    let id = line.unwrap().split_whitespace().next().unwrap();
+    let read = tools.call("findings_read", json!({ "id": id })).await;
+    let read = read.unwrap();
+    assert!(
+        read.contains("\nNot checked. Only the person sends it again.\n"),
+        "{read}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
     let fixture = Fixture::start().await;

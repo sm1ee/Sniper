@@ -1202,7 +1202,8 @@ impl Tools {
             None,
         )
         .await;
-        let request = match self.by_id(finding.record_id).await {
+        let record = self.by_id(finding.record_id).await;
+        let request = match &record {
             Ok(record) => format!("request #{}", record.sequence),
             Err(_) => "its request is no longer in History".to_string(),
         };
@@ -1223,13 +1224,19 @@ impl Tools {
         let mut check = String::new();
         if let Some(it) = &finding.check {
             check = match &it.last {
-                Some(last) => format!("\n{}", last.says),
-                None => "\nNot checked".to_string(),
+                Some(last) => format!("\n{}.", last.says),
+                None => "\nNot checked.".to_string(),
             };
-            check += &format!(
-                ". action findings.retest with id {} sends it again.",
-                finding.id
-            );
+            let changes_nothing =
+                |method: &str| Method::from_bytes(method.as_bytes()).is_ok_and(|it| it.is_safe());
+            check += &match &record {
+                Ok(record) if changes_nothing(&record.method) => format!(
+                    " action findings.retest with id {} sends it again.",
+                    finding.id
+                ),
+                Ok(_) => " Only the person sends it again.".to_string(),
+                Err(_) => String::new(),
+            };
         }
         Ok(format!(
             "{}{request}{check}\n\n{}\n\nEvidence:\n{evidence}",
