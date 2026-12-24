@@ -1725,7 +1725,7 @@ fn analyze_jwt(
             Severity::Medium,
             "jwt",
             "JWT without expiration",
-            format!("JWT token in {source} has no 'exp' claim, so it does not declare an expiration time. Server-side session expiry, revocation, or other validation may still limit its lifetime; this capture does not establish indefinite reuse."),
+            format!("The token in {source} has no exp claim. The server may still end it itself."),
             truncate_evidence(token, 120),
         ));
     }
@@ -3592,7 +3592,7 @@ fn check_cors(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
                 Severity::Low,
                 "cors",
                 "CORS: another site allowed with credentials",
-                format!("Response headers allow credentialed CORS access for {origin}, another site, if the browser's other checks pass. This capture does not establish that credentials were sent, sensitive data was returned, or another site actually read the response. One answer cannot distinguish an intentional allowlist from unrestricted origin reflection."),
+                format!("{origin} may read this answer with credentials, if the browser agrees. Not tested from another site, and it may be allowed on purpose."),
                 format!("ACAO: {origin}, ACAC: true"),
             ));
         }
@@ -3708,7 +3708,7 @@ fn check_server_disclosure(record: &TransactionRecord, findings: &mut Vec<Scanne
                     Severity::Info,
                     "server",
                     format!("{label} version disclosure"),
-                    format!("{label} header reveals server technology/version. This helps attackers fingerprint the stack."),
+                    format!("The {label} header names the server software."),
                     format!("{header_name}: {value}"),
                 ));
             }
@@ -3970,7 +3970,7 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 severity.clone(),
                 "error",
                 format!("{label} in error response"),
-                format!("HTTP {status} response contains {label}. Detailed error messages help attackers understand the backend stack."),
+                format!("HTTP {status} shows {label}."),
                 evidence,
             );
             if pattern == "ora-" || corroborator.is_some() {
@@ -4479,7 +4479,7 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
             Severity::Low,
             "misconfig",
             "Missing Cache-Control with session or authorization indicators",
-            "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. The response lacks Cache-Control, so any sensitive content may be cached by browsers or proxies.",
+            "A session cookie or Authorization was seen, and the answer has no Cache-Control. A browser or proxy may keep it.",
             "",
         ));
     }
@@ -4510,7 +4510,7 @@ fn check_security_misconfig(record: &TransactionRecord, findings: &mut Vec<Scann
                 Severity::Medium,
                 "misconfig",
                 "Cache-Control: public with session or authorization indicators",
-                "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. Cache-Control: public may allow shared caching of any sensitive content in this response.",
+                "A session cookie or Authorization was seen, and the answer has Cache-Control: public. A shared cache may keep it.",
                 format!("Cache-Control: {}", cache_control.join(", ")),
             ));
         }
@@ -4897,7 +4897,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
                 Severity::Low,
                 "info",
                 "JavaScript source map reference",
-                "Source map file referenced in response. Source maps can expose original source code, making it easier for attackers to understand application logic.",
+                "The answer names a source map, which can hold the original source code.",
                 truncate_evidence(m.as_str(), 120),
             ));
         }
@@ -4929,7 +4929,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
             Severity::Medium,
             "info",
             "GraphQL introspection enabled",
-            "GraphQL introspection query response detected. Introspection exposes the entire API schema to attackers.",
+            "The server answers GraphQL introspection.",
             "__schema { queryType { ... } }",
         ));
     }
@@ -4997,7 +4997,7 @@ fn check_info_disclosure(record: &TransactionRecord, findings: &mut Vec<ScannerF
             Severity::Low,
             "info",
             "Swagger/OpenAPI spec exposed",
-            "Swagger or OpenAPI specification found in response. This reveals the full API structure to potential attackers.",
+            "The server gives out its API description.",
             "",
         ));
     }
@@ -9083,7 +9083,7 @@ mod tests {
                 let (title, detail, severity, evidence, section, line) = if public {
                     (
                         "Cache-Control: public with session or authorization indicators",
-                        "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. Cache-Control: public may allow shared caching of any sensitive content in this response.",
+                        "A session cookie or Authorization was seen, and the answer has Cache-Control: public. A shared cache may keep it.",
                         Severity::Medium,
                         "Cache-Control: public, max-age=60",
                         "header",
@@ -9092,7 +9092,7 @@ mod tests {
                 } else {
                     (
                         "Missing Cache-Control with session or authorization indicators",
-                        "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. The response lacks Cache-Control, so any sensitive content may be cached by browsers or proxies.",
+                        "A session cookie or Authorization was seen, and the answer has no Cache-Control. A browser or proxy may keep it.",
                         Severity::Low,
                         "",
                         "headers",
@@ -13778,8 +13778,7 @@ mod tests {
             .find(|f| f.title == "JWT without expiration")
             .unwrap();
         assert_eq!(jwt.severity, Severity::Medium);
-        assert!(jwt.detail.contains("Server-side session expiry"));
-        assert!(jwt.detail.contains("does not establish indefinite reuse"));
+        assert!(jwt.detail.contains("may still end it"));
         assert!(!jwt.detail.contains("never expire"));
 
         let record = cors_value_fixture("https://example.com", "true");
@@ -13790,10 +13789,8 @@ mod tests {
             "CORS: another site allowed with credentials"
         );
         assert_eq!(found[0].severity, Severity::Low);
-        assert!(found[0]
-            .detail
-            .contains("does not establish that credentials were sent"));
-        assert!(found[0].detail.contains("intentional allowlist"));
+        assert!(found[0].detail.contains("Not tested from another site"));
+        assert!(found[0].detail.contains("allowed on purpose"));
         assert!(!found[0].detail.contains("read it with credentials"));
     }
 

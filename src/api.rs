@@ -25835,7 +25835,7 @@ mod tests {
                 .expect("Rescan replaces the legacy cache claim in memory and on disk");
             assert_eq!(cache.record_id, record_id);
             assert_eq!(cache.severity, Severity::Low);
-            assert_eq!(cache.detail, "An Authorization header or session-like cookie was observed. This does not establish an authenticated user. The response lacks Cache-Control, so any sensitive content may be cached by browsers or proxies.");
+            assert_eq!(cache.detail, "A session cookie or Authorization was seen, and the answer has no Cache-Control. A browser or proxy may keep it.");
             assert!(cache.evidence.is_empty());
         }
 
