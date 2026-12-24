@@ -164,6 +164,15 @@ test("the query of a request line that ends the text is edited too", () => {
   assert.match(f.a.requestText, /^GET \/graphql\?query=%7Byou%7D HTTP\/1\.1\s*$/);
 });
 
+test("the query is edited in a draft that begins with an empty line too", () => {
+  for (const end of ["\n", "\r\n"]) {
+    const f = replay(`${end}GET /graphql?query=%7Bme%7D HTTP/1.1${end}Host: a.test${end}${end}`);
+    f.button.listeners.click();
+    f.type(f.inputs()[0], "{you}");
+    assert.match(f.a.requestText, /^\r?\nGET \/graphql\?query=%7Byou%7D HTTP\/1\.1\r?\nHost: a\.test/);
+  }
+});
+
 test("the view can be written in as soon as the request can", () => {
   const f = replay(REQUEST, "pretty");
   const show = (view) => {

@@ -2838,7 +2838,7 @@ function bindEvents() {
       writeText: state.replayMessageViews.request === "hex" ? null : ({ path, body }) => {
         const text = tab.requestText, end = /\r?\n\r?\n/.exec(text);
         const next = body === undefined
-          ? text.replace(/^(\S+ ).*?(?=(?: HTTP\/[\d.]+)?(?:\r?\n|$))/, (_line, method) => method + path)
+          ? text.replace(/^((?:\r?\n)*\S+ ).*?(?=(?: HTTP\/[\d.]+)?(?:\r?\n|$))/, (_line, method) => method + path)
           : text.slice(0, end.index + end[0].length) + body;
         let candidate = null;
         if (!acceptReplayRequestEdit(next, tab, value => { candidate = value; })) return;
