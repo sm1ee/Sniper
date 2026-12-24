@@ -3389,7 +3389,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 }
                 more.extend(distinct);
             }
-            count_the_others(&mut findings[listed..], more);
+            count_the_others(&mut findings[listed..], more, "");
         }
     }
 
@@ -3418,14 +3418,15 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     }
 }
 
-/// Says in the finding that stands for them how many more values there are.
-fn count_the_others(listed: &mut [ScannerFinding], mut values: HashSet<&str>) {
+/// Says in the finding that stands for them how many more values there are, with
+/// the word of `at_least` before the number.
+fn count_the_others(listed: &mut [ScannerFinding], mut values: HashSet<&str>, word: &str) {
     let Some(finding) = listed.first_mut() else {
         return;
     };
     values.retain(|value| truncate_evidence(value, 80) != finding.evidence);
     if !values.is_empty() {
-        finding.detail += &format!(" The answer has {} more.", values.len());
+        finding.detail += &format!(" The answer has {word}{} more.", values.len());
     }
 }
 
@@ -3548,7 +3549,17 @@ fn check_internal_ip_disclosure(
             m.range(),
         );
     }
-    count_the_others(&mut findings[listed..], more);
+    count_the_others(&mut findings[listed..], more, at_least(left));
+}
+
+/// What stands before a number of values when nothing was `left` to look the
+/// rest of them up.
+fn at_least(left: usize) -> &'static str {
+    if left == 0 {
+        "at least "
+    } else {
+        ""
+    }
 }
 
 /// How much of a request one rule searches for the values of the answer, all of

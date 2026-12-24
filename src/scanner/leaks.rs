@@ -8,9 +8,9 @@ use regex::Regex;
 use serde_json::Value;
 
 use super::{
-    contains_ascii_ci, location_for_line, make_finding, next_char_boundary, previous_char_boundary,
-    request_names, secret_candidate_is_masked, secret_candidate_is_placeholder, truncate_evidence,
-    ScannerFinding, Severity, MOST_SEARCHED,
+    at_least, contains_ascii_ci, location_for_line, make_finding, next_char_boundary,
+    previous_char_boundary, request_names, secret_candidate_is_masked,
+    secret_candidate_is_placeholder, truncate_evidence, ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -144,7 +144,10 @@ pub(super) fn resident_numbers(
         ),
         many => (
             Severity::High,
-            format!("The answer has the resident registration numbers of {many} people."),
+            format!(
+                "The answer has the resident registration numbers of {}{many} people.",
+                at_least(left)
+            ),
         ),
     };
     let shown = format!("******-{}******", &body[at + 1..at + 2]);
@@ -466,7 +469,13 @@ mod tests {
                 INTERNAL_IP,
                 "network.",
             ),
-            (&large, of_them(100_000, &address), INTERNAL_IP, "more."),
+            // No more of them than were looked up are counted, and it says so.
+            (
+                &large,
+                of_them(100_000, &address),
+                INTERNAL_IP,
+                " The answer has at least 30 more.",
+            ),
             (
                 &large,
                 of_them(100_000, &|_| number(1)),
@@ -477,7 +486,7 @@ mod tests {
                 &large,
                 of_them(100_000, &number),
                 RESIDENT_NUMBER,
-                "people.",
+                "The answer has the resident registration numbers of at least 31 people.",
             ),
             // Any number of them beside a request as they are.
             (
