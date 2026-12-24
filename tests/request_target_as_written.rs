@@ -741,9 +741,6 @@ async fn the_log_of_what_was_sent_has_no_user_and_no_query() {
             titles.push(entry.title);
         }
         titles.sort();
-        assert_eq!(
-            titles,
-            ["Attack completed", "Attack started", "Request sent"]
-        );
+        assert_eq!(titles, ["Completed", "Request sent", "Started"]);
     }
 }
