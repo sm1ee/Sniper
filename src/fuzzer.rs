@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex as StdMutex},
     time::Duration,
 };
@@ -38,6 +38,8 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 /// The longest wait between requests.
 const MAX_FUZZER_DELAY_MS: u64 = 60_000;
 const MAX_FUZZER_STOP_MATCH_BYTES: usize = 1024;
+/// The most characters of a value that a cell of the results is given.
+const MAX_FUZZER_SHOWN_VALUE_CHARS: usize = 1_000;
 
 /// A position is `§original§`, as Burp marks one, or `$payload$`, whose
 /// original is empty. Sniper leaves every other position at its original.
@@ -52,6 +54,8 @@ use crate::{
     event_log::{count_of, EventLevel},
     model::{percent_encode, BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
+    sequence::{value_taken, ExtractionRule},
+    session::SessionContext,
     state::AppState,
     store::TransactionStore,
 };
@@ -298,6 +302,10 @@ pub struct FuzzerAttackRecord {
     /// Stopped before every request was sent.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stopped: bool,
+    /// The value that a column of the results takes out of each response. The
+    /// values are read from the responses each time and never saved here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown_value: Option<ExtractionRule>,
 }
 
 /// An attack as it is read, with what is not saved of it.
@@ -559,6 +567,31 @@ impl FuzzerStore {
         }
     }
 
+    /// Sets the value a column of the attack's results shows, or takes the
+    /// column away. False when the attack is not there.
+    pub async fn show_value(&self, id: Uuid, rule: Option<ExtractionRule>) -> bool {
+        let mut found = false;
+        self.update(id, |record| {
+            record.shown_value = rule;
+            found = true;
+        })
+        .await;
+        found
+    }
+
+    /// The attack's column, and which of these requests are answered ones of
+    /// its results: the record of one without an answer holds Sniper's words.
+    async fn shown_rows(&self, id: Uuid, asked: &[Uuid]) -> Option<(ExtractionRule, Vec<Uuid>)> {
+        let attacks = self.attacks.read().await;
+        let attack = attacks.iter().find(|attack| attack.id == id)?;
+        let answered = attack.results.iter().filter(|result| result.note.is_none());
+        let rows = answered.filter_map(|result| result.transaction_id);
+        Some((
+            attack.shown_value.clone()?,
+            rows.filter(|row| asked.contains(row)).collect(),
+        ))
+    }
+
     pub fn is_running(&self) -> bool {
         let active = self.running.lock().unwrap().as_ref().is_some_and(
             |slot| !matches!(slot, RunningSlot::Active(running) if running.task.is_finished()),
@@ -641,6 +674,49 @@ impl FuzzerStore {
         .await;
         true
     }
+}
+
+/// The values of an attack's column, for the results a reader has on screen.
+#[derive(Debug, Serialize)]
+pub struct FuzzerShownValues {
+    pub rule: ExtractionRule,
+    /// By `transaction_id`; none where the rule finds nothing.
+    pub values: HashMap<Uuid, Option<String>>,
+}
+
+/// Reads the values of these results out of their responses, one body at a
+/// time. None when the attack or its column is gone.
+pub async fn shown_values(
+    state: &AppState,
+    session: &SessionContext,
+    id: Uuid,
+    asked: &[Uuid],
+    by_agent: bool,
+) -> Option<FuzzerShownValues> {
+    let (rule, rows) = session.fuzzer.shown_rows(id, asked).await?;
+    let mut values = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let record = session.store.get(row).await;
+        let mut value = None;
+        if let Some(response) = record.and_then(|record| record.response) {
+            let unseen = match by_agent {
+                true => {
+                    let (text, _) = response_text(&response);
+                    Some(state.unseen_in(session, &text).await)
+                }
+                false => None,
+            };
+            value = value_taken(&rule, &response, unseen.as_ref());
+        }
+        if let Some(value) = &mut value {
+            if let Some((end, _)) = value.char_indices().nth(MAX_FUZZER_SHOWN_VALUE_CHARS) {
+                value.truncate(end);
+                value.push('…');
+            }
+        }
+        values.insert(row, value);
+    }
+    Some(FuzzerShownValues { rule, values })
 }
 
 impl FuzzerAttackRecord {
@@ -869,6 +945,7 @@ pub async fn start_attack(
         stop_match: options.stop_match.clone(),
         running: true,
         stopped: false,
+        shown_value: None,
     };
     session.fuzzer.insert(record.clone()).await;
     session
@@ -2112,6 +2189,7 @@ mod tests {
         let id = Uuid::new_v4();
         let transaction_id = Uuid::new_v4();
         let record = FuzzerAttackRecord {
+            shown_value: None,
             id,
             started_at,
             completed_at: started_at,
@@ -3263,6 +3341,7 @@ mod tests {
     async fn fuzzer_store_remove_and_restore_recovers_evicted_attack() {
         fn attack(id: &str) -> FuzzerAttackRecord {
             FuzzerAttackRecord {
+                shown_value: None,
                 attack_type: Default::default(),
                 url_encode: false,
                 planned: 0,

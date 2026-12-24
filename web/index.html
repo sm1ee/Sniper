@@ -1558,6 +1558,7 @@
                       <th class="table-sortable" data-sort="duration" aria-sort="none">Duration <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
                       <th class="table-sortable" data-sort="bytes" aria-sort="none">Size <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
                       <th class="table-sortable" data-sort="odd" aria-sort="none">Odd <span class="table-sort-indicator" aria-hidden="true">↕</span><span class="table-col-resize" aria-hidden="true"></span></th>
+                      <th class="table-sortable" id="fuzzerValueHead" data-sort="value" aria-sort="none" hidden><span id="fuzzerValueName"></span> <span class="table-sort-indicator" aria-hidden="true">↕</span><button class="frame-detail-close" id="fuzzerValueRemove" type="button" title="Remove column" aria-label="Remove column">&times;</button><span class="table-col-resize" aria-hidden="true"></span></th>
                       <th id="fuzzerNoteHead" hidden>Note</th>
                     </tr>
                   </thead>
@@ -2533,6 +2534,7 @@
       <div class="hidden" id="paneReplaceItems">
         <div class="context-menu-divider"></div>
         <div class="context-menu-section">
+          <button class="context-menu-item hidden" id="paneShowValue" data-pane-action="show-in-results">Show in results</button>
           <button class="context-menu-item" data-pane-action="replace-in-response">Replace in this response…</button>
         </div>
       </div>

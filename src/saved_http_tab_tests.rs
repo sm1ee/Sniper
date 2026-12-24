@@ -309,6 +309,7 @@ async fn saved_http_tab_duplicate_clones_every_saved_field_without_focus_or_capt
     let ws_id = ws.id;
     session.websockets.open(ws).await;
     let attack = FuzzerAttackRecord {
+        shown_value: None,
         attack_type: Default::default(),
         url_encode: false,
         planned: 0,

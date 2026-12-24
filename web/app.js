@@ -1060,6 +1060,7 @@ for (const id of `
   fuzzerResultFilterCount fuzzerResultFilterBadge fuzzerResultFilterSummary
   fuzzerClearResultFiltersButton fuzzerResultStatusRow fuzzerCompareButton
   fuzzerSavedRuns fuzzerShowRunningButton fuzzerSavedRunSelect fuzzerReuseRunButton fuzzerDetailClose fuzzerNoteHead
+  fuzzerValueHead fuzzerValueName fuzzerValueRemove
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
@@ -2371,6 +2372,9 @@ function bindEvents() {
       paneCtx.querySelector?.("#paneFindingItems")?.classList.toggle("hidden", !target.findings);
       target.place = side === "response" && target.kind !== "retained-packet" ? paneMenuPlace(event) : null;
       paneCtx.querySelector?.("#paneReplaceItems")?.classList.toggle("hidden", !target.place);
+      // A value of one result, for a column of all of them.
+      paneCtx.querySelector?.("#paneShowValue")?.classList.toggle("hidden", !(target.place?.selected.trim()
+        && menuEdit.key === "fuzzerDetailRes" && _fuzzerDetailViewModes.response !== "hex"));
       const hideFinding = paneCtx.querySelector?.('[data-pane-action="hide-finding"]');
       // The list can change while the menu is open.
       target.hides = !state._hiddenFindings;
@@ -2477,6 +2481,7 @@ function bindEvents() {
       if (action === "copy-url") copyMenuTargetUrl(target);
       else if (action === "compare-set-base") useFuzzerComparisonBase(target.id);
       else if (action === "compare-with-base") compareSelectedFuzzerResult();
+      else if (action === "show-in-results") showFuzzerSelection(target.record, target.place);
       else if (action === "hide-finding") hideFindings(target.findings, target.hides);
       else if (action === "send-to-replay") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
@@ -21747,6 +21752,7 @@ function visibleFuzzerResults() {
   const rawLen = Array.isArray(rawResults) ? rawResults.length : 0;
   const rawLast = rawLen > 0 ? rawResults[rawLen - 1] : null;
   const invalidKey = view.invalidInputs ? JSON.stringify(view.invalidInputs) : "";
+  const shown = view.sort === "value" ? fuzzerShownValues() : null;
   const cache = visibleFuzzerResults._cache;
   if (
     cache
@@ -21762,6 +21768,8 @@ function visibleFuzzerResults() {
     && cache.sort === view.sort
     && cache.direction === view.direction
     && cache.invalidKey === invalidKey
+    && cache.shown === shown
+    && cache.shownSize === shown?.values.size
   ) {
     return cache.value;
   }
@@ -21770,7 +21778,7 @@ function visibleFuzzerResults() {
       record: state.fuzzerAttackRecord, results: rawResults, len: rawLen, last: rawLast,
       status: view.status, minBytes: view.minBytes, maxBytes: view.maxBytes,
       minMs: view.minMs, maxMs: view.maxMs, sort: view.sort, direction: view.direction,
-      invalidKey, value: [],
+      invalidKey, shown, shownSize: shown?.values.size, value: [],
     };
     return [];
   }
@@ -21792,9 +21800,10 @@ function visibleFuzzerResults() {
     if (view.sort === "bytes") return fuzzerResultMetric(result.response_bytes);
     if (view.sort === "duration") return fuzzerResultMetric(result.duration_ms);
     if (view.sort === "odd") return fuzzerResultOdd(sourceIndex);
+    if (shown) return fuzzerShownValue(shown, result);
     return fuzzerResultMetric(result.index) ?? sourceIndex;
   };
-  const payloadCollator = view.sort === "payload" ? new Intl.Collator(undefined, { numeric: true }) : null;
+  const payloadCollator = view.sort === "payload" || shown ? new Intl.Collator(undefined, { numeric: true }) : null;
   filtered.sort((a, b) => {
     const left = valueFor(a), right = valueFor(b);
     // Unknown metrics remain at the end in either direction; ties keep run order.
@@ -21807,9 +21816,105 @@ function visibleFuzzerResults() {
     record: state.fuzzerAttackRecord, results: rawResults, len: rawLen, last: rawLast,
     status: view.status, minBytes: view.minBytes, maxBytes: view.maxBytes,
     minMs: view.minMs, maxMs: view.maxMs, sort: view.sort, direction: view.direction,
-    invalidKey, value: filtered,
+    invalidKey, shown, shownSize: shown?.values.size, value: filtered,
   };
   return filtered;
+}
+
+// The value that a column shows for each result, and what was read of them so
+// far. The server reads a body for each, so they are asked for as they come on
+// screen. `shownRule` is what this window set last, which a run that is read
+// at the same time may not have yet.
+function fuzzerShownValues() {
+  const attackId = state.fuzzerAttackRecord?.id;
+  if (!attackId) return null;
+  const workflow = fuzzerResultsWorkflowState();
+  const rule = workflow.shownRule?.attackId === attackId ? workflow.shownRule.rule : state.fuzzerAttackRecord.shown_value;
+  if (!rule) return null;
+  const key = JSON.stringify([attackId, rule.source, rule.pattern, rule.group]);
+  if (workflow.shown?.key !== key) workflow.shown = { key, attackId, rule, values: new Map(), busy: false };
+  return workflow.shown;
+}
+
+// Undefined while it is not read. A request without an answer has none.
+function fuzzerShownValue(shown, result) {
+  return result.note || !result.transaction_id ? null : shown.values.get(result.transaction_id);
+}
+
+const FUZZER_SHOWN_ROWS = 100;
+
+/** Reads the values that rows `from`…`to` lack. The order by value needs those
+ * of the other rows too: they follow, a piece at a time. */
+async function readFuzzerShownValues(results, from, to) {
+  const shown = fuzzerShownValues();
+  if (!shown || shown.busy) return;
+  const lacks = ({ result }) => fuzzerShownValue(shown, result) === undefined;
+  let rows = results.slice(from, to).filter(lacks);
+  if (!rows.length && fuzzerResultsWorkflowState().sort === "value") rows = results.filter(lacks);
+  if (!rows.length) return;
+  const ids = rows.slice(0, FUZZER_SHOWN_ROWS).map(({ result }) => result.transaction_id);
+  const sessionId = currentSessionId();
+  shown.busy = true;
+  let isRead = false;
+  try {
+    const path = `/api/fuzzer/attacks/${encodeURIComponent(shown.attackId)}/shown-value?rows=${ids.join(",")}`;
+    const response = await fetch(sessionQueryPath(path, sessionId));
+    const answer = response.ok ? await response.json() : null;
+    if (sessionId !== currentSessionId() || fuzzerShownValues() !== shown) return;
+    // Another window took the column away, or shows another value.
+    if (response.status === 404 || (answer && answer.rule.pattern !== shown.rule.pattern)) {
+      fuzzerResultsWorkflowState().shownRule = { attackId: shown.attackId, rule: answer?.rule || null };
+    } else if (answer) {
+      for (const id of ids) shown.values.set(id, answer.values[id] ?? null);
+    }
+    isRead = response.status === 404 || !!answer;
+  } catch (error) {
+    console.error(error);
+  } finally {
+    shown.busy = false;
+  }
+  // What could not be read is asked for again when the rows are next drawn.
+  if (isRead) renderFuzzerResultsVirtual();
+}
+
+/** Shows what `rule` takes out of each response in a column, or no column. */
+async function setFuzzerShownValue(rule) {
+  const workflow = fuzzerResultsWorkflowState(), attackId = state.fuzzerAttackRecord?.id;
+  if (!attackId) return;
+  const before = fuzzerShownValues()?.rule || null;
+  const shownRule = workflow.shownRule = { attackId, rule };
+  const shown = fuzzerShownValues();
+  // No value is read before the server knows the rule.
+  if (shown) shown.busy = true;
+  if (!rule && workflow.sort === "value") Object.assign(workflow, { sort: "index", direction: "asc" });
+  renderFuzzerResultsVirtual();
+  try {
+    const response = await fetch(`/api/fuzzer/attacks/${encodeURIComponent(attackId)}/shown-value`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ session_id: workflow.sessionId, rule }),
+    });
+    await requireOkResponse(response, "Could not change the column.");
+  } catch (error) {
+    if (workflow.shownRule === shownRule) workflow.shownRule = { attackId, rule: before };
+    showToast(error?.message || "Could not change the column.", "error", 5000);
+  }
+  if (shown) shown.busy = false;
+  if (workflow === state.fuzzerResultsWorkflow) renderFuzzerResultsVirtual();
+}
+
+function showFuzzerSelection(record, { text, from, to }) {
+  try {
+    const rule = window.SniperFuzzerWorkflow.valueRule(text, from, to);
+    // The pane can lay a body out anew, and the server reads it as it came.
+    const body = splitRawHttpMessage(buildRawResponse(record)).body;
+    if (rule.source === "response_body" && !new RegExp(rule.pattern).exec(body)?.[rule.group]) {
+      throw new Error("This value cannot be found in other responses. Select it in Raw.");
+    }
+    setFuzzerShownValue(rule);
+  } catch (error) {
+    showToast(error.message, "error", 5000);
+  }
 }
 
 function clearFuzzerResultFilters() {
@@ -21846,6 +21951,10 @@ function initFuzzerResultsWorkflow() {
   // is wanted, so there the largest comes first.
   els.fuzzerResultsHead?.addEventListener("click", (event) => {
     if (event.target.closest(".table-col-resize")) return;
+    if (event.target.closest("#fuzzerValueRemove")) {
+      fuzzerResultsShell()?.focus({ preventScroll: true });
+      return setFuzzerShownValue(null);
+    }
     const header = event.target.closest("[data-sort]");
     if (!header) return;
     const workflow = fuzzerResultsWorkflowState();
@@ -22219,20 +22328,23 @@ function fuzzerResultsShell() {
   return els.fuzzerResultsBody?.closest(".history-table-shell") || null;
 }
 
-// The column shows where a result of the run has something to say, also one a
-// filter leaves out: it must not come and go with the filter. Gives the number
-// of columns, which a wide cell spans.
-function syncFuzzerNoteColumn() {
+// The Note column shows where a result of the run has something to say, also
+// one a filter leaves out: it must not come and go with the filter. A wide cell
+// spans the `count` of columns.
+function syncFuzzerColumns() {
   const noted = jsonArray(state.fuzzerAttackRecord?.results).some((result) => result?.note || result?.cut_off);
   if (els.fuzzerNoteHead) els.fuzzerNoteHead.hidden = !noted;
-  return noted ? 7 : 6;
+  const shown = fuzzerShownValues();
+  if (els.fuzzerValueHead) els.fuzzerValueHead.hidden = !shown;
+  if (els.fuzzerValueName) els.fuzzerValueName.textContent = shown?.rule.variable_name || "";
+  return { noted, shown, count: 6 + (noted ? 1 : 0) + (shown ? 1 : 0) };
 }
 
 function renderEmptyFuzzerResults(message, results) {
   if (els.fuzzerResultsBody) {
     const emptyMarkup = `
       <tr class="empty-row">
-        <td colspan="${syncFuzzerNoteColumn()}">${escapeHtml(message || "No fuzzer results.")}</td>
+        <td colspan="${syncFuzzerColumns().count}">${escapeHtml(message || "No fuzzer results.")}</td>
       </tr>
     `;
     els.fuzzerResultsBody.innerHTML = emptyMarkup;
@@ -22290,7 +22402,7 @@ function renderFuzzerResultsVirtual() {
   const topPadding = startIdx * rowHeight;
   const bottomPadding = Math.max(0, (totalCount - endIdx) * rowHeight);
 
-  const columns = syncFuzzerNoteColumn();
+  const { noted, shown, count: columns } = syncFuzzerColumns();
   const rows = [];
   for (let rowIndex = startIdx; rowIndex < endIdx; rowIndex++) {
     const { result, sourceIndex } = results[rowIndex];
@@ -22299,6 +22411,7 @@ function renderFuzzerResultsVirtual() {
     const selectedClass = state._selectedFuzzerResultKey === selectionKey ? " fuzzer-result-selected" : "";
     const matchedClass = result.matched ? " fuzzer-result-matched" : "";
     const odd = fuzzerResultOdd(sourceIndex);
+    const value = shown && escapeHtml(fuzzerShownValue(shown, result) === undefined ? "…" : fuzzerShownValue(shown, result) ?? "-");
     rows.push(`
       <tr class="fuzzer-result-row${selectedClass}${matchedClass}" data-transaction-id="${escapeHtml(result.transaction_id || "")}" data-result-index="${resultIndex}" data-row-index="${rowIndex}" data-source-index="${sourceIndex}">
         <td>${resultIndex + 1}</td>
@@ -22307,7 +22420,8 @@ function renderFuzzerResultsVirtual() {
         <td>${result.duration_ms == null ? "-" : `${result.duration_ms} ms`}</td>
         <td>${escapeHtml(formatSize(result.response_bytes))}</td>
         <td class="cell-odd">${odd == null ? "-" : odd || ""}</td>
-        ${columns === 7 ? `<td title="${escapeHtml(result.note || result.cut_off || "")}">${escapeHtml(fuzzerShortNote(result.note || result.cut_off || ""))}</td>` : ""}
+        ${shown ? `<td title="${value}">${value}</td>` : ""}
+        ${noted ? `<td title="${escapeHtml(result.note || result.cut_off || "")}">${escapeHtml(fuzzerShortNote(result.note || result.cut_off || ""))}</td>` : ""}
       </tr>
     `);
   }
@@ -22327,6 +22441,7 @@ function renderFuzzerResultsVirtual() {
     measuredFuzzerResultRowHeight = measured;
     renderFuzzerResultsVirtual();
   }
+  if (shown) readFuzzerShownValues(results, startIdx, endIdx);
 }
 
 function scrollFuzzerResultToIndex(rowIndex, { nearest = false } = {}) {
@@ -22821,10 +22936,12 @@ function createNewMatchReplaceRule(filled = {}) {
 // Where in a pane its menu was opened.
 function paneMenuPlace(event) {
   const view = getCMView(menuEdit?.key)?.view;
-  return view && {
-    text: view.state.doc.toString(), selected: menuEdit.text,
-    at: view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? view.state.selection.main.from,
-  };
+  if (!view) return view;
+  const text = view.state.doc.toString(), selected = menuEdit.text, { main } = view.state.selection;
+  const at = view.posAtCoords({ x: event.clientX, y: event.clientY }) ?? main.from;
+  // The editor may not have heard yet of the word that WebKit selected.
+  const from = text.slice(main.from, main.to) === selected ? main.from : text.lastIndexOf(selected, at);
+  return { text, selected, at, from, to: from < 0 ? from : from + selected.length };
 }
 
 // What a rule for this place of a response looks for and what it puts there:

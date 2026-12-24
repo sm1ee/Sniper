@@ -521,3 +521,48 @@ test("a target with a space can be marked, and its marks taken away", () => {
   assert.throws(() => workflow.markRequestSelection(raw, at, raw.indexOf("HTTP") + 2), /one request field/);
   assert.deepEqual(workflow.candidates(raw).map(({ start, end }) => raw.slice(start, end)), ["a b"]);
 });
+
+test("the rule for a selected value finds the same place in the other responses, or nothing", () => {
+  const head = "HTTP/1.1 200\nContent-Type: application/json\nSet-Cookie: xsid=no; Path=/\nSet-Cookie: sid=abc; Path=/\nX-User: Ann Lee\n\n";
+  const rule = (body, value, nth = 1) => {
+    const text = head + body;
+    let at = -1;
+    for (let i = 0; i < nth; i += 1) at = text.indexOf(value, at + 1);
+    return workflow.valueRule(text, at, at + value.length);
+  };
+  const taken = (found, ...bodies) => bodies.map(body => new RegExp(found.pattern).exec(body)?.[found.group]);
+  const answer = (id, email, more = [{ email: "b@example.com" }]) => ({ id, owner: { id: id + 6, email }, more });
+  const [ann, ben, none, renamed] = [answer(1, "ann@example.com"), answer(2, 'b"en@example.com'), answer(3, null), answer(4, 12)]
+    .map(value => JSON.stringify(value));
+  const pane = JSON.stringify(JSON.parse(ann), null, 2);
+  // The pane lays JSON out anew. What stands at that place in another response
+  // counts, and never a value of the same name further on.
+  for (const text of [pane, ann]) {
+    const email = rule(text, "ann@example.com");
+    assert.equal(email.variable_name, "email");
+    assert.deepEqual(taken(email, ann, ben, none, renamed), ["ann@example.com", 'b\\"en@example.com', undefined, undefined]);
+    assert.deepEqual(taken(rule(text, '"ann@example.com"'), ben), ['b\\"en@example.com']);
+    assert.deepEqual(taken(rule(text, "7"), ann, ben), ["7", "8"], "the second id, not the first");
+    assert.deepEqual(taken(rule(text, "b@example.com"), ann, none), ["b@example.com", "b@example.com"]);
+    assert.deepEqual(taken(rule(text, "ann"), ann), ["ann"], "a part ends where it ended");
+  }
+  const page = (user, sum) => `<table><tr><td>1</td><td>${user}</td></tr></table>\r\n<p>Balance: ${sum} EUR</p><input name="csrf" value="${sum}x">`;
+  const shown = page("Ann & Co", "12.50").replace("\r\n", "\n");
+  assert.deepEqual(taken(rule(shown, "Ann & Co"), page("Ben", 7)), ["Ben"]);
+  assert.deepEqual(taken(rule(shown, "12.50"), page("Ben", 7)), ["7"]);
+  assert.deepEqual(taken(rule(shown, "12.50x"), page("Ben", 7)), ["7x"]);
+
+  const plain = ({ variable_name, source, pattern }) => [variable_name, source, pattern];
+  assert.deepEqual(plain(rule("", "Ann Lee")), ["X-User", "response_header", "X-User"]);
+  const cookie = rule("", "abc");
+  assert.deepEqual([cookie.variable_name, cookie.source], ["sid", "response_header"]);
+  assert.match(cookie.pattern, /^Set-Cookie: /);
+  assert.deepEqual(["xsid=no; Path=/", "sid=q1; Path=/"].map(value => new RegExp(cookie.pattern.slice(12)).exec(value)?.[1]), [undefined, "q1"]);
+
+  assert.throws(() => rule("", "200"), /in a header or in the body/);
+  assert.throws(() => rule("", "Content-Type"), /in a header or in the body/);
+  assert.throws(() => rule("one\ntwo", "one\ntwo"), /one value on one line/);
+  assert.throws(() => rule("one", " \n"), /one value on one line/);
+  assert.throws(() => workflow.valueRule(head, -1, -1), /one value on one line/);
+  assert.throws(() => rule(`${'"a":1,'.repeat(600)}"a":77`, "77"), /Too many/);
+});

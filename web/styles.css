@@ -5582,6 +5582,23 @@ body.pane-resizing-y {
   white-space: nowrap;
 }
 
+/* Its name is a person's data and may be long; the × keeps to the line. */
+#fuzzerValueName {
+  display: inline-block;
+  max-width: calc(100% - 44px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+
+.table-sortable > .frame-detail-close {
+  display: inline-flex;
+  width: 16px;
+  height: 16px;
+  margin-block: -2px;
+  vertical-align: middle;
+}
+
 .fuzzer-results-table .cell-odd {
   font-variant-numeric: tabular-nums;
 }

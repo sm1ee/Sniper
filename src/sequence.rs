@@ -863,6 +863,24 @@ fn extract_from_response<'a>(
     Ok(extracted)
 }
 
+/// What one rule takes out of a response, for the Fuzzer's column of values.
+/// None where the rule finds nothing.
+pub(crate) fn value_taken(
+    rule: &ExtractionRule,
+    response: &crate::model::MessageRecord,
+    unseen: Option<&Unseen>,
+) -> Option<String> {
+    let taken = extract_from_response(
+        std::slice::from_ref(rule),
+        &response.text_or_bytes(),
+        &response.headers,
+        response.preview_truncated,
+        &mut HashSet::new(),
+        unseen,
+    );
+    taken.ok()?.into_values().next()
+}
+
 /// The names in `{{…}}` in every part of `request` that variables go into.
 fn variables_used(request: &EditableRequest) -> Vec<String> {
     let in_charset = request.text_in_charset();

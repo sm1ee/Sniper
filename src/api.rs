@@ -84,6 +84,8 @@ const MAX_WORKSPACE_REPLAY_HISTORY_ENTRIES_PER_TAB: usize = 500;
 const MAX_WORKSPACE_TEXT_FIELD_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKSPACE_FUZZER_PAYLOAD_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORKSPACE_FUZZER_PAYLOAD_LINES: usize = 5_000;
+/// The results whose values one read of the Fuzzer's column gives.
+const MAX_FUZZER_SHOWN_ROWS: usize = 100;
 const MAX_WORKSPACE_WS_HEADERS: usize = 200;
 const MAX_WORKSPACE_WS_HEADER_BYTES: usize = 64 * 1024;
 const MAX_WORKSPACE_WS_HEADERS_BYTES: usize = 256 * 1024;
@@ -742,6 +744,10 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         )
         .route("/api/fuzzer/attacks/:id", get(get_fuzzer_attack))
         .route("/api/fuzzer/attacks/:id/stop", post(stop_fuzzer_attack))
+        .route(
+            "/api/fuzzer/attacks/:id/shown-value",
+            get(read_fuzzer_shown_values).post(set_fuzzer_shown_value),
+        )
         .route("/api/sequences", get(list_sequences).post(upsert_sequence))
         .route(
             "/api/sequences/:id",
@@ -3111,58 +3117,58 @@ pub(crate) fn validate_sequence_definition(
             })?;
         }
         for rule in &step.extractions {
-            validate_text_field(
-                "sequence extraction variable name",
-                &rule.variable_name,
-                MAX_SEQUENCE_TEXT_FIELD_BYTES,
-            )?;
-            validate_text_field(
-                "sequence extraction pattern",
-                &rule.pattern,
-                MAX_SEQUENCE_TEXT_FIELD_BYTES,
-            )?;
-            if rule.variable_name.trim().is_empty() {
-                return Err(format!(
-                    "sequence step {} has an extraction with an empty variable name",
-                    step.label
-                ));
+            validate_extraction_rule(&format!("sequence step {}", step.label), rule)?;
+        }
+    }
+    Ok(())
+}
+
+/// A rule that takes a value out of a response, of a Sequence step or of a
+/// column of the Fuzzer's results. `of` names whose it is.
+fn validate_extraction_rule(
+    of: &str,
+    rule: &sequence::ExtractionRule,
+) -> std::result::Result<(), String> {
+    validate_text_field(
+        "sequence extraction variable name",
+        &rule.variable_name,
+        MAX_SEQUENCE_TEXT_FIELD_BYTES,
+    )?;
+    validate_text_field(
+        "sequence extraction pattern",
+        &rule.pattern,
+        MAX_SEQUENCE_TEXT_FIELD_BYTES,
+    )?;
+    if rule.variable_name.trim().is_empty() {
+        return Err(format!(
+            "{of} has an extraction with an empty variable name"
+        ));
+    }
+    let name = &rule.variable_name;
+    let valid_regex = |pattern: &str| {
+        let regex = RegexBuilder::new(pattern)
+            .build()
+            .map_err(|error| format!("{of} extraction {name} has invalid regex: {error}"))?;
+        if rule.group >= regex.captures_len() {
+            return Err(format!(
+                "{of} extraction {name} references missing capture group {}",
+                rule.group
+            ));
+        }
+        Ok(())
+    };
+    match rule.source {
+        sequence::ExtractionSource::ResponseBody => valid_regex(&rule.pattern)?,
+        sequence::ExtractionSource::ResponseHeader => {
+            let (header, regex) = sequence::header_pattern(&rule.pattern);
+            if let Some(regex) = regex {
+                valid_regex(regex)?;
             }
-            let valid_regex = |pattern: &str| {
-                let regex = RegexBuilder::new(pattern).build().map_err(|error| {
-                    format!(
-                        "sequence step {} extraction {} has invalid regex: {error}",
-                        step.label, rule.variable_name
-                    )
-                })?;
-                if rule.group >= regex.captures_len() {
-                    return Err(format!(
-                        "sequence step {} extraction {} references missing capture group {}",
-                        step.label, rule.variable_name, rule.group
-                    ));
-                }
-                Ok(())
-            };
-            match rule.source {
-                crate::sequence::ExtractionSource::ResponseBody => valid_regex(&rule.pattern)?,
-                crate::sequence::ExtractionSource::ResponseHeader => {
-                    let (name, regex) = crate::sequence::header_pattern(&rule.pattern);
-                    if let Some(regex) = regex {
-                        valid_regex(regex)?;
-                    }
-                    let header_name = name.trim();
-                    if header_name.is_empty() || header_name != name || regex == Some("") {
-                        return Err(format!(
-                            "sequence step {} extraction {} has an invalid response header name",
-                            step.label, rule.variable_name
-                        ));
-                    }
-                    HeaderName::from_bytes(header_name.as_bytes()).map_err(|_| {
-                        format!(
-                            "sequence step {} extraction {} has an invalid response header name",
-                            step.label, rule.variable_name
-                        )
-                    })?;
-                }
+            let is_name = !header.is_empty() && HeaderName::from_bytes(header.as_bytes()).is_ok();
+            if !is_name || regex == Some("") {
+                return Err(format!(
+                    "{of} extraction {name} has an invalid response header name"
+                ));
             }
         }
     }
@@ -10109,6 +10115,63 @@ async fn get_fuzzer_attack(
     };
     record.keep_after(query.after.unwrap_or(0));
     Json(fuzzer::FuzzerAttackView { record, odd }).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct FuzzerShownValuesQuery {
+    session_id: Option<Uuid>,
+    /// The `transaction_id` of each result asked for, parted by commas.
+    rows: String,
+}
+
+/// The values of the attack's column for the results on screen: a body is read
+/// for each, so never for all of a large attack at once.
+async fn read_fuzzer_shown_values(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<FuzzerShownValuesQuery>,
+) -> Response {
+    let id = ok_or_return!(parse_uuid_param(&id));
+    let rows: Result<Vec<Uuid>, _> = query.rows.split(',').map(str::parse).collect();
+    let Some(rows) = rows.ok().filter(|rows| rows.len() <= MAX_FUZZER_SHOWN_ROWS) else {
+        let message = format!("Ask for the requests of 1 to {MAX_FUZZER_SHOWN_ROWS} results.");
+        return (StatusCode::BAD_REQUEST, message).into_response();
+    };
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
+    match fuzzer::shown_values(&state, &session, id, &rows, is_from_agent(&headers)).await {
+        Some(values) => Json(values).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FuzzerShownValuePayload {
+    session_id: Option<Uuid>,
+    /// None takes the column away.
+    rule: Option<sequence::ExtractionRule>,
+}
+
+async fn set_fuzzer_shown_value(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(payload): Json<FuzzerShownValuePayload>,
+) -> Response {
+    let id = ok_or_return!(parse_uuid_param(&id));
+    if let Some(rule) = &payload.rule {
+        if let Err(error) = validate_extraction_rule("the results column", rule) {
+            return (StatusCode::BAD_REQUEST, error).into_response();
+        }
+    }
+    let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
+    let _operation_guard =
+        ok_or_return!(guard_session_write_operation(&state, &session, false).await);
+    if !session.fuzzer.show_value(id, payload.rule).await {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    session.schedule_state_persist();
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn run_fuzzer_attack(
@@ -27596,6 +27659,7 @@ mod tests {
         let state = Arc::new(AppState::new(config).unwrap());
         let session = state.session().await;
         let attack = FuzzerAttackRecord {
+            shown_value: None,
             attack_type: Default::default(),
             url_encode: false,
             planned: 0,
@@ -28885,6 +28949,107 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the attack did not end");
+    }
+
+    #[tokio::test]
+    async fn a_column_of_the_fuzzers_results_shows_what_each_response_has() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let id = request.split(['/', ' ']).nth(2).unwrap_or_default();
+                let body = match id {
+                    "1" => r#"{"id":1,"email":"ann@example.com"}"#.to_string(),
+                    "2" => format!(r#"{{"id":2,"email":"{}"}}"#, "x".repeat(1_200)),
+                    "3" => r#"{"error":"no"}"#.to_string(),
+                    _ => continue, // No answer.
+                };
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nx-id: {id}\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+
+        let (state, data_dir) = test_state("sniper-route-fuzzer-column");
+        let session = state.session().await;
+        let mut template = test_editable_request("/$payload$");
+        (template.scheme, template.host) = ("http".to_string(), addr.to_string());
+        template.headers.clear();
+        let attack = serde_json::json!({
+            "session_id": session.id(), "template": template, "payloads": ["1", "2", "3", "4"],
+        });
+        let (get, post) = (reqwest::Method::GET, reqwest::Method::POST);
+        let started = api_route_json(state.clone(), post.clone(), "/api/fuzzer/attacks", attack);
+        let (status, text) = started.await;
+        assert_eq!(status, 200, "{text}");
+        let id: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let id: Uuid = id["id"].as_str().unwrap().parse().unwrap();
+        let ended = wait_for_fuzzer_attack_end(&session, id).await;
+        let sent = ended.results.iter().map(|row| row.transaction_id.unwrap());
+        let sent: Vec<String> = sent.map(|id| id.to_string()).collect();
+
+        let path = format!("/api/fuzzer/attacks/{id}/shown-value");
+        // The last is a request that the attack did not send.
+        let rows = format!("{},{}", sent.join(","), Uuid::new_v4());
+        let read = format!("{path}?session_id={}&rows={rows}", session.id());
+        // No column yet, and none from a rule that is no regex.
+        let (status, _) = api_route_response(state.clone(), get.clone(), &read, None).await;
+        assert_eq!(status, 404);
+        let rule = |source: &str, pattern: &str| {
+            serde_json::json!({ "session_id": session.id(), "rule": {
+                "variable_name": "email", "source": source, "pattern": pattern,
+            }})
+        };
+        let bad = rule("response_body", "email(");
+        let (status, text) = api_route_json(state.clone(), post.clone(), &path, bad).await;
+        assert_eq!(
+            (status.as_u16(), text.contains("invalid regex")),
+            (400, true),
+            "{text}"
+        );
+
+        for (source, pattern, first) in [
+            ("response_header", "x-id", serde_json::json!("1")),
+            (
+                "response_body",
+                r#""email"\s*:\s*"([^"]*)"#,
+                serde_json::json!("ann@example.com"),
+            ),
+        ] {
+            let set = rule(source, pattern);
+            let (status, text) = api_route_json(state.clone(), post.clone(), &path, set).await;
+            assert_eq!(status, 204, "{text}");
+            let (status, text) = api_route_response(state.clone(), get.clone(), &read, None).await;
+            assert_eq!(status, 200, "{text}");
+            let shown: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(shown["rule"]["pattern"], pattern);
+            let values = shown["values"].as_object().unwrap();
+            assert_eq!(values[&sent[0]], first);
+            // Sniper's own page about a request that failed is no answer.
+            assert_eq!((values.len(), values.get(&sent[3])), (3, None), "{text}");
+            if source == "response_body" {
+                assert_eq!(values[&sent[1]], format!("{}…", "x".repeat(1_000)));
+                assert!(values[&sent[2]].is_null());
+            }
+        }
+
+        // It is saved with the attack; the values are not.
+        session.persist_state_only().await.unwrap();
+        let saved = std::fs::read_to_string(session.storage_dir().join("state.json")).unwrap();
+        assert!(saved.contains("shown_value") && !saved.contains("ann@example.com"));
+
+        let none = serde_json::json!({ "session_id": session.id(), "rule": null });
+        let (status, _) = api_route_json(state.clone(), post, &path, none).await;
+        assert_eq!(status, 204);
+        let (status, _) = api_route_response(state, get, &read, None).await;
+        assert_eq!(status, 404);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
@@ -30638,6 +30803,7 @@ mod tests {
             preview_truncated: false,
         };
         let attack = FuzzerAttackRecord {
+            shown_value: None,
             attack_type: Default::default(),
             url_encode: false,
             planned: 0,

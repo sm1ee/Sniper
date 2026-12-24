@@ -28,7 +28,7 @@ const response = (body, status = 200) => ({ ok: status < 400, status, json: asyn
   headers: { get: () => 'text/plain' }, text: async () => 'Synthetic read failure.' });
 function fixture() {
   const ids = ['fuzzerShell', 'fuzzerResultStatus', 'fuzzerResultMinBytes', 'fuzzerResultMaxBytes', 'fuzzerResultMinMs', 'fuzzerResultMaxMs',
-    'fuzzerResultFilterCount', 'fuzzerResultsHead', 'fuzzerNoteHead', 'fuzzerDetailClose', 'fuzzerShowRunningButton', 'fuzzerSavedRuns',
+    'fuzzerResultFilterCount', 'fuzzerResultsHead', 'fuzzerNoteHead', 'fuzzerValueHead', 'fuzzerValueName', 'fuzzerDetailClose', 'fuzzerShowRunningButton', 'fuzzerSavedRuns',
     'fuzzerResultFilterBadge', 'fuzzerResultFilterSummary', 'fuzzerClearResultFiltersButton', 'fuzzerResultStatusRow', 'fuzzerCompareButton',
     'fuzzerSavedRunSelect', 'fuzzerReuseRunButton', 'fuzzerSavedRunNotice',
     'fuzzerRequestEditor', 'fuzzerPayloadsEditor', 'fuzzerResultsBody', 'fuzzerDetailPanel', 'fuzzerDetailReqCM',
@@ -55,7 +55,7 @@ function fixture() {
     'normalizeRepeaterTargetInput', 'normalizePortValue', 'stripIpv6Brackets',
     'stopFuzzerAttack', 'setCompareBase', 'openCompareModal', 'closeCompareModal', 'clearCompareState', 'splitFuzzerPayloadLines', 'retireFindingActionProgress', 'invalidateFindingNavigation', 'setActiveTool',
   ], { refreshHistoryFindings() {}, formatTimestamp: value => `time of ${value}`, workspaceLoaded: true, HTMLElement: class HTMLElement {}, state, els, URL, TextEncoder, FUZZER_POLL_MS: 0, setTimeout: callback => { timers.push(callback); return 0; }, document: { getElementById: id => els[id], activeElement: null },
-    _fuzzerAttackLoadGeneration: 0, _fuzzerDetailGeneration: 0,
+    _fuzzerAttackLoadGeneration: 0, _fuzzerDetailGeneration: 0, FUZZER_SHOWN_ROWS: 2,
     compareBaseId: null, compareBaseSessionId: null, compareLoadGeneration: 0,
     compareBaseRecord: null, compareTargetRecord: null, compareActiveTab: 'request', compareReturnFocus: null,
     measuredFuzzerResultRowHeight: 30, FUZZER_RESULT_ROW_HEIGHT: 30, FUZZER_RESULT_BUFFER_ROWS: 1,
@@ -69,6 +69,10 @@ function fixture() {
     showToast: message => toasts.push(message), console: { error() {} },
     requestAnimationFrame: callback => { callback(); return 1; },
     fetch(url, options) {
+      // Only the column of values asks for these.
+      if (/\/shown-value/.test(url)) {
+        const request = { url, options, ...deferred() }; requests.push(request); return request.promise;
+      }
       assert.equal(options, undefined, 'This workflow must not start a run or use mutating requests.');
       assert.match(url, /^\/api\/(?:fuzzer\/attacks(?:\/[^?]+)?|transactions\/[^?]+)\?(?:odd=true&)?(?:after=\d+&)?session_id=/);
       const request = { url, ...deferred() }; requests.push(request); return request.promise;
@@ -1460,4 +1464,59 @@ test('a failure is told in a word or two, and in its own words where none fits',
   const own = `${sent}invalid peer certificate, for https://example.com/timeout`;
   assert.equal(short(own), own, 'a word of the address is not the reason');
   assert.equal(short('Not sent: the payload makes it go to another host'), 'Not sent: the payload makes it go to another host');
+});
+
+test('a column shows the value of each result as it comes on screen, and all of them once they are sorted by it', async () => {
+  const f = fixture();
+  // Two rows and one beyond them fit; the values come two at a time here.
+  f.shell.clientHeight = 60;
+  const failed = { ...result(1), note: 'connection closed' };
+  f.c.setFuzzerAttackRecord(run('run-v', [result(0), failed, result(2), result(3), result(4), result(5)])); f.c.renderFuzzer();
+  const cells = () => [...f.els.fuzzerResultsBody.innerHTML.matchAll(/data-source-index="(\d)"[\s\S]*?cell-odd[\s\S]*?<\/td>\s*<td title="([^"]*)"/g)].map(([, row, value]) => [Number(row), value]);
+  const rule = { variable_name: 'e"mail', source: 'response_body', pattern: '"email":"([^"]*)', group: 1 };
+  assert.equal(f.els.fuzzerValueHead.hidden, true);
+  const last = () => f.requests.at(-1), asked = () => new URL(last().url, 'http://example.com').searchParams.get('rows').split(',');
+  const answer = async values => { last().resolve(response({ rule, values })); await tick(); };
+
+  const set = f.c.setFuzzerShownValue(rule);
+  assert.equal(last().options.method, 'POST');
+  assert.deepEqual(JSON.parse(last().options.body), { session_id: 'session-a', rule });
+  assert.equal(f.els.fuzzerValueHead.hidden, false); assert.equal(f.els.fuzzerValueName.textContent, 'e"mail');
+  assert.equal(f.requests.length, 1, 'no value is asked for before the server knows the rule');
+  last().resolve(response(null, 204)); await set;
+  // The request without an answer has none to read.
+  assert.deepEqual(asked(), ['tx-0', 'tx-2']);
+  assert.deepEqual(cells(), [[0, '…'], [1, '-'], [2, '…']]);
+  await answer({ 'tx-0': 'zoe <b>', 'tx-2': null });
+  assert.deepEqual(cells(), [[0, 'zoe &lt;b&gt;'], [1, '-'], [2, '-']]);
+  assert.equal(f.requests.length, 2, 'the rows below are not read');
+
+  f.sort('value');
+  assert.deepEqual(asked(), ['tx-3', 'tx-4']);
+  await answer({ 'tx-3': 'ann2', 'tx-4': 'ann10' });
+  assert.deepEqual(asked(), ['tx-5']);
+  await answer({ 'tx-5': 'ben' });
+  assert.deepEqual(indexes(f), [3, 4, 5, 0, 1, 2], 'in natural order, those without a value last');
+  const reads = f.requests.length;
+  f.c.renderFuzzer();
+  assert.equal(f.requests.length, reads, 'a value is read once');
+
+  // The × takes it away, and the order that needed it.
+  const removed = f.els.fuzzerResultsHead.dispatch('click', { target: { closest: selector => selector === '#fuzzerValueRemove' ? {} : null } });
+  assert.equal(JSON.parse(last().options.body).rule, null);
+  assert.equal(f.els.fuzzerValueHead.hidden, true);
+  assert.deepEqual(indexes(f), [0, 1, 2, 3, 4, 5]);
+  last().resolve(response(null, 204)); await removed;
+
+  // It comes with a saved run. A failed read says nothing of the value.
+  f.c.setFuzzerAttackRecord({ ...run('run-w'), shown_value: rule }); f.c.renderFuzzer();
+  last().resolve(response('no', 500)); await tick();
+  assert.deepEqual(cells(), [[0, '…'], [1, '…']]);
+  // Another window took it away meanwhile.
+  f.c.renderFuzzer(); last().resolve(response('', 404)); await tick();
+  assert.equal(f.els.fuzzerValueHead.hidden, true);
+
+  const refused = f.c.setFuzzerShownValue(rule);
+  last().resolve(response('no', 400)); await refused;
+  assert.equal(f.els.fuzzerValueHead.hidden, true); assert.equal(f.toasts.length, 1);
 });

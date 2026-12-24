@@ -204,12 +204,13 @@ function loadFunctions(names, globals = {}) {
   // Parts of the Fuzzer and of Sequence that other parts of them call.
   for (const [callers, called] of [
     [["visibleFuzzerResults", "renderFuzzerResultsVirtual"], ["fuzzerResultOdd", "fuzzerResultMetric"]],
-    [["renderEmptyFuzzerResults", "renderFuzzerResultsVirtual"], ["syncFuzzerNoteColumn", "fuzzerShortNote"]],
+    [["renderEmptyFuzzerResults", "renderFuzzerResultsVirtual"], ["syncFuzzerColumns", "fuzzerShortNote", "readFuzzerShownValues"]],
     [["hideFuzzerDetailPanel", "selectFuzzerResultIndex", "showFuzzerResultDetail"], ["showFuzzerDetailPanel"]],
     [["renderFuzzerResultsWorkflow"], ["fuzzerCompareLabel"]],
     [["initFuzzerSetupControls"], ["askFuzzerPayloadMode", "offerFuzzerPayloads"]],
     [["renderFuzzerSetup"], ["displayHost", "defaultSummaryPortForScheme", "extractHostPort"]],
-    [["fuzzerSetupPreflight", "syncFuzzerNoteColumn"], ["jsonArray"]],
+    [["fuzzerSetupPreflight", "syncFuzzerColumns"], ["jsonArray"]],
+    [["syncFuzzerColumns", "visibleFuzzerResults"], ["fuzzerShownValues", "fuzzerShownValue", "fuzzerResultsWorkflowState", "currentSessionId"]],
     [["markSequenceDraftDirty", "renderSequencePanel"], ["syncSequenceSaveButton"]],
     [["openFirstSequence", "selectSequence", "deleteSequence"], ["openLastSequenceRun"]],
   ]) {

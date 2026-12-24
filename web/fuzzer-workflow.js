@@ -553,7 +553,74 @@
     };
   }
 
-  const api = Object.freeze({ MARKER, BYTE_A7, BYTE_24, limits, presets, payloadLines, payloadText, validatePayloads, numericRange, candidates, replaceSelection, clearPositions, clearRequestPositions, removeRequestSelection, markRequestSelection, encodeUrlPayload, planRequests, showBinaryBody, storeBinaryBody, binaryBodyOriginals, expandTemplate, preflight });
+  // ── The value a column of the results shows ──
+
+  const literally = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+
+  // What stands before a selected value, as a pattern: the name before a `:` or
+  // a `=`, the tag, or the last word or sign on its line. `open` is the quote
+  // the value stands in.
+  function valueLead(text, from) {
+    const before = text.slice(0, from), line = before.slice(before.lastIndexOf("\n") + 1).slice(-400);
+    const named = /([^\s"'<>&?;,=:{}()[\]]+)(["']?)\s*([:=])\s*(["']?)$/.exec(line);
+    if (named) {
+      const [found, name, quote, sign, open] = named;
+      return { name, open, at: from - found.length, pattern: `${/^\w/.test(name) ? "\\b" : ""}${literally(name)}${quote}\\s*${sign}\\s*` };
+    }
+    const found = (/<[^<>]*>\s*$/.exec(line) || /[\w-]+\s*$/.exec(line) || /[^\w\s]\s*$/.exec(line))?.[0]
+      // The first on its line. A pane lays JSON out anew, so there the sign counts.
+      || /(?:[[,]|\n)\s*$/.exec(before)?.[0];
+    if (!found) return { open: "", at: 0, pattern: "^\\s*" };
+    const lead = found[0] === "\n" ? "\\n" : literally(found.trimEnd()), isWord = /^\w/.test(found);
+    return { open: "", at: from - found.length, pattern: isWord ? `\\b${lead}${/\s$/.test(found) ? "\\s+" : ""}` : `${lead}\\s*` };
+  }
+
+  // Takes the text at `from`…`to` out of any response like this one: what
+  // stands before it, counted from the start, and then the value to its end.
+  // Where another kind of value stands at that place it takes none, and does
+  // not go on to a later one: that is somebody else's.
+  function valuePattern(text, from, to) {
+    const value = text.slice(from, to), next = text[to] ?? "\n", lead = valueLead(text, from);
+    let earlier = 0;
+    for (const found of text.matchAll(new RegExp(lead.pattern, "g"))) {
+      if (found.index >= lead.at) break;
+      earlier += 1;
+    }
+    if (earlier > 500) throw new Error("Too many like it stand before this value. Select one nearer to the start.");
+    const ends = "\\s\"'<>,;&}\\])", isWord = !new RegExp(`[${ends}]`).test(value);
+    // `ann` of `ann@example.com` ends at the @.
+    const until = new RegExp(`[${ends}\\w]`).test(next) && (isWord || next === "\n") ? "" : next.replace(/[\]\\^-]/, "\\$&");
+    const taken = next === '"' ? '(?:[^"\\\\]|\\\\.)*' : next === "'" || next === "<" ? `[^${next}]*`
+      : `[^${isWord ? ends : "\\r\\n"}${until}]+`;
+    const skipped = earlier ? `(?:${lead.pattern}[\\s\\S]*?){${earlier}}` : "";
+    return { name: lead.name, pattern: `${skipped}${lead.pattern}(?:${lead.open}(${taken})|)` };
+  }
+
+  /** The rule that takes the selected value out of a response, as a step of a
+   * Sequence has one. `text` is the response as its pane shows it. */
+  function valueRule(text, from, to) {
+    if (from < 0) from = to = 0;
+    while (from < to && /\s/.test(text[from])) from += 1;
+    while (from < to && /\s/.test(text[to - 1])) to -= 1;
+    // With its quotes or without them it is the same value.
+    if (to - from > 2 && text[from] === '"' && text[to - 1] === '"') { from += 1; to -= 1; }
+    if (from === to || text.slice(from, to).includes("\n")) throw new Error("Select one value on one line.");
+    const blank = text.indexOf("\n\n"), headEnd = blank < 0 ? text.length : blank;
+    if (from >= headEnd) {
+      const body = headEnd + 2;
+      const { name, pattern } = valuePattern(text.slice(body), from - body, to - body);
+      return { variable_name: name || "Value", source: "response_body", pattern, group: 1 };
+    }
+    const start = text.lastIndexOf("\n", from - 1) + 1, line = text.slice(start).split("\n", 1)[0];
+    const [head, header] = /^([^:\s]+):\s*/.exec(line) || [];
+    if (!start || !head || from < start + head.length) throw new Error("Select a value in a header or in the body.");
+    const rule = { variable_name: header, source: "response_header", pattern: header, group: 1 };
+    if (from === start + head.length && to === start + line.length) return rule;
+    const { name, pattern } = valuePattern(line.slice(head.length), from - start - head.length, to - start - head.length);
+    return { ...rule, variable_name: name || header, pattern: `${header}: ${pattern}` };
+  }
+
+  const api = Object.freeze({ MARKER, BYTE_A7, BYTE_24, limits, presets, payloadLines, payloadText, validatePayloads, numericRange, candidates, replaceSelection, clearPositions, clearRequestPositions, removeRequestSelection, markRequestSelection, encodeUrlPayload, planRequests, showBinaryBody, storeBinaryBody, binaryBodyOriginals, expandTemplate, preflight, valueRule });
   if (typeof module === "object" && module.exports) module.exports = api;
   if (root) root.SniperFuzzerWorkflow = api;
 })(typeof window !== "undefined" ? window : null);
