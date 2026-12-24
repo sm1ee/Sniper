@@ -36712,7 +36712,13 @@ function refreshWsHandshakeHeadersForTarget(tab) {
   tab.wsHandshakeText = "";
 }
 
-async function wsSend() {
+function wsSend() {
+  const sending = sendWsMessage();
+  state._wsSending = Promise.allSettled([state._wsSending, sending]);
+  return sending;
+}
+
+async function sendWsMessage() {
   const tab = getActiveReplayTab();
   if (!tab || tab.type !== "websocket" || tab.wsStatus !== "connected") return;
 
@@ -36765,6 +36771,9 @@ async function wsDisconnect() {
   const tab = getActiveReplayTab();
   if (!tab || tab.type !== "websocket") return;
 
+  // A message sent a moment ago may still wait for the save before it, and goes
+  // out before the close.
+  await state._wsSending;
   await cleanupWsReplayTab(tab, {
     markDisconnected: true,
     removeBackend: tab.wsStatus === "connecting",

@@ -157,3 +157,25 @@ for (const [name, refuse] of [
     assert.equal(f.effects.filter(effect => effect === "poll").length, 1);
   });
 }
+
+// The disconnect ended the connection while the message waited for the save
+// before it, and the message was dropped without a word.
+test("a message goes out before the disconnect that follows it at once", async () => {
+  const f = setup(), order = [];
+  for (const name of ["wsSend", "sendWsMessage"]) {
+    const source = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}$`, "m"));
+    if (source) vm.runInContext(source[0], f.context);
+  }
+  Object.assign(f.context, {
+    normalizeWsMessageType: (type) => type, wsReplayBodyForSend: (body) => body,
+    fetch: async (url, options) => { order.push([url, JSON.parse(options.body).body]); return { ok: true }; },
+    disconnectWsReplayBackend: async () => { order.push(["disconnect"]); return { ok: true }; },
+  });
+  Object.assign(f.els, { wsMessageEditor: { value: "last words" }, wsMessageType: { value: "text" } });
+  f.a.wsStatus = "connected"; f.a.wsSessionId = "session-a";
+  const running = [f.context.wsSend(), f.context.wsDisconnect()];
+  for (let turn = 0; turn < 10; turn += 1) { f.preflights.forEach((save) => save.resolve(10)); await settled(); }
+  await Promise.all(running);
+  assert.deepEqual(order, [["/api/replay/ws-send", "last words"], ["disconnect"]]);
+  assert.equal(f.a.wsStatus, "disconnected");
+});
