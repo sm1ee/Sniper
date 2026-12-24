@@ -141,7 +141,8 @@ for (const action of ["Escape", "Cancel", "backdrop", "confirm"]) {
     assert.match(modal.innerHTML, /role="(?:alert)?dialog"/);
     assert.match(modal.innerHTML, /aria-modal="true"/);
     assert.match(modal.innerHTML, /aria-describedby="confirm-dialog-message"/);
-    assert.match(modal.innerHTML, /id="confirm-dialog-message"/);
+    // A path can have no place to break, and the card hides what runs out of it.
+    assert.match(modal.innerHTML, /id="confirm-dialog-message" style="[^"]*overflow-wrap: anywhere;/);
     if (action === "Escape") f.key("Escape");
     else if (action === "backdrop") modal.dispatch("click");
     else f.key("Enter", action === "confirm" ? ok : cancel);

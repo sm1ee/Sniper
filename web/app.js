@@ -13043,7 +13043,7 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
         <h3 style="margin:0; font-size: var(--font-md);">${escapeHtml(title)}</h3>
       </div>
       <div class="modal-body" style="padding: 16px 20px;">
-        <p id="confirm-dialog-message" style="margin:0; white-space: pre-line; color: var(--text-dim);">${escapeHtml(message)}</p>
+        <p id="confirm-dialog-message" style="margin:0; white-space: pre-line; overflow-wrap: anywhere; color: var(--text-dim);">${escapeHtml(message)}</p>
       </div>
       <div style="display:flex; justify-content:flex-end; gap:8px; padding: 12px 20px; border-top: 1px solid var(--line);">
         <button class="secondary-action confirm-dialog-cancel" type="button" style="min-height:34px; padding:0 14px; font-size:var(--font-xs);">${escapeHtml(cancelLabel)}</button>
