@@ -109,7 +109,7 @@ for (const operation of ['create', 'view', 'delete']) {
       assert.equal(f.toasts.length, 0);
       // The mark stays on the session on screen, wherever the proxy records.
       assert.match(f.els.dashboardSessionsBody.innerHTML, /session-active" data-id="session-a"/);
-    } else assert.match(f.toasts[0][0], /may have completed/);
+    } else assert.match(f.toasts[0][0], /^Could not tell whether that worked\. Check the list/);
   });
 
   for (const failure of ['network', 'body']) {
@@ -138,7 +138,7 @@ for (const operation of ['create', 'view', 'delete']) {
       assert.equal(f.state.sessions, rows); assert.equal(f.state.activeSession, owner); assert.equal(f.state.replayTabs, tabs);
       if (operation === 'view') assert.equal(f.toasts.length, 0);
       else {
-        assert.match(f.toasts[0][0], /may have completed.*could not be refreshed.*Keep a copy of unsaved edits.*Reload sessions/);
+        assert.match(f.toasts[0][0], /^Could not tell whether that worked\. Reload sessions before/);
         assert.equal(f.warnings.length, 1);
       }
       assert.equal(f.requests.length, 2); assert.equal(f.reloads.length, 0);

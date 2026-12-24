@@ -4036,8 +4036,8 @@ async function reconcileSessionsAfterActionError(sessionId, workspaceGeneration)
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration) return;
   showToast(
     readFailed
-      ? "The session action may have completed, but the session list could not be refreshed. Keep a copy of unsaved edits, then use Reload sessions before trying again."
-      : "The session action may have completed. Check the session list before trying again.",
+      ? "Could not tell whether that worked. Reload sessions before you try again."
+      : "Could not tell whether that worked. Check the list before you try again.",
     "error",
     7000,
   );
@@ -4056,9 +4056,9 @@ async function reconcileSessionsAfterCompletedAction() {
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration) return;
   showToast(
     readFailed
-      ? "The session action completed, but the session list could not be refreshed. Your current workspace is still open. Keep a copy of unsaved edits, then use Reload sessions to reconcile."
-      : "The session action completed. Your current workspace is still open. Check the session list before continuing.",
-    "error",
+      ? "Done, but the list is old. Reload sessions."
+      : "Done. This session is still open.",
+    readFailed ? "error" : "info",
     7000,
   );
 }
@@ -5115,7 +5115,7 @@ async function runQueuedWorkspaceStateSaves(options = {}) {
           // A correction may arrive while the refused POST is in flight. It
           // still deserves its own save; only unchanged invalid data is stopped.
           if (workspaceSaveVersion !== version) continue;
-          showToast(`Workspace was not saved: ${error.message.replace(/[.\s]*$/, ".")} Keep the app open and correct the draft before closing.`, "error", 10000);
+          showToast(`Not saved: ${error.message.replace(/[.\s]*$/, ".")} Correct it before you close Sniper.`, "error", 10000);
           throw error;
         }
         workspaceSaveTimer = window.setTimeout(() => {
@@ -5225,7 +5225,7 @@ function boundWorkspaceSnapshotForSave(snapshot) {
   // Responses can be reacquired; request history may contain the only copy of
   // an edited request. Refuse the save rather than silently discard that work.
   if (utf8ByteLength(JSON.stringify(bounded)) > WORKSPACE_SAVE_SAFE_BYTES) {
-    const error = new Error("Workspace requests and history exceed the safe save budget. Close unneeded Replay tabs or reduce request sizes. Request history was not removed.");
+    const error = new Error("The Replay tabs and their history are too large together. Close tabs or make requests smaller. No history was removed.");
     error.workspaceValidation = true;
     throw error;
   }
@@ -5234,7 +5234,7 @@ function boundWorkspaceSnapshotForSave(snapshot) {
   // once, and again only after a save had nothing to leave out.
   if (dropped && !workspaceResponseTrimNoticeShown) {
     showToast(
-      "A large replay response was not saved to keep the workspace under its size limit.",
+      "A response too large to keep was left out of the saved tabs.",
       "warning",
       6000,
     );
@@ -5314,7 +5314,7 @@ class WorkspaceStateConflictError extends Error {
   constructor(latest) {
     const commitUncertain = latest?.code === "WORKSPACE_COMMIT_UNCERTAIN";
     super(commitUncertain
-      ? "Workspace save could not be confirmed. Keep a copy of newer edits, then reload the app before retrying."
+      ? "Could not tell whether your tabs were saved. Copy newer edits, then restart Sniper."
       : "Workspace state revision conflict");
     this.name = "WorkspaceStateConflictError";
     this.latest = latest;
@@ -6194,7 +6194,7 @@ function canLeaveSessionAfterDraftPreflight({ externalSessionChanged = false } =
     && !hasPendingWorkspaceStateSave() && !workspaceSaveConflictPending
     && !state._pendingAnnotations?.size && !state._annotationInFlight?.size) return true;
   showToast(
-    `${externalSessionChanged ? "The active session changed. " : ""}Unsaved drafts arrived while preparing the session change. Your current workspace is still open. Save or discard the drafts before trying again.`,
+    `Session not changed${externalSessionChanged ? " here" : ""}: you have unsaved edits. Save or discard them first.`,
     "error",
     7000,
   );
@@ -28018,7 +28018,7 @@ async function closeRepeaterTab(id, pendingRename = null, close = { tabs: [] }) 
       // A local/server validation rejection is known not to have committed.
       // Keep this requested close so multiple oversized tabs can be removed,
       // without an incorrect uncertain-commit barrier preventing recovery.
-      showToast("Tab closed locally, but the workspace is still unsaved. Close more unneeded tabs or correct oversized drafts before closing the app.", "error", 10000);
+      showToast("Tab closed, but not saved yet. Close other large tabs before you quit.", "error", 10000);
       return;
     }
     // A failed POST may already have reached disk. Preserve newer local/remote
@@ -28055,7 +28055,7 @@ async function closeRepeaterTab(id, pendingRename = null, close = { tabs: [] }) 
       showWorkspaceConflictError(error, "closing the tab was not saved and the tab is back");
     } else {
       showToast(
-        "Replay tab close could not be confirmed. The tab is restored locally; changes are unsaved. Copy local edits before reloading the workspace to reconcile.",
+        "Could not close the tab for sure, so it is back. Copy your edits, then restart Sniper.",
         "error", 7000,
       );
     }

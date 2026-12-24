@@ -349,7 +349,7 @@ function setupCompletedAction() {
     f.succeed(next, f.rows(owner)); await tick();
     assert.equal(f.requests.length, next + 1, 'completed action may only refresh rows, never reload or retry');
     assert.equal(await action.pending, undefined);
-    assert.match(f.toasts.at(-1)[0], /action completed.*current workspace is still open/);
+    assert.match(f.toasts.at(-1)[0], /^Done\. This session is still open\.$/);
   };
   return f;
 }
@@ -427,7 +427,7 @@ for (const failure of ['network', 'HTTP', 'shape']) test(`completed action list-
   else if (failure === 'HTTP') f.requests[1].resolve({ ok: false });
   else f.succeed(1, { invalid: true });
   assert.equal(await action.pending, undefined); f.assertRetained(before);
-  assert.match(f.toasts.at(-1)[0], /action completed.*could not be refreshed.*Keep a copy.*Reload sessions/);
+  assert.match(f.toasts.at(-1)[0], /^Done, but the list is old\. Reload sessions\.$/);
   assert.equal(f.warnings.length, 1); assert.equal(f.requests.length, 2);
 });
 test('a newer workspace supersedes completed-action row refresh without stale feedback', async () => {
@@ -481,7 +481,7 @@ test('completed-action reconciliation cannot overwrite a newer accepted session 
   assert.equal(f.requests.length, 3);
   assert.equal(await action.pending, undefined);
   f.assertRetained(before); assert.equal(f.state.sessions.find(row => row.active).id, 'session-c');
-  assert.equal(f.requests.length, 3); assert.match(f.toasts.at(-1)[0], /action completed.*current workspace is still open/);
+  assert.equal(f.requests.length, 3); assert.match(f.toasts.at(-1)[0], /^Done\. This session is still open\.$/);
 });
 
 for (const operation of ['create', 'view']) test(`${operation}: a real post-dispatch pin save prevents the action from resetting its workspace`, async () => {
@@ -777,7 +777,7 @@ for (const operation of ['create', 'view', 'external']) for (const editor of ['s
       'unsaved metadata must stop before session mutation or reconciliation');
     assert.equal(await action.pending, undefined); f.assertRetained(before);
     assert.deepEqual(field.snapshot(), metadata); assert.equal(metadata.dirty, true);
-    assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*draft|draft.*unsaved/i);
+    assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*(draft|edits)|draft.*unsaved/i);
   });
 }
 
@@ -807,7 +807,7 @@ for (const operation of ['create', 'view', 'external']) for (const draft of ['wo
       }
       assert.equal(f.requests.some(request => request.url.startsWith('/api/sessions')), false);
       assert.equal(await action.pending, undefined); f.assertRetained(before);
-      assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*draft|draft.*unsaved/i);
+      assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*(draft|edits)|draft.*unsaved/i);
       if (draft === 'workspace') assert.equal(f.context.workspaceSaveDirty, true);
       else {
         assert.equal(f.state._pendingAnnotations.get('synthetic-note').payload.user_note, 'Synthetic unsaved note');
@@ -905,7 +905,7 @@ for (const operation of ['create', 'view']) {
       assert.equal(await action.pending, undefined); f.assertRetained(before);
       if (draft === 'partial text') {
         assert.equal(f.old.requestText, 'GET /pending-action-draft HTT'); assert.equal(f.context.workspaceSaveDirty, true);
-        assert.match(f.toasts.at(-1)[0], /unsaved.*draft/i);
+        assert.match(f.toasts.at(-1)[0], /unsaved.*(draft|edits)/i);
       } else {
         assert.equal(f.old.targetPort, '443'); assert.equal(f.els.replayPortInput.value, '8x');
         assert.match(f.toasts.at(-1)[0], /draft is still here/);

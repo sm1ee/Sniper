@@ -49,7 +49,7 @@ const check=(name,yes,detail={})=>{assert.ok(yes,name);report.checks.push({name,
  // Controlled native validation failure outside the new request guard.
  f.a.notice='N'.repeat(2097153);c.scheduleWorkspaceStateSave();const postBefore=report.requests.length;
  await assert.rejects(c.flushWorkspaceState(),/replay tab notice cannot exceed 2097152 bytes/);
- check('native validation400 is visible and does not retry unchanged snapshot',report.requests.length===postBefore+1&&report.requests.at(-1).status===400&&c.workspaceSaveDirty&&c.workspaceSaveTimer===null&&!report.timers.includes(1000)&&f.toasts.at(-1)[0].startsWith('Workspace was not saved:'));
+ check('native validation400 is visible and does not retry unchanged snapshot',report.requests.length===postBefore+1&&report.requests.at(-1).status===400&&c.workspaceSaveDirty&&c.workspaceSaveTimer===null&&!report.timers.includes(1000)&&f.toasts.at(-1)[0].startsWith('Not saved:'));
  const event={type:'beforeunload',preventDefault(){this.prevented=true;}};c.flushWorkspaceStateOnUnload(event);check('failed save still requests unload protection',event.prevented===true&&f.beacons.length===0);
  console.log(JSON.stringify({phase:'restart-ready',revision:good.revision,tabId:f.a.id}));
  input.url=JSON.parse((await lines.next()).value).url;readline.close();

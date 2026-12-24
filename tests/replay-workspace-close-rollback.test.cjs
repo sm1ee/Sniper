@@ -152,7 +152,7 @@ test('failure keeps conflict latest, cancels timers and blocks autosave and unlo
   const event = { type: 'beforeunload', preventDefault() { this.prevented = true; } };
   f.context.flushWorkspaceStateOnUnload(event);
   assert.equal(event.prevented, true); assert.equal(f.requests.length, 1); assert.equal(f.beacons.length, 0);
-  assert.match(f.toasts.at(-1)[0], /restored locally; changes are unsaved/);
+  assert.match(f.toasts.at(-1)[0], /so it is back\. Copy your edits/);
 });
 
 test('a close refused by a newer workspace is saved again on it', async () => {
