@@ -171,7 +171,8 @@ fn tool_list() -> Vec<Value> {
             true,
             "Requests captured in this session, newest first: number, method, URL, status, type and size. \
              To read client code, search `mime` javascript for what matters in it, such as postMessage, innerHTML or location, \
-             then give `request` for every place in one file.",
+             then give `request` for every place in one file. \
+             What was relayed over TCP and UDP is in `action`: tcp.list and tcp.get.",
             json!({
                 "contains": text("Text to find in URLs, headers and bodies. Shows where it is, and which request had it first."),
                 "query": text("Text to find in the method, host, path, status or type, or the beginning of a URL."),

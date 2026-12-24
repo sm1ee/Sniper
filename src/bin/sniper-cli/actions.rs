@@ -13,6 +13,7 @@ use sniper::{
     },
     sequence::{ExtractionRule, ExtractionSource, SequenceStep},
     session::SessionListing,
+    tcp_capture::{Direction, Protocol, TcpConnection, TcpSource},
 };
 
 use super::*;
@@ -105,9 +106,31 @@ const CONTENT: &[(&str, &str)] = &[
     ),
 ];
 
-/// Operations that print all they have, a tab with the bodies it holds. The
-/// agent reads them as rows, and `from` goes on.
-const LISTS: &[&str] = &["session.list", "replay.list"];
+/// Operations that print all they have: a tab with the bodies it holds, a
+/// connection as pieces of base64. The agent reads them in parts, and these
+/// fields, which the command line does not have, go on.
+const READ_ON: &[(&str, &[(&str, &str)])] = &[
+    ("session.list", ROW),
+    ("replay.list", ROW),
+    ("tcp.list", ROW),
+    (
+        "tcp.get",
+        &[
+            (
+                "turn",
+                "Read on from this turn, as the last line of an answer says.",
+            ),
+            (
+                "from",
+                "With `turn`: read on in it from this character, or byte of a binary one.",
+            ),
+        ],
+    ),
+];
+const ROW: &[(&str, &str)] = &[(
+    "from",
+    "The row to read on from, as the last line of an answer says.",
+)];
 /// Rows of a list in one answer.
 const LIST_ROWS: usize = 100;
 
@@ -126,8 +149,9 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     ("`scope service-map --all-rows`", "the service_map tool"),
     ("`capture http annotate`", "capture.http.annotate"),
     (
-        "bytes as base64 chunks",
-        "chunks, as text or the first bytes as hex,",
+        "its captured bytes as base64 chunks in the order they were read, each with its \
+         direction and offset, and the reads intercept held",
+        "what each side sent, in turns, as text or as hex, and what Intercept changed or dropped",
     ),
     (
         "the bytes as base64",
@@ -437,8 +461,17 @@ fn fields(spec: &CliOperationSpec) -> Vec<String> {
                 || ["tab_id", "label", "group"].contains(&name.as_str())
         })
         .cloned()
-        .chain(LISTS.contains(&spec.operation).then(|| "from".to_string()))
+        .chain(
+            read_on(spec.operation)
+                .iter()
+                .map(|(name, _)| name.to_string()),
+        )
         .collect()
+}
+
+fn read_on(operation: &str) -> &'static [(&'static str, &'static str)] {
+    let found = READ_ON.iter().find(|(name, _)| *name == operation);
+    found.map_or(&[], |(_, fields)| fields)
 }
 
 fn takes_content(operation: &str) -> Option<&'static str> {
@@ -483,8 +516,8 @@ fn help_text(spec: &CliOperationSpec) -> String {
     let required = schema["required"].as_array();
     let mut text = format!("{}\n\nFields:\n", spec.description);
     for name in fields(spec) {
-        if name == "from" && LISTS.contains(&spec.operation) {
-            text += "- from: The row to read on from, as the last line of an answer says.\n";
+        if let Some((_, what)) = read_on(spec.operation).iter().find(|(own, _)| *own == name) {
+            text += &format!("- {name}: {what}\n");
             continue;
         }
         let property = &schema["properties"][&name];
@@ -1018,6 +1051,15 @@ impl Tools {
         if Value::Object(input.clone()).to_string().contains(HIDDEN) {
             bail!("a hidden value cannot be given here: leave the field out");
         }
+        let mut places = HashMap::new();
+        for (name, _) in read_on(operation) {
+            if let Some(place) = input.remove(*name) {
+                let place = place.as_u64();
+                let place = place.with_context(|| format!("`{name}` is a number"))?;
+                places.insert(*name, usize::try_from(place)?);
+            }
+        }
+        let going_on = |name: &str| places.get(name).copied();
         // The id of a template is a name, which may be digits alone.
         if !operation.starts_with("templates.") {
             self.name_ids(&mut input).await?;
@@ -1046,13 +1088,21 @@ impl Tools {
             }
             None => None,
         };
-        let mut data = match LISTS.contains(&operation) {
-            true => json!(self.list(operation, input.get("from")).await?),
-            false => {
+        let (from, turn) = (going_on("from"), going_on("turn"));
+        let mut data = match operation {
+            "session.list" | "replay.list" | "tcp.list" => {
+                json!(self.list(operation, input, from.unwrap_or(0)).await?)
+            }
+            _ => {
                 self.operate(operation, &Value::Object(input), content)
                     .await?
             }
         };
+        if let "tcp.get" | "tcp.replay" = operation {
+            let connection = serde_json::from_value(data)?;
+            let read = self.connection(&connection, turn.unwrap_or(1), from.unwrap_or(0));
+            data = json!(read.await?);
+        }
         if operation == "capture.browser.list" {
             let shared: Value = self.get("/api/browser/share-sign-ins").await?;
             data = json!({ "share_sign_ins": shared["enabled"], "browsers": data });
@@ -1086,13 +1136,22 @@ impl Tools {
         })
     }
 
-    /// The Replay tabs or the sessions, one line each.
-    async fn list(&self, operation: &str, from: Option<&Value>) -> Result<String> {
-        let from = match from {
-            Some(from) => from.as_u64().context("`from` is a number")? as usize,
-            None => 0,
-        };
-        let rows: Vec<String> = if operation == "session.list" {
+    /// The Replay tabs, the sessions or the relayed connections, one line each.
+    async fn list(
+        &self,
+        operation: &str,
+        input: serde_json::Map<String, Value>,
+        from: usize,
+    ) -> Result<String> {
+        let mut note = "";
+        let rows: Vec<String> = if operation == "tcp.list" {
+            let mut found = self.operate(operation, &Value::Object(input), None).await?;
+            if found["truncated"] == true {
+                note = "\nThe search stopped at its limit: older connections were not searched.";
+            }
+            let found: Vec<TcpConnection> = serde_json::from_value(found["connections"].take())?;
+            found.iter().map(connection_text).collect()
+        } else if operation == "session.list" {
             let mut sessions: Vec<SessionListing> = self.get("/api/sessions").await?;
             let doing: Vec<Value> = self.get("/api/sessions/activity").await?;
             // What captured last, as the list in the window sorts by use.
@@ -1119,7 +1178,7 @@ impl Tools {
         let total = rows.len();
         let shown: Vec<_> = rows.into_iter().skip(from).take(LIST_ROWS).collect();
         let end = from + shown.len();
-        Ok(match (total, shown.len()) {
+        let text = match (total, shown.len()) {
             (0, _) => "There is none.".to_string(),
             (_, 0) => format!("There are {total}."),
             _ if end < total => format!(
@@ -1127,7 +1186,118 @@ impl Tools {
                 shown.join("\n")
             ),
             _ => shown.join("\n"),
-        })
+        };
+        Ok(text + note)
+    }
+
+    /// What was relayed on one connection, in turns: all that one side sent
+    /// until the other did. A value can lie across two reads, so a turn is
+    /// looked at whole before a part of it is shown.
+    async fn connection(
+        &self,
+        connection: &TcpConnection,
+        turn: usize,
+        from: usize,
+    ) -> Result<String> {
+        // No text has it, once it is taken out.
+        const END: &str = "\n\u{e000}\n";
+        let side = |direction| match direction {
+            Direction::ClientToServer => "to the server",
+            Direction::ServerToClient => "back",
+        };
+        let mut turns: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut last = None;
+        for chunk in &connection.chunks {
+            let bytes = STANDARD.decode(&chunk.data_base64)?;
+            // A datagram is one by itself.
+            let goes_on = last == Some(chunk.direction) && connection.protocol == Protocol::Tcp;
+            match turns.last_mut().filter(|_| goes_on) {
+                Some((_, sent)) => sent.extend(bytes),
+                None => turns.push((side(chunk.direction).to_string(), bytes)),
+            }
+            last = Some(chunk.direction);
+        }
+        for event in &connection.intercept_events {
+            let did = match event.edited {
+                true => "changed",
+                false if event.state == "dropped" => "dropped",
+                false => continue,
+            };
+            let held = event.original_base64.as_deref().unwrap_or_default();
+            let way = side(event.direction);
+            let what = format!("{way}, {did} in Intercept, as it was before");
+            turns.push((what, STANDARD.decode(held)?));
+        }
+        let mut text = connection_text(connection) + "\n";
+        if turns.is_empty() {
+            return Ok(text + "No bytes were recorded.");
+        }
+        let first = turn.max(1) - 1;
+        if first >= turns.len() {
+            bail!("it has {} turns", turns.len());
+        }
+        let (mut room, mut texts, mut binary) = (BODY_PART, Vec::new(), Vec::new());
+        let mut page = Vec::new();
+        for (at, (what, bytes)) in turns.iter().enumerate().skip(first) {
+            if room == 0 || from > 0 && !page.is_empty() {
+                break;
+            }
+            let plain = std::str::from_utf8(bytes).ok().filter(|text| {
+                !text.contains(|it: char| it.is_control() && !matches!(it, '\t' | '\r' | '\n'))
+            });
+            let takes = match plain {
+                Some(plain) => {
+                    let plain = plain.replace('\u{e000}', "\u{fffd}");
+                    let answer = plain.trim();
+                    let asked = at
+                        .checked_sub(1)
+                        .and_then(|before| asks_for(&turns[before].1));
+                    texts.push(match asked.is_some_and(|name| tells(&name, answer, true)) {
+                        true => plain.replace(answer, &self.stand_in(answer)),
+                        false => self.raw_text(&plain, true),
+                    });
+                    plain.chars().count()
+                }
+                None => {
+                    binary.push(bytes.clone());
+                    // A row of hex is about five times as long.
+                    bytes.len().clamp(16, BYTES_PART) * 6
+                }
+            };
+            page.push((what, bytes.len(), plain.is_some(), room));
+            room = room.saturating_sub(takes);
+        }
+        let texts = self.hide(&texts.join(END)).await?;
+        let mut texts = texts.split(END);
+        let mut binary = self.bytes_text(&binary, from).await?.into_iter();
+        for (at, (what, length, is_text, room)) in page.iter().enumerate() {
+            let number = first + at + 1;
+            let (part, end, total) = if *is_text {
+                let whole = texts.next().unwrap_or_default();
+                let part: String = whole.chars().skip(from).take(*room).collect();
+                let end = from + part.chars().count();
+                (part, end, whole.chars().count())
+            } else {
+                let part = binary.next().unwrap_or_default();
+                (part, from.saturating_add(BYTES_PART).min(*length), *length)
+            };
+            text += &format!("\n{number}. {what}, {length} bytes:\n{part}\n");
+            if end < total {
+                text += &format!("[`turn`: {number} with `from`: {end} goes on in it.]\n");
+            }
+        }
+        if connection.capture_truncated {
+            text += "\nSniper recorded only the beginning of this connection.\n";
+        }
+        let end = first + page.len();
+        if end < turns.len() {
+            text += &format!(
+                "\n[{end} of {} turns. `turn`: {} goes on.]",
+                turns.len(),
+                end + 1
+            );
+        }
+        Ok(text)
     }
 
     /// Runs one operation of this program in a process of its own: it prints
@@ -1392,6 +1562,56 @@ fn tab_text(tab: &ReplayTabState) -> String {
         text += ", pinned";
     }
     text
+}
+
+/// What a prompt at the end of a turn asks for, as in `Password: `.
+fn asks_for(turn: &[u8]) -> Option<String> {
+    let end = &turn[turn.len().saturating_sub(80)..];
+    let end = String::from_utf8_lossy(end);
+    let words = end.trim_end().strip_suffix(':')?;
+    words.split_whitespace().next_back().map(str::to_string)
+}
+
+/// A relayed connection in a list, without its bytes.
+fn connection_text(of: &TcpConnection) -> String {
+    let protocol = match of.protocol {
+        Protocol::Tcp => "TCP",
+        Protocol::Udp => "UDP",
+    };
+    let mut facts = Vec::new();
+    match of.source {
+        TcpSource::Listener if of.local_port != 0 => {
+            facts.push(format!("listener port {}", of.local_port));
+        }
+        TcpSource::Listener | TcpSource::Unknown => {}
+        TcpSource::Replay => facts.push("sent from Sniper".to_string()),
+        TcpSource::Connect => facts.push("a CONNECT tunnel".to_string()),
+        TcpSource::Passthrough => facts.push("a passthrough tunnel".to_string()),
+    }
+    if of.client_tls || of.server_tls {
+        facts.push("TLS".to_string());
+    }
+    facts.push(match &of.failure {
+        Some(why) => format!(
+            "{} ({})",
+            of.status,
+            json!(why).as_str().unwrap_or_default()
+        ),
+        None => of.status.clone(),
+    });
+    let time = of.started_at.format("%Y-%m-%d %H:%M:%S UTC");
+    let from = match of.source {
+        TcpSource::Replay => String::new(),
+        _ => format!(" from {}", of.peer),
+    };
+    format!(
+        "{protocol} {}{from}: {}, {} bytes to the server, {} back, {time}, id {}",
+        of.target,
+        facts.join(", "),
+        of.client_bytes,
+        of.server_bytes,
+        of.id
+    )
 }
 
 /// An origin as History writes it, with no default port.

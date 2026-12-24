@@ -2913,6 +2913,110 @@ async fn a_random_value_whose_name_says_nothing_is_hidden() {
     }
 }
 
+/// The answer of tcp.get was one piece of base64 for each read, so a value that
+/// lay across two of them was shown, and a long one could not be read on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relayed_connection_is_read_in_turns() {
+    use tokio::io::AsyncReadExt;
+    let fixture = Fixture::start().await;
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let long = "a line of the answer\r\n".repeat(1_000);
+    let binary: Vec<u8> = (0..600).map(|at| (at % 251) as u8).collect();
+    let answers = [
+        vec![b"Password: ".to_vec()],
+        // One value in two reads.
+        vec![b"access_token=\"tk81".to_vec(), b"Lmz0Qp\"\r\n".to_vec()],
+        vec![long.clone().into_bytes()],
+        vec![binary],
+    ];
+    tokio::spawn(async move {
+        let (mut client, _) = server.accept().await.unwrap();
+        let mut read = [0; 1024];
+        for answer in answers {
+            assert!(client.read(&mut read).await.unwrap() > 0);
+            for part in answer {
+                client.write_all(&part).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        // Until the client is gone.
+        while client.read(&mut read).await.is_ok_and(|read| read > 0) {}
+    });
+    let messages = ["USER alice\r\n", "hunter22\r\n", "LIST\r\n", "DATA\r\n"];
+    let messages = messages.map(|message| STANDARD.encode(message));
+    let relay = format!("/api/tcp/replay?session_id={}", fixture.session);
+    let relayed = json!({ "target_host": "127.0.0.1", "target_port": port, "tls": false,
+        "wait_ms": 400, "messages": messages });
+    let relayed: Value = fixture.post(&relay, &relayed).await.json().await.unwrap();
+    let (tools, _messages) = fixture.agent();
+    let action = |operation: &str, input: Value| {
+        let call = json!({ "operation": operation, "input": input });
+        let tools = tools.clone();
+        async move { tools.call("action", call).await.unwrap() }
+    };
+    let id = relayed["id"].as_str().unwrap();
+    for input in [json!({}), json!({ "contains": "USER alice" })] {
+        let list = action("tcp.list", input).await;
+        let row = format!("TCP 127.0.0.1:{port}: sent from Sniper, closed, ");
+        assert!(list.starts_with(&row), "{list}");
+        for part in [" 34 bytes to the server, ", id] {
+            assert!(list.contains(part), "{part}: {list}");
+        }
+    }
+    let none = action("tcp.list", json!({ "contains": "tk81Lmz0Qp" })).await;
+    assert_eq!(none, "There is none.");
+
+    let read = action("tcp.get", json!({ "id": id })).await;
+    for part in [
+        "\n1. to the server, 12 bytes:\nUSER alice\r\n".to_string(),
+        "\n2. back, 10 bytes:\nPassword: \n".to_string(),
+        format!("\n3. to the server, 10 bytes:\n{HIDDEN} 1]\r\n"),
+        format!("\n4. back, 27 bytes:\naccess_token=\"{HIDDEN} 2]\"\r\n"),
+        "\n5. to the server, 6 bytes:\nLIST\r\n".to_string(),
+        format!("\n6. back, {} bytes:\na line of the answer\r\n", long.len()),
+    ] {
+        assert!(read.contains(&part), "{part:?} in {read}");
+    }
+    assert!(
+        !read.contains("hunter22") && !read.contains("Lmz0Qp"),
+        "{read}"
+    );
+    assert!(
+        read.ends_with("[6 of 8 turns. `turn`: 7 goes on.]"),
+        "{read}"
+    );
+    // A long turn goes on where the answer says.
+    let from = read
+        .split("[`turn`: 6 with `from`: ")
+        .nth(1)
+        .expect("a place");
+    let from: usize = from.split(' ').next().unwrap().parse().unwrap();
+    let rest = action("tcp.get", json!({ "id": id, "turn": 6, "from": from })).await;
+    let whole = |read: &str| {
+        read.split("bytes:\n")
+            .last()
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let (first, rest) = (whole(&read), whole(&rest));
+    assert_eq!(first + rest.trim_end_matches('\n') + "\n", long);
+    let last = action("tcp.get", json!({ "id": id, "turn": 7 })).await;
+    assert!(last.contains("\n0000  00 01 02 03 "), "{last}");
+    assert!(
+        last.contains("[`turn`: 8 with `from`: 256 goes on in it.]"),
+        "{last}"
+    );
+    let more = action("tcp.get", json!({ "id": id, "turn": 8, "from": 256 })).await;
+    assert!(more.contains("\n0100  05 06 07 "), "{more}");
+    let past = json!({ "operation": "tcp.get", "input": { "id": id, "turn": 9 } });
+    let past = tools.call("action", past).await.unwrap_err();
+    assert!(past.contains("it has 8 turns"), "{past}");
+}
+
 /// The title of a finding names what its evidence is the value of.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_came_back_in_a_page_is_judged_by_the_name_in_the_title() {
