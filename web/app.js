@@ -1022,7 +1022,7 @@ for (const id of `
   filterMimeScript filterMimeJson filterMimeCss filterMimeImage filterMimeWebsocket filterMimeOther
   filterStatus2xx filterStatus3xx filterStatus4xx filterStatus5xx filterStatusOther
   filterHiddenExtensions filterPort colorTagFilter interceptQueueShell
-  interceptQueueSelectionStatus interceptTableBody interceptDetailTitle interceptDetailRetryButton
+  interceptQueueSelectionStatus interceptTableBody interceptDetailPanel interceptDetailTitle interceptDetailRetryButton
   interceptDetailStatus interceptRequestHighlight interceptRequestEditor interceptMeta
   interceptSearchInput interceptSearchMeta forwardInterceptButton dropInterceptButton
   interceptRequestTable responseInterceptTable responseInterceptTableBody
@@ -2222,11 +2222,12 @@ function bindEvents() {
     const saveBtn = event.target.closest("[data-rule-save]");
     if (saveBtn) { saveInterceptRuleFromRow(saveBtn.dataset.ruleSave).catch(handleInterceptRuleError); return; }
     const editBtn = event.target.closest("[data-rule-edit]");
-    if (editBtn) { editInterceptRule(editBtn.dataset.ruleEdit, { focusScope: true }); return; }
+    if (editBtn) editInterceptRule(editBtn.dataset.ruleEdit, { focusScope: true });
+  });
+  document.getElementById("interceptRulesList").addEventListener("dblclick", (event) => {
     const row = event.target.closest("[data-rule-id]");
-    if (!row || row.querySelector('[data-field="scope"]')) return;
-    if (event.target.closest("input, button, select, textarea, label, a")) return;
-    editInterceptRule(row.dataset.ruleId);
+    if (!row || row.querySelector('[data-field="scope"]') || event.target.closest("input, button, label")) return;
+    editInterceptRule(row.dataset.ruleId, { focusScope: true });
   });
   document.getElementById("interceptRulesList").addEventListener("change", (event) => {
     const toggle = event.target.closest("[data-rule-toggle]");
@@ -7832,20 +7833,18 @@ function renderInterceptRules() {
   const editing = [...container.querySelectorAll("[data-rule-id]")].filter((row) => row.querySelector('[data-field="scope"]'));
   const noneOn = state.interceptRules?.length && !state.interceptRules.some((rule) => rule.enabled)
     ? `<div class="intercept-rules-empty">No rule is on, so both requests and responses are held.</div>` : "";
+  const part = (name, value) => (value ? `<span class="intercept-rule-${name}" title="${escapeHtml(value)}">${escapeHtml(value)}</span>`
+    : `<span class="intercept-rule-${name} is-any">Any</span>`);
   container.innerHTML = rules.map((rule, index) => {
-    const methods = rule.method_filter?.length ? rule.method_filter.join(", ") : "Any";
-    const host = rule.host_pattern || "*";
-    const path = rule.path_pattern || "*";
-    const scope = rule.scope || "request";
-    const scopeLabel = scope === "both" ? "Both" : scope === "response" ? "Response" : "Request";
+    const [scope, holds] = { both: ["Both", "requests and responses"], response: ["Response", "responses"] }[rule.scope] || ["Request", "requests"];
     return `<div class="intercept-rule-row${rule.enabled ? "" : " disabled"}" data-rule-id="${rule.id}">
-      <label class="intercept-rule-toggle" title="Enable/disable">
+      <label class="intercept-rule-toggle" title="${rule.enabled ? "On" : "Off"}">
         <input type="checkbox" ${rule.enabled ? "checked" : ""} data-rule-toggle="${rule.id}" aria-label="Enable intercept rule ${index + 1}" />
       </label>
-      <span class="intercept-rule-scope">${escapeHtml(scopeLabel)}</span>
-      <span class="intercept-rule-methods">${escapeHtml(methods)}</span>
-      <span class="intercept-rule-host">${escapeHtml(host)}</span>
-      <span class="intercept-rule-path">${escapeHtml(path)}</span>
+      <span class="intercept-rule-scope" title="Holds ${holds}">${scope}</span>
+      ${part("methods", rule.method_filter?.join(", "))}
+      ${part("host", rule.host_pattern)}
+      ${part("path", rule.path_pattern)}
       <button class="secondary-action" type="button" data-rule-edit="${rule.id}" aria-label="Edit intercept rule ${index + 1}">Edit</button>
       <button class="intercept-rule-delete" type="button" data-rule-delete="${rule.id}" aria-label="Delete intercept rule ${index + 1}" title="Delete rule">&times;</button>
     </div>`;
@@ -8727,7 +8726,7 @@ async function loadWebsocketDetail(id, options = {}) {
         return;
       }
       state.selectedWebsocketRecord = null;
-      state.selectedWebsocketDetailError = "Failed to load selected WebSocket session.";
+      state.selectedWebsocketDetailError = "Failed to load the WebSocket connection.";
       cancelWebsocketDetailLoading();
       renderWebsocketSessions();
       return;
@@ -8804,7 +8803,7 @@ async function loadWebsocketDetail(id, options = {}) {
       || state.selectedWebsocketId !== id
     ) return;
     state.selectedWebsocketRecord = null;
-    state.selectedWebsocketDetailError = "Failed to load selected WebSocket session.";
+    state.selectedWebsocketDetailError = "Failed to load the WebSocket connection.";
     cancelWebsocketDetailLoading();
     renderWebsocketSessions();
   });
@@ -17767,6 +17766,7 @@ function updateInterceptQueueSelectionStatus(queue, items) {
   // Both queues poll independently; the hidden queue cannot rename or scroll
   // the shared keyboard surface while its detail read settles.
   if (!shell || state.interceptQueueTab !== queue) return;
+  els.interceptDetailPanel?.classList.toggle("is-empty", !items.length);
   const response = queue === "response";
   const label = response ? "Response" : "Request";
   const selectedId = response ? state.selectedResponseInterceptId : state.selectedInterceptId;
@@ -17864,7 +17864,7 @@ function renderIntercepts() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="4">No held requests.</td>
+          <td colspan="4">No held requests</td>
         </tr>
       `)) {
     Array.from(els.interceptTableBody.querySelectorAll(".history-row")).forEach((row) => {
@@ -17890,7 +17890,7 @@ function renderIntercepts() {
     if (state.interceptQueueTab === "request") {
       const selected = filteredIntercepts.find((item) => item.id === state.selectedInterceptId);
       els.interceptDetailTitle.textContent = selected
-        ? (feedback.error ? "Could not load request" : "Loading request…") : "No request selected";
+        ? (feedback.error ? "Could not load request" : "Loading request…") : "Request";
       els.interceptMeta.textContent = feedback.message;
     }
     if (els.interceptRequestCM) {
@@ -17967,14 +17967,14 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
             state.websocketListError
               ? `WebSocket history filter error: ${state.websocketListError}`
               : (state.websocketPaging?.loading
-                ? "Loading WebSocket sessions…"
+                ? "Loading WebSocket connections…"
                 : (state.websocketSessions.length || websocketFilterIsActive()
               ? (websocketFilterIsActive() && state.websocketPaging?.hasMore
-                ? "Loading more matching WebSocket sessions…"
+                ? "Loading more matching WebSocket connections…"
                 : (websocketFilterIsActive() && state.websocketPaging?.capReached
                   ? "WebSocket history cap reached for this filter."
-                  : "No WebSocket sessions match the current filter."))
-              : "No WebSocket sessions have been captured yet."))
+                  : "No WebSocket connections match the filter."))
+              : "No WebSocket connections"))
           )}</td>
         </tr>
       `;
@@ -17994,8 +17994,9 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
               <td>${escapeHtml(session.path)}</td>
               <td>${escapeHtml(formatStatus(session.status))}</td>
               <td>${session.frame_count}</td>
-              <td>${session.closed_at == null ? "live" : (session.duration_ms == null ? "closed" : `${session.duration_ms} ms`)}</td>
-              <td>${escapeHtml(formatTimestamp(session.started_at))}</td>
+              ${session.closed_at == null ? '<td class="tcp-status tcp-status-open">Open</td>'
+                : `<td>${session.duration_ms == null ? "Closed" : `${(session.duration_ms / 1000).toFixed(1)} s`}</td>`}
+              <td title="${escapeHtml(formatTimestamp(session.started_at))}">${escapeHtml(formatRowTime(session.started_at))}</td>
             </tr>
           `;
     })
@@ -18057,37 +18058,30 @@ function renderWebsocketSessions(options = {}) {
     if (!detailLoading) {
       cancelWebsocketDetailLoading();
     }
-    const noSessionMsg = state.selectedWebsocketDetailError
-      || (detailLoading
-        ? "Loading selected WebSocket session…"
-        : (state.websocketSessions.length && !sortedEntries.length
-          ? "No WebSocket session matches the current filter."
-          : "Select a WebSocket session."));
+    const noSessionMsg = state.selectedWebsocketDetailError || (detailLoading ? "Loading the connection…" : "");
+    els.websocketWorkbench?.classList.toggle("is-empty", !noSessionMsg);
     if (els.websocketHandshakeCM) {
       updateCodePaneCM("wsHandshake", els.websocketHandshakeCM, noSessionMsg, { mode: "http" });
     } else {
       if (els.websocketRequestView) els.websocketRequestView.textContent = noSessionMsg;
-      if (els.websocketResponseView) els.websocketResponseView.textContent = "No response selected.";
+      if (els.websocketResponseView) els.websocketResponseView.textContent = "";
     }
-    els.websocketFramesBody.innerHTML = `
+    els.websocketFramesBody.innerHTML = noSessionMsg ? `
       <tr class="empty-row">
         <td colspan="5">${
         state.selectedWebsocketDetailError
-          ? "Select the session again or wait for the next refresh."
-          : (detailLoading
-            ? "Loading captured frames…"
-            : (state.websocketSessions.length && !sortedEntries.length
-              ? "Clear or adjust the filter to inspect captured frames."
-              : "No frames."))
+          ? "Select the connection again or wait for the next refresh."
+          : "Loading captured frames…"
         }</td>
       </tr>
-    `;
+    ` : "";
     updateWsHandshakeLineNumbers();
     updateWsHandshakeSearch();
     return;
   }
 
   cancelWebsocketDetailLoading();
+  els.websocketWorkbench?.classList.remove("is-empty");
   const session = state.selectedWebsocketRecord;
   const reqText = buildRawWebsocketRequest(session);
   const resText = buildRawWebsocketResponse(session);
@@ -18263,7 +18257,7 @@ function buildWebsocketFilterSummary(visibleCount, loadedCount, filteredCount, h
   const exact = isKnownCount(filteredCount);
   const count = exact ? filteredCount : visibleCount;
   const more = !exact && (hasMore || capReached);
-  const label = `${count.toLocaleString()}${more ? "+" : ""} session${count === 1 && !more ? "" : "s"}`;
+  const label = `${count.toLocaleString()}${more ? "+" : ""} connection${count === 1 && !more ? "" : "s"}`;
   // The list stops loading at a cap; past it, say how many it holds.
   return capReached ? `${label} · first ${loadedCount.toLocaleString()} listed` : label;
 }
@@ -25830,7 +25824,7 @@ function renderResponseIntercepts() {
     if (state.interceptQueueTab === "response") {
       const selected = filteredResponseIntercepts.find((item) => item.id === state.selectedResponseInterceptId);
       els.interceptDetailTitle.textContent = selected
-        ? (feedback.error ? "Could not load response" : "Loading response…") : "No response selected";
+        ? (feedback.error ? "Could not load response" : "Loading response…") : "Response";
       els.interceptMeta.textContent = feedback.message;
     }
     els.forwardResponseInterceptButton.disabled = true;
@@ -25877,8 +25871,8 @@ async function dropSelectedResponseIntercept() {
 function updateInterceptQueueBadges() {
   const reqCount = state.intercepts.length;
   const resCount = state.responseIntercepts.length;
-  els.interceptQueueTabRequest.textContent = reqCount > 0 ? `Requests (${reqCount})` : "Requests";
-  els.interceptQueueTabResponse.textContent = resCount > 0 ? `Responses (${resCount})` : "Responses";
+  els.interceptQueueTabRequest.textContent = reqCount > 0 ? `Requests ${reqCount}` : "Requests";
+  els.interceptQueueTabResponse.textContent = resCount > 0 ? `Responses ${resCount}` : "Responses";
 }
 
 /** Key of the intercept CM pane that is currently visible. */
@@ -37588,7 +37582,7 @@ document.getElementById("wsFrameToReplayBtn").addEventListener("click", () => {
   if (!target) return;
   const session = state.selectedWebsocketRecord;
   if (target.sessionId && session?.id && session.id !== target.sessionId) {
-    showToast("WebSocket session changed. Open the frame menu again.", "error");
+    showToast("The WebSocket connection changed. Open the frame menu again.", "error");
     return;
   }
   sendWsFrameToReplay(target.frameIdx);
@@ -37611,7 +37605,7 @@ function sendWsFrameToReplay(frameIdx) {
   const session = state.selectedWebsocketRecord;
   if (!session) return;
   if (session.id && state.selectedWebsocketId && session.id !== state.selectedWebsocketId) {
-    showToast("WebSocket session is still loading. Select the frame again.", "error");
+    showToast("The WebSocket connection is still loading. Select the frame again.", "error");
     return;
   }
   if (frameIdx == null) {

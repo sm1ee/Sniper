@@ -141,7 +141,7 @@ test("record replacement and missing response rebuild search ranges without reta
   assert.equal(f.snapshot().count, 0);
   f.state.selectedWebsocketId = null; f.state.selectedWebsocketRecord = null; f.state.websocketSessions = [];
   f.c.renderWebsocketSessions();
-  assert.equal(f.cv.getContent(), "Select a WebSocket session.");
+  assert.equal(f.cv.getContent(), "");
   assert.equal(f.snapshot().query, "old");
   assert.equal(f.snapshot().count, 0);
 });

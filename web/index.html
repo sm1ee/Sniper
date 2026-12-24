@@ -368,9 +368,9 @@
                     <button class="switch" id="interceptStatus" type="button" role="switch" aria-checked="false" aria-labelledby="interceptTitle"></button>
                   </div>
                 </header>
-                <nav class="intercept-queue-tabs">
-                  <button class="intercept-queue-tab active" data-queue="request" id="interceptQueueTabRequest">Requests</button>
-                  <button class="intercept-queue-tab" data-queue="response" id="interceptQueueTabResponse">Responses</button>
+                <nav class="view-tabs intercept-queue-tabs">
+                  <button class="view-tab active" data-queue="request" id="interceptQueueTabRequest" type="button">Requests</button>
+                  <button class="view-tab" data-queue="response" id="interceptQueueTabResponse" type="button">Responses</button>
                 </nav>
                 <p class="intercept-queue-accessibility" id="interceptQueueInstructions">Use Up and Down arrow keys to select a held item.</p>
                 <p class="intercept-queue-accessibility" id="interceptQueueSelectionStatus" role="status" aria-live="polite" aria-atomic="true">Request queue is empty.</p>
@@ -410,7 +410,7 @@
 
               <section class="panel-card" id="interceptDetailPanel">
                 <header class="panel-toolbar">
-                  <h2 id="interceptDetailTitle">No request selected</h2>
+                  <h2 id="interceptDetailTitle">Request</h2>
                   <div class="toolbar-actions" id="interceptDetailActions">
                     <button class="secondary-action hidden" id="interceptDetailRetryButton" type="button" aria-describedby="interceptDetailStatus" aria-disabled="true" aria-busy="false">Retry detail</button>
                     <div class="toolbar-actions" id="interceptRequestActions">
@@ -424,6 +424,7 @@
                   </div>
                 </header>
                 <p class="intercept-detail-accessibility" id="interceptDetailStatus" role="status" aria-live="polite" aria-atomic="true"></p>
+                <p class="pane-empty">Nothing is held</p>
                 <div class="editor-panel" id="interceptRequestEditorPanel">
                   <div id="interceptRequestCM" class="cm-container" style="height:100%"></div>
                 </div>
@@ -451,7 +452,7 @@
                     <select id="tcpSearchKind" aria-label="Search as"><option value="text">Text</option><option value="hex">Hex</option><option value="regex">Regex</option></select>
                     <button class="scope-pill" id="tcpLiveOnly" type="button" aria-pressed="false">Live only</button>
                     <button class="secondary-action" id="tcpClearHistory" type="button" title="Remove every ended TCP connection in this session" disabled>Clear</button>
-                    <button class="tcp-listener-link" id="tcpOpenSettings" type="button">Listener off</button>
+                    <button class="secondary-action" id="tcpOpenSettings" type="button">Listener off</button>
                     <span class="tcp-intercept-control">
                       <span id="tcpInterceptLabel">Intercept</span>
                       <button class="switch" id="tcpInterceptToggle" type="button" role="switch" aria-checked="false" aria-labelledby="tcpInterceptLabel" disabled></button>
@@ -490,9 +491,9 @@
                     <button class="view-tab" id="tcpReplayTab" type="button" aria-pressed="false" hidden>Replay</button>
                   </div>
                   <span class="tcp-stream-title" id="tcpStreamTitle"></span>
-                  <div class="view-tabs">
+                  <div class="view-tabs tcp-stream-tools">
                     <select id="tcpDirection" aria-label="Direction"><option value="both">Both directions</option><option value="client_to_server">Client → Server</option><option value="server_to_client">Server → Client</option></select>
-                    <select id="tcpSplit" aria-label="Split by"><option value="reads">Reads</option><option value="lines">Lines (\n)</option><option value="crlf">Lines (\r\n)</option><option value="nul">NUL-terminated</option><option value="delimiter">Delimiter…</option><option value="u8">1-byte length</option><option value="u16be">2-byte length (big endian)</option><option value="u16le">2-byte length (little endian)</option><option value="u32be">4-byte length (big endian)</option><option value="u32le">4-byte length (little endian)</option></select>
+                    <select id="tcpSplit" aria-label="Split by"><option value="reads">Split by read</option><option value="lines">Split by line (\n)</option><option value="crlf">Split by line (\r\n)</option><option value="nul">Split by NUL</option><option value="delimiter">Split by delimiter…</option><option value="u8">Split by 1-byte length</option><option value="u16be">Split by 2-byte length (big endian)</option><option value="u16le">Split by 2-byte length (little endian)</option><option value="u32be">Split by 4-byte length (big endian)</option><option value="u32le">Split by 4-byte length (little endian)</option></select>
                     <input id="tcpSplitDelimiter" type="text" value="0a" placeholder="0a" aria-label="Delimiter as hex" spellcheck="false" autocomplete="off" hidden />
                     <button class="view-tab active" id="tcpHexView" type="button" aria-pressed="true">Hex</button>
                     <button class="view-tab" id="tcpTextView" type="button" aria-pressed="false">Text</button>
@@ -508,7 +509,7 @@
                   </div>
                 </header>
                 <div id="tcpStreamSurface" class="tcp-stream-surface">
-                  <div class="tcp-conversation" id="tcpStreamBytes" tabindex="0" aria-label="Captured TCP bytes">Select a connection.</div>
+                  <div class="tcp-conversation" id="tcpStreamBytes" tabindex="0" aria-label="Captured TCP bytes">Select a connection</div>
                   <div id="tcpInterceptHistory" class="tcp-intercept-history"></div>
                   <footer class="pane-footer" id="tcpStreamMeta"></footer>
                 </div>
@@ -554,11 +555,11 @@
                     Loading…
                   </div>
                   <label class="search-box" for="websocketSearchInput">
-                    <input id="websocketSearchInput" type="search" placeholder="Host, path, status" autocomplete="off" aria-label="Search captured WebSocket sessions" />
+                    <input id="websocketSearchInput" type="search" placeholder="Host, path, status" autocomplete="off" aria-label="Search captured WebSocket connections" />
                   </label>
                   <div class="filter-actions">
                     <button class="scope-pill" id="wsInScopeOnly" type="button" title="Show only in-scope hosts">In scope</button>
-                    <button class="scope-pill" id="wsHideClosed" type="button" title="Show only live sessions">Live only</button>
+                    <button class="scope-pill" id="wsHideClosed" type="button" title="Show only live connections">Live only</button>
                   </div>
                 </div>
                 <div class="history-table-shell">
@@ -578,7 +579,7 @@
                   </table>
                 </div>
               </section>
-              <div class="stack-resizer" id="websocketStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize sessions and workbench panes"></div>
+              <div class="stack-resizer" id="websocketStackResizer" role="separator" aria-orientation="horizontal" aria-label="Resize connections and workbench panes"></div>
               <section class="websocket-workbench" id="websocketWorkbench">
                 <section class="panel-card websocket-handshake-column" id="websocketHandshakeColumn">
                   <header class="panel-toolbar panel-toolbar-compact">
@@ -592,6 +593,7 @@
                   <div class="editor-shell" style="flex:1;min-height:0">
                     <div id="websocketHandshakeCM" class="cm-container" data-editor-label="Captured WebSocket handshake"></div>
                   </div>
+                  <p class="pane-empty">Select a connection</p>
                   <footer class="pane-footer">
                     <label class="pane-search" aria-label="Search handshake">
                       <input id="wsHandshakeSearchInput" type="search" placeholder="Search handshake" />

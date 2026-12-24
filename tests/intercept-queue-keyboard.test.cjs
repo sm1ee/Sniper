@@ -274,6 +274,15 @@ function ruleControlsFixture() {
   return { c, counts, row, list, document, control, click, key, listeners };
 }
 
+test('a part that a rule leaves open says so in its own column', () => {
+  const f = ruleControlsFixture(), rule = f.c.state.interceptRules[0];
+  f.c.renderInterceptRules();
+  assert.doesNotMatch(f.list.innerHTML, /is-any/);
+  rule.host_pattern = ''; rule.method_filter = [];
+  f.c.renderInterceptRules();
+  assert.match(f.list.innerHTML, /intercept-rule-methods is-any">Any<[^]*intercept-rule-host is-any">Any<[^]*intercept-rule-path" title="\/api"/);
+});
+
 test('the rule list says that everything is held when no rule in it is on', () => {
   const f = ruleControlsFixture(); f.c.renderInterceptRules();
   assert.doesNotMatch(f.list.innerHTML, /are held/);
@@ -331,10 +340,11 @@ test('Intercept rule plain text Enter is one save; native controls and guarded e
   assert.deepEqual(f.counts, { save: 2, delete: 2, toggle: 0 });
 });
 
-test('Intercept rule editor select, label and padding preserve drafts; summary click still opens', () => {
+test('Intercept rule editor select, label and padding preserve drafts; a double click on a rule opens it', () => {
   const f = ruleControlsFixture(); const summary = f.control('SPAN');
   const label = f.control('LABEL'); f.click(label); assert.equal(f.row.writes, 0);
-  f.click(summary); assert.equal(f.row.writes, 1); assert.equal(f.document.activeElement, null);
+  f.click(summary); assert.equal(f.row.writes, 0, 'one click selects nothing and opens nothing');
+  f.listeners.dblclick({ target: summary }); assert.equal(f.row.writes, 1);
   f.row.fields.host_pattern.value = 'draft.example.com'; const fields = f.row.fields;
   for (const target of [fields.scope, fields.host_pattern, label, summary, f.control('DIV')]) f.click(target);
   f.listeners.change({ target: fields.scope });

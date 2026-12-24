@@ -178,8 +178,8 @@ test("HTTP inspector renders zero duration and a missing response without invali
 });
 
 for (const [closed_at, duration_ms, expected] of [
-  [null, null, "live"], ["2026-10-19T12:34:56Z", null, "closed"],
-  ["2026-10-19T12:34:56Z", 0, "0 ms"], ["2026-10-19T12:34:56Z", 1250, "1250 ms"],
+  [null, null, "Open"], ["2026-10-19T12:34:56Z", null, "Closed"],
+  ["2026-10-19T12:34:56Z", 0, "0.0 s"], ["2026-10-19T12:34:56Z", 1250, "1.3 s"],
 ]) {
   test(`WebSocket history presents optional duration as ${expected}`, () => {
     const session = Object.freeze({ id: "synthetic-session", host: "example.com", path: "/",
@@ -192,7 +192,7 @@ for (const [closed_at, duration_ms, expected] of [
       websocketSessionDisplayNumber: () => 1,
     });
     c.renderWebsocketSessionTable([{ session, index: 0 }]);
-    assert.match(els.websocketTableBody.innerHTML, new RegExp(`<td>${expected}</td>`));
+    assert.match(els.websocketTableBody.innerHTML, new RegExp(`<td${expected === "Open" ? ' class="tcp-status tcp-status-open"' : ""}>${expected}</td>`));
     assert.match(els.websocketTableBody.innerHTML, /<td>n\/a<\/td>/);
     assert.doesNotMatch(els.websocketTableBody.innerHTML, /undefined|NaN|Infinity|Invalid Date/);
   });

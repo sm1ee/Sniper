@@ -186,7 +186,7 @@ test("empty captured WebSocket handshake uses the existing editor name hook", ()
   assert.equal(container.getAttribute("data-editor-label"), "Captured WebSocket handshake");
   assert.equal(container.getAttribute("role"), null, "textbox semantics stay on the CodeMirror content");
   const f = handshakeSetup(); f.renderHandshake();
-  assert.equal(f.handshakeView().getContent(), "Select a WebSocket session.");
+  assert.equal(f.handshakeView().getContent(), "");
   assertNamedHandshake(f);
 });
 
@@ -218,6 +218,6 @@ test("recreated captured WebSocket handshake editor retains its accessible name"
   f.renderHandshake();
   assert.notEqual(f.handshakeView(), original);
   assert.equal(original.view.destroyed, true);
-  assert.equal(f.handshakeView().getContent(), "Select a WebSocket session.");
+  assert.equal(f.handshakeView().getContent(), "");
   assertNamedHandshake(f);
 });

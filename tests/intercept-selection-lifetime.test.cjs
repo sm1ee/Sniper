@@ -281,7 +281,8 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
   const label = `${mode} ${cm ? "CodeMirror" : "fallback"} detail feedback`;
   test(`${label}: empty, selected pending and ready are distinct`, async () => {
     const f = fixture(mode, cm); f.show([]);
-    assert.equal(f.els.interceptDetailTitle.textContent, `No ${mode} selected`);
+    // The pane's name, as in HTTP; the pane itself says that nothing is held.
+    assert.equal(f.els.interceptDetailTitle.textContent, mode === "request" ? "Request" : "Response");
     assert.equal(f.els.interceptDetailRetryButton.classList.contains("hidden"), true);
     f.show(); f.click("held-b");
     assert.equal(f.els.interceptDetailTitle.textContent, `Loading ${mode}…`);
@@ -346,7 +347,8 @@ for (const mode of Object.keys(modes)) for (const cm of [true, false]) {
     f.respond(2, record("held-a")); await tick();
     assert.equal(f.els.interceptDetailStatus.textContent, ""); assert.equal(f.errors.length, 0);
     f.show([]); const count = f.requests.length; await f.c.retrySelectedInterceptDetail();
-    assert.equal(f.requests.length, count); assert.equal(f.els.interceptDetailTitle.textContent, `No ${mode} selected`);
+    assert.equal(f.requests.length, count); // The pane's name, as in HTTP; the pane itself says that nothing is held.
+    assert.equal(f.els.interceptDetailTitle.textContent, mode === "request" ? "Request" : "Response");
   });
 
   test(`${label}: same-ID background reads retain draft, actions and quiet feedback`, async () => {

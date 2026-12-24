@@ -236,7 +236,7 @@
       document.body?.appendChild?.(link);
       try { link.click?.(); } finally { link.remove?.(); }
     },
-    copy = text => globalThis.navigator?.clipboard?.writeText(text), intercept = false, arrowStep = () => 0, formatTime = clock, formatSize = byteSize,
+    copy = text => globalThis.navigator?.clipboard?.writeText(text), intercept = false, arrowStep = () => 0, formatTime = clock, formatRowTime = formatTime, formatSize = byteSize,
     // Whether traffic reaches the session on screen, and what to tell when a
     // listener change went through: it can have opened the session's port.
     receiving = () => true, changed = () => {} }) {
@@ -428,13 +428,15 @@
       body.replaceChildren();
       for (const record of shown) {
         const row = document.createElement("tr");
+        row.className = "history-row";
         row.dataset.tcpId = record.id;
         row.classList.toggle("selected", record.id === selectedId);
         row.setAttribute("aria-selected", String(record.id === selectedId));
-        const values = [indexById.get(record.id), record.local_port || SOURCE_LABELS.get(record.source) || "—", record.target, record.peer, statusText(record), formatSize(record.client_bytes), formatSize(record.server_bytes), duration(record), formatTime(record.started_at)];
+        const values = [indexById.get(record.id), record.local_port || SOURCE_LABELS.get(record.source) || "—", record.target, record.peer, statusText(record), formatSize(record.client_bytes), formatSize(record.server_bytes), duration(record), formatRowTime(record.started_at)];
         values.forEach((value, column) => {
           const cell = document.createElement("td");
           if (column === 4) cell.className = "tcp-status tcp-status-" + record.status;
+          if (column === 8) cell.title = formatTime(record.started_at);
           cell.textContent = String(value);
           row.append(cell);
         });
@@ -478,10 +480,11 @@
       el("tcpStreamMore").hidden = !detail;
       text("tcpStreamTitle", detail ? detail.target : "");
       const surface = el("tcpStreamBytes");
+      surface.classList.toggle("is-empty", !detail && !selectedId);
       if (!detail) {
         streamView = null;
         surface.replaceChildren();
-        surface.textContent = selectedId ? "Loading…" : "Select a connection.";
+        surface.textContent = selectedId ? "Loading…" : "Select a connection";
         text("tcpStreamMeta", "");
         return;
       }

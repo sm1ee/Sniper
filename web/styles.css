@@ -6250,19 +6250,26 @@ body.pane-resizing-y {
 #websocketTable td { position: relative; }
 
 #websocketTable .ws-col-index,
-#websocketTable td:nth-child(1) { width: var(--ws-col-index); text-align: center; }
+#websocketTable td:nth-child(1) { width: var(--ws-col-index); }
 #websocketTable .ws-col-host,
 #websocketTable td:nth-child(2) { width: var(--ws-col-host); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: var(--ws-col-host); }
 #websocketTable .ws-col-path,
 #websocketTable td:nth-child(3) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #websocketTable .ws-col-status,
-#websocketTable td:nth-child(4) { width: var(--ws-col-status); text-align: center; }
+#websocketTable td:nth-child(4) { width: var(--ws-col-status); }
 #websocketTable .ws-col-frame_count,
-#websocketTable td:nth-child(5) { width: var(--ws-col-frame_count); text-align: center; }
+#websocketTable td:nth-child(5) { width: var(--ws-col-frame_count); }
 #websocketTable .ws-col-duration_ms,
-#websocketTable td:nth-child(6) { width: var(--ws-col-duration_ms); text-align: center; }
+#websocketTable td:nth-child(6) { width: var(--ws-col-duration_ms); }
 #websocketTable .ws-col-started_at,
 #websocketTable td:nth-child(7) { width: var(--ws-col-started_at); }
+
+/* The columns with a width of their own took all of it, and the path had none. */
+@container workspace (max-width: 800px) {
+  #websocketTable { min-width: 620px; }
+  #websocketTable .ws-col-host { width: min(var(--ws-col-host), 24cqi); }
+  #websocketTable .ws-col-started_at { width: min(var(--ws-col-started_at), 120px); }
+}
 
 /* WS column resize handles */
 .ws-col-resize-handle {
@@ -8542,9 +8549,6 @@ button.utility-button.replay-tab-add {
 .display-settings-grid > .filter-group {
   grid-column: 1;
   padding: 18px 0;
-  border: 0;
-  border-radius: 0;
-  background: none;
 }
 
 .display-settings-grid > .filter-group:first-child {
@@ -8563,8 +8567,6 @@ button.utility-button.replay-tab-add {
 
 .settings-panel-plain > .filter-group {
   padding: 4px 0;
-  border: 0;
-  background: none;
 }
 
 /* The name of a setting beside its control. */
@@ -9001,37 +9003,18 @@ button.utility-button.replay-tab-add {
 }
 
 .intercept-queue-tabs {
-  display: flex;
-  border-bottom: 1px solid var(--line);
   flex: 0 0 auto;
-}
-.intercept-queue-tab {
-  flex: 1;
-  padding: 6px 12px;
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  color: var(--text-dim);
-  font-size: var(--font-md);
-  font-weight: 500;
-  cursor: pointer;
-  transition: color 0.15s, border-color 0.15s;
-}
-.intercept-queue-tab:hover {
-  color: var(--text);
-}
-.intercept-queue-tab.active {
-  color: var(--tab-active, var(--point));
-  border-bottom-color: var(--point);
+  padding: 0 4px;
+  border-bottom: 1px solid var(--line);
 }
 
 .mini-table.intercept-queue-table {
   font-size: var(--font-xs);
   /* Keep identity columns readable in both queues; narrower panes scroll
-     inside their existing table shell instead of crushing every column.
-     472px is the queue's box beside the session list in a window 1280 wide,
-     so that window shows every column with no scroll. */
-  min-width: 472px;
+     inside their existing table shell instead of crushing every column. The
+     queue's box is 472px beside the session list in a window 1280 wide, so
+     that window shows every column with no scroll. */
+  min-width: 452px;
 }
 
 .intercept-queue-table td,
@@ -9041,7 +9024,7 @@ button.utility-button.replay-tab-add {
   text-overflow: ellipsis;
 }
 
-.iq-col-method { width: 80px; }
+.iq-col-method { width: 72px; }
 .iq-col-status { width: 70px; }
 /* Six table cells across the replace rules and both intercept queues carry
    .text-truncate, and it was never defined — so a long value in a
@@ -9061,7 +9044,7 @@ button.utility-button.replay-tab-add {
    old, and the width a date took is Host's and Path's. */
 .iq-col-host { width: auto; max-width: 0; }
 .iq-col-path { width: auto; max-width: 0; }
-.iq-col-time { width: 88px; max-width: 88px; }
+.iq-col-time { width: 76px; }
 
 .intercept-rules-header {
   border-top: 1px solid var(--line);
@@ -9099,6 +9082,23 @@ button.utility-button.replay-tab-add {
   border-radius: 4px;
 }
 
+/* Columns of one width, so that the rules read down as a table. */
+.intercept-rule-row:not(:has(.intercept-rule-input)) {
+  display: grid;
+  grid-template-columns: 22px 64px minmax(40px, 130px) minmax(0, 1fr) minmax(0, 1fr) auto auto;
+  min-height: 28px;
+  padding-block: 2px;
+}
+
+.intercept-rule-row .secondary-action {
+  min-height: 20px;
+  padding: 0 8px;
+}
+
+.intercept-rule-row:not(:hover, :focus-within, :has(.intercept-rule-input)) :is(.secondary-action, .intercept-rule-delete) {
+  opacity: 0;
+}
+
 .intercept-rule-row:hover {
   background: var(--panel-elevated);
 }
@@ -9114,17 +9114,16 @@ button.utility-button.replay-tab-add {
   margin: 0;
 }
 
+.intercept-rule-scope,
 .intercept-rule-methods {
-  color: var(--point);
-  font-weight: 600;
-  min-width: 40px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.intercept-rule-scope {
-  color: var(--accent);
-  font-size: var(--font-2xs);
-  font-weight: 600;
-  min-width: 56px;
+.intercept-rule-row .is-any {
+  color: var(--text-dim);
 }
 /* Wide enough for "Response" beside the arrow. */
 .intercept-rule-input.intercept-rule-scope-select {
@@ -11911,8 +11910,6 @@ button.utility-button.replay-tab-add {
 /* Wide enough for "Passthrough" at every text size. */
 .tcp-table .tcp-col-number { width: max(96px, calc(var(--font-sm) * 6.4 + 24px)); }
 .tcp-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
-#tcpHistoryRows tr { cursor: default; }
-#tcpHistoryRows tr.selected { background: var(--selection); }
 .tcp-empty { color: var(--text-dim); }
 .tcp-status::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 8px; border-radius: 50%; background: var(--line-strong); vertical-align: 1px; }
 .tcp-status-open::before, .tcp-status-connecting::before { background: var(--toggle-run); }
@@ -11936,7 +11933,10 @@ button.utility-button.replay-tab-add {
 #tcpStreamMore[hidden] { display: none; }
 #tcpInterceptMatch[hidden], #tcpInterceptMatchKind[hidden] { display: none; }
 .tcp-stream .pane-header { flex-wrap: wrap; gap: 4px 10px; padding-block: 4px; }
-.tcp-stream .pane-header .view-tabs { flex-wrap: wrap; min-width: 0; }
+.tcp-stream .pane-header .view-tabs { flex-wrap: wrap; align-items: center; min-width: 0; }
+#tcpStreamMore > summary { min-height: var(--control-h); padding: 0 10px; display: grid; place-items: center; border-color: transparent; background: none; }
+.tcp-stream:has(.tcp-conversation.is-empty) .tcp-stream-tools { visibility: hidden; }
+.tcp-conversation.is-empty { display: grid; place-items: center; font-family: inherit; }
 .tcp-stream-title { flex: 1; min-width: 0; overflow: hidden; color: var(--text-dim); font-size: var(--font-sm); text-overflow: ellipsis; white-space: nowrap; }
 .tcp-stream .tcp-close { min-height: var(--control-h); padding: 0 10px; border-radius: 6px; font-size: var(--font-sm); }
 .tcp-stream .tcp-close:disabled { display: none; }
@@ -11997,9 +11997,10 @@ button.utility-button.replay-tab-add {
 #tcpSettingsError { padding: 0; }
 /* Listeners: a short list; a row click or Add opens the editor below it. */
 #tcpSettingsSection .capture-settings-head .capture-settings-status { margin-left: auto; }
-.tcp-listener-shell { height: auto; max-height: 240px; border: 1px solid var(--line); border-radius: var(--radius-md); }
+.tcp-listener-shell { height: auto; max-height: 240px; }
 .tcp-listener-table { width: 100%; table-layout: fixed; }
-.tcp-listener-table th.tcp-col-on { width: 56px; }
+/* The switch is 34px wide, and an ellipsis stood beside it. */
+.tcp-listener-table .tcp-col-on { width: 58px; padding-inline: 12px; text-overflow: clip; }
 .tcp-listener-table td { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tcp-listener-table tr[data-listener-id] { cursor: pointer; }
 .tcp-listener-error { color: var(--danger); }
