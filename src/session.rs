@@ -6358,6 +6358,13 @@ fn replay_transaction_journal_file(
                     ) {
                         continue;
                     }
+                    // The row had this line and a later one before: a crash can
+                    // leave the journal under two names, or beside the file that
+                    // its rows are in. An equal number is no sign of that: an edit
+                    // that nobody waited for leaves its line, not its number.
+                    if annotation_revision.is_some_and(|it| it < record.annotation_revision) {
+                        continue;
+                    }
                     if skip_annotations_for.is_some_and(|ids| ids.contains(&id))
                         && !annotation_previous_values_match(
                             record,
@@ -14681,6 +14688,58 @@ mod tests {
         let reloaded = registry.load_context(active.id()).unwrap();
         let reloaded_records = reloaded.store.snapshot(Some(10)).await;
         assert_eq!(reloaded_records[0].color_tag.as_deref(), Some("green"));
+    }
+
+    // The row keeps the clock of the last sniper-cli call alone, so the line of an
+    // earlier one passed for new and its note came back.
+    #[tokio::test]
+    async fn a_second_replay_of_the_journal_brings_no_older_note_back() {
+        for twice in ["one file by both names", "a load that ended before it"] {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let set = |value: &str| Some(Some(value.to_string()));
+            for (color, note, client, version) in [
+                (None, set("older"), "sniper-cli:1", 1),
+                (None, set("newer"), "window", 5),
+                (set("red"), None, "sniper-cli:2", 1),
+            ] {
+                let (client, version) = (Some(client.to_string()), Some(version));
+                let noted = session
+                    .store
+                    .update_annotations_durable_with_client(ids[2], color, note, client, version);
+                noted.await.unwrap().unwrap();
+            }
+            let rows = whole_rows(&session).await;
+            drop(session);
+            let journal = super::transaction_journal_path(&dir);
+            if twice == "one file by both names" {
+                let checkpoint = transaction_journal_checkpoint_path(&journal);
+                std::fs::hard_link(&journal, checkpoint).unwrap();
+            } else {
+                let lines = std::fs::read(&journal).unwrap();
+                drop(registry.load_context(id).unwrap());
+                std::fs::write(&journal, lines).unwrap();
+            }
+            assert_opens_with(&registry, id, &rows, twice).await;
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // That one left its line in the journal and not its number in the row, so the
+    // next edit has the same number.
+    #[tokio::test]
+    async fn an_edit_after_one_that_nobody_waited_for_is_there_after_a_restart() {
+        let (data_dir, registry, session, ids) = six_saved_rows().await;
+        let note = |note: &str| {
+            let note = Some(Some(note.to_string()));
+            session.store.update_annotations_durable(ids[2], None, note)
+        };
+        let _ = tokio::time::timeout(std::time::Duration::ZERO, note("dropped")).await;
+        note("kept").await.unwrap().unwrap();
+        let (id, rows) = (session.id(), whole_rows(&session).await);
+        drop(session);
+        assert_opens_with(&registry, id, &rows, "an equal number").await;
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

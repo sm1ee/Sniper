@@ -5379,7 +5379,8 @@ fn make_journal_the_checkpoint(file: &mut fs::File, journal_path: &Path) -> io::
     let new_file = (file.sync_all()).and_then(|()| open_private_append_file(&new_path));
     let result = new_file.and_then(|new| {
         // Both names until the new file takes the first, so that there is a
-        // journal whenever Sniper ends. A replay takes a row only once.
+        // journal whenever Sniper ends. A replay takes a row only once, and no note
+        // older than the one it has.
         fs::hard_link(journal_path, &checkpoint_path)?;
         crate::platform::rename(&new_path, journal_path)
             .inspect_err(|_| drop(fs::remove_file(&checkpoint_path)))?;
