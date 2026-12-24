@@ -39264,7 +39264,8 @@ function parseRequestForExport(rawText, scheme, host, port) {
   }
   const headerLines = bodyIdx === -1 ? rest : rest.slice(0, bodyIdx);
   const body = bodyIdx === -1 ? "" : lines.slice(bodyIdx + (rest[bodyIdx] === "" ? 2 : 1)).join("\n");
-  const bodyProvided = bodyIdx !== -1;
+  // Send gives these no Content-Length for a blank line alone.
+  const bodyProvided = bodyIdx !== -1 && (body !== "" || !/^(GET|HEAD|DELETE|OPTIONS)$/.test(method));
   const headers = headerLines.map((h) => parseHeaderLineForExport(h)).filter(Boolean);
   // A copy loses the blank at an end of a name, and curl reads a file for an @.
   const oddHeader = headerLines.map((line) => /^(?:\s[^:]*|[^:]*\s|@[^:]*)(?=:)/.exec(line)?.[0]).find(Boolean);
