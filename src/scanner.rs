@@ -987,20 +987,28 @@ fn is_comment_finding(title: &str) -> bool {
 /// findings came from older ones. Keeps the first finding of each issue in the
 /// order the records come, oldest first, as live capture keeps the first it sees.
 pub struct Rescan {
-    config: ScannerConfig,
+    rules: RescanRules,
     /// Each issue, and where in `findings` it is. None for one listed before.
     seen: HashMap<FindingDedupKey, Option<usize>>,
     findings: Vec<ScannerFinding>,
     scanned: HashSet<Uuid>,
-    templates: Option<RescanTemplates>,
-    known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     jwt_secrets: jwt_secrets::Tried,
     history: Option<std::sync::Arc<crate::store::TransactionStore>>,
+}
+
+/// What a rescan asks of a record by itself, so that several are looked at at
+/// the same time.
+#[derive(Clone)]
+pub struct RescanRules {
+    config: ScannerConfig,
+    templates: Option<RescanTemplates>,
+    known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     scope: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// The passive Nuclei templates a rescan runs, with the scope they apply to,
 /// read once when it starts.
+#[derive(Clone)]
 pub struct RescanTemplates {
     pub set: std::sync::Arc<crate::templates::engine::PassiveSet>,
     pub include: Vec<String>,
@@ -1010,15 +1018,17 @@ pub struct RescanTemplates {
 impl Rescan {
     pub fn new(config: ScannerConfig) -> Self {
         Self {
-            config,
+            rules: RescanRules {
+                config,
+                templates: None,
+                known: None,
+                scope: None,
+            },
             seen: HashMap::new(),
             findings: Vec::new(),
             scanned: HashSet::new(),
-            templates: None,
-            known: None,
             jwt_secrets: Default::default(),
             history: None,
-            scope: None,
         }
     }
 
@@ -1030,7 +1040,7 @@ impl Rescan {
     }
 
     pub fn with_templates(mut self, templates: Option<RescanTemplates>) -> Self {
-        self.templates = templates;
+        self.rules.templates = templates;
         self
     }
 
@@ -1040,7 +1050,7 @@ impl Rescan {
         mut self,
         index: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     ) -> Self {
-        self.known = index;
+        self.rules.known = index;
         self
     }
 
@@ -1055,25 +1065,36 @@ impl Rescan {
 
     /// What is in Scope and what is excluded from it.
     pub fn with_scope(mut self, scope: (Vec<String>, Vec<String>)) -> Self {
-        self.scope = Some(scope);
+        self.rules.scope = Some(scope);
         self
     }
 
+    pub fn rules(&self) -> RescanRules {
+        self.rules.clone()
+    }
+
     pub fn scan(&mut self, record: &TransactionRecord) {
-        self.scanned.insert(record.id);
+        let found = self.rules.look(record);
+        self.add(record, found);
+    }
+}
+
+impl RescanRules {
+    /// What a record shows by itself; None for one that is not to be scanned.
+    pub fn look(&self, record: &TransactionRecord) -> Option<Vec<ScannerFinding>> {
         let own = match &self.scope {
             Some((include, exclude)) => record.is_the_browsers_own(include, exclude),
             None => record.is_a_browser_request(),
         };
         if own {
-            return;
+            return None;
         }
         // A rule that panics on one row must not end the rescan; that row just
         // gets no findings.
         let Ok(mut found) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scan_transaction(record, &self.config)
         })) else {
-            return;
+            return None;
         };
         if let Some(templates) = self.templates.as_ref().filter(|_| self.config.enabled) {
             if crate::templates::passive_applies(record, &templates.include, &templates.exclude) {
@@ -1094,7 +1115,20 @@ impl Rescan {
                 found.extend(more);
             }
         }
-        if self.config.is_rule_enabled("jwt") && jwt_secrets::may_have_a_token(record) {
+        Some(found)
+    }
+}
+
+impl Rescan {
+    /// Takes what `RescanRules::look` found in a record, and looks for what
+    /// depends on the records before it. They come here oldest first.
+    pub fn add(&mut self, record: &TransactionRecord, found: Option<Vec<ScannerFinding>>) {
+        self.scanned.insert(record.id);
+        let Some(mut found) = found else {
+            return;
+        };
+        let config = &self.rules.config;
+        if config.is_rule_enabled("jwt") && jwt_secrets::may_have_a_token(record) {
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.jwt_secrets.findings(record)
             })) {
@@ -1102,7 +1136,7 @@ impl Rescan {
             }
         }
         if let Some(history) = self.history.as_ref().filter(|_| {
-            self.config.is_rule_enabled(returned_input::CATEGORY)
+            config.is_rule_enabled(returned_input::CATEGORY)
                 && returned_input::may_come_back(record)
         }) {
             let listed =
@@ -1113,10 +1147,8 @@ impl Rescan {
                 found.extend(more);
             }
         }
-        if let Some((include, exclude)) = self
-            .scope
-            .as_ref()
-            .filter(|_| self.config.is_rule_enabled("auth"))
+        if let Some((include, exclude)) =
+            (self.rules.scope.as_ref()).filter(|_| config.is_rule_enabled("auth"))
         {
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 sent_links::finding(record, include, exclude)

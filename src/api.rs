@@ -5771,15 +5771,18 @@ async fn rescan_findings(
         }
         None => None,
     };
+    let rescan = crate::scanner::Rescan::new(config)
+        .with_templates(rescan_templates)
+        .with_known_vulnerabilities(state.vulndata.index())
+        .with_history(Some(Arc::clone(&session.store)))
+        .with_scope(session.runtime.scope_lists().await);
+    let rules = rescan.rules();
     let Some((rescan, unreadable)) = session
         .store
         .visit_records(
-            crate::scanner::Rescan::new(config)
-                .with_templates(rescan_templates)
-                .with_known_vulnerabilities(state.vulndata.index())
-                .with_history(Some(Arc::clone(&session.store)))
-                .with_scope(session.runtime.scope_lists().await),
-            |rescan, record| rescan.scan(record),
+            rescan,
+            move |record| rules.look(record),
+            |rescan, record, found| rescan.add(record, found),
         )
         .await
     else {

@@ -4,8 +4,8 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc, Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -692,6 +692,25 @@ impl Drop for ToBeListed {
             let _ = listed.send(before);
         }
     }
+}
+
+/// A record with its bodies: None for one that is gone, and Some(None) for one
+/// whose bodies cannot be read. Blocks. By ID, not position: a trim meanwhile
+/// shifts every later row. `open_file` is for the next one.
+fn read_whole(
+    inner: &RwLock<StoreInner>,
+    storage_dir: Option<&Path>,
+    id: &Uuid,
+    (open_file, line_buf): &mut (Option<(Uuid, fs::File, PathBuf)>, Vec<u8>),
+) -> Option<Option<TransactionRecord>> {
+    let inner = inner.blocking_read();
+    let index = inner.index_of(id)?;
+    let generation = inner.body_generations[index];
+    if inner.unresolved_body_generations.contains(&generation) {
+        return Some(None);
+    }
+    let record = &inner.entries[index];
+    Some(rehydrate_checked_reusing_file(record, &inner, storage_dir, open_file, line_buf).ok())
 }
 
 /// The caller holds `inner` through the complete disk read. Mutation callers
@@ -3936,17 +3955,77 @@ impl TransactionStore {
         inner.entries.iter().rev().find(|it| is(it)).cloned()
     }
 
-    /// Calls `visit` with every retained record and its bodies, oldest first.
-    /// Reading every body back is file I/O far too long to hold a runtime worker
-    /// that proxy tasks share, so it runs on a blocking thread. Also returns how
-    /// many records were skipped because their bodies could not be read; None
-    /// if the walk itself failed.
-    pub async fn visit_records<T: Send + 'static>(
+    /// Calls `look` with every retained record and its bodies, on several
+    /// threads, and `add` with what it says, one at a time and oldest first.
+    /// Also returns how many records were skipped because their bodies could not
+    /// be read, or a call failed on them; None if the walk itself failed.
+    pub async fn visit_records<T: Send + 'static, F>(
         &self,
         accumulator: T,
-        visit: impl Fn(&mut T, &TransactionRecord) + Send + 'static,
+        look: impl Fn(&TransactionRecord) -> F + Send + Sync + 'static,
+        add: impl Fn(&mut T, &TransactionRecord, F) + Send + Sync + 'static,
     ) -> Option<(T, usize)> {
-        self.visit_these(self.ids().await, accumulator, visit).await
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        struct Turn<T> {
+            at: usize,
+            accumulator: T,
+            unreadable: usize,
+        }
+        // Half of the machine at most: the proxy and the window go on.
+        let threads = thread::available_parallelism().map_or(2, |all| all.get() / 2);
+        let ids = self.ids().await;
+        let storage_dir = self.storage_dir.clone();
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let next = AtomicUsize::new(0);
+            let turn = Mutex::new(Turn {
+                at: 0,
+                accumulator,
+                unreadable: 0,
+            });
+            let turned = Condvar::new();
+            let work = || {
+                let mut file = Default::default();
+                // A thread that unwinds would never pass on its turn.
+                let mut look_at = |id| {
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let record = read_whole(&inner, storage_dir.as_deref(), id, &mut file)?;
+                        Some(record.map(|record| (look(&record), record)))
+                    }))
+                    .unwrap_or(Some(None))
+                };
+                loop {
+                    // Some rows at a time, or all wait for each long one.
+                    let at = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(ids) = ids.chunks(8).nth(at) else {
+                        return;
+                    };
+                    let looked: Vec<_> = ids.iter().filter_map(&mut look_at).collect();
+                    let mut turn = turn.lock().unwrap();
+                    while turn.at != at {
+                        turn = turned.wait(turn).unwrap();
+                    }
+                    for row in looked {
+                        let added = row.is_some_and(|(said, record)| {
+                            let add = || add(&mut turn.accumulator, &record, said);
+                            catch_unwind(AssertUnwindSafe(add)).is_ok()
+                        });
+                        turn.unreadable += usize::from(!added);
+                    }
+                    turn.at += 1;
+                    turned.notify_all();
+                }
+            };
+            thread::scope(|scope| {
+                for _ in 0..threads.clamp(2, 4) {
+                    scope.spawn(work);
+                }
+            });
+            let turn = turn.into_inner().unwrap();
+            (turn.accumulator, turn.unreadable)
+        })
+        .await
+        .ok()
     }
 
     /// The IDs of the retained records, oldest first.
@@ -3955,7 +4034,10 @@ impl TransactionStore {
         inner.entries.iter().map(|record| record.id).collect()
     }
 
-    /// `visit_records` for these alone, in this order.
+    /// Calls `visit` with these records and their bodies, in this order.
+    /// Reading every body back is file I/O far too long to hold a runtime worker
+    /// that proxy tasks share, so it runs on a blocking thread. Returns as
+    /// `visit_records` does.
     pub(crate) async fn visit_these<T: Send + 'static>(
         &self,
         ids: Vec<Uuid>,
@@ -3966,24 +4048,12 @@ impl TransactionStore {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let mut unreadable = 0;
+            let mut file = Default::default();
             for id in ids {
-                // By ID, not position: a trim meanwhile shifts every later row.
-                let record = {
-                    let inner = inner.blocking_read();
-                    let Some(index) = inner.index_of(&id) else {
-                        continue;
-                    };
-                    let generation = inner.body_generations[index];
-                    if inner.unresolved_body_generations.contains(&generation) {
-                        None
-                    } else {
-                        rehydrate_checked(&inner.entries[index], &inner, storage_dir.as_deref())
-                            .ok()
-                    }
-                };
-                match record {
-                    Some(record) => visit(&mut accumulator, &record),
-                    None => unreadable += 1,
+                match read_whole(&inner, storage_dir.as_deref(), &id, &mut file) {
+                    Some(Some(record)) => visit(&mut accumulator, &record),
+                    Some(None) => unreadable += 1,
+                    None => {}
                 }
             }
             (accumulator, unreadable)
@@ -13028,6 +13098,45 @@ pub(crate) mod tests {
         let listed = store.list(&ListFilters::default()).await;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].host, "new.example");
+    }
+
+    // Each row was read and looked at after the one before it, on one thread: half
+    // a minute for a long session.
+    #[tokio::test]
+    async fn rows_are_looked_at_several_at_once_and_taken_in_their_order() {
+        let rows = (0..40)
+            .rev()
+            .map(|n| test_record(&format!("{n}.example")))
+            .collect();
+        let store = TransactionStore::from_records_with_max_entries(rows, None);
+        let looking = Arc::new((Mutex::new(0), Condvar::new()));
+        let look = move |record: &TransactionRecord| {
+            let n: u64 = record.host.replace(".example", "").parse().unwrap();
+            if n == 0 {
+                // The first row waits for another to be looked at beside it.
+                let (others, came) = &*looking;
+                let limit = std::time::Duration::from_secs(30);
+                let others = others.lock().unwrap();
+                let (others, _) = came.wait_timeout_while(others, limit, |n| *n == 0).unwrap();
+                return format!("0 with {}", *others > 0);
+            }
+            *looking.0.lock().unwrap() += 1;
+            looking.1.notify_all();
+            thread::sleep(std::time::Duration::from_millis(7 - n % 7));
+            assert_ne!(n, 30, "a rule that fails");
+            n.to_string()
+        };
+        let take = |taken: &mut Vec<String>, record: &TransactionRecord, said: String| {
+            assert!(record.host.starts_with(said.split(' ').next().unwrap()));
+            taken.push(said);
+        };
+        let (taken, unreadable) = store.visit_records(Vec::new(), look, take).await.unwrap();
+        let mut rows: Vec<String> = (0..40)
+            .filter(|n| *n != 30)
+            .map(|n| n.to_string())
+            .collect();
+        rows[0] = "0 with true".into();
+        assert_eq!((taken, unreadable), (rows, 1));
     }
 
     #[tokio::test]
