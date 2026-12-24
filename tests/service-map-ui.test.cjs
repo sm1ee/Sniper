@@ -3329,8 +3329,8 @@ test('APIs lists what a script names and nobody called, and a row opens in Repla
   const click = (index) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceNotCalled: String(index) } }) } });
   click(0); click(1);
   assert.equal(JSON.stringify(sent.map(([id, , change]) => [id, change])), JSON.stringify([
-    ['newest', { method: 'GET', path: '/admin/{id}?x=<img src=x>' }],
-    ['newest', { method: 'POST', path: '/refund' }],
+    ['newest', { method: 'GET', path: '/admin/{id}?x=<img src=x>', origin: originA }],
+    ['newest', { method: 'POST', path: '/refund', origin: originA }],
   ]));
 
   // It is read again when the person comes back, since they may have called one.
@@ -3341,6 +3341,36 @@ test('APIs lists what a script names and nobody called, and a row opens in Repla
 
   f.els.called.dispatch('click');
   assert.equal(f.els.catalog.innerHTML, calledRows);
+});
+
+test('an imported file is named above its endpoints, and goes away with them', async () => {
+  const sent = [], removed = [];
+  const f = fixture({ sendToReplay: (...args) => sent.push(args), removeDefinition: async (id) => { removed.push(id); return id === 'gone'; } },
+    { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.controller.showNotCalled();
+  const request = { path: '/orders/7', body: '{}' };
+  const answer = (definitions) => response({ schema_version: 1, session_id: 'session-one', definitions,
+    endpoints: [{ origin: originA, method: 'POST', path: '/orders/{id}', named_in_url: 'shop <b>.yaml', definition: 'gone', request }] });
+  f.requests.at(-1).resolve(answer([{ id: 'gone', name: 'shop <b>.yaml', endpoints: 1 }]));
+  await flush();
+  const html = f.els.catalog.innerHTML;
+  assert.match(html, /<span>shop &lt;b&gt;\.yaml<\/span><button type="button" data-service-definition="gone"/);
+  assert.match(html, /title="shop &lt;b&gt;\.yaml: 1 endpoint"/);
+  assert.doesNotMatch(html, /<b>/);
+  const click = (dataset) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset }) } });
+  click({ serviceNotCalled: '0' });
+  assert.equal(JSON.stringify(sent[0].filter((it) => typeof it !== 'function')), JSON.stringify([null, { method: 'POST', path: '/orders/{id}', origin: originA, request }]));
+
+  const reads = f.requests.length;
+  click({ serviceDefinition: 'stays' });
+  await flush();
+  assert.equal(f.requests.length, reads, 'nothing changed');
+  click({ serviceDefinition: 'gone' });
+  await flush();
+  assert.deepEqual(removed, ['stays', 'gone']);
+  assert.equal(f.requests.length, reads + 1, 'the list is read again');
 });
 
 test('an answer for the session before is not shown', async () => {

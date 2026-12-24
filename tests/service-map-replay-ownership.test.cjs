@@ -233,6 +233,21 @@ test('a request that nobody made has the headers of one to the same origin, with
   assert.deepEqual([method, target, body], ['POST', '/admin/{id}', '']);
   assert.equal(kept.map(({ name }) => name).join(' '), 'Host Cookie');
 });
+test('a described request has its own values, on a host that nothing was sent to too', async () => {
+  const f = fixture();
+  const described = { path: '/orders/7?page=2', headers: [{ name: 'Content-Type', value: 'application/json' }, { name: 'cookie', value: 'a=1' }], body: '{"a":1}' };
+  const change = { method: 'POST', path: '/orders/{id}', origin: 'http://new.example.com:8080', request: described };
+  await f.callbacks.sendToReplay(null, () => true, change);
+  f.navigate('map');
+  const sending = f.callbacks.sendToReplay(first, () => true, change);
+  const headers = [['Host', 'api.example.com'], ['Cookie', 'session=a'], ['Accept', '*/*']].map(([name, value]) => ({ name, value }));
+  f.requests.at(-1).resolve(response({ ...record(), request: { headers, body: '' } }));
+  await sending;
+  assert.deepEqual(f.toasts, []);
+  const shown = f.state.replayTabs.map(({ baseRequest: it }) => [it.scheme, it.host, it.method, it.path, it.body, it.headers.map(({ name, value }) => `${name}: ${value}`).join(', ')]);
+  assert.deepEqual(JSON.parse(JSON.stringify(shown[0])), ['http', 'new.example.com:8080', 'POST', '/orders/7?page=2', '{"a":1}', 'Host: new.example.com:8080, Content-Type: application/json, cookie: a=1']);
+  assert.equal(shown[1].at(-1), 'Host: api.example.com, Accept: */*, Content-Type: application/json, cookie: a=1');
+});
 
 function attachSettings(f) {
   const context = f.context;

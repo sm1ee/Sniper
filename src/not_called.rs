@@ -1,9 +1,13 @@
 //! Endpoints that a site's scripts, forms and API descriptions name and that no
-//! request went to. Read from what was captured, when the list is opened.
+//! request went to. Read from what was captured and from the definitions that
+//! were imported, when the list is opened.
+
+mod requests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use url::Url;
 use uuid::Uuid;
 
@@ -17,7 +21,10 @@ use crate::{
     session::SessionContext,
 };
 
-pub const MAX_ROWS: usize = 500;
+pub use requests::Described;
+use requests::Examples;
+
+pub const MAX_ROWS: usize = 2_000;
 /// Bodies read for one list, the newest first.
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
@@ -31,11 +38,30 @@ pub struct NotCalled {
     /// As it was named, with its query; `{id}` is where the script puts a value.
     pub path: String,
     /// The request that brought what names it.
-    pub named_in: Uuid,
-    pub named_in_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_in: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_in_sequence: Option<u64>,
+    /// Or the name of an imported file.
     pub named_in_url: String,
-    /// The newest request to the origin, whose headers a new one can have.
-    pub like: Uuid,
+    /// The imported definition that lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<Uuid>,
+    /// The newest request to the origin, whose headers a new one can have. An
+    /// imported endpoint can be at an origin that no request went to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub like: Option<Uuid>,
+    /// What an API description has for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<Described>,
+}
+
+/// An imported definition, as the list has it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Imported {
+    pub id: Uuid,
+    pub name: String,
+    pub endpoints: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -43,20 +69,24 @@ pub struct NotCalledList {
     pub schema_version: u32,
     pub session_id: Uuid,
     pub endpoints: Vec<NotCalled>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub definitions: Vec<Imported>,
     /// There are more than `MAX_ROWS`, or more to read than `MAX_BYTES`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
 }
 
 /// One endpoint as a text names it.
-#[derive(Clone, Debug, PartialEq)]
-struct Named {
-    origin: String,
-    method: Option<String>,
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Named {
+    pub(crate) origin: String,
+    pub(crate) method: Option<String>,
     path: String,
     /// A form and an API description give a URL in whole. The text in a script
     /// can be a part of one: `/me`, with `/api/v2` in another place.
     whole: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) request: Option<Described>,
 }
 
 impl Named {
@@ -66,13 +96,40 @@ impl Named {
         if static_path(&path) || !whole && !reads_as_a_path(&path) {
             return None;
         }
+        Some(Self::of(&url, path, method, whole))
+    }
+
+    /// One that a file about an API lists below an address. It is an endpoint
+    /// whatever its name ends with.
+    pub(crate) fn described(address: &Url, path: &str, method: &str) -> Option<Self> {
+        if method.is_empty()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        let origin = address.origin().ascii_serialization();
+        let base = address.path().trim_end_matches('/');
+        let slash = if path.starts_with('/') { "" } else { "/" };
+        let url = Url::parse(&format!("{origin}{base}{slash}{path}")).ok()?;
+        let path = url.path().replace("%7B", "{").replace("%7D", "}");
+        Some(Self::of(&url, path, Some(method), true))
+    }
+
+    fn of(url: &Url, path: String, method: Option<&str>, whole: bool) -> Self {
         let query = url.query().map(|query| format!("?{query}"));
-        Some(Self {
+        Self {
             origin: url.origin().ascii_serialization(),
             method: method.map(str::to_ascii_uppercase),
             path: path + &query.unwrap_or_default(),
             whole,
-        })
+            request: None,
+        }
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        &self.path
     }
 
     /// The path in its parts, without the query. What follows a slash at the
@@ -127,38 +184,91 @@ fn named_in(
     named
 }
 
-/// What an OpenAPI or a Swagger description lists.
+/// What a captured OpenAPI or Swagger description lists.
 fn described_in(page: &Url, body: &str, known: impl Fn(&str) -> bool) -> Vec<Named> {
-    let Ok(described) = serde_json::from_str::<serde_json::Value>(body) else {
+    let Ok(document) = serde_json::from_str(body) else {
         return Vec::new();
     };
-    let text = |pointer: &str| described.pointer(pointer).and_then(|it| it.as_str());
-    let address = match (text("/openapi"), text("/swagger")) {
-        (Some(_), _) => text("/servers/0/url").unwrap_or("/").to_string(),
-        (_, Some(_)) => {
-            let host = text("/host").map(|host| format!("//{host}"));
-            host.unwrap_or_default() + text("/basePath").unwrap_or("/")
+    let place = |address: &str| {
+        let address = page.join(address).unwrap_or_else(|_| page.clone());
+        if known(&address.origin().ascii_serialization()) {
+            return Some(address);
         }
-        _ => return Vec::new(),
-    };
-    let mut address = page.join(&address).unwrap_or_else(|_| page.clone());
-    let mut origin = address.origin().ascii_serialization();
-    if !known(&origin) {
         // Its authors' own host. The site has it where it has the description.
-        origin = page.origin().ascii_serialization();
+        page.join(address.path()).ok()
+    };
+    described(&document, place).unwrap_or_default().0
+}
+
+/// What an OpenAPI or a Swagger description lists, each with a request made of
+/// its examples, and how many paths are described in another document. `place`
+/// makes a whole address of the one that it says its API is at: `/` when it
+/// says none. `None` when it is no description.
+pub(crate) fn described(
+    document: &Value,
+    place: impl Fn(&str) -> Option<Url>,
+) -> Option<(Vec<Named>, usize)> {
+    let text = |name: &str| document.get(name).and_then(Value::as_str);
+    let root = if document.get("openapi").is_some() {
+        server(document).unwrap_or_else(|| "/".into())
+    } else {
+        document.get("swagger")?;
+        let schemes = document.get("schemes").and_then(Value::as_array);
+        let schemes: Vec<_> = schemes
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let scheme = match schemes.first() {
+            Some(_) if schemes.contains(&"https") => "https:",
+            Some(_) if schemes.contains(&"http") => "http:",
+            _ => "",
+        };
+        let host = text("host").map(|host| format!("{scheme}//{host}"));
+        host.unwrap_or_default() + text("basePath").unwrap_or("/")
+    };
+    let mut examples = Examples::new(document);
+    let (mut named, mut elsewhere) = (Vec::new(), 0);
+    let paths = document.get("paths").and_then(Value::as_object);
+    for (path, item) in paths.into_iter().flatten() {
+        let item = examples.whole(item);
+        elsewhere += usize::from(item.is_null());
+        for method in METHODS {
+            let Some(operation) = item.get(method) else {
+                continue;
+            };
+            let address = server(operation).or_else(|| server(item));
+            let Some(address) = place(address.as_deref().unwrap_or(&root)) else {
+                elsewhere += 1;
+                continue;
+            };
+            if let Some(mut it) = Named::described(&address, path, method) {
+                it.request = examples.request(item, operation, &it.path);
+                named.push(it);
+            }
+        }
     }
-    address.set_query(None);
-    let base = address.path().trim_end_matches('/');
-    let paths = described.get("paths").and_then(|it| it.as_object());
-    let operations = paths.into_iter().flatten().flat_map(|(path, item)| {
-        let methods = METHODS.iter().filter(|method| item.get(**method).is_some());
-        methods.map(move |method| (path, method))
-    });
-    operations
-        .filter_map(|(path, method)| {
-            Named::at(&format!("{origin}{base}{path}"), Some(method), true)
-        })
-        .collect()
+    Some((named, elsewhere))
+}
+
+/// The first server that a part of a description names.
+fn server(of: &Value) -> Option<String> {
+    let server = of.pointer("/servers/0")?;
+    let mut url = server.get("url")?.as_str()?.to_string();
+    let variables = server.get("variables").and_then(Value::as_object);
+    for (name, variable) in variables.into_iter().flatten() {
+        if let Some(default) = variable.get("default").and_then(Value::as_str) {
+            url = url.replace(&format!("{{{name}}}"), default);
+        }
+    }
+    Some(url)
+}
+
+/// One of each that a file lists: a collection can have an endpoint many times.
+pub(crate) fn distinct(named: Vec<Named>) -> Vec<Named> {
+    let named = named.into_iter().map(|it| (it, ())).collect();
+    let left = not_called(named, &Called::new()).into_iter();
+    left.map(|(it, ())| it).collect()
 }
 
 /// The paths that requests went to, with their origin and methods.
@@ -217,6 +327,7 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> Vec<(Named, S)> {
 /// A row of History, for what this list wants of it.
 struct Row {
     origin: String,
+    in_scope: bool,
     method: String,
     parts: Vec<String>,
     /// Whether its headers are those of a call or a page, and not of a file.
@@ -235,10 +346,17 @@ struct Source {
 }
 
 impl Row {
-    fn of(record: &TransactionRecord, include: &[String], exclude: &[String]) -> Option<Self> {
+    /// Of a host in Scope, or of an origin that was `imported`.
+    fn of(
+        record: &TransactionRecord,
+        include: &[String],
+        exclude: &[String],
+        imported: &BTreeSet<String>,
+    ) -> Option<Self> {
+        let in_scope = is_host_in_scope(&record.host, include, exclude);
         if !matches!(record.kind, TrafficKind::Http)
             || matches!(record.method.as_str(), "CONNECT" | "OPTIONS")
-            || !is_host_in_scope(&record.host, include, exclude)
+            || !in_scope && imported.is_empty()
             // The list of what was called leaves these out too.
             || record.is_a_guess()
             || record.is_the_browsers_own(include, exclude)
@@ -246,9 +364,13 @@ impl Row {
             return None;
         }
         let origin = canonical_origin(&format!("{}://{}", record.scheme, record.host))?;
+        if !in_scope && !imported.contains(&origin) {
+            return None;
+        }
         let path = record.path.split(['?', '#']).next().unwrap_or("");
         Some(Self {
-            source: Source::of(record, &origin),
+            source: (in_scope.then(|| Source::of(record, &origin))).flatten(),
+            in_scope,
             method: record.method.clone(),
             parts: parts(path),
             is_file: record.status == Some(101)
@@ -287,20 +409,36 @@ impl Source {
     }
 }
 
-/// The endpoints that no request of the session went to, on the hosts in Scope.
+/// What names an endpoint.
+enum By<'a> {
+    Request(Uuid),
+    File(&'a Imported),
+}
+
+/// The endpoints that no request of the session went to: those that the hosts
+/// in Scope name, and those that were imported.
 pub async fn read(session: &SessionContext) -> NotCalledList {
     let (include, exclude) = session.runtime.scope_lists().await;
+    let definitions = crate::import::definitions::of(session).await;
+    let imported = definitions.iter().flat_map(|it| &it.endpoints);
+    let imported: BTreeSet<_> = imported.map(|it| it.origin.clone()).collect();
     let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
     let rows = session
         .store
-        .read_without_bodies(&ids, |record| Row::of(record, &include, &exclude))
+        .read_without_bodies(&ids, |record| {
+            Row::of(record, &include, &exclude, &imported)
+        })
         .await;
 
     let mut called = Called::new();
+    let mut known = BTreeSet::new();
     let mut newest: HashMap<String, (bool, Uuid)> = HashMap::new();
     let mut sources: HashMap<(String, String), (Uuid, Source)> = HashMap::new();
     for (id, row) in ids.into_iter().flatten().zip(rows) {
         let Some(row) = row else { continue };
+        if row.in_scope {
+            known.insert(row.origin.clone());
+        }
         let like = newest
             .entry(row.origin.clone())
             .or_insert((row.is_file, id));
@@ -359,7 +497,6 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         .collect();
     let mut ids: Vec<_> = from.keys().copied().collect();
     ids.sort_by_key(|id| std::cmp::Reverse(from[id].0));
-    let known: BTreeSet<String> = newest.keys().cloned().collect();
     let pages: HashMap<_, _> = from.iter().map(|(id, it)| (*id, it.2.clone())).collect();
     let named = session
         .store
@@ -379,26 +516,49 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
                 &response.body_preview,
                 known,
             );
-            named.extend(found.into_iter().map(|it| (it, record.id)));
+            named.extend(found.into_iter().map(|it| (it, By::Request(record.id))));
         })
         .await;
     let (named, unread) = named.unwrap_or_default();
-    let mut left = not_called(named, &called);
+    let listed = definitions.iter().map(|it| Imported {
+        id: it.id,
+        name: it.name.clone(),
+        endpoints: it.endpoints.len(),
+    });
+    let listed: Vec<_> = listed.collect();
+    // What the person brought in stands before what a script says of the same.
+    let all = definitions.into_iter().zip(&listed);
+    let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
+    let mut left = not_called(all.chain(named).collect(), &called);
     partial |= unread > 0 || left.len() > MAX_ROWS;
     left.truncate(MAX_ROWS);
-    let endpoints = left.into_iter().map(|(it, id)| NotCalled {
-        like: newest[&it.origin].1,
-        origin: it.origin,
-        method: it.method,
-        path: it.path,
-        named_in: id,
-        named_in_sequence: from[&id].0,
-        named_in_url: from[&id].1.clone(),
+    let endpoints = left.into_iter().map(|(it, by)| {
+        let (named_in, definition) = match by {
+            By::Request(id) => (Some(id), None),
+            By::File(file) => (None, Some(file)),
+        };
+        let row = named_in.map(|id| &from[&id]);
+        NotCalled {
+            like: newest.get(&it.origin).map(|newest| newest.1),
+            origin: it.origin,
+            method: it.method,
+            path: it.path,
+            named_in,
+            named_in_sequence: row.map(|row| row.0),
+            named_in_url: match (row, definition) {
+                (Some(row), _) => row.1.clone(),
+                (_, file) => file.map(|it| it.name.clone()).unwrap_or_default(),
+            },
+            definition: definition.map(|it| it.id),
+            request: it.request,
+        }
     });
+    let endpoints = endpoints.collect();
     NotCalledList {
         schema_version: 1,
         session_id: session.id(),
-        endpoints: endpoints.collect(),
+        endpoints,
+        definitions: listed,
         partial,
     }
 }

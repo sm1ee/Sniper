@@ -369,6 +369,12 @@ come in:
 The messages of a WebSocket in a HAR file and the names of time zones that only Java
 knows are not read: such a time is taken for that of this computer.
 
+**Import…** also takes an API definition: OpenAPI 3, Swagger 2.0 or a Postman
+collection, as JSON or YAML. Its endpoints come into **Map ▸ APIs ▸ Not called**
+([Service map](../integrations/service-map.md#api-lists-and-parameters)). When the
+file does not say at which host the API is, Sniper asks for the base address
+(`--base` in the CLI).
+
 ## Reading one transaction
 
 Click a row in the UI to open the detail panel. From the CLI:

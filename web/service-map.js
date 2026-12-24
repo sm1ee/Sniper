@@ -1933,7 +1933,7 @@
     }
   }
   const referenceOrigin = (id) => ({ origin: id, captured: false, in_scope: false, endpoints: [], technology_clues: [], technology_observations: [], technology_observations_present: false, redirects: [], header_links: [], references: [], referencesOmitted: 0 });
-  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, document: doc = root.document }) {
+  function createController({ elements: els, getSessionId, getEventStreamReady = () => true, getFilterQuery = () => ({}), getFilterSummary = () => null, getHiddenLinkKinds = null, setHiddenLinkKinds = null, getSiteDisplay = null, setSiteDisplay = null, request: sendRequest, packetViewerMarkup = null, mountPacketViewer = null, copyText = null, formatTime = String, methodTone = () => "", sendToReplay = null, removeDefinition = null, openInHistory = null, openUrl = null, onApiDocsOpen = null, isActiveModal = () => true, restoreFocus = null, document: doc = root.document }) {
     // Request kinds whose links are not drawn. The app keeps them in UI
     // settings; without it they live for this controller only.
     let localHiddenLinkKinds = [...DEFAULT_HIDDEN_LINK_KINDS];
@@ -2980,12 +2980,19 @@
         if (!response.ok) throw new Error("Not read");
         const result = await response.json();
         if (!current() || result.session_id !== sessionId) return;
-        state.notCalled = { partial: result.partial === true, rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
+        state.notCalled = { partial: result.partial === true, definitions: array(result.definitions), rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
       } catch {
         if (!current()) return;
         state.notCalledError = "The captured scripts could not be read.";
       }
       renderCatalog();
+    }
+    async function takeDefinitionAway(id) {
+      const sessionId = getSessionId(), owned = doc?.activeElement?.dataset?.serviceDefinition === id;
+      if (!await removeDefinition?.(id) || sessionId !== getSessionId()) return;
+      await loadNotCalled();
+      // The button that had the focus is gone.
+      if (owned && doc.activeElement === doc.body) els.catalog.querySelector?.('[data-service-endpoint-filter="path"]')?.focus();
     }
     function setShowNotCalled(on) {
       if (state.showNotCalled === on) return;
@@ -4396,13 +4403,14 @@
         return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, row.path]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(row.path)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count">Open in Replay<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
       }).join("");
       const empty = state.notCalledError || (state.notCalled ? "No endpoints" : "Reading the captured scripts…");
-      return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${pathFilterMarkup("serviceMapCatalog")}</div></div><div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
+      const files = (state.notCalled?.definitions || []).map(({ id, name, endpoints }) => `<span class="agent-chip" title="${escape(`${name}: ${amount(endpoints, "endpoint")}`)}"><span>${escape(name)}</span><button type="button" data-service-definition="${escape(id)}" data-service-focus="definition:${escape(id)}" aria-label="Remove ${escape(name)}" title="Remove">×</button></span>`).join("");
+      return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${pathFilterMarkup("serviceMapCatalog")}${files && `<div class="service-map-definitions" role="group" aria-label="Imported files">${files}</div>`}</div></div><div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
     }
     function openNotCalled(index) {
       const row = state.notCalled?.rows[index];
       if (!row) return;
       const actionId = replayActionId;
-      sendToReplay?.(row.like, () => actionId === replayActionId && visible, { method: row.method || "GET", path: row.path });
+      sendToReplay?.(row.like || null, () => actionId === replayActionId && visible, { method: row.method || "GET", path: row.path, origin: row.origin, request: row.request });
     }
     function renderCatalog() {
       els.callControls?.classList.toggle("hidden", state.view !== "apis");
@@ -4513,6 +4521,7 @@
         const fields = (returned || []).filter(({ name }) => returnedChosen.has(name)).map(({ name, value, beside }) => [name, value, beside]);
         if (fields.length) sendToReplay?.(newest, () => actionId === replayActionId && visible, { fields });
       } else if (data.serviceNotCalled !== undefined) openNotCalled(Number(data.serviceNotCalled));
+      else if (data.serviceDefinition) takeDefinitionAway(data.serviceDefinition);
       else if (data.serviceEndpoint !== undefined) {
         if (state.view === "apis") {
           const origin = findOrigin(data.serviceOrigin), endpoint = origin?.endpoints[Number(data.serviceEndpoint)];
@@ -4740,6 +4749,7 @@
     return {
       refresh, reset, selectOrigin, setProductFilter, setZoom, fitGraph, loadEvidence, loadPeerEvidence, loadPeerMatches, showPeerMatchesOnMap, loadBodyReferences, loadLinkDeclarations, loadHtmlGenerators, setRelationshipKind, showBodyReferencesOnMap, showLinkDeclarationsOnMap, clearBodyReferenceOverlay,
       displayChanged() { renderGraph(); },
+      showNotCalled() { setShowNotCalled(true); },
       // The server turns these inspections down for a session no traffic
       // reaches, and they stay off from then on. Recording the proxy into the
       // session or opening its port changes the answer without a reset: the

@@ -2597,8 +2597,9 @@ enum HistoryCommand {
     Delete(HistorySelectionArgs),
     /// Delete every saved HTTP record in the selected session.
     Clear(SessionIdArgs),
-    /// Bring in the requests of a HAR file or of Burp's Save items. With
-    /// --dry-run, count them.
+    /// Bring in the requests of a HAR file or of Burp's Save items, or the
+    /// endpoints of an OpenAPI, Swagger or Postman file. With --dry-run, count
+    /// them.
     Import(HistoryImportArgs),
     Replay(HistoryTargetActionArgs),
     Fuzzer(HistoryTargetActionArgs),
@@ -2609,6 +2610,10 @@ enum HistoryCommand {
 struct HistoryImportArgs {
     /// The file, at most 64 MiB. Sniper tells what it is by its content.
     file: PathBuf,
+    /// The address of an API whose definition names no host, such as
+    /// https://example.com/api.
+    #[arg(long)]
+    base: Option<String>,
     #[arg(long)]
     session_id: Option<Uuid>,
     /// From --dry-run, which everywhere else asks Sniper nothing.
@@ -2623,6 +2628,9 @@ impl HistoryImportArgs {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
         query.append_pair("name", &name);
         query.append_pair("dry_run", &self.dry_run.to_string());
+        if let Some(base) = &self.base {
+            query.append_pair("base", base);
+        }
         let separator = if path.contains('?') { '&' } else { '?' };
         format!("{path}{separator}{}", query.finish())
     }
@@ -3047,11 +3055,30 @@ enum ServiceMapCommand {
         after_help = "Reads the session's whole map (every retained row) and gathers each origin's unnamed signals: Server and X-Powered-By banners, header names and cookie names no rule names. Each signal comes with how many origins and rows carried it, up to five of those origins and three evidence tokens to open with `scope service-map-evidence`. Most widespread first; --kind keeps one kind and --limit bounds the list. snapshot preserves source-map coverage, including complete, stopped_by and omitted_rows; omitted_signals counts only signals hidden by --limit, after --kind. No target requests or body reads beyond the map's own."
     )]
     Unnamed(ServiceMapUnnamedArgs),
-    /// List the endpoints that captured scripts, forms and API descriptions name and that no request went to.
+    /// List the endpoints that captured scripts, forms and API descriptions name, or an imported definition, and that no request went to.
     #[command(
-        after_help = "Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A script names a path without its method, and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
+        after_help = "Lists every endpoint of the definitions that capture http import brought in, on any host. Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A script names a path without its method, and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
     )]
     NotCalled(ServiceMapNotCalledArgs),
+    /// Take an imported API definition away again. Requests to its endpoints stay.
+    RemoveDefinition(ServiceMapRemoveDefinitionArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct ServiceMapRemoveDefinitionArgs {
+    /// From `definitions` of `scope service-map not-called`.
+    #[arg(long)]
+    id: Uuid,
+    /// Session UUID; the active session when omitted.
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+impl ServiceMapRemoveDefinitionArgs {
+    fn path(&self, session_id: Option<Uuid>, expected: Option<Uuid>) -> String {
+        let path = format!("{IMPORT_PATH}/{}", self.id);
+        session_query_path_with_expected_active(&path, session_id, expected)
+    }
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -5087,6 +5114,9 @@ impl TargetCommand {
                 Some(ServiceMapCommand::Flow(_)) => "target.service_map.flow.get",
                 Some(ServiceMapCommand::Unnamed(_)) => "target.service_map.unnamed.get",
                 Some(ServiceMapCommand::NotCalled(_)) => "target.service_map.not_called.get",
+                Some(ServiceMapCommand::RemoveDefinition(_)) => {
+                    "target.service_map.definition.remove"
+                }
                 None => "target.service_map.get",
             },
             TargetCommand::ServiceMapEvidence(_) => "target.service_map.evidence.get",
@@ -5228,7 +5258,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.select", "capture http select --session-id <uuid> [--id <uuid>|filters]", "Preview exactly which saved HTTP records match IDs or nonempty metadata filters. Returns count, the hosts with how many records of each, IDs and a session-bound selection_token; writes nothing.", Read, false, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","host":"example.com"})]);
         ("capture.http.delete", "capture http delete --session-id <uuid> [--id <uuid>|filters --selection-token <token>]", "Delete selected saved HTTP records. IDs and filters are exclusive; filtered deletion requires a reviewed selection_token from capture.http.select. Missing IDs or a changed selection delete nothing.", Write, true, &["session_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","ids":["11111111-1111-1111-1111-111111111111"]})]);
         ("capture.http.clear", "capture http clear [--session-id <uuid>]", "Delete every saved HTTP transaction in one session. Omitted session_id pins the active session; filters and IDs are not accepted. WebSockets, findings and workspace tabs are retained.", Write, true, &[], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000"})]);
-        ("capture.http.import", "capture http import <file> [--session-id <uuid>]", "Bring in a file from this machine, at most 64 MiB: the requests of a HAR file or of Burp's Save items (XML) become rows of HTTP with their own times and the note `Imported`. Sniper tells what the file is by its content and sends nothing. `unread` counts the entries that could not be read. With --dry-run, Sniper reads the file and says what would come in.", Write, true, &["file"], vec![json!({"file":"traffic.har"}), json!({"file":"items.xml","dry_run":true})]);
+        ("capture.http.import", "capture http import <file> [--session-id <uuid>]", "Bring in a file from this machine, at most 64 MiB: the requests of a HAR file or of Burp's Save items (XML) become rows of HTTP with their own times and the note `Imported`; the endpoints of an OpenAPI, Swagger or Postman file (JSON or YAML) come into `scope service-map not-called`. `base` is the address of an API whose file names no host. Sniper tells what the file is by its content and sends nothing. `unread` counts the entries that could not be read. With --dry-run, Sniper reads the file and says what would come in.", Write, true, &["file"], vec![json!({"file":"traffic.har"}), json!({"file":"openapi.yaml","base":"https://example.com/api","dry_run":true})]);
         ("capture.http.replay", "capture http replay --id <uuid>", "Open a captured HTTP transaction in Replay.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.fuzzer", "capture http fuzzer --id <uuid>", "Seed the Fuzzer from a captured HTTP transaction.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("capture.http.annotate", "capture http annotate --id <uuid>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
@@ -5498,17 +5528,32 @@ fn service_map_not_called_output_schema() -> Value {
         "properties":{
             "schema_version":{"const":1},
             "session_id":{"type":"string","format":"uuid"},
+            "definitions":{"type":"array","description":"The API files that were imported, with all their endpoints counted. Absent when there are none.","items":{
+                "type":"object",
+                "required":["id","name","endpoints"],
+                "properties":{
+                    "id":{"type":"string","format":"uuid"},
+                    "name":{"type":"string"},
+                    "endpoints":{"type":"integer","minimum":0}
+                }
+            }},
             "endpoints":{"type":"array","maxItems":sniper::not_called::MAX_ROWS,"items":{
                 "type":"object",
-                "required":["origin","path","named_in","named_in_sequence","named_in_url","like"],
+                "required":["origin","path","named_in_url"],
                 "properties":{
                     "origin":{"type":"string"},
                     "method":{"type":"string","description":"Absent when only a script names it."},
                     "path":{"type":"string","description":"As it was named, with its query. {id} is where a script puts a value."},
-                    "named_in":{"type":"string","format":"uuid","description":"The request that brought what names it."},
+                    "named_in":{"type":"string","format":"uuid","description":"The request that brought what names it. Absent for an imported one."},
                     "named_in_sequence":{"type":"integer","minimum":0},
-                    "named_in_url":{"type":"string"},
-                    "like":{"type":"string","format":"uuid","description":"The newest request to the origin, whose headers a new one can have."}
+                    "named_in_url":{"type":"string","description":"Its URL, or the name of the imported file."},
+                    "definition":{"type":"string","format":"uuid","description":"The imported file that lists it."},
+                    "like":{"type":"string","format":"uuid","description":"The newest request to the origin, whose headers a new one can have. Absent when no request went there."},
+                    "request":{"type":"object","description":"What an API description has for it: the path with its example values and its query, headers and a body.","required":["path"],"properties":{
+                        "path":{"type":"string"},
+                        "headers":{"type":"array","items":{"type":"object","required":["name","value"],"properties":{"name":{"type":"string"},"value":{"type":"string"}}}},
+                        "body":{"type":"string"}
+                    }}
                 }
             }},
             "partial":{"type":"boolean","description":"Present and true when there is more to read or to list than the bounds."}
@@ -6615,6 +6660,13 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
                 "session_id":legacy_uuid_input_schema(true, "Session UUID; the active session when omitted.")
             }
         })),
+        "target.service_map.definition.remove" => Some(json!({
+            "type":"object", "additionalProperties":false, "required":["id"],
+            "properties":{
+                "id":legacy_uuid_input_schema(false, "From `definitions` of `scope service-map not-called`."),
+                "session_id":legacy_uuid_input_schema(true, "Session UUID; the active session when omitted.")
+            }
+        })),
         "target.service_map.openapi.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","origin"],
             "properties":{
@@ -6774,7 +6826,8 @@ fn service_map_manifest_operations() -> Vec<CliOperationSpec> {
         ("target.service_map.parameters.get", "scope service-map parameters --session-id <uuid> --origin <origin> --method <method> --path <path>", "List the parameters one endpoint was called with, from its newest 200 retained rows: query string pairs and form, top-level JSON or multipart body fields, each with where it was sent, the rows that carried it and up to three values as captured, cut to 80 characters. For a POST, PUT or PATCH, `returned` has the fields that the JSON answers for the path have and no request sends. Active session only; inactive sessions return unavailable without loading or activation. Reads retained request bodies from their first 64 KiB, at most 32 MiB per read; no target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin", "method", "path"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","method":"GET","path":"/search"})]);
         ("target.service_map.unnamed.get", "scope service-map unnamed [--session-id <uuid>] [--kind banners|headers|cookies] [--limit <n>]", "List what no rule names across the session's whole map: Server and X-Powered-By banners, response header names and Set-Cookie names, each with how many origins and rows carried it, up to five of those origins and three evidence tokens. Most widespread first. Reads the same whole-history map as `scope service-map --all-rows`; no target requests. Judge a signal by opening its evidence, then record a conclusion with `capture http annotate`.", CliSideEffect::Read, false, &["session_id", "kind", "limit"], vec![json!({}), json!({"kind":"headers","limit":50})]);
         ("target.service_map.openapi.get", "scope service-map openapi --session-id <uuid> --origin <origin>", "Describe one origin's API as an OpenAPI 3.1 document built from all its retained rows: each method and path template with ID segments as {number}, {uuid}, {hex} or mixed {id}, query and body field names with native JSON types preserved and text types guessed from their values, response statuses and media types, and the credentials the rows showed as security schemes. No captured value is included; operations that only served pages or static files are left out, and at most 500 are listed. Active session only; an inactive session is refused without loading or activation. No target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com"})]);
-        ("target.service_map.not_called.get", "scope service-map not-called [--session-id <uuid>]", "List the endpoints that captured scripts, forms and API descriptions of the hosts in Scope name and that no request of the session went to: the path as it was named, the method if it is known, the request that names it, and `like`, a request whose headers a new one can have. Static files, other sites and addresses that called paths start with are left out. No target requests.", CliSideEffect::Read, false, &[], vec![json!({})]);
+        ("target.service_map.not_called.get", "scope service-map not-called [--session-id <uuid>]", "List the endpoints that captured scripts, forms and API descriptions of the hosts in Scope name, or an imported API definition on any host, and that no request of the session went to: the path as it was named, the method if it is known, the request or the file that names it, `request`, which is what an API description has for it, and `like`, a request whose headers a new one can have. Static files, other sites and addresses that called paths start with are left out. No target requests.", CliSideEffect::Read, false, &[], vec![json!({})]);
+        ("target.service_map.definition.remove", "scope service-map remove-definition --id <uuid> [--session-id <uuid>]", "Take an imported API definition and its endpoints out of `scope service-map not-called`. Requests that went to them stay. Import the file again to have it back.", CliSideEffect::Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("target.service_map.flow.get", "scope service-map flow --origin <origin> [--session-id <uuid>] [--in-scope-only] [--max-records N]", "Show one origin's retained requests and those of the origins it links to directly by Origin, Referer or a redirect, in time order with one phase per page load. The same request in one page load folds into a count; each step names its newest row's record_id. Reads the newest max_records rows (default 10000) without bodies and sends nothing to targets.", CliSideEffect::Read, false, &["origin"], vec![json!({"origin":"https://example.com"}), json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","max_records":50000})]);
         ("target.service_map.html_generators.get", "scope service-map html-generators --session-id <uuid> --evidence-id <token>", "Explicitly inspect one retained UTF-8 text/html response preview for literal WordPress or Drupal meta generator declarations. Active session only; no loading or activation. Fixed generator catalog 1, independent of response-header catalogs and URL references. One inspection GET after existing identity checks, with no target requests, automatic/batch reads, retries, or fallback. Returns safe products, numeric versions, bounded counters and original preview byte spans, never raw content. Inspect completeness, head closure, truncation and parser stop; partial/unsupported never means no generator found. Declarations do not prove installed software or ownership.", CliSideEffect::Read, false, &["session_id", "evidence_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000"})]);
         ("target.service_map.link_declarations.get", "scope service-map link-declarations --session-id <uuid> --evidence-id <token>", "Explicitly inspect bounded retained response Link headers for one exact active-session GET or HEAD status 200 row. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect, independently of technology catalogs and body inspectors. One inspection GET after identity checks; no bodies, inactive loading, target requests, automatic/batch reads, retries, redirects, or fallback. Returns origin-only literal declarations and original retained-header UTF-8 spans. Partial/unsupported never means no declarations exist; completeness is within the fixed grammar only. Declarations do not prove calls, ownership, or connections.", CliSideEffect::Read, false, &["session_id", "evidence_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000"})]);
@@ -7618,6 +7671,7 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "type":"object", "additionalProperties":false, "required":required_fields,
             "properties":{
                 "file":{"type":"string","minLength":1,"description":"Path to the file on this machine, at most 64 MiB."},
+                "base":{"type":["string","null"],"description":"The address of an API whose definition names no host, such as https://example.com/api."},
                 "session_id":legacy_uuid_input_schema(true, "Bring it into this session without switching it; omitted or null pins the active session."),
                 "dry_run":{"type":"boolean","default":false,"description":"Read the file, say what would come in, and take nothing."}
             }
@@ -8038,7 +8092,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "scanner.custom.create" => "session_id rule file stdin",
         "scanner.custom.update" => "session_id id patch file stdin",
         "capture.http.clear" | "capture.http.unread" => "session_id",
-        "capture.http.import" => "file session_id dry_run",
+        "capture.http.import" => "file base session_id dry_run",
         "capture.http.select" | "capture.http.delete" => "session_id ids query method host status status_range since mime selection_token",
         "session.switch" => "id force",
         "session.delete"
@@ -8202,6 +8256,7 @@ fn command_input_preview(command: &Command) -> Value {
                 Some(ServiceMapCommand::Flow(args)) => json_preview(args),
                 Some(ServiceMapCommand::Unnamed(args)) => json_preview(args),
                 Some(ServiceMapCommand::NotCalled(args)) => json_preview(args),
+                Some(ServiceMapCommand::RemoveDefinition(args)) => json_preview(args),
                 None => {
                     let mut preview = json!({
                         "session_id": args.session_id,
@@ -8518,6 +8573,9 @@ fn command_api_preview(command: &Command) -> Result<Value> {
                 }
                 Some(ServiceMapCommand::NotCalled(args)) => {
                     api_preview("GET", service_map_not_called_path(args), None)
+                }
+                Some(ServiceMapCommand::RemoveDefinition(args)) => {
+                    api_preview("DELETE", args.path(args.session_id, None), None)
                 }
                 Some(ServiceMapCommand::Unnamed(args)) => service_map_catalog_api_preview(
                     service_map_path(&args.map_args(), args.session_id),
@@ -9525,6 +9583,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         "capture.http.clear" => cap_http(HistoryCommand::Clear(call_session_id(operation, input)?)),
         "capture.http.import" => cap_http(HistoryCommand::Import(HistoryImportArgs {
             file: call_required::<String>(operation, input, "file")?.into(),
+            base: call_optional(operation, input, "base")?,
             session_id: call_optional(operation, input, "session_id")?,
             dry_run: call_bool(operation, input, "dry_run")?,
         })),
@@ -10136,6 +10195,13 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let session_id = call_present(operation, input, "session_id")?;
             let args = ServiceMapNotCalledArgs { session_id };
             service_map_subcmd(ServiceMapCommand::NotCalled(args))
+        }
+        "target.service_map.definition.remove" => {
+            let args = ServiceMapRemoveDefinitionArgs {
+                id: call_required(operation, input, "id")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            };
+            service_map_subcmd(ServiceMapCommand::RemoveDefinition(args))
         }
         "target.service_map.openapi.get" => {
             let origin: String = call_required(operation, input, "origin")?;
@@ -12490,7 +12556,11 @@ async fn handle_history(api: ApiClient, command: HistoryCommand) -> Result<()> {
             let path = args.path(session_id, expected);
             let kind = "application/octet-stream";
             let done = upload_file(&api, &path, &args.file, MAX_IMPORT_FILE_MIB, kind).await?;
-            print_json(&done.json::<Value>().await?)
+            let done = done.json::<Value>().await?;
+            if done["needs_base"] == true {
+                bail!("This file names no host for its API; give the address with --base https://example.com/api");
+            }
+            print_json(&done)
         }
         HistoryCommand::Unread(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
@@ -14372,6 +14442,12 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                 let list: sniper::not_called::NotCalledList =
                     service_map_get(&api, &client, &path).await?;
                 print_session_read_json(&list, list.session_id)
+            }
+            Some(ServiceMapCommand::RemoveDefinition(args)) => {
+                let (session_id, expected) =
+                    runtime_write_session_ids(&api, args.session_id).await?;
+                let path = args.path(session_id, expected);
+                print_json(&api.delete_json::<Value>(&path).await?)
             }
             Some(ServiceMapCommand::LinkDeclarations(args)) => {
                 let result = read_service_map_link_declarations(&api, args).await?;
@@ -25202,6 +25278,14 @@ mod tests {
         }
         let other = json!({ "origin": "https://example.com" });
         assert!(command_from_operation_input(operation, &other).is_err());
+
+        let operation = "target.service_map.definition.remove";
+        let command = command_from_operation_input(operation, &json!({ "id": id })).unwrap();
+        assert_eq!(command.operation_name(), operation);
+        assert!(command.requires_confirmation());
+        let preview = super::command_api_preview(&command).unwrap();
+        assert_eq!(preview["method"], "DELETE");
+        assert_eq!(preview["path"], format!("/api/import/{id}"));
     }
 
     // What no rule names: gathered across origins, most widespread first,
@@ -26017,15 +26101,16 @@ mod tests {
     fn an_import_says_which_file_it_is_and_whether_it_is_a_dry_run() {
         let id = "22222222-2222-2222-2222-222222222222";
         let line = ["sniper-cli", "capture", "http", "import", "/tmp/a b.har"];
-        let typed = Cli::try_parse_from(line.iter().chain(&["--session-id", id])).unwrap();
-        let called = json!({"file":"/tmp/a b.har","session_id":id,"dry_run":true});
+        let base = ["--session-id", id, "--base", "https://example.com/api"];
+        let typed = Cli::try_parse_from(line.iter().chain(&base)).unwrap();
+        let called = json!({"file":"/tmp/a b.har","session_id":id,"base":base[3],"dry_run":true});
         let called = command_from_operation_input("capture.http.import", &called).unwrap();
         for (command, dry_run) in [(typed.command, false), (called, true)] {
             assert!(command.requires_confirmation());
             let plan = dry_run_command(&command).unwrap();
             assert_eq!(
                 plan["api"]["path"],
-                format!("/api/import?session_id={id}&name=a+b.har&dry_run={dry_run}")
+                format!("/api/import?session_id={id}&name=a+b.har&dry_run={dry_run}&base=https%3A%2F%2Fexample.com%2Fapi")
             );
         }
         let none = command_from_operation_input("capture.http.import", &json!({})).unwrap_err();

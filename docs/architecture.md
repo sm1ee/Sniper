@@ -79,7 +79,8 @@ works.
 - `src/fuzzer.rs`, `src/websocket.rs`: the payload fuzzer engine and WebSocket
   capture. `src/fuzzer/odd.rs` finds the results that answered unlike the others.
 - `src/import.rs`, `src/import/`: files that a person brings into a session. The
-  requests of a HAR file or of Burp's Save items go into the store as captured ones.
+  requests of a HAR file or of Burp's Save items go into the store as captured ones,
+  and the endpoints of an API definition into the list of what nobody called.
 - `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` chooses
   one request for each endpoint, `access.rs` sends it as each account, and
   `verdict.rs` judges the answers by `response_changes.rs`.

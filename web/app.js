@@ -161,7 +161,7 @@ const EVENT_LOG_PLACES = {
 };
 // The screens an event can lead to, by their names in AGENT_SCREENS.
 const EVENT_LOG_LEADS = {
-  access: "Access", "capture-settings": "Settings", fuzzer: "Fuzzer", history: "HTTP", intercept: "Intercept", oast: "OAST", replace: "Replace",
+  access: "Access", "capture-settings": "Settings", fuzzer: "Fuzzer", history: "HTTP", intercept: "Intercept", map: "Map", oast: "OAST", replace: "Replace",
   scan: "Scan", scope: "Scope", sequence: "Sequence", websockets: "WebSocket",
 };
 const WS_REPLAY_MAX_LOADED_FRAMES = 10000;
@@ -1931,7 +1931,7 @@ function bindEvents() {
     const [file] = importInput.files;
     // The same file again is a change too.
     importInput.value = "";
-    if (file) withButtonProgress(document.getElementById("historyMoreButton"), () => importFile(file));
+    if (file) withButtonProgress(document.getElementById("historyMoreButton"), () => importFile(file).catch(showImportError));
   });
   els.historyFirst?.addEventListener("click", () => {
     const first = historyBodySearch()?.first;
@@ -14719,21 +14719,65 @@ function extractFindingKeywords(finding) {
 }
 
 // Sniper tells what the file is by its content.
-async function importFile(file) {
-  const sessionId = currentSessionId();
-  try {
-    if (file.size > 64 * 1024 * 1024) throw new Error("Choose a file of at most 64 MiB.");
-    const response = await fetch(sessionWritePath(`/api/import?${new URLSearchParams({ name: file.name })}`, sessionId), {
-      method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
+async function importFile(file, { base = "", sessionId = currentSessionId() } = {}) {
+  if (file.size > 64 * 1024 * 1024) throw new Error("Choose a file of at most 64 MiB.");
+  const response = await fetch(sessionWritePath(`/api/import?${new URLSearchParams({ name: file.name, base })}`, sessionId), {
+    method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
+  });
+  await requireOkResponse(response, "Could not import the file.");
+  const { kind, count, unread, last_id: lastId, needs_base: needsBase, suggested_base: suggested } = await response.json();
+  if (needsBase) return askForBaseAddress(file, suggested || "", sessionId);
+  showToast(`Imported ${count.toLocaleString()} ${kind === "endpoints" ? "endpoint" : "request"}${count === 1 ? "" : "s"}${unread ? `, ${unread.toLocaleString()} could not be read` : ""}`);
+  if (sessionId !== currentSessionId()) return;
+  if (kind === "endpoints") showNotCalledEndpoints();
+  else jumpToTransaction(lastId);
+}
+
+function showImportError(error) {
+  console.error(error);
+  showToast(error?.message || "Could not import the file.", "error");
+}
+
+// An API definition can leave out at which host the API is.
+function askForBaseAddress(file, suggested, sessionId) {
+  const backdrop = document.createElement("div");
+  backdrop.className = "modal-backdrop";
+  backdrop.innerHTML = `
+    <form class="modal-card access-form" role="dialog" aria-modal="true" aria-label="Import API definition">
+      <header class="modal-header"><h2>Import API definition</h2></header>
+      <div class="modal-body">
+        <label class="settings-field"><span>Base address</span><input name="base" type="text" inputmode="url" placeholder="https://example.com/api" autocomplete="off" spellcheck="false" /></label>
+      </div>
+      <footer class="modal-footer">
+        <button class="secondary-action" data-close type="button">Cancel</button>
+        <button class="primary-action" type="submit">Import</button>
+      </footer>
+    </form>
+  `;
+  const form = backdrop.querySelector("form");
+  const { base } = form.elements;
+  base.value = suggested;
+  const save = async () => {
+    if (!base.value.trim()) return base.focus();
+    return withButtonProgress(form.querySelector('[type="submit"]'), async () => {
+      try {
+        await importFile(file, { base: base.value.trim(), sessionId });
+        close();
+      } catch (error) {
+        showImportError(error);
+      }
     });
-    await requireOkResponse(response, "Could not import the file.");
-    const { count, unread, last_id: lastId } = await response.json();
-    showToast(`Imported ${count.toLocaleString()} request${count === 1 ? "" : "s"}${unread ? `, ${unread.toLocaleString()} could not be read` : ""}`);
-    if (sessionId === currentSessionId()) jumpToTransaction(lastId);
-  } catch (error) {
-    console.error(error);
-    showToast(error?.message || "Could not import the file.", "error");
-  }
+  };
+  const close = openOneUseDialog(backdrop, save);
+  form.addEventListener("submit", (event) => { event.preventDefault(); return save(); });
+  backdrop.querySelector("[data-close]").addEventListener("click", close);
+  base.focus();
+}
+
+function showNotCalledEndpoints() {
+  openAgentScreen("map");
+  setActiveTargetView("apis");
+  targetServiceMapController?.showNotCalled();
 }
 
 function jumpToTransaction(recordId) {
@@ -20868,6 +20912,7 @@ async function openEventLogEntry(entry) {
     else showToast("This request is no longer in HTTP.", "info");
     return;
   }
+  if (screen === "map") return showNotCalledEndpoints();
   openAgentScreen(screen, ["access", "fuzzer", "sequence"].includes(screen) ? id : undefined);
   if (screen === "intercept" && id) {
     const queue = state.responseIntercepts.some((item) => item.id === id) ? "response" : "request";
@@ -21297,14 +21342,23 @@ function initializeTargetWorkspace() {
       const ownsAction = () => isCurrent() && state.activeTool === "map"
         && dialogGeneration === compareLoadGeneration
         && sessionId === currentSessionId() && generation === workspaceStateGeneration;
-      return loadTransactionRecordById(id, sessionId)
+      return (id ? loadTransactionRecordById(id, sessionId) : Promise.resolve(null))
         .then((record) => {
           if (!ownsAction()) return;
-          if (record?.id !== id) throw new Error("The request could not be loaded.");
+          if (id && record?.id !== id) throw new Error("The request could not be loaded.");
           if (change) openLikeRequestInReplay(record, change, ownsAction);
           else openTransactionRecordInReplay(record);
         })
         .catch((error) => { if (ownsAction()) showToast(error?.message || "Could not open Replay.", "error"); });
+    },
+    removeDefinition: async (id) => {
+      try {
+        await requireOkResponse(await fetch(sessionWritePath(`/api/import/${id}`, currentSessionId()), { method: "DELETE" }), "Could not remove the file.");
+        return true;
+      } catch (error) {
+        showToast(error?.message || "Could not remove the file.", "error");
+        return false;
+      }
     },
     openInHistory: (id) => jumpToTransaction(id),
     // The desktop app hands an external page to the default browser.
@@ -27752,16 +27806,21 @@ function openReconEndpointInReplay(endpoint, sourceIsCurrent = () => false) {
 }
 
 // A request that nobody made, with the headers of one to the same origin but
-// for those that are about its body and its answer.
-function openLikeRequestInReplay(record, { method, path, fields }, isCurrent) {
-  const like = editableRequestFromRecord(record);
+// for those that are about its body and its answer. `described` is what an API
+// description has for it, whose origin no request may have gone to.
+function openLikeRequestInReplay(record, { method, path, fields, origin, request: described }, isCurrent) {
+  const { protocol, host } = record ? {} : new URL(origin);
+  const like = record ? editableRequestFromRecord(record)
+    : { scheme: protocol.slice(0, -1), host, headers: [{ name: "Host", value: host }] };
   if (fields) {
     const request = requestWithFields(like, fields);
     return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: record.id }, isCurrent, "opening a request");
   }
+  const headers = normalizedHeaders(described?.headers || []);
+  const its = new Set(headers.map(({ name }) => name.toLowerCase()));
   const request = {
-    ...like, method, path, body: "", body_encoding: "utf8", preview_truncated: false,
-    headers: like.headers.filter(({ name }) => !/^(content-|transfer-encoding$|trailer$|expect$|range$|if-)/i.test(name)),
+    ...like, method, path: described?.path || path, body: described?.body || "", body_encoding: "utf8", preview_truncated: false,
+    headers: like.headers.filter(({ name }) => !its.has(name.toLowerCase()) && !/^(content-|transfer-encoding$|trailer$|expect$|range$|if-)/i.test(name)).concat(headers),
   };
   return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: null }, isCurrent, "opening a request");
 }

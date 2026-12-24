@@ -54,6 +54,8 @@ const NOT_OFFERED: &[&str] = &[
     "sign_in.save",
     "sign_in.update",
     "sign_in.remove",
+    // Only the person can bring the file back.
+    "target.service_map.definition.remove",
     "target.service_map.get",
     "tcp.raw",
 ];
@@ -1583,6 +1585,7 @@ mod tests {
             "replay.send",
             "capture.browser.open",
             "capture.http.import",
+            "target.service_map.definition.remove",
             "skills.install",
             "saved.v1",
             "schema",

@@ -11032,6 +11032,7 @@ button.utility-button.replay-tab-add {
 /* An ID template's placeholders, and the paths it stands for once opened. */
 /* These choose among requests, and here there are none. */
 .shows-not-called :is(#serviceMapScopeOnly, #serviceMapFilterButton, #serviceMapFilterSummary, .service-map-product-filters) { display: none; }
+.service-map-definitions { display: flex; flex-wrap: wrap; align-content: center; gap: 6px; min-width: 0; }
 /* Its one action, shown where the pointer or the focus is. */
 .service-map-not-called:not(:hover, :focus-visible) .service-map-api-count { visibility: hidden; }
 .service-map-path-id { color: var(--token-url-color); }

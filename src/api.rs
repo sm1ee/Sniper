@@ -513,6 +513,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             post(crate::templates::library::set_auto_update),
         )
         .route("/api/import", post(crate::import::import))
+        .route("/api/import/:id", delete(crate::import::remove))
         .route("/api/vulndata", get(crate::vulndata::get_status))
         .route("/api/vulndata/update", post(crate::vulndata::start_update))
         .route("/api/vulndata/import", post(crate::vulndata::import))
@@ -26559,13 +26560,13 @@ mod tests {
         assert_eq!(
             paths,
             [
-                (origin, "/api/admin/export", rows[1].id),
-                (origin, "/api/gifts/{id}", rows[2].id),
+                (origin, "/api/admin/export", Some(rows[1].id)),
+                (origin, "/api/gifts/{id}", Some(rows[2].id)),
             ]
         );
         assert!(!list.partial);
         // A new request starts from the last call there, and not from a picture.
-        assert!(list.endpoints.iter().all(|it| it.like == rows[4].id));
+        assert!(list.endpoints.iter().all(|it| it.like == Some(rows[4].id)));
         assert_eq!(
             list.endpoints[0].named_in_url,
             "https://static.example.com/app.js"

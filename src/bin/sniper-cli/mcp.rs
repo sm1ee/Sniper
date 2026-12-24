@@ -2154,14 +2154,15 @@ fn not_called_text(endpoints: &[NotCalled], whole: bool) -> String {
     for it in endpoints.iter().take(shown) {
         let method = it.method.iter().map(|method| format!("{method} "));
         let url = format!("{}{}", it.origin, it.path);
-        let named_in = it.named_in_url.splitn(4, '/').last().unwrap_or("");
-        text += &format!(
-            "  {}{}, in #{} /{}\n",
-            method.collect::<String>(),
-            cut(&url, 200),
-            it.named_in_sequence,
-            cut(named_in, 60),
-        );
+        let named_in = match it.named_in_sequence {
+            Some(number) => {
+                let path = it.named_in_url.splitn(4, '/').last().unwrap_or("");
+                format!("#{number} /{}", cut(path, 60))
+            }
+            None => cut(&it.named_in_url, 60),
+        };
+        let method = method.collect::<String>();
+        text += &format!("  {method}{}, in {named_in}\n", cut(&url, 200));
     }
     if endpoints.len() > shown {
         text += &format!("  and {} more\n", endpoints.len() - shown);

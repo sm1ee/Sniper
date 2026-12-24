@@ -317,8 +317,17 @@ other sites, routes such as `/orders/:id`, a path that is the end of a called on
 page address of the app's own router, or the half of a path that a script puts
 together, can still be in the list.
 
+The endpoints of an API definition that you brought in with **Capture ▸ HTTP ▸ ⋯ ▸
+Import…** are in the list too, on any host, until a request went to them. They open
+in Replay with the example values, headers and body that the file has. What stands in
+another file (a remote `$ref`) and a Postman collection's **Authorization** tab are left
+out, and a `{{variable}}` that the collection has no value for stays as it is. Each file
+is named beside **Filter paths**; × there takes it away again.
+
 ```bash
+sniper-cli capture http import openapi.yaml --base https://example.com/api --yes
 sniper-cli scope service-map not-called
+sniper-cli scope service-map remove-definition --id <definition-uuid> --yes
 ```
 
 ## OpenAPI
@@ -513,6 +522,7 @@ Entries are removed when their source can no longer be verified:
 - `GET /api/target/service-map/parameters?session_id=<active-uuid>&origin=<origin>&method=<method>&path=<path>`
 - `GET /api/target/service-map/openapi?session_id=<active-uuid>&origin=<origin>`
 - `GET /api/target/service-map/not-called?session_id=<uuid>`
+- `DELETE /api/import/<definition-uuid>?session_id=<uuid>`
 - `GET /api/target/service-map/favicon?session_id=<active-uuid>&evidence_id=<origin-favicon-token>`
 - `GET /api/target/service-map/evidence?session_id=<uuid>&evidence_id=<opaque-token>`
 - `GET /api/target/service-map/socket-peer-matches?session_id=<active-uuid>&evidence_id=<opaque-token>`

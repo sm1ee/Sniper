@@ -1,15 +1,18 @@
 //! Files that others wrote about a target, and that a person brings into a
-//! session: requests as rows of HTTP. What the file is, is told by what is in
-//! it. Nothing here sends anything, and nothing that a file names is opened.
+//! session: requests as rows of HTTP, and API definitions as endpoints that
+//! nobody called. What the file is, is told by what is in it. Nothing here
+//! sends anything, and nothing that a file names is opened.
 
 mod burp;
+pub(crate) mod definitions;
 mod har;
+mod postman;
 
 use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -25,6 +28,7 @@ use crate::{
     api::{begin_session_proxy_operation, resolve_session_for_optional_id},
     event_log::{count_of, EventLevel},
     model::{HeaderRecord, MessageRecord, TransactionRecord, IMPORTED_NOTE},
+    not_called::Named,
     proxy::store_record_and_scan_unconditionally,
     state::AppState,
 };
@@ -34,6 +38,15 @@ const MAX_FILE_BYTES: usize = crate::templates::library::MAX_ARCHIVE_BYTES;
 const MAX_URL_BYTES: usize = 64 * 1024;
 
 /// What a file holds.
+#[derive(Debug)]
+enum File {
+    Requests(Requests),
+    /// Those of an API definition, and how many are not in it whole.
+    Endpoints(Vec<Named>, usize),
+    /// A definition that does not say at which host its API is.
+    NoHost,
+}
+
 #[derive(Debug, Default)]
 struct Requests {
     records: Vec<TransactionRecord>,
@@ -167,24 +180,73 @@ fn http_version(text: &str) -> Option<String> {
     Some(version.to_string())
 }
 
-fn read(file: &[u8], max_preview: usize) -> Result<Requests, String> {
+/// `base` is the address of an API whose definition names no host.
+fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, String> {
     let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(file);
     let mut requests = if file.trim_ascii_start().starts_with(b"<") {
         burp::read(file, max_preview).ok_or("This XML is not what Burp saves with Save items.")?
     } else {
-        let value: Value = serde_json::from_slice(file)
-            .map_err(|error| format!("This file is neither XML nor JSON: {error}."))?;
-        har::read(value, max_preview).ok_or("This is no HAR file.")?
+        let value = value_of(file)?;
+        if let Some(definition) = definitions::read(&value, base) {
+            return match definition {
+                File::Endpoints(all, unread) if all.is_empty() => Err(none_of(unread, "endpoint")),
+                definition => Ok(definition),
+            };
+        }
+        let why = "This is no HAR file, API definition or Postman collection.";
+        har::read(value, max_preview).ok_or(why)?
     };
     if requests.records.is_empty() {
-        return Err(match requests.unread {
-            0 => "There are no requests in this file.".into(),
-            unread => format!("None of the {} could be read.", count_of(unread, "request")),
-        });
+        return Err(none_of(requests.unread, "request"));
     }
     // Rows are numbered as they come in.
     requests.records.sort_by_key(|record| record.started_at);
-    Ok(requests)
+    Ok(File::Requests(requests))
+}
+
+fn none_of(unread: usize, what: &str) -> String {
+    match unread {
+        0 => format!("There are no {what}s in this file."),
+        unread => format!("None of the {} could be read.", count_of(unread, what)),
+    }
+}
+
+/// The JSON or the YAML of a file.
+fn value_of(file: &[u8]) -> Result<Value, String> {
+    let json = serde_json::from_slice(file);
+    if json.is_ok() || file.trim_ascii_start().starts_with(b"{") {
+        return json.map_err(|error| format!("The JSON of this file is damaged: {error}."));
+    }
+    let text = std::str::from_utf8(file).map_err(|_| "This file is not text.")?;
+    // A description of a large API has a million of them. How deep they stand
+    // in each other, and what an alias can stand for, stay limited.
+    let options = serde_saphyr::options! {
+        with_snippet: false,
+        budget: serde_saphyr::budget! { max_nodes: 4_000_000, max_events: 16_000_000 },
+    };
+    serde_saphyr::from_str_with_options(text, options).map_err(|error| {
+        let error = error.to_string();
+        let error: String = error
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(200)
+            .collect();
+        format!("This file is neither XML, JSON nor YAML: {error}.")
+    })
+}
+
+/// The address that a person gives for an API: a host, or a URL.
+fn base_address(text: &str) -> Option<Url> {
+    let scheme = if text.contains("://") { "" } else { "https://" };
+    let mut url = Url::parse(&format!("{scheme}{}", text.trim())).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return None;
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url)
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,9 +255,12 @@ pub struct ImportQuery {
     session_id: Option<Uuid>,
     #[serde(default)]
     expected_active_session_id: Option<Uuid>,
-    /// Of the file, for the Logger.
+    /// Of the file, for the Logger and the list of definitions.
     #[serde(default)]
     name: String,
+    /// The address of an API whose definition names no host.
+    #[serde(default)]
+    base: String,
     /// Says what would come in, and takes nothing.
     #[serde(default)]
     dry_run: bool,
@@ -217,41 +282,78 @@ pub async fn import(
         Ok(session) => session,
         Err(response) => return response,
     };
+    let base = base_address(&query.base);
+    if base.is_none() && !query.base.is_empty() {
+        return refuse("The base address must be one like https://example.com/api.".into());
+    }
     let max_preview = state.config.body_preview_bytes;
-    let read = tokio::task::spawn_blocking(move || read(&body, max_preview)).await;
-    let requests = match read {
-        Ok(Ok(requests)) => requests,
+    let read = move || read(&body, max_preview, base.as_ref());
+    let file = match tokio::task::spawn_blocking(read).await {
+        Ok(Ok(file)) => file,
         Ok(Err(why)) => return refuse(why),
         Err(_) => return refuse("This file could not be read.".into()),
     };
-    let (count, unread) = (requests.records.len(), requests.unread);
+    let (what, count, unread) = match &file {
+        File::Requests(all) => ("request", all.records.len(), all.unread),
+        File::Endpoints(all, unread) => ("endpoint", all.len(), *unread),
+        File::NoHost => {
+            // Only a host that stands there alone is surely the one that is meant.
+            let (scope, _) = session.runtime.scope_lists().await;
+            let host = scope
+                .first()
+                .filter(|it| scope.len() == 1 && !it.contains('*'));
+            return Json(json!({
+                "session_id": session.id(), "kind": "endpoints", "needs_base": true,
+                "suggested_base": host.map(|host| format!("https://{host}")),
+            }))
+            .into_response();
+        }
+    };
     let mut answer = json!({
-        "session_id": session.id(), "kind": "requests", "count": count, "unread": unread,
+        "session_id": session.id(), "kind": format!("{what}s"), "count": count, "unread": unread,
         "dry_run": query.dry_run,
     });
     if query.dry_run {
         return Json(answer).into_response();
     }
-    // The one that is on top of the list, for a window to go to.
-    answer["last_id"] = json!(requests.records[count - 1].id);
     // In a task of its own: a file must not come in by half when the window
     // that sent it is closed.
     let work = tokio::spawn(async move {
         let expected = query.expected_active_session_id;
         let _busy = begin_session_proxy_operation(&state, &session, expected, None).await?;
-        for record in requests.records {
-            store_record_and_scan_unconditionally(&state, &session, record).await;
-        }
-        let mut message = count_of(count, "request");
+        let name = file_name(&query.name);
+        let screen = match file {
+            File::Requests(requests) => {
+                for record in requests.records {
+                    // The one that is on top of the list, for a window to go to.
+                    answer["last_id"] = json!(record.id);
+                    store_record_and_scan_unconditionally(&state, &session, record).await;
+                }
+                "history"
+            }
+            File::Endpoints(endpoints, _) => {
+                let new = definitions::Definition {
+                    id: Uuid::new_v4(),
+                    name: name.clone().unwrap_or_else(|| "API definition".into()),
+                    imported_at: Utc::now(),
+                    endpoints,
+                };
+                answer["definition"] = json!(new.id);
+                definitions::add(&session, new).await.map_err(not_saved)?;
+                "map"
+            }
+            File::NoHost => return Err(StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        };
+        let mut message = count_of(count, what);
         if unread > 0 {
             message = format!("{message}, {unread} could not be read");
         }
-        if let Some(name) = file_name(&query.name) {
+        if let Some(name) = name {
             message = format!("{name}: {message}");
         }
         let level = EventLevel::Info;
         let log = &session.event_log;
-        log.push_about(level, "capture", "File imported", message, "history")
+        log.push_about(level, "capture", "File imported", message, screen)
             .await;
         session.schedule_state_persist();
         Ok(Json(answer).into_response())
@@ -259,6 +361,38 @@ pub async fn import(
     match work.await {
         Ok(Ok(response)) | Ok(Err(response)) => response,
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+fn not_saved(error: anyhow::Error) -> Response {
+    tracing::warn!(?error, "failed to keep the API definitions of a session");
+    let why = "The API definitions of this session could not be saved.";
+    (StatusCode::INTERNAL_SERVER_ERROR, why).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveQuery {
+    session_id: Option<Uuid>,
+    #[serde(default)]
+    expected_active_session_id: Option<Uuid>,
+}
+
+/// Takes an API definition away again. What was sent to its endpoints stays.
+pub async fn remove(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<RemoveQuery>,
+) -> Response {
+    let session = query.session_id.or(query.expected_active_session_id);
+    let session = match resolve_session_for_optional_id(&state, session).await {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    match definitions::remove(&session, id).await {
+        Ok(true) => Json(json!({ "session_id": session.id(), "removed": id })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "This API definition is gone.").into_response(),
+        Err(error) => not_saved(error),
     }
 }
 
@@ -307,7 +441,19 @@ mod tests {
                 "{\"log\":{\"entries\":[]}}",
                 "There are no requests in this file.",
             ),
-            ("{\"a\":1}", "This is no HAR file."),
+            (
+                "{\"a\":1}",
+                "This is no HAR file, API definition or Postman collection.",
+            ),
+            (
+                "Some notes.",
+                "This is no HAR file, API definition or Postman collection.",
+            ),
+            ("\u{1}\0", "This file is neither XML, JSON nor YAML: "),
+            (
+                "{\"openapi\":\"3.0.0\",\"paths\":{}}",
+                "There are no endpoints in this file.",
+            ),
             (
                 "<html></html>",
                 "This XML is not what Burp saves with Save items.",
@@ -317,26 +463,167 @@ mod tests {
                 "None of the 2 requests could be read.",
             ),
         ] {
-            assert_eq!(read(file.as_bytes(), 4096).unwrap_err(), why);
+            let said = read(file.as_bytes(), 4096, None).unwrap_err();
+            assert!(said.starts_with(why) && said.ends_with('.'), "{said}");
+            assert!(!said.contains('\n'), "{said}");
         }
-        let deep = "[".repeat(100_000);
-        assert!(read(deep.as_bytes(), 4096)
-            .unwrap_err()
-            .contains("recursion limit"));
+        for deep in [
+            "{\"a\":".repeat(100_000),
+            "[".repeat(100_000),
+            "- ".repeat(100_000),
+        ] {
+            assert!(read(deep.as_bytes(), 4096, None).is_err());
+        }
+        // Each line stands for ten of the one before.
+        let mut bomb = "a0: &a0 [x, x, x, x, x, x, x, x, x, x]\n".to_string();
+        for at in 1..12 {
+            let before = vec![format!("*a{}", at - 1); 10].join(", ");
+            bomb += &format!("a{at}: &a{at} [{before}]\n");
+        }
+        assert!(read(bomb.as_bytes(), 4096, None).is_err());
     }
 
-    // It must behave as a captured one in every screen, and it is one that
-    // Sniper did not send.
-    #[tokio::test]
-    async fn an_imported_request_is_a_row_as_a_captured_one() {
-        let config = AppConfig {
+    fn config() -> AppConfig {
+        AppConfig {
             proxy_addr: "127.0.0.1:0".parse().unwrap(),
             ui_addr: "127.0.0.1:0".parse().unwrap(),
             max_entries: 100,
             max_transaction_entries: 100,
             body_preview_bytes: 4096,
             data_dir: std::env::temp_dir().join(format!("sniper-import-{}", Uuid::new_v4())),
+        }
+    }
+
+    async fn answer_of(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        let body = body.unwrap();
+        let text = || json!(String::from_utf8_lossy(&body));
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or_else(|_| text()),
+        )
+    }
+
+    // Not called is where they are read, and it has to have them after a
+    // restart, on a host that no request went to and that Scope does not name.
+    #[tokio::test]
+    async fn an_imported_definition_lists_what_nobody_called_until_it_is_taken_away() {
+        let config = config();
+        let state = Arc::new(AppState::new(config.clone()).unwrap());
+        let session = state.session().await;
+        let id = session.id();
+        let send = |name: &str, file: &str, base: &str| {
+            let query = ImportQuery {
+                session_id: Some(id),
+                expected_active_session_id: None,
+                name: name.into(),
+                base: base.into(),
+                dry_run: false,
+            };
+            let file = file.to_string().into();
+            let response = import(State(state.clone()), Query(query), file);
+            async move { answer_of(response.await).await }
         };
+        let rows = |list: &crate::not_called::NotCalledList| {
+            let rows = list.endpoints.iter().map(|it| {
+                let method = it.method.as_deref().unwrap_or("-");
+                format!("{method} {}{} in {}", it.origin, it.path, it.named_in_url)
+            });
+            rows.collect::<Vec<_>>()
+        };
+
+        let file = "openapi: 3.1.0\npaths:\n  /orders/{id}:\n    get: {responses: {200: {}}}\n    delete: {}\n";
+        let (status, asks) = send("shop.yaml", file, "").await;
+        assert_eq!(
+            (status, &asks["needs_base"]),
+            (StatusCode::OK, &json!(true))
+        );
+        assert_eq!(asks["suggested_base"], Value::Null);
+        assert!(!session.storage_dir().join("definitions.json").exists());
+        let scope = ["shop.example.com".to_string()];
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(scope.to_vec()),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        let (_, asks) = send("shop.yaml", file, "").await;
+        assert_eq!(asks["suggested_base"], "https://shop.example.com");
+        assert_eq!(
+            send("shop.yaml", file, "ftp://x").await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let (_, answer) = send("shop.yaml", file, "api.example.com/v1").await;
+        assert_eq!(
+            (&answer["kind"], &answer["count"]),
+            (&json!("endpoints"), &json!(2))
+        );
+        let message = &session.event_log.list(None).await[0].message;
+        assert_eq!(message, "shop.yaml: 2 endpoints");
+        // Again, as when the file was made anew: it is there once.
+        let (_, answer) = send("shop.yaml", file, "api.example.com/v1").await;
+        let list = crate::not_called::read(&session).await;
+        assert_eq!(
+            rows(&list),
+            [
+                "DELETE https://api.example.com/v1/orders/{id} in shop.yaml",
+                "GET https://api.example.com/v1/orders/{id} in shop.yaml",
+            ]
+        );
+        assert_eq!(list.definitions.len(), 1);
+        assert_eq!(json!(list.endpoints[0].definition), answer["definition"]);
+        assert_eq!(list.endpoints[0].like, None);
+
+        // One of them is called, on the host that is out of Scope.
+        let har = json!({ "log": { "entries": [{ "request": {
+            "method": "GET", "url": "https://api.example.com/v1/orders/7", "headers": [],
+        } }] } });
+        assert_eq!(send("a.har", &har.to_string(), "").await.0, StatusCode::OK);
+        let list = crate::not_called::read(&session).await;
+        assert_eq!(rows(&list).len(), 1);
+        assert!(
+            list.endpoints[0].like.is_some(),
+            "whose headers it can have"
+        );
+
+        drop(session);
+        state.session().await.persist_state_only().await.unwrap();
+        drop(state);
+        let state = Arc::new(AppState::new(config.clone()).unwrap());
+        let session = state.session().await;
+        let list = crate::not_called::read(&session).await;
+        assert_eq!(rows(&list).len(), 1, "after a restart");
+        let take = |definition| {
+            let query = RemoveQuery {
+                session_id: Some(id),
+                expected_active_session_id: None,
+            };
+            remove(State(state.clone()), Path(definition), Query(query))
+        };
+        let definition = list.definitions[0].id;
+        assert_eq!(take(definition).await.status(), StatusCode::OK);
+        assert_eq!(take(definition).await.status(), StatusCode::NOT_FOUND);
+        let list = crate::not_called::read(&session).await;
+        assert!(list.endpoints.is_empty() && list.definitions.is_empty());
+
+        // A file that is damaged is no reason for a list that does not open.
+        let path = session.storage_dir().join("definitions.json");
+        std::fs::write(&path, "[{").unwrap();
+        assert!(crate::not_called::read(&session)
+            .await
+            .definitions
+            .is_empty());
+        assert!(!path.exists(), "it is set aside, not written over");
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
+    // It must behave as a captured one in every screen, and it is one that
+    // Sniper did not send.
+    #[tokio::test]
+    async fn an_imported_request_is_a_row_as_a_captured_one() {
+        let config = config();
         let state = Arc::new(AppState::new(config.clone()).unwrap());
         let session = state.session().await;
         let entry = |time: &str, path: &str| {
@@ -359,23 +646,19 @@ mod tests {
                 session_id: Some(session.id()),
                 expected_active_session_id: None,
                 name: "C:\\work\\shop.har".into(),
+                base: String::new(),
                 dry_run,
             };
             import(State(state.clone()), Query(query), file.to_string().into())
         };
-        let read = |response: Response| async move {
-            assert_eq!(response.status(), StatusCode::OK);
-            let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
-            serde_json::from_slice::<Value>(&body.unwrap()).unwrap()
-        };
-        let answer = read(send(true).await).await;
+        let (_, answer) = answer_of(send(true).await).await;
         assert_eq!(
             (&answer["count"], &answer["unread"]),
             (&json!(2), &json!(1))
         );
         assert_eq!(session.store.len().await, 0, "a dry run takes nothing");
 
-        let answer = read(send(false).await).await;
+        let (_, answer) = answer_of(send(false).await).await;
         let rows = session.store.list(&ListFilters::default()).await;
         let shown: Vec<_> = rows
             .iter()
