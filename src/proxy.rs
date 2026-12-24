@@ -5548,6 +5548,8 @@ where
     builder
         .http2()
         .initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
+        // The server's own limit holds. hyper has one of 200.
+        .max_concurrent_streams(None)
         .max_header_list_size(HTTP2_MAX_HEADERS);
     if let Err(error) = builder
         .serve_connection_with_upgrades(TokioIo::new(io), service)

@@ -1082,6 +1082,20 @@ async fn each_client_has_the_servers_limit_of_calls_to_itself() {
     }
 }
 
+// hyper takes 200 at once if it is told nothing, and a client keeps the next one
+// to itself: it has no row.
+#[tokio::test]
+async fn sniper_sets_no_limit_of_calls_of_its_own() {
+    let origin = origin_that_takes(1_000, true, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-no-limit").await;
+    let mut channel = channel(&state, proxy, origin).await;
+    let mut open = Vec::new();
+    for nth in 1..=201 {
+        let answer = channel.send_request(unary(origin, "ServerStream"));
+        open.push(soon(&format!("call {nth}"), answer).await.unwrap());
+    }
+}
+
 /// The reset a client gets is the server's own, by which a gRPC library knows
 /// that it can send the call again.
 #[tokio::test]
