@@ -56,7 +56,7 @@ function fixture({ check, method } = {}) {
     console: { error() {} },
     document: { getElementById: (id) => els[id] || null },
     currentSessionId: () => f.session,
-    formatTimestamp: () => "Dec 24, 07:12",
+    formatRowTime: () => "Dec 24, 07:12",
     sessionQueryPath: (path) => `${path}?session_id=${f.session}`,
     sessionWritePath: (path) => `${path}${path.includes("?") ? "&" : "?"}session_id=${f.session}`,
     transactionPath: (id) => `/api/transactions/${id}?session_id=${f.session}`,

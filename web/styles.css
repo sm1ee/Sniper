@@ -8176,7 +8176,7 @@ button.utility-button.replay-tab-add {
 
 /* The menu while it asks for a name. */
 .session-context-menu .context-menu-field {
-  width: 180px;
+  width: calc(100% - 12px);
   margin: 2px 6px;
 }
 

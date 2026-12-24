@@ -14118,7 +14118,7 @@ function showFindingCheck(finding, record, compared = null) {
   const line = els.findingsDetailCheck.querySelector("button");
   const last = check?.last;
   line.textContent = last
-    ? [last.says, last.sign_in && `as ${last.sign_in}`, formatTimestamp(last.at)].filter(Boolean).join(" · ")
+    ? [last.says, last.sign_in && `as ${last.sign_in}`, formatRowTime(last.at)].filter(Boolean).join(" · ")
     : "Not checked";
   // Retest sends the control too, and only the request of the finding is on screen.
   line.title = compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
