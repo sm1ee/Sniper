@@ -999,7 +999,7 @@ for (const id of `
   findingsFilterCategory findingsFilterSearch scannerSettingsBackdrop scannerSettingsClose
   scannerSettingsCancel scannerSettingsSave scannerEnabledToggle scannerBuiltinRules
   scannerCustomRules scannerAddCustomRule scannerQuickToggle findingsInScopeOnly oastPanel
-  oastTableBody oastBadge oastGenerateButton oastClearButton oastPayloadText
+  oastTableBody oastBadge oastGenerateButton oastClearButton oastMore oastPayloadBox oastPayloadText
   oastCopyPayloadButton oastDetail oastDetailTitle oastDetailView oastDetailClose proxySettingsPanel upstreamPeerSection
   upstreamPeerEnabled upstreamPeerError upstreamPeerStatus upstreamPeerSave upstreamPeerCancel
   upstreamPeerRefresh historyRetentionSection historyRecoveredNotes historyRecoveredNotesSummary
@@ -2884,13 +2884,16 @@ function bindEvents() {
     });
   }
   if (els.oastClearButton) {
-    onClickWithProgress(els.oastClearButton, () => {
-      return clearOastCallbacks().catch((error) => {
-        console.error(error);
-        showToast(error?.message || "Failed to clear OAST callbacks.", "error");
-      });
+    els.oastClearButton.addEventListener("click", () => {
+      const sessionId = currentSessionId();
+      const count = state.oastCallbacks.length;
+      // One can be the only proof of a blind finding, and there is no undo.
+      showConfirmDialog(`Clear ${count} callback${count === 1 ? "" : "s"}? This cannot be undone.`, () => {
+        if (sessionId === currentSessionId()) clearOastCallbacks().catch(handleOastActionError);
+      }, { title: "Clear callbacks", confirmLabel: "Clear" });
     });
   }
+  els.oastPayloadText?.addEventListener("input", renderOastBar);
   if (els.oastCopyPayloadButton) {
     els.oastCopyPayloadButton.addEventListener("click", () => {
       const text = els.oastPayloadText?.value;
@@ -15165,7 +15168,7 @@ async function loadOastCallbacks() {
 // The status before the payload: off, missing its server, why the last poll failed,
 // registered, or the custom server it polls. Provider names are the Settings select's.
 function oastStatusLine(status, runtime) {
-  if (!runtime?.oast_enabled) return { text: "OAST off", registered: false };
+  if (!runtime?.oast_enabled) return { text: "Turn on OAST", registered: false };
   // Callbacks are polled for one session only.
   if (sessionFeed(currentSessionId()).kind !== "main") {
     return { text: "Polled only in the session the proxy records into", registered: false };
@@ -15282,6 +15285,16 @@ function renderOastCallbacks() {
         </tr>`;
       }).join("")
     : '<tr class="empty-row"><td colspan="4">No callbacks yet.</td></tr>');
+  renderOastBar();
+}
+
+// Only what there is to do: with OAST off, to turn it on.
+function renderOastBar() {
+  const on = Boolean(state.runtime?.oast_enabled);
+  els.oastPayloadBox.classList.toggle("hidden", !on);
+  els.oastGenerateButton.classList.toggle("hidden", !on);
+  els.oastCopyPayloadButton.classList.toggle("hidden", !on || !els.oastPayloadText.value);
+  els.oastMore.hidden = !state.oastCallbacks.length;
 }
 
 function updateOastBadge(count = state.oastCallbacks.length) {
@@ -15291,9 +15304,10 @@ function updateOastBadge(count = state.oastCallbacks.length) {
 }
 
 // With no callback selected the list has all the room.
-function showOastDetail(title, text) {
+function showOastDetail(title, text, time = "") {
   if (!els.oastDetailView) return;
   els.oastDetailTitle.textContent = title;
+  els.oastDetailTitle.title = time;
   els.oastDetailView.textContent = text;
   els.oastDetail.hidden = !title;
 }
@@ -15316,7 +15330,7 @@ function resetOastUiState() {
   renderOastCallbacks();
   updateOastBadge();
   clearOastDetail();
-  showOastStatus({ text: "OAST off", registered: false });
+  showOastStatus({ text: "OAST", registered: false });
 }
 
 function handleOastActionError(error) {
@@ -15346,15 +15360,8 @@ async function loadOastDetail(id) {
     || state._oastDetailGeneration !== generation) {
     return;
   }
-  showOastDetail(`${cb.protocol.toUpperCase()} from ${cb.remote_addr}`, [
-    `Protocol: ${cb.protocol}`,
-    `Remote: ${cb.remote_addr}`,
-    `Correlation ID: ${cb.correlation_id}`,
-    `Received: ${cb.received_at}`,
-    '',
-    '--- Raw Data ---',
-    cb.raw_data || '(empty)',
-  ].join('\n'));
+  showOastDetail(`${cb.protocol.toUpperCase()} from ${cb.remote_addr} · ${formatTimestamp(cb.received_at)}`,
+    cb.raw_data || "No data.", cb.received_at);
 }
 
 async function generateOastPayload() {
@@ -15377,8 +15384,17 @@ async function generateOastPayload() {
   if (sessionId !== currentSessionId()) {
     return;
   }
-  if (els.oastPayloadText) els.oastPayloadText.value = data.payload;
-  showToast(`OAST payload: ${data.payload}`);
+  const field = els.oastPayloadText;
+  field.value = data.payload;
+  renderOastBar();
+  try {
+    await copyTextToClipboard(data.payload);
+    showToast("Copied OAST payload");
+  } catch (_error) {
+    field.focus();
+    field.select();
+    showToast("Payload ready");
+  }
 }
 
 async function clearOastCallbacks() {

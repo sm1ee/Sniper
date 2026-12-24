@@ -9643,6 +9643,11 @@ button.utility-button.replay-tab-add {
   }
 
   .summary-list,
+/* Alone with the status, the menu still stands at the end. */
+#oastPanel .filter-actions {
+  margin-left: auto;
+}
+
   .header-row,
   .modal-list {
     grid-template-columns: 1fr;

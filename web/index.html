@@ -859,14 +859,19 @@
             <div class="stack-panel">
               <section class="panel-card panel-card-top oast-list">
                 <div class="filter-bar">
-                  <button class="filter-summary" id="oastStatusText" type="button">OAST off</button>
-                  <label class="search-box">
+                  <button class="filter-summary" id="oastStatusText" type="button">OAST</button>
+                  <label class="search-box hidden" id="oastPayloadBox">
                     <input id="oastPayloadText" type="text" placeholder="Generate or paste a payload domain" autocomplete="off" spellcheck="false" aria-label="OAST payload" />
                   </label>
                   <div class="filter-actions">
-                    <button class="secondary-action" id="oastCopyPayloadButton" type="button" aria-label="Copy OAST payload">Copy</button>
-                    <button class="secondary-action" id="oastGenerateButton" type="button">Generate payload</button>
-                    <button class="secondary-action" id="oastClearButton" type="button" title="Remove every callback in this session">Clear</button>
+                    <button class="secondary-action hidden" id="oastCopyPayloadButton" type="button" aria-label="Copy OAST payload">Copy</button>
+                    <button class="secondary-action hidden" id="oastGenerateButton" type="button">Generate payload</button>
+                    <details class="more-menu keeps-place" id="oastMore" hidden>
+                      <summary class="secondary-action" aria-label="More">⋯</summary>
+                      <div class="context-menu more-menu-list" role="menu">
+                        <button class="context-menu-item" id="oastClearButton" type="button" role="menuitem">Clear callbacks…</button>
+                      </div>
+                    </details>
                   </div>
                 </div>
                 <div class="history-table-shell">

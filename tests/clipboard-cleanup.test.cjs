@@ -12,7 +12,7 @@ test("OAST Copy uses visible text and an explicit purpose without changing its n
   const buttons = [...html.matchAll(/<button\b([^>]*\bid="oastCopyPayloadButton"[^>]*)>([^]*?)<\/button>/g)];
   assert.equal(buttons.length, 1);
   const attrs = Object.fromEntries([...buttons[0][1].matchAll(/([\w:-]+)="([^"]*)"/g)].map(([, key, value]) => [key, value]));
-  assert.deepEqual(attrs, { class: "secondary-action", id: "oastCopyPayloadButton", type: "button",
+  assert.deepEqual(attrs, { class: "secondary-action hidden", id: "oastCopyPayloadButton", type: "button",
     "aria-label": "Copy OAST payload" });
   assert.equal(buttons[0][2], "Copy");
   assert.doesNotMatch(buttons[0][2], /\p{Extended_Pictographic}|<svg/u);

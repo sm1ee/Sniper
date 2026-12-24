@@ -40,3 +40,75 @@ test("the arrow keys walk the list as it is shown, and stop at its ends", () => 
   for (const step of [1, 1, 1, 1, -1]) c.moveOastSelection(step);
   assert.equal(picked.join(""), "cbab");
 });
+
+const classes = () => { const set = new Set(); return { contains: (name) => set.has(name), toggle: (name, on) => (on ? set.add(name) : set.delete(name)) }; };
+const bar = (over = {}) => {
+  const calls = [];
+  const field = { value: "", focus: () => calls.push("focus"), select: () => calls.push("select") };
+  const els = { oastPayloadText: field, oastMore: { hidden: true, open: true } };
+  for (const id of ["oastPayloadBox", "oastGenerateButton", "oastCopyPayloadButton"]) els[id] = { classList: classes() };
+  const c = loadFunctions(["renderOastBar", "generateOastPayload"], {
+    state: { oastCallbacks: [], runtime: { oast_enabled: true, oast_server_url: "https://oast.example.com" } }, els,
+    currentSessionId: () => "session-a", sessionQueryPath: (path) => path,
+    fetch: async () => ({ ok: true, json: async () => ({ payload: "abc.oast.example.com" }) }),
+    showToast: (text) => calls.push(text), copyTextToClipboard: async (text) => calls.push(`copy ${text}`), ...over,
+  });
+  const shown = () => ["oastPayloadBox", "oastGenerateButton", "oastCopyPayloadButton"].filter((id) => !els[id].classList.contains("hidden"));
+  return { c, els, calls, shown };
+};
+
+test("the bar offers what there is to do: nothing but the status with OAST off, Copy and Clear with something to act on", () => {
+  const f = bar();
+  f.c.renderOastBar();
+  assert.deepEqual(f.shown(), ["oastPayloadBox", "oastGenerateButton"]);
+  assert.equal(f.els.oastMore.hidden, true);
+  f.els.oastPayloadText.value = "abc.oast.example.com";
+  f.c.state.oastCallbacks = callbacks;
+  f.c.renderOastBar();
+  assert.deepEqual(f.shown(), ["oastPayloadBox", "oastGenerateButton", "oastCopyPayloadButton"]);
+  assert.equal(f.els.oastMore.hidden, false);
+  f.c.state.runtime.oast_enabled = false;
+  f.c.renderOastBar();
+  assert.deepEqual(f.shown(), []);
+  assert.equal(f.els.oastMore.hidden, false, "callbacks of before can still be cleared");
+});
+
+test("a new payload is copied at once, or selected where the clipboard refuses", async () => {
+  const f = bar();
+  await f.c.generateOastPayload();
+  assert.equal(f.els.oastPayloadText.value, "abc.oast.example.com");
+  assert.deepEqual(f.calls, ["copy abc.oast.example.com", "Copied OAST payload"]);
+  const refused = bar({ copyTextToClipboard: async () => { throw new Error("refused"); } });
+  await refused.c.generateOastPayload();
+  assert.deepEqual(refused.calls, ["focus", "select", "Payload ready"]);
+});
+
+// It removed every callback of the session at the first click.
+test("Clear callbacks asks first, and not for another session than it named", async () => {
+  let session = "session-a", click, asked, cleared = 0;
+  const start = appSource.indexOf("  if (els.oastClearButton) {"), end = appSource.indexOf("  els.oastPayloadText?.addEventListener", start);
+  const els = { oastClearButton: { addEventListener: (_type, handler) => { click = handler; } } };
+  new Function("els", "state", "currentSessionId", "showConfirmDialog", "clearOastCallbacks", "handleOastActionError", appSource.slice(start, end))(
+    els, { oastCallbacks: callbacks }, () => session, (message, confirm) => { asked = { message, confirm }; },
+    async () => { cleared += 1; }, () => {});
+  click();
+  assert.equal(asked.message, "Clear 3 callbacks? This cannot be undone.");
+  assert.equal(cleared, 0);
+  session = "session-b";
+  asked.confirm();
+  assert.equal(cleared, 0);
+  session = "session-a";
+  asked.confirm();
+  assert.equal(cleared, 1);
+});
+
+test("a callback's details are its data, under who sent it and when", async () => {
+  const shown = [];
+  const c = loadFunctions(["loadOastDetail"], {
+    state: { selectedOastId: "a" }, currentSessionId: () => "session-a", sessionQueryPath: (path) => path,
+    formatTimestamp: () => "Dec 23 at 13:00:00", showOastDetail: (...args) => shown.push(args),
+    fetch: async () => ({ ok: true, json: async () => ({ ...callbacks[2], raw_data: "GET / HTTP/1.1" }) }),
+  });
+  await c.loadOastDetail("a");
+  assert.deepEqual(shown, [["HTTP from 192.0.2.10:9 · Dec 23 at 13:00:00", "GET / HTTP/1.1", "2026-12-23T04:00:00Z"]]);
+});
