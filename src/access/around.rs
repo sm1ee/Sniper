@@ -194,6 +194,8 @@ pub struct TryAround {
 /// One way, and the same way to a path that does not exist.
 struct Pair {
     way: String,
+    /// Whether it asks for `/`, with the path in a header.
+    is_header: bool,
     asks: AtOnceRequest,
     nowhere: AtOnceRequest,
 }
@@ -261,10 +263,15 @@ impl TryAround {
         let mut seen = HashSet::from([refused.request.path.clone()]);
         let pair = |way: Way| {
             let (mut asks, mut nowhere) = (refused.clone(), nowhere.clone());
+            let is_header = matches!(way, Way::Header(_));
             way.put(&mut nowhere)?;
             let way = way.put(&mut asks)?;
-            seen.insert(way.clone())
-                .then_some(Pair { way, asks, nowhere })
+            seen.insert(way.clone()).then_some(Pair {
+                way,
+                is_header,
+                asks,
+                nowhere,
+            })
         };
         let pairs = WAYS.into_iter().filter_map(pair).collect();
         Ok(Plan {
@@ -325,10 +332,11 @@ impl Plan {
         self.pairs.len()
     }
 
-    /// The most requests that go out: the refused one first and last, and two
-    /// for each way.
+    /// The most requests that go out: the refused one first and last, two for
+    /// each way, and a third for one with a header.
     pub(crate) fn sends(&self) -> usize {
-        2 + 2 * self.pairs.len()
+        let pairs = self.pairs.iter();
+        2 + pairs.map(|it| 2 + usize::from(it.is_header)).sum::<usize>()
     }
 
     /// Why nothing can be said, by an answer to the refused request itself.
@@ -629,14 +637,14 @@ impl Run {
         let gave = Arc::new(given_to_others(&self.sender.session, &self.plan).await);
         let was = refusal.status.unwrap_or_default();
         let (mut tried, mut stopped, mut silent) = (0, None, 0);
-        for Pair { way, asks, nowhere } in pairs {
-            match self.ask(&asks, &nowhere, &refusal, &gave).await {
+        for pair in pairs {
+            match self.ask(&pair, &refusal, &gave).await {
                 Ok(((came, why, same_as), answer)) => {
                     // Its row has a status all the same: the 502 of Sniper.
                     let is_silent = answer.why.is_some();
                     silent = if is_silent { silent + 1 } else { 0 };
                     answers.push(Tried {
-                        way,
+                        way: pair.way,
                         came,
                         why,
                         same_as,
@@ -692,17 +700,16 @@ impl Run {
     /// be one that got through.
     async fn ask(
         &mut self,
-        asks: &AtOnceRequest,
-        nowhere: &AtOnceRequest,
+        pair: &Pair,
         refusal: &Arc<TransactionRecord>,
         gave: &Arc<Vec<TransactionRecord>>,
     ) -> Result<(Judged, AccessAnswer), Ended> {
-        let Sent { answer, record } = self.send(asks).await?;
+        let Sent { answer, record } = self.send(&pair.asks).await?;
         let Some(record) = record else {
             let why = answer.why.clone().unwrap_or_default();
             return Ok((unclear(why), answer));
         };
-        if !is_as_sent(asks, &record) {
+        if !is_as_sent(&pair.asks, &record) {
             return Ok((unclear(RULE), answer));
         }
         // A long body takes a while to read.
@@ -714,19 +721,39 @@ impl Run {
             Ok((None, record)) => record,
             Err(_) => return failed(),
         };
-        let Some(other) = self.send(nowhere).await?.record else {
-            let why = "A path that does not exist got no answer";
-            return Ok((unclear(why), answer));
+        let no_answer = || {
+            Ok((
+                unclear("A path that does not exist got no answer"),
+                answer.clone(),
+            ))
         };
-        if !is_as_sent(nowhere, &other) {
+        let Some(other) = self.send(&pair.nowhere).await?.record else {
+            return no_answer();
+        };
+        if !is_as_sent(&pair.nowhere, &other) {
             return Ok((unclear(RULE), answer));
         }
         let (names, gave) = (self.plan.names.clone(), Arc::clone(gave));
-        let judged = tokio::task::spawn_blocking(move || beside(&record, &other, &names, &gave));
-        match judged.await {
-            Ok(judged) => Ok((judged, answer)),
-            Err(_) => failed(),
+        let judged =
+            tokio::task::spawn_blocking(move || (beside(&record, &other, &names, &gave), other));
+        let Ok((judged, other)) = judged.await else {
+            return failed();
+        };
+        let is_found = matches!(other.status, Some(200..=299));
+        if !pair.is_header || judged.0 != Came::GotThrough || !is_found {
+            return Ok((judged, answer));
         }
+        // Where the header is ignored both are the start page, which can have
+        // other words each time.
+        let Some(again) = self.send(&pair.nowhere).await?.record else {
+            return no_answer();
+        };
+        let names = self.plan.names.clone();
+        let alike = tokio::task::spawn_blocking(move || is_alike(&again, &other, &names)).await;
+        Ok(match alike {
+            Ok(Some(true)) => (judged, answer),
+            _ => (unclear("The page is another one each time"), answer),
+        })
     }
 }
 

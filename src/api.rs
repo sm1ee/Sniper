@@ -14136,7 +14136,7 @@ mod tests {
         counts["preview"] = true.into();
         let (status, text) = it.at_once("POST", path, counts).await;
         assert_eq!(
-            (status, text.contains("\"planned\":48")),
+            (status, text.contains("\"planned\":50")),
             (200, true),
             "{text}"
         );
@@ -14149,7 +14149,7 @@ mod tests {
             assert_eq!(title, format!("Try ways around a 403 at http://{host}?"));
             assert_eq!(
                 detail,
-                format!("GET http://{host}/admin/users\nAt most 48 requests, one after the other")
+                format!("GET http://{host}/admin/users\nAt most 50 requests, one after the other")
             );
         }
         let sent = || seen.load(std::sync::atomic::Ordering::SeqCst);

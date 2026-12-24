@@ -155,7 +155,7 @@ async fn a_front_that_compares_letters_is_gone_around() {
     let id = refused(&app, PATH, 403, &[("cookie", BOB)]).await;
     let counts = run(&app, id, true).await.unwrap();
     let told = (&counts["ways"], &counts["planned"], &counts["status"]);
-    assert_eq!(told, (&json!(23), &json!(48), &json!(403)));
+    assert_eq!(told, (&json!(23), &json!(50), &json!(403)));
     assert!(seen.lock().unwrap().is_empty());
 
     let answer = run(&app, id, false).await.unwrap();
@@ -254,7 +254,7 @@ async fn what_is_no_way_around() {
         );
         Html(page).into_response()
     }
-    let shops: [(&str, Shop, &str); 13] = [
+    let shops: [(&str, Shop, &str); 14] = [
         (
             "a refusal for all",
             |_, _, _| forbidden(),
@@ -267,6 +267,18 @@ async fn what_is_no_way_around() {
                 false => start_page(path, at),
             },
             "23 ways, none got through. 9 answer so for any path.",
+        ),
+        (
+            "a start page without a title, with other words each time",
+            |path, _, at| match path {
+                "/" => {
+                    let words = ["Good day", "Hello there", "Welcome back"];
+                    Json(json!({ "hits": at, "says": words[at % 3] })).into_response()
+                }
+                _ if is_seen(path) => forbidden(),
+                _ => not_found(),
+            },
+            "23 ways, none got through. 2 unclear.",
         ),
         (
             "an error for any path, which names it, with 200",
