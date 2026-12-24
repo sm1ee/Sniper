@@ -14,7 +14,7 @@ use std::{
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Notify, OwnedRwLockWriteGuard, RwLock};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -282,7 +282,12 @@ pub struct TransactionStore {
     // Saved-data cursors expire when the underlying store is reconstructed.
     saved_cursor_generation: Uuid,
     inner: Arc<RwLock<StoreInner>>,
-    insert_lock: Arc<AsyncMutex<()>>,
+    /// Inserts share it until the journal has their row, so that those that come
+    /// together are written together. Whatever else changes the store has it alone.
+    insert_lock: Arc<RwLock<()>>,
+    /// Held while a row gets its number and its place in the journal. It is what
+    /// the next row waits for, as memory has them in the same order.
+    last_insert: AsyncMutex<Option<Listed>>,
     events: broadcast::Sender<TransactionEvent>,
     retention_events: broadcast::Sender<TransactionRetentionEvent>,
     in_progress: Arc<InProgressTransactions>,
@@ -660,6 +665,31 @@ fn keep_located_bodies_on_disk(
             locators.remove(&record.id);
         } else {
             strip_transaction_bodies(record);
+        }
+    }
+}
+
+/// Ends when a row is in memory. A row that is given up meanwhile, as its task was
+/// stopped, hands on what it waited for itself.
+struct Listed(oneshot::Receiver<Listed>);
+
+struct ToBeListed {
+    before: Option<Listed>,
+    listed: Option<oneshot::Sender<Listed>>,
+}
+
+impl ToBeListed {
+    async fn its_turn(&mut self) {
+        while let Some(before) = &mut self.before {
+            self.before = (&mut before.0).await.ok();
+        }
+    }
+}
+
+impl Drop for ToBeListed {
+    fn drop(&mut self) {
+        if let (Some(before), Some(listed)) = (self.before.take(), self.listed.take()) {
+            let _ = listed.send(before);
         }
     }
 }
@@ -1470,7 +1500,8 @@ impl TransactionStore {
         Self {
             saved_cursor_generation: Uuid::new_v4(),
             inner: Arc::new(RwLock::new(inner)),
-            insert_lock: Arc::new(AsyncMutex::new(())),
+            insert_lock: Arc::new(RwLock::new(())),
+            last_insert: AsyncMutex::new(None),
             events,
             retention_events,
             late_syncs: Arc::new(LateSyncs {
@@ -1585,7 +1616,7 @@ impl TransactionStore {
     }
 
     pub async fn insert(&self, record: TransactionRecord) -> TransactionInsertOutcome {
-        let _insert_guard = self.insert_lock.lock().await;
+        let _insert_guard = self.insert_lock.read().await;
         self.insert_locked(record).await
     }
 
@@ -1595,43 +1626,51 @@ impl TransactionStore {
         &self,
         record: TransactionRecord,
     ) -> (TransactionInsertOutcome, InProgressTransactionGuard) {
-        let _insert_guard = self.insert_lock.lock().await;
+        let _insert_guard = self.insert_lock.read().await;
         let guard = self.in_progress.register(record.id);
         (self.insert_locked(record).await, guard)
     }
 
     /// Keeps every insert waiting while it is held.
     #[cfg(test)]
-    pub(crate) async fn hold_inserts(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        Arc::clone(&self.insert_lock).lock_owned().await
+    pub(crate) async fn hold_inserts(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.insert_lock).write_owned().await
     }
 
     async fn insert_locked(&self, mut record: TransactionRecord) -> TransactionInsertOutcome {
-        record.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
         record.graphql = crate::graphql::of_record(&record);
-        let journal_fallback_required = match &self.journal_tx {
-            Some(tx) => match encode_transaction_insert_journal_line(&record) {
-                Some(line) => {
-                    let late = Some(Arc::clone(&self.late_syncs));
-                    if let Err(error) = append_transaction_journal(tx, line, late).await {
-                        warn!(
-                            ?error,
-                            "failed to append transaction insert journal entry before storing; record will rely on full snapshot persistence"
-                        );
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => {
+        let (listed, is_listed) = oneshot::channel();
+        let mut last = self.last_insert.lock().await;
+        record.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        let written = self.journal_tx.as_ref().and_then(|tx| {
+            let line = encode_transaction_insert_journal_line(&record);
+            if line.is_none() {
+                warn!(
+                    "failed to encode transaction insert journal entry before storing; record will rely on full snapshot persistence"
+                );
+            }
+            let late = Some(Arc::clone(&self.late_syncs));
+            Some(append_transaction_journal(tx, line?, late))
+        });
+        let mut row = ToBeListed {
+            before: last.replace(Listed(is_listed)),
+            listed: Some(listed),
+        };
+        drop(last);
+        let journal_fallback_required = match written {
+            Some(written) => {
+                let written = written.await;
+                if let Err(error) = &written {
                     warn!(
-                        "failed to encode transaction insert journal entry before storing; record will rely on full snapshot persistence"
+                        ?error,
+                        "failed to append transaction insert journal entry before storing; record will rely on full snapshot persistence"
                     );
-                    true
                 }
-            },
+                written.is_err()
+            }
             None => true,
         };
+        row.its_turn().await;
         let summary = record.summary();
         let mut inner = self.inner.write().await;
         if let Some(index) = inner.index_of(&record.id) {
@@ -1679,7 +1718,7 @@ impl TransactionStore {
     /// whole selection, including ids that belong to another session or a stale
     /// preview. Keeping the journal mandatory avoids lossy snapshot rollback.
     pub async fn delete_ids(&self, ids: &[Uuid]) -> io::Result<usize> {
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         self.delete_ids_locked(ids).await
     }
 
@@ -1691,7 +1730,7 @@ impl TransactionStore {
         &self,
         selection: &crate::history_selection::HistorySelection,
     ) -> io::Result<(usize, Vec<TransactionSummary>, bool)> {
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         selection
             .validate(true)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -1717,7 +1756,7 @@ impl TransactionStore {
     }
 
     pub async fn delete_all(&self) -> io::Result<usize> {
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         let ids: Vec<_> = self
             .inner
             .read()
@@ -4195,8 +4234,8 @@ impl TransactionStore {
 
     /// Drain any detached persistence worker before changing the session's
     /// directory lifetime. Acquire after the session persistence guard.
-    pub(crate) async fn owned_persistence_mutation_guard(&self) -> OwnedMutexGuard<()> {
-        Arc::clone(&self.insert_lock).lock_owned().await
+    pub(crate) async fn owned_persistence_mutation_guard(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.insert_lock).write_owned().await
     }
 
     /// Records, body locations and the exact journal boundary captured together.
@@ -4334,7 +4373,7 @@ impl TransactionStore {
         update: impl FnOnce(&mut TransactionRecord),
         require_journal_append: bool,
     ) -> io::Result<Option<TransactionSummary>> {
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         let mut updated_record = {
             let inner = self.inner.read().await;
             let Some(index) = inner.index_of(&id) else {
@@ -4457,7 +4496,7 @@ impl TransactionStore {
         let annotation_client_id = client_id.unwrap_or_default();
         let annotation_client_version = client_version.unwrap_or(0);
         let has_client_clock = !annotation_client_id.is_empty() && annotation_client_version > 0;
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         let (previous_color_tag, previous_user_note, previous_annotation_revision) = {
             let inner = self.inner.read().await;
             let Some(index) = inner.index_of(&id) else {
@@ -4588,7 +4627,7 @@ impl TransactionStore {
     }
 
     pub async fn replace_all(&self, records: Vec<TransactionRecord>) {
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         let mut inner = StoreInner::from_newest_first(records);
         if let Some(max_entries) = self.max_entries {
             inner.trim_to_max_entries(max_entries);
@@ -4750,7 +4789,7 @@ impl TransactionStore {
     /// Counts only metadata; dangling references and duplicate lease owners do
     /// not inflate the number of protected existing UUIDs.
     pub async fn retention_status(&self, saved_source_ids: &HashSet<Uuid>) -> (usize, usize) {
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         let inner = self.inner.read().await;
         (
             inner.entries.len(),
@@ -4765,7 +4804,7 @@ impl TransactionStore {
         saved_source_ids: &HashSet<Uuid>,
         target: Option<usize>,
     ) -> RetentionStatusDetails {
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         let inner = self.inner.read().await;
         let protected = self.protected_existing_ids(&inner, saved_source_ids);
         let all_records_protected = inner.by_id.keys().all(|id| protected.contains(id));
@@ -4801,7 +4840,7 @@ impl TransactionStore {
         chunk_size: usize,
     ) -> io::Result<RetentionTrimOutcome> {
         const MAX_TOMBSTONE_IDS: usize = 1024;
-        let _mutation_guard = self.insert_lock.lock().await;
+        let _mutation_guard = self.insert_lock.write().await;
         let (ids, reclaimable_bytes) = {
             let inner = self.inner.read().await;
             let protected = self.protected_existing_ids(&inner, saved_source_ids);
@@ -4893,7 +4932,7 @@ impl TransactionStore {
 
     #[cfg(test)]
     pub(crate) fn persistence_mutation_locked_for_test(&self) -> bool {
-        self.insert_lock.try_lock().is_err()
+        self.insert_lock.try_write().is_err()
     }
 
     #[cfg(test)]
@@ -5062,10 +5101,13 @@ fn start_transaction_journal_writer(
             let mut unsynced: Option<(Instant, Arc<LateSyncs>)> = None;
             // What the next captured row is told, so that it asks for a full save.
             let mut failed_sync: Option<io::Error> = None;
+            // What came behind captured rows that were written together.
+            let mut next = None;
             loop {
-                let command = match &unsynced {
-                    None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
-                    Some((since, _)) => match SYNC_WITHIN.checked_sub(since.elapsed()) {
+                let command = match (next.take(), &unsynced) {
+                    (Some(command), _) => Ok(command),
+                    (None, None) => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    (None, Some((since, _))) => match SYNC_WITHIN.checked_sub(since.elapsed()) {
                         Some(left) => rx.recv_timeout(left),
                         None => Err(mpsc::RecvTimeoutError::Timeout),
                     },
@@ -5101,7 +5143,28 @@ fn start_transaction_journal_writer(
                     }
                 };
                 match command {
-                    TransactionJournalCommand::Append { line, late, ack } => {
+                    TransactionJournalCommand::Append {
+                        mut line,
+                        late,
+                        ack,
+                    } => {
+                        let mut acks: Vec<_> = ack.into_iter().collect();
+                        while late.is_some() && line.len() < WRITTEN_TOGETHER {
+                            match rx.try_recv() {
+                                Ok(TransactionJournalCommand::Append {
+                                    line: more,
+                                    late: Some(_),
+                                    ack,
+                                }) => {
+                                    line.extend_from_slice(&more);
+                                    acks.extend(ack);
+                                }
+                                other => {
+                                    next = other.ok();
+                                    break;
+                                }
+                            }
+                        }
                         // The file is closed after each command there.
                         let late = late.filter(|_| cfg!(not(windows)));
                         let mut result = append_journal(
@@ -5123,8 +5186,11 @@ fn start_transaction_journal_writer(
                         }
                         #[cfg(windows)]
                         drop(file);
-                        if let Some(ack) = ack {
-                            let _ = ack.send(result);
+                        for ack in acks {
+                            let _ = ack.send(match &result {
+                                Ok(()) => Ok(()),
+                                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+                            });
                         }
                     }
                     #[cfg(test)]
@@ -5181,11 +5247,17 @@ pub(crate) static FULL_DISKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex:
 /// One sync a row made parallel captures wait in line, and wrote ten times as much.
 const SYNC_WITHIN: Duration = Duration::from_millis(50);
 
-/// For a test: the syncs of a journal, and how much of it they put on disk.
+/// How much of what waits goes to the journal in one write. While other programs
+/// use the disk a write takes 10 ms whatever its size, and each answer waits for
+/// that of its row: one row a write made a page of 100 requests a second slower.
+const WRITTEN_TOGETHER: usize = 1024 * 1024;
+
+/// For a test: the writes and syncs of a journal, and how much of it is on disk.
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct WatchedSyncs {
     pub(crate) journal: PathBuf,
+    pub(crate) writes: usize,
     pub(crate) count: usize,
     pub(crate) synced: u64,
     pub(crate) fails: bool,
@@ -5226,6 +5298,10 @@ pub(crate) fn append_journal(
         if FULL_DISKS.lock().unwrap().iter().any(|full| full == path) {
             file.write_all(&lines[..lines.len() / 2])?;
             return Err(io::ErrorKind::StorageFull.into());
+        }
+        #[cfg(test)]
+        for watched in WATCHED_SYNCS.lock().unwrap().iter_mut() {
+            watched.writes += usize::from(watched.journal == path);
         }
         file.write_all(lines)?;
         file.flush()?;
@@ -5271,35 +5347,34 @@ async fn rotate_transaction_journal(
         .map_err(JournalRotationError::Writer)
 }
 
-async fn append_transaction_journal(
+/// The line has its place in the journal when this returns, and is written when
+/// what it returns ends.
+fn append_transaction_journal(
     tx: &mpsc::Sender<TransactionJournalCommand>,
     line: Vec<u8>,
     late: Option<Arc<LateSyncs>>,
-) -> io::Result<()> {
+) -> impl std::future::Future<Output = io::Result<()>> {
     let (ack, rx) = oneshot::channel();
-    tx.send(TransactionJournalCommand::Append {
+    let _ = tx.send(TransactionJournalCommand::Append {
         line,
         late,
         ack: Some(ack),
-    })
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "transaction journal writer stopped",
-        )
-    })?;
-    rx.await.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "transaction journal writer stopped",
-        )
-    })?
+    });
+    // A writer that stopped dropped the acknowledgement with the line.
+    async move {
+        rx.await.unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "transaction journal writer stopped",
+            ))
+        })
+    }
 }
 
 async fn rotate_stopped_transaction_journal(
     storage_dir: &Path,
-    mutation_guard: OwnedMutexGuard<()>,
-) -> io::Result<OwnedMutexGuard<()>> {
+    mutation_guard: OwnedRwLockWriteGuard<()>,
+) -> io::Result<OwnedRwLockWriteGuard<()>> {
     let path = storage_dir.join("transactions.journal");
     tokio::task::spawn_blocking(move || {
         // A cancelled async waiter must not let another mutation or rotation
@@ -10741,6 +10816,93 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    // While other programs used the disk, a write took 10 ms, and the answers to
+    // 12 connections stood in line for one write each.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn rows_that_come_during_a_write_are_written_together() {
+        let dir = std::env::temp_dir().join(format!("sniper-together-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        watch_syncs(&journal);
+        // The writer cannot end what it does now until this goes.
+        let busy = WATCHED_SYNCS.lock().unwrap();
+        let mut inserts = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let store = Arc::clone(&store);
+            inserts.spawn(async move { store.insert(test_record("example.com")).await });
+        }
+        let queued = || store.next_sequence.load(Ordering::Relaxed) - 1;
+        let limit = Instant::now() + std::time::Duration::from_secs(30);
+        while queued() < 12 && Instant::now() < limit {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(store.len().await, 0, "listed before it is in the journal");
+        drop(busy);
+        while let Some(outcome) = inserts.join_next().await {
+            assert!(!outcome.unwrap().immediate_snapshot_required());
+        }
+        let writes = watched_syncs(&journal).writes;
+        assert!(writes <= 2, "{writes} writes for 12 rows");
+
+        // In the journal as in memory, in the order of their numbers.
+        let written: Vec<(u64, Uuid)> = fs::read_to_string(&journal)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let row = &serde_json::from_str::<serde_json::Value>(line).unwrap()["record"];
+                let id = row["id"].as_str().unwrap().parse().unwrap();
+                (row["sequence"].as_u64().unwrap(), id)
+            })
+            .collect();
+        let mut listed = store.snapshot(None).await;
+        listed.reverse();
+        let listed: Vec<_> = listed.iter().map(|row| (row.sequence, row.id)).collect();
+        assert_eq!(written, listed);
+        assert!(written.is_sorted());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_row_that_is_given_up_does_not_let_the_next_one_pass() {
+        let mut store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        let (tx, rx) = mpsc::channel();
+        store.journal_tx = Some(tx);
+        let store = Arc::new(store);
+        let (mut inserts, mut acks) = (Vec::new(), Vec::new());
+        for host in ["first.example", "given-up.example", "third.example"] {
+            let store = Arc::clone(&store);
+            inserts.push(tokio::spawn(async move {
+                store.insert(test_record(host)).await;
+            }));
+            acks.push(loop {
+                match rx.try_recv() {
+                    Ok(TransactionJournalCommand::Append { ack, .. }) => break ack.unwrap(),
+                    _ => tokio::task::yield_now().await,
+                }
+            });
+        }
+        let given_up = inserts.remove(1);
+        given_up.abort();
+        assert!(given_up.await.unwrap_err().is_cancelled());
+        acks.pop().unwrap().send(Ok(())).unwrap();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(store.len().await, 0, "the third row passed the first");
+        acks.remove(0).send(Ok(())).unwrap();
+        for insert in inserts {
+            insert.await.unwrap();
+        }
+        let listed = store.snapshot(None).await;
+        let hosts: Vec<_> = listed.iter().map(|row| row.host.as_str()).collect();
+        assert_eq!(hosts, ["third.example", "first.example"]);
+    }
+
     // Nobody waits for the sync of a captured row, so nobody would hear of it.
     #[cfg(not(windows))]
     #[tokio::test]
@@ -12600,15 +12762,17 @@ pub(crate) mod tests {
             .await;
             drop(snapshot);
             assert!(
-                store.insert_lock.try_lock().is_err(),
+                store.insert_lock.try_write().is_err(),
                 "detached worker must own the mutation barrier"
             );
             resume_tx.send(()).unwrap();
             blocker.await.unwrap();
-            let _guard =
-                tokio::time::timeout(std::time::Duration::from_secs(30), store.insert_lock.lock())
-                    .await
-                    .unwrap();
+            let _guard = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                store.insert_lock.write(),
+            )
+            .await
+            .unwrap();
             assert!(fs::read(dir.join("transactions.journal"))
                 .unwrap()
                 .is_empty());
