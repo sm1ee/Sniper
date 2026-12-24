@@ -574,7 +574,8 @@
       };
       for (const entry of items.values()) {
         if (entry.item.kind === "step" && !entry.item.stays) steps.push(entry);
-        else end();
+        // A card that was sent has no line of its own.
+        else if (entry.node.className !== "hidden") end();
       }
       if (!busy) end();
       if (!over.length || isChosen()) return () => {};
@@ -596,6 +597,11 @@
       summary.replaceChildren(make("span", "", says));
       summary.title = says;
       first.fold.append(...steps.slice(first.fold.children.length - 1).map(({ node }) => node));
+      // What a card kept apart from these had a line of its own.
+      for (const step of steps.slice(1)) {
+        step.fold?.remove();
+        step.fold = null;
+      }
     }
     // Whether some of the log is selected, which a line that folds would take away.
     function isChosen() {

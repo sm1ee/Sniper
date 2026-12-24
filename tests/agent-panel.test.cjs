@@ -1186,6 +1186,17 @@ test("steps are one line where they stood as soon as something follows them, als
   assert.deepEqual(f.shown(), []);
 });
 
+test("a card that was sent has no line, and cuts no stretch of steps", () => {
+  const f = fixture();
+  f.say([you(1), step(2), step(3), card("waiting", { id: 4 })]);
+  // A helper goes on beside the card.
+  f.say([step(5), step(6), answer(7)]);
+  assert.deepEqual(f.shown().filter((line) => /^2 steps/.test(line)), ["2 stepsStep 2Step 3", "2 stepsStep 5Step 6"]);
+  f.say([card("sent", { id: 4 }), step(8), answer(9)], { working: false });
+  assert.deepEqual(f.shown().filter(Boolean), ["Look 1", "4 stepsStep 2Step 3Step 5Step 6", "Answer 7", "Step 8", "Answer 9"]);
+  assert.equal(folds(f).length, 1);
+});
+
 test("a card cuts a stretch of steps, and what was not sent stays in view", () => {
   const f = fixture();
   f.say([you(1), step(2), step(3), card("waiting", { id: 4 })]);
