@@ -1617,10 +1617,14 @@ async fn a_saved_value_goes_to_no_other_host_in_any_part_of_a_request() {
 
     let signed_in = json!({ "label": "One", "url": url, "sign_in_from": "user B" });
     let opened = tools.call("replay_open", signed_in.clone()).await.unwrap();
-    // A line end after a header makes the ones below it the body.
-    let mut cut = signed_in;
-    cut["headers"] = json!({ "Host": format!("{}\n", fixture.shop) });
-    tools.call("replay_open", cut).await.unwrap();
+    tools.call("replay_open", signed_in).await.unwrap();
+    // The person has the headers below the first one be the body.
+    let cut = |workspace: &mut Value| {
+        let text = &mut workspace["replay"]["tabs"][1]["request_text"];
+        let (host, rest) = text.as_str().unwrap().split_once("\nCookie").unwrap();
+        *text = json!(format!("{host}\n\nCookie{rest}"));
+    };
+    fixture.save_as_the_window(cut).await;
     let text = fixture.tab(2).await["request_text"].clone();
     let (head, body) = text.as_str().unwrap().split_once("\n\n").unwrap();
     assert!(!head.contains(theirs) && body.contains(theirs), "{text}");
@@ -5130,6 +5134,50 @@ async fn every_place_in_the_code_of_a_page_is_shown_with_what_is_around_it() {
     assert!(binary.contains("The response body is binary"), "{binary}");
     let error = search(json!({ "request": 1 })).await.unwrap_err();
     assert!(error.contains("`contains`"), "{error}");
+}
+
+/// One in the head made a body of the headers below it, and no name tells there
+/// that a short cookie signs in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_line_end_in_the_head_shows_no_header_below_it() {
+    let fixture = Fixture::start().await;
+    let short = "9f8e7d6c5b";
+    let headers = json!([
+        { "name": "Host", "value": fixture.shop },
+        { "name": "Accept", "value": "*/*" },
+        { "name": "Cookie", "value": format!("s={short}") },
+        { "name": "X-Api-Key", "value": "5521ab" },
+    ]);
+    fixture.capture_with("/orders/1", headers).await;
+    let (tools, _messages) = fixture.agent();
+    for change in [
+        json!({ "headers": { "Accept": "x\n" } }),
+        json!({ "headers": { "Host": format!("{}\r\n", fixture.shop) } }),
+        json!({ "headers": { "Accept": ["q", "q\n\n"] } }),
+        json!({ "headers": { "X\n\nY": "1" } }),
+        json!({ "headers": { "X-New": "1\r" } }),
+        json!({ "method": "GET /a HTTP/1.1\n\nX" }),
+        json!({ "url": "/a HTTP/1.1\n\nX" }),
+    ] {
+        let mut open = json!({ "from": 1 });
+        open.as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let told = tools.call("replay_open", open.clone()).await;
+        let refused = told.expect_err("a line end in the head");
+        assert!(refused.contains("line end"), "{change}: {refused}");
+        let step = open.as_object_mut().unwrap();
+        step.insert("request".to_string(), json!(1));
+        step.remove("from");
+        let save = json!({ "name": "Order", "steps": [step] });
+        let told = tools.call("sequence_save", save).await;
+        assert!(told.unwrap_err().contains("line end"), "{change}");
+    }
+    // One at the end is no part of what was meant.
+    let open = json!({ "from": 1, "method": "PUT\n", "url": "/orders/2\n" });
+    let told = tools.call("replay_open", open).await.unwrap();
+    assert!(told.contains("PUT /orders/2 HTTP/1.1"), "{told}");
+    assert!(!told.contains(short) && !told.contains("5521ab"), "{told}");
 }
 
 // An answer that tells a right guess from a wrong one gives a hidden value away

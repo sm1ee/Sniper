@@ -2549,6 +2549,17 @@ fn aim(tab: &mut ReplayTabState, open: &ReplayOpen, request: &EditableRequest) -
     Ok(())
 }
 
+/// What the agent wrote for the head of a request. A line end there makes a body
+/// of the headers below it, where no name tells which of them sign in.
+fn in_one_line<'a>(field: &str, text: &'a str) -> Result<&'a str> {
+    if text.contains(['\r', '\n']) {
+        bail!(
+            "`{field}` has a line end, which would begin another header or the body: take it out"
+        );
+    }
+    Ok(text)
+}
+
 /// Makes the changes the agent named. The rest of the request stays as it is,
 /// the values it was not shown included.
 fn change(
@@ -2579,11 +2590,11 @@ fn change(
         headers.splice(end..end, more);
     };
     if let Some(method) = &open.method {
-        request.method = method.trim().to_string();
+        request.method = in_one_line("method", method.trim())?.to_string();
     }
     if let Some(written) = open.url.as_deref().map(str::trim) {
         let whole = format!("{}://{}{}", request.scheme, request.host, request.path);
-        let url = given_back(written, &[request.path.clone(), whole])?;
+        let url = given_back(in_one_line("url", written)?, &[request.path.clone(), whole])?;
         if is_absolute_http_url(&url) {
             // Read as a request line, which keeps the path as it is written.
             let line = format!("GET {url} HTTP/1.1");
@@ -2624,6 +2635,7 @@ fn change(
     }
     let had = request.headers.clone();
     for (name, texts) in &open.headers {
+        in_one_line("headers", name)?;
         let texts = match texts {
             None => &[],
             Some(HeaderTexts::One(text)) => std::slice::from_ref(text),
@@ -2631,7 +2643,7 @@ fn change(
         };
         let texts = texts
             .iter()
-            .map(|text| restored(name, text, &had, &stand_in))
+            .map(|text| restored(name, in_one_line("headers", text)?, &had, &stand_in))
             .collect::<Result<_>>()?;
         named(&mut request.headers, name.trim(), texts);
     }
