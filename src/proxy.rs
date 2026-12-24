@@ -7561,6 +7561,11 @@ async fn execute_streaming_http_exchange(
             .filter(|host| !(over_h2 && names_host_of(host, &absolute_uri)));
     let mut outbound_headers =
         outbound_request_headers(&request_headers, &request_body, host_override, false);
+    // A Host of its own goes out as it is.
+    let authority = request_headers
+        .get(HOST)
+        .filter(|_| over_h2 && !outbound_headers.contains_key(HOST))
+        .and_then(|host| authority_note(host, &absolute_uri));
     let mut left_out = Vec::new();
     if as_written.is_some() {
         note_left_out_over_http2(&mut left_out, &request_headers, &outbound_headers);
@@ -7707,6 +7712,10 @@ async fn execute_streaming_http_exchange(
                 notes.extend(began.map(|line| format!("The answer began with {line:?}.")));
             }
         }
+    }
+    let answered_over_h2 = |response: &reqwest::Response| response.version() == Version::HTTP_2;
+    if send_result.as_ref().is_ok_and(answered_over_h2) {
+        notes.extend(authority);
     }
     if sent_again {
         notes.push(SENT_AGAIN_NOTE.to_string());
@@ -9604,6 +9613,17 @@ fn names_host_of(host: &HeaderValue, uri: &Uri) -> bool {
     both.is_some_and(|(host, url): (&Authority, _)| {
         authority_hosts_equivalent(host.host(), url.host())
     })
+}
+
+/// Says which `:authority` went out where it is not `host`, which the client
+/// wrote: it has the port of the URL, or none where that is the scheme's own.
+fn authority_note(host: &HeaderValue, uri: &Uri) -> Option<String> {
+    let url = reqwest::Url::parse(&uri.to_string()).ok()?;
+    let sent = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str()?),
+        None => url.host_str()?.to_string(),
+    };
+    (host.as_bytes() != sent.as_bytes()).then(|| format!("Sent as :authority {sent}."))
 }
 
 /// Whether `host` names the server that the URL does, its default port aside.

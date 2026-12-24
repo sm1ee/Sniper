@@ -756,7 +756,7 @@ async fn a_call_goes_where_its_tunnel_does_whatever_name_it_has() {
         let other = format!("shop.example.com:{port}");
         for tunnel in [&own, &format!("127.0.0.1:{port}")] {
             for sni in ["localhost", "shop.example.com"] {
-                for name in [&own, &other, "shop.example.com"] {
+                for name in [&own, &other, "shop.example.com", "shop.example.com:1"] {
                     let what = format!("tls {tls}, {tunnel}, {sni}, {name}");
                     let stream = tunnel_to(proxy, tunnel).await;
                     let mut channel = match tls {
@@ -770,13 +770,20 @@ async fn a_call_goes_where_its_tunnel_does_whatever_name_it_has() {
                     let answer = soon(&what, channel.send_request(ask)).await.unwrap();
                     assert_eq!(answer.status(), 200, "{what}");
                     let read = answer.headers();
-                    // The port of the tunnel is added to a name without one.
-                    let named = match name.contains(':') {
-                        true => name.to_string(),
-                        false => other.clone(),
-                    };
-                    assert_eq!(read["x-authority"], named, "{what}");
+                    // The port is the tunnel's, whatever the name has, and the
+                    // row says so where that is another than the client wrote.
+                    let named = if name == own { &own } else { &other };
+                    assert_eq!(read["x-authority"], *named, "{what}");
                     assert_eq!(read.get("x-host"), None, "{what}");
+                    soon(&what, answer.into_body().collect()).await.unwrap();
+                    let record = record_for(&state, "/echo.Echo/Unary").await;
+                    let mut headers = record.request.headers.iter();
+                    let host = headers.find(|it| it.name == "host").unwrap();
+                    assert_eq!(host.value, name, "{what}");
+                    let says = format!("Sent as :authority {named}.");
+                    let changed = name != named.as_str();
+                    assert_eq!(record.notes.contains(&says), changed, "{what}");
+                    state.session().await.store.delete_all().await.unwrap();
                 }
             }
         }
