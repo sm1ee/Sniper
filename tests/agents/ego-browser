@@ -12,6 +12,8 @@ if (runtime !== "nodejs") throw new Error("only nodejs is played");
 const file = path.join(os.tmpdir(), server.replace("--ego-server-name=", "") + ".json");
 const state = JSON.parse(fs.readFileSync(file, "utf8"));
 const calls = (state.calls ??= []);
+// ego 0.6.5.39 writes all that a script prints there. Others write it to stdout.
+if (!state.prints_to_stdout) console.log = console.error;
 const keep = () => fs.writeFileSync(file, JSON.stringify(state));
 
 // Time goes by faster here.
