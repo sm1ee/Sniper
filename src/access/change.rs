@@ -402,6 +402,7 @@ fn judge(
         return Judged::new(Outcome::Refused, error);
     }
     match answer.status {
+        Some(202) => Judged::unclear("The write answers 202: the server may do it later"),
         Some(200..=299) => Judged::new(Outcome::Unchanged, None),
         Some(status) => Judged::unclear(format!("The write answers {status}")),
         None => Judged::unclear("The write got no answer"),

@@ -373,6 +373,28 @@ fn judged(looks: [&str; 3], sent: &Value) -> (Outcome, Option<String>, Vec<Strin
     (judged.verdict, judged.why, changes)
 }
 
+// The last look goes out at once, and what the server put in a queue is done
+// after it.
+#[test]
+fn a_write_that_is_done_later_is_not_called_unchanged() {
+    let look = |name: &str| {
+        let body = json!({ "id": 7, "name": name }).to_string();
+        answered(200, "application/json", &body)
+    };
+    let (old, new) = (look("old"), look("new"));
+    let later = "The write answers 202: the server may do it later";
+    for (status, last, verdict, why) in [
+        (202, &old, Outcome::Unclear, Some(later)),
+        (202, &new, Outcome::Changed, None),
+        (200, &old, Outcome::Unchanged, None),
+    ] {
+        let wrote = answered(status, "application/json", r#"{"queued":true}"#);
+        let sent = sends(&json!({ "name": "new" }));
+        let judged = judge([&old, &old, last], Some(&wrote), &sent, false);
+        assert_eq!((judged.verdict, judged.why.as_deref()), (verdict, why));
+    }
+}
+
 #[test]
 fn a_change_is_told_from_what_changes_by_itself() {
     use Outcome::*;
