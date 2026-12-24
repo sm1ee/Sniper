@@ -1006,8 +1006,14 @@ async fn agent_run_guard(
     let Some(session) = state.agents.session_of(&token) else {
         return (StatusCode::FORBIDDEN, "This agent run has ended.").into_response();
     };
-    // For those who write to it from outside: it would wait for itself.
-    if request.uri().path() == "/api/agent/turn" {
+    let closed = match request.uri().path() {
+        // For those who write to it from outside: it would wait for itself.
+        "/api/agent/turn" => true,
+        // For a page in Render: a read that sends a request to any address.
+        "/api/render-resource" => true,
+        _ => false,
+    };
+    if closed {
         return (StatusCode::FORBIDDEN, crate::agent::acts::NOT_FOR_THE_AGENT).into_response();
     }
     let reads = matches!(*request.method(), Method::GET | Method::HEAD);
@@ -12886,6 +12892,30 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A read asks nobody, and this one sends a request wherever its URL says.
+    #[tokio::test]
+    async fn the_agent_loads_nothing_as_a_page_in_render_does() {
+        let it = AgentActs::new("sniper-route-agent-render-resource").await;
+        let mut snapshot = it.state.ui_settings.snapshot().await;
+        snapshot.display_settings.render_resources = true;
+        let settings = &it.state.ui_settings;
+        settings.replace_snapshot(snapshot).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let image = || async { ([("content-type", "image/png")], "got it") };
+        let site = axum::Router::new().fallback(image);
+        tokio::spawn(async move { axum::serve(listener, site).await });
+        let path = format!(
+            "/api/render-resource?session_id={}&url=http%3A%2F%2F127.0.0.1%3A{port}%2Fpay",
+            it.session
+        );
+        let get = reqwest::Method::GET;
+        let (status, body) = api_route_response(it.state.clone(), get, &path, None).await;
+        assert_eq!((status.as_u16(), &*body), (200, "got it"));
+        let (status, body) = it.at_once("GET", &path, serde_json::Value::Null).await;
+        assert_eq!(status, 403, "{body}");
     }
 
     /// A running API, for calls that carry headers or that overlap.
