@@ -3431,6 +3431,22 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
         "{rows}"
     );
 
+    // The draft has an empty last payload too: Start sends as many again.
+    let one = json!({ "request": 1, "positions": ["/§1002§"], "payloads": ["7", ""] });
+    let two = json!({
+        "request": 1, "positions": ["/§orders§", "/§1002§"],
+        "payload_lists": [["carts", "bills"], ["7", ""]],
+    });
+    let lists = format!("carts\nbills\n{}\n7\n\n", sniper::fuzzer::NEXT_LIST);
+    for (run, draft) in [(one, "7\n\n"), (two, &*lists)] {
+        fixture
+            .save_as_the_window(|workspace| workspace["fuzzer"]["request_text"] = json!(""))
+            .await;
+        let (_, told) = fixture.asked(&tools, "fuzzer_run", run, Answer::Send).await;
+        assert!(told.unwrap().contains("completed, 2 of 2"));
+        assert_eq!(fuzzer().await["payloads_text"], draft);
+    }
+
     let hidden = format!("session=§{HIDDEN} 1]§");
     for (position, why) in [("§1003§", "has no"), (&*hidden, "hidden value")] {
         let error = tools

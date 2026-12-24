@@ -881,9 +881,13 @@ impl Tools {
                     .as_ref()
                     .map(|_| fuzzer_target_request_authority_for_request(&going.request));
                 fuzzer.request_text = text.clone();
-                let lists: Vec<_> = run.payload_lists.iter().map(|it| it.join("\n")).collect();
+                let lists: Vec<_> = run
+                    .payload_lists
+                    .iter()
+                    .map(|it| payload_text(it))
+                    .collect();
                 fuzzer.payloads_text = match lists.is_empty() {
-                    true => run.payloads.join("\n"),
+                    true => payload_text(&run.payloads),
                     false => sniper::fuzzer::join_payload_lists(&lists),
                 };
                 fuzzer.options = Some(options.clone());

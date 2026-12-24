@@ -18947,13 +18947,19 @@ fn split_payload_lines(payloads_text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Payloads as the text of a draft. Its last line break is read as the end of a
+/// payload, so an empty last one needs a line break of its own.
+fn payload_text(payloads: &[String]) -> String {
+    let mut text = payloads.join("\n");
+    if payloads.last().is_some_and(|payload| payload.is_empty()) {
+        text.push('\n');
+    }
+    text
+}
+
 fn read_payloads_input(payloads: Vec<String>, files: Vec<PathBuf>, stdin: bool) -> Result<String> {
     if !payloads.is_empty() {
-        let mut text = payloads.join("\n");
-        if payloads.last().is_some_and(|payload| payload.is_empty()) {
-            text.push('\n');
-        }
-        return Ok(text);
+        return Ok(payload_text(&payloads));
     }
 
     if stdin {
