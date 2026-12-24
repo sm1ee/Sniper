@@ -179,7 +179,7 @@ for (const action of ['view', 'reuse']) for (const empty of [false, true]) for (
     const workflow = f.c.fuzzerResultsWorkflowState(), notice = f.els.fuzzerSavedRunNotice.textContent;
     assert.equal(workflow.selectedRunId, ''); assert.equal(workflow.readBusy, false);
     assert.equal(f.els.fuzzerReuseRunButton.disabled, true);
-    assert.match(notice, empty ? /^No saved runs yet\.$/ : /selected run is no longer listed.*Choose another/);
+    assert.match(notice, empty ? /^No saved runs yet$/ : /selected run is no longer listed.*Choose another/);
     assert.doesNotMatch(notice, /Loading/);
     if (outcome === 'success') selected.resolve(response(run('run-b'))); else selected.reject(new Error('Retired read failed'));
     await read;
@@ -206,7 +206,7 @@ for (const action of ['view', 'reuse']) for (const empty of [false, true]) {
     selected.resolve(response(null, 500)); await read;
     assert.match(f.els.fuzzerSavedRunNotice.textContent, /Synthetic read failure/);
     listRead.resolve(response(empty ? [] : [retainedNoticeRuns[0]])); await listing;
-    assert.match(f.els.fuzzerSavedRunNotice.textContent, empty ? /^No saved runs yet\.$/ : /selected run is no longer listed.*Choose another/);
+    assert.match(f.els.fuzzerSavedRunNotice.textContent, empty ? /^No saved runs yet$/ : /selected run is no longer listed.*Choose another/);
     assert.equal(f.c.fuzzerResultsWorkflowState().selectedRunId, ''); assert.equal(f.c.fuzzerResultsWorkflowState().readBusy, false);
     assert.equal(f.state.fuzzerAttackRecordId, 'run-a');
     assert.equal(draft(f.state), before); assert.equal(f.saves, 0);
@@ -236,7 +236,7 @@ for (const outcome of ['success', 'empty', 'failure']) test(`retained notice: pl
   assert.equal(f.els.fuzzerSavedRunNotice.textContent, 'Loading saved runs…');
   f.requests.at(-1).resolve(response(outcome === 'success' ? retainedNoticeRuns : outcome === 'empty' ? [] : null, outcome === 'failure' ? 500 : 200));
   await listing;
-  assert.match(f.els.fuzzerSavedRunNotice.textContent, outcome === 'success' ? /^$/ : outcome === 'empty' ? /^No saved runs yet\.$/ : /Synthetic read failure/);
+  assert.match(f.els.fuzzerSavedRunNotice.textContent, outcome === 'success' ? /^$/ : outcome === 'empty' ? /^No saved runs yet$/ : /Synthetic read failure/);
 });
 
 test('retained notice: earlier Refresh is already fenced by a newer View generation', async () => {

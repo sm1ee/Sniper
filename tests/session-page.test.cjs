@@ -175,7 +175,7 @@ test("the Overview is the session on screen: its name, folder, numbers and what 
 test("a session that recorded nothing says so, and no session shows nothing", () => {
   const empty = dashboardFixture([session("shown")]);
   empty.context.renderDashboard();
-  assert.equal(empty.els.sessionOverviewDetail.innerHTML, '<p class="dashboard-dim">Nothing recorded yet.</p>');
+  assert.equal(empty.els.sessionOverviewDetail.innerHTML, '<p class="dashboard-dim">Nothing recorded yet</p>');
   assert.doesNotMatch(empty.els.sessionOverviewTiles.innerHTML, /Last HTTP capture/);
   const tcp = dashboardFixture([session("shown", { tcp_connection_count: 2 })]);
   tcp.context.renderDashboard();
@@ -209,7 +209,7 @@ test("the table names each session's group", () => {
   // A session in no group is in Default, as the list says.
   assert.deepEqual(cells, [[' title="Shop &lt;b"', "Shop &lt;b"], ["", '<span class="dashboard-dim">Default</span>']]);
   // The empty row spans the header, which has one column more.
-  assert.match(f.context.renderDashboard.toString(), /<td colspan="10">No sessions yet\.<\/td>/);
+  assert.match(f.context.renderDashboard.toString(), /<td colspan="10">No sessions yet<\/td>/);
 });
 
 test("renaming from the Overview edits the title, and the table row keeps its name", () => {

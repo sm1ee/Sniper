@@ -4395,7 +4395,7 @@
         const file = source.split(/[?#]/)[0].split("/").pop() || "/";
         return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, row.path]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(row.path)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count">Open in Replay<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
       }).join("");
-      const empty = state.notCalledError || (state.notCalled ? "No endpoints." : "Reading the captured scripts…");
+      const empty = state.notCalledError || (state.notCalled ? "No endpoints" : "Reading the captured scripts…");
       return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${pathFilterMarkup("serviceMapCatalog")}</div></div><div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
     }
     function openNotCalled(index) {

@@ -11444,7 +11444,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       section("Findings", findingBadges ? `<div class="dashboard-severities">${findingBadges}</div>` : ""),
     ].join("");
     return sections ? `<div class="dashboard-detail-grid">${sections}</div>`
-      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet.</p>';
+      : session.tcp_connection_count > 0 ? "" : '<p class="dashboard-dim">Nothing recorded yet</p>';
   };
   if (!selectedRow) renderSessionPageView();
   if (state.sessionPageView === "overview") {
@@ -11574,7 +11574,7 @@ function renderDashboard({ selectedRow = null } = {}) {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="10">No sessions yet.</td>
+          <td colspan="10">No sessions yet</td>
         </tr>
       `;
 
@@ -15515,7 +15515,7 @@ function renderOastCallbacks() {
           <td>${escapeHtml(cb.correlation_id)}</td>
         </tr>`;
       }).join("")
-    : '<tr class="empty-row"><td colspan="4">No callbacks yet.</td></tr>');
+    : '<tr class="empty-row"><td colspan="4">No callbacks yet</td></tr>');
   renderOastBar();
 }
 
@@ -15593,7 +15593,7 @@ async function loadOastDetail(id) {
     return;
   }
   showOastDetail(`${cb.protocol.toUpperCase()} from ${cb.remote_addr} · ${formatTimestamp(cb.received_at)}`,
-    cb.raw_data || "No data.", cb.received_at);
+    cb.raw_data || "No data", cb.received_at);
   await showOastSentIn(cb, () => sessionId === currentSessionId()
     && state.selectedOastId === id && state._oastDetailGeneration === generation);
 }
@@ -17278,7 +17278,7 @@ function renderDetail(record, options = {}) {
   els.requestHeadersBody.innerHTML = renderHeaderList(requestHeaders);
   els.responseHeadersBody.innerHTML = response
     ? renderHeaderList(responseHeaders)
-    : "<p class=\"empty-copy\">No response headers.</p>";
+    : "<p class=\"empty-copy\">No response headers</p>";
 
   const shownNotes = [record.user_note, ...notes].filter(Boolean);
   els.notesCard.innerHTML = shownNotes.map((note) => `<p>${escapeHtml(note)}</p>`).join("");
@@ -17362,7 +17362,7 @@ function createPacketViewerController({ panes, bindControls = true, onMode, onVa
         if (side === "response" && tab.dataset.view === "render") tab.hidden = !responseRenders(renderSubject?.response);
       }
       if (pane.notice) { pane.notice.textContent = notice; pane.notice.classList.toggle("hidden", !notice); }
-      if (side === "response") renderResponsePreview({ view: pane.render, editor: pane.cm?.closest?.(".editor-shell"), search: pane.search }, mode === "render", renderSubject || { note: "No response selected." });
+      if (side === "response") renderResponsePreview({ view: pane.render, editor: pane.cm?.closest?.(".editor-shell"), search: pane.search }, mode === "render", renderSubject || { note: "No response selected" });
       return result;
     },
     destroy() {
@@ -18709,7 +18709,7 @@ function renderWebsocketFrameTable(options = {}) {
         .join("") + frameBottomSpacer
     : `
         <tr class="empty-row">
-          <td colspan="5">No frames recorded yet.</td>
+          <td colspan="5">No frames recorded yet</td>
         </tr>
       `;
 
@@ -19706,9 +19706,9 @@ function renderReplay(options = {}) {
     els.replaySchemeSelect.value = "https";
     setReplayTargetInputValidity({ hostError: "", portError: "" });
     els.replayResponseMeta.textContent = "";
-    renderReplayResponseView("No response yet.");
+    renderReplayResponseView("No response yet");
     updateReplaySearchPane("request", "");
-    updateReplaySearchPane("response", "No response yet.");
+    updateReplaySearchPane("response", "No response yet");
     els.sendReplayButton.disabled = true;
     if (els.replaySendMenuButton) els.replaySendMenuButton.disabled = true;
     syncReplayHistoryButtons(null);
@@ -20261,7 +20261,7 @@ function syncReplayResponsePreview(placeholder) {
 }
 
 function renderReplayEmptyResponse(tab) {
-  const notice = tab?.notice || "No response yet.";
+  const notice = tab?.notice || "No response yet";
   els.replayResponseMeta.textContent = tab?.notice || "";
   renderReplayResponseView(notice);
   updateReplaySearchPane("response", notice);
@@ -20963,7 +20963,7 @@ function drawEventLog() {
   if (!list.firstChild) {
     const empty = document.createElement("p");
     empty.className = "event-log-empty";
-    empty.textContent = state.eventLog.length ? "No matches" : "No events yet.";
+    empty.textContent = state.eventLog.length ? "No matches" : "No events yet";
     list.append(empty);
   }
   // By its key: a row that others join is drawn again.
@@ -21124,7 +21124,7 @@ function renderMatchReplaceRules() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="4">No rules yet.</td>
+          <td colspan="4">No rules yet</td>
         </tr>
       `;
 
@@ -22218,7 +22218,7 @@ async function refreshFuzzerSavedRuns() {
     if (!preserveReadNotice || selectionUnavailable) {
       workflow.notice = workflow.runs.length
         ? preserveReadNotice && selectionRemoved ? "The selected run is no longer listed. Choose another." : ""
-        : "No saved runs yet.";
+        : "No saved runs yet";
     }
   } catch (error) {
     if (ownsRead() && !preserveReadNotice) workflow.notice = error?.message || "Could not list the saved Fuzzer runs.";
@@ -25724,7 +25724,7 @@ function renderSequenceList() {
           <td><button type="button" class="seq-delete" data-seq-delete="${escapeHtml(def.id)}" aria-label="Delete sequence ${escapeHtml(displayName)}">&times;</button></td>
         </tr>`;
       }).join("")
-    : `<tr class="empty-row"><td colspan="3">No sequences yet.</td></tr>`;
+    : `<tr class="empty-row"><td colspan="3">No sequences yet</td></tr>`;
 
   listBody.querySelectorAll(".history-row").forEach((row) => {
     row.addEventListener("click", (e) => {
@@ -25885,7 +25885,7 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
           <button class="ext-add" type="button" data-add-ext="${idx}" aria-label="Save a value from the response of step ${idx + 1}">Save a value from the response</button>
         </div>
       </div>`;
-    }).join("") || '<p class="empty-copy">No steps yet.</p>';
+    }).join("") || '<p class="empty-copy">No steps yet</p>';
     renderSequenceStepNotes();
     play();
 
@@ -25976,7 +25976,7 @@ function renderSequenceRuns() {
         <td>${sr?.duration_ms != null ? `${sr.duration_ms.toLocaleString()} ms` : "-"}</td>
       </tr>`;
       }).join("")
-    : own.length ? "" : `<tr class="empty-row"><td colspan="4">No results yet.</td></tr>`;
+    : own.length ? "" : `<tr class="empty-row"><td colspan="4">No results yet</td></tr>`;
 
   document.getElementById("sequencePastRunsBody").innerHTML = [...own, ...named].map((r, index) =>
     `<tr class="history-row${r.id === run?.id ? " selected" : ""}" data-run-id="${escapeHtml(r.id)}">
@@ -26783,7 +26783,7 @@ function renderResponseIntercepts() {
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="5">No held responses.</td>
+          <td colspan="5">No held responses</td>
         </tr>
       `)) {
     Array.from(els.responseInterceptTableBody.querySelectorAll(".history-row")).forEach((row) => {
@@ -35168,7 +35168,7 @@ function scheduleWsMessageJsonHighlight(text) {
 
 function renderHeaderList(headers) {
   if (!headers.length) {
-    return "<p class=\"empty-copy\">No headers.</p>";
+    return "<p class=\"empty-copy\">No headers</p>";
   }
 
   return headers

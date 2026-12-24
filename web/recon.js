@@ -520,7 +520,7 @@
       }
       if (!current.items.length) {
         const row = element("tr", "");
-        const cell = element("td", "recon-empty", !loaded ? "Loading endpoints…" : endpoints.length ? "No matching endpoints." : "No endpoints yet.");
+        const cell = element("td", "recon-empty", !loaded ? "Loading endpoints…" : endpoints.length ? "No matching endpoints" : "No endpoints yet");
         cell.colSpan = 4;
         row.append(cell);
         fragment.append(row);

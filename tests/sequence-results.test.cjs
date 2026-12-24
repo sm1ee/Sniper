@@ -137,7 +137,7 @@ test("a sequence opens with its newest run, and says there are none only when it
   never.c.renderSequencePanel();
   never.c.openLastSequenceRun();
   assert.equal(never.replies.length, 0);
-  assert.match(never.html("sequenceRunResultsBody"), /No results yet\./);
+  assert.match(never.html("sequenceRunResultsBody"), /No results yet/);
 });
 
 test("Past runs are those of the open sequence; a run without its sequence keeps its name", () => {

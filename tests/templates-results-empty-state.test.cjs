@@ -29,7 +29,7 @@ test('Matched only describes the recent log when an older retained match has rol
   f.controller.dispose();
 });
 
-for (const [status, message] of [['running', 'No requests yet.'], ['completed', 'No requests.']]) {
+for (const [status, message] of [['running', 'No requests yet'], ['completed', 'No requests']]) {
   test(`an unfiltered ${status} empty job keeps its concise empty state`, async () => {
     const f = await fixture(); await openJob(f, scan('empty-job', 'session-a', status));
     assert.equal(f.get('ResultsRows').children[0].children[0].textContent, message);

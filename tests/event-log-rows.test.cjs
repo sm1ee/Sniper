@@ -168,7 +168,7 @@ test("the search, the problems and a source narrow what is shown", () => {
   assert.deepEqual(shown({ place: "Settings" }), ["Settings changed"]);
   assert.deepEqual(shown({ search: "nothing" }), []);
   assert.deepEqual(f.texts(), ["No matches"]);
-  assert.deepEqual(fixture().texts(), ["No events yet."]);
+  assert.deepEqual(fixture().texts(), ["No events yet"]);
 });
 
 test("a row leads to what it is about, and one without looks as if it did not", async () => {

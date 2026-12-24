@@ -1010,7 +1010,7 @@ for (const filter of ["Search", "Kind"]) {
     f.node(filter).value = filter === "Search" ? "no-synthetic-match" : "live";
     f.node(filter).emit(filter === "Search" ? "input" : "change");
     assert.equal(f.node("PageMeta").textContent, "");
-    assert.match(f.node("Endpoints").textContent, /No matching endpoints\./);
+    assert.match(f.node("Endpoints").textContent, /No matching endpoints/);
     assertSelectedEndpoint(f, selected, false);
     f.node(filter).value = "";
     f.node(filter).emit(filter === "Search" ? "input" : "change");
@@ -1651,7 +1651,7 @@ test('scan layout lists every source under one Sources group without weakening c
 
 test('scan layout keeps runtime empty states concise while leaving errors available', () => {
   const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../web/recon.js'), 'utf8');
-  for (const copy of ['No endpoints yet.', 'No matching endpoints.']) assert.ok(source.includes(copy), copy);
+  for (const copy of ['No endpoints yet', 'No matching endpoints']) assert.ok(source.includes(copy), copy);
   assert.ok(!source.includes('Choose a target and start discovery.'));
   assert.match(source, /showNotice\(els.ActionStatus, actionMessage, actionError\)/);
 });
