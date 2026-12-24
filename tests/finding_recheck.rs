@@ -781,3 +781,38 @@ async fn a_check_that_has_sent_all_no_longer_counts_as_work() {
     });
     assert_eq!(told.unwrap()["says"], "Still there");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_hangs_up_leaves_what_was_sent() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let attack = fixture.capture("DELETE", 1002, ALICE).await;
+    let control = fixture.capture("DELETE", 1001, ALICE).await;
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    let once = fixture.finding(attack, control, shows);
+    let once = fixture.add(&token, once).await.unwrap();
+    let safe = fixture.add_the_bug(&token).await;
+    for (id, more, says) in [
+        // It was sent, and is not sent a second time to learn what came of it.
+        (once, "&once=true", "Still there"),
+        // Nothing more goes out for a caller that left, and one answer is no check.
+        (safe, "", "Not checked"),
+    ] {
+        fixture.shop_is(Shop::Open);
+        let gate = fixture.toy.gate.lock().await;
+        tokio::select! {
+            told = fixture.retest(None, id, more) => panic!("{told:?}"),
+            () = until(|| fixture.seen().len() == 1) => {}
+        }
+        // The server hears of the closed connection before the answer comes.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(gate);
+        until(|| !sniper::proxy::session_has_active_proxy_work(fixture.session)).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while fixture.says(id).await != says && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fixture.says(id).await, says);
+        assert_eq!(fixture.seen().len(), 1);
+    }
+}

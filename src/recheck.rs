@@ -3,7 +3,7 @@
 //! answers by the condition the finding was written with. The model never
 //! judges.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use axum::{
     extract::{Path, Query, State},
@@ -323,12 +323,14 @@ fn outcome(
 }
 
 /// Sends what is planned, one request after the other, and judges the answers.
-/// An error leaves what was known of the finding.
+/// An error leaves what was known of the finding. Nothing more goes out once
+/// `caller` is gone.
 async fn check(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
     plan: &Plan,
     agent: Option<(&str, &'static str)>,
+    caller: &Weak<()>,
 ) -> Result<Checked, String> {
     let known = plan.finding.check.as_ref().expect("a plan has a check");
     let from = agent.map_or(SentFrom::Replay, |(_, name)| SentFrom::Agent(name));
@@ -341,6 +343,9 @@ async fn check(
         async move {
             if agent.is_some_and(|(token, _)| !state.agents.may_send(token)) {
                 return Err("The person stopped the agent, so nothing more is sent.".to_string());
+            }
+            if caller.strong_count() == 0 {
+                return Err("The program or window that started the check went away.".to_string());
             }
             let (state, session) = (state.clone(), session.clone());
             let sent = proxy::try_send_replay_request_for_session(
@@ -435,7 +440,7 @@ async fn retested(
         Some(token) => {
             let run = state.agents.run_of(token);
             let (_, kind) = run.ok_or_else(|| refuse("This agent run has ended.".into()))?;
-            Some((token, kind.name()))
+            Some((token.to_string(), kind.name()))
         }
         None => None,
     };
@@ -444,14 +449,27 @@ async fn retested(
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
         return Err(refuse(why));
     }
-    let checked = check(state, &session, &plan, agent).await.map_err(refuse)?;
-    // A move of the proxy holds the session until its work has ended.
-    drop(session_owner);
-    let _operation_guard = guard_session_write_operation(state, &session, false).await?;
-    let kept = session.scanner.set_checked(&plan.finding, checked.clone());
-    if !kept.await {
-        return Err(refuse("This finding is gone.".into()));
-    }
-    session.schedule_state_persist();
-    Ok(checked)
+    // It outlives its caller, as a run of a sequence does: a request that the
+    // server has got would otherwise be written down nowhere, and be sent again.
+    let waits = Arc::new(());
+    let caller = Arc::downgrade(&waits);
+    let state = state.clone();
+    let checked = tokio::spawn(async move {
+        let agent = agent.as_ref().map(|(token, name)| (&**token, *name));
+        let checked = check(&state, &session, &plan, agent, &caller);
+        let checked = checked.await.map_err(refuse)?;
+        // A move of the proxy holds the session until its work has ended.
+        drop(session_owner);
+        let _operation_guard = guard_session_write_operation(&state, &session, false).await?;
+        let kept = session.scanner.set_checked(&plan.finding, checked.clone());
+        if !kept.await {
+            return Err(refuse("This finding is gone.".into()));
+        }
+        session.schedule_state_persist();
+        Ok(checked)
+    });
+    checked.await.unwrap_or_else(|_| {
+        let why = "The check broke off. Look at History before it is sent again.";
+        Err((StatusCode::INTERNAL_SERVER_ERROR, why).into_response())
+    })
 }
