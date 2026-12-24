@@ -20,7 +20,7 @@ use sniper::{
     },
     browser::drive,
     model::MessageRecord,
-    not_called::{NotCalled, NotCalledList, NotLoaded},
+    not_called::NotCalledList,
     recheck::Shows,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth, sign_ins,
@@ -1420,8 +1420,8 @@ impl Tools {
                 .retain(|it| origin(&it.url).is_some_and(|it| read(&it)));
         }
         self.step("Read the service map", None, None).await;
-        let scripts = not_loaded_text(&named.scripts);
-        Ok(map_text(&map, &runtime, whole) + &not_called_text(&named.endpoints, whole) + &scripts)
+        let named = not_called_text(&named, whole) + &not_loaded_text(&named);
+        Ok(map_text(&map, &runtime, whole) + &named)
     }
 
     async fn findings_read(&self, read: FindingsRead) -> Result<String> {
@@ -2423,9 +2423,11 @@ fn operation_text(operation: &Option<String>) -> String {
     operation.unwrap_or_default()
 }
 
-fn not_called_text(endpoints: &[NotCalled], whole: bool) -> String {
+fn not_called_text(list: &NotCalledList, whole: bool) -> String {
+    let endpoints = &list.endpoints;
     if endpoints.is_empty() {
-        return String::new();
+        let none = "\nNamed but never called: none in the part that Sniper read.\n";
+        return none.repeat(usize::from(list.partial));
     }
     let shown = if whole { 200 } else { 40 };
     let mut text = "\nNamed but never called\n".to_string();
@@ -2446,10 +2448,14 @@ fn not_called_text(endpoints: &[NotCalled], whole: bool) -> String {
     if endpoints.len() > shown {
         text += &format!("  and {} more\n", endpoints.len() - shown);
     }
+    if list.partial {
+        text += "  There can be more that Sniper does not list.\n";
+    }
     text
 }
 
-fn not_loaded_text(scripts: &[NotLoaded]) -> String {
+fn not_loaded_text(list: &NotCalledList) -> String {
+    let scripts = &list.scripts;
     if scripts.is_empty() {
         return String::new();
     }
@@ -2461,8 +2467,9 @@ fn not_loaded_text(scripts: &[NotLoaded]) -> String {
     });
     let hosts: Vec<_> = hosts.collect::<BTreeSet<_>>().into_iter().collect();
     format!(
-        "\nScripts that the app names and did not load: {}, at {}. What they name is not listed \
+        "\nScripts that the app names and did not load: {}{}, at {}. What they name is not listed \
          before action target.service_map.scripts.get has got them.\n",
+        if list.partial { "at least " } else { "" },
         scripts.len(),
         cut(&hosts.join(", "), 200)
     )

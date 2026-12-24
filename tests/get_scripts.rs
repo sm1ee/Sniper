@@ -339,6 +339,23 @@ async fn the_scripts_that_a_script_names_are_got_once() {
     }
 }
 
+/// A word for each number. A path with the number is one endpoint, by its id.
+fn word(number: u32) -> String {
+    let letter = |place: u32| char::from_digit(10 + number / 26u32.pow(place) % 26, 36);
+    format!("part{}", (0..3).filter_map(letter).collect::<String>())
+}
+
+// The list has room for 2,000, so what the new script names is not in it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_with_no_room_is_not_said_to_be_all() {
+    let fixture = Fixture::start().await;
+    let many = (0..2_001).map(|it| format!(r#"get("/api/{}/list");"#, word(it)));
+    let many = many.collect::<String>() + r#"import("./admin.js")"#;
+    fixture.capture(&many).await;
+    let says = "1 script read, 0 endpoints more. Not all endpoints are listed";
+    assert_eq!(fixture.says().await, says);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_origin_does_not_get_the_sign_in_and_no_redirect_is_followed() {
     let fixture = Fixture::start().await;

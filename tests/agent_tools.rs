@@ -2500,6 +2500,12 @@ async fn the_map_says_what_its_limits_left_out() {
     }
 }
 
+/// A word for each number. A path with the number is one endpoint, by its id.
+fn word(number: u32) -> String {
+    let letter = |place: u32| char::from_digit(10 + number / 26u32.pow(place) % 26, 36);
+    format!("part{}", (0..3).filter_map(letter).collect::<String>())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
     let fixture = Fixture::start().await;
@@ -2510,25 +2516,28 @@ async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
     );
     fixture.row("https", "shop.example.com", "/orders/1").await;
     fixture.row("https", "example.org", "/").await;
-    let record = TransactionRecord::http(
-        chrono::Utc::now(),
-        "GET".into(),
-        "https".into(),
-        "shop.example.com".into(),
-        "/app.js".into(),
-        Some(200),
-        1,
-        MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0),
-        Some(MessageRecord::from_headers_and_body(
-            &kind,
-            script.as_bytes(),
-            4096,
-        )),
-        vec![],
-        None,
-        None,
-    );
-    fixture.state.session().await.store.insert(record).await;
+    let captured = |path: &str, script: &str| {
+        TransactionRecord::http(
+            chrono::Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            path.into(),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0),
+            Some(MessageRecord::from_headers_and_body(
+                &kind,
+                script.as_bytes(),
+                256 * 1024,
+            )),
+            vec![],
+            None,
+            None,
+        )
+    };
+    let session = fixture.state.session().await;
+    session.store.insert(captured("/app.js", &script)).await;
 
     let (tools, _messages) = fixture.agent();
     let named = "\nNamed but never called\n";
@@ -2561,6 +2570,25 @@ async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
         !other.contains(named) && !other.contains("did not load"),
         "{other}"
     );
+
+    // Sniper lists 2,000 of them.
+    let many = (0..2_001).map(|it| format!(r#"get("/api/{}/list");"#, word(it)));
+    let many: String = many.collect();
+    session.store.insert(captured("/more.js", &many)).await;
+    for (origin, says) in [
+        (
+            "https://shop.example.com",
+            "\n  There can be more that Sniper does not list.\n",
+        ),
+        ("https://shop.example.com", "did not load: at least 1, at "),
+        (
+            "https://example.org",
+            "\nNamed but never called: none in the part that Sniper read.\n",
+        ),
+    ] {
+        let map = read(origin).await.unwrap();
+        assert!(map.contains(says), "{says}: {map}");
+    }
 }
 
 // A name and its value are two fields here, and the name is what tells.

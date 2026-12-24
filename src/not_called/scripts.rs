@@ -544,6 +544,7 @@ async fn got(
         };
         let mut came = get(&state, &session, &scripts, &getting, may_go_on).await;
         let after = read_aside(session.clone()).await;
+        came.is_part = after.as_ref().is_ok_and(|it| it.partial);
         came.got.endpoints = after.map_or(0, |it| it.endpoints.len().saturating_sub(before));
         came.got.says = came.says();
         if came.got.sent > 0 {
@@ -567,6 +568,8 @@ struct Came {
     why: Option<String>,
     /// The status that asks for fewer requests.
     busy: Option<u16>,
+    /// The list has no room for all endpoints, so a few more says little.
+    is_part: bool,
 }
 
 impl Came {
@@ -587,6 +590,9 @@ impl Came {
                 "{read} read, {} more",
                 count_of(endpoints, "endpoint")
             ));
+            if self.is_part {
+                says.push("Not all endpoints are listed".to_string());
+            }
         }
         let missing = sent - read - usize::from(self.busy.is_some());
         if missing > 0 {
