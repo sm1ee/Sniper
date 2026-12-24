@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     model::{BodyEncoding, WebSocketFrameDirection, WebSocketFrameKind},
-    proxy::open_upstream_websocket,
+    proxy::{open_upstream_websocket, websocket_name_at_address},
     session::SessionContext,
 };
 
@@ -420,7 +420,9 @@ impl WsReplayStore {
         let url = url.to_string();
         tokio::spawn(Abortable::new(
             async move {
-                match open_upstream_websocket(request, upstream_insecure, &proxy, None).await {
+                let name = websocket_name_at_address(&request);
+                let name = name.as_deref();
+                match open_upstream_websocket(request, upstream_insecure, &proxy, name).await {
                     Ok(connected) => {
                         drop(log_in);
                         let mut ws_stream = connected.websocket;

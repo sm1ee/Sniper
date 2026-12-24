@@ -603,7 +603,8 @@ and only `Host` is new. HTTP/2 calls it `:authority`. HTTP lists the request und
 the server, and its details show the `Host` that went out.
 
 An IP address as the target is different over HTTPS: TLS then asks for the name in
-`Host`, which is how to ask the server behind a CDN for a site.
+`Host`, which is how to ask the server behind a CDN for a site. A WebSocket tab asks
+in the same way.
 
 ### Requests at the same moment
 

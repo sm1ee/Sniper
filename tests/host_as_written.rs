@@ -614,6 +614,52 @@ async fn a_target_that_is_an_address_is_asked_for_the_site_in_host() {
     }
 }
 
+// A WebSocket tab of Replay does as an HTTP tab does. It opens its tunnel by
+// itself, so an upstream proxy is asked for the address and no name.
+#[tokio::test]
+async fn a_websocket_tab_with_an_address_asks_for_the_site_in_host() {
+    let bench = Bench::start("host-of-a-websocket-tab").await;
+    let site = Site::start(Over::Https).await;
+    let (at, port) = (site.addr.to_string(), site.addr.port());
+    let (chain, asked) = chain_to(site.addr).await;
+    let chain = json!({ "upstream_proxy": {
+        "enabled": true, "url": format!("http://{chain}"), "username": "", "password": "",
+    }});
+    for chained in [false, true] {
+        if chained {
+            bench.post("/api/runtime", chain.clone()).await;
+        }
+        for (target, host, tls) in [
+            ("127.0.0.1", "shop.example.com", "shop.example.com"),
+            ("127.0.0.1", "shop.example.com:8443", "shop.example.com"),
+            ("127.0.0.1", &at, "no name"),
+            // TLS has no such name, and a server may still be asked with it.
+            ("127.0.0.1", "'.example.com", "no name"),
+            ("localhost", "shop.example.com", "localhost"),
+        ] {
+            let tab = json!({
+                "id": Uuid::new_v4(), "scheme": "wss", "host": target, "port": port,
+                "path": "/live", "headers": [{ "name": "Host", "value": host }],
+            });
+            bench.post("/api/replay/ws-connect", tab).await;
+            let came = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let came = site.came();
+                    if !came.is_empty() {
+                        break came;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            });
+            let came = came.await.expect("the server is asked");
+            assert_eq!(came, [format!("HTTP/1.1 | {tls} | {host}")], "{target}");
+            let tunnels = std::mem::take(&mut *asked.lock().unwrap());
+            let tunnel = format!("CONNECT {target}:{port} HTTP/1.1");
+            assert_eq!(tunnels, vec![tunnel; usize::from(chained)], "{target}");
+        }
+    }
+}
+
 // The proxy on the way is asked for the server, by a tunnel or in the request
 // line, and `Host` says the new name.
 #[tokio::test]

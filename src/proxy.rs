@@ -2421,6 +2421,17 @@ fn address_under_host_name(
     Ok(address.map(|ip| SocketAddr::new(ip, port)))
 }
 
+/// The same name for a WebSocket of Replay, which makes its connection itself and
+/// so gets there through an upstream proxy too. `None` if TLS has no such name.
+pub(crate) fn websocket_name_at_address(request: &http::Request<()>) -> Option<String> {
+    let address = request.uri().host()?.trim_matches(['[', ']']);
+    address.parse::<IpAddr>().ok()?;
+    let host = request.headers().get(HOST)?.to_str().ok()?;
+    let named = parse_request_authority(host, "https").ok()?.host;
+    let name = rustls::pki_types::ServerName::try_from(&*named);
+    matches!(name, Ok(rustls::pki_types::ServerName::DnsName(_))).then_some(named)
+}
+
 /// The server in the URL of a request with a target of its own. The name in TLS,
 /// the certificate that is checked and what a chain is asked for are those of
 /// the URL, and `Host` is what the request says.
@@ -4307,9 +4318,7 @@ async fn is_refused(
     asked: Option<&AskedName>,
 ) -> bool {
     if let Some(client) = current_client_address() {
-        if remote_client_reaches_guarded(state, client, uri).await
-            || remote_client_reaches_relay(state, session, client, uri).await
-        {
+        if remote_client_is_refused(state, session, client, uri).await {
             return true;
         }
     }
