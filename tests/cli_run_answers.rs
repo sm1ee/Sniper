@@ -418,13 +418,18 @@ async fn a_wrong_file_is_told_what_is_wrong_and_the_schema_shows_a_right_one() {
         assert!(message.contains(why), "{text}: {message}");
     }
 
-    for (operation, command) in [
-        ("capture.auto_replace.set", &rules[..]),
-        ("sequence.create", &sequence),
+    for (operation, command, tells) in [
+        (
+            "capture.auto_replace.set",
+            &rules[..],
+            "conditional_enabled is whether it is on",
+        ),
+        ("sequence.create", &sequence, "{{token}}"),
     ] {
         let (_, schema) = fixture.command(&["schema", "input", operation]).await;
         let about = &schema["schema"]["properties"]["file"]["description"];
         let about = about.as_str().unwrap();
+        assert!(about.contains(tells), "{about}");
         let (_, example) = about.split_once("Example: ").unwrap();
         std::fs::write(&file, example).unwrap();
         let (exit, saved) = fixture.command(command).await;
