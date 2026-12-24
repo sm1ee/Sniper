@@ -582,7 +582,7 @@ test('bounded API previews preserve full escaped method and exact path in text a
   await f.load(snapshot([origin(originA, [endpoint(exactPath, method)])]));
   for (const html of [f.els.detail.innerHTML, f.els.catalog.innerHTML]) {
     assert.ok(html.includes(`title="${method}">${method}</span>`));
-    assert.ok(html.includes(`<span title="${escapedPath}">${escapedPath}</span>`));
+    assert.ok(html.includes(`<span title="${escapedPath}">${escapedPath.replaceAll("/", "/<wbr>")}</span>`));
     assert.doesNotMatch(html, /<safe>|title="[^"]*"quoted"/);
   }
   f.controller.selectOrigin(originA, 0);
@@ -3321,7 +3321,7 @@ test('APIs lists what a script names and nobody called, and a row opens in Repla
   f.requests.at(-1).resolve(answer([row('/admin/{id}?x=<img src=x>'), row('/refund', { method: 'POST' })]));
   await flush();
   const html = f.els.catalog.innerHTML;
-  assert.match(html, /\/admin\/<span class="service-map-path-id">\{id\}<\/span>\?x=&lt;img src=x&gt;/);
+  assert.match(html, /\/<wbr>admin\/<wbr><span class="service-map-path-id">\{id\}<\/span>\?x=&lt;img src=x&gt;/);
   assert.doesNotMatch(html, /<img/);
   assert.match(html, />POST</);
   assert.match(html, /<small[^>]*>app\.js<\/small>/, 'where it is named');

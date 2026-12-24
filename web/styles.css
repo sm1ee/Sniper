@@ -11639,6 +11639,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
    560px; inspections and peers follow below and the body scrolls to them. */
 .packet-block { display: flex; flex-direction: column; flex: none; height: 100%; min-height: 560px; }
 .packet-block > p { margin: 0 0 6px; }
+.packet-block > .secondary-action { align-self: flex-start; min-height: var(--control-h); padding: 4px 14px; font-size: var(--font-xs); }
 .packet-block > [data-service-packet] { display: flex; flex: 1 1 0; min-height: 0; }
 .packet-source { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-bottom: 6px; }
 .packet-source > span:not(.mr-toggle) { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-xs); color: var(--text-dim); }

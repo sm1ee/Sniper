@@ -915,7 +915,7 @@ test('a card, the inspector and each endpoint name how requests authenticate', a
   assert.ok(detail.indexOf('<h4>Authentication</h4>') < detail.indexOf('service-map-api-list'), 'it leads the APIs tab');
   // The line itself opens a request that carried it.
   assert.match(detail, /<button class="service-map-auth-method"[^>]*data-service-relation-evidence="evidence-session_cookie"[^>]*><span><strong>Session cookie<\/strong> · <code>JSESSIONID<\/code><\/span><span>2 requests ›<\/span>/);
-  assert.match(detail, /\/v1\/me<\/span><\/span><span class="service-map-api-auth" title="Bearer JWT, Session cookie"><svg[^]*?<\/svg><span>JWT · Cookie<\/span><\/span>/);
+  assert.match(detail, /\/<wbr>v1\/<wbr>me<\/span><\/span><span class="service-map-api-auth" title="Bearer JWT, Session cookie"><svg[^]*?<\/svg><span>JWT · Cookie<\/span><\/span>/);
   assert.doesNotMatch(detail.split('/v1/public')[1].split('</button>')[0], /service-map-api-auth/, 'an endpoint whose rows named none has no tag');
 });
 

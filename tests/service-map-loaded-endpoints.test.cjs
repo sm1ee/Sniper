@@ -75,7 +75,7 @@ test('paths that differ only in an ID share one row, opened to list them', async
   const f = fixture(); await f.load(snapshot([origin(A, ids)]));
   f.controller.selectOrigin(A);
   const html = f.els.detail.innerHTML;
-  assert.match(html, /data-service-endpoint-group="[^"]+"[^>]*>[^]*?\/web\/chats\/<span class="service-map-path-id">\{number\}<\/span>\/posts<\/span><small>2 paths<\/small>[^]*?>6</, 'one row, its rows summed');
+  assert.match(html, /data-service-endpoint-group="[^"]+"[^>]*>[^]*?\/<wbr>web\/<wbr>chats\/<wbr><span class="service-map-path-id">\{number\}<\/span>\/<wbr>posts<\/span><small>2 paths<\/small>[^]*?>6</, 'one row, its rows summed');
   assert.deepEqual(rows(f.els.detail), [2, 3], 'closed, and a template seen once keeps its own path');
   assert.match(html, />3 endpoints · 4 paths</);
   const key = JSON.stringify([A, 'GET', '/web/chats/{number}/posts']);
