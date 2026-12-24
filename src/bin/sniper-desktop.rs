@@ -333,7 +333,7 @@ fn run_desktop() -> Result<()> {
         let proxy_generation = state.mark_proxy_listener_online();
         runtime.block_on(state.log_info(
             "runtime",
-            "Sniper desktop started",
+            "Started",
             format!("Proxy at {}, UI at {}", config.proxy_addr, config.ui_addr),
         ));
         Some(proxy_generation)

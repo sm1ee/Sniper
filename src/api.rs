@@ -21134,7 +21134,7 @@ mod tests {
             said,
             [
                 r#"intercept | Intercept turned on | Holds what is in scope | "intercept""#,
-                r#"scope | Scope changed | In scope: 1 listed | "scope""#,
+                r#"scope | Changed | + example.test | "scope""#,
                 r#"intercept | Intercept turned off | Traffic passes | "intercept""#,
                 r#"intercept | Held traffic forwarded | 1 request and 1 response | "intercept""#,
             ]

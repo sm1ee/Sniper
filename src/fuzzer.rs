@@ -876,9 +876,9 @@ pub async fn start_attack(
         .push_about(
             EventLevel::Info,
             "fuzzer",
-            "Attack started",
+            "Started",
             format!(
-                "Sending {} to {}",
+                "{} · {}",
                 count_of(record.planned, "request"),
                 record.url_for_the_log()
             ),
@@ -1059,11 +1059,11 @@ impl AttackRun {
                 }
                 // The words the list of attacks has for the same record.
                 let (level, title) = if record.stopped {
-                    (EventLevel::Info, "Attack stopped")
+                    (EventLevel::Info, "Stopped")
                 } else if record.status == FuzzerAttackStatus::Failed {
-                    (EventLevel::Warn, "Attack failed")
+                    (EventLevel::Warn, "Failed")
                 } else {
-                    (EventLevel::Info, "Attack completed")
+                    (EventLevel::Info, "Completed")
                 };
                 let message = format!("{} · {}", record.requests_sent(), record.url_for_the_log());
                 ended = Some((level, title, message));
@@ -2579,7 +2579,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
-    // The event log said "Attack completed" of an attack that the list of
+    // The event log said "completed" of an attack that the list of
     // attacks called failed.
     #[tokio::test]
     async fn the_event_log_ends_an_attack_with_the_word_the_list_has() {
@@ -2591,21 +2591,21 @@ mod tests {
                 addr,
                 ["a", "b"],
                 "completed",
-                "Attack completed",
+                "Completed",
                 "2 of 2 requests sent",
             ),
             (
                 addr,
                 ["a", "b\nc"],
                 "failed",
-                "Attack failed",
+                "Failed",
                 "1 of 2 requests sent, 1 failed",
             ),
             (
                 refused,
                 ["a", "b"],
                 "failed",
-                "Attack failed",
+                "Failed",
                 "0 of 2 requests sent, 2 failed",
             ),
         ] {
@@ -2633,7 +2633,7 @@ mod tests {
                     .snapshot(None)
                     .await
                     .into_iter()
-                    .find(|event| event.source == "fuzzer" && event.title != "Attack started");
+                    .find(|event| event.source == "fuzzer" && event.title != "Started");
                 if ended.is_some() {
                     break;
                 }

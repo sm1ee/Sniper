@@ -196,12 +196,36 @@ impl Default for RuntimeSettingsSnapshot {
     }
 }
 
+/// What came to a list and what went from it: "+ new", "− old".
+fn list_changes(old: &serde_json::Value, new: &serde_json::Value, note: &str) -> Vec<String> {
+    let not_in = |list: &serde_json::Value, other: &serde_json::Value, sign: &str| {
+        let list = list.as_array().into_iter().flatten();
+        let other = other.as_array().cloned().unwrap_or_default();
+        list.filter(|item| !other.contains(item))
+            .filter_map(|item| Some(format!("{sign} {}{note}", item.as_str()?)))
+            .collect::<Vec<_>>()
+    };
+    [not_in(new, old, "+"), not_in(old, new, "−")].concat()
+}
+
+fn at_most_three(mut changes: Vec<String>) -> String {
+    let more = changes.len().saturating_sub(3);
+    changes.truncate(3);
+    if more > 0 {
+        changes.push(format!("+{more} more"));
+    }
+    match changes.is_empty() {
+        true => "Another order".to_string(),
+        false => changes.join(" · "),
+    }
+}
+
 impl RuntimeSettingsSnapshot {
     /// The event of a change from `previous`: whose setting it is, a title and
-    /// what differs, in the words of the settings screen. Only a switch's side
-    /// and a list's length: the values can hold a password. None where nothing
-    /// differs.
-    pub fn change_event(&self, previous: &Self) -> Option<(&'static str, &'static str, String)> {
+    /// what differs, in the words of the settings screen. One change is its own
+    /// title. Only a switch's side, the hosts of the scope and another list's
+    /// length: the values can hold a password. None where nothing differs.
+    pub fn change_event(&self, previous: &Self) -> Option<(&'static str, String, String)> {
         const SAID: [(&str, &str); 16] = [
             ("intercept_enabled", "Intercept requests"),
             ("intercept_scope_only", "Intercept in scope only"),
@@ -241,7 +265,13 @@ impl RuntimeSettingsSnapshot {
                 (true, false) => ("Intercept turned on", "Holds all traffic"),
                 (false, _) => ("Intercept turned off", "Traffic passes"),
             };
-            return Some(("intercept", title, does.to_string()));
+            return Some(("intercept", title.to_string(), does.to_string()));
+        }
+        let hosts = |field: &str, note: &str| list_changes(&old[field], &new[field], note);
+        if all(|field| field.ends_with("scope_patterns")) {
+            let mut changes = hosts("scope_patterns", "");
+            changes.extend(hosts("excluded_scope_patterns", " (out)"));
+            return Some(("scope", "Changed".to_string(), at_most_three(changes)));
         }
         let said: Vec<String> = changed
             .iter()
@@ -249,21 +279,26 @@ impl RuntimeSettingsSnapshot {
                 serde_json::Value::Bool(on) => {
                     format!("{name}: {}", if *on { "on" } else { "off" })
                 }
+                serde_json::Value::Array(_) if field.ends_with("scope_patterns") => {
+                    format!("{name}: {}", at_most_three(hosts(field, "")))
+                }
                 serde_json::Value::Array(list) => format!("{name}: {} listed", list.len()),
                 _ => format!("{name} changed"),
             })
             .collect();
-        let (source, title) =
-            if all(|field| field.contains("scope") && field != "intercept_scope_only") {
-                ("scope", "Scope changed")
-            } else if all(|field| field.starts_with("intercept_")) {
-                ("intercept", "Settings changed")
-            } else if all(|field| field.starts_with("oast_")) {
-                ("oast", "Settings changed")
-            } else {
-                ("settings", "Settings changed")
-            };
-        Some((source, title, said.join(" · ")))
+        let source = if all(|field| field.contains("scope") && field != "intercept_scope_only") {
+            "scope"
+        } else if all(|field| field.starts_with("intercept_")) {
+            "intercept"
+        } else if all(|field| field.starts_with("oast_")) {
+            "oast"
+        } else {
+            "settings"
+        };
+        match <[String; 1]>::try_from(said) {
+            Ok([only]) => Some((source, only, String::new())),
+            Err(said) => Some((source, "Settings changed".to_string(), said.join(" · "))),
+        }
     }
 
     pub fn redacted_for_read(mut self) -> Self {
@@ -772,10 +807,17 @@ mod tests {
         after.upstream_proxy.password = "hunter2".into();
         let told = |after: &RuntimeSettingsSnapshot| after.change_event(&before).unwrap();
         let (source, title, said) = told(&after);
-        assert_eq!((source, title), ("settings", "Settings changed"));
+        assert_eq!((source, title.as_str()), ("settings", "Settings changed"));
         assert_eq!(
             said,
-            "Intercept requests: on · In scope: 2 listed · Proxy chain changed"
+            "Intercept requests: on · In scope: + app.example.com · + api.example.com · Proxy chain changed"
+        );
+        // One change is its own title.
+        let mut after = before.clone();
+        after.upstream_proxy.password = "hunter2".into();
+        assert_eq!(
+            told(&after),
+            ("settings", "Proxy chain changed".into(), String::new())
         );
         let mut after = before.clone();
         after.oast_token = "hunter2".into();
@@ -786,7 +828,14 @@ mod tests {
         // What one screen has is said there, and its switch is the title.
         let mut after = before.clone();
         after.block_out_of_scope = true;
-        assert_eq!(told(&after).0, "scope");
+        assert_eq!(
+            told(&after),
+            (
+                "scope",
+                "Block out-of-scope requests: on".into(),
+                String::new()
+            )
+        );
         after.intercept_scope_only = false;
         assert_eq!(told(&after).0, "settings");
         after.block_out_of_scope = false;
@@ -794,8 +843,8 @@ mod tests {
             told(&after),
             (
                 "intercept",
-                "Settings changed",
-                "Intercept in scope only: off".to_string()
+                "Intercept in scope only: off".into(),
+                String::new()
             )
         );
         after.intercept_enabled = true;
@@ -803,10 +852,39 @@ mod tests {
             told(&after),
             (
                 "intercept",
-                "Intercept turned on",
+                "Intercept turned on".into(),
                 "Holds all traffic".to_string()
             )
         );
+    }
+
+    // "In scope: 1 listed" did not tell when a host was put there.
+    #[test]
+    fn a_change_of_the_scope_names_the_hosts_that_came_and_went() {
+        let mut before = RuntimeSettingsSnapshot::default();
+        before.scope_patterns = vec!["old.example.com".into(), "app.example.com".into()];
+        before.excluded_scope_patterns = vec!["cdn.example.com".into()];
+        let mut after = before.clone();
+        after.scope_patterns = vec!["app.example.com".into(), "*.example.com".into()];
+        after.excluded_scope_patterns.clear();
+        let told = |after: &RuntimeSettingsSnapshot| after.change_event(&before).unwrap();
+        assert_eq!(
+            told(&after),
+            (
+                "scope",
+                "Changed".into(),
+                "+ *.example.com · − old.example.com · − cdn.example.com (out)".into()
+            )
+        );
+        after.excluded_scope_patterns = ["a.example.com", "b.example.com"].map(String::from).into();
+        assert_eq!(
+            told(&after).2,
+            "+ *.example.com · − old.example.com · + a.example.com (out) · +2 more"
+        );
+        // The same hosts in another order.
+        let mut after = before.clone();
+        after.scope_patterns.reverse();
+        assert_eq!(told(&after).2, "Another order");
     }
 
     #[tokio::test]

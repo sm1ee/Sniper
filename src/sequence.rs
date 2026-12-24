@@ -948,9 +948,9 @@ pub async fn run_sequence(
         .push_with_evicted(
             EventLevel::Info,
             "sequence",
-            "Sequence started",
+            "Started",
             format!(
-                "Running \"{}\" with {}",
+                "{} · {}",
                 definition.name,
                 count_of(definition.steps.len(), "step")
             ),
@@ -1213,9 +1213,9 @@ pub async fn run_sequence(
     let (level, title, message) = if failed {
         (
             EventLevel::Warn,
-            "Sequence failed",
+            "Failed",
             format!(
-                "\"{}\" stopped at step {} of {}",
+                "{} · stopped at step {} of {}",
                 definition.name,
                 record.step_results.len(),
                 definition.steps.len()
@@ -1224,9 +1224,9 @@ pub async fn run_sequence(
     } else {
         (
             EventLevel::Info,
-            "Sequence completed",
+            "Completed",
             format!(
-                "\"{}\" ran {}",
+                "{} · {}",
                 definition.name,
                 count_of(definition.steps.len(), "step")
             ),
@@ -2235,17 +2235,15 @@ mod tests {
         assert!(session.store.snapshot(Some(10)).await.is_empty());
         let events = session.event_log.snapshot(None).await;
         assert!(
-            events.iter().any(|event| event.title == "Sequence failed"
-                && event.message == "\"Wrong order\" stopped at step 1 of 2"),
+            events.iter().any(|event| event.title == "Failed"
+                && event.message == "Wrong order · stopped at step 1 of 2"),
             "{events:?}"
         );
         let about = serde_json::json!({ "screen": "sequence", "id": run.sequence_id });
         for event in &events {
             assert_eq!(serde_json::to_value(event).unwrap()["about"], about);
         }
-        assert!(!events
-            .iter()
-            .any(|event| event.title == "Sequence completed"));
+        assert!(!events.iter().any(|event| event.title == "Completed"));
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

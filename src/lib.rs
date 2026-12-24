@@ -118,7 +118,7 @@ pub async fn run_with_config(config: AppConfig) -> Result<()> {
             state
                 .log_info(
                     "runtime",
-                    "Sniper started",
+                    "Started",
                     format!("Proxy at {}, UI at {}", proxy_addr, config.ui_addr),
                 )
                 .await;
