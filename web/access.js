@@ -392,6 +392,7 @@
     async function openCheck(id) {
       app.showScreen();
       await load(id);
+      if (checks && !checks.some((check) => check.id === id)) app.toast("This check is no longer kept.", "info");
     }
 
     els.Head.addEventListener("click", (event) => {

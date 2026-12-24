@@ -19889,6 +19889,7 @@ function accessHost() {
     },
     menu: (event, id) => openContextMenu(event.clientX, event.clientY, id),
     restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
+    toast: showToast,
     record: loadTransactionRecordById,
     compare: compareResponses,
     drawResponse(side, owner, record, why) {

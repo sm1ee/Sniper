@@ -70,7 +70,7 @@ const controllers = [];
 test.afterEach(() => controllers.splice(0).forEach((controller) => controller.setVisible(false)));
 
 function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
-  const nodes = new Map(), sent = [], drawn = [], menus = [], painted = [];
+  const nodes = new Map(), sent = [], drawn = [], menus = [], painted = [], toasts = [];
   const get = (id) => nodes.get(id) || nodes.set(id, Object.assign(new Node(), { id })).get(id);
   const document = Object.assign(new Node("document"), { getElementById: get, createElement: (tag) => new Node(tag) });
   for (const view of ["standing", "all"]) {
@@ -105,6 +105,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
     showScreen: () => { app.screens = (app.screens || 0) + 1; controller.setVisible(true); },
     menu: (event, id) => menus.push(id),
     restoreFocus: () => {},
+    toast: (...said) => toasts.push(said),
     record: async (id) => ({ id, status: 200, response: {} }),
     compare: async (before, after) => ({ real: 1, noise: 0, changes: [], of: [before.id, after.id] }),
     drawResponse: (side, id) => drawn.push([side, id]),
@@ -113,7 +114,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
   const controller = createController(app);
   controllers.push(controller);
   const table = () => get("accessRows").children.map((line) => line.children.map((cell) => cell.textContent));
-  return { app, controller, document, drawn, get, menus, painted, sent, table };
+  return { app, controller, document, drawn, get, menus, painted, sent, table, toasts };
 }
 
 test("the lines say how many requests there are and why the rest is left out", () => {
@@ -300,6 +301,14 @@ test("a check that sniper-cli or the agent starts comes on screen, and one a per
   await turn();
   assert.equal(chosen(), "c3");
   f.controller.setVisible(false);
+});
+
+test("a check that is no longer kept is said to be gone, and the newest is not passed off as it", async () => {
+  const f = fixture({ checks: [{ ...summary(), rows: ROWS }] });
+  await f.controller.openCheck("c1");
+  assert.deepEqual(f.toasts, []);
+  await f.controller.openCheck("c0");
+  assert.deepEqual(f.toasts, [["This check is no longer kept.", "info"]]);
 });
 
 test("an event of a check and a step of the agent lead to that check", async () => {
