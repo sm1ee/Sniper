@@ -137,6 +137,9 @@
     // A bar that belongs to a cell is written with a backslash.
     const cells = (line) => line.trim().replace(/\\\|/g, "\0").replace(/^\||\|$/g, "").split("|")
       .map((cell) => cell.trim().replace(/\0/g, "|"));
+    // The line under the head of a table. Each letter is looked at once, or a
+    // line that is made for it holds the window for minutes.
+    const isRule = (line = "") => /^[\s:|-]+$/.test(line) && line.includes("-");
     // The lists the last item was in, the outermost first.
     let lists = [], paragraph = [];
     const endParagraph = () => {
@@ -146,7 +149,7 @@
     };
     for (let at = 0; at < lines.length; at += 1) {
       const line = lines[at];
-      const item = line.match(/^(\s*)(?:[-*•]|(\d{1,4})[.)])\s+(.*)$/);
+      const item = line.match(/^(\s*)(?:[-*•]|(\d{1,4})[.)])\s+([^]*)$/);
       if (item) {
         endParagraph();
         const tag = item[2] ? "ol" : "ul", indent = item[1].length;
@@ -186,7 +189,7 @@
         // The half of the fence that ends it.
         if (!whole && /^\s*`{1,2}$/.test(block.at(-1))) block.pop();
         blocks.push(code(block.join("\n"), word, whole));
-      } else if (/^\s*\|/.test(line) && /^\s*\|?[\s:|-]*-[\s:|-]*$/.test(lines[at + 1] || "")) {
+      } else if (/^\s*\|/.test(line) && isRule(lines[at + 1])) {
         endParagraph();
         const row = (tag, source) => make("tr", "", cells(source).map((cell) => make(tag, "", words(cell))));
         const rows = [row("th", line)];

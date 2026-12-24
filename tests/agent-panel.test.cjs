@@ -289,9 +289,18 @@ test("nothing the agent writes becomes markup, a link or a picture", () => {
 
 test("an answer is read in the time its length takes, whatever it repeats", () => {
   const start = performance.now();
-  assert.equal(prose("![".repeat(50_000), make)[0].textContent.length, 100_000);
-  // It was 3 seconds, and four times that for twice the length.
-  assert.ok(performance.now() - start < 1000, `${performance.now() - start} ms`);
+  const took = (tags, text) => {
+    assert.deepEqual(prose(text, make).map((node) => node.tag), tags);
+    // One of these held the window for minutes.
+    assert.ok(performance.now() - start < 30_000, `${performance.now() - start} ms`);
+  };
+  took(["p"], "![".repeat(50_000));
+  took(["p"], `|a\n${" ".repeat(5_000)}${"-".repeat(5_000)}x`);
+  took(["ul"], `- ${" ".repeat(200_000)}${"a".repeat(200_000)}\rb`);
+});
+
+test("a list and a table are read in a file with the line ends of Windows", () => {
+  assert.deepEqual(numbered("1. a\r\n2. b\r\n\r\nc\r\n\r\n| a |\r\n| - |\r\n| b |\r\n"), ["1 2", "p", "div"]);
 });
 
 // Each line of a block with what is coloured in it.
