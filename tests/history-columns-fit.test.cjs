@@ -9,7 +9,7 @@ const constant = (name) => appSource.match(new RegExp(`^const ${name} = [\\[{][^
 const sum = (widths) => Object.values(widths).reduce((total, width) => total + width, 0);
 
 function fixture({ room, sizePx = 12, set = {}, order }) {
-  const styles = {}, state = { displaySettings: { sizePx }, historyColumnWidths: {} };
+  const styles = {}, drawn = [], state = { displaySettings: { sizePx }, historyColumnWidths: {}, sortKey: "index" };
   const c = loadFunctions(["applyHistoryColumnWidths", "fittedHistoryColumnWidths", "sanitizeHistoryColumnWidths", "clamp"], {
     state,
     els: { historyTable: {
@@ -17,16 +17,18 @@ function fixture({ room, sizePx = 12, set = {}, order }) {
       style: { setProperty(key, value) { styles[key] = value; } },
       querySelectorAll: () => [],
     } },
+    renderHistoryHeader: () => drawn.push("header"),
+    renderHistory: () => drawn.push("rows"),
   });
-  for (const name of ["HISTORY_COLUMN_RULES", "DEFAULT_HISTORY_COLUMN_ORDER"]) {
+  for (const name of ["HISTORY_COLUMN_RULES", "DEFAULT_HISTORY_COLUMN_ORDER", "HISTORY_COLUMNS_THAT_GO"]) {
     vm.runInContext(`${constant(name)}\nglobalThis.${name} = ${name};`, c);
   }
   state.historyColumnWidths = c.sanitizeHistoryColumnWidths(set);
   state.historyColumnOrder = order || [...c.DEFAULT_HISTORY_COLUMN_ORDER];
   c.applyHistoryColumnWidths();
   const shown = Object.fromEntries(Object.keys(state.historyColumnWidths)
-    .map((key) => [key, parseFloat(styles[`--history-col-${key}`])]));
-  return { c, state, shown, styles, rules: c.HISTORY_COLUMN_RULES };
+    .filter((key) => `--history-col-${key}` in styles).map((key) => [key, parseFloat(styles[`--history-col-${key}`])]));
+  return { c, state, shown, styles, drawn, rules: c.HISTORY_COLUMN_RULES };
 }
 
 test("every column is in sight on a 1440px window beside the session list", () => {
@@ -66,14 +68,44 @@ test("the last column takes what is over when the person set the URL", () => {
   assert.ok(shown.started_at > 176);
 });
 
-test("the table scrolls when even the least widths do not fit", () => {
-  const { shown, rules } = fixture({ room: 700 });
-  assert.equal(shown.path, rules.path.min);
-  assert.ok(sum(shown) > 700);
+// They were past the table's edge, with Status and Time among them.
+test("where even the least widths do not fit, the columns read least go", () => {
+  for (const [room, gone] of [[930, ["tls"]], [847, ["edited", "tls"]], [700, ["edited", "mime", "notes", "tls"]],
+    [507, ["edited", "length", "mime", "notes", "started_at", "tls"]]]) {
+    const { c, state, shown, drawn } = fixture({ room });
+    assert.deepEqual([...state._historyColumnsGone].sort(), gone, `at ${room}`);
+    assert.equal(sum(shown), room);
+    assert.deepEqual([...c.shownHistoryColumns()], [...c.DEFAULT_HISTORY_COLUMN_ORDER].filter((key) => key in shown));
+    assert.deepEqual(drawn, ["header", "rows"]);
+    c.applyHistoryColumnWidths();
+    assert.equal(drawn.length, 2, "drawn again only when other columns go");
+  }
+});
+
+test("a column stays that the table is sorted by, or that the person set", () => {
+  const { c, state, shown } = fixture({ room: 847, set: { edited: 80 } });
+  assert.equal(shown.edited, 80);
+  state.sortKey = "tls";
+  c.applyHistoryColumnWidths();
+  assert.ok(!state._historyColumnsGone.includes("tls"));
+});
+
+test("a table with widths that the person set scrolls when they do not fit", () => {
+  const { shown } = fixture({ room: 507, set: { host: 500, path: 400 } });
+  assert.deepEqual([shown.host, shown.path], [500, 400]);
+  assert.ok(sum(shown) > 507);
+});
+
+test("a table that is out of view keeps the columns it has", () => {
+  const { c, state, drawn } = fixture({ room: 507 });
+  c.els.historyTable.parentElement.clientWidth = 0;
+  c.applyHistoryColumnWidths();
+  assert.equal(state._historyColumnsGone.length, 6);
+  assert.equal(drawn.length, 2);
 });
 
 test("large text gives way less, and the number keeps five digits", () => {
-  const { shown, rules } = fixture({ room: 700, sizePx: 20 });
+  const { shown, rules } = fixture({ room: 1100, sizePx: 20 });
   assert.ok(shown.started_at > rules.started_at.min);
   assert.ok(shown.index >= 5 * 0.6 * 20 + 20);
 });

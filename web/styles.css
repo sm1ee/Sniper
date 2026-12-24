@@ -3911,7 +3911,6 @@ input.switch-input:focus-visible {
 
 .history-table {
   width: max(100%, var(--history-table-width, 980px));
-  min-width: 980px;
   border-collapse: collapse;
   table-layout: fixed;
   font-size: var(--font-xs);
@@ -9477,11 +9476,6 @@ button.utility-button.replay-tab-add {
   .history-table-shell {
     min-height: 180px;
   }
-
-  .history-table {
-    width: max(100%, var(--history-table-width, 860px));
-    min-width: 860px;
-  }
 }
 
 @media (max-width: 760px) {
@@ -9498,10 +9492,6 @@ button.utility-button.replay-tab-add {
     gap: 8px;
   }
 
-  .history-table {
-    width: max(100%, var(--history-table-width, 760px));
-    min-width: 760px;
-  }
 
   .modal-actions {
     flex-direction: column;

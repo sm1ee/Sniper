@@ -113,6 +113,8 @@ const HTTP_COLOR_TAG_OPTIONS = new Set(["red", "orange", "yellow", "green", "blu
 // Index order behind the Cmd+1~6 (tag) and Ctrl+Cmd+1~6 (filter) shortcuts.
 const HTTP_COLOR_TAG_ORDER = ["red", "orange", "yellow", "green", "blue", "purple"];
 const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "status", "edited", "length", "mime", "notes", "tls", "started_at"];
+// The first to go where the table has no room for all of them.
+const HISTORY_COLUMNS_THAT_GO = ["tls", "edited", "mime", "notes", "started_at", "length"];
 // What Sniper notes on a row by itself, as the Notes column says it.
 const HISTORY_OWN_NOTES = [
   ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by the agent.", "Agent"],
@@ -779,6 +781,7 @@ const state = {
   historyColumnWidths: createDefaultHistoryColumnWidths(),
   historyColumnOrder: [...DEFAULT_HISTORY_COLUMN_ORDER],
   historyHiddenColumns: [],
+  _historyColumnsGone: [],
   wsColumnWidths: createDefaultWsColumnWidths(),
   filterSettings: createDefaultFilterSettings(),
   // Service Map's own display filter, as Burp keeps one for its site map.
@@ -31255,12 +31258,15 @@ function saveHistoryColumnWidths() {
 
 // The defaults together are wider than most windows, and the last columns were
 // out of sight. A column at its default, which nobody has set, gives way until
-// the table fits: the short ones first, then Host and URL. What is over goes to
-// the URL.
+// the table fits: the short ones first, then Host and URL, and then those that
+// are read least go. What is over goes to the URL.
 function fittedHistoryColumnWidths() {
   const shown = Object.fromEntries(Object.entries(state.historyColumnWidths).filter(([key]) => !state.historyHiddenColumns.includes(key)));
   const room = els.historyTable.parentElement?.clientWidth;
-  if (!room) return shown;
+  if (!room) {
+    state._historyColumnsGone.forEach((key) => delete shown[key]);
+    return shown;
+  }
   const { sizePx } = state.displaySettings;
   const total = () => Object.values(shown).reduce((sum, width) => sum + width, 0);
   const isSet = (key) => state.historyColumnWidths[key] !== HISTORY_COLUMN_RULES[key].default;
@@ -31280,7 +31286,15 @@ function fittedHistoryColumnWidths() {
     if (over <= 0 || !most) continue;
     keys.forEach((key) => { shown[key] -= Math.ceil(give(key) * Math.min(1, over / most)); });
   }
-  const last = isSet("path") || !shown.path ? shownHistoryColumns().at(-1) : "path";
+  // Host and URL give 40 more each before another column goes.
+  const giving = wide.filter((key) => shown[key] && !isSet(key));
+  for (const key of HISTORY_COLUMNS_THAT_GO) {
+    if (total() - 40 * giving.length <= room) break;
+    if (!isSet(key) && key !== state.sortKey) delete shown[key];
+  }
+  const over = Math.max(0, total() - room);
+  giving.forEach((key) => { shown[key] -= Math.min(40, Math.ceil(over / giving.length)); });
+  const last = giving.includes("path") ? "path" : state.historyColumnOrder.filter((key) => key in shown).at(-1);
   shown[last] += Math.max(0, room - total());
   return shown;
 }
@@ -31291,6 +31305,12 @@ function applyHistoryColumnWidths(held = null) {
   }
 
   const widths = held || fittedHistoryColumnWidths();
+  const gone = HISTORY_COLUMNS_THAT_GO.filter((key) => !state.historyHiddenColumns.includes(key) && !(key in widths));
+  if (gone.join() !== state._historyColumnsGone.join()) {
+    state._historyColumnsGone = gone;
+    renderHistoryHeader();
+    renderHistory({ preserveNoteEditor: true });
+  }
   let totalWidth = 0;
   Object.entries(widths).forEach(([key, width]) => {
     els.historyTable.style.setProperty(`--history-col-${key}`, `${width}px`);
@@ -31338,7 +31358,7 @@ function sanitizeHistoryColumnOrder(candidate) {
 }
 
 function shownHistoryColumns() {
-  return state.historyColumnOrder.filter((key) => !state.historyHiddenColumns.includes(key));
+  return state.historyColumnOrder.filter((key) => !state.historyHiddenColumns.includes(key) && !state._historyColumnsGone.includes(key));
 }
 
 // A table with no column at all would have no header to bring one back from.
@@ -31355,6 +31375,12 @@ function redrawHistoryColumns() {
 }
 
 function toggleHistoryColumn(key) {
+  // Asked for where there is no room, it stays: a width that is set gives no way.
+  if (state._historyColumnsGone.includes(key)) {
+    state.historyColumnWidths[key] = HISTORY_COLUMN_RULES[key].min;
+    redrawHistoryColumns();
+    return;
+  }
   const hidden = state.historyHiddenColumns.includes(key)
     ? state.historyHiddenColumns.filter((other) => other !== key)
     : [...state.historyHiddenColumns, key];
@@ -31373,7 +31399,7 @@ function resetHistoryColumns() {
 function showHistoryColumnMenu(anchor) {
   showChoiceMenu(anchor, () => [
     { rows: state.historyColumnOrder.map((key) => ({
-      label: HISTORY_COLUMN_DEFS[key].label, on: !state.historyHiddenColumns.includes(key), keep: true, pick: () => toggleHistoryColumn(key),
+      label: HISTORY_COLUMN_DEFS[key].label, on: shownHistoryColumns().includes(key), keep: true, pick: () => toggleHistoryColumn(key),
     })) },
     { rows: [{ label: "Reset columns", pick: resetHistoryColumns }] },
   ]);

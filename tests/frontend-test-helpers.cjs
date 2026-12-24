@@ -28,12 +28,13 @@ function loadFunctions(names, globals = {}) {
   }
   // What draws the HTTP table leaves out the columns a person hid, and the
   // settings keep which those are. A fixture that says nothing of it hides none.
-  const columnCallers = ["renderHistory", "renderHistoryVirtual", "renderHistoryHeader", "fittedHistoryColumnWidths",
+  const columnCallers = ["renderHistory", "renderHistoryVirtual", "renderHistoryHeader", "fittedHistoryColumnWidths", "applyHistoryColumnWidths",
     "bindColumnDragAndDrop", "snapshotUiSettings", "applyUiSettingsSnapshot"];
   if (names.some(name => columnCallers.includes(name))) {
     names = [...new Set([...names, ...["shownHistoryColumns", "redrawHistoryColumns"].filter(name => !(name in globals))])];
     if (!names.includes("sanitizeHistoryHiddenColumns")) context.sanitizeHistoryHiddenColumns ??= (value) => value || [];
-    if (globals.state) globals.state.historyHiddenColumns ??= [];
+    if (globals.state) globals.state.historyHiddenColumns ??= [], globals.state._historyColumnsGone ??= [];
+    context.HISTORY_COLUMNS_THAT_GO ??= [];
   }
   // The settings say how Replay's two panes lie.
   if (names.includes("applyUiSettingsSnapshot")) {
