@@ -1695,6 +1695,37 @@ pub fn extract_document_cancellable(
     extract_document_inner(base, content_type, body, Some(cancel), false)
 }
 
+/// Where the addresses of a page start, which its `<base>` can say.
+fn document_base(tags: &[Tag], base: &Url, content_type: &str) -> Url {
+    tags.iter()
+        .filter(|tag| {
+            tag.html_context
+                && !tag.closing
+                && tag.name == "base"
+                && (!tag.in_template || content_type == "application/xhtml+xml")
+        })
+        .find_map(|tag| tag.attrs.get("href"))
+        .and_then(|href| resolve(base, href))
+        .and_then(|href| Url::parse(&href).ok())
+        .unwrap_or_else(|| base.clone())
+}
+
+/// The code that stands in a page itself, and where its addresses start. A
+/// `<script>` with a `src`, with data in it or in a `<template>` has none that a
+/// browser runs.
+pub(crate) fn inline_scripts<'a>(page: &Url, body: &'a str) -> (Url, Vec<&'a str>) {
+    let tags = html_tags(body, None);
+    let is_code = |tag: &&Tag| {
+        let kind = tag.attrs.get("type").map(|it| it.trim());
+        let kind = kind.unwrap_or_default().to_ascii_lowercase();
+        let runs = kind.is_empty() || kind == "module" || kind.ends_with("/javascript");
+        tag.name == "script" && runs && !tag.in_template && !tag.attrs.contains_key("src")
+    };
+    let code = tags.iter().filter(is_code).filter_map(|tag| tag.body);
+    let code = code.map(|(start, end)| &body[start..end]).collect();
+    (document_base(&tags, page, "text/html"), code)
+}
+
 fn extract_document_inner(
     base: &Url,
     content_type: &str,
@@ -1793,18 +1824,7 @@ fn extract_document_inner(
         return (out, truncated);
     }
     let tags = html_tags(body, cancel);
-    let document_base = tags
-        .iter()
-        .filter(|tag| {
-            tag.html_context
-                && !tag.closing
-                && tag.name == "base"
-                && (!tag.in_template || content_type == "application/xhtml+xml")
-        })
-        .find_map(|tag| tag.attrs.get("href"))
-        .and_then(|href| resolve(base, href))
-        .and_then(|href| Url::parse(&href).ok())
-        .unwrap_or_else(|| base.clone());
+    let document_base = document_base(&tags, base, &content_type);
     let mut current_form: Option<(Option<String>, String, Vec<String>)> = None;
     let flush_form = |form: (Option<String>, String, Vec<String>),
                       out: &mut Vec<Discovery>,

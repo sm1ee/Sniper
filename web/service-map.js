@@ -1986,6 +1986,8 @@
     let htmlGeneratorsAbort = null;
     let parametersAbort = null;
     let notCalledAbort = null, notCalledTimer = null;
+    // When the list was read last, how long that took, and what was left then.
+    let notCalledRead = { at: 0, took: 0, left: null };
     // The request that gets the scripts of the app, while it is out.
     let gettingScripts = null;
     // Names that the server returns and the person wants in a request.
@@ -2981,6 +2983,7 @@
       if (!visible || state.view !== "apis" || !state.showNotCalled || !sessionId) return;
       const abort = notCalledAbort = new AbortController();
       const current = () => !destroyed && abort === notCalledAbort && sessionId === getSessionId();
+      const began = Date.now();
       state.notCalledError = "";
       try {
         const response = await request(`/api/target/service-map/not-called?${new URLSearchParams({ session_id: sessionId })}`, { signal: abort.signal });
@@ -2989,14 +2992,37 @@
         if (!current() || result.session_id !== sessionId) return;
         const getting = Number.isSafeInteger(result.getting) ? result.getting : null;
         if (getting !== null && !gettingScripts) state.scriptsSaid = "";
+        notCalledRead = { at: Date.now(), took: Date.now() - began, left: getting };
         state.notCalled = { partial: result.partial === true, definitions: array(result.definitions), scripts: array(result.scripts).filter((script) => typeof script?.url === "string"), getting, rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
       } catch {
         if (!current()) return;
         state.notCalledError = "The captured scripts could not be read.";
       }
       renderCatalog();
-      // It grows while scripts come in, whoever gets them.
-      if (gettingScripts || (state.notCalled?.getting ?? null) !== null) notCalledTimer = root.setTimeout?.(loadNotCalled, 2000) ?? null;
+      followScripts();
+    }
+    // The list grows while scripts come in, whoever gets them.
+    function followScripts() {
+      if (gettingScripts || (state.notCalled?.getting ?? null) !== null) notCalledTimer = root.setTimeout?.(askWhatIsLeft, 2000) ?? null;
+    }
+    // The whole list takes a second for 60 MB of scripts. It is read when one
+    // came, for a tenth of the time at most, and when all is over.
+    async function askWhatIsLeft() {
+      notCalledTimer = null;
+      const sessionId = getSessionId();
+      if (!visible || state.view !== "apis" || !state.showNotCalled || !sessionId) return;
+      const abort = notCalledAbort = new AbortController();
+      let getting = null;
+      try {
+        const response = await request(`/api/target/service-map/get-scripts?${new URLSearchParams({ session_id: sessionId })}`, { signal: abort.signal });
+        if (response.ok) getting = (await response.json()).getting ?? null;
+      } catch { /* The list says what is wrong. */ }
+      if (destroyed || abort !== notCalledAbort || sessionId !== getSessionId()) return;
+      const { at, took, left } = notCalledRead;
+      if (getting === null || !state.notCalled || getting !== left && Date.now() - at >= took * 9) { loadNotCalled(); return; }
+      state.notCalled.getting = getting;
+      renderCatalog();
+      followScripts();
     }
     // It goes on for as long as somebody waits for its answer, so Stop is to
     // wait no longer.

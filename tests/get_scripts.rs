@@ -76,6 +76,10 @@ async fn shop(
     let now = *toy.now.lock().unwrap();
     match now {
         _ if first => script(toy.first.lock().unwrap().clone()),
+        _ if path == "/account" => {
+            let page = toy.first.lock().unwrap().clone();
+            ([("content-type", "text/html")], page).into_response()
+        }
         Shop::StartPage => ([("content-type", "text/html")], "<title>Shop</title>").into_response(),
         Shop::Busy if so_far > 1 => StatusCode::TOO_MANY_REQUESTS.into_response(),
         Shop::Gone => StatusCode::NOT_FOUND.into_response(),
@@ -155,21 +159,27 @@ impl Fixture {
 
     /// Has the first script of the shop in HTTP, with this text in it.
     async fn capture(&self, text: &str) {
+        let page = format!("http://{}/account/orders", self.shop);
+        let headers = [("If-None-Match", "\"4c1f\""), ("Referer", &page)];
+        self.capture_at("/assets/index.js", text, &headers).await;
+    }
+
+    async fn capture_at(&self, path: &str, text: &str, headers: &[(&str, &str)]) {
         *self.toy.first.lock().unwrap() = text.to_string();
         let shop = &self.shop;
-        let header = |name: &str, value: &str| json!({ "name": name, "value": value });
+        let of_all = [
+            ("Host", &**shop),
+            ("User-Agent", "Shop/1.0"),
+            ("Cookie", COOKIE),
+            ("Authorization", "Bearer 0a1b2c3d4e5f60718293a4b5c6d7e8f9"),
+        ];
+        let headers = of_all.iter().chain(headers);
+        let headers = headers.map(|(name, value)| json!({ "name": name, "value": value }));
         let request = json!({
             "session_id": self.session,
             "request": {
-                "scheme": "http", "host": shop, "method": "GET", "path": "/assets/index.js",
-                "headers": [
-                    header("Host", shop),
-                    header("User-Agent", "Shop/1.0"),
-                    header("If-None-Match", "\"4c1f\""),
-                    header("Referer", &format!("http://{shop}/account/orders")),
-                    header("Cookie", COOKIE),
-                    header("Authorization", "Bearer 0a1b2c3d4e5f60718293a4b5c6d7e8f9"),
-                ],
+                "scheme": "http", "host": shop, "method": "GET", "path": path,
+                "headers": headers.collect::<Vec<_>>(),
             },
         });
         let (status, text) = self.call(None, "/api/replay/send", request).await;
@@ -202,6 +212,13 @@ impl Fixture {
             (200, text) => Ok(serde_json::from_str(&text).unwrap()),
             (_, text) => Err(text),
         }
+    }
+
+    async fn left(&self) -> Value {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let path = "/api/target/service-map/get-scripts";
+        let url = format!("{}{path}?session_id={}", self.api, self.session);
+        client.get(url).send().await.unwrap().json().await.unwrap()
     }
 
     async fn says(&self) -> String {
@@ -393,6 +410,7 @@ async fn it_ends_with_its_caller_and_the_rest_is_still_named() {
     until(|| fixture.lines().len() == 1).await;
     // Meanwhile the list says how many are left, and a second one is refused.
     assert_eq!(fixture.list().await["getting"], 4);
+    assert_eq!(fixture.left().await, json!({ "getting": 4 }));
     let refused = fixture.get(None).await.unwrap_err();
     assert_eq!(refused, "The scripts are being fetched already.");
     caller.abort();
@@ -405,6 +423,7 @@ async fn it_ends_with_its_caller_and_the_rest_is_still_named() {
         }
     });
     waited.await.expect("the run ends");
+    assert_eq!(fixture.left().await, json!({ "getting": null }));
     // What went out has its row, and nothing more goes out.
     assert_eq!(fixture.lines(), ["GET /assets/1.js"]);
     assert_eq!(session.store.snapshot(None).await.len(), 2);
@@ -446,6 +465,57 @@ async fn nothing_goes_outside_scope_or_to_sniper_itself() {
     assert!(fixture.named().await.is_empty());
     assert!(fixture.get(None).await.is_err());
     assert!(fixture.lines().is_empty());
+}
+
+// The list reads 64 MiB of scripts, the newest first. The ones that Sniper got
+// are the newest, and the one that names the rest is among the oldest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_came_does_not_push_out_what_names_the_rest() {
+    let fixture = Fixture::start().await;
+    fixture.capture_names(&["./1.js", "./2.js"]).await;
+    let session = fixture.state.session().await;
+    let mut row = session.store.snapshot(None).await.remove(0);
+    row.id = Uuid::new_v4();
+    row.path = "/assets/1.js".to_string();
+    row.notes = vec![sniper::model::SCRIPT_NOTE.to_string()];
+    let response = row.response.as_mut().unwrap();
+    response.body_preview = "get(\"/api/v1/users\")".to_string();
+    response.body_size = 64 << 20;
+    session.store.insert(row).await;
+    assert_eq!(fixture.named().await, ["/assets/2.js"]);
+}
+
+// Older React apps have webpack's function in the page itself. A browser asks
+// for the script of a page, and not for another page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_that_a_page_names_is_asked_for_as_its_page_does() {
+    let fixture = Fixture::start().await;
+    let page = r#"<script>o.p="/",s.src=o.p+"static/js/"+({}[e]||e)+"."+{3:"dffad2bf"}[e]+".chunk.js"</script>"#;
+    let headers = [
+        ("Accept", "text/html,application/xhtml+xml"),
+        ("Referer", "https://example.com/mail"),
+        ("Sec-Fetch-Dest", "document"),
+        ("Sec-Fetch-Mode", "navigate"),
+        ("Upgrade-Insecure-Requests", "1"),
+    ];
+    let path = "/account?tab=2";
+    fixture.capture_at(path, page, &headers).await;
+    assert_eq!(fixture.named().await, ["/static/js/3.dffad2bf.chunk.js"]);
+    assert!(fixture.says().await.starts_with("1 script read"));
+    let seen = fixture.seen();
+    assert_eq!(seen[0].line, "GET /static/js/3.dffad2bf.chunk.js");
+    let page = format!("http://{}{path}", fixture.shop);
+    for (name, value) in [
+        ("referer", &*page),
+        ("accept", "*/*"),
+        ("sec-fetch-dest", ""),
+        ("sec-fetch-mode", ""),
+        ("upgrade-insecure-requests", ""),
+        ("user-agent", "Shop/1.0"),
+        ("cookie", COOKIE),
+    ] {
+        assert_eq!(seen[0].header(name), value, "{name}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

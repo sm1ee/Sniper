@@ -9,7 +9,7 @@ use std::{
 };
 
 use axum::{
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -17,6 +17,7 @@ use axum::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
@@ -24,11 +25,14 @@ use uuid::Uuid;
 use super::read_aside;
 use crate::{
     access::is_conditional,
-    api::{agent_token, begin_session_proxy_operation, resolve_session_for_optional_id},
+    api::{
+        agent_token, begin_session_proxy_operation, resolve_read_session_for_optional_id,
+        resolve_session_for_optional_id,
+    },
     event_log::{count_of, EventLevel},
     model::{EditableRequest, HeaderRecord, TransactionRecord},
     proxy::{try_send_replay_request_for_session, SentFrom},
-    recon_sources::{is_javascript_document, js_literals},
+    recon_sources::{inline_scripts, is_javascript_document, js_literals},
     scanner::{origin_is_same_site, percent_decode},
     scope::is_host_in_scope,
     session::SessionContext,
@@ -75,9 +79,17 @@ impl Missing {
         }
     }
 
-    pub(super) fn read(&mut self, named_by: Uuid, script: &Url, page: &Url, body: &str) {
+    pub(super) fn read(&mut self, named_by: Uuid, script: Option<&Url>, page: &Url, body: &str) {
         let site = page.origin().ascii_serialization();
-        for url in named_in(script, page, body) {
+        let named = match script {
+            Some(_) => named_in(script, page, body),
+            None => {
+                let (base, texts) = inline_scripts(page, body);
+                let named = texts.iter().flat_map(|text| named_in(None, &base, text));
+                named.collect()
+            }
+        };
+        for url in named {
             let host = host_of(&url);
             // Without a Scope they are those of the page's own site.
             let is_wanted = is_host_in_scope(&host, &self.include, &self.exclude)
@@ -110,18 +122,19 @@ fn regex<'a>(kept: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
     kept.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
 }
 
-/// The scripts that the one at `script` loads, as Vite, Next.js and webpack
-/// write them down. What is not read to the letter gives none: a name that was
-/// made up is a request to nothing.
-pub(super) fn named_in(script: &Url, page: &Url, body: &str) -> Vec<Url> {
+/// The scripts that the one at `script`, or one in the page itself, loads, as
+/// Vite, Next.js and webpack write them down. What is not read to the letter
+/// gives none: a name that was made up is a request to nothing.
+fn named_in(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
     static IMPORT: OnceLock<Regex> = OnceLock::new();
     static LIST: OnceLock<Regex> = OnceLock::new();
     // What stands before the text. `a.import(` is a method of the app's own.
     let import = regex(&IMPORT, r"(?:^|[^\w$.])(?:import\s*\(?|from)\s*$");
     let list = regex(&LIST, r"__vite__(?:mapDeps|fileDeps)\b[^\[\]]*\[\s*$");
-    let is_manifest = script.path().ends_with("/_buildManifest.js");
+    let at = script.unwrap_or(page);
+    let is_manifest = at.path().ends_with("/_buildManifest.js");
     // It is in `/_next/static/<build>/`, and its names are below `/_next/`.
-    let next = is_manifest.then(|| script.join("../../").ok()).flatten();
+    let next = is_manifest.then(|| at.join("../../").ok()).flatten();
 
     let (mut found, mut listed) = (Vec::new(), Vec::new());
     let (mut end, mut in_list) = (0, false);
@@ -138,7 +151,7 @@ pub(super) fn named_in(script: &Url, page: &Url, body: &str) -> Vec<Url> {
             let is_file = name.starts_with("static/");
             found.extend(is_file.then(|| script_at(next, &name)).flatten());
         } else if is_address(&name) && import.is_match(before) {
-            found.extend(script_at(script, &name));
+            found.extend(script_at(at, &name));
         }
     }
     // The list has names below the base of the app, which no text says. One of
@@ -150,7 +163,7 @@ pub(super) fn named_in(script: &Url, page: &Url, body: &str) -> Vec<Url> {
     });
     let listed = listed.iter().filter_map(|name| {
         let base = if is_address(name) {
-            Some(script)
+            Some(at)
         } else {
             base.as_ref()
         };
@@ -197,13 +210,14 @@ enum Part<'a> {
 /// The files of webpack's function that makes a name of a chunk's number:
 /// `n.u=e=>"js/"+({12:"admin"}[e]||e)+"."+{12:"4c1f",40:"9d0c"}[e]+".js"`. The
 /// tables have the numbers. In webpack 4 `n.p+` stands before the name.
-fn chunks(script: &Url, page: &Url, body: &str) -> Vec<Url> {
+fn chunks(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
     static NAME: OnceLock<Regex> = OnceLock::new();
     static PART: OnceLock<Regex> = OnceLock::new();
     static ENTRY: OnceLock<Regex> = OnceLock::new();
     let entry = format!(r"(?<key>{WORD}|{TEXT})\s*:\s*(?<value>{TEXT})");
     let entries = entry.replace("?<key>", "?:").replace("?<value>", "?:");
-    let table = format!(r"\{{\s*(?:{entries}\s*,?\s*)+\}}");
+    // With no name for any number, webpack writes `({}[e]||e)`.
+    let table = format!(r"\{{\s*(?:{entries}\s*,?\s*)*\}}");
     let looked_up = format!(r"(?:{table}|\(\s*{table}\s*\))\s*\[\s*{WORD}\s*\]");
     let part = format!(r"(?:{TEXT}|{looked_up}|\(\s*{looked_up}\s*\|\|\s*{WORD}\s*\)|{WORD})");
     let name = regex(
@@ -276,14 +290,15 @@ fn chunks(script: &Url, page: &Url, body: &str) -> Vec<Url> {
         let names = whole.chain(made.collect::<Vec<_>>());
         found.extend(names.filter_map(|name| match &public {
             Public::Path(path) => script_at(page, &format!("{path}{name}")),
-            Public::FromScript(path) => script_at(script, &format!("{path}{name}")),
+            Public::FromScript(path) => script_at(script?, &format!("{path}{name}")),
         }));
     }
     found
 }
 
 /// Where webpack's files are: a path of the page, or one from the folder of the
-/// script, which is where they are too when nothing is said.
+/// script, which is where they are too when nothing is said. One in a page has
+/// no folder.
 enum Public<'a> {
     Path(&'a str),
     FromScript(&'a str),
@@ -377,7 +392,10 @@ pub struct Got {
 }
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
-    Router::new().route("/api/target/service-map/get-scripts", post(get_scripts))
+    Router::new().route(
+        "/api/target/service-map/get-scripts",
+        post(get_scripts).get(left),
+    )
 }
 
 /// What one press gets of the scripts that a list names.
@@ -390,6 +408,15 @@ pub fn first_to_get(mut scripts: Vec<NotLoaded>) -> Vec<NotLoaded> {
 struct GetScripts {
     #[serde(default)]
     session_id: Option<Uuid>,
+}
+
+/// How many are left. The list says it too, but takes a second for 60 MB of
+/// scripts.
+async fn left(State(state): State<Arc<AppState>>, Query(asked): Query<GetScripts>) -> Response {
+    match resolve_read_session_for_optional_id(&state, asked.session_id).await {
+        Ok(session) => Json(json!({ "getting": session.scripts_left.now() })).into_response(),
+        Err(response) => response,
+    }
 }
 
 async fn get_scripts(
@@ -568,8 +595,25 @@ fn request_for(named_by: &TransactionRecord, url: &Url) -> EditableRequest {
             || matches!(&*name, "range" | "if-range" | "transfer-encoding")
     };
     request.headers.retain(|header| !is_of_that_one(header));
-    let origin = Url::parse(&format!("{}://{}", named_by.scheme, named_by.host));
-    if origin.map(|it| it.origin()) != Ok(url.origin()) {
+    let address = format!("{}://{}{}", named_by.scheme, named_by.host, named_by.path);
+    let kind = named_by.response.as_ref();
+    let kind = kind.and_then(|it| it.content_type.as_deref());
+    if kind.is_some_and(|it| it.to_ascii_lowercase().contains("html")) {
+        // It asked for a page, and from another one.
+        request.headers.retain(|header| {
+            let name = header.name.trim().to_ascii_lowercase();
+            let is_of_a_page = ["accept", "origin", "referer", "upgrade-insecure-requests"];
+            !is_of_a_page.contains(&&*name) && !name.starts_with("sec-fetch-")
+        });
+        let own = [("Accept", "*/*"), ("Referer", &*address)];
+        request
+            .headers
+            .extend(own.map(|(name, value)| HeaderRecord {
+                name: name.to_string(),
+                value: value.to_string(),
+            }));
+    }
+    if Url::parse(&address).map(|it| it.origin()) != Ok(url.origin()) {
         request.scheme = url.scheme().to_string();
         request.host = host_of(url);
         sign_ins::put(&mut request.headers, &[]);
@@ -601,6 +645,8 @@ mod tests {
         const VITE: &str = "https://shop.example.com/assets/index-DZbzHO6D.js";
         const NEXT: &str = "https://shop.example.com/_next/static/PTkD1cDfNF/_buildManifest.js";
         const PACK: &str = "https://shop.example.com/static/js/main.17485d78.js";
+        // The text is that of the page itself.
+        const PAGE: &str = "";
         for (why, script, text, expected) in [
             // Vite
             (
@@ -741,6 +787,48 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
                 "",
             ),
             (
+                "webpack 4 with no name for a number",
+                PACK,
+                r#"a.src=function(e){return o.p+"static/js/"+({}[e]||e)+"."+{3:"dffad2bf",4:"1c2d3e4f"}[e]+".chunk.js"}(e);o.p="/""#,
+                "/static/js/3.dffad2bf.chunk.js /static/js/4.1c2d3e4f.chunk.js",
+            ),
+            (
+                "no name and no table that has the numbers",
+                PACK,
+                r#"n.p="/",n.u=e=>"js/"+({}[e]||e)+".js",n.u=e=>"js/"+{}[e]+".js""#,
+                "",
+            ),
+            (
+                "a page of react-scripts 4",
+                PAGE,
+                r#"<!doctype html><html lang="en"><head><link rel="icon" href="/favicon.ico"/><script defer="defer" src="/config.js">import("/not-run.js")</script></head><body><div id="root"></div><script>!function(e){function t(t){for(var n,a,i=t[0],c=t[1],s=0,l=[];s<i.length;s++)a=i[s],Object.prototype.hasOwnProperty.call(o,a)&&o[a]&&l.push(o[a][0]),o[a]=0;for(;l.length;)l.shift()()}var n={},r={2:0},o={2:0};function i(t){if(n[t])return n[t].exports;var r=n[t]={i:t,l:!1,exports:{}};return e[t].call(r.exports,r,r.exports,i),r.l=!0,r.exports}i.e=function(e){var t=[];r[e]?t.push(r[e]):0!==r[e]&&{4:1}[e]&&t.push(r[e]=new Promise((function(t,n){for(var o="static/css/"+({}[e]||e)+"."+{3:"31d6cfe0",4:"c1f2b3a4"}[e]+".chunk.css",a=i.p+o;;);})));var n=o[e];if(0!==n){var c,s=document.createElement("script");s.charset="utf-8",s.timeout=120,i.nc&&s.setAttribute("nonce",i.nc),s.src=function(e){return i.p+"static/js/"+({}[e]||e)+"."+{3:"dffad2bf",4:"1c2d3e4f"}[e]+".chunk.js"}(e)}return Promise.all(t)},i.m=e,i.c=n,i.o=function(e,t){return Object.prototype.hasOwnProperty.call(e,t)},i.p="/",i.oe=function(e){throw console.error(e),e};var c=this["webpackJsonpshop"]=this["webpackJsonpshop"]||[],s=c.push.bind(c);c.push=t,c=c.slice()}([])</script><script src="/static/js/2.4c1f0a2b.chunk.js"></script><script src="/static/js/main.9d0c1e2f.chunk.js"></script></body></html>"#,
+                "/static/js/3.dffad2bf.chunk.js /static/js/4.1c2d3e4f.chunk.js",
+            ),
+            (
+                "a page that says where its addresses start",
+                PAGE,
+                r#"<base href="/app/"><script type="module">import("./entry/start.4c1f0a2b.js")</script><SCRIPT type="text/javascript">o.p="./";x=o.p+"js/"+{3:"dffad2bf"}[e]+".js"</SCRIPT>"#,
+                "/app/entry/start.4c1f0a2b.js /app/js/dffad2bf.js",
+            ),
+            (
+                "a page whose files are beside a script that it does not say",
+                PAGE,
+                r#"<script>n.u=e=>e+"."+{12:"4c1f"}[e]+".js"</script><script>o.u=e=>e+"."+{12:"4c1f"}[e]+".js",o.p=t+"../"</script>"#,
+                "",
+            ),
+            (
+                "the tag of an ad, and one that counts visits",
+                PAGE,
+                r#"<script>(function(w,d,s,l,i){w[l]=w[l]||[];var f=d.getElementsByTagName(s)[0],j=d.createElement(s);j.async=true;j.src="https://tags.example.net/gtm.js?id="+i;f.parentNode.insertBefore(j,f)})(window,document,"script","dataLayer","ID-1");</script><script>var ad=ad||{};ad.p="https://ads.example.net/";ad.slots={1:"banner",2:"side"};s.src=ad.p+"tag/"+ad.slots[1]+".js";s.src="https://ads.example.net/show.js"</script>"#,
+                "",
+            ),
+            (
+                "data in a page, and code that a browser does not run",
+                PAGE,
+                r#"<script type="application/json">{"next":"import(\"/a.js\")","code":"import('/b.js')"}</script><script type="importmap">import("/c.js")</script><script type="text/x-template">import("/d.js")</script><!--<script>import("/e.js")</script>--><template><script>import("/g.js")</script></template><p>import("/f.js")</p>"#,
+                "",
+            ),
+            (
                 "a table that is no name of a file",
                 PACK,
                 r#"n.p="/",t="js/"+{1:"a"}[e]+".js""#,
@@ -750,7 +838,7 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
             let page = Url::parse("https://shop.example.com/account/orders").unwrap();
             // A Scope with every host in it.
             let mut missing = Missing::new(HashSet::new(), vec!["*".into()], Vec::new());
-            missing.read(Uuid::nil(), &Url::parse(script).unwrap(), &page, text);
+            missing.read(Uuid::nil(), Url::parse(script).ok().as_ref(), &page, text);
             let named: Vec<_> = missing.scripts.iter().map(|it| &*it.url).collect();
             let named = named.join(" ").replace("https://shop.example.com", "");
             assert_eq!(named, expected, "{why}: {text}");

@@ -3171,7 +3171,7 @@ enum ServiceMapCommand {
     NotCalled(ServiceMapNotCalledArgs),
     /// Get the scripts that the captured ones name and that nobody loaded.
     #[command(
-        after_help = "An app loads the code of a screen when it is opened, so the endpoints of the screens that nobody opened are in scripts that HTTP does not have. Reads the names that Vite, Next.js and webpack write into a captured script, and guesses none. Sends a GET for each, one after the other, at most two a second and 300 in one call, to hosts in Scope alone (without a Scope, those of the page's own site), with the headers of the script that names it; another origin gets no sign-in. Follows no redirect. Ends at 429 or 503, when the first five answers are no scripts, and with this command. The scripts come into HTTP, and what they name into `scope service-map not-called`. With --dry-run it lists them and sends nothing."
+        after_help = "An app loads the code of a screen when it is opened, so the endpoints of the screens that nobody opened are in scripts that HTTP does not have. Reads the names that Vite, Next.js and webpack write into a captured script or page, and guesses none. Sends a GET for each, one after the other, at most two a second and 300 in one call, to hosts in Scope alone (without a Scope, those of the page's own site), with the headers of the script that names it; another origin gets no sign-in. Follows no redirect. Ends at 429 or 503, when the first five answers are no scripts, and with this command. The scripts come into HTTP, and what they name into `scope service-map not-called`. With --dry-run it lists them and sends nothing."
     )]
     GetScripts(ServiceMapGetScriptsArgs),
     /// Take an imported API definition away again. Requests to its endpoints stay.
@@ -5695,7 +5695,7 @@ fn service_map_not_called_output_schema() -> Value {
                     }}
                 }
             }},
-            "scripts":{"type":"array","maxItems":sniper::not_called::MAX_ROWS,"description":"The scripts that captured ones name and that HTTP does not have. target.service_map.scripts.get gets them. Absent when there are none.","items":{
+            "scripts":{"type":"array","maxItems":sniper::not_called::MAX_ROWS,"description":"The scripts that captured scripts and pages name and that HTTP does not have. target.service_map.scripts.get gets them. Absent when there are none.","items":{
                 "type":"object",
                 "required":["url","named_in"],
                 "properties":{

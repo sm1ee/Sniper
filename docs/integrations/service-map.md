@@ -324,12 +324,13 @@ An app loads the code of a screen when it is opened, so the endpoints of a scree
 your account does not have are in a script that nobody requested. Where a captured
 script names such scripts, a line above the list says how many and at which host, and
 **Get them** requests them: a GET for each, at most two a second and 300 for one press,
-with the headers of the script that names it and to hosts in Scope alone (without a
+with the headers of the script or page that names it and to hosts in Scope alone (without a
 Scope, those of the page's own site). Another origin gets no sign-in, and no redirect is
 followed. The scripts become rows of HTTP, and what they name comes into the list. It
 ends at 429 or 503, when the first five answers are no scripts, with **Stop**, and with
 the window. Sniper reads the names as Vite, Next.js (`_buildManifest.js`) and webpack
-write them. It guesses none, so an app that names its scripts another way has no line.
+write them, in a script or in a page. It guesses none, so an app that names its scripts
+another way has no line.
 
 The endpoints of an API definition that you brought in with **Capture ▸ HTTP ▸ ⋯ ▸
 Import…** are in the list too, on any host, until a request went to them. They open
@@ -538,6 +539,7 @@ Entries are removed when their source can no longer be verified:
 - `GET /api/target/service-map/parameters?session_id=<active-uuid>&origin=<origin>&method=<method>&path=<path>`
 - `GET /api/target/service-map/openapi?session_id=<active-uuid>&origin=<origin>`
 - `GET /api/target/service-map/not-called?session_id=<uuid>`
+- `GET /api/target/service-map/get-scripts?session_id=<uuid>`, how many scripts are left while they are being fetched
 - `POST /api/target/service-map/get-scripts` with `{"session_id": "<uuid>"}`; it answers when it is done, and closing the connection stops it
 - `DELETE /api/import/<definition-uuid>?session_id=<uuid>`
 - `GET /api/target/service-map/favicon?session_id=<active-uuid>&evidence_id=<origin-favicon-token>`

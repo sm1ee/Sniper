@@ -3406,12 +3406,15 @@ test('an operation that nobody called opens in Replay with its body', async () =
 });
 
 test('the scripts that the app did not load are fetched by one button, and Stop gives them up', async (t) => {
-  // The list is read again every two seconds; the timer runs when the test says.
+  // What is left is asked for every two seconds; the timer and the clock run
+  // when the test says.
   const timers = new Map();
-  let id = 0;
+  let id = 0, clock = 0;
+  const { Date: itsDate } = vm.runInContext('({ Date })', context);
+  context.Date = class extends Date { static now() { return clock; } };
   context.setTimeout = (run, wait) => { id += 1; if (wait === 2000) timers.set(id, run); return id; };
   context.clearTimeout = (id) => timers.delete(id);
-  t.after(() => { delete context.setTimeout; delete context.clearTimeout; });
+  t.after(() => { delete context.setTimeout; delete context.clearTimeout; context.Date = itsDate; });
   const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
   await f.load();
   f.controller.setVisible(true, 'apis');
@@ -3421,6 +3424,17 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   const list = async (names, more = {}) => {
     const scripts = names.map((url) => ({ url, named_in: 'source' }));
     lists().at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [], ...(names.length && { scripts }), ...more }));
+    await flush();
+  };
+  const wait = async (left) => {
+    assert.equal(timers.size, 1);
+    clock += 2000;
+    const [[key, run]] = timers;
+    timers.delete(key);
+    run();
+    const asked = f.requests.at(-1);
+    assert.equal(asked.url, '/api/target/service-map/get-scripts?session_id=session-one');
+    asked.resolve(response(left === null ? {} : { getting: left }));
     await flush();
   };
   const line = () => f.els.catalog.innerHTML.match(/<div class="service-map-scripts"[^]*?<\/div>/)?.[0] || '';
@@ -3446,11 +3460,20 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   await list([`${originA}/js/1.js`, `${originB}/js/2.js`], { getting: 2 });
   assert.equal(words(), 'Getting scripts, 2 left Stop');
   const read = lists().length;
-  assert.equal(timers.size, 1);
-  timers.values().next().value();
+  await wait(2);
+  assert.equal(lists().length, read, 'no script came, so the list is not read');
+  await wait(1);
   assert.equal(lists().length, read + 1, 'the list grows by itself');
+  // One that takes a second is read for a tenth of the time.
+  clock += 1000;
   await list([`${originB}/js/2.js`], { getting: 1 });
   assert.equal(words(), 'Getting scripts, 1 left Stop');
+  for (const left of [9, 8, 7, 6]) await wait(left);
+  assert.equal(words(), 'Getting scripts, 6 left Stop');
+  assert.equal(lists().length, read + 1);
+  await wait(5);
+  assert.equal(lists().length, read + 2);
+  await list([`${originB}/js/2.js`], { getting: 5 });
 
   runs()[0].resolve(response({ says: '2 scripts read, 5 endpoints more. 1 of 3 did not come' }));
   await flush();
@@ -3476,6 +3499,10 @@ test('the scripts that the app did not load are fetched by one button, and Stop 
   await flush();
   await list([`${originB}/js/2.js`], { getting: 1 });
   assert.equal(words(), 'Getting scripts, 1 left');
+  await wait(null);
+  await list([`${originB}/js/2.js`]);
+  assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it', 'it is over');
+  assert.equal(timers.size, 0);
   // Another session: its scripts are its own.
   f.setSession('session-two'); f.controller.reset();
   assert.equal(line(), '');

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     graphql,
-    model::{BodyEncoding, TrafficKind, TransactionRecord},
+    model::{BodyEncoding, TrafficKind, TransactionRecord, SCRIPT_NOTE},
     recon_sources::{extract_named, is_javascript_document},
     scanner::{origin_is_same_site, percent_decode},
     scope::is_host_in_scope,
@@ -81,7 +81,7 @@ pub struct NotCalledList {
     pub endpoints: Vec<NotCalled>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definitions: Vec<Imported>,
-    /// The scripts that the captured ones name and that HTTP does not have.
+    /// The scripts that captured scripts and pages name and HTTP does not have.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scripts: Vec<NotLoaded>,
     /// How many are left of those that are being fetched now.
@@ -364,6 +364,8 @@ struct Source {
     sequence: u64,
     referer: Option<Url>,
     script: bool,
+    /// Whether Get scripts brought it.
+    is_got: bool,
     size: usize,
 }
 
@@ -433,6 +435,7 @@ impl Source {
             sequence: record.sequence,
             referer: (record.request.header_value("referer")).and_then(|it| Url::parse(it).ok()),
             script,
+            is_got: record.notes.iter().any(|note| note == SCRIPT_NOTE),
             size: response.body_size,
             url,
         })
@@ -526,7 +529,9 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             (own || !include.is_empty()).then_some((source.sequence, *id, source, page))
         })
         .collect();
-    chosen.sort_by_key(|(sequence, ..)| std::cmp::Reverse(*sequence));
+    // The scripts that Sniper got come last: they would push out the older one
+    // that names the rest of them.
+    chosen.sort_by_key(|(sequence, _, source, _)| (source.is_got, std::cmp::Reverse(*sequence)));
     let mut size = 0;
     let all = chosen.len();
     chosen.retain(|(.., source, _)| {
@@ -564,12 +569,10 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             let known = |origin: &str| known.contains(origin);
             let (page, script) = &pages[&record.id];
             let body = &response.body_preview;
-            if let Some(script) = script {
-                missing.read(record.id, script, page, body);
-            }
             let found = named_in(page, &content_type, body, known);
             named.extend(found.into_iter().map(|it| (it, By::Request(record.id))));
             if !content_type.contains("json") {
+                missing.read(record.id, script.as_ref(), page, body);
                 let found = graphql::in_script(body);
                 written.extend(found.into_iter().map(|it| (it, record.id)));
             }
