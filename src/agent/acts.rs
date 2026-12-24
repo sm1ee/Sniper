@@ -352,10 +352,10 @@ fn shown(value: &Value) -> String {
     match value {
         Value::Bool(true) => "on".to_string(),
         Value::Bool(false) => "off".to_string(),
-        Value::String(text) => cut(text, VALUE),
+        Value::String(text) => text.clone(),
         Value::Array(items) if items.iter().all(|item| !item.is_object()) => {
             let items: Vec<_> = items.iter().map(shown).collect();
-            cut(&items.join(", "), VALUE)
+            items.join(", ")
         }
         Value::Object(fields) => {
             let fields: Vec<_> = fields
@@ -366,9 +366,9 @@ fn shown(value: &Value) -> String {
                     false => format!("{}: {}", words(name).to_lowercase(), shown(value)),
                 })
                 .collect();
-            cut(&fields.join(", "), VALUE)
+            fields.join(", ")
         }
-        value => cut(&value.to_string(), VALUE),
+        value => value.to_string(),
     }
 }
 
@@ -379,11 +379,15 @@ pub fn secret(name: &str) -> bool {
 
 /// Every field of a call, for a change that has no words of its own.
 fn fields(body: &Value) -> String {
-    let Some(fields) = body.as_object() else {
-        return String::new();
-    };
-    fields
-        .iter()
+    let lines = field_lines(body).into_iter();
+    lines.map(|line| cut(&line, LINE) + "\n").collect()
+}
+
+/// The same as they are: cut before they are compared, two can look alike.
+fn field_lines(body: &Value) -> Vec<String> {
+    body.as_object()
+        .into_iter()
+        .flatten()
         .filter(|(name, value)| {
             !value.is_null()
                 // What the caller had read, for the server to compare.
@@ -391,8 +395,8 @@ fn fields(body: &Value) -> String {
                 && name.as_str() != "session_id"
         })
         .map(|(name, value)| match secret(name) && value != "" {
-            true => format!("{}: (set)\n", words(name)),
-            false => format!("{}: {}\n", words(name), shown(value)),
+            true => format!("{}: (set)", words(name)),
+            false => format!("{}: {}", words(name), shown(value)),
         })
         .collect()
 }
@@ -430,15 +434,17 @@ fn elsewhere_lines(now: &[ConnectElsewhere], next: &[ConnectElsewhere]) -> Strin
 
 fn listener_lines(listener: &Value) -> Vec<String> {
     let mut flat = listener["settings"].clone();
-    if let Some(flat) = flat.as_object_mut() {
-        flat.insert("enabled".to_string(), listener["enabled"].clone());
-    }
-    fields(&flat).lines().map(str::to_string).collect()
+    let clients = flat["allowed_clients"].take();
+    flat["enabled"] = listener["enabled"].clone();
+    let mut lines = field_lines(&flat);
+    let clients = clients.as_array().into_iter().flatten();
+    lines.extend(clients.map(|client| format!("Allowed client: {}", shown(client))));
+    lines
 }
 
 /// The card of a switch, in the name the screen has for it.
 fn switch(what: &str, body: &Value) -> Act {
-    let on = shown(&body["enabled"]);
+    let on = cut(&shown(&body["enabled"]), 80);
     Act::asks(
         format!("Turn {what} {on}?"),
         "Apply",
@@ -451,7 +457,7 @@ fn switch(what: &str, body: &Value) -> Act {
 fn templates(body: &Value) -> String {
     let mut filter = body["filter"].clone();
     let Some(fields) = filter.as_object_mut() else {
-        return shown(&body["ids"]);
+        return cut(&shown(&body["ids"]), VALUE);
     };
     for name in ["limit", "offset", "sort", "direction"] {
         fields.remove(name);
@@ -459,14 +465,14 @@ fn templates(body: &Value) -> String {
     fields.retain(|_, value| value != "");
     match shown(&filter) {
         nothing if nothing.is_empty() => "Every template".to_string(),
-        filter => filter,
+        filter => cut(&filter, VALUE),
     }
 }
 
 /// What the passive scan is set to, a line for each rule.
 fn scanner_lines(config: &Value) -> Vec<String> {
     let mut lines = vec![format!("Passive scan: {}", shown(&config["enabled"]))];
-    lines.extend(fields(&config["rules"]).lines().map(str::to_string));
+    lines.extend(field_lines(&config["rules"]));
     for rule in config["custom_rules"].as_array().into_iter().flatten() {
         let off = if rule["enabled"] == false {
             " (off)"
@@ -475,7 +481,7 @@ fn scanner_lines(config: &Value) -> Vec<String> {
         };
         let [name, target, header, pattern, severity] =
             ["name", "target", "header_name", "pattern", "severity"]
-                .map(|field| cut(rule[field].as_str().unwrap_or_default(), VALUE));
+                .map(|field| rule[field].as_str().unwrap_or_default());
         let place = format!("{} {header}", target.replace('_', " "));
         let place = place.trim();
         lines.push(format!("“{name}” in {place}: {pattern} ({severity}){off}"));
@@ -2216,7 +2222,7 @@ pub async fn read_act(
             .risky()
         }
         ("POST", ["templates", "auto", "templates"]) => {
-            let on = shown(&body["enabled"]);
+            let on = cut(&shown(&body["enabled"]), 80);
             let title = format!("Turn templates {on} for Auto scan?");
             Act::asks(
                 title,
@@ -2504,6 +2510,38 @@ button "Near" @26 https://pay.example.com/b"#,
         assert!(act.detail.ends_with("DELETE https://shop.example.com/a/1"));
         tabs[0].1 = &long;
         assert!(at_once(&a_group(&tabs)).is_err());
+    }
+
+    // The lines were cut before they were compared.
+    #[test]
+    fn a_card_shows_a_change_behind_what_a_line_has_room_for() {
+        let listener = |last: &str| {
+            let mut clients = vec!["2001:db8:aaaa:bbbb:cccc:dddd:eeee:ffff"; 20];
+            clients.push(last);
+            let settings = json!({ "remote": true, "allowed_clients": clients });
+            listener_lines(&json!({ "enabled": true, "settings": settings }))
+        };
+        let next = json!(listener("0.0.0.0/0"));
+        assert_eq!(
+            difference(&listener("192.0.2.1"), &next, ""),
+            "− Allowed client: 192.0.2.1\n+ Allowed client: 0.0.0.0/0\n"
+        );
+
+        let config = |last: &str| {
+            let pattern = "a".repeat(700) + last;
+            scanner_lines(&json!({ "enabled": true, "rules": {}, "custom_rules": [{
+                "name": "Marker", "target": "response_body", "pattern": pattern, "severity": "low",
+            }] }))
+        };
+        let changed = difference(&config("b"), &json!(config("c")), "");
+        assert!(
+            changed.starts_with("− “Marker” in response body: aaa"),
+            "{changed}"
+        );
+        assert!(
+            changed.contains("\n+ “Marker” in response body: aaa"),
+            "{changed}"
+        );
     }
 
     // The name was put in front, and the end was cut off for it.
