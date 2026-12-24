@@ -5,8 +5,6 @@
 //! captured would cut a hidden value where it differs from another, and a part
 //! of a value is one that `hide` does not find.
 
-use std::sync::LazyLock;
-
 use regex::{Captures, Regex};
 use sniper::response_changes::{compare, is_random, text, Change, Part};
 
@@ -21,23 +19,29 @@ static SHOWN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&shown).expect("a valid pattern")
 });
 static WORD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"h(\d+)D2d3E4n5v6A7l8U9e\d+x|hidden_value_(\d+)x").expect("a valid pattern")
+    Regex::new(r"h(\d+)D2d3E4n5v6A7l8U9e\d+x|hidden_value_(\d*)x").expect("a valid pattern")
 });
+
+/// What stands for a short one there.
+const SHORT: &str = "hidden_value_x";
 
 impl Secrets {
     /// One word for each hidden value, random where the value is, so that the
-    /// comparison tells noise from a change as it does of the value.
+    /// comparison tells noise from a change as it does of the value. The short
+    /// ones have one word for them all: a site can send back a guess at one.
     fn as_words(&self, text: &str) -> String {
-        let random: HashSet<String> = self
-            .0
-            .iter()
-            .filter(|(value, _)| is_random(value))
-            .map(|(_, number)| number.to_string())
-            .collect();
+        let mut random = HashMap::<String, bool>::new();
         // With the number at both ends, or two of them would be nearly the same.
-        let word = |shown: &Captures| match random.contains(&shown[1]) {
-            true => format!("h{0}D2d3E4n5v6A7l8U9e{0}x", &shown[1]),
-            false => format!("hidden_value_{}x", &shown[1]),
+        let word = |shown: &Captures| {
+            let number = &shown[1];
+            if number.starts_with('0') {
+                return SHORT.to_string();
+            }
+            let is_random = || self.behind(&shown[0]).is_some_and(|it| is_random(it));
+            match *random.entry(number.to_string()).or_insert_with(is_random) {
+                true => format!("h{number}D2d3E4n5v6A7l8U9e{number}x"),
+                false => format!("hidden_value_{number}x"),
+            }
         };
         SHOWN.replace_all(text, word).into_owned()
     }
@@ -85,10 +89,25 @@ impl Tools {
         if let Some(stopped) = comparison.stopped {
             text += &format!("\n\n[{}]", stopped.sentence());
         }
+        let has_short = |record: &TransactionRecord| {
+            let response = record.response.iter();
+            let headers = response.clone().flat_map(|it| &it.headers);
+            let headers = headers.chain(&record.response_trailers);
+            let mut texts = headers
+                .map(|it| &it.value)
+                .chain(response.map(|it| &it.body_preview));
+            texts.any(|text| text.contains(SHORT))
+        };
+        if has_short(&old) || has_short(&new) {
+            text += "\n\n[Hidden values under 16 characters are not compared.]";
+        }
         Ok(WORD
             .replace_all(&text, |word: &Captures| {
-                let number = word.get(1).or(word.get(2));
-                format!("{HIDDEN}: value {}]", number.map_or("", |n| n.as_str()))
+                let number = word.get(1).or(word.get(2)).map_or("", |it| it.as_str());
+                match number {
+                    "" => format!("{HIDDEN}]"),
+                    number => format!("{HIDDEN}: value {number}]"),
+                }
             })
             .into_owned())
     }

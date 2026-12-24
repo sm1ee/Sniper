@@ -20,7 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Rw
 use tokio::task::JoinHandle;
 
 use crate::{
-    agent::hidden::{encoded, Text, Unseen},
+    agent::hidden::{encoded, Text, Unseen, SHORTEST},
     certificate::{CertificateAuthority, CertificateExport},
     config::{AppConfig, StartupSettingsStore, StartupSettingsView},
     event_log::{EventAbout, EventLevel},
@@ -810,6 +810,8 @@ impl AppState {
                 values.extend(unnamed.into_iter().filter(|value| either(value)));
             }
         }
+        // The encoded form of a short one can be guessed as well as itself.
+        values.retain(|value| value.len() >= SHORTEST);
         let written: Vec<_> = values.iter().map(|value| encoded(value)).collect();
         values.extend(written);
         Unseen(values)

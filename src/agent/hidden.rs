@@ -19,7 +19,7 @@ use crate::{
 /// Where a text was cut.
 pub const CUT: char = '…';
 /// A shorter value is a word that a text can have for another reason.
-pub(crate) const SHORTEST: usize = 16;
+pub const SHORTEST: usize = 16;
 /// A password is one all the same, where its name tells it.
 const SHORTEST_PASSWORD: usize = 4;
 /// A part of a value beside a cut is told by whole blocks of it, which lie at

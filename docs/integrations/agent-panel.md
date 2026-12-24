@@ -317,8 +317,10 @@ agent in the panel cannot use these commands.
 
 What the agent reads goes to the company behind its model, under your account
 there. Sniper hides the values of cookies, `Authorization` and API key headers, in
-OAST callbacks and relayed TCP data too, also where a URL or a body has them, and numbers them so that the agent can tell
-whether two requests had the same one. It also hides a value whose name says that
+OAST callbacks and relayed TCP data too, also where a URL or a body has them, and numbers them. For a value of 16
+characters or more the same number is the same value, so the agent can tell whether two requests had the same one.
+A shorter one has another number at each place, beginning with 0, because a guess with the number of the real one would
+tell it. A comparison of two responses leaves the short ones out. It also hides a value whose name says that
 it signs in, such as `access_token`, `password`, `client_secret` or `api_key`, in a
 URL, JSON, a form or a header of its own name, and an AWS secret key beside its id.
 The name stays, and so do labels and places to fill in, such as `{{token}}`.

@@ -10,13 +10,13 @@ use std::{
     cell::RefCell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
-        hidden::{encoded, in_headers, named, tells, Text, CUT},
+        hidden::{encoded, in_headers, named, tells, Text, CUT, SHORTEST},
         pictures, File,
     },
     browser::drive,
@@ -195,7 +195,8 @@ fn tool_list() -> Vec<Value> {
             true,
             "One captured request with its response and what Sniper changed in them, or the request in a Replay tab. \
              A long body comes in parts. A response that is a picture comes with the picture. \
-             The values of cookies and sign-in headers are hidden and numbered: the same number is the same value.",
+             The values of cookies and sign-in headers are hidden and numbered: the same number is the same value. \
+             A number that begins with 0 is of a value under 16 characters, and says nothing about two of them.",
             json!({
                 "request": number("Its number in HTTP."),
                 "compared_to": number("The number of another request: gives only what differs between the response of that one and of this one."),
@@ -394,21 +395,46 @@ struct Tools {
     fuzzer_text: Mutex<Option<String>>,
 }
 
-/// The number of each value the agent was told is hidden.
+/// What stands for each value that the agent was told is hidden.
 #[derive(Clone, Default)]
-struct Secrets(HashMap<String, usize>);
+struct Secrets {
+    /// The number of a long value, the same in every answer.
+    numbers: HashMap<String, usize>,
+    /// The short ones, each as often as it was shown. A guess can be one of
+    /// those, so no number says that two places have the same.
+    short: Vec<String>,
+}
 
 impl Secrets {
-    /// What stands for a value, in every answer.
+    /// What stands for a value. The number of a short one begins with 0, and is
+    /// as long as the next one: a part of a body begins where the last one ended.
     fn stand_in(&mut self, value: &str) -> String {
-        let next = self.0.len() + 1;
-        let number = *self.0.entry(value.to_string()).or_insert(next);
+        if value.len() < SHORTEST {
+            self.short.push(value.to_string());
+            return format!("{HIDDEN}: value 0{:05}]", self.short.len());
+        }
+        let next = self.numbers.len() + 1;
+        let number = *self.numbers.entry(value.to_string()).or_insert(next);
         format!("{HIDDEN}: value {number}]")
     }
 
-    /// The values that have a number, as they are and encoded.
+    /// The value that something stands for.
+    fn behind(&self, shown: &str) -> Option<&String> {
+        let number = shown.strip_prefix(HIDDEN)?.strip_prefix(": value ")?;
+        let number = number.strip_suffix(']')?;
+        let at: usize = number.parse().ok()?;
+        match number.starts_with('0') {
+            true => self.short.get(at.checked_sub(1)?),
+            false => self
+                .numbers
+                .iter()
+                .find_map(|(value, number)| (*number == at).then_some(value)),
+        }
+    }
+
+    /// The values that have a number of their own, as they are and encoded.
     fn known(&self) -> impl Iterator<Item = String> + '_ {
-        self.0
+        self.numbers
             .keys()
             .flat_map(|value| [value.clone(), encoded(value)])
     }
@@ -454,8 +480,10 @@ impl Secrets {
 
     /// A text the agent wrote, with the values it was not shown. Each has to
     /// stand in one of `held` in the same field: a value goes back to where it
-    /// was, and to no other place. `mask` hides what the shape of an answer
-    /// shows, as the answer that shows this text will.
+    /// was, and to no other place. A short one goes to where some value is hidden
+    /// in that field, for a refusal would tell that another one stands there.
+    /// `mask` hides what the shape of an answer shows, as the answer that shows
+    /// this text will.
     fn put_back(
         &self,
         text: &str,
@@ -464,29 +492,38 @@ impl Secrets {
     ) -> Result<String> {
         let (mut whole, mut rest) = (String::new(), text);
         let mut put = Vec::new();
+        let as_shown = |text: &str| self.clone().hide(&mask(text), HashSet::new(), "");
+        let mut held_shown = None;
         while let Some(at) = rest.find(HIDDEN) {
             let end = rest[at..].find(']').map(|end| at + end + 1);
             let shown = &rest[at..end.unwrap_or(rest.len())];
-            let value = self.0.iter().find_map(|(value, number)| {
-                (shown == format!("{HIDDEN}: value {number}]")).then_some(value)
-            });
+            let value = self.behind(shown).with_context(|| not_its_field(shown))?;
             whole += &rest[..at];
             let field = field_before(&whole);
-            let stood = |value: &String| {
-                held.iter().any(|text| {
-                    let mut places = text.match_indices(value.as_str());
-                    places.any(|(at, _)| field_before(&text[..at]) == field)
-                })
-            };
             // JSON can have it with escapes.
-            let forms = value.map(|value| {
-                let escaped = json!(value).to_string();
-                [value.clone(), escaped[1..escaped.len() - 1].to_string()]
-            });
-            let value = forms.into_iter().flatten().find(stood);
+            let escaped = json!(value).to_string();
+            let escaped = escaped[1..escaped.len() - 1].to_string();
+            let is_there = |text: &str, value: &str| {
+                let mut places = text.match_indices(value);
+                places.any(|(at, _)| field_before(&text[..at]) == field)
+            };
+            let value = if value.len() < SHORTEST {
+                if held_shown.is_none() {
+                    let shown: Result<Vec<_>> = held.iter().map(|text| as_shown(text)).collect();
+                    held_shown = Some(shown?);
+                }
+                let mut held = held_shown.iter().flatten();
+                let as_json = serde_json::from_str::<String>(&format!("\"{value}\""));
+                let is_json = field.1.ends_with('"') && as_json.is_err();
+                let value = if is_json { &escaped } else { value };
+                held.any(|text| is_there(text, HIDDEN)).then_some(value)
+            } else {
+                let mut forms = [value, &escaped].into_iter();
+                forms.find(|value| held.iter().any(|text| is_there(text, value)))
+            };
             let value = value.with_context(|| not_its_field(shown))?;
-            whole += &value;
-            put.push((shown, value));
+            whole += value;
+            put.push((shown, value.clone()));
             rest = &rest[at + shown.len()..];
         }
         whole += rest;
@@ -495,9 +532,9 @@ impl Secrets {
         }
         // The field alone does not say that it is hidden there: `password` is
         // a label when it has several words.
-        let answer = self.clone().hide(&mask(&whole), HashSet::new(), "")?;
+        let (had, answer) = (as_shown(text)?, as_shown(&whole)?);
         for (shown, value) in put {
-            if times_shown(&answer, &value) > times_shown(text, &value) {
+            if times_shown(&answer, &value) > times_shown(&had, &value) {
                 bail!(not_its_field(shown));
             }
         }
@@ -1180,12 +1217,16 @@ impl Tools {
                 continue;
             };
             let head = |line: String, message: &sniper::model::MessageRecord| {
-                let headers = message
-                    .headers
-                    .iter()
-                    .map(|header| self.header_text(header));
-                [line + "\n"].into_iter().chain(headers).collect::<Vec<_>>()
+                // Beside what is shown of it, by which nothing is compared.
+                let headers = message.headers.iter().map(|header| {
+                    let line = format!("{}: {}", header.name, header.value.trim());
+                    (line, self.header_text(header))
+                });
+                let line = (line.clone(), line + "\n");
+                [line].into_iter().chain(headers).collect::<Vec<_>>()
             };
+            let is_in =
+                |lines: &[(String, String)], line: &str| lines.iter().any(|it| it.0 == line);
             let line = |method: &str, path: &str| format!("{method} {path} HTTP/1.1");
             let status = |status: Option<u16>| format!("Response {}", status.unwrap_or_default());
             let (had, has) = match side {
@@ -1203,11 +1244,11 @@ impl Tools {
             };
             let (had, has) = (head(had, was), head(has, is));
             text += &format!("Sniper changed this {side}. What it was (-) and is now (+):\n");
-            for line in had.iter().filter(|line| !has.contains(line)) {
-                text += &format!("- {line}");
+            for (_, shown) in had.iter().filter(|it| !is_in(&has, &it.0)) {
+                text += &format!("- {shown}");
             }
-            for line in has.iter().filter(|line| !had.contains(line)) {
-                text += &format!("+ {line}");
+            for (_, shown) in has.iter().filter(|it| !is_in(&had, &it.0)) {
+                text += &format!("+ {shown}");
             }
             if was.body_preview == is.body_preview && was.body_encoding == is.body_encoding {
                 continue;
@@ -1222,14 +1263,15 @@ impl Tools {
                         .await?
                 }
                 // Before they are cut: a value can lie across the end.
-                false => part_that_differs(
-                    &self
-                        .hide(&marked(&was.body_preview, was.preview_truncated))
-                        .await?,
-                    &self
-                        .hide(&marked(&is.body_preview, is.preview_truncated))
-                        .await?,
-                ),
+                false => {
+                    let was = marked(&was.body_preview, was.preview_truncated);
+                    let is = marked(&is.body_preview, is.preview_truncated);
+                    let (was, is) = (self.hide(&was).await?, self.hide(&is).await?);
+                    match [unnumbered(&was), unnumbered(&is)] {
+                        [was, is] if was == is => "(something that is hidden)".to_string(),
+                        [was, is] => part_that_differs(&was, &is),
+                    }
+                }
             };
             text += &format!("Where the body differs, it was:\n{part}\n");
         }
@@ -2141,6 +2183,16 @@ fn header_line(line: &str) -> String {
     }
 }
 
+/// Without the numbers of short hidden values, by which two texts that are the
+/// same differ.
+fn unnumbered(text: &str) -> String {
+    static SHORT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        let shown = format!(r"({}): value 0\d+", regex::escape(HIDDEN));
+        regex::Regex::new(&shown).expect("a valid pattern")
+    });
+    SHORT.replace_all(text, "$1").into_owned()
+}
+
 /// The words around a hit in headers, with what signs in hidden by the name of
 /// its header: a short value is told by nothing else. The first line can have
 /// lost its name, so it is left out, and all of them with a hit in it.
@@ -2826,20 +2878,25 @@ mod tests {
     #[test]
     fn a_hidden_value_has_one_number_and_a_part_of_it_none() {
         let mut secrets = Secrets::default();
-        assert_eq!(secrets.stand_in("dark"), format!("{HIDDEN}: value 1]"));
+        // A short one has another number at each place, all of one length.
+        for number in ["000001", "000002"] {
+            let shown = format!("{HIDDEN}: value {number}]");
+            assert_eq!(secrets.stand_in("dark"), shown);
+            assert_eq!(secrets.behind(&shown).unwrap(), "dark");
+        }
         // One begins with the other.
         let values = ["0123456789abcdef", "0123456789abcdefghij"].map(str::to_string);
         for (text, shown) in [
-            ("a 0123456789abcdefghij b dark", "a <: value 2]> b dark"),
-            ("a 0123456789abcdef b", "a <: value 3]> b"),
-            ("0123456789abcdefghij…", "<: value 2]>…"),
+            ("a 0123456789abcdefghij b dark", "a <: value 1]> b dark"),
+            ("a 0123456789abcdef b", "a <: value 2]> b"),
+            ("0123456789abcdefghij…", "<: value 1]>…"),
             ("id=0123456789abc… b", "id=<]>… b"),
-            ("…0123456789abcdefghij b", "…<: value 2]> b"),
+            ("…0123456789abcdefghij b", "…<: value 1]> b"),
             // Which of the two the part is of is not said: what is behind it goes
             // as far as the longer one would.
             (
                 "…56789abcdef, and 0123456789abcdefghij",
-                "…<]>d <: value 2]>",
+                "…<]>d <: value 1]>",
             ),
             ("…3f9a8b7c6d5e4f3a2b1c b", "…<]> b"),
             ("a … b", "a … b"),
@@ -2854,16 +2911,17 @@ mod tests {
         let held = ["a 0123456789abcdef b".to_string()];
         let as_is = |text: &str| text.to_string();
         let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held, &as_is);
-        assert_eq!(back("a <: value 3] y").unwrap(), "a 0123456789abcdef y");
+        assert_eq!(back("a <: value 2] y").unwrap(), "a 0123456789abcdef y");
         assert_eq!(back("x").unwrap(), "x");
         // Another value of the session, a part of one, none at all, and one that
         // did not stand there.
         for text in [
             "<: value 1]",
+            "<: value 000001]",
             "<]",
             "<: value 9]",
-            "<: value 3",
-            "<: value 3]",
+            "<: value 2",
+            "<: value 2]",
         ] {
             assert!(back(text).is_err(), "{text}");
         }
@@ -2871,10 +2929,10 @@ mod tests {
         let shown = secrets
             .hide("a 0123456789abcdef b", HashSet::new(), "")
             .unwrap();
-        assert_eq!(shown, format!("a {HIDDEN}: value 3] b"));
+        assert_eq!(shown, format!("a {HIDDEN}: value 2] b"));
         // What stands for one went out as text, and a site set it as a cookie.
-        let text = format!("Cookie: sid={HIDDEN}: value 3]; a=b");
-        let echoed = HashSet::from([format!("sid={HIDDEN}: value 3]")]);
+        let text = format!("Cookie: sid={HIDDEN}: value 2]; a=b");
+        let echoed = HashSet::from([format!("sid={HIDDEN}: value 2]")]);
         assert_eq!(secrets.hide(&text, echoed, "").unwrap(), text);
     }
 
@@ -2932,6 +2990,12 @@ mod tests {
             // A text of several words is a label to who hides by the name.
             (json, r#"{"password":"it is V"}"#, false),
             (json, r#"{"password":"V it is"}"#, false),
+            // A guess beside it changes nothing in that.
+            (
+                json,
+                r#"{"password":"V it is","a":{"password":"bobs-Secret-9"}}"#,
+                false,
+            ),
             // Another form would need it written in another way.
             (json, "password=V", false),
             (form, "password=V&user=eve", true),
@@ -2978,6 +3042,25 @@ mod tests {
                 if is_its_own {
                     assert_eq!(sent, real(written));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_value_goes_back_whatever_stands_there() {
+        let mut secrets = Secrets::default();
+        let as_is = |text: &str| text.to_string();
+        // Shown as JSON has it, and as it is.
+        for value in ["7315", r#"a\"b"#, r#"a"b"#] {
+            let shown = secrets.stand_in(value);
+            let text = format!(r#"{{"user":"eve","pin":"1","password":"{shown}"}}"#);
+            let real = value.replace(r#"a"b"#, r#"a\"b"#);
+            for guess in ["7315", "7316"] {
+                let held = [format!(r#"{{"password":"{guess}"}}"#)];
+                let put = secrets.put_back(&text, &held, &as_is).unwrap();
+                assert_eq!(put, text.replace(&shown, &real));
+                let other = [format!(r#"{{"pin":"{guess}"}}"#)];
+                assert!(secrets.put_back(&text, &other, &as_is).is_err());
             }
         }
     }

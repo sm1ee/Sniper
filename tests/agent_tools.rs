@@ -886,20 +886,21 @@ async fn the_agent_reads_everything_but_the_sign_in_values() {
         .unwrap();
     for part in [
         "GET /me HTTP/1.1".to_string(),
-        format!("Cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]"),
-        format!("Authorization: Bearer {HIDDEN} 3]"),
-        format!("X-Api-Key: {HIDDEN} 4]"),
-        format!("set-cookie: session={HIDDEN} 5]; Path=/; HttpOnly"),
+        format!("Cookie: session={HIDDEN} 1]; theme={HIDDEN} 000001]"),
+        format!("Authorization: Bearer {HIDDEN} 2]"),
+        format!("X-Api-Key: {HIDDEN} 3]"),
+        format!("set-cookie: session={HIDDEN} 4]; Path=/; HttpOnly"),
         "200".to_string(),
         r#""user":"alice""#.to_string(),
     ] {
         assert!(read.contains(&part), "{part} in {read}");
     }
-    // The same sign-in has the same number wherever it is.
+    // The same sign-in has the same number wherever it is, and a short value
+    // another one.
     let other = tools.call("request_read", json!({ "request": 2 })).await;
-    assert!(other
-        .unwrap()
-        .contains(&format!("Cookie: session={HIDDEN} 1]; theme={HIDDEN} 2]")));
+    assert!(other.unwrap().contains(&format!(
+        "Cookie: session={HIDDEN} 1]; theme={HIDDEN} 000002]"
+    )));
     // The shop repeats the cookie in its body.
     let found = tools
         .call("history_search", json!({ "contains": "session" }))
@@ -1307,7 +1308,7 @@ async fn two_responses_are_told_by_what_differs() {
     for part in [
         "#2 GET http://shop.example.com/orders compared to #1 GET http://shop.example.com/orders"
             .to_string(),
-        "6 changes".to_string(),
+        "5 changes".to_string(),
         "status: 200 -> 403".to_string(),
         "id: 1002 -> 1003".to_string(),
         r#"coupon: "X" -> (none)"#.to_string(),
@@ -1323,8 +1324,13 @@ async fn two_responses_are_told_by_what_differs() {
         let line = line.unwrap_or_else(|| panic!("{name} in {read}"));
         assert_eq!(line.matches(HIDDEN).count(), 2, "{line}");
     };
-    hidden(real, "password: \"");
     hidden(real, "set-cookie: session=");
+    // Of a short one it is not told at all: a site can send back a guess at it.
+    assert!(!read.contains("password"), "{read}");
+    assert!(
+        read.contains("under 16 characters are not compared"),
+        "{read}"
+    );
     assert_eq!(noise.matches(" -> ").count(), 1, "{read}");
     assert!(!read.contains("alice"), "{read}");
     assert!(!read.contains("swordfish"), "{read}");
@@ -1354,7 +1360,7 @@ async fn two_responses_are_told_by_what_differs() {
 
     let same = json!({ "request": 1, "compared_to": 1 });
     let same = tools.call("request_read", same).await.unwrap();
-    assert!(same.ends_with("No changes."), "{same}");
+    assert!(same.contains("No changes."), "{same}");
     for (wrong, says) in [
         (json!({ "tab": 1, "compared_to": 1 }), "goes with"),
         (
@@ -1486,7 +1492,7 @@ async fn a_tab_starts_from_a_captured_request_and_keeps_its_sign_in() {
 
     for (arguments, why) in [
         (
-            json!({ "label": "x", "url": url, "headers": { "Authorization": format!("Bearer {HIDDEN} 3]") } }),
+            json!({ "label": "x", "url": url, "headers": { "Authorization": format!("Bearer {HIDDEN} 2]") } }),
             "is hidden",
         ),
         (
@@ -3183,8 +3189,8 @@ async fn a_relayed_connection_is_read_in_turns() {
     for part in [
         "\n1. to the server, 12 bytes:\nUSER alice\r\n".to_string(),
         "\n2. back, 10 bytes:\nPassword: \n".to_string(),
-        format!("\n3. to the server, 10 bytes:\n{HIDDEN} 1]\r\n"),
-        format!("\n4. back, 27 bytes:\naccess_token=\"{HIDDEN} 2]\"\r\n"),
+        format!("\n3. to the server, 10 bytes:\n{HIDDEN} 000001]\r\n"),
+        format!("\n4. back, 27 bytes:\naccess_token=\"{HIDDEN} 000002]\"\r\n"),
         "\n5. to the server, 6 bytes:\nLIST\r\n".to_string(),
         format!("\n6. back, {} bytes:\na line of the answer\r\n", long.len()),
     ] {
@@ -5383,6 +5389,97 @@ async fn a_letter_beside_a_cut_tells_nothing_of_a_hidden_value() {
             );
         }
     }
+}
+
+/// A short value is hidden by the name before it, and the agent can write that
+/// name too: a guess that had the number of the real one told a PIN at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guess_at_a_short_value_has_no_number_that_tells() {
+    let fixture = Fixture::start().await;
+    let pin = |value: &str| {
+        json!([{ "name": "Host", "value": fixture.shop },
+            { "name": "Cookie", "value": format!("pin={value}") },
+            { "name": "X-Api-Key", "value": value }])
+    };
+    // The one the person signed in with, and an answer that has it too.
+    fixture
+        .capture_with("/login?user=bob&password=7315", pin("7315"))
+        .await;
+    let json = [("content-type", "application/json")];
+    for value in ["7315", "7315", "7316"] {
+        let body = json!({ "user": "bob", "password": value }).to_string();
+        fixture.answer(200, &json, body).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let read = |of: Value| tools.call("request_read", of);
+    let numbers = |text: &str| -> Vec<String> {
+        let parts = text.split(HIDDEN).skip(1);
+        parts
+            .map(|part| part.split(']').next().unwrap().trim().to_string())
+            .collect()
+    };
+    let mut answers = vec![read(json!({ "request": 1 })).await.unwrap()];
+    let real = numbers(&answers[0]);
+    let lines = "password=7314\npassword=7315\npassword=7315\npin=7315";
+    let help = json!({ "operation": lines });
+    answers.push(tools.call("action_help", help).await.unwrap_err());
+    let file = json!({ "name": "a.txt", "text": format!("{lines}\nCookie: pin=7315") });
+    tools.call("file_write", file).await.unwrap();
+    answers.push(
+        tools
+            .call("file_read", json!({ "file": "a.txt" }))
+            .await
+            .unwrap(),
+    );
+    // One of the two tabs has the right guess in each of its fields.
+    for (tab, guess) in [(1, "7315"), (2, "7316")] {
+        let url = format!("/login?user=bob&password={guess}");
+        let headers = json!({ "Cookie": format!("pin={guess}"), "X-Api-Key": guess });
+        let open = json!({ "from": 1, "url": url, "headers": headers, "body": lines });
+        answers.push(tools.call("replay_open", open).await.unwrap());
+        answers.push(read(json!({ "tab": tab })).await.unwrap());
+    }
+    let all: Vec<_> = answers.iter().flat_map(|answer| numbers(answer)).collect();
+    let each: std::collections::HashSet<_> = all.iter().collect();
+    assert!(real.len() == 4 && all.len() > 20, "{answers:?}");
+    assert_eq!(all.len(), each.len(), "{answers:?}");
+
+    // What a number stands for goes where such a value stands, and nothing says
+    // whether it was the one that stood there.
+    let [password, cookie, key] = [0, 1, 2].map(|at| format!("{HIDDEN} {}]", real[at]));
+    let mut told = Vec::new();
+    for tab in [1, 2] {
+        for change in [
+            json!({ "url": format!("/login?user=eve&password={password}") }),
+            json!({ "headers": { "Cookie": format!("pin={cookie}; a=b") } }),
+            json!({ "headers": { "X-Api-Key": key } }),
+        ] {
+            let mut change = change;
+            change["tab"] = json!(tab);
+            let changed = tools.call("replay_open", change).await.unwrap();
+            told.push(without_what_changes(&changed));
+        }
+        let text = fixture.tab(tab).await["request_text"].clone();
+        let text = text.as_str().unwrap();
+        for there in [
+            "?user=eve&password=7315 ",
+            "pin=7315; a=b\n",
+            "X-Api-Key: 7315\n",
+        ] {
+            assert!(text.contains(there), "{tab}: {text}");
+        }
+    }
+    assert_eq!(told[..3], told[3..]);
+
+    // A site can send a guess back.
+    let mut compared = Vec::new();
+    for with in [3, 4] {
+        let compare = json!({ "request": 2, "compared_to": with });
+        let answer = read(compare).await.unwrap();
+        compared.push(answer.replace(&format!("#{with}"), "#"));
+    }
+    assert_eq!(compared[0], compared[1]);
+    assert!(compared[0].contains("are not compared"), "{compared:?}");
 }
 
 /// An answer without the ids, the numbers and the times of what was sent for it.
