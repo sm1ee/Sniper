@@ -77,7 +77,7 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   resto de herramientas.
 - `src/scanner.rs`: escáner pasivo de vulnerabilidades.
 - `src/intercept.rs`, `src/match_replace.rs`: cola de interceptación de
-  peticiones y reglas de búsqueda y reemplazo.
+  peticiones y reglas Replace.
 - `src/fuzzer.rs`, `src/websocket.rs`: motor de fuzzing por payloads y captura
   de WebSocket.
 - `src/tcp_capture.rs`, `web/tcp-capture.js`: relé TCP y UDP. Los listeners de
@@ -187,4 +187,5 @@ MITM HTTPS en cualquier host.
 ## Concesiones conocidas
 
 - Los cuerpos de petición se recopilan por completo antes de reenviarlos.
-- El MITM HTTPS habla HTTP/1.1 hacia el lado del cliente.
+- El MITM HTTPS habla HTTP/1.1 hacia el lado del cliente, salvo con uno que solo
+  ofrece HTTP/2, como los clientes gRPC.

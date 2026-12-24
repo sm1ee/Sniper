@@ -566,8 +566,9 @@ ser la que iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
   read**, junto al número de peticiones del historial HTTP, lista los hosts cuya
   aplicación rechazó el certificado o cortó la conexión, con un botón para
   dejar pasar cada uno. `sniper-cli capture http unread` da la misma lista.
-- La ruta MITM habla HTTP/1.1 con el cliente, así que no es la herramienta
-  adecuada para problemas específicos de HTTP/2.
+- La ruta MITM habla HTTP/1.1 con el cliente, salvo con uno que solo ofrece
+  HTTP/2, como los clientes gRPC. Así que no es la herramienta adecuada para
+  problemas específicos de HTTP/2 de un navegador.
 - `sniper-cli manifest` lista todo lo que cubre la CLI. El filtro de historial
   por Scope y la pestaña Tools no están ahí.
 - Los hallazgos vienen de un análisis pasivo del tráfico que ya circuló; nada

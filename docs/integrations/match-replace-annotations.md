@@ -1,4 +1,4 @@
-# Match & Replace annotations
+# Notes and colors from Replace rules
 
 A rule can replace traffic, mark matching captures with a note and color, or do
 both. For example, to flag CTF flags in responses: **Response / Body**, regex

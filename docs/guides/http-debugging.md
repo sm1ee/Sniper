@@ -690,8 +690,9 @@ started. Pass `--api` when more than one instance is running.
   **hosts not read**, beside the number of requests in HTTP history, lists the
   hosts whose app refused the certificate or hung up, with a button that passes
   each through. `sniper-cli capture http unread` prints the same list.
-- The MITM path speaks HTTP/1.1 to the client, so it is not the tool for an
-  HTTP/2-specific problem.
+- The MITM path speaks HTTP/1.1 to the client, except to one that offers HTTP/2
+  alone, as gRPC clients do. So it is not the tool for an HTTP/2-specific problem
+  of a browser.
 - `sniper-cli manifest` lists what the CLI covers. The in-scope history toggle and
   the Tools tab are not in it.
 - Findings come from a passive scan of traffic that already flowed; nothing

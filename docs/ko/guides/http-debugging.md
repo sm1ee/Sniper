@@ -329,7 +329,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 - 프록시를 쓰도록 설정되지 않은 클라이언트의 트래픽은 잡지 않는다.
 - 인증서 피닝 앱은 Sniper 루트를 거부한다. **Capture ▸ Settings**의 **TLS passthrough**에 호스트를 넣어 복호화 없이 통과시킨다. HTTP 기록의 요청 수 옆 **hosts not read**가 앱이 인증서를 거부하거나 연결을 끊은 호스트를 보여 주고, 여기서 바로 통과시킬 수 있다. `sniper-cli capture http unread`도 같은 목록을 출력한다.
-- MITM 클라이언트 구간은 HTTP/1.1로 통신하므로 HTTP/2 전용 문제를 디버깅하는 용도는 아니다.
+- MITM 클라이언트 구간은 HTTP/1.1로 통신한다. gRPC 클라이언트처럼 HTTP/2만 제시하는 클라이언트는 예외다. 그래서 브라우저의 HTTP/2 전용 문제를 디버깅하는 용도는 아니다.
 - CLI가 지원하는 작업 목록은 `sniper-cli manifest`에 있다. UI의 in-scope 토글과 Tools 탭은 CLI에 없다.
 - Findings는 이미 지나간 트래픽에 대한 패시브 점검 결과이며 스스로 대상을 크롤링하거나 프로빙하지 않는다. 호스트·엔드포인트·값당 한 번만 기록하고 처음 나타난 요청으로 연결한다.
 

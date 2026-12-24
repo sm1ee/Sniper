@@ -75,7 +75,7 @@ works.
   and why. The store keeps it up to date as rows come.
 - `src/scanner.rs`: the passive vulnerability scanner.
 - `src/intercept.rs`, `src/match_replace.rs`: the request intercept queue and
-  the match & replace rules.
+  the Replace rules.
 - `src/fuzzer.rs`, `src/websocket.rs`: the payload fuzzer engine and WebSocket
   capture. `src/fuzzer/odd.rs` finds the results that answered unlike the others.
 - `src/access.rs`, `src/access/`, `web/access.js`: Check access. `plan.rs` chooses
@@ -205,7 +205,7 @@ host.
 ## Known tradeoffs
 
 - Request bodies are fully collected before they are forwarded. A gRPC call's
-  is not, unless Intercept or a Match & Replace rule needs it.
+  is not, unless Intercept or a Replace rule needs it.
 - HTTPS MITM speaks HTTP/1.1 to the client side, except to a client that offers
   HTTP/2 alone, as gRPC clients do.
 - The calls of one HTTP/2 client share a connection to the server. A call over

@@ -206,7 +206,7 @@ the request in Replay is not the one the card showed, nothing is sent and the
 card stays.
 
 Sniper checks this, not the agent, and checks again just before a request goes
-out. A request to Sniper itself is never sent, and neither is one that a Match &
+out. A request to Sniper itself is never sent, and neither is one that a
 Replace rule would send to another host. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
 changes: all of them have to go where the agent may send. In the browser that is the
@@ -247,7 +247,7 @@ reads could try to talk it into that.
 
 **Never ask** shows no card for these either. The agent can change Scope then, and
 so what it may send. Use it with targets you trust. Hiding a finding is refused
-there, and so is a match and replace rule that replaces anything.
+there, and so is a Replace rule that replaces anything.
 
 ## From another agent
 
@@ -303,8 +303,8 @@ Nor can it guess a hidden value letter by letter: a search of History, WebSocket
 connections or relayed data, a place it names for the Fuzzer and the text an attack
 stops at are looked for in what it is shown. A sequence it runs takes a hidden value
 whole or not at all. A pattern it puts in a sequence step or in a scanner, intercept or
-match and replace rule still meets the traffic as it is, so what comes of it tells
-whether the pattern was there. A match and replace rule can also break up a hidden value,
+Replace rule still meets the traffic as it is, so what comes of it tells
+whether the pattern was there. A Replace rule can also break up a hidden value,
 and Sniper does not hide what is left of it. So a rule that replaces anything always
 shows its card, and in Never ask it is refused.
 

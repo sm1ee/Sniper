@@ -49,7 +49,7 @@ flowchart LR
 - `src/session_ports.rs`: 활성 세션과 무관하게 특정 세션 하나에 기록하는 루프백 프록시 포트. 열린 포트는 해당 세션의 단일 쓰기 컨텍스트를 들고 요청을 직접 기록한다. 번호는 18081부터 한 번 배정되면 세션이 삭제될 때까지 `session-ports.json`에 유지된다. Sniper 자체 리스너 목록도 여기서 관리해 자기 자신으로 되돌아오는 루프 연결을 막는다. 상세 설계는 [세션 포트 설계 문서](../superpowers/specs/2026-11-19-session-proxy-ports-design.md)에 있다.
 - `src/model.rs`: 프록시, API, 주변 도구가 공유하는 트랜잭션 스키마.
 - `src/scanner.rs`: 패시브 취약점 스캐너.
-- `src/intercept.rs`, `src/match_replace.rs`: 요청 인터셉트 대기열과 Match & Replace 규칙.
+- `src/intercept.rs`, `src/match_replace.rs`: 요청 인터셉트 대기열과 Replace 규칙.
 - `src/fuzzer.rs`, `src/websocket.rs`: payload 퍼저 엔진과 WebSocket 캡처.
 - `src/tcp_capture.rs`, `web/tcp-capture.js`: TCP·UDP 릴레이. 세션별 리스너가 루프백 또는 허용된 외부 기기에서 대상 하나로 트래픽을 중계하며 Sniper CA로 TLS 복호화도 한다. 프록시는 TLS도 HTTP도 아닌 CONNECT 터널과 패스스루 터널을 여기로 넘긴다(`src/proxy.rs`의 `serve_connect_tunnel`). 양방향 읽기를 상한이 있는 미리보기로 기록하고 Intercept로 읽기 구간을 잡는다. 대화 재전송을 지원하며 연결당 파일 하나를 세션의 `tcp-history/` 아래에 저장한다.
 - `src/agent.rs`, `src/agent/run.rs`, `web/agent.js`: 세션 옆에서 도는 에이전트. 설치된 Claude Code나 Codex를 자체 도구를 끈 채로 실행하고, 에이전트는 그 실행 전용 토큰으로 `sniper-cli mcp`를 거쳐서만 Sniper에 접근한다. 전송 여부는 세션 설정, Scope, 사용자의 답으로 서버가 정하고 보내기 직전에 다시 확인한다([Agent panel](../integrations/agent-panel.md)).
@@ -97,4 +97,4 @@ Sniper는 로컬 루트 CA 하나를 만들어 재시작 뒤에도 재사용한�
 ## 알려진 트레이드오프
 
 - 요청 본문은 업스트림으로 넘기기 전에 메모리에 전부 모은다.
-- HTTPS MITM의 클라이언트 구간은 HTTP/1.1로 통신한다.
+- HTTPS MITM의 클라이언트 구간은 HTTP/1.1로 통신한다. gRPC 클라이언트처럼 HTTP/2만 제시하는 클라이언트는 예외다.

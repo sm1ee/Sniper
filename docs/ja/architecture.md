@@ -49,7 +49,7 @@ flowchart LR
 - `src/session_ports.rs`：アクティブセッションにかかわらず指定の1セッションへ記録するループバックプロキシポート。複数セッションの並行キャプチャを実現します。開いたポートはそのセッション唯一の書き込み可能コンテキストを保持し、リクエストがそれを直接使います。ポート番号は18081から順に1度だけ割り当てられ、セッション削除まで `session-ports.json` に保持されます。また、Sniper自身へのループバック接続を防ぐ各ガードが参照する「Sniper自身のリスナー一覧」も管理します。設計の詳細は [セッションポートの設計](../superpowers/specs/2026-11-19-session-proxy-ports-design.md) にあります。
 - `src/model.rs`：プロキシ、API、その他ツールが共有するトランザクションスキーマ。
 - `src/scanner.rs`：パッシブ脆弱性スキャナー。
-- `src/intercept.rs`、`src/match_replace.rs`：リクエストInterceptキューとMatch & Replaceルール。
+- `src/intercept.rs`、`src/match_replace.rs`：リクエストInterceptキューとReplaceルール。
 - `src/fuzzer.rs`、`src/websocket.rs`：ペイロードFuzzerエンジンとWebSocketキャプチャ。
 - `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP・UDPリレー。各セッションのリスナーがループバック（または許可された端末向けには全インターフェース）で1つのターゲットへ中継し、SniperのCAによるTLS復号にも対応します。TLSでもHTTPでもないCONNECTトンネルおよびパススルートンネルをプロキシから引き継ぎます（`src/proxy.rs` の `serve_connect_tunnel`）。双方向の読み込みを有界プレビュー付きで記録し、Interceptでの保留や会話のリプレイを提供し、接続ごとにセッション配下の `tcp-history/` へ保存します。
 - `src/agent.rs`、`src/agent/run.rs`、`web/agent.js`：セッション横で動くエージェント。インストール済みのClaude CodeまたはCodexを、それ自身のツールを無効にして実行します。エージェントは実行ごとのトークンを使い、`sniper-cli mcp` 経由でのみSniperにアクセスします。送信の可否はセッションの設定、Scope、ユーザーの回答からサーバーが決め、送信直前にもう一度確認します。詳細は [Agent panel](../integrations/agent-panel.md) を参照してください。
@@ -97,4 +97,4 @@ SniperはローカルのルートCAを1つ生成し、再起動をまたいで�
 ## 既知のトレードオフ
 
 - リクエストボディは上流へ転送する前にすべてメモリ上に収集します。
-- HTTPS MITMのクライアント側はHTTP/1.1で通信します。
+- HTTPS MITMのクライアント側はHTTP/1.1で通信します。gRPCクライアントのようにHTTP/2だけを提示するクライアントは例外です。

@@ -49,7 +49,7 @@ flowchart LR
 - `src/session_ports.rs`：按会话分配的回环代理端口，无论当前活动会话是谁都直接写入所属会话，从而支持多会话并行抓包。每个已开启端口持有该会话唯一的可写上下文，请求直接使用该上下文。端口号从 18081 起一次性分配，保存在 `session-ports.json` 中直至会话删除。该模块还维护 Sniper 自身监听器的唯一列表，所有防止连接回环回 Sniper 的守卫逻辑都读取此列表。设计细节见 [会话端口设计](../superpowers/specs/2026-11-19-session-proxy-ports-design.md)。
 - `src/model.rs`：代理、API 与其他工具共用的事务数据模型。
 - `src/scanner.rs`：被动漏洞扫描器。
-- `src/intercept.rs`、`src/match_replace.rs`：请求拦截队列与匹配替换规则。
+- `src/intercept.rs`、`src/match_replace.rs`：请求拦截队列与 Replace 规则。
 - `src/fuzzer.rs`、`src/websocket.rs`：Payload Fuzzer 引擎与 WebSocket 捕获。
 - `src/tcp_capture.rs`、`web/tcp-capture.js`：TCP 与 UDP 中继。每个会话的监听器各自中继到一个目标，默认监听回环，在允许指定设备时可监听所有网卡，并可用 Sniper 的 CA 解密 TLS。代理会将非 TLS 且非 HTTP 的 CONNECT 隧道以及透传隧道交给它（`src/proxy.rs` 中的 `serve_connect_tunnel`）。它按有界预览记录双向读取、为 Intercept 暂留读取片段、支持对话重放，并在会话的 `tcp-history/` 下按连接各存一条记录。
 - `src/agent.rs`、`src/agent/run.rs`、`web/agent.js`：会话旁运行的代理程序。Sniper 运行已安装的 Claude Code 或 Codex，并关闭其自带工具；它只能凭该次运行的令牌通过 `sniper-cli mcp` 访问 Sniper。能否发送由服务端根据会话设置、Scope 和用户的答复决定，并在发送前再次检查，见 [Agent panel](../integrations/agent-panel.md)。
@@ -97,4 +97,4 @@ Sniper 生成一枚本地根 CA 并在重启间复用。GUI 与 `sniper` 主机�
 ## 已知权衡
 
 - 请求正文会先完整收集，再转发给上游。
-- HTTPS MITM 在客户端侧使用 HTTP/1.1。
+- HTTPS MITM 在客户端侧使用 HTTP/1.1，只提供 HTTP/2 的客户端（如 gRPC 客户端）除外。

@@ -329,7 +329,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 - Sniper 只能捕获走代理的客户端流量。
 - 启用证书固定（certificate pinning）的应用会拒绝 Sniper 的根 CA。在 **Capture ▸ Settings** 的 **TLS passthrough** 中加入其主机名，即可不解密直接透传。HTTP 历史中请求数旁的 **hosts not read** 会列出应用拒绝证书或断开连接的主机，并可在那里直接透传。`sniper-cli capture http unread` 输出同一列表。
-- MITM 路径面向客户端侧使用 HTTP/1.1，不适合排查 HTTP/2 专有问题。
+- MITM 路径面向客户端侧使用 HTTP/1.1，只提供 HTTP/2 的客户端（如 gRPC 客户端）除外。因此不适合排查浏览器的 HTTP/2 专有问题。
 - `sniper-cli manifest` 列出 CLI 支持的全部操作；历史视图的 In scope 开关和 Tools 标签页不在其中。
 - Findings 仅来自对已捕获流量的被动扫描，不会自行爬取或探测目标。同一主机、端点或值的同类问题只列出一条，并链接到首次出现的请求。
 
