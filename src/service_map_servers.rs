@@ -21,7 +21,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use regex::{Regex, RegexSet};
 
 use crate::service_map_libraries::Detection;
@@ -1537,9 +1537,12 @@ impl AnchorPrefilter {
                 None => unanchored.push(idx),
             }
         }
+        // The library takes the slow kind for more than 100 literals, to save
+        // memory. This is a megabyte at most, and every captured body is read by it.
         let exact = (!exact_lits.is_empty()).then(|| {
             let ac = AhoCorasickBuilder::new()
                 .match_kind(MatchKind::Standard)
+                .kind(Some(AhoCorasickKind::DFA))
                 .build(&exact_lits)
                 .expect("valid exact anchor automaton");
             (ac, exact_owners)
@@ -1548,6 +1551,7 @@ impl AnchorPrefilter {
             let ac = AhoCorasickBuilder::new()
                 .ascii_case_insensitive(true)
                 .match_kind(MatchKind::Standard)
+                .kind(Some(AhoCorasickKind::DFA))
                 .build(&folded_lits)
                 .expect("valid folded anchor automaton");
             (ac, folded_owners)
@@ -3538,6 +3542,15 @@ mod tests {
             remembered(),
             "a value that is new on every response must not empty the table"
         );
+    }
+
+    // One literal over 100 made the library take the kind that reads five times
+    // slower, and it read every captured body.
+    #[test]
+    fn the_rules_for_bodies_are_looked_for_by_the_fast_kind() {
+        let (literals, _) = BODIES.prefilter.exact.as_ref().unwrap();
+        assert_eq!(literals.kind(), AhoCorasickKind::DFA);
+        assert!(literals.memory_usage() < 2 << 20);
     }
 
     #[test]
