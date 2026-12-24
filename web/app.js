@@ -14067,8 +14067,14 @@ async function openFinding(id) {
   if (state._hiddenFindings) showHiddenFindings(false);
   openAgentScreen("findings");
   await loadFindings();
+  const isIn = (list) => list?.some((finding) => finding.id === id);
+  if (sessionId === currentSessionId() && !isIn(findingsData)) {
+    await showHiddenFindings(true);
+    // Not hidden either: it stands past the end of the list.
+    if (sessionId === currentSessionId() && !isIn(state._hiddenFindings)) await showHiddenFindings(false);
+  }
   if (sessionId !== currentSessionId()) return;
-  if (!state._findingsEntries?.some((finding) => finding.id === id)) {
+  if (!isIn(state._findingsEntries)) {
     for (const filter of [els.findingsFilterSeverity, els.findingsFilterCategory, els.findingsFilterSearch]) if (filter) filter.value = "";
   }
   selectedFindingId = id;

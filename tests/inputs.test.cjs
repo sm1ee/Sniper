@@ -114,15 +114,20 @@ test("Stop ends it, and an error is said", async () => {
   assert.deepEqual([it.signal.aborted, it.closes], [true, 1]);
 });
 
-function findings(listed) {
+function findings(listed, { shown = listed, hidden = [] } = {}) {
   const calls = [];
   const filter = (value) => ({ value });
   const els = { findingsFilterSeverity: filter("high"), findingsFilterCategory: filter(""), findingsFilterSearch: filter("jwt") };
   const context = {
-    calls, els, selectedFindingId: null, state: { _findingsEntries: listed, _hiddenFindings: null },
+    calls, els, selectedFindingId: null, findingsData: listed, state: { _findingsEntries: shown, _hiddenFindings: null },
     currentSessionId: () => "s1",
     openAgentScreen: (name) => calls.push(name),
     loadFindings: async () => {},
+    showHiddenFindings: async (on) => {
+      calls.push(on ? "hidden" : "others");
+      context.state._hiddenFindings = on ? hidden : null;
+      context.state._findingsEntries = on ? hidden : shown;
+    },
     renderFindings: () => calls.push("render"),
     updateFindingsSelection: (id) => calls.push(`select ${id}`),
     loadFindingDetail: (id) => calls.push(`read ${id}`),
@@ -135,8 +140,19 @@ test("a finding opens, also where a filter leaves it out", async () => {
   await there.openFinding("f1");
   assert.deepEqual([...there.calls], ["findings", "render", "select f1", "read f1"]);
   assert.equal(there.els.findingsFilterSeverity.value, "high");
-  const filtered = findings([]);
+  const filtered = findings([{ id: "f1" }], { shown: [] });
   await filtered.openFinding("f1");
   assert.deepEqual([filtered.els.findingsFilterSeverity.value, filtered.els.findingsFilterSearch.value], ["", ""]);
   assert.equal(filtered.calls.at(-1), "read f1");
+});
+
+// Check inputs found again what the person had hidden: its line closed the
+// dialog and led to a list without it.
+test("a hidden finding opens under Hidden, and one that is not there leaves the others on screen", async () => {
+  const hidden = findings([{ id: "f2" }], { hidden: [{ id: "f1" }] });
+  await hidden.openFinding("f1");
+  assert.deepEqual([...hidden.calls], ["findings", "hidden", "render", "select f1", "read f1"]);
+  const gone = findings([{ id: "f2" }]);
+  await gone.openFinding("f1");
+  assert.deepEqual([...gone.calls].slice(0, 4), ["findings", "hidden", "others", "render"]);
 });
