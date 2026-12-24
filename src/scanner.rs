@@ -20,7 +20,9 @@ use crate::{
     recheck::{Checked, FindingCheck, Outcome},
 };
 
+mod failures;
 pub(crate) mod jwt_secrets;
+mod leaks;
 pub(crate) mod returned_input;
 pub(crate) mod sent_links;
 
@@ -776,7 +778,10 @@ const API_KEY_PATTERN: &str = "API Key/Secret pattern detected in response";
 fn is_one_cause_for_a_site(finding: &ScannerFinding) -> bool {
     finding.rule_id.is_empty()
         && match (finding.category.as_str(), finding.title.as_str()) {
-            ("disclosure", INTERNAL_IP | API_KEY_PATTERN) => false,
+            (
+                "disclosure",
+                INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
+            ) => false,
             ("disclosure" | "jwt", _) | ("info", API_DESCRIPTION) => true,
             _ => false,
         }
@@ -839,9 +844,11 @@ fn finding_scope(finding: &ScannerFinding) -> String {
     }
     match (finding.category.as_str(), finding.title.as_str()) {
         // Each page of a list has other values.
-        ("disclosure", INTERNAL_IP | API_KEY_PATTERN) | ("info", "Email address in response") => {
-            endpoint()
-        }
+        (
+            "disclosure",
+            INTERNAL_IP | API_KEY_PATTERN | leaks::TEMPORARY_AWS_KEY | leaks::RESIDENT_NUMBER,
+        )
+        | ("info", "Email address in response") => endpoint(),
         // Each sign-in makes another token; its detail names the claims.
         ("jwt", NO_EXPIRATION) => finding.detail.clone(),
         ("disclosure" | "jwt", _) => finding.evidence.clone(),
@@ -861,6 +868,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         ("error", title) if not_found_stack_trace(title, &finding.detail) => String::new(),
         // One handler writes them all.
         ("error", "Internal server error detail in error response") => String::new(),
+        ("error", title) if title.ends_with("debug page in response") => String::new(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
         ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
@@ -2015,6 +2023,11 @@ fn analyze_jwt(
         ));
     }
 
+    let claims = leaks::secret_claims(&payload);
+    if !claims.is_empty() {
+        findings.push(leaks::secret_claims_finding(record, token, &claims));
+    }
+
     // Check expiration
     if payload.get("exp").is_none() {
         let mut claims: Vec<&str> = payload
@@ -2566,6 +2579,67 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             "Slack Webhook URL",
             Severity::High,
         ),
+        (
+            r"xapp-\d-[A-Z0-9]{9,}-\d{10,}-[a-f0-9]{64}",
+            "Slack app token",
+            Severity::High,
+        ),
+        // ── Other keys with a form of their own ──
+        (
+            r"GOCSPX-[A-Za-z0-9_-]{28}",
+            "Google OAuth client secret",
+            Severity::High,
+        ),
+        (
+            r"\bwhsec_[A-Za-z0-9+/]{32,}",
+            "Stripe webhook secret",
+            Severity::High,
+        ),
+        (
+            r"\bsk-(?:admin-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20})T3BlbkFJ[A-Za-z0-9_-]{20,}",
+            "OpenAI API Key",
+            Severity::Critical,
+        ),
+        (
+            r"\bsk\.eyJ[A-Za-z0-9_-]{40,}\.[A-Za-z0-9_-]{22}",
+            "Mapbox secret token",
+            Severity::High,
+        ),
+        (
+            r"sntry(?:u_[a-f0-9]{64}|s_eyJ[A-Za-z0-9+/=_-]{60,})",
+            "Sentry auth token",
+            Severity::High,
+        ),
+        (
+            r"PMAK-[a-f0-9]{24}-[a-f0-9]{34}",
+            "Postman API Key",
+            Severity::High,
+        ),
+        (
+            r"\bpat[A-Za-z0-9]{14}\.[a-f0-9]{64}\b",
+            "Airtable token",
+            Severity::High,
+        ),
+        (
+            r"xkeysib-[a-f0-9]{64}-[A-Za-z0-9]{16}",
+            "Brevo API Key",
+            Severity::High,
+        ),
+        (
+            r"\b[0-9a-f]{32}-us[0-9]{1,2}\b",
+            "Mailchimp API Key",
+            Severity::High,
+        ),
+        (
+            r"\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_-]{60,}",
+            "Terraform Cloud token",
+            Severity::High,
+        ),
+        (
+            r"cloudinary://[0-9]{15}:[A-Za-z0-9_-]{27}@[a-z0-9_-]+",
+            "Cloudinary URL",
+            Severity::High,
+        ),
         // ── Generic secrets ──
         (
             r#"(?i)\b(?:api[_-]?key|apikey|api[_-]?secret)\b["']?\s*[:=]\s*["']?([A-Za-z0-9_\-]{20,})"#,
@@ -2685,6 +2759,11 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         (
             r#"redis://[^\s'"]{10,}"#,
             "Redis connection string",
+            Severity::High,
+        ),
+        (
+            r#"amqps?://[^\s'"]{10,}"#,
+            "AMQP connection string",
             Severity::High,
         ),
         // ── Package registry tokens ──
@@ -2990,6 +3069,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 
     let mut target_repetitions = None;
     let mut token_grant = None;
+    let aws_key = leaks::aws_key(body);
     // A connection string's password is reported with the string it opens.
     let connections = if candidate[conn_idx] && body.as_bytes().contains(&b';') {
         connection_string_password_matches(body)
@@ -3006,6 +3086,14 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         }
         if let Some(re) = &COMPILED[idx] {
             let listed = findings.len();
+            let of_an_account = label == "Private Key"
+                && re
+                    .find(body)
+                    .is_some_and(|m| leaks::is_a_service_account(body, m.start()));
+            let label = match of_an_account {
+                true => "Google Cloud service account key",
+                false => label,
+            };
             let title = format!("{label} detected in response");
             let detail = format!(
                 "{label} found in response body. This may expose sensitive information to clients."
@@ -3024,6 +3112,13 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 let Some(m) = captures.get(0) else {
                     continue;
                 };
+                // Reported with its ID.
+                if aws_key
+                    .as_ref()
+                    .is_some_and(|(_, secret)| m.range().contains(&secret.start))
+                {
+                    continue;
+                }
                 if is_generic_secret_label(label)
                     && !generic_secret_candidate_looks_like_secret(&captures)
                 {
@@ -3158,6 +3253,12 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     }
     if candidate[ip_idx] {
         check_internal_ip_disclosure(record, body, findings);
+    }
+    if let Some((id, _)) = aws_key {
+        findings.push(leaks::aws_key_finding(record, body, id));
+    }
+    if !script {
+        findings.extend(leaks::resident_numbers(record, response));
     }
 }
 
@@ -3889,6 +3990,7 @@ fn is_database_connection_label(label: &str) -> bool {
             | "PostgreSQL connection string"
             | "MySQL connection string"
             | "Redis connection string"
+            | "AMQP connection string"
     )
 }
 
@@ -4224,8 +4326,12 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
 
     // Only check 4xx/5xx responses
     let status = record.status.unwrap_or(0);
+    let shown = failures::finding(record, response);
     if status < 400 {
-        check_success_error_signatures(record, response, findings);
+        match shown {
+            Some(shown) => findings.push(shown),
+            None => check_success_error_signatures(record, response, findings),
+        }
         return;
     }
 
@@ -4241,6 +4347,14 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     {
         return;
     }
+    // The errors below are of more databases, and say which.
+    let shown = match shown {
+        Some(shown) if shown.title != failures::DATABASE => {
+            findings.push(shown);
+            return;
+        }
+        shown => shown,
+    };
     // An error page that names the URL it could not serve repeats the words in
     // it: `/error_mysql` is the client's word, not the server's.
     let body_lower = without_request_target(record, body.to_ascii_lowercase());
@@ -4437,9 +4551,10 @@ fn check_error_messages(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 finding.location = Some(location_for_line(record, "response", line));
             }
             findings.push(finding);
-            break; // One finding per response is enough
+            return; // One finding per response is enough
         }
     }
+    findings.extend(shown);
 }
 
 /// PHP printing a warning or an error into a page, in its own markup, with

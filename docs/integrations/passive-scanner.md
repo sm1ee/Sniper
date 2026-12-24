@@ -109,6 +109,24 @@ finding for the site that gets such an address of a host in Scope. The evidence
 names the parameter and the page, without the value. The identity provider, hosts
 in a Scope that you set, and requests you send from Sniper do not count.
 
+## Errors of the server
+
+The `error` rule names the debug page of Django, Werkzeug, Laravel, Symfony,
+Rails and ASP.NET, a stack trace of Node.js, Go, Ruby, PHP, Java, .NET and
+Python, and an error of a database or a template engine such as Jinja2 or Twig.
+A page that was served counts only when the request sent a sign that breaks a
+query or a template, such as `'` or `{{`: an article quotes these errors too.
+
+## Keys and personal data
+
+The `disclosure` rule knows the keys of about sixty services by their form. An
+AWS key ID counts only with its secret beside it, and the temporary credentials
+that Cognito gives an app are **Low**. A Korean resident registration number is
+told by its date and its last digit; one is **Medium**, those of more people are
+**High**, and the finding does not repeat it. The numbers given out since October
+2020 have no such digit and are not found. The `jwt` rule names the claims of a
+token that hold a password, a key or a password hash.
+
 ## `call` operations
 
 The operations are `scanner.config.get`, `scanner.config.set_enabled`,
