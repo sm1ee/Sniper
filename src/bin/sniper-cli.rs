@@ -3452,7 +3452,7 @@ struct ServiceMapOpenApiArgs {
     /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other is refused.
     #[arg(long)]
     session_id: Uuid,
-    /// Exact canonical HTTP(S) origin to describe.
+    /// Exact canonical HTTP(S) origin to describe, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
 }
@@ -3478,7 +3478,7 @@ struct ServiceMapParametersArgs {
     /// UUID of a session that receives traffic now: the active one, or one with its own port open. Any other returns unavailable.
     #[arg(long)]
     session_id: Uuid,
-    /// Exact canonical HTTP(S) origin of the endpoint.
+    /// Exact canonical HTTP(S) origin of the endpoint, such as https://example.com.
     #[arg(long, value_parser = parse_service_map_origin)]
     origin: String,
     /// The endpoint's exact method, such as GET or POST.
@@ -11693,7 +11693,7 @@ async fn main() {
                     operation.as_str(),
                     "capture.http.upstream_peer.get" | "capture.http.upstream_peer.set"
                 ) {
-                clap::Error::raw(error.kind(), "Invalid command arguments; inspect the command's --help or input schema. Argument values are omitted.")
+                without_values(&error)
             } else if raw_args.iter().any(|arg| arg.to_str().is_none()) {
                 clap::Error::raw(
                     clap::error::ErrorKind::InvalidUtf8,
@@ -21357,6 +21357,33 @@ fn write_stdout_bytes(stdout: &mut io::StdoutLock<'_>, bytes: &[u8]) -> Result<(
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
         Err(error) => Err(error).context("failed to write stdout"),
     }
+}
+
+/// Names the arguments that a command lacks or refuses, and gives nothing of
+/// what was typed: the reason that clap has can hold a bit of it.
+fn without_values(error: &clap::Error) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    const LOOK: &str = "inspect the command's --help or input schema.";
+    // For the other kinds clap calls it what was typed.
+    let is_its_name = matches!(
+        error.kind(),
+        ErrorKind::MissingRequiredArgument
+            | ErrorKind::ValueValidation
+            | ErrorKind::InvalidValue
+            | ErrorKind::ArgumentConflict
+    );
+    let names = match error.get(ContextKind::InvalidArg).filter(|_| is_its_name) {
+        Some(ContextValue::String(name)) => format!(": {name}"),
+        Some(ContextValue::Strings(names)) => format!(": {}", names.join(", ")),
+        _ => String::new(),
+    };
+    let text = match error.kind() {
+        ErrorKind::MissingRequiredArgument => format!("Missing command arguments{names}; {LOOK}"),
+        _ => {
+            format!("Invalid command arguments{names}; {LOOK} Argument values are omitted.")
+        }
+    };
+    clap::Error::raw(error.kind(), text)
 }
 
 fn clap_error_payload(error: &clap::Error) -> CliErrorPayload {
