@@ -205,14 +205,14 @@ async fn holds(
     })
 }
 
-fn is_cut(record: &TransactionRecord) -> bool {
+pub(crate) fn is_cut(record: &TransactionRecord) -> bool {
     let response = record.response.as_ref();
     record.cut_off().is_some() || response.is_some_and(|it| it.preview_truncated)
 }
 
 /// Whether a page has a field for a password. A page to sign in on can come with
 /// status 200.
-fn asks_password(record: &TransactionRecord) -> bool {
+pub(crate) fn asks_password(record: &TransactionRecord) -> bool {
     let body = record.response.as_ref().map(|it| it.text_or_bytes());
     let body = body.unwrap_or_default().to_ascii_lowercase();
     let fields = ["type=\"password\"", "type='password'", "type=password"];

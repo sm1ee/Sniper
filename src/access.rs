@@ -35,6 +35,7 @@ use crate::{
     state::AppState,
 };
 
+pub(crate) mod change;
 pub(crate) mod plan;
 pub mod verdict;
 
@@ -266,6 +267,26 @@ fn session_load_error(error: anyhow::Error) -> ApiError {
     (StatusCode::INTERNAL_SERVER_ERROR, why)
 }
 
+/// The request of History with this id or number.
+async fn named(session: &SessionContext, request: &str) -> Result<Uuid, String> {
+    let request = request.trim().trim_start_matches('#');
+    match (Uuid::parse_str(request), request.parse()) {
+        (Ok(id), _) => Ok(id),
+        (_, Ok(number)) => match session.store.numbered(number).await {
+            Some(record) => Ok(record.id),
+            None => Err(format!("History does not have request {number}.")),
+        },
+        _ => Err("A request is named by its id or its number.".to_string()),
+    }
+}
+
+/// The number of a request, which comes with its place in History.
+async fn number_of(session: &SessionContext, id: Option<Uuid>) -> Option<u64> {
+    let number = |record: &TransactionRecord| Some(record.sequence);
+    let numbers = session.store.read_without_bodies(&[id], number).await;
+    numbers.into_iter().next().flatten()
+}
+
 #[derive(Deserialize)]
 pub struct SessionQuery {
     pub session_id: Uuid,
@@ -315,15 +336,7 @@ impl StartCheck {
         }
         let mut ids = Vec::with_capacity(self.requests.len());
         for request in &self.requests {
-            let request = request.trim().trim_start_matches('#');
-            ids.push(match (Uuid::parse_str(request), request.parse()) {
-                (Ok(id), _) => id,
-                (_, Ok(number)) => match session.store.numbered(number).await {
-                    Some(record) => record.id,
-                    None => return Err(format!("History does not have request {number}.")),
-                },
-                _ => return Err("A request is named by its id or its number.".to_string()),
-            });
+            ids.push(named(session, request).await?);
         }
         let mut plan = Plan::of(session, &state.sign_ins, &ids).await;
         if self.preview && self.accounts.is_empty() {
@@ -758,11 +771,7 @@ impl Run {
             Ok(record) => Some(record.id),
             Err(error) => error.record().map(|record| record.id),
         };
-        // The number comes with its place in History.
-        let number = |record: &TransactionRecord| Some(record.sequence);
-        let store = &self.session.store;
-        let numbers = store.read_without_bodies(&[id], number).await;
-        let number = numbers.into_iter().next().flatten();
+        let number = number_of(&self.session, id).await;
         let record = match sent {
             Ok(record) => record,
             Err(error) => {

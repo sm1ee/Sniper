@@ -28,7 +28,7 @@ pub enum Verdict {
 pub(super) const SIGNED_OUT: &str = "Looks signed out";
 pub(super) const CUT_OFF: &str = "The answer did not come whole";
 pub(super) const OWNERS_TOKEN: &str = "The request has the owner's CSRF token";
-const OWN_DIFFER: &str = "The owner's own answers differ";
+pub(super) const OWN_DIFFER: &str = "The owner's own answers differ";
 
 /// Whether an answer can be a refusal of the token against forgery that a
 /// request still has of the owner, and so say nothing of the account. Laravel
@@ -188,13 +188,13 @@ fn compared(
 }
 
 /// The headers say who asked and when, and nothing of the data.
-fn in_body(found: &Comparison) -> impl Iterator<Item = &Change> {
+pub(super) fn in_body(found: &Comparison) -> impl Iterator<Item = &Change> {
     found.changes.iter().filter(|it| it.part == Part::Body)
 }
 
 /// Whether a change lies in what changes by itself. One of no length is
 /// something that is not there: what stands beside a clock is no part of it.
-fn holds(own: &Range<usize>, change: &Range<usize>) -> bool {
+pub(super) fn holds(own: &Range<usize>, change: &Range<usize>) -> bool {
     if own == change {
         return true;
     }
@@ -228,7 +228,7 @@ fn is_reordered(owner: Option<&str>, other: &TransactionRecord) -> bool {
 
 /// Whether a field says how long the answer took. Two answers have the same few
 /// milliseconds often enough, so what the owner got does not show that it moves.
-fn is_time_spent(at: &str) -> bool {
+pub(super) fn is_time_spent(at: &str) -> bool {
     let name = at.rsplit('.').next().unwrap_or_default();
     matches!(
         &*plain(name),
@@ -244,7 +244,7 @@ fn is_time_spent(at: &str) -> bool {
 
 /// Whether a value is the token of a page or a form, by what is written beside
 /// it. Each session has its own, and it is no part of the data.
-fn is_of_a_form(body: &[u16], value: &Range<usize>) -> bool {
+pub(super) fn is_of_a_form(body: &[u16], value: &Range<usize>) -> bool {
     const NEAR: usize = 120;
     let ends = |unit: &u16| "<>{},;".encode_utf16().any(|end| end == *unit);
     let before = &body[value.start.saturating_sub(NEAR)..value.start];
@@ -362,7 +362,7 @@ fn is_of_the_envelope(name: &str) -> bool {
 }
 
 /// `page_size` and `pageSize` are one name.
-fn plain(name: &str) -> String {
+pub(super) fn plain(name: &str) -> String {
     name.to_ascii_lowercase().replace(['_', '-'], "")
 }
 

@@ -1103,6 +1103,34 @@ enum AccessCommand {
     Show(SessionItemIdArgs),
     /// Stop a check. What it has done stays.
     Stop(SessionItemIdArgs),
+    /// Send the POST, PUT, PATCH or DELETE of a Replay tab once, and see by a
+    /// GET before and after it whether something changed. With --dry-run, say
+    /// what it can look at.
+    Change(AccessChangeArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct AccessChangeArgs {
+    /// The Replay tab with the request that can change data
+    #[arg(long)]
+    tab_id: String,
+    /// The captured GET that shows it, by its ID or its number in HTTP history;
+    /// the first that --dry-run lists unless given
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    look: Option<String>,
+    /// The saved sign-in to send it as (`sign-in list`); as the tab has it
+    /// unless given
+    #[arg(long = "as", value_name = "NAME", conflicts_with = "signed_out")]
+    #[serde(rename = "as")]
+    account: Option<String>,
+    /// Send it without a sign-in
+    #[arg(long)]
+    signed_out: bool,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -1158,6 +1186,7 @@ impl AccessCommand {
             Self::List(_) => "access.list",
             Self::Show(_) => "access.show",
             Self::Stop(_) => "access.stop",
+            Self::Change(_) => "access.change",
         }
     }
 
@@ -1166,11 +1195,17 @@ impl AccessCommand {
             Self::Check(args) => json_preview(args),
             Self::List(args) => json_preview(args),
             Self::Show(args) | Self::Stop(args) => json_preview(args),
+            Self::Change(args) => json_preview(args),
         }
     }
 
     fn api_preview(&self) -> Value {
         match self {
+            Self::Change(_) => {
+                let note =
+                    json!({ "note": "sends the request of the tab once, and a GET around it" });
+                api_preview("POST", ACCESS_CHANGE, Some(note))
+            }
             Self::Check(args) => {
                 let body = args.body(args.session_id, &args.requests);
                 api_preview("POST", ACCESS_CHECKS, Some(body))
@@ -1193,9 +1228,11 @@ impl AccessCommand {
 }
 
 const ACCESS_CHECKS: &str = "/api/access/checks";
+const ACCESS_CHANGE: &str = "/api/access/change";
 
 async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
     let session_id = match &command {
+        AccessCommand::Change(args) => args.session_id,
         AccessCommand::Check(args) => args.session_id,
         AccessCommand::List(args) => args.session_id,
         AccessCommand::Show(args) | AccessCommand::Stop(args) => args.session_id,
@@ -1228,6 +1265,19 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
             let path = format!("{ACCESS_CHECKS}/{}/stop", args.id);
             let body = json!({ "session_id": session_id });
             api.post_json(&path, &body).await?
+        }
+        AccessCommand::Change(args) => {
+            let workspace = load_workspace_state(&api, session_id).await?;
+            let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
+            ensure_http_replay_tab(tab, &args.tab_id)?;
+            let (request, target, http_version) = replay_tab_request(tab)?;
+            let body = json!({
+                "session_id": workspace.session_id, "request": request, "target": target,
+                "http_version": http_version, "source_transaction_id": tab.source_transaction_id,
+                "as": args.account, "signed_out": args.signed_out, "look": args.look,
+                "preview": args.dry_run,
+            });
+            api.post_json_long(ACCESS_CHANGE, &body).await?
         }
     };
     print_json(&answer)
@@ -5242,6 +5292,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("access.list", "access list", "List the checks of access in a session, the newest first, without their endpoints.", Read, false, &[], vec![json!({})]);
         ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
+        ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET that shows the data. It goes out as its owner twice, then the write once, then the GET again: 4 requests, none of them repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the GETs and the accounts that fit, and sends nothing.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118})]);
         ("vulndata.status", "vulndata status", "Read the vulnerability data: for retire.js (Apache-2.0), CISA KEV (CC0) and FIRST EPSS, when each last loaded (fetched_at), from a download or an import (origin), its size and SHA-256 and the last error; whether the daily update is on and an update is running; and the revision of the loaded index, null until retire.js loaded once; KEV and EPSS only mark its advisories. verified is always false: no source signs its file, so TLS is the only check. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("vulndata.update", "vulndata update", "Fetch all three sources now, due or not and with the daily update off too: one request each to raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, through the environment's proxy. Nothing about any target is sent. A file over its limit or that does not parse keeps the previous one and shows in status as error. Waits until the update ends.", Write, true, &[], vec![json!({})]);
         ("vulndata.import", "vulndata import --file <path>", "Load a jsrepository-v4.json, known_exploited_vulnerabilities.json or EPSS .csv(.gz) file from this machine, at most 16 MiB, for networks that cannot reach the hosts. Sniper tells which source it is and checks it as a download; the next successful fetch replaces it.", Write, true, &["file"], vec![json!({"file":"known_exploited_vulnerabilities.json"})]);
@@ -7273,6 +7324,13 @@ fn access_input_schema(operation: &str) -> Option<Value> {
         "access.show" | "access.stop" => json!({
             "id":{"type":"string","format":"uuid","description":"The id of the check, from access.check or access.list."}
         }),
+        "access.change" => json!({
+            "tab_id":{"type":"string","minLength":1,"description":"The Replay tab with the request, from replay.list."},
+            "look":{"type":["string","integer","null"],"description":"The captured GET that shows the data, by its number in HTTP history or its ID. Omitted or null is the first that dry_run lists: the newest of the same path, then of the path above it."},
+            "as":{"type":["string","null"],"minLength":1,"description":"The saved sign-in to send the request as, from sign_in.list. Omitted or null sends it as the tab has it."},
+            "signed_out":{"type":"boolean","description":"Send the request without a sign-in. Not with as."},
+            "dry_run":{"type":"boolean","description":"Give the GETs to look at and the accounts that fit, and send nothing."}
+        }),
         "access.check" => json!({
             "requests":{"type":"array","items":{"type":["string","integer"]},"description":"Captured requests, each by its number in HTTP or its ID. Not with a filter."},
             "query":{"type":"string","minLength":1,"description":"With the other filters, chooses every request that has all of them, as in capture.http.select."},
@@ -7292,6 +7350,7 @@ fn access_input_schema(operation: &str) -> Option<Value> {
     properties["session_id"] = session;
     let required = match operation {
         "access.show" | "access.stop" => json!(["id"]),
+        "access.change" => json!(["tab_id"]),
         _ => json!([]),
     };
     Some(
@@ -8135,6 +8194,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "sign_in.save" => "request name session_id",
         "sign_in.update" | "sign_in.remove" => "name",
         "access.check" => "session_id requests query method host status status_range since mime as signed_out delay dry_run",
+        "access.change" => "tab_id look as signed_out session_id dry_run",
         "access.list" => "session_id",
         "access.show" | "access.stop" => "id session_id",
         "capture.browser.list" => "",
@@ -9894,6 +9954,23 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 dry_run: call_bool(operation, input, "dry_run")?,
             }),
         },
+        "access.change" => {
+            let look: Option<Value> = call_optional(operation, input, "look")?;
+            let args = AccessChangeArgs {
+                tab_id: call_required(operation, input, "tab_id")?,
+                look: look.map(|it| it.as_str().map_or_else(|| it.to_string(), str::to_string)),
+                account: call_optional(operation, input, "as")?,
+                signed_out: call_bool(operation, input, "signed_out")?,
+                session_id: call_optional(operation, input, "session_id")?,
+                dry_run: call_bool(operation, input, "dry_run")?,
+            };
+            if args.account.is_some() && args.signed_out {
+                bail!("operation `{operation}` takes one of `as` and `signed_out`");
+            }
+            Command::Access {
+                command: AccessCommand::Change(args),
+            }
+        }
         "access.list" => Command::Access {
             command: AccessCommand::List(call_session_id(operation, input)?),
         },
@@ -11381,7 +11458,9 @@ async fn run(cli: Cli) -> Result<()> {
     // count.
     let counts = match &mut command {
         Command::Access {
-            command: AccessCommand::Check(AccessCheckArgs { dry_run: asked, .. }),
+            command:
+                AccessCommand::Check(AccessCheckArgs { dry_run: asked, .. })
+                | AccessCommand::Change(AccessChangeArgs { dry_run: asked, .. }),
         }
         | Command::Capture {
             command:

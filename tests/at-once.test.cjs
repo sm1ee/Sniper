@@ -108,7 +108,8 @@ test("what the server refuses is said, and can be sent again", async () => {
 test("Replay gives the requests of its tabs, each with its target and version", () => {
   const opened = [], toasts = [], reported = [];
   const field = (value) => ({ value, reportValidity() { reported.push(this.value); } });
-  const { sendReplayTabsAtOnce, els } = loadFunctions(["sendReplayTabsAtOnce"], {
+  const { sendReplayTabsAtOnce, els } = loadFunctions(["sendReplayTabsAtOnce", "replayTabSend", "replaySendLine", "replayDialogHost"], {
+    askForFinding() {},
     SniperAtOnce: { MOST: 50, open: (app, what) => opened.push(what) }, document: {}, currentSessionId() {}, jumpToTransaction() {},
     createDefaultEditableRequest: () => ({}),
     parseEditableRawRequest: (text) => ({ scheme: "https", host: "shop.example.com", method: "GET", path: text, preview_truncated: text === "/cut" }),

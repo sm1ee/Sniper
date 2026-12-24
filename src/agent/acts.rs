@@ -15,7 +15,10 @@ use uuid::Uuid;
 
 use super::{hidden, Outgoing};
 use crate::{
-    access::StartCheck,
+    access::{
+        change::{CheckChange, NO_LOOK},
+        StartCheck,
+    },
     api::{keep_held_destination, names_a_server},
     at_once::{AtOncePayload, AtOnceRequest},
     browser::{
@@ -929,6 +932,48 @@ async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Res
     .detail(detail)
     .on("access")
     .sending(sends);
+    act.always_asks = true;
+    Ok(act)
+}
+
+/// The card for the one write of Check change, and the GET around it.
+async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
+    let asked: CheckChange = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let look = plan.looks.first().ok_or(NO_LOOK)?;
+    let to = origin(&asked.request, asked.target.as_ref());
+    let whom = match (&asked.account, asked.signed_out) {
+        (Some(name), _) => format!(" as {name}"),
+        (None, true) => " signed out".to_string(),
+        (None, false) => String::new(),
+    };
+    let write = line(&asked.request, asked.target.as_ref());
+    let mut detail = format!("{write}\n");
+    if !asked.request.body.is_empty() {
+        detail += &format!("{}\n", cut(&asked.request.body, VALUE));
+    }
+    let owner = look.owner.iter().map(|name| format!(" as {name}"));
+    detail += &format!(
+        "Looks at GET {}{}{}, twice before and once after",
+        plan.place,
+        cut(&look.path, VALUE),
+        owner.collect::<String>(),
+    );
+    // The write as it goes out, so that the card names who it signs in.
+    let mut sends = Destination::all(&plan.write.request, asked.target.as_ref());
+    sends.push(Destination::url(&plan.place)?);
+    let mut act = Act::asks(
+        format!("Change data at {to}{whom}?"),
+        "Send",
+        format!("Checked whether {} changes data{whom}", cut(&write, 200)),
+    )
+    .detail(detail)
+    .on("replay")
+    .sending(sends)
+    .risky();
     act.always_asks = true;
     Ok(act)
 }
@@ -1957,6 +2002,7 @@ pub async fn read_act(
         }
         ("POST", ["replay", "at-once"]) => at_once(body)?,
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
+        ("POST", ["access", "change"]) => change(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {
             Act::free("Stopped the check of access").on("access")
         }

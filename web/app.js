@@ -13997,8 +13997,9 @@ function showHiddenFindings(on) {
   return loadFindings();
 }
 
-// Asks for a finding of the person's own, about one request.
-function askForFinding(recordId) {
+// Asks for a finding of the person's own, about one request. `filled` has what
+// its fields begin with.
+function askForFinding(recordId, filled = {}) {
   const sessionId = currentSessionId();
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
@@ -14020,6 +14021,9 @@ function askForFinding(recordId) {
   `;
   const form = backdrop.querySelector("form");
   const { title, severity, note } = form.elements;
+  if (filled.title) title.value = filled.title;
+  if (filled.severity) severity.value = filled.severity;
+  if (filled.note) note.value = filled.note;
   const save = async () => {
     if (!title.value.trim()) return title.focus();
     return withButtonProgress(form.querySelector('[type="submit"]'), async () => {
@@ -28274,7 +28278,50 @@ function showReplaySendMenu(event) {
   if (!tab || tab.type === "websocket") return;
   // The document closes a menu on a click that reaches it.
   event.stopPropagation();
-  showChoiceMenu(els.replaySendMenuButton, [{ rows: [{ label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) }] }]);
+  const [method] = (tab.requestText || "").trimStart().split(/\s/, 1);
+  showChoiceMenu(els.replaySendMenuButton, [{ rows: [
+    { label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) },
+    ...(SniperCheckChange.METHODS.includes(method) ? [{ label: "Check change…", pick: () => checkReplayTabChange(tab) }] : []),
+  ] }]);
+}
+
+// The request of a tab as the server takes it for a send.
+function replayTabSend(tab) {
+  const request = parseEditableRawRequest(tab.requestText || "", tab.baseRequest || createDefaultEditableRequest());
+  if (request.preview_truncated) throw new Error("Cannot send Replay because the request body is preview-truncated. Edit the body or reopen it from the original capture.");
+  return {
+    request,
+    target: replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request)),
+    source_transaction_id: tab.sourceTransactionId,
+    http_version: replayEffectiveHttpVersion(request, tab.requestText || "", tab.httpVersionMode),
+  };
+}
+
+function replaySendLine({ request, target }) {
+  const host = target ? joinAuthority(target.host, target.port) : request.host;
+  return `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}`;
+}
+
+// What a dialog of Replay asks of the window.
+function replayDialogHost() {
+  return {
+    document,
+    request: (path, options) => fetch(path, options),
+    sessionId: currentSessionId,
+    openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
+    openRow: jumpToTransaction,
+    askForFinding,
+  };
+}
+
+function checkReplayTabChange(tab) {
+  if (tab === getActiveReplayTab() && !replayTargetFieldsAreValid()) return;
+  try {
+    const send = replayTabSend(tab);
+    SniperCheckChange.open(replayDialogHost(), { send, summary: replaySendLine(send) });
+  } catch (error) {
+    showToast(error.message || "Could not parse the request.", "error");
+  }
 }
 
 // Each of `tabs` once, or a single one many times.
@@ -28283,29 +28330,12 @@ function sendReplayTabsAtOnce(tabs, summary) {
   let requests;
   try {
     if (tabs.length > SniperAtOnce.MOST) throw new Error(`No more than ${SniperAtOnce.MOST} requests go out at once.`);
-    requests = tabs.map((tab) => {
-      const request = parseEditableRawRequest(tab.requestText || "", tab.baseRequest || createDefaultEditableRequest());
-      if (request.preview_truncated) throw new Error("Cannot send Replay because the request body is preview-truncated. Edit the body or reopen it from the original capture.");
-      return {
-        request,
-        target: replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request)),
-        source_transaction_id: tab.sourceTransactionId,
-        http_version: replayEffectiveHttpVersion(request, tab.requestText || "", tab.httpVersionMode),
-      };
-    });
+    requests = tabs.map(replayTabSend);
   } catch (error) {
     showToast(error.message || "Could not parse the request.", "error");
     return;
   }
-  const [{ request, target }] = requests;
-  const host = target ? joinAuthority(target.host, target.port) : request.host;
-  SniperAtOnce.open({
-    document,
-    request: (path, options) => fetch(path, options),
-    sessionId: currentSessionId,
-    openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
-    openRow: jumpToTransaction,
-  }, { requests, summary: summary || `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}` });
+  SniperAtOnce.open(replayDialogHost(), { requests, summary: summary || replaySendLine(requests[0]) });
 }
 
 // Each item is its label and what a click on it does. The click then reaches

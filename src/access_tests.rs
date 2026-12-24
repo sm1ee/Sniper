@@ -15,8 +15,8 @@ use crate::{
 };
 
 // No key that a scanner of this repository could take for a real one.
-const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
-const BOB: &str = "sid=9c8b7a6d5e4f3a2b1c0d";
+pub(super) const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
+pub(super) const BOB: &str = "sid=9c8b7a6d5e4f3a2b1c0d";
 
 const ADAS_TOKEN: &str = "3f9a8b7c-of-ada";
 const BOBS_TOKEN: &str = "9c8b7a6d-of-bob";
@@ -119,11 +119,11 @@ fn page(who: Option<&str>, text: &str) -> axum::response::Response {
     axum::response::Html(page).into_response()
 }
 
-struct App {
-    state: Arc<AppState>,
-    session: Arc<SessionContext>,
+pub(super) struct App {
+    pub(super) state: Arc<AppState>,
+    pub(super) session: Arc<SessionContext>,
     data_dir: PathBuf,
-    shop: SocketAddr,
+    pub(super) shop: SocketAddr,
 }
 
 impl Drop for App {
@@ -134,6 +134,10 @@ impl Drop for App {
 
 impl App {
     async fn new() -> Self {
+        Self::with(axum::Router::new().fallback(shop)).await
+    }
+
+    pub(super) async fn with(shop: axum::Router) -> Self {
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let data_dir = std::env::temp_dir().join(format!("sniper-access-{}", Uuid::new_v4()));
         let config = AppConfig {
@@ -147,7 +151,6 @@ impl App {
         let state = Arc::new(AppState::new(config).unwrap());
         let listener = tokio::net::TcpListener::bind(any).await.unwrap();
         let shop_at = listener.local_addr().unwrap();
-        let shop = axum::Router::new().fallback(shop);
         tokio::spawn(async move { axum::serve(listener, shop).await.unwrap() });
         Self {
             session: state.session().await,
@@ -158,7 +161,7 @@ impl App {
     }
 
     /// Puts a request of a browser in History.
-    async fn walk(&self, path: &str, headers: &[(&'static str, &str)]) -> Uuid {
+    pub(super) async fn walk(&self, path: &str, headers: &[(&'static str, &str)]) -> Uuid {
         let headers: HeaderMap = headers
             .iter()
             .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
@@ -196,7 +199,7 @@ impl App {
         id
     }
 
-    async fn save(&self, name: &str, cookie: &str) {
+    pub(super) async fn save(&self, name: &str, cookie: &str) {
         let id = self.walk("/", &[("cookie", cookie)]).await;
         let record = self.session.store.get(id).await.unwrap();
         let sign_ins = &self.state.sign_ins;
@@ -231,7 +234,7 @@ impl App {
     }
 
     /// The notes of the rows that were sent, and what each signed in with.
-    async fn sent(&self) -> Vec<(TransactionRecord, Vec<(String, String)>)> {
+    pub(super) async fn sent(&self) -> Vec<(TransactionRecord, Vec<(String, String)>)> {
         let mut sent = Vec::new();
         for row in self.session.store.list(&Default::default()).await {
             let record = self.session.store.get(row.id).await.unwrap();

@@ -20,10 +20,8 @@
 
   const answerLabel = ({ count, status }) => `${count} × ${status ?? "no answer"}`;
 
-  // `requests` is what goes out, as /api/replay/at-once takes it, and
-  // `summary` is what the dialog says of it. One request has a number of times.
-  function open(app, { requests, summary }) {
-    const { document } = app, session = app.sessionId();
+  // An empty dialog of Replay, and what its parts are made with.
+  function frame(document, title) {
     const element = (tag, className, text) => {
       const node = document.createElement(tag);
       if (className) node.className = className;
@@ -39,10 +37,20 @@
     const backdrop = element("div", "modal-backdrop"), form = element("form", "modal-card access-form");
     form.setAttribute("role", "dialog");
     form.setAttribute("aria-modal", "true");
-    form.setAttribute("aria-label", "Send at once");
+    form.setAttribute("aria-label", title);
     form.noValidate = true;
     const header = element("header", "modal-header"), body = element("div", "modal-body"), footer = element("footer", "modal-footer");
-    header.append(element("h2", "", "Send at once"));
+    header.append(element("h2", "", title));
+    form.append(header, body, footer);
+    backdrop.append(form);
+    return { backdrop, form, body, footer, element, button };
+  }
+
+  // `requests` is what goes out, as /api/replay/at-once takes it, and
+  // `summary` is what the dialog says of it. One request has a number of times.
+  function open(app, { requests, summary }) {
+    const session = app.sessionId();
+    const { backdrop, form, body, footer, element, button } = frame(app.document, "Send at once");
     const field = element("label", "settings-field"), times = element("input");
     times.type = "number";
     times.min = 2;
@@ -55,8 +63,6 @@
     const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => close());
     send.type = "submit";
     footer.append(cancel, send);
-    form.append(header, body, footer);
-    backdrop.append(form);
 
     let sending = null;
     const dismiss = app.openDialog(backdrop, () => sending?.abort());
@@ -112,7 +118,7 @@
     if (requests.length === 1) times.select();
   }
 
-  const api = { MOST, answerLabel, open, resultLine };
+  const api = { MOST, answerLabel, frame, open, resultLine };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAtOnce = api;
 })(typeof window !== "undefined" ? window : globalThis);

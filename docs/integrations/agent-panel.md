@@ -219,6 +219,8 @@ or a key would open. A scan, Recon, a check of access and opening a browser show
 card in **Send in Scope** too. So does a link in ego lite that does not say where it
 leads, and if it leads to another site it is not opened. The card of a check of access
 names the hosts, the accounts and how many requests go out in all.
+The card of a check of a change shows the write, whom it goes out as, and the GET that
+tells whether it took effect.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
 **Block requests outside Scope** stops both.
 
@@ -246,6 +248,7 @@ reads could try to talk it into that.
 - Changing a saved sequence, or the note or color of a request, and closing a
   Replay tab
 - Hiding a finding
+- A check of a change, which sends a write as another account
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
 

@@ -364,3 +364,89 @@ async fn a_check_of_access_is_counted_started_and_read() {
         .contains("No check with that id is running."));
     shop.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_write_of_a_tab_is_checked_by_what_its_owner_is_given() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    let port = host.rsplit_once(':').unwrap().1.to_string();
+    // Changes it for whoever is signed in, and says that there is nothing.
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (read, write) = (Arc::clone(&writes), Arc::clone(&writes));
+    let me = axum::routing::get(move || {
+        let times = read.load(std::sync::atomic::Ordering::SeqCst);
+        async move { format!("{{\"name\":\"ada {times}\"}}") }
+    })
+    .patch(move |headers: HeaderMap| {
+        let signed_in = headers.contains_key("cookie");
+        write.fetch_add(usize::from(signed_in), std::sync::atomic::Ordering::SeqCst);
+        async move {
+            match signed_in {
+                true => axum::http::StatusCode::NOT_FOUND,
+                false => axum::http::StatusCode::UNAUTHORIZED,
+            }
+        }
+    });
+    let app = axum::Router::new().route("/me", me);
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    for (cookie, name, number) in [(COOKIE, "user A", "1"), (SECOND, "user B", "2")] {
+        fixture.capture(&host, cookie).await;
+        let save = ["sign-in", "save", "--request", number, "--name", name];
+        fixture.command(&save).await.unwrap();
+    }
+    let file = fixture.dir.join("request.txt");
+    let request = format!("PATCH /me HTTP/1.1\nHost: {host}\n\n{{\"name\":\"eve\"}}");
+    std::fs::write(&file, request).unwrap();
+    let opened = fixture
+        .command(&[
+            "replay",
+            "open",
+            "--request-file",
+            file.to_str().unwrap(),
+            "--scheme",
+            "http",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port,
+            "--sign-in",
+            "user A",
+        ])
+        .await
+        .unwrap();
+    let tab = data(&opened)["id"].as_str().unwrap().to_string();
+    let change = |how: &[&'static str]| {
+        let args = [&["access", "change", "--tab-id", &*tab], how].concat();
+        let args: Vec<_> = args.into_iter().map(String::from).collect();
+        let fixture = &fixture;
+        async move {
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            fixture.command(&args).await
+        }
+    };
+
+    let lists = change(&["--as", "user B", "--dry-run"]).await.unwrap();
+    let lists = data(&lists);
+    assert_eq!(lists["looks"][0]["number"], 1, "{lists}");
+    assert_eq!(lists["looks"].as_array().unwrap().len(), 1, "{lists}");
+    assert_eq!(lists["carries"], "user A", "{lists}");
+    let both = change(&["--as", "user B", "--signed-out"]).await;
+    assert!(both.unwrap_err().contains("cannot be used with"));
+    let nobody = change(&["--as", "user C"]).await.unwrap_err();
+    assert!(nobody.contains("user C"), "{nobody}");
+    let sent = || writes.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(sent(), 0);
+
+    let refused = change(&["--signed-out"]).await.unwrap();
+    assert_eq!(data(&refused)["verdict"], "refused", "{refused}");
+    let changed = change(&["--as", "user B", "--look", "1"]).await.unwrap();
+    let changed = data(&changed);
+    assert_eq!((&changed["verdict"], sent()), (&json!("changed"), 1));
+    assert_eq!(
+        changed["changes"],
+        json!([{ "at": "name", "old": "\"ada 0\"", "new": "\"ada 1\"" }])
+    );
+    assert_eq!(changed["sent"][2]["status"], 404, "{changed}");
+    shop.abort();
+}

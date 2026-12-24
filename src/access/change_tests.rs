@@ -1,0 +1,575 @@
+use std::{collections::HashMap, sync::Mutex};
+
+use axum::http::{Method, Uri};
+use serde_json::json;
+
+use super::{
+    super::tests::{App, ADA, BOB},
+    *,
+};
+use crate::model::MessageRecord;
+
+const ADAS_TOKEN: &str = "3f9a8b7c-of-ada";
+const BOBS_TOKEN: &str = "9c8b7a6d-of-bob";
+
+/// A shop in which each path is right or wrong in its own way with who may
+/// change what. Every order is of ada.
+#[derive(Default)]
+struct Shop {
+    asked: usize,
+    changed: HashMap<String, usize>,
+    writes: Vec<(String, String)>,
+}
+
+async fn shop(
+    State(shop): State<Arc<Mutex<Shop>>>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    body: String,
+) -> Response {
+    let cookie = headers.get("cookie").and_then(|it| it.to_str().ok());
+    let mut shop = shop.lock().unwrap();
+    shop.asked += 1;
+    let (path, at) = (uri.path().to_string(), shop.asked);
+    let refused = |status: StatusCode| (status, Json(json!({ "error": "no" }))).into_response();
+    let done = || Json(json!({ "ok": true })).into_response();
+    if method != Method::GET {
+        shop.writes.push((path.clone(), body));
+        let of = path.trim_end_matches("/cancel").to_string();
+        let token = headers.get("x-csrf-token").and_then(|it| it.to_str().ok());
+        let (does, answer) = match &*of {
+            "/orders/asks" => (false, refused(StatusCode::FORBIDDEN)),
+            "/orders/says" => (false, done()),
+            "/orders/lies" => (true, refused(StatusCode::NOT_FOUND)),
+            "/orders/token" if token != Some(BOBS_TOKEN) => (false, refused(StatusCode::FORBIDDEN)),
+            // Hyper closes the connection, and no answer comes.
+            "/orders/dies" => (true, StatusCode::SWITCHING_PROTOCOLS.into_response()),
+            _ => (true, done()),
+        };
+        *shop.changed.entry(of).or_default() += usize::from(does);
+        return answer;
+    }
+    let is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
+    let order = |status: &str| {
+        let now = Utc::now().to_rfc3339();
+        Json(json!({ "id": 7, "owner": "ada", "status": status, "views": at, "now": now }))
+            .into_response()
+    };
+    match &*path {
+        _ if cookie != Some(ADA) => refused(StatusCode::UNAUTHORIZED),
+        "/orders/lies" if is_changed => refused(StatusCode::GONE),
+        // The write ends the session of the owner too.
+        "/orders/ends" if is_changed => refused(StatusCode::UNAUTHORIZED),
+        "/orders/ended" => refused(StatusCode::UNAUTHORIZED),
+        "/orders/tells" if is_changed => {
+            let login = json!({ "access_token": "7d1f0a9c3b5e2864" });
+            Json(json!({ "id": 7, "status": "cancelled", "by": BOB, "login": login }))
+                .into_response()
+        }
+        _ if is_changed => order("cancelled"),
+        _ => order("open"),
+    }
+}
+
+async fn app() -> (App, Arc<Mutex<Shop>>) {
+    let state = Arc::new(Mutex::new(Shop::default()));
+    let router = axum::Router::new()
+        .fallback(shop)
+        .with_state(Arc::clone(&state));
+    let app = App::with(router).await;
+    app.save("ada", ADA).await;
+    app.save("bob", BOB).await;
+    (app, state)
+}
+
+fn asks(app: &App, method: &str, path: &str, body: Value) -> Value {
+    let body = match body {
+        Value::Null => String::new(),
+        body => body.to_string(),
+    };
+    json!({
+        "session_id": app.session.id(),
+        "request": {
+            "scheme": "http",
+            "host": app.shop.to_string(),
+            "method": method,
+            "path": path,
+            "headers": [
+                { "name": "content-type", "value": "application/json" },
+                { "name": "cookie", "value": ADA },
+            ],
+            "body": body,
+            "body_encoding": "utf8",
+            "preview_truncated": false,
+        },
+    })
+}
+
+async fn run(app: &App, asked: Value) -> Result<Value, String> {
+    let asked = serde_json::from_value(asked).unwrap();
+    let state = Arc::clone(&app.state);
+    match checked(state, &HeaderMap::new(), asked).await {
+        Ok(answer) => Ok(answer),
+        Err(response) => {
+            let body = axum::body::to_bytes(response.into_body(), 4096).await;
+            Err(String::from_utf8_lossy(&body.unwrap()).into_owned())
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
+    let (app, shop) = app().await;
+    let status = |old: &str, new: &str| json!([{ "at": "status", "old": old, "new": new }]);
+    let ends = "The last look failed: the owner's GET answers 401";
+    let ended = "Not sent: the owner's GET answers 401.";
+    let stood = "Every value sent stood there before. Type another value.";
+    let cancels = status("\"open\"", "\"cancelled\"");
+    for (method, name, value, verdict, why, changes) in [
+        (
+            "PATCH",
+            "any",
+            "cancelled",
+            "changed",
+            None,
+            cancels.clone(),
+        ),
+        (
+            "DELETE",
+            "lies",
+            "",
+            "changed",
+            None,
+            json!([{ "at": "HTTP status", "old": "200", "new": "410" }]),
+        ),
+        // No answer came, and it goes out no second time.
+        ("PATCH", "dies", "cancelled", "changed", None, cancels),
+        ("PATCH", "asks", "cancelled", "refused", None, json!([])),
+        ("PUT", "says", "cancelled", "unchanged", None, json!([])),
+        ("PUT", "says", "open", "unclear", Some(stood), json!([])),
+        (
+            "PATCH",
+            "ends",
+            "cancelled",
+            "unclear",
+            Some(ends),
+            json!([]),
+        ),
+        (
+            "PATCH",
+            "ended",
+            "cancelled",
+            "not_sent",
+            Some(ended),
+            json!([]),
+        ),
+    ] {
+        let path = format!("/orders/{name}");
+        app.walk(&path, &[("cookie", ADA), ("if-none-match", "\"1\"")])
+            .await;
+        let body = match value {
+            "" => Value::Null,
+            status => json!({ "status": status }),
+        };
+        let mut asked = asks(&app, method, &path, body);
+        asked["as"] = "bob".into();
+        let (sent, writes) = (app.sent().await.len(), shop.lock().unwrap().writes.len());
+        let answer = run(&app, asked).await.unwrap();
+        assert_eq!(answer["verdict"], verdict, "{path}: {answer}");
+        assert_eq!(answer["why"].as_str(), why, "{path}");
+        assert_eq!(answer["changes"], changes, "{path}");
+        let rows = app.sent().await;
+        let all = if verdict == "not_sent" { 1 } else { 4 };
+        assert_eq!(rows.len() - sent, all, "{path}: {answer}");
+        let writes = shop.lock().unwrap().writes.len() - writes;
+        assert_eq!(writes, usize::from(all == 4), "{path}");
+        // The write went as bob, and the looks as the owner.
+        for row in answer["sent"].as_array().unwrap() {
+            let id = row["request"].as_str().unwrap();
+            let sent = rows.iter().find(|(it, _)| it.id.to_string() == id).unwrap();
+            let as_who = if row["does"] == "write" { BOB } else { ADA };
+            assert_eq!(sent.1[0].1, as_who, "{path}");
+            assert_eq!(row["number"], sent.0.sequence);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_value_that_signs_in_is_in_no_answer() {
+    let (app, _shop) = app().await;
+    app.walk("/orders/tells", &[("cookie", ADA)]).await;
+    let sent = json!({ "status": "cancelled" });
+    let mut asked = asks(&app, "PATCH", "/orders/tells", sent);
+    asked["as"] = "bob".into();
+    let answer = run(&app, asked).await.unwrap();
+    assert_eq!(answer["verdict"], "changed", "{answer}");
+    let new = |at: &str| {
+        let changes = answer["changes"].as_array().unwrap();
+        let change = changes.iter().find(|it| it["at"] == at);
+        change.unwrap()["new"].clone()
+    };
+    assert_eq!(new("status"), "\"cancelled\"");
+    assert_eq!((new("by"), new("login")), (json!(HIDDEN), json!(HIDDEN)));
+}
+
+#[tokio::test]
+async fn a_token_of_the_owner_leaves_a_refusal_unclear() {
+    let (app, _shop) = app().await;
+    app.walk("/orders/token", &[("cookie", ADA)]).await;
+    let mut asked = asks(&app, "POST", "/orders/token/cancel", Value::Null);
+    let token = json!({ "name": "X-CSRF-Token", "value": ADAS_TOKEN });
+    asked["request"]["headers"]
+        .as_array_mut()
+        .unwrap()
+        .push(token);
+    asked["as"] = "bob".into();
+    let answer = run(&app, asked.clone()).await.unwrap();
+    assert_eq!(answer["verdict"], "unclear", "{answer}");
+    assert_eq!(answer["why"], OWNERS_TOKEN);
+
+    // One of bob's own is in History by now.
+    app.walk("/cart", &[("cookie", BOB), ("x-csrf-token", BOBS_TOKEN)])
+        .await;
+    let answer = run(&app, asked).await.unwrap();
+    assert_eq!(answer["verdict"], "changed", "{answer}");
+}
+
+#[tokio::test]
+async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
+    let (app, shop) = app().await;
+    let own = app.walk("/orders/any", &[("cookie", ADA)]).await;
+    let asks_more = app.walk("/orders/any?full=1", &[("cookie", ADA)]).await;
+    let bobs = app.walk("/orders/any", &[("cookie", BOB)]).await;
+    // Newer, and of the path above.
+    let above = app.walk("/orders", &[("cookie", ADA)]).await;
+    app.walk("/orders/other", &[("cookie", ADA)]).await;
+    app.walk("/orders/any", &[]).await;
+    let mut asked = asks(&app, "DELETE", "/orders/any", Value::Null);
+    asked["preview"] = true.into();
+    let looks = |answer: &Value| {
+        let looks = answer["looks"].as_array().unwrap().iter();
+        let id = |look: &Value| look["request"].as_str().unwrap().parse::<Uuid>().unwrap();
+        looks.map(id).collect::<Vec<_>>()
+    };
+    let answer = run(&app, asked.clone()).await.unwrap();
+    assert_eq!(looks(&answer), [bobs, asks_more, own, above]);
+    assert_eq!(answer["accounts"], json!(["ada", "bob"]));
+    assert_eq!(
+        (&answer["carries"], &answer["planned"]),
+        (&json!("ada"), &json!(4))
+    );
+    assert_eq!(answer["looks"][0]["owner"], "bob");
+    // What bob could read already is not what somebody else has.
+    asked["as"] = "bob".into();
+    assert_eq!(
+        looks(&run(&app, asked.clone()).await.unwrap()),
+        [asks_more, own, above]
+    );
+    assert!(app.sent().await.is_empty() && shop.lock().unwrap().writes.is_empty());
+
+    asked["preview"] = false.into();
+    asked["request"]["path"] = "/nowhere/1".into();
+    assert_eq!(run(&app, asked.clone()).await.unwrap_err(), NO_LOOK);
+    for (field, value, why) in [
+        ("look", json!("9999"), "History does not have request 9999."),
+        (
+            "signed_out",
+            json!(true),
+            "Send it as an account or signed out, not both.",
+        ),
+        ("as", json!("eve"), "There is no sign-in with the name eve"),
+    ] {
+        let mut asked = asked.clone();
+        asked[field] = value;
+        let told = run(&app, asked).await.unwrap_err();
+        assert!(told.starts_with(why), "{told}");
+    }
+    asked["request"]["method"] = "GET".into();
+    assert!(run(&app, asked).await.unwrap_err().contains("PATCH"));
+    assert!(app.sent().await.is_empty() && shop.lock().unwrap().writes.is_empty());
+}
+
+// ── What it says of three looks ──
+
+fn answered(status: u16, kind: &str, body: &str) -> TransactionRecord {
+    let mut headers = HeaderMap::new();
+    headers.insert("content-type", kind.parse().unwrap());
+    let none = MessageRecord::from_headers_and_body(&HeaderMap::new(), &[], 0);
+    TransactionRecord::http(
+        Utc::now(),
+        "GET".to_string(),
+        "http".to_string(),
+        "example.com".to_string(),
+        "/orders".to_string(),
+        Some(status),
+        1,
+        none,
+        Some(MessageRecord::from_headers_and_body(
+            &headers,
+            body.as_bytes(),
+            usize::MAX,
+        )),
+        Vec::new(),
+        None,
+        None,
+    )
+}
+
+fn sends(body: &Value) -> EditableRequest {
+    let mut request = answered(200, "text/plain", "").editable_request();
+    request.body = body.to_string();
+    request
+}
+
+fn judged(looks: [&str; 3], sent: &Value) -> (Outcome, Option<String>, Vec<String>) {
+    let looks = looks.map(|body| match body.starts_with('<') {
+        true => answered(200, "text/html", body),
+        false => answered(200, "application/json", body),
+    });
+    let wrote = answered(200, "application/json", "{}");
+    let [first, second, last] = &looks;
+    let judged = judge([first, second, last], Some(&wrote), &sends(sent), false);
+    let changes = judged.changes.iter().map(|it| it.at.clone()).collect();
+    (judged.verdict, judged.why, changes)
+}
+
+#[test]
+fn a_change_is_told_from_what_changes_by_itself() {
+    use Outcome::*;
+    let time = "Only times or random values differ";
+    let order = "A list has another order";
+    let failed = "The last look failed: the owner's GET no longer gives this data";
+    let soon = Utc::now().timestamp();
+    let epoch = |more: i64| format!(r#"{{"id":7,"updated_at":{}}}"#, soon + more);
+    let (now, later) = (epoch(0), epoch(3));
+    let page = |status: &str, views: u32| {
+        format!("<p>Order 7</p>\n<p>{status}</p>\n<p>Seen {views} times</p>")
+    };
+    let login = r#"<h1>Shop</h1><form><input type="password"></form>"#;
+    let [page1, page2, page3, page4] =
+        [("open", 1), ("open", 2), ("open", 3), ("cancelled", 3)].map(|(it, at)| page(it, at));
+    let nothing = json!({});
+    let cancels = json!({ "status": "cancelled" });
+    for (looks, sent, verdict, why, changes) in [
+        // A view counter, and with it a change.
+        (
+            [r#"{"v":1}"#, r#"{"v":2}"#, r#"{"v":3}"#],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
+        ),
+        (
+            [&*page1, &*page2, &*page3],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
+        ),
+        (
+            [&*page1, &*page2, &*page4],
+            &cancels,
+            Changed,
+            None,
+            vec!["line 2"],
+        ),
+        // A time alone, as a text and as a number.
+        (
+            [
+                r#"{"id":7,"updated_at":"2026-01-02T10:00:00Z"}"#,
+                r#"{"id":7,"updated_at":"2026-01-02T10:00:00Z"}"#,
+                r#"{"id":7,"updated_at":"2026-01-02T10:07:31Z"}"#,
+            ],
+            &nothing,
+            Unclear,
+            Some(time),
+            vec![],
+        ),
+        (
+            [&*now, &*now, &*later],
+            &nothing,
+            Unclear,
+            Some(time),
+            vec![],
+        ),
+        // The time that was sent.
+        (
+            [
+                r#"{"due":"2026-01-02T10:00:00Z"}"#,
+                r#"{"due":"2026-01-02T10:00:00Z"}"#,
+                r#"{"due":"2027-01-02T10:00:00Z"}"#,
+            ],
+            &json!({ "due": "2027-01-02T10:00:00Z" }),
+            Changed,
+            None,
+            vec!["due"],
+        ),
+        // Lists in another order: once, each time, and by the newest time.
+        (
+            ["[1,2,3]", "[1,2,3]", "[3,1,2]"],
+            &nothing,
+            Unclear,
+            Some(order),
+            vec![],
+        ),
+        (
+            ["[1,2,3]", "[2,3,1]", "[3,1,2]"],
+            &nothing,
+            Unclear,
+            Some(order),
+            vec![],
+        ),
+        (
+            [
+                r#"[{"id":1,"at":"2026-01-02T10:00:09Z"},{"id":2,"at":"2026-01-02T10:00:00Z"}]"#,
+                r#"[{"id":1,"at":"2026-01-02T10:00:09Z"},{"id":2,"at":"2026-01-02T10:00:00Z"}]"#,
+                r#"[{"id":2,"at":"2026-01-02T10:07:31Z"},{"id":1,"at":"2026-01-02T10:00:09Z"}]"#,
+            ],
+            &nothing,
+            Unclear,
+            Some(order),
+            vec![],
+        ),
+        (
+            [
+                r#"[{"id":1,"v":1},{"id":2,"v":1},{"id":3,"v":1}]"#,
+                r#"[{"id":3,"v":2},{"id":2,"v":2},{"id":1,"v":2}]"#,
+                r#"[{"id":2,"v":3},{"id":3,"v":3},{"id":1,"v":3}]"#,
+            ],
+            &nothing,
+            Unchanged,
+            None,
+            vec![],
+        ),
+        (
+            [
+                r#"[{"id":1,"to":"a"},{"id":2,"to":"b"},{"id":3,"to":"c"}]"#,
+                r#"[{"id":3,"to":"c"},{"id":2,"to":"b"},{"id":1,"to":"a"}]"#,
+                r#"[{"id":2,"to":"b"},{"id":3,"to":"c"},{"id":1,"to":"d"}]"#,
+            ],
+            &nothing,
+            Changed,
+            None,
+            vec!["[2].to"],
+        ),
+        // What changes each time hides what the write has changed.
+        (
+            [
+                r#"[{"id":1,"v":1,"s":"a"},{"id":2,"v":1,"s":"a"},{"id":3,"v":1,"s":"a"}]"#,
+                r#"[{"id":3,"v":2,"s":"a"},{"id":2,"v":2,"s":"a"},{"id":1,"v":2,"s":"a"}]"#,
+                r#"[{"id":3,"v":3,"s":"a"},{"id":2,"v":3,"s":"a"},{"id":1,"v":3,"s":"b"}]"#,
+            ],
+            &nothing,
+            Unclear,
+            Some("The owner's own answers differ"),
+            vec![],
+        ),
+        // One of them is gone, came, or is another one now.
+        (
+            ["[1,2,3]", "[1,2,3]", "[1,3]"],
+            &nothing,
+            Changed,
+            None,
+            vec!["[1]"],
+        ),
+        (
+            [
+                r#"{"orders":[{"id":1}]}"#,
+                r#"{"orders":[{"id":1}]}"#,
+                r#"{"orders":[{"id":2},{"id":1}]}"#,
+            ],
+            &nothing,
+            Changed,
+            None,
+            vec!["orders[0]"],
+        ),
+        (
+            [
+                r#"[{"id":1,"status":"open"},{"id":2,"status":"cancelled"}]"#,
+                r#"[{"id":1,"status":"open"},{"id":2,"status":"cancelled"}]"#,
+                r#"[{"id":1,"status":"cancelled"},{"id":2,"status":"cancelled"}]"#,
+            ],
+            &cancels,
+            Changed,
+            None,
+            vec!["[0].status"],
+        ),
+        // An error with 200, in place of the data.
+        (
+            [r#"{"id":7}"#, r#"{"id":7}"#, r#"{"error":"Sign in first"}"#],
+            &nothing,
+            Unclear,
+            Some(failed),
+            vec![],
+        ),
+        (
+            [
+                r#"{"data":{"id":7},"error":null}"#,
+                r#"{"data":{"id":7},"error":null}"#,
+                r#"{"data":null,"error":"Sign in first"}"#,
+            ],
+            &nothing,
+            Unclear,
+            Some(failed),
+            vec![],
+        ),
+        (
+            [&*page1, &*page2, login],
+            &nothing,
+            Unclear,
+            Some("The last look failed: the owner's GET looks signed out"),
+            vec![],
+        ),
+        // A job that has failed is no failed look.
+        (
+            [
+                r#"{"id":7,"error":null}"#,
+                r#"{"id":7,"error":null}"#,
+                r#"{"id":7,"error":"Cancelled"}"#,
+            ],
+            &nothing,
+            Changed,
+            None,
+            vec!["error"],
+        ),
+    ] {
+        let (is, says, at) = judged(looks, sent);
+        assert_eq!((is, says.as_deref()), (verdict, why), "{looks:?}: {at:?}");
+        assert_eq!(at, changes, "{looks:?}");
+    }
+}
+
+#[test]
+fn a_value_that_stood_there_shows_no_write() {
+    let look = answered(
+        200,
+        "application/json",
+        r#"{"id":7,"status":"open","isAdmin":false,"tags":["new"]}"#,
+    );
+    let mut form = sends(&Value::Null);
+    form.headers.push(crate::model::HeaderRecord {
+        name: "Content-Type".to_string(),
+        value: "application/x-www-form-urlencoded".to_string(),
+    });
+    form.body = "status=open&id=7&csrf_token=abcdef".to_string();
+    assert!(stood_there(&values_sent(&form), &look));
+    for (sent, stood) in [
+        (json!({ "status": "open" }), true),
+        (json!({ "order": { "status": "open", "id": 7 } }), true),
+        (json!({ "status": "open", "tags": ["old"] }), false),
+        // By another name.
+        (json!({ "state": "open" }), true),
+        (json!({ "is_admin": true }), false),
+        // The field has another value, and one that is like it stands elsewhere.
+        (json!({ "status": "new" }), false),
+        (json!({}), false),
+        (Value::Null, false),
+    ] {
+        assert_eq!(
+            stood_there(&values_sent(&sends(&sent)), &look),
+            stood,
+            "{sent}"
+        );
+    }
+}

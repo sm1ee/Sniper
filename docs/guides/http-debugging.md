@@ -665,6 +665,40 @@ sniper-cli access show --id <check-id>
 
 Here `--dry-run` asks Sniper for the counts, the hosts and the accounts that fit.
 
+### Checking whether a change took effect
+
+A 200 does not prove that user B changed an order of user A: some servers ignore the
+write and say 200, and some do it and say 404. **Check change…**, in the menu beside
+**Send**, asks the owner. It is there for POST, PUT, PATCH and DELETE.
+
+Type the values to send in the Replay tab. **Send as** is a sign-in saved for the
+host, **Signed out**, or **As written** for a field you added yourself, such as
+`is_admin`. **Look at** is a GET that shows the thing: the newest ones in HTTP of the
+same path, then of the path above. When there is none, open the page that shows it.
+
+**Send** looks twice as the owner, sends the write once, and looks again. The write
+never goes out a second time, also when no answer comes. When the first look is no
+whole 2xx, or looks signed out, the write does not go out.
+
+| Verdict | What it means |
+| --- | --- |
+| **Changed** | The owner is given something else now, such as `status: "open" → "cancelled"`, or a 404 or 410. What the write answered does not count |
+| **Unchanged** | The write got a 2xx, and the owner is given the same |
+| **Refused** | The write got 401, 403, 404, 405, a sign-in page or a GraphQL error, and the owner is given the same |
+| **Unclear** | Nothing can be said, with the reason: only times differ, a list has another order, the last look failed, or every value sent stood there before |
+
+What differs between the first two looks, such as a view counter, is not counted.
+Changed names the old value, but Sniper does not put it back. **Add finding…** starts a
+finding with it. A value that signs somebody in is not shown. The requests are in HTTP
+history.
+
+```bash
+sniper-cli access change --tab-id <tab-id> --as "user B" --dry-run
+sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
+```
+
+`--dry-run` lists the GETs to look at. Without `--look` it is the first of them.
+
 ### Finding the request that caused a callback
 
 While OAST is on (**Capture ▸ Settings ▸ OAST**), right-click the request in Replay

@@ -848,6 +848,11 @@ const LONGEST_SHAPE: usize = 48;
 /// A longer random value is a file, not a token.
 const LONGEST_VALUE: usize = 4096;
 
+/// Whether a value is a date with a time of day, and little else.
+pub(crate) fn is_a_moment(value: &str) -> bool {
+    value.len() <= LONGEST_SHAPE + 2 && SHAPES[0].is_match(value)
+}
+
 /// The two values a change lies in, if both are noise of one kind.
 fn noise_around(
     old: &str,

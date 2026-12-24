@@ -370,6 +370,17 @@ pub struct AtOnceRequest {
     pub http_version: Option<String>,
 }
 
+impl AtOnceRequest {
+    /// Whether Replay can send it.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        api::normalize_replay_http_version(self.http_version.as_deref())?;
+        if let Some(target) = &self.target {
+            api::validate_request_target_override_for_request(&self.request, target)?;
+        }
+        api::validate_runnable_editable_request(&self.request)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct AtOncePayload {
     pub session_id: Uuid,
@@ -394,11 +405,7 @@ impl AtOncePayload {
             return Err(format!("Send 2 to {MOST} requests at once."));
         }
         for sent in &self.requests {
-            api::normalize_replay_http_version(sent.http_version.as_deref())?;
-            if let Some(target) = &sent.target {
-                api::validate_request_target_override_for_request(&sent.request, target)?;
-            }
-            api::validate_runnable_editable_request(&sent.request)?;
+            sent.check()?;
         }
         let all = self.requests.iter().cycle().take(count);
         Ok(all.cloned().collect())

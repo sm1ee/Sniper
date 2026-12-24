@@ -478,6 +478,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/sign-ins.js", script!("sign-ins.js"))
         .route("/access.js", script!("access.js"))
         .route("/at-once.js", script!("at-once.js"))
+        .route("/check-change.js", script!("check-change.js"))
         .route("/fuzzer-workflow.js", script!("fuzzer-workflow.js"))
         .route("/grpc-envelope.js", script!("grpc-envelope.js"))
         .route("/graphql-query.js", script!("graphql-query.js"))
@@ -549,6 +550,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             "/api/access/checks",
             get(crate::access::list).post(crate::access::start),
         )
+        .route("/api/access/change", post(crate::access::change::check))
         .route("/api/access/checks/:id", get(crate::access::get))
         .route("/api/access/checks/:id/stop", post(crate::access::stop))
         .route("/api/templates/:id", get(crate::templates::library::get))
@@ -13364,6 +13366,101 @@ mod tests {
         let stop = serde_json::json!({ "session_id": it.session });
         let (status, _) = it.at_once("POST", &format!("{path}/{id}/stop"), stop).await;
         assert!(status == 200 || status == 404, "{status}");
+    }
+
+    #[tokio::test]
+    async fn a_check_of_a_change_asks_each_time_and_sends_one_write() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-change").await;
+        let session = it.state.session().await;
+        let changed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = Arc::clone(&changed);
+        let shop = axum::Router::new().fallback(move |method: axum::http::Method| {
+            let writes = Arc::clone(&writes);
+            async move {
+                if method != axum::http::Method::GET {
+                    writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let status = match writes.load(std::sync::atomic::Ordering::SeqCst) {
+                    0 => "open",
+                    _ => "cancelled",
+                };
+                Json(serde_json::json!({ "status": status }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+
+        let (ada, bob) = ("sid=3f9a8b7c6d5e4f3a2b1c", "sid=9c8b7a6d5e4f3a2b1c0d");
+        for (name, cookie) in [("user A", ada), ("user B", bob)] {
+            let mut record = test_replay_response_record("/orders/7", 200);
+            record.id = Uuid::new_v4();
+            record.scheme = "http".to_string();
+            record.host = host.clone();
+            record.request.headers = vec![HeaderRecord {
+                name: "Cookie".to_string(),
+                value: cookie.to_string(),
+            }];
+            let sign_ins = &it.state.sign_ins;
+            sign_ins.save(it.session, name, &record).await.unwrap();
+            session.store.insert(record).await;
+        }
+        let mut request = test_editable_request("/orders/7");
+        request.scheme = "http".to_string();
+        request.host = host.clone();
+        request.headers.clear();
+        request.method = "PATCH".to_string();
+        request.body = "{\"status\":\"cancelled\"}".to_string();
+        let asked = serde_json::json!({
+            "session_id": it.session, "request": request, "as": "user B",
+        });
+        let path = "/api/access/change";
+
+        // What it lists sends nothing, so it needs no card.
+        let mut lists = asked.clone();
+        lists["preview"] = true.into();
+        let (status, text) = it.at_once("POST", path, lists).await;
+        assert_eq!(
+            (status, text.contains("\"planned\":4")),
+            (200, true),
+            "{text}"
+        );
+
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+            it.state.agents.set_mode(it.session, mode);
+            let (title, detail, status, _) = it
+                .asked("POST", path, asked.clone(), super::Answer::Skip)
+                .await;
+            assert_eq!(status, 403);
+            assert_eq!(title, format!("Change data at http://{host} as user B?"));
+            assert_eq!(
+                detail,
+                format!(
+                    "As user B\nPATCH http://{host}/orders/7\n{{\"status\":\"cancelled\"}}\nLooks at GET http://{host}/orders/7 as user A, twice before and once after"
+                )
+            );
+        }
+        let sent = || changed.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sent(), 0);
+
+        let (_, _, status, text) = it
+            .asked("POST", path, asked.clone(), super::Answer::Send)
+            .await;
+        assert_eq!((status, sent()), (200, 1), "{text}");
+        assert!(text.contains("\"verdict\":\"changed\""), "{text}");
+        assert_eq!(it.last_step().1.as_deref(), Some("replay"));
+
+        // The write or the look can be where nobody lets the agent go.
+        let mut elsewhere = asked;
+        elsewhere["request"]["host"] = "other.example.com".into();
+        let (status, why) = it.at_once("POST", path, elsewhere).await;
+        assert_eq!((status, sent()), (403, 1), "{why}");
     }
 
     #[tokio::test]
