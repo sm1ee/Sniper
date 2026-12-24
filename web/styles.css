@@ -1213,7 +1213,8 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 .main-tab.active::after,
 .sub-tab.active::after,
 .view-tab.active::after,
-.replay-view-tab.active::after {
+.replay-view-tab.active::after,
+.replay-fields-tab.active::after {
   content: "";
   position: absolute;
   right: 8px;
@@ -10714,7 +10715,8 @@ button.utility-button.replay-tab-add {
 .has-tab-indicator .main-tab.active::after,
 .has-tab-indicator .sub-tab.active::after,
 .has-tab-indicator .view-tab.active::after,
-.has-tab-indicator .replay-view-tab.active::after {
+.has-tab-indicator .replay-view-tab.active::after,
+.has-tab-indicator .replay-fields-tab.active::after {
   content: none;
 }
 

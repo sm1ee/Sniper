@@ -79,7 +79,7 @@ test('every tab strip uses one medium tab size and marks the active tab with a t
   assert.match(indicator, /background: transparent;/);
   assert.doesNotMatch(indicator, /transition:[^;]*\b(?:left|top)\b/);
   // The Pretty / Raw / Hex views of a message pane are tabs like any other.
-  const tabs = (state) => ['main-tab', 'sub-tab', 'view-tab', 'replay-view-tab']
+  const tabs = (state) => ['main-tab', 'sub-tab', 'view-tab', 'replay-view-tab', 'replay-fields-tab']
     .map((name) => `\\.${name}${state}`).join(',\\n');
   for (const line of [css.match(/\n\.tab-indicator::after \{([^}]+)\}/)?.[1] || '',
     css.match(new RegExp(`\\n${tabs('\\.active::after')} \\{([^}]+)\\}`))?.[1] || '']) {

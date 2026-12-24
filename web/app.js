@@ -26402,6 +26402,16 @@ function isReplayTabStillCurrent(tab, tabId, sessionId, controller) {
   );
 }
 
+// The pane of the response says it, where that is on screen.
+function showFailedReplaySend(tab, tabId, draftUnchanged, notice) {
+  const drawn = draftUnchanged && state.activeReplayTabId === tabId;
+  if (drawn) {
+    renderReplayResponseOnly(tab);
+    syncReplayToolbar(tab);
+  }
+  if (!drawn || state.activeTool !== "replay") showToast(notice, "error");
+}
+
 async function sendReplay() {
   let tab = getActiveReplayTab();
   if (!tab || tab.type === "websocket") {
@@ -26538,11 +26548,7 @@ async function sendReplay() {
         target,
       });
       scheduleWorkspaceStateSave();
-      if (draftUnchanged && state.activeReplayTabId === sendingTabId) {
-        renderReplayResponseOnly(tab);
-        syncReplayToolbar(tab);
-      }
-      showToast(notice, "error");
+      showFailedReplaySend(tab, sendingTabId, draftUnchanged, notice);
       return;
     }
 
@@ -26572,11 +26578,7 @@ async function sendReplay() {
         target,
       });
       scheduleWorkspaceStateSave();
-      if (draftUnchanged && state.activeReplayTabId === sendingTabId) {
-        renderReplayResponseOnly(tab);
-        syncReplayToolbar(tab);
-      }
-      showToast(notice, "error");
+      showFailedReplaySend(tab, sendingTabId, draftUnchanged, notice);
       if (responseRecord) {
         scheduleRefresh();
       }
@@ -27006,11 +27008,7 @@ async function followRedirect() {
       }
       recordRepeaterHistory(tab, { request: newRequest, requestText, responseRecord: null, notice, target });
       scheduleWorkspaceStateSave();
-      if (draftUnchanged && state.activeReplayTabId === followingTabId) {
-        renderReplayResponseOnly(tab);
-        syncReplayToolbar(tab);
-      }
-      showToast(notice, "error");
+      showFailedReplaySend(tab, followingTabId, draftUnchanged, notice);
       return;
     }
 
@@ -27034,10 +27032,7 @@ async function followRedirect() {
       }
       recordRepeaterHistory(tab, { request: newRequest, requestText, responseRecord, notice, target });
       scheduleWorkspaceStateSave();
-      if (draftUnchanged && state.activeReplayTabId === followingTabId) {
-        renderReplayResponseOnly(tab);
-        syncReplayToolbar(tab);
-      }
+      showFailedReplaySend(tab, followingTabId, draftUnchanged, notice);
       if (responseRecord) {
         scheduleRefresh();
       }

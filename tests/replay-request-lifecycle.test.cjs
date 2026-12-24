@@ -50,7 +50,7 @@ function setup() {
   f.els.replayResponseMeta = { textContent: "" };
   for (const name of [
     "sendReplay", "followRedirect", "isReplayTabStillCurrent", "setReplaySending", "cancelReplaySend", "clearReplaySendInFlight",
-    "takeBackReplaySends", "replayTabOfSend",
+    "takeBackReplaySends", "replayTabOfSend", "showFailedReplaySend",
     "parseEditableRawRequest", "splitRawHttpMessage", "parseReplayHttpVersionToken", "headerValue",
     "editableRequestBodyLength", "validateRawHttpBodyFraming", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
     "replayEffectiveHttpVersion", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
@@ -330,6 +330,16 @@ for (const action of ["sendReplay", "followRedirect"]) {
     assert.equal(f.context.isReplayTabSending(f.a.id), false);
     assert.equal(f.a.notice, "invalid response");
     assert.equal(f.a.historyEntries.length, 1); assert.equal(f.a.historyEntries[0].responseRecord, null);
+  });
+
+  test(`${action} says a failure once: in the response, or in a toast where that is not on screen`, async () => {
+    for (const [tool, toasts] of [["replay", 0], ["proxy", 1]]) {
+      const f = setup(), pending = f.context[action](); await f.resolvePreflight();
+      f.state.activeTool = tool; f.toasts.length = 0;
+      const body = await f.decode(); body.reject(new SyntaxError("invalid response")); await pending;
+      assert.equal(f.a.notice, "invalid response", tool);
+      assert.equal(f.toasts.length, toasts, tool);
+    }
   });
 
   test(`${action} preserves a request edited while the body loads and records its response in history`, async () => {
