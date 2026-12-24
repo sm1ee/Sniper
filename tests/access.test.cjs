@@ -138,6 +138,9 @@ test("a cell says the verdict, and why nothing is said", () => {
   assert.equal(cellOf(invoice, "as:eve").text, "—");
   const unread = row(1, "/slow", { not_judged: "No answer", owner: null, owner_answer: { response_bytes: 0 } });
   assert.equal(cellOf(unread, "owner").text, "No answer");
+  // Said once: the status is why it was not judged.
+  const failed = row(9, "/broken", { not_judged: "The owner gets 500", owner_answer: { request: "a9", status: 500 } });
+  assert.equal(cellOf(failed, "owner").text, "ada · 500");
   assert.equal(columnOf(invoice, ["owner", "as:bob", "signed_out"]), "as:bob");
   assert.equal(columnOf(ROWS[1], ["owner", "as:bob", "signed_out"]), "as:bob");
   assert.equal(columnOf(unread, ["owner", "as:bob", "signed_out"]), "owner");

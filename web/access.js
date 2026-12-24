@@ -43,7 +43,8 @@
   function cellOf(row, column) {
     const answer = answerAt(row, column);
     if (column === OWNER) {
-      const got = row.not_judged || (answer?.status ? String(answer.status) : "");
+      const status = answer?.status ? String(answer.status) : "", why = row.not_judged;
+      const got = why && why !== `The owner gets ${status}` ? why : status;
       return { text: [row.owner, got].filter(Boolean).join(" · "), verdict: "", title: row.owner ? `Carries the sign-in of ${row.owner}` : "" };
     }
     if (!answer) return { text: column === `as:${row.owner}` ? "Owner" : "—", verdict: "", title: "" };
