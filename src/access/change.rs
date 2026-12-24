@@ -723,7 +723,9 @@ impl Run {
             let looks = [&looks[0], &looks[1], &looks[2]];
             judge(looks, answer.as_ref(), &write.request, token)
         });
-        let mut judged = judging.await.map_err(|error| error.to_string())?;
+        // The write is out: its row must be said whatever happens here.
+        let failed = |_| Judged::unclear("The answers could not be compared");
+        let mut judged = judging.await.unwrap_or_else(failed);
         self.hide(&mut judged.changes).await;
         Ok((judged, rows))
     }
@@ -812,10 +814,14 @@ async fn checked(
             answer
         })
     });
-    let went = went.await.unwrap_or_else(|_| {
-        Err("The check broke off. Look at HTTP before it is sent again.".to_string())
-    });
-    went.map_err(|why| (StatusCode::CONFLICT, why).into_response())
+    match went.await {
+        // Nothing has gone out by then.
+        Ok(went) => went.map_err(|why| (StatusCode::CONFLICT, why).into_response()),
+        Err(_) => {
+            let why = "The check broke off. Look at HTTP before it is sent again.";
+            Err((StatusCode::INTERNAL_SERVER_ERROR, why).into_response())
+        }
+    }
 }
 
 #[cfg(test)]
