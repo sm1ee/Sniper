@@ -4134,7 +4134,10 @@ fn normalize_session_name(name: Option<&str>, now: DateTime<Utc>) -> Result<Stri
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("Session {}", now.format("%Y-%m-%d %H:%M")));
+        .unwrap_or_else(|| {
+            let local = now.with_timezone(&chrono::Local);
+            format!("Session {}", local.format("%Y-%m-%d %H:%M"))
+        });
     Ok(normalized)
 }
 
@@ -8777,6 +8780,9 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let long_blank = " \t\n\u{2003}".repeat(100);
+        // The hour of the person, as in the Created column of the same row.
+        let local = now.with_timezone(&chrono::Local);
+        let expected = local.format("Session %Y-%m-%d %H:%M").to_string();
         for name in [
             None,
             Some(""),
@@ -8784,10 +8790,7 @@ mod tests {
             Some(long_blank.as_str()),
         ] {
             super::validate_session_creation_name(name).unwrap();
-            assert_eq!(
-                super::normalize_session_name(name, now).unwrap(),
-                "Session 2026-10-10 12:34"
-            );
+            assert_eq!(super::normalize_session_name(name, now).unwrap(), expected);
         }
         for name in ["a\nb", "a\0b", "Review"] {
             let raw = format!(" \u{2003}{name}\t ");
@@ -11045,7 +11048,10 @@ mod tests {
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!(
                                 "Session {}",
-                                created.created_at.format("%Y-%m-%d %H:%M")
+                                created
+                                    .created_at
+                                    .with_timezone(&chrono::Local)
+                                    .format("%Y-%m-%d %H:%M")
                             ))
                     );
                     assert_eq!(created.created_at, created.updated_at);
