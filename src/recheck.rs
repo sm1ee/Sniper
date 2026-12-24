@@ -428,7 +428,7 @@ async fn retested(
 ) -> Result<Checked, Response> {
     let refuse = |why: String| (StatusCode::CONFLICT, why).into_response();
     let session = resolve_session_for_optional_id(state, query.session_id).await?;
-    let _session_owner = begin_session_proxy_operation(state, &session, None, None).await?;
+    let session_owner = begin_session_proxy_operation(state, &session, None, None).await?;
     // It can have ended while the session was waited for. Without its run a call
     // of the agent would count as one of the person.
     let agent = match agent_token(headers) {
@@ -445,6 +445,8 @@ async fn retested(
         return Err(refuse(why));
     }
     let checked = check(state, &session, &plan, agent).await.map_err(refuse)?;
+    // A move of the proxy holds the session until its work has ended.
+    drop(session_owner);
     let _operation_guard = guard_session_write_operation(state, &session, false).await?;
     let kept = session.scanner.set_checked(&plan.finding, checked.clone());
     if !kept.await {

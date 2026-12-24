@@ -43,6 +43,8 @@ struct Toy {
     alice: Mutex<&'static str>,
     /// The method, the path and the cookie of each request.
     seen: Mutex<Vec<(String, String, String)>>,
+    /// An answer waits for as long as a test holds it.
+    gate: tokio::sync::Mutex<()>,
 }
 
 async fn order(
@@ -58,6 +60,7 @@ async fn order(
         seen.push((method.to_string(), format!("/orders/{id}"), cookie.clone()));
         seen.len()
     };
+    drop(toy.gate.lock().await);
     let now = *toy.now.lock().unwrap();
     if now == Shop::Busy {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -134,6 +137,7 @@ impl Fixture {
             now: Mutex::new(Shop::Open),
             alice: Mutex::new(ALICE),
             seen: Mutex::default(),
+            gate: Default::default(),
         });
         let routes = axum::Router::new()
             .route("/orders/:id", axum::routing::any(order))
@@ -758,4 +762,22 @@ async fn the_card_says_as_whom_it_goes_out() {
         .collect();
     assert_eq!(whom, ["As alice"], "{}", card.1);
     assert_eq!(told.unwrap()["sign_in"], "alice");
+}
+
+// A move of the proxy holds the session while it waits for the work in it to
+// end, so what is left of a check must not wait for the session as work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_that_has_sent_all_no_longer_counts_as_work() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let id = fixture.add_the_bug(&token).await;
+    let gate = fixture.toy.gate.lock().await;
+    let (told, ()) = tokio::join!(fixture.retest(None, id, ""), async {
+        until(|| fixture.seen().len() == 1).await;
+        let lock = fixture.state.session_operation_lock(fixture.session).await;
+        let _held = lock.lock().await;
+        drop(gate);
+        until(|| !sniper::proxy::session_has_active_proxy_work(fixture.session)).await;
+    });
+    assert_eq!(told.unwrap()["says"], "Still there");
 }
