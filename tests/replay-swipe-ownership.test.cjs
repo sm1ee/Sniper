@@ -22,7 +22,8 @@ function setup() {
     clearTimeout: id => timers.delete(id),
   });
   f.context.window.matchMedia = () => ({ matches: true });
-  for (const name of ['normalizeHttpRequestAuthority', 'httpRequestAuthoritiesEquivalent', 'joinAuthority', 'targetStatesEquivalent', 'canNavigateReplayHistory', 'restoreRepeaterHistoryEntry', 'navigateReplayHistory']) {
+  f.context.REPEATER_HISTORY_LIMIT = 30;
+  for (const name of ['normalizeHttpRequestAuthority', 'httpRequestAuthoritiesEquivalent', 'joinAuthority', 'targetStatesEquivalent', 'deriveRepeaterRequest', 'parseEditableRawRequest', 'canNavigateReplayHistory', 'isUnsentReplayEntry', 'replayEntryTarget', 'keepUnsentReplayEdit', 'restoreRepeaterHistoryEntry', 'navigateReplayHistory']) {
     vm.runInContext(source(name), f.context);
   }
   vm.runInContext(swipeSource.slice(swipeSource.indexOf('const REPLAY_SWIPE_THRESHOLD_PX'), swipeSource.indexOf('function navigateReplayHistory')), f.context);
@@ -115,4 +116,44 @@ test('legacy uncommitted hex input remains untouched when edited during a pull',
   f.pull(); input.value = 'f'; f.settle();
   assert.equal(f.a.historyIndex, 1); assert.equal(input.value, 'f');
   assert.equal(f.a.requestBytes[0], 65);
+});
+
+test('an edit that was not sent stays as the newest entry when < or > leaves it', () => {
+  const f = setup(), steps = f.a.historyEntries, texts = () => f.a.historyEntries.map(entry => entry.requestText);
+  const go = direction => f.context.navigateReplayHistory(direction);
+  steps.forEach(entry => { entry.notice = 'The server refused.'; });
+  const sent = texts();
+  f.a.requestText = sent[1];
+  go(-1); go(1); go(-1); go(1);
+  assert.deepEqual(texts(), sent, 'nothing was edited');
+
+  const draft = sent[1].replace('history-1', 'draft');
+  f.a.requestText = draft;
+  go(-1);
+  assert.equal(f.a.requestText, sent[0]);
+  assert.deepEqual(texts(), [...sent, draft]);
+  go(1); go(1);
+  assert.equal(f.a.requestText, draft);
+  assert.equal(f.a.notice, '');
+  // More of the same edit is not one more entry.
+  f.a.requestText = `${draft}more`;
+  go(-1);
+  assert.deepEqual(texts(), [...sent, `${draft}more`]);
+
+  // Another server is an edit too.
+  go(-1); f.a.targetHost = 'other.example.com'; f.a.targetManuallyEdited = true;
+  go(1);
+  assert.deepEqual(f.a.historyEntries.map(entry => entry.targetHost || ''), ['', '', 'example.com', 'other.example.com']);
+  assert.equal(f.a.historyIndex, 1);
+});
+
+test('an edit is kept in a history that is full', () => {
+  const f = setup(), limit = f.context.REPEATER_HISTORY_LIMIT;
+  const entry = f.a.historyEntries[0];
+  f.a.historyEntries = Array.from({ length: limit }, (_, at) => ({ ...entry, requestText: `GET /${at} HTTP/1.1\r\nHost: example.com\r\n\r\n`, notice: 'The server refused.' }));
+  f.a.historyIndex = 5; f.a.requestText = 'GET /draft HTTP/1.1\r\nHost: example.com\r\n\r\n';
+  f.context.navigateReplayHistory(1);
+  assert.match(f.a.requestText, /^GET \/6 /);
+  assert.equal(f.a.historyEntries.length, limit);
+  assert.match(f.a.historyEntries.at(-1).requestText, /^GET \/draft /);
 });

@@ -33,7 +33,7 @@ function setup({ legacy = false } = {}) {
     "editableRequestFromRecord", "isRequestPreviewTruncated", "sendReplay", "replayTargetFieldsAreValid", "replayTabOfSend", "isReplayTabStillCurrent",
     "setReplaySending", "replayEffectiveHttpVersion", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
     "replayTargetOverridePayload", "replaySentDraftUnchanged", "applyReplaySentDraftIfUnchanged", "targetStatesEquivalent",
-    "recordRepeaterHistory", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
+    "recordRepeaterHistory", "isUnsentReplayEntry", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
   ]) vm.runInContext(source(name), f.context);
   f.record = {
     id: "historical-new", kind: "http", method: "POST", scheme: "http", host: "new.example.com:8080", path: "/new",

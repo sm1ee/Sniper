@@ -23,7 +23,7 @@ function setup() {
     'redirectTargetsSameOrigin', 'isRedirectCredentialHeader', 'isRedirectRequestBodyHeader',
     'httpRequestAuthoritiesEquivalent', 'normalizeHttpRequestAuthority',
     'replaySentDraftUnchanged', 'applyReplaySentDraftIfUnchanged', 'targetStatesEquivalent',
-    'replayTargetOverridePayload', 'recordRepeaterHistory',
+    'replayTargetOverridePayload', 'recordRepeaterHistory', 'isUnsentReplayEntry',
   ]) vm.runInContext(source(name), f.context);
   f.a.responseRecord = { id: 'redirect', status: 302, request: {},
     response: { headers: [{ name: 'location', value: '/next' }] } };

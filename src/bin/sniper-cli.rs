@@ -18164,12 +18164,7 @@ fn store_replay_result(
 }
 
 fn push_replay_history_entry(tab: &mut ReplayTabState, entry: ReplayHistoryEntryState) {
-    if let Some(index) = tab.history_index {
-        if !tab.history_entries.is_empty() {
-            let normalized_index = index.min(tab.history_entries.len() - 1);
-            tab.history_entries.truncate(normalized_index + 1);
-        }
-    }
+    // Behind the newer entries, also when an older one was sent again.
     tab.history_entries.push(entry);
     if tab.history_entries.len() > CLI_REPEATER_HISTORY_LIMIT {
         let overflow = tab.history_entries.len() - CLI_REPEATER_HISTORY_LIMIT;
@@ -23834,7 +23829,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_replay_history_drops_forward_entries_before_append() {
+    fn a_send_from_an_older_entry_keeps_the_newer_ones() {
         fn entry(path: &str) -> ReplayHistoryEntryState {
             ReplayHistoryEntryState {
                 request: Some(EditableRequest {
@@ -23854,15 +23849,15 @@ mod tests {
 
         push_replay_history_entry(&mut tab, entry("/new"));
 
-        assert_eq!(tab.history_entries.len(), 2);
-        assert_eq!(tab.history_index, Some(1));
+        let paths = tab.history_entries.iter().map(|entry| {
+            let request = entry.request.as_ref().unwrap();
+            request.path.as_str()
+        });
         assert_eq!(
-            tab.history_entries
-                .last()
-                .and_then(|entry| entry.request.as_ref())
-                .map(|request| request.path.as_str()),
-            Some("/new")
+            paths.collect::<Vec<_>>(),
+            ["/old-0", "/old-1", "/old-2", "/new"]
         );
+        assert_eq!(tab.history_index, Some(3));
     }
 
     #[test]

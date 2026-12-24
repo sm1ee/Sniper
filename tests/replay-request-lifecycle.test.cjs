@@ -56,7 +56,7 @@ function setup() {
     "replayEffectiveHttpVersion", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
     "redirectTargetsSameOrigin", "isRedirectCredentialHeader", "isRedirectRequestBodyHeader",
     "readReplaySendError", "isWorkspaceRevisionConflictPayload", "replaySentDraftUnchanged", "applyReplaySentDraftIfUnchanged",
-    "targetStatesEquivalent", "replayTargetOverridePayload", "recordRepeaterHistory", "deriveRepeaterRequest",
+    "targetStatesEquivalent", "replayTargetOverridePayload", "recordRepeaterHistory", "isUnsentReplayEntry", "deriveRepeaterRequest",
     "requireOkResponse", "readApiErrorMessage", "formatStructuredApiErrorMessage",
   ]) {
     vm.runInContext(appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"))[0], f.context);
@@ -323,6 +323,23 @@ for (const action of ["sendReplay", "followRedirect"]) {
       });
     }
   }
+
+  test(`${action} from an older entry keeps the newer ones`, async () => {
+    const f = setup(), text = path => `GET ${path} HTTP/1.1\r\nHost: example.com\r\n\r\n`;
+    const target = { targetScheme: "https", targetHost: "example.com", targetPort: "443" };
+    const entry = (path, answer) => ({ request: f.a.baseRequest, requestText: text(path), notice: "", ...target, responseRecord: answer ? { id: path } : null });
+    f.a.historyEntries = [entry("/one", true), entry("/two", true), entry("/draft", false)];
+    f.a.historyIndex = 0;
+    const answers = () => plain(f.a.historyEntries).map(it => it.responseRecord?.id ?? null);
+    let pending = f.context[action](); await f.resolvePreflight(); await f.finish(pending, "again");
+    assert.deepEqual(answers(), ["/one", "/two", null, "again"]);
+    assert.equal(f.a.historyIndex, 3);
+    // An unsent edit that goes out is not there twice.
+    f.a.historyIndex = 2; f.a.responseRecord = { ...f.a.responseRecord, response: { status: 302, headers: [{ name: "Location", value: "/next" }] } };
+    pending = f.context[action](); await f.resolvePreflight(1); await f.finish(pending, "sent");
+    assert.deepEqual(answers(), ["/one", "/two", "again", "sent"]);
+    assert.equal(f.a.historyIndex, 3);
+  });
 
   test(`${action} body decoding failure is handled and releases ownership`, async () => {
     const f = setup(), pending = f.context[action](); await f.resolvePreflight();

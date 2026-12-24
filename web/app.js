@@ -4562,8 +4562,8 @@ function adoptExternalReplayResult(existing, incoming, { resultOnly = false } = 
   const entries = Array.isArray(incoming.history_entries) ? incoming.history_entries : [];
   const sameLength = entries.length === (existing.historyEntries?.length || 0);
   const sameResponse = (incoming.response_record?.id ?? null) === (existing.responseRecord?.id ?? null);
-  // Length alone is not enough: sending from a point back in the history
-  // truncates and re-pushes, which can leave the count unchanged.
+  // Length alone is not enough: a history that is full keeps its count, and an
+  // older sniper-cli drops the newer entries first.
   if (sameLength && sameResponse) return requestAdopted;
 
   const fallbackRequest = incoming.base_request
@@ -29943,23 +29943,58 @@ function recordRepeaterHistory(tab, snapshot) {
 
   const baseEntries = Array.isArray(tab.historyEntries) ? tab.historyEntries : [];
   const currentIndex = normalizeRepeaterHistoryIndex(tab.historyIndex, baseEntries.length);
-  const trimmedEntries = currentIndex == null ? baseEntries : baseEntries.slice(0, currentIndex + 1);
-  trimmedEntries.push(entry);
-  if (trimmedEntries.length > REPEATER_HISTORY_LIMIT) {
-    trimmedEntries.splice(0, trimmedEntries.length - REPEATER_HISTORY_LIMIT);
-  }
-
-  tab.historyEntries = trimmedEntries;
-  tab.historyIndex = trimmedEntries.length - 1;
+  // The newer entries stay behind an older one that is sent again. An edit that
+  // was kept there is what goes out now.
+  const entries = baseEntries.filter((kept, index) => index !== currentIndex || !isUnsentReplayEntry(kept));
+  entries.push(entry);
+  tab.historyEntries = entries.slice(-REPEATER_HISTORY_LIMIT);
+  tab.historyIndex = tab.historyEntries.length - 1;
 }
 
-function restoreRepeaterHistoryEntry(tab, entry) {
+// A send that got no answer has the reason as its notice.
+function isUnsentReplayEntry(entry) {
+  return !entry.responseRecord && !entry.notice;
+}
+
+function replayEntryTarget(entry) {
   const fallbackTarget = authorityToTargetState(entry.request.host, entry.request.scheme);
-  const normalizedTarget = normalizeRepeaterTargetInput(
+  return normalizeRepeaterTargetInput(
     entry.targetHost || fallbackTarget.host,
     entry.targetPort || fallbackTarget.port,
     entry.targetScheme || entry.request.scheme || "https",
   );
+}
+
+// An edit that was not sent becomes the newest entry before < or > leaves it, or
+// it would be gone from the screen without a word. > leads back to it.
+function keepUnsentReplayEdit(tab) {
+  const entry = tab.historyEntries[tab.historyIndex];
+  const target = getRepeaterTargetConfig(tab);
+  if (replayRequestTextsEquivalent(tab.requestText, entry.requestText || buildEditableRawRequest(entry.request))
+    && targetStatesEquivalent(target, replayEntryTarget(entry))) return;
+  const edit = {
+    request: cloneEditableRequest(tab.baseRequest || createDefaultEditableRequest()),
+    requestText: tab.requestText || "",
+    httpVersionMode: tab.httpVersionMode,
+    responseRecord: null,
+    notice: "",
+    targetScheme: target.scheme,
+    targetHost: target.host,
+    targetPort: target.port,
+  };
+  if (isUnsentReplayEntry(entry)) {
+    tab.historyEntries[tab.historyIndex] = edit;
+    return;
+  }
+  tab.historyEntries.push(edit);
+  if (tab.historyEntries.length > REPEATER_HISTORY_LIMIT) {
+    tab.historyEntries.shift();
+    tab.historyIndex -= 1;
+  }
+}
+
+function restoreRepeaterHistoryEntry(tab, entry) {
+  const normalizedTarget = replayEntryTarget(entry);
   tab.baseRequest = cloneEditableRequest(entry.request);
   tab.requestText = entry.requestText || buildEditableRawRequest(entry.request);
   tab.httpVersionMode = replayHttpVersionState(entry.request, tab.requestText, entry.httpVersionMode);
@@ -30303,6 +30338,7 @@ function navigateReplayHistory(direction) {
     return;
   }
 
+  keepUnsentReplayEdit(tab);
   const nextIndex = clamp(tab.historyIndex + direction, 0, tab.historyEntries.length - 1);
   const entry = tab.historyEntries[nextIndex];
   if (!entry) {
