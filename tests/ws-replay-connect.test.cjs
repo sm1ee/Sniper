@@ -60,3 +60,23 @@ test("frame details stand only with a selected frame", () => {
   f.context.renderWsFrameDetail();
   assert.deepEqual([f.els.wsFrameDetail.hidden, f.els.wsReplayFrameResizer.hidden, f.els.wsFrameDetailTitle.textContent], [false, false, "Frame #3"]);
 });
+
+// WebKit keeps a break of its own behind an empty last line: "<br>" once all is
+// deleted, "hello\n\n" after Enter behind hello.
+test("a message is what was typed, without the break that the editor keeps on an empty last line", () => {
+  const tab = { type: "websocket", wsMessageType: "text", wsEditorText: "" };
+  const editor = { textContent: "", get innerText() { return this.textContent; } };
+  const context = loadFunctions(["syncActiveWsReplayDraftFromDom", "wsMessageText", "setWsMessageHighlightText", "applyWsMessageJsonHighlight"], {
+    els: { wsMessageHighlight: editor }, getActiveReplayTab: () => tab, normalizeWsMessageType: (type) => type, scheduleWorkspaceStateSave() {},
+  });
+  const typed = (shown) => { editor.textContent = shown; context.syncActiveWsReplayDraftFromDom(); return tab.wsEditorText; };
+  assert.equal(typed("hello\n\n"), "hello\n");
+  assert.equal(typed("two\nlines"), "two\nlines");
+  assert.equal(typed("\n"), "");
+  // A message that is opened shows its last break too, and keeps it.
+  for (const message of ["", "\n", "one\n", "one\n\n", "a\r\n"]) {
+    context.setWsMessageHighlightText(message);
+    assert.equal(typed(editor.innerText), message, JSON.stringify(message));
+    assert.equal(typed(`x${editor.innerText}`), `x${message}`);
+  }
+});

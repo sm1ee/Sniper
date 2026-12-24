@@ -5898,7 +5898,7 @@ function syncActiveWsReplayDraftFromDom() {
   }
   const nextMessageType = normalizeWsMessageType(els.wsMessageType?.value || tab.wsMessageType);
   const nextEditorText = els.wsMessageHighlight
-    ? (els.wsMessageHighlight.innerText || "")
+    ? wsMessageText()
     : (els.wsMessageEditor?.value ?? null);
   if (
     tab.wsMessageType !== nextMessageType
@@ -35541,9 +35541,16 @@ function updateWsHandshakeSearch() {
   }
 }
 
+// The message in the editor. A last line that is empty has a break of the
+// editor's own behind it, or the caret could not stand there, and so has an
+// editor that was emptied. That break is no part of the message.
+function wsMessageText() {
+  return els.wsMessageHighlight.innerText.replace(/\n$/, "");
+}
+
 function setWsMessageHighlightText(text) {
   if (!els.wsMessageHighlight) return;
-  els.wsMessageHighlight.textContent = text;
+  els.wsMessageHighlight.textContent = text.endsWith("\n") ? `${text}\n` : text;
   applyWsMessageJsonHighlight();
 }
 
@@ -35597,7 +35604,7 @@ function scheduleWsMessageJsonHighlight(text) {
   if (wsMessageHighlightTimer) return;
   wsMessageHighlightTimer = window.setTimeout(() => {
     wsMessageHighlightTimer = null;
-    if (els.wsMessageHighlight && els.wsMessageHighlight.innerText === wsMessageHighlightPendingText) {
+    if (els.wsMessageHighlight && wsMessageText() === wsMessageHighlightPendingText) {
       applyWsMessageJsonHighlight();
     }
   }, 120);
@@ -37706,10 +37713,10 @@ function bindWsReplayEvents() {
   });
   els.wsMessageHighlight.addEventListener("compositionend", () => {
     wsMessageHighlightComposing = false;
-    scheduleWsMessageJsonHighlight(els.wsMessageHighlight.innerText || "");
+    scheduleWsMessageJsonHighlight(wsMessageText());
   });
   els.wsMessageHighlight.addEventListener("input", () => {
-    const plainText = els.wsMessageHighlight.innerText || "";
+    const plainText = wsMessageText();
     els.wsMessageEditor.value = plainText;
 	    const tab = getActiveReplayTab();
     if (tab && tab.type === "websocket") {
