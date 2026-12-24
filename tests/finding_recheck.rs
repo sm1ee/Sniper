@@ -968,3 +968,23 @@ async fn gone_is_said_only_of_what_was_reproduced() {
         }
     }
 }
+
+// Another account can have the name since: the values say who it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_that_went_to_another_account_is_not_taken() {
+    const BOB: &str = "session=b0b5e55107d2b8e60531122334455667";
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let mine = fixture.capture("GET", 1001, ALICE).await;
+    fixture.save_sign_in(mine, "alice").await;
+    let id = fixture.add_the_bug(&token).await;
+    let rename = json!({ "from": "alice", "to": "alice2" });
+    let (status, text) = fixture.call(None, "/api/sign-ins/rename", rename).await;
+    assert_eq!(status, 200, "{text}");
+    let bobs = fixture.capture("GET", 1002, BOB).await;
+    fixture.save_sign_in(bobs, "alice").await;
+    fixture.shop_is(Shop::Open);
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert_eq!(told["sign_in"], "alice2");
+    assert!(fixture.seen().iter().all(|(.., cookie)| cookie == ALICE));
+}

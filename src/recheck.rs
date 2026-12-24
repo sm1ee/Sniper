@@ -241,9 +241,10 @@ impl Going {
         let record = record.ok_or("A request of this finding is no longer in History.")?;
         let mut request = record.editable_request();
         let place = sign_ins::place_of(&record)?;
-        // A sign-in that has another name since is told by its values.
+        // Its values tell it first: it can have another name since, and another
+        // account the old one. The name tells it once its values are newer.
         let carried = sign_ins.carried(&request.headers, &place);
-        let now = saved.cloned().into_iter().chain(carried).find_map(|name| {
+        let now = carried.into_iter().chain(saved.cloned()).find_map(|name| {
             let values = sign_ins.headers(&name, &place).ok()?;
             Some((name, values))
         });
