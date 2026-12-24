@@ -559,17 +559,22 @@ impl Run {
             _ = cancelled.wait_for(|stop| *stop) => {}
         }
         let check = self.session.access.get(self.id);
-        if let Some(AccessCheck { summary, .. }) = check {
+        if let Some(AccessCheck { summary, rows }) = check {
             let title = match ends.finished {
                 true => "Access check finished",
                 false => "Access check stopped",
             };
-            let message = format!(
+            let mut message = format!(
                 "{} sent, {} of {} stand out",
                 count_of(summary.sent, "request"),
                 summary.stand_out,
                 count_of(summary.endpoints, "endpoint"),
             );
+            // Without it nothing that was judged reads as nothing that was found.
+            let not_judged = rows.iter().filter(|row| row.not_judged.is_some()).count();
+            if not_judged > 0 {
+                message += &format!(", {not_judged} not judged");
+            }
             let log = &self.session.event_log;
             log.push_about(
                 EventLevel::Info,

@@ -60,6 +60,20 @@
     return [...rows].sort((a, b) => turn * value(a).localeCompare(value(b), "en-US", { numeric: true }) || a.number - b.number);
   }
 
+  // Where no row stands out: why, when that is no good news.
+  function nothingLine({ running, rows, ended }) {
+    if (running) return "Checking…";
+    if (!rows.length) return "";
+    const reasons = new Map();
+    for (const { not_judged: why } of rows) if (why) reasons.set(why, (reasons.get(why) || 0) + 1);
+    const [often] = [...reasons].sort((a, b) => b[1] - a[1]), unjudged = [...reasons.values()].reduce((sum, times) => sum + times, 0);
+    return [
+      "Nothing stands out.",
+      often && `${unjudged.toLocaleString()} of ${count(rows.length, "endpoint")} ${unjudged === 1 ? "was" : "were"} not judged${reasons.size > 1 ? ", most often" : ""}: ${often[0].replace(/\.$/, "")}.`,
+      ...(ended || []).map((name) => `${name} looks signed out.`),
+    ].filter(Boolean).join(" ");
+  }
+
   // The column a row is compared at when none was pressed: whose answer it is
   // that makes it stand out.
   function columnOf(row, columns) {
@@ -258,7 +272,7 @@
         });
       }
       els.Empty.textContent = !checks ? "" : !open ? "No checks yet. Start one from a request in HTTP history."
-        : rows.length ? "" : open.running ? "Checking…" : open.rows.length ? "Nothing stands out." : "";
+        : rows.length ? "" : nothingLine(open);
       els.Empty.hidden = !els.Empty.textContent;
     }
 
@@ -439,7 +453,7 @@
     return { ask, close, openCheck, refresh: () => visible && load(), setVisible, syncSession };
   }
 
-  const api = { answerAt, cellOf, columnOf, countsLine, createController, leftOutLine, sortRows };
+  const api = { answerAt, cellOf, columnOf, countsLine, createController, leftOutLine, nothingLine, sortRows };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.SniperAccess = api;
 })(typeof window !== "undefined" ? window : globalThis);

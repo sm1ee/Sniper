@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
-const { cellOf, columnOf, countsLine, createController, leftOutLine, sortRows } = require("../web/access.js");
+const { cellOf, columnOf, countsLine, createController, leftOutLine, nothingLine, sortRows } = require("../web/access.js");
 
 const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -236,6 +236,18 @@ test("a check that was stopped at once does not say that nothing stands out", as
   };
   assert.deepEqual(await said({ stopped: true, rows: [] }), ["Stopped at 0 of 2 endpoints", ""]);
   assert.deepEqual(await said({ rows: [ROWS[1]] }), ["", "Nothing stands out."]);
+  // What was not judged is no good news, and neither is an account that has gone.
+  const out = row(4, "/a", { not_judged: "Looks signed out" });
+  assert.deepEqual(await said({ rows: [out, out] }), ["", "Nothing stands out. 2 of 2 endpoints were not judged: Looks signed out."]);
+  assert.deepEqual(await said({ rows: [ROWS[1]], ended: ["bob"] }), ["", "Nothing stands out. bob looks signed out."]);
+});
+
+test("the reason that is met most often is told", () => {
+  const rows = ["No answer", "Looks signed out", "Looks signed out", undefined].map((not_judged) => ({ not_judged }));
+  assert.equal(nothingLine({ rows, ended: [] }), "Nothing stands out. 3 of 4 endpoints were not judged, most often: Looks signed out.");
+  assert.equal(nothingLine({ rows: [{ not_judged: "Nothing is sent." }], ended: [] }), "Nothing stands out. 1 of 1 endpoint was not judged: Nothing is sent.");
+  assert.equal(nothingLine({ rows, running: true }), "Checking…");
+  assert.equal(nothingLine({ rows: [], ended: [] }), "");
 });
 
 test("an event of a check and a step of the agent lead to that check", async () => {

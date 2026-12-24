@@ -378,6 +378,11 @@ async fn an_owner_who_gets_nothing_is_no_measure() {
     assert!(why(1).to_lowercase().contains("timed out"), "{}", why(1));
     // Nobody else is asked then.
     assert_eq!(check.summary.sent, 3);
+    let log = app.session.event_log.list(Some(1)).await;
+    assert_eq!(
+        log[0].message,
+        "3 requests sent, 0 of 3 endpoints stand out, 3 not judged"
+    );
     assert_eq!(check.summary.stand_out, 0);
     assert!(check
         .rows
