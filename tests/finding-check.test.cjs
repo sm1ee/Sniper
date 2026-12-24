@@ -47,7 +47,7 @@ function fixture({ check, method } = {}) {
   // What the server says to a call, by the start of its path.
   f.answers = { "/api/transactions/": (url) => answered(url.split("/")[3].split("?")[0]) };
   const c = loadFunctions([
-    "showFindingCheck", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshFindingCheck", "takeFindingCheck",
+    "showFindingCheck", "compareFindingCheck", "retestFinding", "sendFindingAgain", "refreshFindingCheck", "takeFindingCheck", "showFindingSending",
     "runFindingAction", "setFindingDetailActionsEnabled", "withButtonProgress", "requireOkResponse", "readApiErrorMessage",
     "formatStructuredApiErrorMessage", "handleFindingActionError", "updateFindingsCodePaneCM",
   ], {
@@ -74,11 +74,13 @@ function fixture({ check, method } = {}) {
     buildSearchMeta: (lines) => `${lines} lines`,
     buildFindingsRawMessage: (it, side) => `${side} of ${it.id}`,
     markFindingChanges(changes, it) { f.marked = [changes, it.id]; },
-    showFindingDetail(it, its) { f.shown.push(it); c.showFindingCheck(it, its); },
+    showFindingDetail(it, its) { f.shown.push(it); c.setFindingDetailActionsEnabled(true); c.showFindingCheck(it, its); },
     showConfirmDialog(message, confirm, options) { f.dialog = { message, confirm, ...options }; },
     showToast(message) { f.failed.push(message); },
   });
   c.showFindingCheck(finding, record);
+  // As a click does, or the keyboard.
+  f.press = () => c.withButtonProgress(els.findingsDetailRetest, c.retestFinding);
   return Object.assign(f, { c, line });
 }
 
@@ -188,6 +190,61 @@ test("a check that says nothing leaves the line and says why", async () => {
   await f.c.retestFinding();
   assert.deepEqual(f.failed, ["The server answered 429, which says nothing of the finding."]);
   assert.equal(f.line.button.textContent, "Reproduced 3 of 3 · Dec 24, 07:12");
+});
+
+const elsewhere = {
+  "the HTTP tab": (f) => { f.state.activeProxyTab = "http-history"; },
+  "another finding": (f) => f.c.showFindingDetail({ ...f.finding, id: "other", title: "Other" }, answered("other")),
+};
+for (const [where, look] of Object.entries(elsewhere)) {
+  test(`a refusal is said to a person who looks at ${where} meanwhile`, async () => {
+    const f = fixture({ check: check(reproduced) });
+    let refuse;
+    f.answers["/api/findings/"] = new Promise((resolve) => { refuse = resolve; });
+    const going = f.press();
+    look(f);
+    refuse({ refused: "The server answered 429, which says nothing of the finding." });
+    await going;
+    assert.deepEqual(f.failed, ["The order of another user: The server answered 429, which says nothing of the finding."]);
+  });
+}
+
+test("a refusal of a session that is no longer shown is not said", async () => {
+  const f = fixture({ check: check(reproduced) });
+  let refuse;
+  f.answers["/api/findings/"] = new Promise((resolve) => { refuse = resolve; });
+  const going = f.press();
+  f.session = "session-b";
+  f.c.showFindingCheck(null, null);
+  refuse({ refused: "The server answered 429, which says nothing of the finding." });
+  await going;
+  assert.deepEqual(f.failed, []);
+});
+
+test("Retest stays off until its answer, whatever was looked at meanwhile", async () => {
+  const f = fixture({ check: check(reproduced) });
+  const { findingsDetailRetest: retest } = f.els;
+  let answer;
+  f.answers["/api/findings/"] = new Promise((resolve) => { answer = resolve; });
+  const going = f.press();
+  elsewhere["another finding"](f);
+  assert.equal(retest.disabled, false, "the other finding can be sent");
+  f.c.showFindingDetail(f.finding, f.record);
+  assert.equal(retest.disabled, true);
+  assert.equal(retest.classList.contains("is-working"), true);
+  await f.press();
+  await f.c.retestFinding();
+  // The line leads from the comparison back to the request.
+  await f.c.compareFindingCheck();
+  await f.c.compareFindingCheck();
+  assert.equal(retest.disabled, true);
+  const sent = f.sent.filter((it) => it.startsWith("POST"));
+  assert.equal(sent.length, 1);
+  answer({ ...reproduced, says: "Gone (403)", at: "later" });
+  await going;
+  assert.equal(retest.disabled, false);
+  assert.equal(retest.classList.contains("is-working"), false);
+  assert.equal(f.line.button.textContent, "Gone (403) · Dec 24, 07:12");
 });
 
 test("a result from elsewhere comes to the open finding, and is left alone when it is the same", async () => {

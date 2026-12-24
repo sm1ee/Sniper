@@ -1312,7 +1312,7 @@ function retireFindingActionProgress() {
   if (state.activeTool !== "proxy" || state.activeProxyTab !== "findings") return;
   // Retained details can be revisited before their obsolete read settles.
   // Only retire an existing progress owner; loading/closed buttons stay disabled.
-  for (const id of ["findingsDetailSendReplay", "findingsDetailSendFuzzer", "findingsDetailRetest"]) {
+  for (const id of ["findingsDetailSendReplay", "findingsDetailSendFuzzer"]) {
     document.getElementById(id)?._buttonProgress?.finish();
   }
 }
@@ -14101,6 +14101,7 @@ function showFindingCheck(finding, record, compared = null) {
   // Retest sends the control too, and only the request of the finding is on screen.
   line.title = compared?.note || ["Compare with the control", check?.control].filter(Boolean).join(", ");
   line.setAttribute("aria-pressed", String(Boolean(compared)));
+  showFindingSending();
   const names = compared ? ["Control response", "Attack response"] : ["Request", "Response"];
   [els.findingsReqSearchInput, els.findingsResSearchInput].forEach((input, index) => {
     input.closest(".findings-pane").querySelector("strong").textContent = names[index];
@@ -14157,30 +14158,47 @@ function markFindingChanges(changes, record) {
 }
 
 function retestFinding() {
-  const { record } = state._findingCheck || {};
+  const { finding, record } = state._findingCheck || {};
   if (!record) return undefined;
+  const sessionId = currentSessionId();
   // What the server sends three times, by the same list.
-  if (["GET", "HEAD", "OPTIONS", "TRACE"].includes(record.method)) return sendFindingAgain(record.id);
+  if (["GET", "HEAD", "OPTIONS", "TRACE"].includes(record.method)) return sendFindingAgain(finding, sessionId);
   showConfirmDialog(
     `${record.method} ${record.host}${record.path} can change something. It is sent once, without the control.`,
-    () => withButtonProgress(els.findingsDetailRetest, () => sendFindingAgain(record.id, "?once=true")),
+    () => withButtonProgress(els.findingsDetailRetest, () => sendFindingAgain(finding, sessionId, "?once=true")),
     { title: "Retest", confirmLabel: "Send", confirmClass: "primary-action" },
   );
   return undefined;
 }
 
-function sendFindingAgain(recordId, once = "") {
-  return runFindingAction("retest", recordId, async (sessionId, isCurrent) => {
-    const { finding } = state._findingCheck;
-    const path = `/api/findings/${encodeURIComponent(finding.id)}/retest${once}`;
-    const response = await fetch(sessionWritePath(path, sessionId), { method: "POST" });
-    if (!isCurrent()) return false;
+// The requests go out whatever the person looks at meanwhile. So a second press
+// waits for the answer, and a refusal, which is kept nowhere, is always said.
+async function sendFindingAgain({ id, title }, sessionId, once = "") {
+  const sending = state._findingsSending ||= new Set();
+  if (sending.has(id)) return;
+  sending.add(id);
+  const isOpen = () => state._findingCheck?.finding.id === id;
+  try {
+    const path = `/api/findings/${encodeURIComponent(id)}/retest${once}`;
+    const response = await fetch(sessionWritePath(path, sessionId), { method: "POST" })
+      .finally(() => sending.delete(id));
     await requireOkResponse(response, "Failed to send the request again.");
     const last = await response.json();
-    if (!isCurrent()) return false;
-    takeFindingCheck({ ...finding.check, last });
-    return true;
-  }).catch(handleFindingActionError);
+    if (isOpen()) takeFindingCheck({ ...state._findingCheck.finding.check, last });
+  } catch (error) {
+    const isOnScreen = isOpen() && state.activeTool === "proxy" && state.activeProxyTab === "findings";
+    if (sessionId === currentSessionId()) {
+      handleFindingActionError(isOnScreen ? error : new Error(`${title}: ${error.message}`));
+    }
+  }
+  if (isOpen()) showFindingSending();
+}
+
+function showFindingSending() {
+  const isSending = Boolean(state._findingsSending?.has(state._findingCheck?.finding.id));
+  const { findingsDetailRetest: button, findingsDetailJump: jump } = els;
+  button.disabled = isSending || jump.disabled;
+  for (const name of ["is-working", "is-working-shown"]) button.classList.toggle(name, isSending);
 }
 
 function takeFindingCheck(check) {
@@ -14569,7 +14587,7 @@ async function runFindingAction(kind, recordId, work) {
   const detailGeneration = findingsDetailGeneration;
   const navigationGeneration = state._findingsNavigationGeneration || 0;
   const findingId = selectedFindingId;
-  const buttonId = { replay: "findingsDetailSendReplay", fuzzer: "findingsDetailSendFuzzer", retest: "findingsDetailRetest" }[kind];
+  const buttonId = { replay: "findingsDetailSendReplay", fuzzer: "findingsDetailSendFuzzer" }[kind];
   const action = { kind, recordId, progress: document.getElementById(buttonId)?._buttonProgress };
   // A superseded read no longer owns a button, even if it has not settled.
   // Retire the captured owner so same-button retries keep their newer progress.
