@@ -570,7 +570,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let mut ids: Vec<_> = from.keys().copied().collect();
     ids.sort_by_key(|id| std::cmp::Reverse(from[id].0));
     let missing = scripts::Missing::new(loaded, include, exclude);
-    let read = (Vec::new(), Vec::new(), missing, 0);
+    let written = (Vec::new(), graphql::MOST_READ);
+    let read = (Vec::new(), written, missing, 0);
     let named = session
         .store
         .visit_these(ids, read, move |(named, written, missing, size), record| {
@@ -593,13 +594,15 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             named.extend(found.into_iter().map(|it| (it, By::Request(record.id))));
             if !content_type.contains("json") {
                 missing.read(record.id, script.as_ref(), page, body);
-                let found = graphql::in_script(body);
-                written.extend(found.into_iter().map(|it| (it, record.id)));
+                let found = graphql::in_script(body, &mut written.1);
+                written
+                    .0
+                    .extend(found.into_iter().map(|it| (it, record.id)));
             }
         })
         .await;
-    let ((named, written, missing, size), unread) = named.unwrap_or_default();
-    partial |= size > MAX_NAMED || missing.partial;
+    let ((named, (written, left), missing, size), unread) = named.unwrap_or_default();
+    partial |= size > MAX_NAMED || missing.partial || left == 0;
     let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
     untold.retain(|(origin, path, _)| is_graphql(origin, path));
     let untold = untold.into_iter().map(|(.., id)| id).collect();
@@ -967,6 +970,7 @@ mod tests {
         // One that no request of its size is read of.
         let long = list(script(40, 1)).await;
         assert!(size(&long) < MAX_NAMED && long.partial);
+        assert!(list("query A{\n".repeat(600)).await.partial);
         let few = list(script(1, 20)).await;
         assert!(!few.partial && few.endpoints.len() == 20);
     }

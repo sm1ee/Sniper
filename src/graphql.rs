@@ -18,6 +18,9 @@ pub(crate) const LONGEST_TEXT: usize = 1024 * 1024;
 const LONGEST_NAME: usize = 80;
 /// Letters of one operation in a script.
 const LONGEST_IN_SCRIPT: usize = 32 * 1024;
+/// Letters read of all scripts together, about: 8,000 places where an operation
+/// or a fragment seems to begin.
+pub(crate) const MOST_READ: usize = if cfg!(test) { 1 << 24 } else { 1 << 28 };
 /// Operations of one batch that are kept by name.
 const MOST_NAMES: usize = 50;
 
@@ -403,8 +406,10 @@ fn string(text: &str) -> Option<usize> {
 }
 
 /// The operations with a name, and the fragments, that a script has the text
-/// of, in a template or in a string.
-pub fn in_script(script: &str) -> Vec<Written> {
+/// of, in a template or in a string. Each place where one seems to begin is
+/// read to its end, though the text of one can have the next ones in it. So
+/// `left` says how much may still be read, and nothing when it was not enough.
+pub fn in_script(script: &str, left: &mut usize) -> Vec<Written> {
     static BEGINS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"\b(?:query|mutation|subscription|fragment)(?:\s|\\[nrt])+[_A-Za-z]\w*(?:\s|\\[nrt])*(?:[({@]|on\b)",
@@ -421,6 +426,10 @@ pub fn in_script(script: &str) -> Vec<Written> {
         if !before.is_empty() && !behind.iter().any(|it| before.ends_with(it)) {
             continue;
         }
+        *left = left.saturating_sub(LONGEST_IN_SCRIPT);
+        if *left == 0 {
+            break;
+        }
         let rest = &script[begins.start()..];
         let end = rest.char_indices().nth(LONGEST_IN_SCRIPT);
         let text = unescaped(end.map_or(rest, |(end, _)| &rest[..end]));
@@ -428,6 +437,9 @@ pub fn in_script(script: &str) -> Vec<Written> {
             continue;
         };
         if seen.insert((part.kind, part.name.to_string())) {
+            // A name of one letter takes the room of many when it is kept.
+            let names = part.variables.len() + part.uses.len();
+            *left = left.saturating_sub(part.text.len() + 64 * names);
             let own = |names: &[&str]| names.iter().map(|it| it.to_string()).collect();
             found.push(Written {
                 kind: part.kind,
@@ -712,7 +724,7 @@ mod tests {
             const none = "No query for {term}", why = "mutation testing (a server) {x}";
             function query(name) { return mutation }
         "#;
-        let found = in_script(script);
+        let found = in_script(script, &mut { MOST_READ });
         let names: Vec<_> = found.iter().map(|it| (it.kind, &*it.name)).collect();
         let expected = [
             (Some(Kind::Mutation), "ImpersonateUser"),
@@ -735,7 +747,12 @@ mod tests {
         let script = "`mutation Act($id: ID!, $as: ID) { act(id: $id) { ...Person ...Person } }`,
             `query Get { a }`, `fragment Person on User { id ...Name }`,
             `fragment Name on User { name ...Person }`, `fragment Other on User { id }`";
-        let written = || in_script(script).into_iter().map(|it| (it, 7)).collect();
+        let written = || {
+            in_script(script, &mut { MOST_READ })
+                .into_iter()
+                .map(|it| (it, 7))
+                .collect()
+        };
         let called = HashSet::from(["query Get".to_string()]);
         let left: Vec<_> = not_called(written(), &called).collect();
         let [(name, Some(body), 7)] = &left[..] else {
@@ -773,5 +790,26 @@ mod tests {
         );
         let known = json!({ "graphql": { "names": ["query A"], "does": "query" } });
         assert_eq!(read(known).unwrap().title().unwrap(), "query A");
+    }
+
+    // Any number of places where one seems to begin can lie in the same text.
+    #[test]
+    fn a_script_is_read_up_to_a_limit() {
+        let nested: String = (0..2_000).map(|at| format!("query A{at}{{\n")).collect();
+        for (why, script) in [
+            ("one in the other", nested + "a" + &"}".repeat(2_000)),
+            ("none that ends", "query A{\n".repeat(200_000)),
+        ] {
+            let (send, came) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut left = MOST_READ;
+                let found = in_script(&script, &mut left);
+                let size: usize = found.iter().map(|it| it.text.len()).sum();
+                let _ = send.send((size, left));
+            });
+            let wait = std::time::Duration::from_secs(30);
+            let (size, left) = came.recv_timeout(wait).expect("it takes too long");
+            assert!(size <= MOST_READ && left == 0, "{why}: {size}");
+        }
     }
 }
