@@ -221,7 +221,7 @@ pub(crate) struct Going {
     source: Uuid,
     http_version: Option<String>,
     /// The saved sign-in whose newest values it has.
-    sign_in: Option<String>,
+    pub(crate) sign_in: Option<String>,
 }
 
 impl Going {

@@ -72,6 +72,9 @@ pub struct Act {
     /// What every request goes through from now on. Kept from Sniper itself
     /// like `sends`, and not held to Scope: a proxy is no target.
     pub through: Vec<Destination>,
+    /// The saved sign-ins that Sniper itself puts on its requests. One that has
+    /// a value more by now is not known by what they carry.
+    pub signed_in: BTreeSet<String>,
     /// Asks in "Send in Scope" too: a scan sends thousands of requests, Recon
     /// can tell others the name of the target, and a relay sends what comes
     /// to it later without a card.
@@ -213,7 +216,8 @@ impl Act {
             let place = sign_ins::place(&to.request, to.target.as_ref()).ok()?;
             sign_ins.carried(&to.says.headers, &place)
         };
-        let names: BTreeSet<_> = self.sends.iter().filter_map(whom).collect();
+        let mut names = self.signed_in.clone();
+        names.extend(self.sends.iter().filter_map(whom));
         if !names.is_empty() {
             let names: Vec<_> = names.into_iter().collect();
             let detail = format!("As {}\n{}", names.join(", "), self.detail);
@@ -760,6 +764,8 @@ fn recheck(plan: &Plan) -> Result<Act, String> {
     .on("findings")
     .sending(sends);
     act.record_id = Some(plan.finding.record_id);
+    let going = std::iter::once(&plan.attack).chain(&plan.control);
+    act.signed_in = going.filter_map(|it| it.sign_in.clone()).collect();
     Ok(act)
 }
 

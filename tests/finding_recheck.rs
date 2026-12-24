@@ -187,6 +187,12 @@ impl Fixture {
         record["id"].as_str().unwrap().parse().unwrap()
     }
 
+    async fn save_sign_in(&self, request: Uuid, name: &str) {
+        let body = json!({ "session_id": self.session, "request": request, "name": name });
+        let (status, text) = self.call(None, "/api/sign-ins", body).await;
+        assert_eq!(status, 200, "{text}");
+    }
+
     fn agent(&self) -> String {
         self.state.agents.begin(self.session, Kind::Claude).0
     }
@@ -727,4 +733,29 @@ async fn the_control_goes_to_the_same_host_and_is_named() {
         json!(finding)["check"]["control"],
         format!("GET http://{}/orders/1001", fixture.shop)
     );
+}
+
+// It was saved again with a cookie more, which the requests do not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_card_says_as_whom_it_goes_out() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let first = fixture.capture("GET", 1001, ALICE).await;
+    fixture.save_sign_in(first, "alice").await;
+    let id = fixture.add_the_bug(&token).await;
+    *fixture.toy.alice.lock().unwrap() = ALICE_AGAIN;
+    let newer = format!("{ALICE_AGAIN}; device=de51ce0a7d2b8e60531122334455667f");
+    let newer = fixture.capture("GET", 1001, &newer).await;
+    fixture.save_sign_in(newer, "alice").await;
+    let (told, card) = tokio::join!(
+        fixture.retest(Some(&token), id, ""),
+        fixture.answer(Answer::Send)
+    );
+    let whom: Vec<_> = card
+        .1
+        .lines()
+        .take_while(|it| it.starts_with("As "))
+        .collect();
+    assert_eq!(whom, ["As alice"], "{}", card.1);
+    assert_eq!(told.unwrap()["sign_in"], "alice");
 }
