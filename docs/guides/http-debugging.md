@@ -713,6 +713,44 @@ sniper-cli access change --tab-id <tab-id> --look 118 --as "user B" --yes
 
 `--dry-run` lists the GETs to look at. Without `--look` it is the first of them.
 
+### Trying ways around a 403
+
+A 403 is often made by a proxy in front of the app. The two can read one address in
+two ways, and then the app answers what the proxy should have refused. Right-click a
+GET or HEAD that got 401 or 403, in HTTP history or in **Scan ▸ Access**, and choose
+**Try ways around…**. The dialog says how many requests go out at most, 50 or fewer.
+
+**Try** sends the refused request, up to 24 ways to write it, and the refused request
+again, one after the other and with the same sign-in:
+
+- The path: `/`, `/.`, `;`, `;.json`, `.json`, `%20` or `%09` at its end, `//`, `/./`,
+  `/x/..;/` or `/x/%2e%2e/` for a slash, a letter as `%61` or `%2561`, capital letters,
+  and `v1` where it has a later version.
+- `X-Original-URL` and `X-Rewrite-URL` with the path, and a request for `/`.
+- The headers that name the client's address, such as `X-Forwarded-For`, with
+  `127.0.0.1`.
+
+The method, the host and the `Host` header stay as they are. A way that is answered
+with a 2xx goes out once more to a path that does not exist, and counts only when that
+one gets something else. So start pages and apps that say 200 to all are not listed.
+
+| Result | What it means |
+| --- | --- |
+| **Same as #118** | The answer is what another sign-in was given in #118 |
+| Listed without it | It got through: a 2xx that no other path gets. Look at what it shows |
+| `3 answer so for any path` | A path that does not exist gets the same |
+| `2 unclear` | A 5xx, no answer, nothing in it, or a text that says no with status 200. `sniper-cli` names them |
+
+When something got through, the refused request goes out up to eight times at the end:
+one server of several may refuse nothing. When one of them is not refused, there is no
+result: the refusal is gone by itself. A 429 ends the check, and so do three ways in a row without an answer.
+The requests are in HTTP history.
+
+```bash
+sniper-cli access around --request 12 --dry-run
+sniper-cli access around --request 12 --yes
+```
+
 ### Finding the request that caused a callback
 
 While OAST is on (**Capture ▸ Settings ▸ OAST**), right-click the request in Replay

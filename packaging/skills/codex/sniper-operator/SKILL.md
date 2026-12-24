@@ -45,6 +45,7 @@ For a browser that sends its traffic through Sniper, run `sniper-cli capture bro
 - A saved sign-in is a name for the cookies and sign-in headers of a captured request (`sign-in save`), for the hosts it was saved for. `--sign-in <name>` puts it on a request and `--signed-out` takes any sign-in off: with `replay open` and `update`, `fuzzer set-template`, and `capture http replay` and `fuzzer`. What they print does not have the values. When answers look signed out, `sign-in update <name>` takes newer values from captured traffic; it sends nothing.
 - `access check` sends captured requests again as other accounts (`--as <name>`, repeated for several) and signed out (`--signed-out`): only GET, HEAD and GraphQL queries, one for each endpoint. `--dry-run` asks Sniper what would go out. Run it with `--yes` on an authorized target only, then read `access show`. A `verdict` is `same`, `different`, `refused` or `unclear`. `same` for another account where signed out is `refused` is a lead and no proof: the data may be meant for every user.
 - `access change` tells whether a POST, PUT, PATCH or DELETE of a Replay tab took effect as another account (`--as <name>`), signed out (`--signed-out`), or as it is written. It looks twice at a GET as the owner, sends the write once, and looks again. It changes data on the target: run it with `--yes` on an authorized target only, and never again when its answer is lost. Read `capture http list` then. `--dry-run` lists the GETs for `--look`. A `verdict` is `changed`, `unchanged`, `refused`, `unclear` (with `why`) or `not_sent`. What the write itself answered proves nothing.
+- `access around --request <id or number>` tells whether a GET or HEAD that got 401 or 403 is refused only by a proxy in front. It writes the path in up to 24 other ways, with the same sign-in and host, and sends at most 50 requests one after the other. `--dry-run` counts them. Run it with `--yes` on an authorized target only. `says` is the result; in `answers`, `came` is `same_as` (what another sign-in was given), `got_through`, `any_path` (a path that does not exist gets the same: no way through) or `unclear` (with `why`). Read the response of a `got_through` before you report it.
 - `findings report <id>...` prints findings as Markdown for a bug report: what is wrong, the raw request, the part of the response that shows it. Values that sign in are replaced with `[hidden]`, other captured data is not: read it before it goes to somebody.
 - `findings retest` sends the requests of a finding again and says whether it is still there, for a finding of the panel's agent that has a control request. One that can change something, such as a POST, needs `--once` and goes out once: ask the user first.
 
@@ -295,6 +296,8 @@ sniper-cli --output compact access show --id <check-id>
 sniper-cli access stop --id <check-id> --yes
 sniper-cli --output compact access change --tab-id <tab-id> --as "user B" --dry-run
 sniper-cli access change --tab-id <tab-id> --look <request> --as "user B" --yes
+sniper-cli --output compact access around --request <request> --dry-run
+sniper-cli --output compact access around --request <request> --yes
 sniper-cli --output compact findings list --limit 20
 sniper-cli findings report <uuid>
 sniper-cli findings retest --id <uuid> --dry-run

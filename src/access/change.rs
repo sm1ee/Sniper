@@ -4,11 +4,7 @@
 //! goes out as its owner, twice before the write and once after it, and what
 //! differs by then tells. The write goes out once, whatever comes of it.
 
-use std::{
-    collections::HashSet,
-    ops::Range,
-    sync::{Arc, Weak},
-};
+use std::{collections::HashSet, ops::Range, sync::Arc};
 
 use axum::{
     extract::State,
@@ -22,17 +18,16 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    credentials, is_conditional, named, number_of, session_load_error,
+    credentials, is_conditional, named, session_load_error,
     verdict::{
         graphql_error, holds, in_body, is_of_a_form, is_time_spent, may_be_the_token, plain,
         OWNERS_TOKEN, OWN_DIFFER,
     },
+    wait_for, Sender, Sent,
 };
 use crate::{
-    api::{agent_token, begin_session_proxy_operation},
     at_once::AtOnceRequest,
     model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord},
-    proxy::{try_send_replay_request_for_session, SentFrom},
     recheck::{asks_password, is_cut},
     response_changes::{compare, is_a_moment, text, Change, Stopped},
     session::SessionContext,
@@ -602,69 +597,37 @@ struct Row {
 }
 
 struct Run {
-    state: Arc<AppState>,
-    session: Arc<SessionContext>,
+    sender: Sender,
     asked: CheckChange,
     plan: Plan,
-    /// The run of the agent that asked for it.
-    agent: Option<String>,
-    /// Nothing more goes out once it is gone.
-    caller: Weak<()>,
 }
 
 impl Run {
-    /// Sends one request, once.
     async fn send(
         &self,
         does: &'static str,
         sent: &AtOnceRequest,
     ) -> (Row, Option<TransactionRecord>) {
-        let mut row = Row {
+        let Sent { answer, record } = self.sender.send(sent).await;
+        let row = Row {
             does,
-            request: None,
-            number: None,
-            status: None,
-            why: None,
+            request: answer.request,
+            number: answer.number,
+            status: answer.status,
+            why: answer.why,
         };
-        let agents = &self.state.agents;
-        if self.agent.as_ref().is_some_and(|it| !agents.may_send(it)) {
-            row.why = Some("the person stopped the agent".to_string());
-            return (row, None);
-        }
-        if self.caller.strong_count() == 0 {
-            row.why = Some("the program or window that started the check went away".to_string());
-            return (row, None);
-        }
-        let by_agent = self.agent.is_some();
-        let sent = try_send_replay_request_for_session(
-            Arc::clone(&self.state),
-            Arc::clone(&self.session),
-            sent.request.clone(),
-            sent.target.clone(),
-            sent.source_transaction_id,
-            sent.http_version.clone(),
-            SentFrom::Access { by_agent },
-        );
-        let (record, why) = match sent.await {
-            Ok(record) => (Some(record), None),
-            Err(error) => (error.record().cloned(), Some(error.to_string())),
-        };
-        row.request = record.as_ref().map(|it| it.id);
-        row.number = number_of(&self.session, row.request).await;
-        row.status = record.as_ref().and_then(|it| it.status);
-        let record = record.filter(|_| why.is_none());
-        row.why = why;
         (row, record)
     }
 
     async fn go(&self) -> Result<(Judged, Vec<Row>), String> {
+        let Sender { state, session, .. } = &self.sender;
         let look = self.plan.looks.first().ok_or(NO_LOOK)?;
-        let captured = self.session.store.get(look.request).await;
+        let captured = session.store.get(look.request).await;
         let captured = captured.ok_or("The GET to look at is no longer in HTTP.")?;
         let mut request = captured.editable_request();
         request.headers.retain(|header| !is_conditional(header));
         if let Some(owner) = &look.owner {
-            let values = self.state.sign_ins.headers(owner, &self.plan.place)?;
+            let values = state.sign_ins.headers(owner, &self.plan.place)?;
             sign_ins::renew(&mut request.headers, &values);
         }
         let asks = AtOnceRequest {
@@ -733,11 +696,12 @@ impl Run {
     /// Takes out the values that sign somebody in: these changes go into an
     /// answer, and from there into a finding.
     async fn hide(&self, changes: &mut [Seen]) {
+        let Sender { state, session, .. } = &self.sender;
         for change in changes {
             let name = change.at.rsplit('.').next().unwrap_or_default();
             for value in [&mut change.old, &mut change.new].into_iter().flatten() {
                 let text = format!("\"{name}\":{value}");
-                let unseen = self.state.unseen_in(&self.session, &text).await;
+                let unseen = state.unseen_in(session, &text).await;
                 if unseen.blank(&text, 0).contains('\0') {
                     *value = HIDDEN.to_string();
                 }
@@ -782,46 +746,19 @@ async fn checked(
     if plan.looks.is_empty() {
         return Err(refused(NO_LOOK.to_string()));
     }
-    let owner = begin_session_proxy_operation(&state, &session, None, None).await?;
-    // It can have ended while the session was waited for. Without its run a call
-    // of the agent would count as one of the person.
-    let agent = agent_token(headers).map(str::to_string);
-    if agent
-        .as_ref()
-        .is_some_and(|it| state.agents.run_of(it).is_none())
-    {
-        let why = "This agent run has ended.";
-        return Err((StatusCode::CONFLICT, why).into_response());
-    }
-    // It outlives its caller: a write that the server has got would otherwise be
-    // written down nowhere, and be sent again.
-    let waits = Arc::new(());
-    let run = Run {
-        caller: Arc::downgrade(&waits),
-        state,
-        session,
-        asked,
-        plan,
-        agent,
-    };
-    let went = tokio::spawn(async move {
-        let _owner = owner;
-        let session = run.session.id();
-        run.go().await.map(|(judged, rows)| {
-            let mut answer = serde_json::json!(judged);
-            answer["session_id"] = session.to_string().into();
-            answer["sent"] = serde_json::json!(rows);
-            answer
-        })
-    });
-    match went.await {
-        // Nothing has gone out by then.
-        Ok(went) => went.map_err(|why| (StatusCode::CONFLICT, why).into_response()),
-        Err(_) => {
-            let why = "The check broke off. Look at HTTP before it is sent again.";
-            Err((StatusCode::INTERNAL_SERVER_ERROR, why).into_response())
-        }
-    }
+    wait_for(state, session, headers, |sender| async move {
+        let run = Run {
+            sender,
+            asked,
+            plan,
+        };
+        let (judged, rows) = run.go().await?;
+        let mut answer = serde_json::json!(judged);
+        answer["session_id"] = run.sender.session.id().to_string().into();
+        answer["sent"] = serde_json::json!(rows);
+        Ok(answer)
+    })
+    .await
 }
 
 #[cfg(test)]

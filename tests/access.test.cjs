@@ -103,7 +103,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
     },
     async shownRequests() { return { ids: shown, more: false }; },
     showScreen: () => { app.screens = (app.screens || 0) + 1; controller.setVisible(true); },
-    menu: (event, id) => menus.push(id),
+    menu: (event, id, answered) => menus.push([id, answered]),
     restoreFocus: () => {},
     toast: (...said) => toasts.push(said),
     record: async (id) => ({ id, status: 200, response: {} }),
@@ -240,10 +240,10 @@ test("what stands out is alone until All is chosen, and a cell opens both answer
   f.document.send("keydown");
   await settle();
   assert.deepEqual(f.painted.at(-1), ["r103", "r204"]);
-  // The menu is that of the answer under the pointer.
+  // The menu is that of the answer under the pointer, which HTTP may not list.
   second.children[3].send("contextmenu");
   second.children[1].send("contextmenu");
-  assert.deepEqual(f.menus, ["r203", "q3"]);
+  assert.deepEqual(f.menus, [["r203", { method: "GET", status: 200 }], ["q3", undefined]]);
 
   f.app.session = "s2";
   f.controller.syncSession();

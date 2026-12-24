@@ -1056,7 +1056,7 @@ for (const id of `
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
   stopFuzzerButton fuzzerStopStatus resetFuzzerButton contextMenu interceptContextMenu
-  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider wsFrameContextMenu
+  contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
   wsSendButton wsMessageType wsHandshakeHeaders wsFrameList wsFrameCount wsFrameDetailPath
@@ -20349,7 +20349,7 @@ function accessHost() {
       setActiveTool("access");
       renderToolPanels();
     },
-    menu: (event, id) => openContextMenu(event.clientX, event.clientY, id),
+    menu: (event, id, answered) => openContextMenu(event.clientX, event.clientY, id, answered),
     restoreFocus: (previous) => restoreModalFocus(previous, els.trafficRegion),
     toast: showToast,
     record: loadTransactionRecordById,
@@ -28357,7 +28357,7 @@ function replaySendLine({ request, target }) {
   return `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}`;
 }
 
-// What a dialog of Replay asks of the window.
+// What a dialog of Replay, or one like it, asks of the window.
 function replayDialogHost() {
   return {
     document,
@@ -37830,7 +37830,8 @@ let contextMenuAnchor = { x: 0, y: 0 };
 let contextMenuSessionId = null;
 let contextMenuRecordTarget = null;
 
-function openContextMenu(x, y, transactionId) {
+// `answered` is the method and the status of a row that HTTP may not have read.
+function openContextMenu(x, y, transactionId, answered = getHistoryItem(transactionId)) {
   contextMenuTargetId = transactionId;
   contextMenuSessionId = currentSessionId();
   contextMenuRecordTarget = createTransactionRecordMenuTarget(transactionId, contextMenuSessionId);
@@ -37839,6 +37840,7 @@ function openContextMenu(x, y, transactionId) {
 
   const item = getHistoryItem(transactionId);
   const currentColor = item?.color_tag || "";
+  els.tryAroundButton?.classList.toggle("hidden", !SniperAround.fits(answered));
 
   menu.querySelectorAll(".color-dot").forEach((dot) => {
     dot.classList.toggle("active", dot.dataset.color === currentColor);
@@ -38933,6 +38935,8 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       agentController?.ask();
     } else if (action === "check-access") {
       accessController?.ask(targetId);
+    } else if (action === "try-around") {
+      SniperAround.open({ ...replayDialogHost(), formatSize }, targetId);
     } else if (action === "add-finding") {
       askForFinding(targetId);
     } else if (action === "save-sign-in") {

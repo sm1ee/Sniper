@@ -295,6 +295,11 @@ fn blanked(body: &str, shapes: &[Regex]) -> String {
     rest
 }
 
+/// What a page shows, without its tags.
+pub(super) fn visible(body: &str) -> String {
+    blanked(body, &HIDDEN)
+}
+
 /// How many values are told once what changes by itself is taken away. Everybody
 /// gets `{"items":[]}`, a clock, and the empty page an app starts in. In a text
 /// they are not told apart, so one that says anything says enough.

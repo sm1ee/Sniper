@@ -51,6 +51,10 @@ impl Fixture {
 
     /// A captured request to `host`, signed in with `cookie`.
     async fn capture(&self, host: &str, cookie: &str) -> Uuid {
+        self.capture_as(host, cookie, 200).await
+    }
+
+    async fn capture_as(&self, host: &str, cookie: &str, status: u16) -> Uuid {
         let mut headers = HeaderMap::new();
         headers.insert("host", host.parse().unwrap());
         headers.insert("cookie", format!("session={cookie}").parse().unwrap());
@@ -66,7 +70,7 @@ impl Fixture {
             scheme.into(),
             host.into(),
             "/me".into(),
-            Some(200),
+            Some(status),
             1,
             MessageRecord::from_headers_and_body(&headers, b"", 0),
             Some(MessageRecord::from_headers_and_body(
@@ -448,5 +452,47 @@ async fn the_write_of_a_tab_is_checked_by_what_its_owner_is_given() {
         json!([{ "at": "name", "old": "\"ada 0\"", "new": "\"ada 1\"" }])
     );
     assert_eq!(changed["sent"][2]["status"], 404, "{changed}");
+    shop.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ways_around_a_refusal_are_counted_and_tried() {
+    let fixture = Fixture::start().await;
+    let shop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = shop.local_addr().unwrap().to_string();
+    // A front that knows /me by its letters, and an app that takes // for /.
+    let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+        match uri.path() {
+            "/me" => (axum::http::StatusCode::FORBIDDEN, "No entry here."),
+            "//me" => (axum::http::StatusCode::OK, "{\"name\":\"ada\"}"),
+            _ => (axum::http::StatusCode::NOT_FOUND, ""),
+        }
+    });
+    let shop = tokio::spawn(async move { axum::serve(shop, app).await.unwrap() });
+    fixture.capture(&host, COOKIE).await;
+    let read = fixture
+        .command(&["access", "around", "--request", "1", "--dry-run"])
+        .await;
+    assert!(read.unwrap_err().contains("401 or 403"));
+
+    let id = fixture.capture_as(&host, COOKIE, 403).await.to_string();
+    let counts = ["access", "around", "--request", "2", "--dry-run"];
+    let counts = fixture.command(&counts).await.unwrap();
+    let counts = data(&counts);
+    // The path has one part, so it has no other last slash and last letter.
+    assert_eq!(
+        (&counts["ways"], &counts["planned"]),
+        (&json!(17), &json!(36)),
+        "{counts}"
+    );
+    let tried = fixture
+        .command(&["access", "around", "--request", &id])
+        .await
+        .unwrap();
+    let tried = data(&tried);
+    assert_eq!(tried["says"], "1 of 17 ways got through.", "{tried}");
+    assert_eq!(tried["answers"][0]["way"], "//me", "{tried}");
+    assert_eq!(tried["answers"][0]["came"], "got_through", "{tried}");
+    assert_eq!(tried["sent"], 1 + 8 + 17 + 1, "{tried}");
     shop.abort();
 }

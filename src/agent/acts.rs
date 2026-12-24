@@ -16,6 +16,7 @@ use uuid::Uuid;
 use super::{hidden, Outgoing};
 use crate::{
     access::{
+        around::TryAround,
         change::{CheckChange, NO_LOOK},
         StartCheck,
     },
@@ -975,6 +976,35 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     .sending(sends)
     .risky();
     act.always_asks = true;
+    Ok(act)
+}
+
+/// One card for all the ways that a refused request goes out in.
+async fn around(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
+    let asked: TryAround = read(body)?;
+    if asked.preview {
+        return Ok(Act::free(""));
+    }
+    let plan = asked.plan(session, state).await?;
+    let refused = line(&plan.refused.request, None);
+    let mut act = Act::asks(
+        format!("Try ways around a {} at {}?", plan.status, plan.place),
+        "Send",
+        format!(
+            "Tried ways around the {} of {}",
+            plan.status,
+            cut(&refused, 200)
+        ),
+    )
+    .detail(format!(
+        "{refused}\nAt most {}, one after the other",
+        count_of(plan.sends(), "request")
+    ))
+    .on("history")
+    .sending(Destination::all(&plan.refused.request, None))
+    .risky();
+    act.always_asks = true;
+    act.record_id = plan.refused.source_transaction_id;
     Ok(act)
 }
 
@@ -2003,6 +2033,7 @@ pub async fn read_act(
         ("POST", ["replay", "at-once"]) => at_once(body)?,
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
         ("POST", ["access", "change"]) => change(state, session, body).await?,
+        ("POST", ["access", "around"]) => around(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {
             Act::free("Stopped the check of access").on("access")
         }

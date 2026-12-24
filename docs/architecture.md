@@ -90,6 +90,9 @@ works.
 - `src/access/change.rs`, `web/check-change.js`: Replay's Check change. Two looks
   as the owner, one write as another account, and a look: what the owner is given
   tells whether the write took effect, not what the write answered.
+- `src/access/around.rs`, `web/around.js`: Try ways around. A refused GET goes out
+  with its path written in other ways, and so does a path that does not exist: only
+  where the two get something else is it a way through.
 - `src/at_once.rs`, `web/at-once.js`: Replay's Send at once. Each request goes
   out as Replay sends it, and a hook in the vendored reqwest keeps its end back
   until the others are there.

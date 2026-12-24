@@ -1110,6 +1110,28 @@ enum AccessCommand {
     /// GET before and after it whether something changed. With --dry-run, say
     /// what it can look at.
     Change(AccessChangeArgs),
+    /// Send a GET or HEAD that was answered with 401 or 403 in other ways of
+    /// writing its path, and see which of them get past the refusal. With
+    /// --dry-run, count what it would send.
+    Around(AccessAroundArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct AccessAroundArgs {
+    /// The refused request, by its ID or its number in HTTP history
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    request: String,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
+}
+
+impl AccessAroundArgs {
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        json!({ "session_id": session_id, "request": self.request, "preview": self.dry_run })
+    }
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -1190,6 +1212,7 @@ impl AccessCommand {
             Self::Show(_) => "access.show",
             Self::Stop(_) => "access.stop",
             Self::Change(_) => "access.change",
+            Self::Around(_) => "access.around",
         }
     }
 
@@ -1199,11 +1222,15 @@ impl AccessCommand {
             Self::List(args) => json_preview(args),
             Self::Show(args) | Self::Stop(args) => json_preview(args),
             Self::Change(args) => json_preview(args),
+            Self::Around(args) => json_preview(args),
         }
     }
 
     fn api_preview(&self) -> Value {
         match self {
+            Self::Around(args) => {
+                api_preview("POST", ACCESS_AROUND, Some(args.body(args.session_id)))
+            }
             Self::Change(_) => {
                 let note =
                     json!({ "note": "sends the request of the tab once, and a GET around it" });
@@ -1232,10 +1259,12 @@ impl AccessCommand {
 
 const ACCESS_CHECKS: &str = "/api/access/checks";
 const ACCESS_CHANGE: &str = "/api/access/change";
+const ACCESS_AROUND: &str = "/api/access/around";
 
 async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
     let session_id = match &command {
         AccessCommand::Change(args) => args.session_id,
+        AccessCommand::Around(args) => args.session_id,
         AccessCommand::Check(args) => args.session_id,
         AccessCommand::List(args) => args.session_id,
         AccessCommand::Show(args) | AccessCommand::Stop(args) => args.session_id,
@@ -1281,6 +1310,10 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
                 "preview": args.dry_run,
             });
             api.post_json_long(ACCESS_CHANGE, &body).await?
+        }
+        AccessCommand::Around(args) => {
+            let body = args.body(session_id);
+            api.post_json_long(ACCESS_AROUND, &body).await?
         }
     };
     print_json(&answer)
@@ -5305,6 +5338,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.change", "access change --tab-id <id> --as <name> --look <id or number>", "Send the POST, PUT, PATCH or DELETE of a Replay tab as another account (a saved sign-in), signed out, or as the tab has it, and tell whether it took effect: what a server answers to a write proves nothing. `look` is a captured GET that shows the data. It goes out as its owner twice, then the write once, then the GET again: 4 requests, none of them repeated. verdict is `changed` (with the old and the new values, whatever the write was answered), `unchanged`, `refused`, `unclear` or `not_sent` (a look failed before the write), and `why` has the reason. This can change data, and puts nothing back. dry_run lists the GETs and the accounts that fit, and sends nothing.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1","as":"user B","dry_run":true}), json!({"tab_id":"tab-1","as":"user B","look":118})]);
+        ("access.around", "access around --request <id or number>", "Send a GET or HEAD that was answered with 401 or 403 again in up to 24 other ways, and tell which of them get past the refusal: a proxy in front often makes it by the letters of the path, and the app behind reads them in its own way. The ways are other spellings of the path, X-Original-URL, X-Rewrite-URL and the headers of the client address. The method, the host and the account stay. A 200 alone is no way through: a path that does not exist goes out in the same way and has to get something else. `says` is the result in words. answers has each way that was not refused, with came: `same_as` (what another sign-in was given, `same_as` is its number), `got_through`, `any_path` (a path that does not exist gets the same) or `unclear`. At most 50 requests, one after the other; a 429 ends it. dry_run counts them, and sends nothing.", Write, true, &["request"], vec![json!({"request":118,"dry_run":true}), json!({"request":118})]);
         ("vulndata.status", "vulndata status", "Read the vulnerability data: for retire.js (Apache-2.0), CISA KEV (CC0) and FIRST EPSS, when each last loaded (fetched_at), from a download or an import (origin), its size and SHA-256 and the last error; whether the daily update is on and an update is running; and the revision of the loaded index, null until retire.js loaded once; KEV and EPSS only mark its advisories. verified is always false: no source signs its file, so TLS is the only check. Local; contacts nothing.", Read, false, &[], vec![json!({})]);
         ("vulndata.update", "vulndata update", "Fetch all three sources now, due or not and with the daily update off too: one request each to raw.githubusercontent.com, www.cisa.gov and epss.empiricalsecurity.com, through the environment's proxy. Nothing about any target is sent. A file over its limit or that does not parse keeps the previous one and shows in status as error. Waits until the update ends.", Write, true, &[], vec![json!({})]);
         ("vulndata.import", "vulndata import --file <path>", "Load a jsrepository-v4.json, known_exploited_vulnerabilities.json or EPSS .csv(.gz) file from this machine, at most 16 MiB, for networks that cannot reach the hosts. Sniper tells which source it is and checks it as a download; the next successful fetch replaces it.", Write, true, &["file"], vec![json!({"file":"known_exploited_vulnerabilities.json"})]);
@@ -7344,6 +7378,10 @@ fn access_input_schema(operation: &str) -> Option<Value> {
             "signed_out":{"type":"boolean","description":"Send the request without a sign-in. Not with as."},
             "dry_run":{"type":"boolean","description":"Give the GETs to look at and the accounts that fit, and send nothing."}
         }),
+        "access.around" => json!({
+            "request":{"type":["string","integer"],"description":"The refused request, by its number in HTTP history or its ID."},
+            "dry_run":{"type":"boolean","description":"Count the ways and the requests, and send nothing."}
+        }),
         "access.check" => json!({
             "requests":{"type":"array","items":{"type":["string","integer"]},"description":"Captured requests, each by its number in HTTP or its ID. Not with a filter."},
             "query":{"type":"string","minLength":1,"description":"With the other filters, chooses every request that has all of them, as in capture.http.select."},
@@ -7364,6 +7402,7 @@ fn access_input_schema(operation: &str) -> Option<Value> {
     let required = match operation {
         "access.show" | "access.stop" => json!(["id"]),
         "access.change" => json!(["tab_id"]),
+        "access.around" => json!(["request"]),
         _ => json!([]),
     };
     Some(
@@ -8208,6 +8247,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "sign_in.update" | "sign_in.remove" => "name",
         "access.check" => "session_id requests query method host status status_range since mime as signed_out delay dry_run",
         "access.change" => "tab_id look as signed_out session_id dry_run",
+        "access.around" => "request session_id dry_run",
         "access.list" => "session_id",
         "access.show" | "access.stop" => "id session_id",
         "capture.browser.list" => "",
@@ -9984,6 +10024,19 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 command: AccessCommand::Change(args),
             }
         }
+        "access.around" => {
+            let request: Value = call_required(operation, input, "request")?;
+            Command::Access {
+                command: AccessCommand::Around(AccessAroundArgs {
+                    request: match request.as_str() {
+                        Some(id) => id.to_string(),
+                        None => request.to_string(),
+                    },
+                    session_id: call_optional(operation, input, "session_id")?,
+                    dry_run: call_bool(operation, input, "dry_run")?,
+                }),
+            }
+        }
         "access.list" => Command::Access {
             command: AccessCommand::List(call_session_id(operation, input)?),
         },
@@ -11476,7 +11529,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Access {
             command:
                 AccessCommand::Check(AccessCheckArgs { dry_run: asked, .. })
-                | AccessCommand::Change(AccessChangeArgs { dry_run: asked, .. }),
+                | AccessCommand::Change(AccessChangeArgs { dry_run: asked, .. })
+                | AccessCommand::Around(AccessAroundArgs { dry_run: asked, .. }),
         }
         | Command::Capture {
             command:

@@ -418,7 +418,9 @@
       select(line.dataset.request, column);
       const row = open.rows.find((it) => it.request === line.dataset.request);
       // On an answer it is about the request that got it.
-      app.menu(event, (column && answerAt(row, column)?.request) || row.request);
+      const answer = column && answerAt(row, column);
+      if (answer?.request) app.menu(event, answer.request, { method: row.method, status: answer.status });
+      else app.menu(event, row.request);
     });
     els.Views.addEventListener("click", (event) => {
       const tab = event.target.closest("[data-access-view]");

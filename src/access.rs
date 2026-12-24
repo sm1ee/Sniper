@@ -6,13 +6,15 @@
 
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    future::Future,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use chrono::{DateTime, Utc};
@@ -26,6 +28,8 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    api::{agent_token, begin_session_proxy_operation},
+    at_once::AtOnceRequest,
     event_log::{count_of, requests_sent, EventLevel},
     fuzzer::FuzzerDelay,
     model::{EditableRequest, HeaderRecord, TransactionRecord},
@@ -35,6 +39,7 @@ use crate::{
     state::AppState,
 };
 
+pub(crate) mod around;
 pub(crate) mod change;
 pub(crate) mod plan;
 pub mod verdict;
@@ -788,17 +793,116 @@ impl Run {
         } else {
             None
         };
-        let bytes = |it: &crate::model::MessageRecord| it.decoded_body_size.unwrap_or(it.body_size);
         Sent {
             answer: AccessAnswer {
                 verdict: None,
                 why: why.map(str::to_string),
                 status: record.status,
-                response_bytes: record.response.as_ref().map_or(0, bytes),
+                response_bytes: response_bytes(&record),
                 request: id,
                 number,
             },
             record: why.is_none().then_some(record),
+        }
+    }
+}
+
+// ── A check that its caller waits for ──
+
+/// Sends the requests of such a check, one after the other.
+struct Sender {
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    /// The run of the agent that asked for it.
+    agent: Option<String>,
+    /// Nothing more goes out once it is gone.
+    caller: Weak<()>,
+}
+
+impl Sender {
+    /// Sends one request, once. The answer has a row in History if it left.
+    async fn send(&self, sent: &AtOnceRequest) -> Sent {
+        let agents = &self.state.agents;
+        if self.agent.as_ref().is_some_and(|it| !agents.may_send(it)) {
+            return Sent::nothing("the person stopped the agent".to_string());
+        }
+        if self.caller.strong_count() == 0 {
+            let why = "the program or window that started the check went away";
+            return Sent::nothing(why.to_string());
+        }
+        let by_agent = self.agent.is_some();
+        let sent = try_send_replay_request_for_session(
+            Arc::clone(&self.state),
+            Arc::clone(&self.session),
+            sent.request.clone(),
+            sent.target.clone(),
+            sent.source_transaction_id,
+            sent.http_version.clone(),
+            SentFrom::Access { by_agent },
+        );
+        let (record, why) = match sent.await {
+            Ok(record) => (Some(record), None),
+            Err(error) => (error.record().cloned(), Some(error.to_string())),
+        };
+        let request = record.as_ref().map(|it| it.id);
+        Sent {
+            answer: AccessAnswer {
+                verdict: None,
+                status: record.as_ref().and_then(|it| it.status),
+                response_bytes: record.as_ref().map_or(0, response_bytes),
+                request,
+                number: number_of(&self.session, request).await,
+                why: why.clone(),
+            },
+            record: record.filter(|_| why.is_none()),
+        }
+    }
+}
+
+fn response_bytes(record: &TransactionRecord) -> usize {
+    let response = record.response.as_ref();
+    response.map_or(0, |it| it.decoded_body_size.unwrap_or(it.body_size))
+}
+
+/// Runs a check and gives what it found. It outlives its caller: a request that
+/// the server has got would otherwise be written down nowhere, and be sent
+/// again. An error of the check is one from before it sent anything.
+async fn wait_for<F>(
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    headers: &HeaderMap,
+    check: impl FnOnce(Sender) -> F,
+) -> Result<serde_json::Value, Response>
+where
+    F: Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+{
+    let owner = begin_session_proxy_operation(&state, &session, None, None).await?;
+    // It can have ended while the session was waited for. Without its run a call
+    // of the agent would count as one of the person.
+    let agent = agent_token(headers).map(str::to_string);
+    if agent
+        .as_ref()
+        .is_some_and(|it| state.agents.run_of(it).is_none())
+    {
+        let why = "This agent run has ended.";
+        return Err((StatusCode::CONFLICT, why).into_response());
+    }
+    let waits = Arc::new(());
+    let going = check(Sender {
+        state,
+        session,
+        agent,
+        caller: Arc::downgrade(&waits),
+    });
+    let went = tokio::spawn(async move {
+        let _owner = owner;
+        going.await
+    });
+    match went.await {
+        Ok(went) => went.map_err(|why| (StatusCode::CONFLICT, why).into_response()),
+        Err(_) => {
+            let why = "The check broke off. Look at HTTP before it is sent again.";
+            Err((StatusCode::INTERNAL_SERVER_ERROR, why).into_response())
         }
     }
 }

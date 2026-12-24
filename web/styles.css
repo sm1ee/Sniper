@@ -11530,6 +11530,8 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .at-once-what { overflow-wrap: anywhere; }
 .at-once-answers { display: flex; flex-wrap: wrap; gap: 8px; }
 .at-once-answers .secondary-action { min-height: var(--control-h); padding: 0 12px; font-size: var(--font-xs); }
+.around-ways { flex-direction: column; align-items: flex-start; }
+.around-ways .secondary-action { max-width: 100%; height: auto; padding-block: 5px; font-family: var(--mono); text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .check-change-list { display: grid; gap: 4px; margin: 0; padding: 0; list-style: none; font: var(--font-xs) / 1.5 var(--mono); overflow-wrap: anywhere; }
 :is(.at-once-answers, .check-change-list, .access-form .settings-field)[hidden], .access-form .recon-help:empty { display: none; }
 @container workspace (max-width: 700px) {

@@ -234,7 +234,8 @@ card in **Send in Scope** too. So does a link in ego lite that does not say wher
 leads, and if it leads to another site it is not opened. The card of a check of access
 names the hosts, the accounts and how many requests go out in all.
 The card of a check of a change shows the write, whom it goes out as, and the GET that
-tells whether it took effect.
+tells whether it took effect. The card for ways around a 403 shows the refused request
+and how many requests go out at most.
 Where a form of the page sends to is not looked at, nor what the page sends by itself:
 **Block requests outside Scope** stops both.
 
@@ -263,6 +264,7 @@ reads could try to talk it into that.
   Replay tab
 - Hiding a finding
 - A check of a change, which sends a write as another account
+- Trying ways around a 401 or 403
 - Which session the proxy records into
 - Auto scan, and a scan on urlscan.io, which others can see
 
