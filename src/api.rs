@@ -5654,6 +5654,12 @@ async fn hide_findings(
     let (scanner, hidden) = (&session.scanner, payload.hidden);
     let changed = scanner.set_hidden(&payload.ids, hidden).await;
     if changed.is_empty() {
+        for id in &payload.ids {
+            // It is as it was asked for already.
+            if scanner.get(*id).await.is_some() {
+                return Json(serde_json::json!({ "ids": changed })).into_response();
+            }
+        }
         return (StatusCode::NOT_FOUND, "There is no such finding.").into_response();
     }
     if let Err(error) = session.persist_state_only().await {
@@ -26932,6 +26938,9 @@ mod tests {
         assert!(listed().await.iter().any(|it| it == version));
         assert!(hidden().await.is_empty());
         assert_eq!(hide(Uuid::new_v4(), true).await.0, 404);
+        // As it is already: nothing changed, and it is there.
+        let (status, told) = hide(finding.id, false).await;
+        assert_eq!((status, &told["ids"]), (200, &serde_json::json!([])));
 
         // Clear forgets that it was hidden.
         assert_eq!(hide(finding.id, true).await.0, 200);

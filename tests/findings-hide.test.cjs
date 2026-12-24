@@ -82,6 +82,15 @@ test("Hide takes the finding from the list, the badge and the marks, and reads t
   assert.equal(f.c.selectedFindingId, "b");
 });
 
+// Another window had it hidden, and this list is read again a moment later.
+test("one that is hidden already goes from the list without a word", async () => {
+  const f = fixture([finding("a"), finding("b")]);
+  await f.c.loadFindings();
+  [f.hidden, f.shown] = [[f.shown[0]], [f.shown[1]]];
+  await f.c.hideFindings(["a"]);
+  assert.deepEqual([f.rows(), f.toasts.length, f.failed.length], ["b", 0, 0]);
+});
+
 test("a closed row stands for all its findings, an open one for itself", async () => {
   const same = ["a", "b", "c"].map((id) => finding(id, "Missing header"));
   const f = fixture([...same, finding("d")]);

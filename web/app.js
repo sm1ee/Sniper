@@ -14022,7 +14022,7 @@ async function hideFindings(ids, hidden = true, sessionId = currentSessionId()) 
     });
     await requireOkResponse(response, hidden ? "Could not hide the finding." : "Could not show the finding again.");
     const changed = jsonArray((await response.json()).ids);
-    if (hidden) {
+    if (hidden && changed.length) {
       showActionToast(changed.length === 1 ? "Finding hidden" : `${changed.length.toLocaleString()} findings hidden`,
         "Undo", () => hideFindings(changed, false, sessionId), "toast-success", 10000);
     }
