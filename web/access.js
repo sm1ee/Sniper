@@ -27,7 +27,9 @@
       }).join(", ");
   }
 
-  function countsLine({ chosen, endpoints }) {
+  // For one request, `asked` is how many choose to send it.
+  function countsLine({ chosen, endpoints }, asked = 0) {
+    if (chosen === 1 && endpoints) return asked ? `Sends ${count(2 + asked, "request")}` : "1 request";
     const requests = count(chosen, "request");
     return endpoints ? `${requests}, ${endpoints.toLocaleString()} after duplicates, GET and HEAD only` : `${requests}, none to check`;
   }
@@ -124,11 +126,11 @@
     const boxes = () => [...els.Whom.querySelectorAll("input")];
 
     function drawForm(why = "") {
-      const { counts } = asked;
-      els.Counts.textContent = why || (counts ? countsLine(counts) : "Counting…");
+      const { busy, counts } = asked, on = boxes().filter((box) => box.checked).length;
+      els.Counts.textContent = why || (counts ? countsLine(counts, on) : "Counting…");
       els.Counts.classList.toggle("recon-warning", !!why);
       els.Counts.title = counts ? leftOutLine(counts.left_out) : "";
-      els.Start.disabled = asked.busy || !counts?.endpoints || !boxes().some((box) => box.checked);
+      els.Start.disabled = busy || !counts?.endpoints || !on;
     }
 
     async function choose(which) {
@@ -164,12 +166,11 @@
         const { ids, more } = await app.shownRequests();
         if (asked !== mine) return;
         mine.all = ids;
-        const several = ids.length > 1;
-        if (several) {
+        if (ids.length > 1) {
           const label = `${more ? "The first" : "All"} ${ids.length.toLocaleString()} shown in HTTP history`;
-          els.Which.replaceChildren(box("all", label, true, "radio"), box("one", "This request", false, "radio"));
+          els.Which.replaceChildren(box("one", "This request", true, "radio"), box("all", label, false, "radio"));
         }
-        await choose(several ? "all" : "one");
+        await choose("one");
       } catch (error) {
         if (asked === mine) drawForm(error.message);
       }

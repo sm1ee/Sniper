@@ -552,8 +552,9 @@ the names of the headers, never the values.
 ### Checking who else gets the same
 
 Walk through a service as one user, then right-click a request in HTTP history and
-choose **Check access…**. Pick the sign-ins saved for its hosts, **Signed out**, or
-both. The line below counts what would go out; nothing does before **Check**.
+choose **Check access…**, for it alone or for all that is shown. Pick the sign-ins
+saved for its hosts, **Signed out**, or both. The line below counts what would go out;
+nothing does before **Check**.
 
 Each endpoint goes out once for each choice, and twice as it was captured. What
 differs between those two changes by itself and is not counted. **Scan ▸ Access**

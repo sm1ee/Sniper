@@ -157,18 +157,23 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   await f.controller.ask("q2");
   const labels = (id) => f.get(id).querySelectorAll("input").map((box) => [box.value, box.checked]);
   assert.equal(f.get("accessModal").classList.contains("hidden"), false);
-  assert.deepEqual(labels("accessWhich"), [["all", true], ["one", false]]);
+  assert.deepEqual(labels("accessWhich"), [["one", true], ["all", false]]);
   assert.deepEqual(labels("accessWhom"), [["as:bob", false], ["signed_out", true]]);
-  assert.equal(f.get("accessCounts").textContent, "2 requests, 1 after duplicates, GET and HEAD only");
-  assert.deepEqual(f.sent, [{ session_id: "s1", requests: ["q1", "q2"], preview: true }]);
+  // Twice as it was captured, and once signed out.
+  assert.equal(f.get("accessCounts").textContent, "Sends 3 requests");
+  assert.deepEqual(f.sent, [{ session_id: "s1", requests: ["q2"], preview: true }]);
 
   const [bob, nobody] = f.get("accessWhom").querySelectorAll("input");
   nobody.checked = false;
   nobody.send("change");
   assert.equal(f.get("accessStart").disabled, true);
+  assert.equal(f.get("accessCounts").textContent, "1 request");
   bob.checked = true;
   bob.send("change");
-  const one = f.get("accessWhich").querySelectorAll("input")[1];
+  const [one, all] = f.get("accessWhich").querySelectorAll("input");
+  all.send("change");
+  await settle();
+  assert.equal(f.get("accessCounts").textContent, "2 requests, 1 after duplicates, GET and HEAD only");
   one.send("change");
   await settle();
   assert.deepEqual(f.sent.at(-1).requests, ["q2"]);
