@@ -1734,6 +1734,8 @@ async fn edit_as_written(
         };
         check_agent_target(state, session, true, (&*request, None), &address).await?;
     }
+    // A rule can write a line break, which would start a header or a request.
+    crate::api::validate_runnable_editable_request(request).map_err(anyhow::Error::msg)?;
     check_edit(state, proxy, request, by_agent).await?;
     if needs_its_own_connection(session.id(), request)
         || RelayedOver::for_client(client_version, request, proxy) == RelayedOver::Http2
@@ -8939,7 +8941,12 @@ async fn apply_request_match_replace(
     let original_body = request.body_bytes();
     let original_method = request.method.clone();
     let original_path = request.path.clone();
-    let applied_request = session.match_replace.apply_request(request).await;
+    let mut applied_request = session.match_replace.apply_request(request).await;
+    // A rule can take the slash that a path begins with, and no request line
+    // can do without it. A target that was written without one stays so.
+    if original_path.starts_with('/') {
+        applied_request.request.path = normalize_request_path(&applied_request.request.path);
+    }
     if applied_request.traffic_changed {
         session
             .event_log

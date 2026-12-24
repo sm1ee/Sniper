@@ -342,6 +342,55 @@ async fn an_edited_held_request_goes_out_as_written() {
     assert!(changed.is_empty(), "{}", changed.join("\n"));
 }
 
+/// The one rule of the session, for what it sends.
+async fn rule(state: &AppState, target: &str, search: &str, replace: &str) {
+    let rule = serde_json::json!({
+        "id": Uuid::new_v4(), "enabled": true, "description": "One", "scope": "request",
+        "target": target, "search": search, "replace": replace,
+        "regex": false, "case_sensitive": true,
+    });
+    let rule = serde_json::from_value(rule).unwrap();
+    let session = state.session().await;
+    session.match_replace.replace_all(vec![rule]).await;
+}
+
+// The relay puts back the slash that a rule took from a path. An edited request
+// and Replay sent the path without it, and a line break in one as it was.
+#[tokio::test]
+async fn a_rule_leaves_a_path_that_can_be_sent() {
+    let origin = Origin::start().await;
+    let state = state("written-rule-path");
+    let proxy = proxy_that_holds(&state).await;
+    let session = state.session().await;
+    let host = origin.addr.to_string();
+    let text = format!("GET /api/v1/users HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    let (request, _) = read(&text, &host);
+    let wanted = text.replace("/api/v1", "/v1");
+    for replayed in [false, true] {
+        rule(&state, "path", "/api/", "").await;
+        origin.expect(&wanted, OK);
+        if replayed {
+            replay(&state, &request, None).await.unwrap();
+        } else {
+            send_held(&state, proxy, &request, false).await;
+        }
+        assert_eq!(origin.came(), [wanted.clone()], "replayed: {replayed}");
+    }
+    rule(
+        &state,
+        "path",
+        "/api/",
+        "/x HTTP/1.1\r\nX-A: 1\r\n\r\nGET /",
+    )
+    .await;
+    session.store.delete_all().await.unwrap();
+    let answer = send_held(&state, proxy, &request, false).await;
+    assert!(answer.contains("must not have a line break"), "{answer}");
+    assert_eq!(origin.came(), [""; 0]);
+    let row = session.store.snapshot(None).await.pop().unwrap();
+    assert_eq!(row.status, Some(400));
+}
+
 /// Runs an attack to its end.
 async fn attack(
     state: &Arc<AppState>,
