@@ -1048,6 +1048,15 @@ async fn agent_run_guard(
         "/api/recon/jobs" => Some(Job::Recon),
         _ => None,
     };
+    // A route that reads it from the query alone, and finds none there, takes
+    // the session that the proxy records into.
+    let query = parts.uri.query().unwrap_or_default();
+    let in_query = |(name, _): (std::borrow::Cow<str>, std::borrow::Cow<str>)| name == "session_id";
+    if !url::form_urlencoded::parse(query.as_bytes()).any(in_query) {
+        let path = parts.uri.path();
+        let named = format!("{path}?{query}&session_id={session}").parse();
+        parts.uri = named.expect("a path, a query and an id make an address");
+    }
     if parts.uri.path() == "/api/browser/page" {
         // A round holds to what was allowed, and says itself how far it came.
         parts.extensions.insert(Arc::new(act.clone()));
@@ -1127,8 +1136,12 @@ async fn allow_act(
                 | "/api/templates/passive"
                 | "/api/templates/auto/templates"
         );
+    // These read it from the body alone.
+    let in_body = matches!(path, "/api/runtime" | "/api/browser/launch")
+        || path.starts_with("/api/fuzzer/attacks/");
     if named.iter().any(|id| Uuid::parse_str(id) != Ok(session))
         || (named.is_empty() && !of_no_session)
+        || (in_body && fields["session_id"].is_null())
     {
         return Err(OWN_SESSION.to_string());
     }
@@ -13314,6 +13327,57 @@ mod tests {
         )
         .await;
         assert_eq!(status.as_u16(), 200, "{why}");
+    }
+
+    // Some routes read the session from the query alone and some from the body,
+    // and one that finds none takes the session the proxy records into.
+    #[tokio::test]
+    async fn the_agent_changes_its_own_session_wherever_it_names_it() {
+        let it = AgentActs::new("sniper-route-agent-own-session").await;
+        it.state.agents.set_mode(it.session, Mode::Never);
+        let post = reqwest::Method::POST;
+        let made = serde_json::json!({ "name": "Other" });
+        let (_, made) = api_route_json(it.state.clone(), post, "/api/sessions", made).await;
+        let active = it.state.session().await;
+        assert_ne!(active.id(), it.session, "{made}");
+        let rule = serde_json::json!({
+            "id": Uuid::new_v4(), "enabled": true, "scope": "request",
+            "host_pattern": "example.com", "path_pattern": "", "method_filter": [],
+        });
+        let path = format!("/api/intercept-rules?session_id={}", active.id());
+        let post = reqwest::Method::POST;
+        let (status, why) = api_route_json(it.state.clone(), post, &path, rule.clone()).await;
+        assert!(status.is_success(), "{why}");
+
+        let in_query = format!("?session_id={}", it.session);
+        let scope = serde_json::json!({ "scope_patterns": ["example.com"] });
+        let stop = format!("/api/fuzzer/attacks/{}/stop", Uuid::new_v4());
+        for (path, body) in [("/api/runtime", &scope), (&stop, &serde_json::json!({}))] {
+            let path = format!("{path}{in_query}");
+            let (status, why) = it.at_once("POST", &path, body.clone()).await;
+            assert_eq!(status, 403, "{path}: {why}");
+            assert!(why.contains("only the session it works in"), "{why}");
+        }
+
+        let in_body = serde_json::json!({ "session_id": it.session });
+        let path = format!("/api/intercept-rules/{}", rule["id"].as_str().unwrap());
+        let (status, why) = it.at_once("DELETE", &path, in_body).await;
+        assert_eq!(status, 404, "{why}");
+        assert!(active.runtime.scope_lists().await.0.is_empty());
+        assert_eq!(active.intercept_rules.list().await.len(), 1);
+
+        // Named where the route reads it, each goes to the agent's session.
+        let mut scope = scope;
+        scope["session_id"] = serde_json::json!(it.session);
+        let (status, why) = it.at_once("POST", "/api/runtime", scope).await;
+        assert_eq!(status, 200, "{why}");
+        let own = it.state.session_context_for_id(it.session).await.unwrap();
+        assert_eq!(own.runtime.scope_lists().await.0, ["example.com"]);
+        let path = format!("/api/intercept-rules{in_query}");
+        let (status, why) = it.at_once("POST", &path, rule).await;
+        assert!(matches!(status, 200..=299), "{status}: {why}");
+        assert_eq!(own.intercept_rules.list().await.len(), 1);
+        assert!(active.runtime.scope_lists().await.0.is_empty());
     }
 
     #[tokio::test]
