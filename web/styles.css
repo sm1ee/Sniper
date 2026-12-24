@@ -5707,8 +5707,9 @@ body.pane-resizing-y {
   border-bottom: 1px solid var(--line);
 }
 
-.fuzzer-result-tools > .fuzzer-disclosure {
-  flex: 1 1 300px;
+/* Closed they stand side by side; an open one has the width. */
+.fuzzer-result-tools > .fuzzer-disclosure[open] {
+  flex-basis: 100%;
 }
 
 .fuzzer-filter-grid {
@@ -11593,12 +11594,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
   .fuzzer-top-row > .fuzzer-template-card,
   .fuzzer-top-row > .fuzzer-payloads-card {
     min-width: 0;
-  }
-  .fuzzer-result-tools > .fuzzer-disclosure {
-    flex-basis: 100%;
-  }
-  .fuzzer-result-tools > .fuzzer-disclosure + .fuzzer-disclosure {
-    border-top: 1px solid var(--line);
   }
   .fuzzer-filter-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
