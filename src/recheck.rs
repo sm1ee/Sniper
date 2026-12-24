@@ -304,9 +304,12 @@ impl Plan {
     }
 }
 
+/// `status` is the one of the last answer to the attack: 403 can be the repair,
+/// and a token of the request that has run out.
 fn outcome(
     first: bool,
     (reproduced, sent): (usize, usize),
+    status: Option<u16>,
     control: bool,
     signed_out: bool,
 ) -> (Outcome, String) {
@@ -314,7 +317,10 @@ fn outcome(
     match (reproduced, first) {
         (0, _) if signed_out => (Outcome::SignedOut, "Signed out".into()),
         (0, true) => (Outcome::Gone, format!("Reproduced {count}")),
-        (0, false) => (Outcome::Gone, "Gone".into()),
+        (0, false) => {
+            let status = status.map_or(String::new(), |status| format!(" ({status})"));
+            (Outcome::Gone, format!("Gone{status}"))
+        }
         _ if control => (Outcome::ControlSame, "The control gives the same".into()),
         (_, true) => (Outcome::StillThere, format!("Reproduced {count}")),
         _ if reproduced < sent => (Outcome::StillThere, format!("Still there, {count}")),
@@ -365,12 +371,13 @@ async fn check(
             }
         }
     };
-    let (mut reproduced, mut signed_out) = (0, false);
+    let (mut reproduced, mut signed_out, mut status) = (0, false, None);
     let mut attack_id = plan.attack.source;
     for _ in 0..plan.times {
         let (record, shows) = send(&plan.attack).await?;
         reproduced += usize::from(shows);
         signed_out |= sign_ins::looks_signed_out(&record);
+        status = record.status;
         // The one to look at is one that shows the bug.
         if shows || reproduced == 0 {
             attack_id = record.id;
@@ -384,6 +391,7 @@ async fn check(
     let (result, says) = outcome(
         agent.is_some() && known.last.is_none(),
         (reproduced, plan.times),
+        status,
         control.as_ref().is_some_and(|(_, shows)| *shows),
         signed_out && is_signed_in,
     );

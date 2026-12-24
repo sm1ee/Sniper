@@ -95,7 +95,7 @@ test("the line says what came of it, as whom, and when", () => {
   for (const [last, says] of [
     [null, "Not checked"],
     [reproduced, "Reproduced 3 of 3 · Dec 24, 07:12"],
-    [{ ...reproduced, says: "Gone", sign_in: "user B" }, "Gone · as user B · Dec 24, 07:12"],
+    [{ ...reproduced, says: "Gone (403)", sign_in: "user B" }, "Gone (403) · as user B · Dec 24, 07:12"],
   ]) {
     const f = fixture({ check: check(last) });
     assert.equal(f.line.hidden, false);
@@ -150,11 +150,11 @@ test("a finding chosen meanwhile keeps its panes", async () => {
 
 test("Retest sends what changes nothing at once and says what came of it", async () => {
   const f = fixture({ check: check(reproduced) });
-  f.answers["/api/findings/"] = { ...reproduced, says: "Gone", result: "gone" };
+  f.answers["/api/findings/"] = { ...reproduced, says: "Gone (403)", result: "gone" };
   await f.c.retestFinding();
   assert.equal(f.dialog, undefined);
   assert.deepEqual(f.sent, ["POST /api/findings/finding/retest?session_id=session-a"]);
-  assert.equal(f.line.button.textContent, "Gone · Dec 24, 07:12");
+  assert.equal(f.line.button.textContent, "Gone (403) · Dec 24, 07:12");
 });
 
 test("Retest asks before it sends what can change something", async () => {
@@ -188,7 +188,7 @@ test("a result from elsewhere comes to the open finding, and is left alone when 
   await f.c.refreshFindingCheck();
   assert.equal(f.line.button.attributes["aria-pressed"], "true");
   // The two responses on screen are of the send before.
-  f.answers["/api/findings/"] = { ...f.finding, check: check({ ...reproduced, at: "later", says: "Gone" }) };
+  f.answers["/api/findings/"] = { ...f.finding, check: check({ ...reproduced, at: "later", says: "Gone (403)" }) };
   await f.c.refreshFindingCheck();
   assert.equal(f.line.button.attributes["aria-pressed"], "false");
   assert.equal(f.shown.length, 1);

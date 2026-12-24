@@ -121,13 +121,15 @@ came of it:
 | Reproduced 3 of 3 | Each time, the attack showed what the finding names, and the control did not |
 | Reproduced 1 of 3 | Not each time |
 | The control gives the same | What the finding names shows without the bug too, so it does not show the bug |
+| Still there | A later check showed it again. **Still there, 1 of 3**: not each time |
+| Gone (403) | It no longer shows. The number is the status of the answer: 403 can be the repair, and also a CSRF token of the request that ran out |
 | Signed out | The server answered as for nobody: a 401, or its page to sign in on |
 | Not checked | The card was skipped, or the server was busy or could not be reached |
 
 Point at the line to see which request the control is. Press it to see the two
-responses with what differs marked, and again for the request. **Retest** sends the requests once more, a day or a release later: **Still
-there**, **Gone** or **Signed out**. A request that was signed in with a sign-in you
-saved goes out with its newest values, and the line says as whom.
+responses with what differs marked, and again for the request. **Retest** sends the requests once more, a day or a release later. A
+request that was signed in with a sign-in you saved goes out with its newest values,
+and the line says as whom.
 
 Only a request whose method changes nothing, such as GET, is sent like this. The
 agent cannot send any other again. **Retest** can, once, without the control, after

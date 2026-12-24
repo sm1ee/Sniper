@@ -417,7 +417,7 @@ async fn the_check_says_what_came_of_it() {
         (Shop::Open, "Reproduced 3 of 3", "Still there"),
         // The control comes fourth, and is an order of Alice's own.
         (Shop::Sometimes, "Reproduced 1 of 3", "Still there, 1 of 3"),
-        (Shop::Repaired, "Reproduced 0 of 3", "Gone"),
+        (Shop::Repaired, "Reproduced 0 of 3", "Gone (403)"),
     ] {
         fixture.shop_is(Shop::Open);
         let id = fixture.add_the_bug(&token).await;
@@ -671,7 +671,7 @@ async fn the_command_line_prints_what_came_of_it() {
     }
     let finding = run(vec!["findings", "get", "--id", &id]).await;
     let finding: Value = serde_json::from_slice(&finding.stdout).unwrap();
-    assert_eq!(finding["check"]["last"]["says"], "Gone");
+    assert_eq!(finding["check"]["last"]["says"], "Gone (403)");
 }
 
 // What holds for a Replay send holds here.
