@@ -32,6 +32,8 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 
+const NO_HOST: &str = "no Host";
+
 /// Requests as they are written, `{host}` being the server's address.
 const CASES: &[(&str, &str)] = &[
     ("header names and order", "GET /x HTTP/1.1\r\nx-b: 1\r\nHOST: {host}\r\nX-CustomName: 2\r\naccept: */*\r\nX-A: 3\r\n\r\n"),
@@ -42,7 +44,7 @@ const CASES: &[(&str, &str)] = &[
     ("an empty value", "GET /x HTTP/1.1\r\nHost: {host}\r\nX-Empty: \r\n\r\n"),
     ("spaces around a value", "GET /x HTTP/1.1\r\nHost: {host}\r\nX-Spaced:   a  \r\n\r\n"),
     ("a value that is not ASCII", "GET /x HTTP/1.1\r\nHost: {host}\r\nX-Word: caf\u{e9}\r\n\r\n"),
-    ("no Host", "GET /x HTTP/1.1\r\nX-A: 1\r\n\r\n"),
+    (NO_HOST, "GET /x HTTP/1.1\r\nX-A: 1\r\n\r\n"),
     ("another Host", "GET /x HTTP/1.1\r\nHost: example.com\r\n\r\n"),
     ("Content-Length too short", "POST /x HTTP/1.1\r\nHost: {host}\r\nContent-Length: 3\r\n\r\nhello"),
     ("Content-Length too long", "POST /x HTTP/1.1\r\nHost: {host}\r\nContent-Length: 50\r\n\r\nhello"),
@@ -241,6 +243,8 @@ async fn replay_sends_a_request_as_written() {
         let wrong = ["too short", "too long", "two Content-Length"];
         let wrong = wrong.iter().any(|wrong| what.contains(wrong));
         assert_eq!(notes.contains("over a body of"), wrong, "{what}: {notes}");
+        let unnamed = notes.contains("No Host header");
+        assert_eq!(unnamed, *what == NO_HOST, "{what}: {notes}");
     }
 }
 
@@ -332,6 +336,8 @@ async fn an_edited_held_request_goes_out_as_written() {
         let wrong = ["too short", "too long", "two Content-Length"];
         let wrong = wrong.iter().any(|wrong| what.contains(wrong));
         assert_eq!(notes.contains("over a body of"), wrong, "{what}: {notes}");
+        let unnamed = notes.contains("No Host header");
+        assert_eq!(unnamed, *what == NO_HOST, "{what}: {notes}");
     }
     assert!(changed.is_empty(), "{}", changed.join("\n"));
 }

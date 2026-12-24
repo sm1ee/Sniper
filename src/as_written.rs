@@ -137,6 +137,13 @@ pub(crate) fn wrong_length_note(request: &EditableRequest) -> Option<String> {
     ))
 }
 
+/// Says that no header names the host. It goes out like that from a caller of
+/// the API who left it to Sniper too, and most servers answer 400.
+pub(crate) fn no_host_note(request: &EditableRequest) -> Option<String> {
+    let named = named(&request.headers, "host").is_some();
+    (!named).then(|| "No Host header went out.".to_string())
+}
+
 /// Whether HTTP/2 can say what a request says, or why it cannot. It has names
 /// in lower case, one `:authority`, and lengths of its own.
 pub(crate) fn fits_http2(request: &EditableRequest) -> Result<(), String> {

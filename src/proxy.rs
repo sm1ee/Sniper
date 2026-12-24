@@ -887,6 +887,7 @@ pub async fn try_send_replay_request_for_session(
         .map_err(ReplaySendError::without_record)?;
     let as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
         notes.extend(as_written::wrong_length_note(&request));
+        notes.extend(as_written::no_host_note(&request));
         AsWritten::new(
             &request,
             requested_http_version.unwrap_or(Version::HTTP_11),
@@ -1718,6 +1719,7 @@ async fn edit_as_written(
         return Ok(None);
     }
     notes.extend(as_written::wrong_length_note(request));
+    notes.extend(as_written::no_host_note(request));
     let chain = chain_reads_request(proxy, request, None)?;
     Ok(Some(AsWritten::new(
         request,
