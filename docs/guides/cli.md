@@ -168,8 +168,8 @@ paging. `findings get` returns evidence as captured, unredacted, so review it
 before you give it to an agent or save it.
 
 `findings retest` sends the requests of a finding again and prints what came of it:
-`result` is `still_there`, `gone`, `control_same` or `signed_out`, and `says` the same
-in words. It works for a finding the agent wrote with a
+`result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,
+and `says` the same in words. It works for a finding the agent wrote with a
 [control](../integrations/agent-panel.md#checking-a-finding). One whose request can
 change something, such as a POST, needs `--once` and is sent once.
 

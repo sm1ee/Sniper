@@ -120,9 +120,10 @@ came of it:
 | --- | --- |
 | Reproduced 3 of 3 | Each time, the attack showed what the finding names, and the control did not |
 | Reproduced 1 of 3 | Not each time |
+| Reproduced 0 of 3 | It did not show, and no check before has shown it each time either |
 | The control gives the same | What the finding names shows without the bug too, so it does not show the bug |
 | Still there | A later check showed it again. **Still there, 1 of 3**: not each time |
-| Gone (403) | It no longer shows. The number is the status of the answer: 403 can be the repair, and also a CSRF token of the request that ran out |
+| Gone (403) | It showed before, and no longer does. The number is the status of the answer: 403 can be the repair, and also a CSRF token of the request that ran out |
 | Signed out | The server answered as for nobody: a 401, or its page to sign in on |
 | Not checked | The card was skipped, or the server was busy or could not be reached |
 

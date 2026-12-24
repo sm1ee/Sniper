@@ -432,7 +432,7 @@ async fn the_check_says_what_came_of_it() {
         (Shop::Open, "Reproduced 3 of 3", "Still there"),
         // The control comes fourth, and is an order of Alice's own.
         (Shop::Sometimes, "Reproduced 1 of 3", "Still there, 1 of 3"),
-        (Shop::Repaired, "Reproduced 0 of 3", "Gone (403)"),
+        (Shop::Repaired, "Reproduced 0 of 3", "Reproduced 0 of 3"),
     ] {
         fixture.shop_is(Shop::Open);
         let id = fixture.add_the_bug(&token).await;
@@ -920,5 +920,51 @@ async fn a_server_that_fails_says_nothing_of_a_request_sent_once() {
             Err(why) => why,
         };
         assert_eq!(told, says, "{mine} {now}");
+    }
+}
+
+// Only what was there each time can be gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gone_is_said_only_of_what_was_reproduced() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let agent = Some(&*token);
+    let not_reproduced = ("Reproduced 0 of 3", "not_reproduced");
+    let gone = ("Gone (403)", "gone");
+    let still = ("Still there", "still_there");
+    for steps in [
+        // The condition was of the moment: it never held again.
+        vec![
+            (agent, Shop::Repaired, not_reproduced),
+            (None, Shop::Repaired, not_reproduced),
+            (None, Shop::Repaired, not_reproduced),
+        ],
+        // One that shows now and then can stay away by chance.
+        vec![
+            (
+                None,
+                Shop::Sometimes,
+                ("Still there, 1 of 3", "still_there"),
+            ),
+            (None, Shop::Repaired, not_reproduced),
+            (None, Shop::Open, still),
+            (None, Shop::Repaired, gone),
+        ],
+        // It was there when it was captured. What is gone stays gone.
+        vec![
+            (None, Shop::Repaired, gone),
+            (None, Shop::Repaired, gone),
+            (agent, Shop::Repaired, gone),
+        ],
+    ] {
+        fixture.shop_is(Shop::Open);
+        let id = fixture.add_the_bug(&token).await;
+        for (token, shop, expected) in steps {
+            fixture.shop_is(shop);
+            let told = fixture.retest(token, id, "").await.unwrap();
+            let told = (&told["says"], &told["result"]);
+            assert_eq!(told, (&json!(expected.0), &json!(expected.1)), "{shop:?}");
+        }
     }
 }

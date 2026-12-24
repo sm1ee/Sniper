@@ -66,6 +66,10 @@ pub struct FindingCheck {
     pub sign_in: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_sign_in: Option<String>,
+    /// Whether a check has shown the bug each time, so that it can be gone. One
+    /// that shows now and then stays away by chance too.
+    #[serde(default)]
+    pub was_there: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<Checked>,
 }
@@ -91,6 +95,8 @@ pub struct Checked {
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     StillThere,
+    /// It did not show, and no check before has shown it each time either.
+    NotReproduced,
     Gone,
     ControlSame,
     SignedOut,
@@ -152,6 +158,7 @@ impl FindingCheck {
             shows,
             sign_in: carried(attack),
             control_sign_in: carried(&control),
+            was_there: false,
             last: None,
         }))
     }
@@ -328,6 +335,7 @@ impl Plan {
 /// and a token of the request that has run out.
 fn outcome(
     first: bool,
+    can_be_gone: bool,
     (reproduced, sent): (usize, usize),
     status: Option<u16>,
     control: bool,
@@ -336,8 +344,8 @@ fn outcome(
     let count = format!("{reproduced} of {sent}");
     match (reproduced, first) {
         (0, _) if signed_out => (Outcome::SignedOut, "Signed out".into()),
-        (0, true) => (Outcome::Gone, format!("Reproduced {count}")),
-        (0, false) => {
+        (0, _) if !can_be_gone => (Outcome::NotReproduced, format!("Reproduced {count}")),
+        (0, _) => {
             let status = status.map_or(String::new(), |status| format!(" ({status})"));
             (Outcome::Gone, format!("Gone{status}"))
         }
@@ -423,8 +431,11 @@ async fn check(
         let why = "The control no longer answers as it did, which says nothing of the finding.";
         return Err(why.to_string());
     }
+    let first = agent.is_some() && known.last.is_none();
     let (result, says) = outcome(
-        agent.is_some() && known.last.is_none(),
+        first,
+        // Before any check, the captured response has shown it.
+        known.was_there || known.last.is_none() && !first,
         (reproduced, plan.times),
         status,
         control.as_ref().is_some_and(|(_, shows)| *shows),
