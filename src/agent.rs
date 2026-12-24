@@ -225,11 +225,16 @@ impl Outgoing {
         }
     }
 
-    fn out_of_scope(&self) -> String {
+    fn out_of_scope(&self, (include, exclude): &(Vec<String>, Vec<String>)) -> String {
+        let out = self
+            .hosts
+            .iter()
+            .filter(|host| !is_host_in_scope(host, include, exclude));
+        let out: Vec<_> = out.map(String::as_str).collect();
         format!(
             "Out of scope, so nothing is sent: {}. When the person asked for this host, ask them \
              to let you add it to Scope.",
-            self.hosts.join(", ")
+            out.join(", ")
         )
     }
 
@@ -574,7 +579,7 @@ impl Conversation {
                  for the person."
                     .to_string(),
             ),
-            (_, Reach::Outside) => Decision::Refuse(request.out_of_scope()),
+            (_, Reach::Outside) => Decision::Refuse(request.out_of_scope(scope)),
             (Mode::Never, _) if request.holds_another => {
                 Decision::Refuse(acts::HOLDS_ANOTHER.to_string())
             }
@@ -603,7 +608,7 @@ impl Conversation {
         let going: Vec<_> = act.sends.iter().map(Destination::outgoing).collect();
         let reaches = |reach| going.iter().position(|to| to.reach(scope) == reach);
         if let Some(at) = reaches(Reach::Outside) {
-            return Decision::Refuse(going[at].out_of_scope());
+            return Decision::Refuse(going[at].out_of_scope(scope));
         }
         if let (Mode::Never, Some(why)) = (self.mode, act.needs_person) {
             return Decision::Refuse(why.to_string());
@@ -1470,7 +1475,10 @@ mod tests {
             ),
             decide(&named, None),
         ] {
-            assert!(matches!(refused, Decision::Refuse(_)), "{refused:?}");
+            let Decision::Refuse(why) = refused else {
+                panic!("{refused:?}");
+            };
+            assert!(why.contains("nothing is sent: other.example.com."), "{why}");
         }
     }
 
