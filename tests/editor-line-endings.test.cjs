@@ -63,6 +63,24 @@ test("a pasted text keeps its CRLFs, and one without a CR takes those around it"
   assert.equal(endings.text(paste(state, 11, 11, "a\nb\n")), "H: 1\nX: 2\n\na\r\nb\r\nold\r\nend", "without a CR");
 });
 
+test("a dropped text keeps its CRLFs where it is dropped", () => {
+  const wired = [], { domEventHandlers } = CM.EditorView;
+  CM.EditorView.domEventHandlers = (handlers) => { wired.push(handlers); return []; };
+  try {
+    loadFunctions(["createBaseExtensions"], { CM, sniperCMTheme: [], lineEndings: endings }).createBaseExtensions();
+  } finally { CM.EditorView.domEventHandlers = domEventHandlers; }
+  const drop = (text, files = []) => {
+    // The selection is elsewhere: "H: 1\nX: 2\n\nold\nend", at the start of "end".
+    const view = { state: opened("H: 1\nX: 2\n\nold\r\nend").update({ selection: { anchor: 0, head: 4 } }).state, focus() {},
+      posAtCoords: () => 15, dispatch(edit) { this.state = this.state.update(edit).state; } };
+    const taken = wired.find((handlers) => handlers.drop).drop({ clientX: 1, clientY: 1, dataTransfer: { files, getData: () => text } }, view);
+    return [taken, endings.text(view.state), view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)];
+  };
+  assert.deepEqual(drop("a\r\nb\r\n"), [true, "H: 1\nX: 2\n\nold\r\na\r\nb\r\nend", "a\nb\n"]);
+  // CodeMirror's own takes the rest: a drag inside the editor moves the text.
+  for (const [text, files] of [["a\nb"], [""], ["a\r\n", [{}]]]) assert.equal(drop(text, files)[0], false);
+});
+
 test("Undo and Redo give back the endings of the text they return to", () => {
   const text = "a\rb\r\nc\nd";
   let state = CM.EditorState.create({ doc: text, extensions: [endings.field, endings.undoable, CM.history({ newGroupDelay: 0 })] })

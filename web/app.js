@@ -41790,6 +41790,16 @@ function createBaseExtensions(options = {}) {
         view.dispatch({ ...lineEndings.pasted(view.state, text), userEvent: "input.paste", scrollIntoView: true });
         return true;
       },
+      // CodeMirror takes a file itself, and a drag inside the editor, which has no CR.
+      drop(event, view) {
+        const text = event.dataTransfer?.files.length ? "" : event.dataTransfer?.getData("text/plain");
+        if (!text?.includes("\r")) return false;
+        const at = view.posAtCoords({ x: event.clientX, y: event.clientY }, false);
+        const edit = lineEndings.pasted(view.state.update({ selection: { anchor: at } }).state, text);
+        view.focus();
+        view.dispatch({ ...edit, selection: { anchor: at, head: edit.selection.main.head }, userEvent: "input.drop" });
+        return true;
+      },
     }));
   }
   if (options.placeholder) {
