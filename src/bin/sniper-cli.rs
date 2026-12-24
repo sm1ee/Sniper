@@ -1437,7 +1437,7 @@ impl SignInArgs {
         if !self.is_given() {
             return Ok(());
         }
-        let parsed = parse_fuzzer_template(&draft.request_text, draft.base_request.as_ref())?;
+        let parsed = read_fuzzer_draft(draft)?;
         let target = fuzzer_active_target_for_request(draft, &parsed.request)?;
         draft.request_text = self
             .change(api, &parsed.request, target, &draft.request_text)
@@ -15765,16 +15765,26 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
     match command {
         FuzzerCommand::SetTemplate(mut args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            let (mut base_request, source_transaction_id, request_text) =
-                if args.transaction_id.is_none() {
-                    let (parsed, request_text) =
-                        read_fuzzer_template_input(args.request_file, args.stdin)?;
-                    (Some(parsed.request), None, request_text)
-                } else {
-                    let id = args.transaction_id;
-                    resolve_request_source(&api, workspace.session_id, id, None, false, None)
-                        .await?
-                };
+            let (mut base_request, source_transaction_id, request_text) = if args
+                .transaction_id
+                .is_none()
+            {
+                // Only its server: the text says all else.
+                let server = given_server(&args.scheme, &args.host, &args.port)?.or_else(|| {
+                    let kept = fuzzer_draft_server(&workspace.fuzzer)?;
+                    Some(EditableRequest {
+                        scheme: kept.scheme,
+                        host: kept.host,
+                        ..default_editable_request()
+                    })
+                });
+                let (parsed, request_text) =
+                    read_fuzzer_template_input(args.request_file, args.stdin, server.as_ref())?;
+                (Some(parsed.request), None, request_text)
+            } else {
+                let id = args.transaction_id;
+                resolve_request_source(&api, workspace.session_id, id, None, false, None).await?
+            };
             // Another `Host` in a new text is asked of the server the draft has, as
             // in a Replay tab. A whole URL, or --host, names another.
             let mut warning = None;
@@ -15868,10 +15878,7 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             if workspace.fuzzer.request_text.trim().is_empty() {
                 bail!("No template is set. Set one first, with `fuzzer set-template`.");
             }
-            let parsed_template = parse_fuzzer_template(
-                &workspace.fuzzer.request_text,
-                workspace.fuzzer.base_request.as_ref(),
-            )?;
+            let parsed_template = read_fuzzer_draft(&workspace.fuzzer)?;
             let target =
                 fuzzer_active_target_for_request(&workspace.fuzzer, &parsed_template.request)?;
             let template = parsed_template.request;
@@ -18540,6 +18547,16 @@ fn base_beside(
     Some(base)
 }
 
+/// The request of a Fuzzer draft. Keep in step with `fuzzerDraftBase` in
+/// web/app.js.
+fn read_fuzzer_draft(draft: &FuzzerWorkspaceState) -> Result<ParsedEditableRequest> {
+    let target = draft.target.as_ref().filter(|it| !it.host.contains('§'));
+    let server = target.and_then(|it| target_as_request(&it.scheme, &it.host, &it.port));
+    // A request that was typed in the window has nothing behind it.
+    let base = base_beside(draft.base_request.clone().or(server.clone()), server);
+    parse_fuzzer_template(&draft.request_text, base.as_ref())
+}
+
 /// The request in a tab. Keep in step with `replayDraftBase` in web/app.js.
 fn read_replay_tab(tab: &ReplayTabState) -> Result<ParsedEditableRequest> {
     let base = base_beside(tab.base_request.clone(), replay_tab_target_as_request(tab));
@@ -19557,16 +19574,17 @@ fn read_raw_request_input(
 fn read_fuzzer_template_input(
     file: Option<PathBuf>,
     stdin: bool,
+    server: Option<&EditableRequest>,
 ) -> Result<(ParsedEditableRequest, String)> {
     let bytes = read_bytes_input(file, stdin)?;
     if let Ok(text) = std::str::from_utf8(&bytes) {
         let text = after_empty_lines(text);
         let (_, body) = split_raw_http_message(text);
         if body.contains('\u{a7}') || body.contains("$payload$") {
-            return Ok((parse_fuzzer_template(text, None)?, text.to_string()));
+            return Ok((parse_fuzzer_template(text, server)?, text.to_string()));
         }
     }
-    raw_request_input(bytes, None)
+    raw_request_input(bytes, server)
 }
 
 fn raw_request_input(
@@ -24209,6 +24227,29 @@ mod tests {
         assert_eq!(target.scheme, "http");
         assert_eq!(target.host, "override.example");
         assert_eq!(target.port, "9443");
+    }
+
+    /// As the window keeps a typed draft: there is no request behind it.
+    #[test]
+    fn a_fuzzer_draft_with_a_server_needs_no_host_in_its_request() {
+        let mut draft = super::FuzzerWorkspaceState {
+            request_text: "GET /$payload$ HTTP/1.1\n\n".to_string(),
+            target: Some(super::RequestTargetOverride {
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: "8080".to_string(),
+            }),
+            ..Default::default()
+        };
+        let read = super::read_fuzzer_draft(&draft).unwrap().request;
+        assert_eq!(
+            (read.scheme.as_str(), read.host.as_str(), read.headers.len()),
+            ("http", "127.0.0.1:8080", 0)
+        );
+
+        draft.target = None;
+        let error = super::read_fuzzer_draft(&draft).unwrap_err().to_string();
+        assert!(error.contains("missing a Host header"), "{error}");
     }
 
     /// As the window keeps a new tab: its request names no server.

@@ -274,3 +274,39 @@ async fn a_fuzzer_template_follows_the_cli_scheme_on_an_ip_address_host() {
         "the attack reached the plain-HTTP upstream: {run}"
     );
 }
+
+/// As `a_request_to_a_given_server_needs_no_host`, for the Fuzzer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fuzzer_template_for_a_given_server_needs_no_host() {
+    let fixture = Fixture::start("fuzzer-no-host").await;
+    let port = fixture.upstream_port.to_string();
+    let to_it = ["--host", "http://127.0.0.1", "--port", &port];
+    let file = fixture.dir.join("request.txt");
+    let file = file.to_str().unwrap();
+    let set = ["fuzzer", "set-template", "--request-file", file, "--yes"];
+    // Without a server there is nowhere to send it.
+    std::fs::write(file, "GET /$payload$ HTTP/1.1\r\n\r\n").unwrap();
+    let (ok, refused) = fixture.command(&set).await;
+    assert!(!ok && refused.to_string().contains("missing a Host header"));
+
+    let payloads = ["fuzzer", "set-payloads", "--payload", "one", "--yes"];
+    let (ok, kept) = fixture.command(&payloads).await;
+    assert!(ok, "{kept}");
+    for host in ["", "Host:\r\n", "Host: evil.example/@127.0.0.1\r\n"] {
+        for body in ["", "a=$payload$"] {
+            let text = format!("POST /$payload$ HTTP/1.1\r\n{host}\r\n{body}");
+            std::fs::write(file, text).unwrap();
+            // The second time, the draft has the server.
+            for server in [&to_it[..], &[]] {
+                let (ok, draft) = fixture.command(&[&set[..], server].concat()).await;
+                assert!(ok, "{host:?} {server:?}: {draft}");
+                let (ok, run) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+                let attack = run.get("data").unwrap_or(&run);
+                assert!(
+                    ok && attack["results"][0]["status"] == 200,
+                    "{host:?} {server:?}: {run}"
+                );
+            }
+        }
+    }
+}

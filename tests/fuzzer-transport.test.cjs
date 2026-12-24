@@ -44,7 +44,7 @@ function fixture(extraNames = []) {
   });
   return { c, state, nodes, els, get saves() { return saves; }, get renders() { return renders; },
     model: () => workflow.preflight(c.parseFuzzerRequestTemplate(state.fuzzerRequestText), ['one'],
-      { target: c.activeFuzzerTargetForRequest(state.fuzzerRequestText), attackType: 'sniper' }),
+      { target: c.activeFuzzerTargetForRequest(state.fuzzerRequestText), attackType: 'sniper', namesAServer: c.namesARequestHost }),
     override(target = { scheme: 'https', host: '127.0.0.1', port: '8443' }) {
       state.fuzzerTarget = target; state.fuzzerTargetRequestText = c.fuzzerTargetAuthorityFromRequestText(state.fuzzerRequestText);
       return target;
@@ -368,6 +368,34 @@ test('a server that is emptied and typed anew keeps the port and transport of th
   for (const typed of ['', '1', '127.0.0.2']) { host.value = typed; f.c.setFuzzerServer(); }
   assert.equal(f.model().effectiveTarget, 'http://127.0.0.2:8080');
   assert.deepEqual([f.nodes.fuzzerTransportSelect.value, port.value], ['http', '8080']);
+});
+
+test('a request without a Host goes to the server that is given, and is refused without one', () => {
+  for (const line of ['', 'Host:\r\n', 'Host: a b\r\n']) {
+    const f = fixture(['updateFuzzerRequestText']), { fuzzerHostInput: host, fuzzerPortInput: port, fuzzerTransportSelect: transport } = f.nodes;
+    f.state.fuzzerRequestText = `GET /?q=§x§ HTTP/1.1\r\n${line}\r\n`;
+    f.c.renderFuzzerTransport(f.state.fuzzerRequestText, null);
+    assert.deepEqual([host.disabled, port.disabled, transport.disabled, f.nodes.fuzzerTransportHelp.textContent], [false, false, false, ''], line);
+    if (!line.includes('a b')) assert.throws(() => f.model(), /missing a Host header/);
+    // In any order, each when it is left.
+    port.value = '8080'; f.c.setFuzzerServer();
+    assert.equal(port.value, '8080');
+    host.value = '127.0.0.1'; f.c.setFuzzerServer(); f.c.setFuzzerTransport('http');
+    const model = f.model(), [{ request }] = model.samples;
+    assert.deepEqual([model.valid, model.effectiveTarget, request.host], [true, 'http://127.0.0.1:8080', '127.0.0.1:8080'], line);
+    assert.deepEqual(plain(request.headers.map(header => header.value)), line ? [line.slice(5).trim()] : []);
+    assert.equal(f.nodes.fuzzerClearTargetButton.classList.contains('hidden'), false);
+    // The port that is emptied is the usual one: no Host says another.
+    port.value = ''; f.c.setFuzzerServer();
+    assert.equal(f.model().effectiveTarget, 'http://127.0.0.1:80');
+    // A Host that is typed then is what is sent, and moves nothing.
+    const without = f.state.fuzzerRequestText;
+    f.c.updateFuzzerRequestText(without.replace(`1.1\r\n${line}`, '1.1\r\nHost: example.com\r\n'), { userEdit: true });
+    assert.equal(f.model().effectiveTarget, 'http://127.0.0.1:80');
+    f.c.updateFuzzerRequestText(without, { userEdit: true });
+    f.c.clearFuzzerTarget();
+    if (!line.includes('a b')) assert.throws(() => f.model(), /missing a Host header/);
+  }
 });
 
 test('a port that is typed where the payloads name the server goes with each of them', () => {

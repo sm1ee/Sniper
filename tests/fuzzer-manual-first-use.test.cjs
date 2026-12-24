@@ -38,7 +38,7 @@ function fixture() {
     'escapeHtml','fuzzerRequestTextForAction','parseFuzzerRequestTemplate','fuzzerSetupNode','fuzzerSetupPreflight','fuzzerRunControls','fuzzerPayloadCount',
     'splitFuzzerPayloadLines','fuzzerTransportState','fuzzerServerError','renderFuzzerTransport','setFuzzerTransport',
     'updateFuzzerRequestText', 'fuzzerPayloadsThatFit', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'updateFuzzerPayloadsText','markFuzzerDraftChanged','scheduleFuzzerSetupRender',
-    'decodedBase64Length','httpRequestAuthoritiesEquivalent','normalizeHttpRequestAuthority','normalizeFuzzerTargetOverride','normalizeFuzzerTargetAuthority','fuzzerRequestAuthorityFromText',
+    'decodedBase64Length','fuzzerDraftBase','replayDraftBase','namesARequestHost','httpRequestAuthoritiesEquivalent','normalizeHttpRequestAuthority','normalizeFuzzerTargetOverride','normalizeFuzzerTargetAuthority','fuzzerRequestAuthorityFromText',
     'fuzzerAuthorityFromSavedValue','jsonArray','displayHost','defaultSummaryPortForScheme','extractHostPort','activeFuzzerTargetForRequest','fuzzerTargetAuthorityFromRequestText',
     'fuzzerTargetAuthorityFromEditableRequest','initFuzzerSetupControls','fuzzerSetupError',
     'renderFuzzerMarkerControl','fuzzerPositionSelected','toggleFuzzerPosition','fuzzerMarkerRemoval','markFuzzerEditorSelection','markFuzzerPosition','fuzzerRawOffsetForEditorOffset',
@@ -68,7 +68,7 @@ test('manual first use joins initialized editor inputs to preflight without an i
   assert.equal(f.nodes.startFuzzerButton.disabled,true);
   f.type('GET /synthetic HTTP/1.1');
   assert.equal(f.nodes.fuzzerPreflightNotice.textContent,'Request is missing a Host header');
-  assert.equal(f.nodes.fuzzerTransportSelect.disabled,true);
+  assert.equal(f.nodes.fuzzerHostInput.disabled,false);
   f.type(origin);
   assert.equal(f.nodes.fuzzerPreflightNotice.textContent,'Select a value to replace.');
   assert.equal(f.nodes.fuzzerTransportSelect.value,'https');assert.equal(f.nodes.fuzzerTransportSelect.disabled,false);

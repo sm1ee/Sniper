@@ -213,7 +213,7 @@ function fuzzer(body, type = EUC_KR, encoding = "base64") {
   });
   for (const name of ["renderFuzzer", "updateFuzzerRequestText", "followFuzzerRequestEdit", "urlTargetOfEdit", "requestUrlTarget",
     "markFuzzerDraftChanged", "keepFuzzerBase", "fuzzerDraftForEdit", "fuzzerBodyIsBinary", "fuzzerShownText", "fuzzerStoredText", "fuzzerDraftShowsBytes", "fuzzerMarkerDraft",
-    "fuzzerRequestTextForAction", "parseFuzzerRequestTemplate", "fuzzerRawOffsetForEditorOffset", "markFuzzerPosition", "fuzzerBaseRequestFor"]) {
+    "fuzzerRequestTextForAction", "parseFuzzerRequestTemplate", "fuzzerDraftBase", "replayDraftBase", "namesARequestHost", "joinAuthority", "fuzzerRawOffsetForEditorOffset", "markFuzzerPosition", "fuzzerBaseRequestFor"]) {
     vm.runInContext(source(name), f.context);
   }
   f.state.fuzzerBaseRequest = message(body, type, encoding === "base64" ? {} : { body, body_encoding: encoding });

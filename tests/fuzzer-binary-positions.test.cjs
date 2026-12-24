@@ -29,7 +29,7 @@ function fixture() {
     scheduleWorkspaceStateSave() {}, fuzzerSetupNode: () => null,
   });
   for (const name of ['renderFuzzer', 'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'markFuzzerDraftChanged', 'fuzzerBodyIsBinary',
-    'fuzzerShownText', 'fuzzerStoredText', 'fuzzerDraftShowsBytes', 'fuzzerMarkerDraft', 'fuzzerRequestTextForAction', 'parseFuzzerRequestTemplate',
+    'fuzzerShownText', 'fuzzerStoredText', 'fuzzerDraftShowsBytes', 'fuzzerMarkerDraft', 'fuzzerRequestTextForAction', 'parseFuzzerRequestTemplate', 'fuzzerDraftBase', 'replayDraftBase', 'namesARequestHost', 'joinAuthority',
     'fuzzerRawOffsetForEditorOffset', 'markFuzzerPosition', 'markFuzzerEditorSelection', 'fuzzerMarkerRemoval',
     'renderFuzzerMarkerControl', 'removeFuzzerEditorPosition', 'fuzzerPositionSelected', 'clearFuzzerMarkers']) {
     vm.runInContext(source(name), f.context);

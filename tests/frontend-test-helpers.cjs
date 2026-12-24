@@ -110,6 +110,11 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["saveTargetScope", "renderTarget"].includes(name))) {
     names = [...new Set([...names, ...["scopeLists", "scopePatternLines", "savedOver", "changedElsewhere"].filter(name => !(name in globals))])];
   }
+  // The Fuzzer reads its draft beside the server that is given, as Replay does.
+  if (names.includes("parseFuzzerRequestTemplate")) {
+    names = [...new Set([...names, ...["fuzzerDraftBase", "replayDraftBase", "namesARequestHost", "joinAuthority",
+      "normalizeFuzzerTargetOverride"].filter(name => !(name in globals))])];
+  }
   // What reads the text of a Replay tab gives it the tab's own server.
   if (names.some(name => ["deriveRepeaterRequest", "replayRequestEditCandidate", "replayTabSend", "sendReplay", "followRedirect",
     "openFuzzerFromReplay", "duplicateReplayTab"].includes(name))) {

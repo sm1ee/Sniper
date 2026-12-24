@@ -23780,7 +23780,13 @@ function fuzzerRequestTextForAction() {
   return String(visible);
 }
 
-function parseFuzzerRequestTemplate(text, fallback = state.fuzzerBaseRequest || createDefaultEditableRequest()) {
+/** What the draft's text does not say, as replayDraftBase. */
+function fuzzerDraftBase() {
+  const { host = "", port = "" } = normalizeFuzzerTargetOverride(state.fuzzerTarget) || {};
+  return replayDraftBase({ baseRequest: state.fuzzerBaseRequest, targetHost: host, targetPort: port });
+}
+
+function parseFuzzerRequestTemplate(text, fallback = fuzzerDraftBase()) {
   const raw = String(text || "");
   const binaryMime = /^content-type:\s*application\/(?:(?:x-)?(?:protobuf|msgpack)|cbor|octet-stream|grpc(?:\+proto|\+json|-web(?:\+proto|\+json)?)?)(?:\s*;|\s*$)/im;
   const split = splitRawHttpMessage(raw);
@@ -23920,8 +23926,7 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
   if (!raw.trim()) return { ...unavailable, help: "Paste a request to choose transport." };
   try {
     if (new TextEncoder().encode(raw).length > 2 * 1024 * 1024) throw new Error("Request too large");
-    if (template === undefined) template = parseFuzzerRequestTemplate(raw);
-    if (!template) throw new Error("Invalid request");
+    if (!template) template = parseFuzzerRequestTemplate(raw);
     const target = activeFuzzerTargetForRequest(raw);
     const scheme = target?.scheme || template.scheme;
     if (scheme !== "http" && scheme !== "https") throw new Error("Invalid transport");
@@ -23930,7 +23935,12 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
       return { scheme, host, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
     }
     return { scheme, host, disabled: false, help: "", target };
-  } catch (_) {
+  } catch (error) {
+    // The one thing it lacks is what the fields beside the transport give it.
+    if (error.needsServer) {
+      const target = activeFuzzerTargetForRequest(raw);
+      return { ...unavailable, scheme: target?.scheme || state.fuzzerBaseRequest?.scheme || "https", disabled: false, target };
+    }
     return { ...unavailable, help: "Fix the request to choose transport." };
   }
 }
@@ -23983,7 +23993,7 @@ function fuzzerServerError() {
 
 // The server beside the menu, as in Replay: a field left empty is the Host's.
 function setFuzzerServer() {
-  const { disabled, scheme, host: named } = fuzzerTransportState();
+  const { disabled, scheme } = fuzzerTransportState();
   if (disabled) return;
   const [host, port] = ["fuzzerHostInput", "fuzzerPortInput"].map((id) => fuzzerSetupNode(id).value.trim());
   const { valid, hostError, portError } = validateManualRepeaterTargetInput(host, port);
@@ -24000,7 +24010,9 @@ function setFuzzerServer() {
   }
   // A field may be emptied to type another value, and the rest stays as it is.
   // Where payloads name the server, the port and transport go with each.
-  const own = /§|\$payload\$/.test(named) ? {} : authorityToTargetState(named, scheme);
+  const named = fuzzerRequestAuthorityFromText(fuzzerRequestTextForAction());
+  const own = !named || named.marked || !namesARequestHost(named.host) || named.host.includes("$payload$")
+    ? {} : authorityToTargetState(named.host, scheme);
   state.fuzzerTarget = normalizeFuzzerTargetOverride({ scheme, host: host || own.host || "", port: port || own.port || "" });
   state.fuzzerTargetRequestText = null;
   bindFuzzerTarget(fuzzerRequestTextForAction());
@@ -25001,9 +25013,8 @@ function fuzzerAuthoritiesMatch(left, right) {
 function activeFuzzerTargetForRequest(requestText) {
   if (!state.fuzzerTarget) return null;
   const current = fuzzerRequestAuthorityFromText(requestText);
-  if (!current) return null;
   const target = normalizeFuzzerTargetOverride(state.fuzzerTarget);
-  return !current.marked && targetStatesEquivalent(target, authorityToTargetState(current.host, current.scheme)) ? null : target;
+  return current && !current.marked && targetStatesEquivalent(target, authorityToTargetState(current.host, current.scheme)) ? null : target;
 }
 
 function fuzzerTargetAuthorityFromRequestText(requestText, fallbackRequest) {
@@ -25050,16 +25061,6 @@ async function runFuzzerAttack() {
   renderFuzzer();
   const draftVersion = state.fuzzerDraftVersion || 0;
   try {
-    const fallback = state.fuzzerBaseRequest || {
-      scheme: "https",
-      host: "",
-      method: "GET",
-      path: "/",
-      headers: [],
-      body: "",
-      body_encoding: "utf8",
-      preview_truncated: false,
-    };
     const fuzzerReqText = fuzzerRequestTextForAction();
     if (!fuzzerReqText.trim()) {
       clearFuzzerAttackRecord();
@@ -25071,7 +25072,7 @@ async function runFuzzerAttack() {
 
     let template;
     try {
-      template = parseFuzzerRequestTemplate(fuzzerReqText, fallback);
+      template = parseFuzzerRequestTemplate(fuzzerReqText);
     } catch (parseErr) {
       clearFuzzerAttackRecord();
       state.fuzzerNotice = parseErr.message || "Could not parse the request template.";
@@ -33718,7 +33719,7 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
   }
 
   if (!host) {
-    throw new Error("Request is missing a Host header");
+    throw Object.assign(new Error("Request is missing a Host header"), { needsServer: true });
   }
 
   const legacyBinary = binarySafe && normalizedHeaders(fallback?.headers).some(h =>

@@ -26,7 +26,7 @@
 
 - 요청 칸이 비어 있음: 아직 요청이 없다. 위 형식으로 붙여 넣거나 HTTP / Replay에서 가져온다.
 - `Invalid request line in editor`: URL만 넣지 않았는지 확인한다. 메서드와 경로가 있는 요청 줄이 필요하다.
-- `Request is missing a Host header`: 직접 작성한 요청에 `Host: example.com`처럼 대상 호스트를 넣는다.
+- `Request is missing a Host header`: 직접 작성한 요청에 `Host: example.com`처럼 대상 호스트를 넣거나, 요청 위의 호스트와 포트 칸에 연결할 서버를 적는다. 칸에 서버를 적으면 `Host`는 없거나 비어 있어도 되고, 서버 이름이 아닌 값이어도 쓴 그대로 간다.
 - `Select a value to replace.`: 바꿀 값을 선택하고 `Add §`를 누른다.
 - `Add payloads.`: `Payloads`에 값을 한 줄에 하나씩 넣는다.
 

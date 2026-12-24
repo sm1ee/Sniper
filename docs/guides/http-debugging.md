@@ -575,7 +575,8 @@ message names it. A Fuzzer payload goes into such a body as UTF-8.
 `--host`, `--port` and `--scheme` on `replay open` and `replay update` change
 where the request goes without touching its `Host:` header. With `--host`, as
 with a server in the fields of a Replay tab, the request may have no `Host:`, an
-empty one, or one that names no server.
+empty one, or one that names no server. So may one for `fuzzer set-template`
+and the Fuzzer.
 
 A request read with `--request-file` or `--stdin` has no scheme of its own.
 `--scheme`, or the scheme of a URL given to `--host`, sets it and is not an
