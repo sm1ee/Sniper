@@ -1241,7 +1241,7 @@ for (const side of ['base', 'target']) for (const outcome of [404, 500, 'network
     assert.equal(f.els.compareModal.classList.contains('hidden'), true);
     assert.equal(f.toasts.length, 1);
     assert.match(f.toasts[0], outcome === 404 ? /no longer available/ : /Try again/);
-    assert.match(f.toasts[0], side === 'base' ? /[Cc]omparison base/ : /[Ss]elected transaction/);
+    assert.match(f.toasts[0], side === 'base' ? /[Cc]omparison base/ : /[Ss]elected request/);
     const cleared = side === 'base' && outcome === 404;
     assert.equal(f.c.compareBaseId, cleared ? null : 'tx-0');
     assert.equal(f.els.fuzzerCompareButton.disabled, cleared);

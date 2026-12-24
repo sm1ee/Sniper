@@ -2143,18 +2143,18 @@
     <div class="modal-backdrop hidden" id="filterModal">
       <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="filterModalTitle">
         <header class="modal-header">
-          <h2 id="filterModalTitle">Filter settings</h2>
+          <h2 id="filterModalTitle">Filter</h2>
           <button class="modal-close" id="closeFilterModalButton" type="button">Close</button>
         </header>
 
-        <div class="modal-body modal-grid">
+        <div class="modal-body">
           <section class="filter-group">
-            <h3>Request type</h3>
-            <label class="settings-toggle"><input id="filterInScopeOnly" type="checkbox" /><span>Show only in-scope items</span></label>
-            <label class="settings-toggle"><input id="filterHideWithoutResponses" type="checkbox" /><span>Hide items without responses</span></label>
-            <label class="settings-toggle"><input id="filterOnlyParameterized" type="checkbox" /><span>Show only requests with a query string</span></label>
-            <label class="settings-toggle"><input id="filterOnlyNotes" type="checkbox" /><span>Show only items with notes</span></label>
-            <label class="settings-toggle"><input id="filterOnlyNew" type="checkbox" /><span id="filterOnlyNewLabel">Only new from now</span></label>
+            <h3>Show</h3>
+            <label class="settings-toggle"><input id="filterInScopeOnly" type="checkbox" /><span>In scope only</span></label>
+            <label class="settings-toggle"><input id="filterHideWithoutResponses" type="checkbox" /><span>With a response only</span></label>
+            <label class="settings-toggle"><input id="filterOnlyParameterized" type="checkbox" /><span>With a query string only</span></label>
+            <label class="settings-toggle"><input id="filterOnlyNotes" type="checkbox" /><span>With notes only</span></label>
+            <label class="settings-toggle"><input id="filterOnlyNew" type="checkbox" /><span id="filterOnlyNewLabel">New from now</span></label>
           </section>
 
           <section class="filter-group">
@@ -2162,7 +2162,7 @@
             <div class="settings-field"><input id="filterSearchTerm" type="text" aria-label="Search term" placeholder="Regex or plain text" /></div>
             <label class="settings-toggle"><input id="filterRegex" type="checkbox" /><span>Regex</span></label>
             <label class="settings-toggle"><input id="filterCaseSensitive" type="checkbox" /><span>Case sensitive</span></label>
-            <label class="settings-toggle"><input id="filterNegativeSearch" type="checkbox" /><span>Negative search</span></label>
+            <label class="settings-toggle"><input id="filterNegativeSearch" type="checkbox" /><span>Hide matches</span></label>
           </section>
 
           <section class="filter-group">
@@ -2185,8 +2185,8 @@
             <label class="settings-toggle"><input id="filterStatusOther" type="checkbox" checked /><span>Other / none</span></label>
           </section>
 
-          <section class="filter-group filter-group-wide">
-            <h3>Extensions and port</h3>
+          <section class="filter-group">
+            <h3>More</h3>
             <label class="settings-field">
               <span>Hide file extensions</span>
               <input id="filterHiddenExtensions" type="text" placeholder="png,ico,css,woff,woff2,ttf,svg" />
@@ -2489,7 +2489,7 @@
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">
         <button class="context-menu-item" data-action="compare-set-base" type="button">Set as compare base</button>
-        <button class="context-menu-item" data-action="compare-with-base" type="button" id="compareWithBaseBtn" disabled>Compare with base</button>
+        <button class="context-menu-item hidden" data-action="compare-with-base" type="button" id="compareWithBaseBtn">Compare with base</button>
       </div>
       <div class="context-menu-divider"></div>
       <div class="context-menu-section">

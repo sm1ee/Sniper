@@ -8598,24 +8598,40 @@ button.utility-button.replay-tab-add {
   width: fit-content;
 }
 
-.modal-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 16px;
-}
-
 .filter-group {
   display: grid;
   align-content: start;
   gap: 10px;
-  padding: 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: rgba(255, 255, 255, 0.02);
 }
 
-.filter-group-wide {
-  grid-column: span 2;
+/* The Filter dialog: a line between its sections, and the boxes of one beside
+   each other. */
+#filterModal .filter-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  padding: 16px 0;
+}
+
+#filterModal .filter-group + .filter-group {
+  border-top: 1px solid var(--line);
+}
+
+#filterModal .filter-group:first-child {
+  padding-top: 0;
+}
+
+#filterModal .filter-group:last-child {
+  padding-bottom: 0;
+}
+
+#filterModal .filter-group > h3 {
+  flex: 0 0 100%;
+  margin: 0;
+}
+
+#filterModal .settings-field {
+  flex: 1 1 240px;
 }
 
 .filter-group-header {
@@ -9390,15 +9406,10 @@ button.utility-button.replay-tab-add {
      Replay panes' content bunched at the top with the rest of the pane empty.
      flex-direction did nothing for them either. Fuzzer has its own narrower
      stacking breakpoint so laptop windows retain two usable inputs. */
-  .dual-code-panel,
-  .modal-grid {
+  .dual-code-panel {
     flex-direction: column;
     height: auto !important;
     min-height: 0;
-  }
-
-  .filter-group-wide {
-    grid-column: span 1;
   }
 }
 

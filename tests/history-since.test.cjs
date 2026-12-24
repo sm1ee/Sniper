@@ -1,4 +1,4 @@
-// "Only new from now" in HTTP history. Synthetic rows; no app startup or network.
+// "New from now" in HTTP history. Synthetic rows; no app startup or network.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -110,7 +110,7 @@ test("the key starts anew from now, in HTTP history alone", () => {
   press();
   assert.equal(set.length, 2);
   assert.equal(prevented.length, 2);
-  assert.match(appSource, /\["mod\+e", "Only new from now"\]/);
+  assert.match(appSource, /\["mod\+e", "New from now"\]/);
 });
 
 test("Escape takes the chip away as its × does", () => {

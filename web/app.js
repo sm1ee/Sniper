@@ -29605,7 +29605,7 @@ function openFilterModal(target) {
   state.filterModalTarget = target === "serviceMap" ? "serviceMap" : "history";
   const forMap = state.filterModalTarget === "serviceMap";
   const title = document.getElementById?.("filterModalTitle");
-  if (title) title.textContent = forMap ? "Service Map filter" : "Filter settings";
+  if (title) title.textContent = forMap ? "Service map filter" : "Filter";
   // The map keeps scope on its own In scope only toggle.
   els.filterInScopeOnly?.closest?.("label")?.classList.toggle("hidden", forMap);
   els.filterOnlyNew?.closest?.("label")?.classList.toggle("hidden", forMap);
@@ -31113,7 +31113,7 @@ function hydrateFilterForm({ preserveDraft = false } = {}) {
   update(els.filterOnlyNotes, filters.onlyNotes);
   const since = historySince();
   update(els.filterOnlyNew, Boolean(since));
-  els.filterOnlyNewLabel.textContent = since ? `Only new since ${historySinceTime(since)}` : "Only new from now";
+  els.filterOnlyNewLabel.textContent = since ? `New since ${historySinceTime(since)}` : "New from now";
   update(els.filterSearchTerm, filters.searchTerm);
   update(els.filterRegex, filters.regex);
   update(els.filterCaseSensitive, filters.caseSensitive);
@@ -36376,7 +36376,7 @@ async function setCompareBase(transactionId) {
   compareBaseId = transactionId;
   compareBaseSessionId = currentSessionId();
   const btn = document.getElementById("compareWithBaseBtn");
-  if (btn) btn.disabled = false;
+  btn?.classList.remove("hidden");
   const item = getHistoryItem(transactionId);
   const sequence = item?.sequence ?? item?.index;
   if (btn) btn.textContent = sequence == null ? "Compare with base" : `Compare with #${sequence}`;
@@ -36412,8 +36412,8 @@ async function openCompareModal(targetId, ownsOrigin = () => true) {
     }
     const message = failed.status === 404
       ? missingBase ? "Comparison base is no longer available. Set a new compare base."
-        : "Selected transaction is no longer available. Select another transaction to compare."
-      : `Could not load ${missingBase ? "comparison base" : "selected transaction"}${failed.status ? ` (HTTP ${failed.status})` : ""}. Try again.`;
+        : "The selected request is no longer available. Select another request to compare."
+      : `Could not load the ${missingBase ? "comparison base" : "selected request"}${failed.status ? ` (HTTP ${failed.status})` : ""}. Try again.`;
     showToast(message, "error", 5000);
     return;
   }
@@ -36475,7 +36475,7 @@ function clearCompareState() {
   compareReturnFocus = null;
   const btn = document.getElementById("compareWithBaseBtn");
   if (btn) {
-    btn.disabled = true;
+    btn.classList.add("hidden");
     btn.textContent = "Compare with base";
   }
   document.getElementById("compareModal")?.classList.add("hidden");
@@ -36571,7 +36571,7 @@ const SHORTCUT_REFERENCE = [
     ["mod+i", "Send to Fuzzer"],
     ["mod+1", "Color-tag the selected row (1-6)"],
     [IS_APPLE_PLATFORM ? "ctrl+mod+1" : "ctrl+shift+1", "Filter by color tag (1-6)"],
-    ["mod+e", "Only new from now"],
+    ["mod+e", "New from now"],
     ["up", "Previous row"],
     ["down", "Next row"],
     ["mod+a", "Select the whole message pane"],

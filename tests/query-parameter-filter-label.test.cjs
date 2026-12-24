@@ -7,7 +7,7 @@ const { appSource, loadFunctions } = require('./frontend-test-helpers.cjs');
 
 test('shared History/Map query filter names the query string, which is all it looks at', () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  assert.match(html, /id="filterOnlyParameterized"[^>]*\/><span>Show only requests with a query string<\/span>/);
+  assert.match(html, /id="filterOnlyParameterized"[^>]*\/><span>With a query string only<\/span>/);
   assert.equal((html.match(/id="filterOnlyParameterized"/g) || []).length, 1, 'History and Map keep one shared dialog');
   // History and the Map describe the shared dialog with one function.
   assert.match(appSource, /filters\.onlyParameterized\) parts\.push\("query string only"\)/);

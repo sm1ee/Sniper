@@ -524,7 +524,7 @@ test("the Service Map Filter edits only the map's own settings and saves both fi
   assert.equal(f.state.filterSettings.searchTerm, "saved");
 });
 
-test("Only new from now starts at Apply, stays through a later Apply, and ends unticked or with Reset", async () => {
+test("New from now starts at Apply, stays through a later Apply, and ends unticked or with Reset", async () => {
   const f = fixture(), since = () => f.state.historySince.get(f.context.currentSessionId());
   const apply = (checked) => { f.context.openFilterModal(); f.els.filterOnlyNew.checked = checked ?? f.els.filterOnlyNew.checked; f.context.applyFilterSettings(); };
   apply(true);
