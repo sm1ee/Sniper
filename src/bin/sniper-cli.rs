@@ -12779,6 +12779,40 @@ fn service_map_refresh_error(
     })
 }
 
+/// The reads that an older app answers with 404, and what to say then.
+const SERVICE_MAP_READS_OF_NEWER_APPS: [(&str, &str); 6] = [
+    ("packet", "The selected API does not support retained packet reads; update the app to use this feature"),
+    ("html-generators", "The selected API does not support retained HTML generator inspection; update the app to use this feature"),
+    ("socket-peer-matches", "The selected API does not support recorded socket peer matches; update the app to use this feature"),
+    ("flow", "The selected API does not draw flows; update the app to use this feature"),
+    ("openapi", "The selected API does not describe origins in OpenAPI; update the app to use this feature"),
+    ("link-declarations", "The selected API does not support retained Link declaration inspection; update the app to use this feature"),
+];
+
+/// Bounds the encoded response before JSON allocation, including chunked
+/// responses which cannot be checked from Content-Length alone.
+async fn service_map_bounded<T: DeserializeOwned>(
+    mut response: reqwest::Response,
+    limit: usize,
+    message: &'static str,
+) -> Result<T> {
+    let invalid = || service_map_error("INVALID_RESPONSE", message);
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
+        if chunk.len() > limit.saturating_sub(bytes.len()) {
+            return Err(invalid());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| invalid())
+}
+
 async fn service_map_get_with_catalog<T: DeserializeOwned>(
     api: &ApiClient,
     client: &reqwest::Client,
@@ -12800,65 +12834,30 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
         if let Some(error) = service_map_refresh_error(path, status, response.headers()) {
             return Err(error.into());
         }
-        if status == StatusCode::NOT_FOUND && path.starts_with("/api/target/service-map/packet?") {
-            return Err(ServiceMapCliError {
-                code: "UNSUPPORTED_FEATURE",
-                message: "The selected API does not support retained packet reads; update the app to use this feature",
-                status: Some(404),
-            }.into());
-        }
-        if status == StatusCode::NOT_FOUND
-            && path.starts_with("/api/target/service-map/html-generators?")
-        {
-            return Err(ServiceMapCliError {
-                code: "UNSUPPORTED_FEATURE",
-                message: "The selected API does not support retained HTML generator inspection; update the app to use this feature",
-                status: Some(404),
-            }.into());
-        }
-        if status == StatusCode::NOT_FOUND
-            && path.starts_with("/api/target/service-map/socket-peer-matches?")
-        {
-            return Err(ServiceMapCliError {
-                code: "UNSUPPORTED_FEATURE",
-                message: "The selected API does not support recorded socket peer matches; update the app to use this feature",
-                status: Some(404),
-            }.into());
-        }
-        if path.starts_with("/api/target/service-map/flow?") && status == StatusCode::NOT_FOUND {
-            return Err(ServiceMapCliError {
-                code: "UNSUPPORTED_FEATURE",
-                message: "The selected API does not draw flows; update the app to use this feature",
-                status: Some(404),
-            }
-            .into());
-        }
-        if path.starts_with("/api/target/service-map/openapi?") {
-            if status == StatusCode::NOT_FOUND {
+        let read = path
+            .strip_prefix("/api/target/service-map/")
+            .and_then(|read| read.split_once('?'))
+            .map_or("", |(read, _)| read);
+        if status == StatusCode::NOT_FOUND {
+            if let Some((_, message)) = SERVICE_MAP_READS_OF_NEWER_APPS
+                .into_iter()
+                .find(|(newer, _)| *newer == read)
+            {
                 return Err(ServiceMapCliError {
                     code: "UNSUPPORTED_FEATURE",
-                    message: "The selected API does not describe origins in OpenAPI; update the app to use this feature",
+                    message,
                     status: Some(404),
                 }
                 .into());
             }
-            if status == StatusCode::CONFLICT {
-                return Err(ServiceMapCliError {
-                    code: "SESSION_INACTIVE",
-                    message: "OpenAPI reads a session that receives traffic now; open that session's port or activate it first",
-                    status: Some(409),
-                }
-                .into());
-            }
         }
-        if status == StatusCode::NOT_FOUND
-            && path.starts_with("/api/target/service-map/link-declarations?")
-        {
+        if status == StatusCode::CONFLICT && read == "openapi" {
             return Err(ServiceMapCliError {
-                code: "UNSUPPORTED_FEATURE",
-                message: "The selected API does not support retained Link declaration inspection; update the app to use this feature",
-                status: Some(404),
-            }.into());
+                code: "SESSION_INACTIVE",
+                message: "OpenAPI reads a session that receives traffic now; open that session's port or activate it first",
+                status: Some(409),
+            }
+            .into());
         }
         return Err(ServiceMapCliError {
             code: if status.is_redirection() {
@@ -12876,53 +12875,20 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
         .into());
     }
     if path.starts_with("/api/target/service-map/packet?") {
-        let invalid = || {
-            service_map_error(
-                "INVALID_RESPONSE",
-                "The selected API returned invalid or oversized retained packet data",
-            )
-        };
-        if response
-            .content_length()
-            .is_some_and(|length| length > 2 * 1024 * 1024)
-        {
-            return Err(invalid());
-        }
-        let mut response = response;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
-            if chunk.len() > (2usize * 1024 * 1024).saturating_sub(bytes.len()) {
-                return Err(invalid());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        return serde_json::from_slice(&bytes).map_err(|_| invalid());
+        return service_map_bounded(
+            response,
+            2 * 1024 * 1024,
+            "The selected API returned invalid or oversized retained packet data",
+        )
+        .await;
     }
     if path.starts_with("/api/target/service-map/socket-peer-matches?") {
-        use sniper::service_map_peer_matches::MAX_PROJECTION_BYTES;
-        let invalid = || {
-            service_map_error(
-                "INVALID_RESPONSE",
-                "The selected API returned invalid or oversized recorded socket peer matches",
-            )
-        };
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_PROJECTION_BYTES as u64)
-        {
-            return Err(invalid());
-        }
-        // Bound the encoded response before JSON allocation, including chunked
-        // responses which cannot be checked from Content-Length alone.
-        let mut response = response;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| invalid())? {
-            if chunk.len() > MAX_PROJECTION_BYTES.saturating_sub(bytes.len()) {
-                return Err(invalid());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        return serde_json::from_slice(&bytes).map_err(|_| invalid());
+        return service_map_bounded(
+            response,
+            sniper::service_map_peer_matches::MAX_PROJECTION_BYTES,
+            "The selected API returned invalid or oversized recorded socket peer matches",
+        )
+        .await;
     }
     response.json().await.map_err(|_| {
         service_map_error(
