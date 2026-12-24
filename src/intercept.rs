@@ -7,7 +7,7 @@ use std::sync::{
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex, MutexGuard, RwLock};
 use uuid::Uuid;
 
 use crate::{
@@ -159,19 +159,6 @@ impl InterceptRecord {
         let request = &self.request;
         request_for_the_log(&request.method, &request.host, &request.path)
     }
-
-    pub fn summary(&self) -> InterceptSummary {
-        InterceptSummary {
-            id: self.id,
-            started_at: self.started_at,
-            peer_addr: self.peer_addr.clone(),
-            scheme: self.request.scheme.clone(),
-            host: self.request.host.clone(),
-            method: self.request.method.clone(),
-            path: self.request.path.clone(),
-            is_websocket: self.is_websocket,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -229,17 +216,34 @@ impl LetGo {
     }
 }
 
-struct PendingIntercept {
-    record: InterceptRecord,
-    responder: oneshot::Sender<InterceptResolution>,
+/// What a queue holds until the operator decides: a request or a response.
+pub trait Held: Clone {
+    type Summary;
+    type Resolution;
+    /// How an error names it.
+    const NAME: &'static str;
+    const DROP: Self::Resolution;
+
+    fn id(&self) -> Uuid;
+    fn summary(&self) -> Self::Summary;
+    /// It goes on as it came.
+    fn pass(self) -> Self::Resolution;
 }
 
-pub struct InterceptQueue {
-    queue: Mutex<VecDeque<PendingIntercept>>,
+struct Pending<T: Held> {
+    record: T,
+    responder: oneshot::Sender<T::Resolution>,
+}
+
+pub struct HoldQueue<T: Held> {
+    queue: Mutex<VecDeque<Pending<T>>>,
     pub(crate) let_go: Arc<LetGo>,
 }
 
-impl InterceptQueue {
+pub type InterceptQueue = HoldQueue<InterceptRecord>;
+pub type ResponseInterceptQueue = HoldQueue<ResponseInterceptRecord>;
+
+impl<T: Held> HoldQueue<T> {
     pub fn new() -> Self {
         Self {
             queue: Mutex::new(VecDeque::new()),
@@ -247,61 +251,136 @@ impl InterceptQueue {
         }
     }
 
-    pub async fn enqueue(&self, record: InterceptRecord) -> InterceptResolution {
-        let (sender, receiver) = oneshot::channel();
+    /// The queue without those whose client is gone.
+    async fn live(&self) -> MutexGuard<'_, VecDeque<Pending<T>>> {
+        let mut queue = self.queue.lock().await;
+        queue.retain(|entry| !entry.responder.is_closed());
+        queue
+    }
+
+    pub async fn enqueue(&self, record: T) -> T::Resolution {
+        let (responder, receiver) = oneshot::channel();
         {
-            let mut queue = self.queue.lock().await;
             // Prune disconnected clients before enforcing the queue cap so
             // cancelled callers cannot evict live requests.
-            queue.retain(|entry| !entry.responder.is_closed());
+            let mut queue = self.live().await;
             let had_room = queue.len() < MAX_INTERCEPT_QUEUE_ENTRIES;
-            queue.push_back(PendingIntercept {
-                record,
-                responder: sender,
-            });
-            let evicted = trim_pending_request_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
+            queue.push_back(Pending { record, responder });
+            let evicted = trim_pending(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
             self.let_go.add(evicted, had_room);
         }
 
-        receiver.await.unwrap_or(InterceptResolution::Drop)
+        receiver.await.unwrap_or(T::DROP)
     }
 
     /// Remove only entries whose consumer has already been cancelled. Unlike
     /// drop_all, this cannot release a live request or response during preflight.
     pub(crate) async fn discard_cancelled(&self) {
-        self.queue
-            .lock()
-            .await
-            .retain(|entry| !entry.responder.is_closed());
+        drop(self.live().await);
     }
 
-    pub async fn list(&self) -> Vec<InterceptSummary> {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
+    pub async fn list(&self) -> Vec<T::Summary> {
+        let queue = self.live().await;
         queue.iter().map(|entry| entry.record.summary()).collect()
     }
 
-    /// How many requests `list` shows.
+    /// How many `list` shows.
     pub async fn held(&self) -> usize {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        queue.len()
+        self.live().await.len()
     }
 
-    /// Whether a request that is held `is` it.
-    pub(crate) async fn any_held(&self, is: impl Fn(&EditableRequest) -> bool) -> bool {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        queue.iter().any(|entry| is(&entry.record.request))
-    }
-
-    pub async fn get(&self, id: Uuid) -> Option<InterceptRecord> {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
+    pub async fn get(&self, id: Uuid) -> Option<T> {
+        let queue = self.live().await;
         queue
             .iter()
-            .find(|entry| entry.record.id == id)
+            .find(|entry| entry.record.id() == id)
             .map(|entry| entry.record.clone())
+    }
+
+    /// Lets one go. `how` is the word for it in the error.
+    async fn release(&self, id: Uuid, resolution: T::Resolution, how: &str) -> Result<()> {
+        let name = T::NAME;
+        let mut queue = self.queue.lock().await;
+        let index = queue
+            .iter()
+            .position(|entry| entry.record.id() == id)
+            .ok_or_else(|| anyhow!("{name} item {id} was not found"))?;
+        let pending = queue
+            .remove(index)
+            .ok_or_else(|| anyhow!("failed to remove {name} item {id}"))?;
+        pending
+            .responder
+            .send(resolution)
+            .map_err(|_| anyhow!("{name} consumer dropped before {how}"))
+    }
+
+    pub async fn forward_all(&self) -> usize {
+        let mut queue = self.live().await;
+        trim_pending(&mut queue, 0)
+    }
+
+    pub async fn drop_all(&self) -> usize {
+        let mut queue = self.live().await;
+        let count = queue.len();
+        for pending in queue.drain(..) {
+            let _ = pending.responder.send(T::DROP);
+        }
+        count
+    }
+}
+
+impl<T: Held> Default for HoldQueue<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Passes on the oldest until `max_entries` are left, and says how many went.
+fn trim_pending<T: Held>(queue: &mut VecDeque<Pending<T>>, max_entries: usize) -> usize {
+    let evicted = queue.len().saturating_sub(max_entries);
+    for pending in queue.drain(..evicted) {
+        let _ = pending.responder.send(pending.record.pass());
+    }
+    evicted
+}
+
+impl Held for InterceptRecord {
+    type Summary = InterceptSummary;
+    type Resolution = InterceptResolution;
+    const NAME: &'static str = "intercept";
+    const DROP: InterceptResolution = InterceptResolution::Drop;
+
+    fn id(&self) -> Uuid {
+        self.id
+    }
+
+    fn summary(&self) -> InterceptSummary {
+        InterceptSummary {
+            id: self.id,
+            started_at: self.started_at,
+            peer_addr: self.peer_addr.clone(),
+            scheme: self.request.scheme.clone(),
+            host: self.request.host.clone(),
+            method: self.request.method.clone(),
+            path: self.request.path.clone(),
+            is_websocket: self.is_websocket,
+        }
+    }
+
+    fn pass(self) -> InterceptResolution {
+        InterceptResolution::Forward {
+            request: self.request,
+            edited: false,
+            by_agent: false,
+        }
+    }
+}
+
+impl InterceptQueue {
+    /// Whether a request that is held `is` it.
+    pub(crate) async fn any_held(&self, is: impl Fn(&EditableRequest) -> bool) -> bool {
+        let queue = self.live().await;
+        queue.iter().any(|entry| is(&entry.record.request))
     }
 
     pub async fn forward(&self, id: Uuid, request: EditableRequest, edited: bool) -> Result<()> {
@@ -315,89 +394,17 @@ impl InterceptQueue {
         edited: bool,
         by_agent: bool,
     ) -> Result<()> {
-        let mut queue = self.queue.lock().await;
-        let index = queue
-            .iter()
-            .position(|entry| entry.record.id == id)
-            .ok_or_else(|| anyhow!("intercept item {id} was not found"))?;
-        let pending = queue
-            .remove(index)
-            .ok_or_else(|| anyhow!("failed to remove intercept item {id}"))?;
-        pending
-            .responder
-            .send(InterceptResolution::Forward {
-                request,
-                edited,
-                by_agent,
-            })
-            .map_err(|_| anyhow!("intercept consumer dropped before forward"))?;
-        Ok(())
-    }
-
-    pub async fn forward_all(&self) -> usize {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        let count = queue.len();
-        while let Some(pending) = queue.pop_front() {
-            let _ = pending.responder.send(InterceptResolution::Forward {
-                request: pending.record.request,
-                edited: false,
-                by_agent: false,
-            });
-        }
-        count
-    }
-
-    pub async fn drop_all(&self) -> usize {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        let count = queue.len();
-        while let Some(pending) = queue.pop_front() {
-            let _ = pending.responder.send(InterceptResolution::Drop);
-        }
-        count
+        let resolution = InterceptResolution::Forward {
+            request,
+            edited,
+            by_agent,
+        };
+        self.release(id, resolution, "forward").await
     }
 
     pub async fn drop_request(&self, id: Uuid) -> Result<()> {
-        let mut queue = self.queue.lock().await;
-        let index = queue
-            .iter()
-            .position(|entry| entry.record.id == id)
-            .ok_or_else(|| anyhow!("intercept item {id} was not found"))?;
-        let pending = queue
-            .remove(index)
-            .ok_or_else(|| anyhow!("failed to remove intercept item {id}"))?;
-        pending
-            .responder
-            .send(InterceptResolution::Drop)
-            .map_err(|_| anyhow!("intercept consumer dropped before drop"))?;
-        Ok(())
+        self.release(id, InterceptResolution::Drop, "drop").await
     }
-}
-
-impl Default for InterceptQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn trim_pending_request_intercepts(
-    queue: &mut VecDeque<PendingIntercept>,
-    max_entries: usize,
-) -> usize {
-    let mut evicted = 0;
-    while queue.len() > max_entries {
-        let Some(pending) = queue.pop_front() else {
-            break;
-        };
-        let _ = pending.responder.send(InterceptResolution::Forward {
-            request: pending.record.request,
-            edited: false,
-            by_agent: false,
-        });
-        evicted += 1;
-    }
-    evicted
 }
 
 // ── Response Intercept Queue ──
@@ -427,18 +434,6 @@ impl ResponseInterceptRecord {
         let answered = request_for_the_log(method, host, path);
         format!("{answered} answered {}", response.status)
     }
-
-    pub fn summary(&self) -> ResponseInterceptSummary {
-        ResponseInterceptSummary {
-            id: self.id,
-            started_at: self.started_at,
-            scheme: self.scheme.clone(),
-            host: self.host.clone(),
-            method: self.method.clone(),
-            path: self.path.clone(),
-            status: self.status,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -462,154 +457,46 @@ pub enum ResponseInterceptResolution {
     Drop,
 }
 
-struct PendingResponseIntercept {
-    record: ResponseInterceptRecord,
-    responder: oneshot::Sender<ResponseInterceptResolution>,
-}
+impl Held for ResponseInterceptRecord {
+    type Summary = ResponseInterceptSummary;
+    type Resolution = ResponseInterceptResolution;
+    const NAME: &'static str = "response intercept";
+    const DROP: ResponseInterceptResolution = ResponseInterceptResolution::Drop;
 
-pub struct ResponseInterceptQueue {
-    queue: Mutex<VecDeque<PendingResponseIntercept>>,
-    pub(crate) let_go: Arc<LetGo>,
+    fn id(&self) -> Uuid {
+        self.id
+    }
+
+    fn summary(&self) -> ResponseInterceptSummary {
+        ResponseInterceptSummary {
+            id: self.id,
+            started_at: self.started_at,
+            scheme: self.scheme.clone(),
+            host: self.host.clone(),
+            method: self.method.clone(),
+            path: self.path.clone(),
+            status: self.status,
+        }
+    }
+
+    fn pass(self) -> ResponseInterceptResolution {
+        ResponseInterceptResolution::Forward {
+            response: self.response,
+            edited: false,
+        }
+    }
 }
 
 impl ResponseInterceptQueue {
-    pub fn new() -> Self {
-        Self {
-            queue: Mutex::new(VecDeque::new()),
-            let_go: Arc::default(),
-        }
-    }
-
-    pub async fn enqueue(&self, record: ResponseInterceptRecord) -> ResponseInterceptResolution {
-        let (sender, receiver) = oneshot::channel();
-        {
-            let mut queue = self.queue.lock().await;
-            queue.retain(|entry| !entry.responder.is_closed());
-            let had_room = queue.len() < MAX_INTERCEPT_QUEUE_ENTRIES;
-            queue.push_back(PendingResponseIntercept {
-                record,
-                responder: sender,
-            });
-            let evicted = trim_pending_response_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
-            self.let_go.add(evicted, had_room);
-        }
-
-        receiver.await.unwrap_or(ResponseInterceptResolution::Drop)
-    }
-
-    /// Remove only entries whose consumer has already been cancelled. Unlike
-    /// drop_all, this cannot release a live request or response during preflight.
-    pub(crate) async fn discard_cancelled(&self) {
-        self.queue
-            .lock()
-            .await
-            .retain(|entry| !entry.responder.is_closed());
-    }
-
-    pub async fn list(&self) -> Vec<ResponseInterceptSummary> {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        queue.iter().map(|entry| entry.record.summary()).collect()
-    }
-
-    /// How many responses `list` shows.
-    pub async fn held(&self) -> usize {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        queue.len()
-    }
-
-    pub async fn get(&self, id: Uuid) -> Option<ResponseInterceptRecord> {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        queue
-            .iter()
-            .find(|entry| entry.record.id == id)
-            .map(|entry| entry.record.clone())
-    }
-
     pub async fn forward(&self, id: Uuid, response: EditableResponse, edited: bool) -> Result<()> {
-        let mut queue = self.queue.lock().await;
-        let index = queue
-            .iter()
-            .position(|entry| entry.record.id == id)
-            .ok_or_else(|| anyhow!("response intercept item {id} was not found"))?;
-        let pending = queue
-            .remove(index)
-            .ok_or_else(|| anyhow!("failed to remove response intercept item {id}"))?;
-        pending
-            .responder
-            .send(ResponseInterceptResolution::Forward { response, edited })
-            .map_err(|_| anyhow!("response intercept consumer dropped before forward"))?;
-        Ok(())
-    }
-
-    pub async fn forward_all(&self) -> usize {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        let count = queue.len();
-        while let Some(pending) = queue.pop_front() {
-            let _ = pending
-                .responder
-                .send(ResponseInterceptResolution::Forward {
-                    response: pending.record.response,
-                    edited: false,
-                });
-        }
-        count
-    }
-
-    pub async fn drop_all(&self) -> usize {
-        let mut queue = self.queue.lock().await;
-        queue.retain(|entry| !entry.responder.is_closed());
-        let count = queue.len();
-        while let Some(pending) = queue.pop_front() {
-            let _ = pending.responder.send(ResponseInterceptResolution::Drop);
-        }
-        count
+        let resolution = ResponseInterceptResolution::Forward { response, edited };
+        self.release(id, resolution, "forward").await
     }
 
     pub async fn drop_response(&self, id: Uuid) -> Result<()> {
-        let mut queue = self.queue.lock().await;
-        let index = queue
-            .iter()
-            .position(|entry| entry.record.id == id)
-            .ok_or_else(|| anyhow!("response intercept item {id} was not found"))?;
-        let pending = queue
-            .remove(index)
-            .ok_or_else(|| anyhow!("failed to remove response intercept item {id}"))?;
-        pending
-            .responder
-            .send(ResponseInterceptResolution::Drop)
-            .map_err(|_| anyhow!("response intercept consumer dropped before drop"))?;
-        Ok(())
+        self.release(id, ResponseInterceptResolution::Drop, "drop")
+            .await
     }
-}
-
-impl Default for ResponseInterceptQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-fn trim_pending_response_intercepts(
-    queue: &mut VecDeque<PendingResponseIntercept>,
-    max_entries: usize,
-) -> usize {
-    let mut evicted = 0;
-    while queue.len() > max_entries {
-        let Some(pending) = queue.pop_front() else {
-            break;
-        };
-        let _ = pending
-            .responder
-            .send(ResponseInterceptResolution::Forward {
-                response: pending.record.response,
-                edited: false,
-            });
-        evicted += 1;
-    }
-    evicted
 }
 
 #[cfg(test)]
@@ -642,6 +529,37 @@ mod tests {
         }
     }
 
+    // The API tells an item that is gone (404) from a failure by these words.
+    #[tokio::test]
+    async fn each_queue_names_its_item_in_its_errors() {
+        let (requests, responses) = (InterceptQueue::new(), ResponseInterceptQueue::new());
+        let (id, said) = (Uuid::nil(), |result: Result<()>| {
+            result.unwrap_err().to_string()
+        });
+        assert_eq!(
+            said(requests.drop_request(id).await),
+            format!("intercept item {id} was not found")
+        );
+        assert_eq!(
+            said(responses.forward(id, response(), false).await),
+            format!("response intercept item {id} was not found")
+        );
+        requests.queue.lock().await.push_back(Pending {
+            record: InterceptRecord {
+                id,
+                started_at: Utc::now(),
+                peer_addr: "127.0.0.1:1".into(),
+                request: request(),
+                is_websocket: false,
+            },
+            responder: oneshot::channel().0,
+        });
+        assert_eq!(
+            said(requests.forward(id, request(), false).await),
+            "intercept consumer dropped before forward"
+        );
+    }
+
     // An empty rule list has to answer the same for both directions. It used to
     // hold every request and no response, which reads as "response intercept is
     // broken" — the Response Queue simply never fills and nothing explains why.
@@ -653,7 +571,7 @@ mod tests {
         for cancelled in [true, false] {
             let (sender, receiver) = oneshot::channel();
             let id = Uuid::new_v4();
-            queue.queue.lock().await.push_back(PendingIntercept {
+            queue.queue.lock().await.push_back(Pending {
                 record: InterceptRecord {
                     id,
                     started_at: Utc::now(),
@@ -691,23 +609,19 @@ mod tests {
         for cancelled in [true, false] {
             let (sender, receiver) = oneshot::channel();
             let id = Uuid::new_v4();
-            queue
-                .queue
-                .lock()
-                .await
-                .push_back(PendingResponseIntercept {
-                    record: ResponseInterceptRecord {
-                        id,
-                        started_at: Utc::now(),
-                        scheme: "http".into(),
-                        host: "example.com".into(),
-                        method: "GET".into(),
-                        path: "/".into(),
-                        status: 200,
-                        response: response(),
-                    },
-                    responder: sender,
-                });
+            queue.queue.lock().await.push_back(Pending {
+                record: ResponseInterceptRecord {
+                    id,
+                    started_at: Utc::now(),
+                    scheme: "http".into(),
+                    host: "example.com".into(),
+                    method: "GET".into(),
+                    path: "/".into(),
+                    status: 200,
+                    response: response(),
+                },
+                responder: sender,
+            });
             if cancelled {
                 drop(receiver);
             } else {
@@ -858,7 +772,7 @@ mod tests {
         let new_id = Uuid::new_v4();
         let (old_sender, old_receiver) = oneshot::channel();
         let (new_sender, _new_receiver) = oneshot::channel();
-        queue.push_back(PendingIntercept {
+        queue.push_back(Pending {
             record: InterceptRecord {
                 id: old_id,
                 started_at: Utc::now(),
@@ -868,7 +782,7 @@ mod tests {
             },
             responder: old_sender,
         });
-        queue.push_back(PendingIntercept {
+        queue.push_back(Pending {
             record: InterceptRecord {
                 id: new_id,
                 started_at: Utc::now(),
@@ -879,7 +793,7 @@ mod tests {
             responder: new_sender,
         });
 
-        let evicted = trim_pending_request_intercepts(&mut queue, 1);
+        let evicted = trim_pending(&mut queue, 1);
 
         assert_eq!(evicted, 1);
         assert_eq!(queue.len(), 1);
@@ -898,7 +812,7 @@ mod tests {
         let new_id = Uuid::new_v4();
         let (old_sender, old_receiver) = oneshot::channel();
         let (new_sender, _new_receiver) = oneshot::channel();
-        queue.push_back(PendingResponseIntercept {
+        queue.push_back(Pending {
             record: ResponseInterceptRecord {
                 id: old_id,
                 started_at: Utc::now(),
@@ -911,7 +825,7 @@ mod tests {
             },
             responder: old_sender,
         });
-        queue.push_back(PendingResponseIntercept {
+        queue.push_back(Pending {
             record: ResponseInterceptRecord {
                 id: new_id,
                 started_at: Utc::now(),
@@ -925,7 +839,7 @@ mod tests {
             responder: new_sender,
         });
 
-        let evicted = trim_pending_response_intercepts(&mut queue, 1);
+        let evicted = trim_pending(&mut queue, 1);
 
         assert_eq!(evicted, 1);
         assert_eq!(queue.len(), 1);
