@@ -324,8 +324,8 @@ test('ready setup keeps target, count and protocol visible with details off the 
   assert.equal(nodes.fuzzerPreviewNotes.textContent, '');
   f.state.matchReplaceSavedRules = [{ enabled: true, scope: 'response' }, { enabled: false, scope: 'request' }];
   f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerPreviewNotes.textContent, '', 'no rule changes a request');
-  f.state.matchReplaceSavedRules.push({ enabled: true, scope: 'any', path_pattern: '/elsewhere' });
-  f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerPreviewNotes.textContent, '', 'the rule is for another path');
+  f.state.matchReplaceSavedRules.push({ enabled: true, scope: 'any', path_pattern: '/elsewhere' }, { enabled: true, scope: 'any', path_pattern: 'two%2Fthree' });
+  f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerPreviewNotes.textContent, '', 'the rules are for another path, and a query is none');
   f.state.matchReplaceSavedRules.push({ enabled: true, scope: 'any' });
   f.c.renderFuzzerSetup(); assert.equal(nodes.fuzzerPreviewNotes.textContent, 'Replace rules apply to these requests.');
   f.state.fuzzerRequestText = raw.replace('one', '$payload$').replace('two%2Fthree', '$payload$');

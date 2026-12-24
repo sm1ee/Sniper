@@ -39,8 +39,8 @@ it is.
 
 **Host and path** in the editor limits a rule to the requests that go there, and
 to their responses. The host is a pattern as in Scope, such as `*.example.com`,
-and the path is a part of the path, such as `/api/me`. A response from another
-place is not held for the rule.
+and the path is a part of the path, such as `/api/me`. The query counts only for a
+path with a `?` in it. A response from another place is not held for the rule.
 
 **Replace in this response…** in the menu of a response opens a new rule for its
 host and path. On a JSON value it looks for that name and value, and `true` and

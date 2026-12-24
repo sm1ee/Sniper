@@ -451,8 +451,13 @@ impl MatchReplaceStore {
     /// The rules for a request to this host and path, and for its response.
     pub async fn applying_to(&self, host: &str, path: &str) -> Vec<MatchReplaceRule> {
         let rules = self.rules.read().await;
+        // `/login?next=/api/me` does not go to `/api/me`. An Intercept rule still
+        // reads the query, as one for `id=5` has to.
+        let alone = path.split('?').next().unwrap_or(path);
         let there = |rule: &&MatchReplaceRule| {
-            crate::scope::is_at(host, path, &rule.host_pattern, &rule.path_pattern)
+            let part = &rule.path_pattern;
+            let path = if part.contains('?') { path } else { alone };
+            crate::scope::is_at(host, path, &rule.host_pattern, part)
         };
         rules.iter().filter(there).cloned().collect()
     }
@@ -1679,12 +1684,15 @@ mod tests {
             ("shop.example.com", "/api/orders", false),
             ("stats.example.org", "/api/me", false),
             ("example.com", "", false),
+            // The query is not the path, unless the rule names a part of it.
+            ("", "/login", false),
+            ("", "me?full=1", true),
         ] {
             let mut rule = replacing_rule(MatchReplaceScope::Request, "old", "new");
             (rule.host_pattern, rule.path_pattern) = (host.into(), path.into());
             let store = MatchReplaceStore::from_rules(vec![rule]);
             let rules = store
-                .applying_to("shop.example.com:8443", "/api/me?full=1")
+                .applying_to("shop.example.com:8443", "/api/me?full=1&next=/login")
                 .await;
             assert_eq!(rules.len(), usize::from(there), "{host} {path}");
         }

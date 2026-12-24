@@ -23395,7 +23395,7 @@ function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
   const replaceRules = jsonArray(state.matchReplaceSavedRules).some((rule) => rule.enabled && rule.scope !== "response"
     && (!rule.host_pattern || hostMatchesScopePattern(normalizeHostForMatching(template.host), rule.host_pattern))
-    && template.path.includes(rule.path_pattern || ""));
+    && (rule.path_pattern?.includes("?") ? template.path : template.path.split("?")[0]).includes(rule.path_pattern || ""));
   const options = {
     target, httpVersion, replaceRules, attackType: state.fuzzerAttackType || "sniper", urlEncode: state.fuzzerUrlEncode !== false,
     setsLength: state.autoContentLength !== false, namesAServer: namesARequestHost,
