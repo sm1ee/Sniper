@@ -457,8 +457,6 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         )
         .route("/api/tcp/connections/:id/close", post(tcp_close_connection))
         .route("/", get(index))
-        .route("/decoder", get(decoder_index))
-        .route("/decoder/", get(decoder_index))
         .route("/decoder/*path", get(decoder_asset))
         .route("/app.js", get(app_js))
         .route("/tcp-capture.js", get(tcp_capture_js))
@@ -11138,14 +11136,6 @@ async fn index() -> Response {
         .into_response()
 }
 
-async fn decoder_index() -> Response {
-    serve_decoder_asset("popup.html").await
-}
-
-async fn decoder_asset(Path(path): Path<String>) -> Response {
-    serve_decoder_asset(&path).await
-}
-
 async fn favicon_svg() -> Response {
     asset_response("image/svg+xml", include_str!("../web/favicon.svg"))
 }
@@ -11341,8 +11331,8 @@ fn binary_asset_response(content_type: &'static str, body: &'static [u8]) -> Res
         .into_response()
 }
 
-async fn serve_decoder_asset(path: &str) -> Response {
-    let relative = match sanitize_relative_path(path) {
+async fn decoder_asset(Path(path): Path<String>) -> Response {
+    let relative = match sanitize_relative_path(&path) {
         Some(path) => path,
         None => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -11362,10 +11352,9 @@ async fn serve_decoder_asset(path: &str) -> Response {
 }
 
 fn sanitize_relative_path(path: &str) -> Option<PathBuf> {
-    let normalized = if path.is_empty() { "popup.html" } else { path };
     let mut output = PathBuf::new();
 
-    for component in PathBuf::from(normalized).components() {
+    for component in PathBuf::from(path).components() {
         match component {
             Component::Normal(segment) => output.push(segment),
             Component::CurDir => {}
@@ -11373,11 +11362,7 @@ fn sanitize_relative_path(path: &str) -> Option<PathBuf> {
         }
     }
 
-    if output.as_os_str().is_empty() {
-        output.push("popup.html");
-    }
-
-    Some(output)
+    (!output.as_os_str().is_empty()).then_some(output)
 }
 
 fn content_type_for_path(path: &std::path::Path) -> &'static str {
@@ -12202,7 +12187,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, super::router(state)).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        for path in ["/", "/index.html", "/decoder/", "/api/sessions"] {
+        for path in ["/", "/index.html", "/decoder/hasher.js", "/api/sessions"] {
             let response = client.get(format!("http://{addr}{path}")).send().await;
             let response = response.unwrap();
             assert_eq!(
