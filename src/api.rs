@@ -4220,7 +4220,7 @@ async fn acquire_workspace_update_session(
         && proxy::pending_session_context(target_session_id).is_none()
         && !state.sessions.contains_session(target_session_id)
     {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", target_session_id));
     }
     let workspace_update_guard = state.workspace_update_guard(target_session_id).await;
     check_expected_active_session(state, expected_active_session_id, Some(target_session_id))?;
@@ -4235,7 +4235,7 @@ async fn acquire_workspace_update_session(
     } else if let Some(session) = proxy::pending_session_context(target_session_id) {
         session
     } else if !state.sessions.contains_session(target_session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", target_session_id));
     } else {
         state
             .session_context_for_id_operation_locked(target_session_id)
@@ -4753,9 +4753,15 @@ fn ws_replay_connection_owner_conflict_response(owner_session_id: Uuid) -> Respo
         .into_response()
 }
 
+/// A caller that names a session and a request, or two requests, cannot tell
+/// from a 404 alone which of them is not there.
+pub(crate) fn there_is_no(what: &str, id: Uuid) -> Response {
+    (StatusCode::NOT_FOUND, format!("There is no {what} {id}.")).into_response()
+}
+
 fn session_load_failure_response(session_id: Uuid, error: anyhow::Error) -> Response {
     if error.to_string().contains("was not found") {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("session", session_id);
     }
     tracing::warn!(
         %error,
@@ -4802,7 +4808,7 @@ pub(crate) async fn resolve_read_session_for_optional_id(
         return Ok(session);
     }
     if !state.sessions.contains_session(target_session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", target_session_id));
     }
     state
         .read_session_context_for_id(target_session_id)
@@ -4870,7 +4876,7 @@ pub(crate) async fn guard_session_write_operation(
     let operation_lock = state.session_operation_lock(session.id()).await;
     let guard = operation_lock.lock_owned().await;
     if !state.sessions.contains_session(session.id()) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session.id()));
     }
     if require_still_active && state.sessions.active_session_id() != session.id() {
         return Err(active_session_conflict_response(state));
@@ -4899,7 +4905,7 @@ pub(crate) async fn begin_session_proxy_operation(
         None => Some(operation_lock.lock().await),
     };
     if !state.sessions.contains_session(session.id()) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session.id()));
     }
     if let Some(response) = expected_active_session_conflict_response(
         state,
@@ -4933,19 +4939,19 @@ async fn guard_ws_replay_connection_owner_read(
     session_id: Uuid,
 ) -> std::result::Result<OwnedMutexGuard<()>, Response> {
     if !state.sessions.contains_session(session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session_id));
     }
     let operation_lock = state.session_operation_lock(session_id).await;
     let guard = operation_lock.lock_owned().await;
     if !state.sessions.contains_session(session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session_id));
     }
     match state.ws_replay.owner_session_id(id).await {
         Some(owner_session_id) if owner_session_id == session_id => Ok(guard),
         Some(owner_session_id) => Err(ws_replay_connection_owner_conflict_response(
             owner_session_id,
         )),
-        None => Err(StatusCode::NOT_FOUND.into_response()),
+        None => Err(there_is_no("WebSocket connection", id)),
     }
 }
 
@@ -4958,12 +4964,12 @@ async fn guard_ws_replay_connection_owner_operation(
 ) -> std::result::Result<OwnedMutexGuard<()>, Response> {
     let session_id = session.id();
     if !state.sessions.contains_session(session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session_id));
     }
     let operation_lock = state.session_operation_lock(session_id).await;
     let guard = operation_lock.lock_owned().await;
     if !state.sessions.contains_session(session_id) {
-        return Err(StatusCode::NOT_FOUND.into_response());
+        return Err(there_is_no("session", session_id));
     }
     if let Some(response) = expected_active_session_conflict_response(
         state,
@@ -4982,7 +4988,7 @@ async fn guard_ws_replay_connection_owner_operation(
         Some(owner_session_id) => Err(ws_replay_connection_owner_conflict_response(
             owner_session_id,
         )),
-        None => Err(StatusCode::NOT_FOUND.into_response()),
+        None => Err(there_is_no("WebSocket connection", id)),
     }
 }
 
@@ -5526,7 +5532,7 @@ async fn get_finding(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match finding_of(&state, &session, id).await {
         Some(finding) => Json(finding).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("finding", id),
     }
 }
 
@@ -8489,7 +8495,7 @@ async fn get_transaction(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.store.get(id).await {
         Some(record) => Json(record.with_answered_connect()).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("request", id),
     }
 }
 
@@ -8543,7 +8549,7 @@ async fn update_transaction_annotations(
             }
             Json(update.summary).into_response()
         }
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(None) => there_is_no("request", id),
         Err(error) => {
             tracing::warn!(
                 ?error,
@@ -8559,6 +8565,15 @@ async fn update_transaction_annotations(
 enum InterceptQueueKind {
     Request,
     Response,
+}
+
+impl InterceptQueueKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Request => "held request",
+            Self::Response => "held response",
+        }
+    }
 }
 
 async fn list_intercept_queue(
@@ -8586,11 +8601,11 @@ async fn get_intercept_queue_item(
     Ok(match kind {
         InterceptQueueKind::Request => match session.intercepts.get(id).await {
             Some(record) => Json(record).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
+            None => there_is_no(kind.name(), id),
         },
         InterceptQueueKind::Response => match session.response_intercepts.get(id).await {
             Some(record) => Json(record).into_response(),
-            None => StatusCode::NOT_FOUND.into_response(),
+            None => there_is_no(kind.name(), id),
         },
     })
 }
@@ -8615,7 +8630,7 @@ async fn drop_intercept_queue_item(
             .map(|it| it.named()),
     };
     let Some(dropped) = held else {
-        return Ok(StatusCode::NOT_FOUND.into_response());
+        return Ok(there_is_no(kind.name(), id));
     };
     let _operation_guard = guard_session_write_operation(&state, &session, require_active).await?;
     let _mutation_guard = session.mutation_guard().await;
@@ -8729,7 +8744,7 @@ async fn forward_intercept(
     let (session, require_active) =
         ok_or_return!(resolve_write_session(&state, &query, payload.session_id).await);
     let Some(intercept_record) = session.intercepts.get(id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("held request", id);
     };
     let by_agent = agent_token(&headers).is_some();
     let payload_edited = payload
@@ -9083,7 +9098,7 @@ async fn update_intercept_rule(
             .iter()
             .any(|rule| rule.id == id)
         {
-            return StatusCode::NOT_FOUND.into_response();
+            return there_is_no("intercept rule", id);
         }
         drop(read_guard);
         // Do not repair inactive session files for a missing-ID request.
@@ -9101,7 +9116,7 @@ async fn update_intercept_rule(
         let _mutation_guard = session.mutation_guard().await;
         let previous = session.intercept_rules.snapshot().await;
         let Some(mut rule) = previous.iter().find(|rule| rule.id == id).cloned() else {
-            return StatusCode::NOT_FOUND.into_response();
+            return there_is_no("intercept rule", id);
         };
         // Merge on the server under the mutation lock, never from a stale CLI snapshot.
         payload.apply(&mut rule);
@@ -9156,7 +9171,7 @@ async fn delete_intercept_rule(
         }
         StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND.into_response()
+        there_is_no("intercept rule", id)
     }
 }
 
@@ -9189,7 +9204,7 @@ async fn forward_response_intercept(
     let (session, require_active) =
         ok_or_return!(resolve_write_session(&state, &query, payload.session_id).await);
     let Some(mut intercept_record) = session.response_intercepts.get(id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("held response", id);
     };
     let payload_edited = payload
         .edited
@@ -9311,7 +9326,7 @@ async fn get_sequence(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.sequence.get_definition(id).await {
         Some(definition) => Json(definition).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("sequence", id),
     }
 }
 
@@ -9389,7 +9404,7 @@ async fn delete_sequence(
         }
         StatusCode::NO_CONTENT.into_response()
     } else {
-        StatusCode::NOT_FOUND.into_response()
+        there_is_no("sequence", id)
     }
 }
 
@@ -9465,7 +9480,7 @@ async fn get_sequence_run(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.sequence.get_run(id).await {
         Some(run) => Json(run).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("sequence run", id),
     }
 }
 
@@ -9917,7 +9932,7 @@ async fn choose_agent(
     Json(payload): Json<AgentChoicePayload>,
 ) -> Response {
     if !state.sessions.contains_session(payload.session_id) {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("session", payload.session_id);
     }
     state.agents.open(payload.session_id).await;
     let choice = state.agents.choose(payload.session_id, payload.choice);
@@ -9939,7 +9954,7 @@ async fn set_agent_settings(
     Json(payload): Json<AgentSettingsPayload>,
 ) -> Response {
     if !state.sessions.contains_session(payload.session_id) {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("session", payload.session_id);
     }
     state.agents.open(payload.session_id).await;
     state.agents.set_mode(payload.session_id, payload.mode);
@@ -10239,7 +10254,7 @@ async fn get_fuzzer_attack(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let Some(mut record) = session.fuzzer.get(id).await else {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("attack", id);
     };
     let odd = match query.odd {
         true => Some(record.odd(&session.store).await),
@@ -10274,7 +10289,7 @@ async fn read_fuzzer_shown_values(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match fuzzer::shown_values(&state, &session, id, &rows, is_from_agent(&headers)).await {
         Some(values) => Json(values).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("attack", id),
     }
 }
 
@@ -10300,7 +10315,7 @@ async fn set_fuzzer_shown_value(
     let _operation_guard =
         ok_or_return!(guard_session_write_operation(&state, &session, false).await);
     if !session.fuzzer.show_value(id, payload.rule).await {
-        return StatusCode::NOT_FOUND.into_response();
+        return there_is_no("attack", id);
     }
     session.schedule_state_persist();
     StatusCode::NO_CONTENT.into_response()
@@ -10403,7 +10418,7 @@ async fn stop_fuzzer_attack(
     session.schedule_state_persist();
     match session.fuzzer.get(id).await {
         Some(record) => Json(record).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("attack", id),
     }
 }
 
@@ -10484,7 +10499,7 @@ async fn get_websocket(
         .await
     {
         Some(record) => Json(record).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("WebSocket", id),
     }
 }
 
@@ -10979,7 +10994,7 @@ async fn ws_replay_snapshot(
         ok_or_return!(guard_ws_replay_connection_owner_read(&state, id, session_id).await);
     match state.ws_replay.snapshot(id).await {
         Some(snapshot) => Json(snapshot).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("WebSocket connection", id),
     }
 }
 
@@ -10996,7 +11011,7 @@ async fn ws_replay_frames(
         ok_or_return!(guard_ws_replay_connection_owner_read(&state, id, session_id).await);
     match state.ws_replay.frames_since(id, query.since).await {
         Some(frames) => Json(frames).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("WebSocket connection", id),
     }
 }
 
@@ -11487,7 +11502,7 @@ async fn get_oast_callback(
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     match session.oast.get(id).await {
         Some(callback) => Json(callback).into_response(),
-        None => StatusCode::NOT_FOUND.into_response(),
+        None => there_is_no("callback", id),
     }
 }
 
@@ -15395,7 +15410,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-        assert!(body.is_empty());
+        assert_eq!(body, format!("There is no session {unknown_id}."));
 
         let mut missing_payload = base_payload;
         missing_payload["session_id"] = serde_json::Value::Null;
@@ -15437,7 +15452,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-        assert!(body.is_empty());
+        assert_eq!(body, format!("There is no session {unknown_id}."));
 
         let mut missing_payload = base_payload;
         missing_payload["session_id"] = serde_json::Value::Null;
@@ -15458,7 +15473,7 @@ mod tests {
             let (status, body) =
                 api_route_response(state.clone(), reqwest::Method::GET, &path, None).await;
             assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert!(body.is_empty());
+            assert_eq!(body, format!("There is no session {unknown_id}."));
         }
 
         let _ = std::fs::remove_dir_all(data_dir);
@@ -15513,7 +15528,7 @@ mod tests {
         ] {
             let (status, body) = api_route_response(state.clone(), method, &path, None).await;
             assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert!(body.is_empty());
+            assert_eq!(body, format!("There is no session {unknown_id}."));
         }
 
         let (status, body) = api_route_json(
@@ -15524,7 +15539,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-        assert!(body.is_empty());
+        assert_eq!(body, format!("There is no session {unknown_id}."));
 
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -15595,7 +15610,7 @@ mod tests {
             let (status, body) =
                 api_route_json(state.clone(), reqwest::Method::POST, path, payload).await;
             assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert!(body.is_empty());
+            assert_eq!(body, format!("There is no session {unknown_id}."));
         }
 
         for (path, mut payload) in [
@@ -15651,7 +15666,7 @@ mod tests {
             let (status, body) =
                 api_route_response(state.clone(), reqwest::Method::GET, &path, None).await;
             assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
-            assert!(body.is_empty());
+            assert_eq!(body, format!("There is no session {unknown_id}."));
         }
 
         for path in [
@@ -17511,6 +17526,62 @@ mod tests {
             assert_eq!(told["has_user_note"], has, "{text}: {told}");
             let kept = session.store.get(record.id).await.unwrap().user_note;
             assert_eq!(kept.as_deref(), Some(text).filter(|_| has));
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // sniper-cli prints what the server says, and a 404 without a word is the
+    // same for a wrong id and for a wrong session.
+    #[tokio::test]
+    async fn what_is_not_there_is_named() {
+        let (state, data_dir) = test_state("named-404");
+        let (id, session) = (Uuid::new_v4(), state.session().await.id());
+        let of_a_session = [
+            ("GET /api/findings/{id}", "", "finding"),
+            ("GET /api/transactions/{id}", "", "request"),
+            ("GET /api/transactions/{id}/sign-in", "", "request"),
+            (
+                "PATCH /api/transactions/{id}/annotations",
+                r#"{"color_tag":"red"}"#,
+                "request",
+            ),
+            ("GET /api/intercepts/{id}", "", "held request"),
+            ("POST /api/intercepts/{id}/drop", "", "held request"),
+            ("GET /api/response-intercepts/{id}", "", "held response"),
+            (
+                "POST /api/response-intercepts/{id}/drop",
+                "",
+                "held response",
+            ),
+            ("DELETE /api/intercept-rules/{id}", "", "intercept rule"),
+            ("GET /api/fuzzer/attacks/{id}", "", "attack"),
+            ("GET /api/sequences/{id}", "", "sequence"),
+            ("DELETE /api/sequences/{id}", "", "sequence"),
+            ("GET /api/sequence-runs/{id}", "", "sequence run"),
+            ("GET /api/websockets/{id}", "", "WebSocket"),
+            ("GET /api/oast/callbacks/{id}", "", "callback"),
+            (
+                "GET /api/replay/ws-snapshot/{id}",
+                "",
+                "WebSocket connection",
+            ),
+            ("GET /api/replay/ws-frames/{id}", "", "WebSocket connection"),
+        ];
+        let ask = |route: &str, query: String, body: &str| {
+            let (method, path) = route.split_once(' ').unwrap();
+            let path = path.replace("{id}", &id.to_string()) + &query;
+            let (state, method) = (state.clone(), method.parse().unwrap());
+            let body = serde_json::from_str(body).ok();
+            async move { api_route_response(state, method, &path, body).await }
+        };
+        for (route, body, what) in of_a_session {
+            let (status, told) = ask(route, format!("?session_id={session}"), body).await;
+            assert_eq!(status, 404, "{route}: {told}");
+            assert_eq!(told, format!("There is no {what} {id}."), "{route}");
+            let other = Uuid::new_v4();
+            let (status, told) = ask(route, format!("?session_id={other}"), body).await;
+            assert_eq!(status, 404, "{route}: {told}");
+            assert_eq!(told, format!("There is no session {other}."), "{route}");
         }
         let _ = std::fs::remove_dir_all(data_dir);
     }
@@ -29003,7 +29074,8 @@ mod tests {
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert!(body.is_empty(), "no workspace is sent back");
+        let told = format!("There is no session {}.", snapshot.session_id.unwrap());
+        assert_eq!(body, told, "no workspace is sent back");
         let active = state.session().await.workspace.snapshot().await;
         assert!(active.replay.active_tab_id.is_none());
 

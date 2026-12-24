@@ -65,7 +65,7 @@ function fixture({ check, method } = {}) {
       const answer = Object.entries(f.answers).find(([start]) => url.startsWith(start))[1];
       const said = await (typeof answer === "function" ? answer(url) : answer);
       return said.refused
-        ? { ok: false, status: 409, headers: new Map([["content-type", "text/plain"]]), text: async () => said.refused }
+        ? { ok: false, status: said.status || 409, headers: new Map([["content-type", "text/plain"]]), text: async () => said.refused }
         : { ok: true, json: async () => said };
     },
     async compareResponses(before, after) { f.asked = [before.id, after.id]; return { changes: ["one"], note: f.note }; },
@@ -130,6 +130,13 @@ test("a press opens the two responses with the changes marked, another the reque
   assert.equal(f.shown.length, 1);
   assert.equal(f.line.button.attributes["aria-pressed"], "false");
   assert.deepEqual([f.panes.left.title.textContent, f.panes.right.title.textContent], ["Request", "Response"]);
+});
+
+test("a response that is gone is told in the words of the window", async () => {
+  const f = fixture({ check: check(reproduced) });
+  f.answers = { "/api/transactions/": { status: 404, refused: "There is no request sent-control." } };
+  await f.c.compareFindingCheck();
+  assert.deepEqual(f.failed, ["The response is no longer in HTTP."]);
 });
 
 test("the line says why a comparison may not have all changes", async () => {

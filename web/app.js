@@ -14511,7 +14511,8 @@ async function compareFindingCheck() {
     const ids = [check.last?.control_id || check.control_id, check.last?.attack_id || captured];
     const [control, attack] = await Promise.all(ids.map(async (id) => {
       const response = await fetch(transactionPath(id, sessionId));
-      await requireOkResponse(response, "The response is no longer in HTTP.");
+      if (response.status === 404) throw new Error("The response is no longer in HTTP.");
+      await requireOkResponse(response, "Could not read the response.");
       return response.json();
     }));
     const { changes, note } = await compareResponses(control, attack);
@@ -36999,9 +37000,9 @@ function startWsPoll(tab) {
           const text = await resp.text().catch(() => "");
           if (!tab.wsPollTimer || tab.wsPollGeneration !== generation || !isWsReplayTabAlive(tab, lifecycleToken)) return;
           tab.wsStatus = resp.status === 404 ? "disconnected" : "error";
-          tab.wsError = text || (resp.status === 404
+          tab.wsError = resp.status === 404
             ? "WebSocket replay connection is no longer available."
-            : "WebSocket replay session changed.");
+            : text || "WebSocket replay session changed.";
           stopWsPoll(tab);
           scheduleWorkspaceStateSave();
           if (state.activeReplayTabId === tab.id) {
