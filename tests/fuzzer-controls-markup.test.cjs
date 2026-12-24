@@ -72,11 +72,11 @@ test('payload controls have exact presets and an accessible file picker', () => 
 
 test('Transport is a labeled native HTTP/HTTPS selector beside the destination with visible contextual help', () => {
   assert.deepEqual(values('fuzzerTransportSelect'), ['https', 'http']);
-  assert.equal(byId('fuzzerTransportSelect').attrs['aria-describedby'], 'fuzzerTransportHelp fuzzerTargetSummary');
+  assert.equal(byId('fuzzerTransportSelect').attrs['aria-describedby'], 'fuzzerTransportHelp');
   assert.ok('disabled' in byId('fuzzerTransportSelect').attrs);
   assert.equal(disclosureDepthAt('fuzzerTransportSelect'), 0);
   assert.equal(disclosureDepthAt('fuzzerTransportHelp'), 0);
-  assert.ok(fuzzer.indexOf('id="fuzzerTransportSelect"') < fuzzer.indexOf('id="fuzzerTargetSummary"'));
+  assert.ok(fuzzer.indexOf('id="fuzzerTransportSelect"') < fuzzer.indexOf('id="fuzzerHostInput"'));
 });
 
 test('preflight names the ways payloads fill positions, one of them only with two positions, and a running attack can be stopped', () => {
@@ -246,7 +246,7 @@ test('setup follows request and payload inputs, then run controls, then results'
   const results = fuzzer.indexOf('fuzzer-results-card');
   assert.ok(request < payloads && payloads < run && run < results);
   assert.equal(inCard('fuzzerTransportSelect', 'fuzzer-template-card'), true);
-  assert.equal(inCard('fuzzerTargetSummary', 'fuzzer-template-card'), true);
+  assert.equal(inCard('fuzzerHostInput', 'fuzzer-template-card'), true);
   assert.equal(inCard('fuzzerTransportHelp', 'fuzzer-template-card'), true);
   assert.equal(ancestorNodesAt('startFuzzerButton').some(node => node.attrs.includes('fuzzer-layout')), true);
   assert.doesNotMatch(fuzzer, /A position is a value marked as|View results keeps your current draft/);

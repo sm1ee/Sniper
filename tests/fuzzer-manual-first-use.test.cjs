@@ -20,7 +20,7 @@ function fixture() {
     fuzzerSourceTransactionId:null,fuzzerRequestText:'',fuzzerPayloadsText:'',fuzzerRunToken:0,fuzzerDraftVersion:0,
     fuzzerRunning:false,fuzzerRunningAttackId:null,fuzzerAttackRecord:null,fuzzerAttackRecordId:null});
   const nodes={};
-  for(const id of ['fuzzerRequestHelp','fuzzerPreflightSummary','fuzzerPreflightNotice','fuzzerTargetSummary',
+  for(const id of ['fuzzerRequestHelp','fuzzerPreflightSummary','fuzzerPreflightNotice','fuzzerHostInput','fuzzerPortInput',
     'fuzzerPreviewSamples','fuzzerPreviewNotes','fuzzerTransportSelect','fuzzerTransportHelp','startFuzzerButton',
     'resetFuzzerButton','fuzzerPayloadsEditor','fuzzerMeta','fuzzerMarkSelectionButton']) nodes[id]=control();
   Object.assign(f.els,nodes,{fuzzerRequestCM:{}});
@@ -36,7 +36,7 @@ function fixture() {
   });
   for(const name of ['shownFuzzerPayloadList', 'fuzzerPayloadListText', 'fuzzerPayloadsTextWith', 'renderFuzzerPayloadLists', 'fuzzerPayloadsOf', 'renderFuzzer','renderFuzzerPayloadsEditor','renderFuzzerSetup','renderFuzzerPayloadImportStatus',
     'escapeHtml','fuzzerRequestTextForAction','parseFuzzerRequestTemplate','fuzzerSetupNode','fuzzerSetupPreflight','fuzzerRunControls','fuzzerPayloadCount',
-    'splitFuzzerPayloadLines','fuzzerTransportState','renderFuzzerTransport','setFuzzerTransport',
+    'splitFuzzerPayloadLines','fuzzerTransportState','fuzzerServerError','renderFuzzerTransport','setFuzzerTransport',
     'updateFuzzerRequestText', 'fuzzerPayloadsThatFit', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'updateFuzzerPayloadsText','markFuzzerDraftChanged','scheduleFuzzerSetupRender',
     'decodedBase64Length','httpRequestAuthoritiesEquivalent','normalizeHttpRequestAuthority','normalizeFuzzerTargetOverride','normalizeFuzzerTargetAuthority','fuzzerRequestAuthorityFromText',
     'fuzzerAuthorityFromSavedValue','jsonArray','displayHost','defaultSummaryPortForScheme','extractHostPort','activeFuzzerTargetForRequest','fuzzerTargetAuthorityFromRequestText',
@@ -72,7 +72,7 @@ test('manual first use joins initialized editor inputs to preflight without an i
   f.type(origin);
   assert.equal(f.nodes.fuzzerPreflightNotice.textContent,'Select a value to replace.');
   assert.equal(f.nodes.fuzzerTransportSelect.value,'https');assert.equal(f.nodes.fuzzerTransportSelect.disabled,false);
-  assert.match(f.nodes.fuzzerTargetSummary.textContent,/^example\.com · HTTP\/1\.1$/);
+  assert.equal(f.nodes.fuzzerHostInput.value,'example.com');
   const start=f.cv().getContent().indexOf('demo');
   f.cv().view.dispatch({selection:{anchor:start,head:start+4}});
   f.nodes.fuzzerMarkSelectionButton.listeners.click(); f.flush();
@@ -86,7 +86,7 @@ test('manual first use joins initialized editor inputs to preflight without an i
   assert.equal(f.state.fuzzerBaseRequest,null);assert.equal(f.state.fuzzerSourceTransactionId,null);
   const raw=f.state.fuzzerRequestText;
   f.transport('http');assert.equal(f.state.fuzzerRequestText,raw);assert.equal(f.state.fuzzerBaseRequest.scheme,'http');
-  assert.match(f.nodes.fuzzerTargetSummary.textContent,/^example\.com · /);
+  assert.equal(f.nodes.fuzzerPortInput.value,'80');
   assert.equal(f.state.fuzzerPayloadsText,'alpha\nbeta');
   assert.equal(f.state.fuzzerSourceTransactionId,null);
   assert.ok(f.saves>0, 'Actual edit callbacks schedule persistence');

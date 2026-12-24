@@ -139,6 +139,7 @@ function loadFunctions(names, globals = {}) {
   }
   // A copied command says what its library changes in the URL.
   if (names.includes("fuzzerTransportState")) names = [...new Set([...names, "requestUrlTarget"])];
+  if (names.some(name => ["renderFuzzerTransport", "fuzzerRunControls"].includes(name))) names = [...new Set([...names, "fuzzerServerError"])];
   if (names.includes("requestFormatExportBlockedReason")) context.state ??= {};
   if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell", "requestFormatExportBlockedReason"].includes(name))) {
     names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk"].filter(name => !(name in globals))])];

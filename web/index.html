@@ -1388,16 +1388,21 @@
                   </div>
                 </header>
                 <div class="fuzzer-request-target">
-                  <span class="compact-field fuzzer-transport-field">
-                    <select id="fuzzerTransportSelect" aria-label="Transport" aria-describedby="fuzzerTransportHelp fuzzerTargetSummary" disabled>
-                      <option value="https">HTTPS</option>
-                      <option value="http">HTTP</option>
-                    </select>
-                  </span>
-                  <span class="fuzzer-target-shown">
-                    <span id="fuzzerTargetSummary" class="fuzzer-target-summary"></span>
+                  <div class="replay-target-bar">
+                    <div class="compact-field">
+                      <select id="fuzzerTransportSelect" aria-label="Transport" aria-describedby="fuzzerTransportHelp" disabled>
+                        <option value="https">HTTPS</option>
+                        <option value="http">HTTP</option>
+                      </select>
+                    </div>
+                    <div class="compact-field replay-target-field">
+                      <input id="fuzzerHostInput" type="text" aria-label="Target host" autocomplete="off" spellcheck="false" disabled />
+                    </div>
                     <button class="fuzzer-target-clear hidden" id="fuzzerClearTargetButton" type="button" title="Connect to the host instead" aria-label="Connect to the host instead">&times;</button>
-                  </span>
+                    <div class="compact-field compact-field-port">
+                      <input id="fuzzerPortInput" type="number" aria-label="Port" min="1" max="65535" disabled />
+                    </div>
+                  </div>
                   <p id="fuzzerTransportHelp" class="fuzzer-help fuzzer-transport-help hidden"></p>
                 </div>
                 <p class="fuzzer-input-label" id="fuzzerRequestHelp"></p>
@@ -1470,7 +1475,7 @@
                 <div class="toolbar-actions">
                   <button class="secondary-action" id="resetFuzzerButton" type="button">Reset</button>
                   <button class="secondary-action hidden" id="stopFuzzerButton" type="button" aria-describedby="fuzzerStopStatus">Stop</button>
-                  <button class="primary-action" id="startFuzzerButton" type="button" aria-describedby="fuzzerPreflightSummary fuzzerTargetSummary fuzzerPreflightNotice">Start</button>
+                  <button class="primary-action" id="startFuzzerButton" type="button" aria-describedby="fuzzerPreflightSummary fuzzerPreflightNotice">Start</button>
                 </div>
               </div>
               <section class="fuzzer-preflight" aria-label="Review before running">

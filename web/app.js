@@ -23787,6 +23787,8 @@ function fuzzerRunControls() {
   if (delayText && (!range || min > max || max > 60000)) {
     return { error: "Delay is milliseconds up to 60000: 500, or a range such as 200-800." };
   }
+  const typed = fuzzerServerError();
+  if (typed) return { error: typed.hostError || typed.portError };
   const text = String(state.fuzzerStopMatchText || "").trim();
   return {
     delay: max ? { min_ms: min, max_ms: max } : null,
@@ -23805,21 +23807,37 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
     const target = activeFuzzerTargetForRequest(raw);
     const scheme = target?.scheme || template.scheme;
     if (scheme !== "http" && scheme !== "https") throw new Error("Invalid transport");
+    const { host } = template;
     if (!target && requestUrlTarget(state.fuzzerBaseRequest, raw)) {
-      return { scheme, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
+      return { scheme, host, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
     }
-    return { scheme, disabled: false, help: "", target };
+    return { scheme, host, disabled: false, help: "", target };
   } catch (_) {
     return { ...unavailable, help: "Fix the request to choose transport." };
   }
 }
 
-function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = undefined) {
+// `varies`: the payloads name the server, so the fields have none to show.
+function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = undefined, varies = false) {
   const select = fuzzerSetupNode("fuzzerTransportSelect");
   if (!select) return;
   const transport = fuzzerTransportState(raw, template);
   select.value = transport.scheme;
   select.disabled = transport.disabled;
+  const { target, host = "" } = transport;
+  const server = target || (varies || /§|\$payload\$/.test(host) ? { host: "", port: "" } : normalizeRepeaterTargetInput(host, "", transport.scheme));
+  const typed = fuzzerServerError();
+  for (const [id, value, error, hint] of [
+    ["fuzzerHostInput", server.host, typed?.hostError, host || "api.example.com"],
+    ["fuzzerPortInput", server.port, typed?.portError, "443"],
+  ]) {
+    const input = fuzzerSetupNode(id);
+    if (!input) continue;
+    input.placeholder = hint;
+    input.disabled = transport.disabled;
+    input.setAttribute("aria-invalid", String(!!error));
+    if (!typed && document.activeElement !== input && input.value !== value) input.value = value;
+  }
   fuzzerSetupNode("fuzzerClearTargetButton")?.classList.toggle("hidden", !transport.target);
   const help = fuzzerSetupNode("fuzzerTransportHelp");
   if (help) {
@@ -23834,6 +23852,36 @@ function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = un
 // of a captured request without either goes where that request went.
 function clearFuzzerTarget() {
   state.fuzzerTarget = null;
+  markFuzzerDraftChanged();
+  scheduleWorkspaceStateSave();
+  renderFuzzer();
+}
+
+// What was typed as the server and cannot be one, until the draft changes.
+function fuzzerServerError() {
+  const typed = state._fuzzerServerError;
+  return typed && typed.sessionId === currentSessionId() && typed.draftVersion === (state.fuzzerDraftVersion || 0) ? typed : null;
+}
+
+// The server beside the menu, as in Replay: a field left empty is the Host's.
+function setFuzzerServer() {
+  const { disabled, scheme } = fuzzerTransportState();
+  if (disabled) return;
+  const [host, port] = ["fuzzerHostInput", "fuzzerPortInput"].map((id) => fuzzerSetupNode(id).value.trim());
+  const { valid, hostError, portError } = validateManualRepeaterTargetInput(host, port);
+  if (!valid) {
+    state._fuzzerServerError = { hostError, portError, sessionId: currentSessionId(), draftVersion: state.fuzzerDraftVersion || 0 };
+    renderFuzzer();
+    return;
+  }
+  state._fuzzerServerError = null;
+  if (!host) {
+    clearFuzzerTarget();
+    return;
+  }
+  state.fuzzerTarget = normalizeFuzzerTargetOverride({ scheme, host, port });
+  state.fuzzerTargetRequestText = null;
+  bindFuzzerTarget(fuzzerRequestTextForAction());
   markFuzzerDraftChanged();
   scheduleWorkspaceStateSave();
   renderFuzzer();
@@ -23899,7 +23947,9 @@ function renderFuzzerSetup() {
   } catch (failure) {
     error = failure?.message || "Review the request template.";
   }
-  if (fuzzerSetupNode("fuzzerTransportSelect")) renderFuzzerTransport(raw, template);
+  if (fuzzerSetupNode("fuzzerTransportSelect")) {
+    renderFuzzerTransport(raw, template, !!model?.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget));
+  }
   // Nothing to choose from, or nothing yet to preview, is not shown at all.
   fuzzerSetupNode("fuzzerValueRow")?.classList?.toggle("hidden", candidates.length === 0);
   fuzzerSetupNode("fuzzerPreviewDisclosure")?.classList?.toggle("hidden", !raw.trim());
@@ -23960,8 +24010,6 @@ function renderFuzzerSetup() {
   }
   const summary = fuzzerSetupNode("fuzzerPreflightSummary");
   const notice = fuzzerSetupNode("fuzzerPreflightNotice");
-  const targetSummary = fuzzerSetupNode("fuzzerTargetSummary");
-  if (targetSummary) targetSummary.textContent = "";
   const samples = fuzzerSetupNode("fuzzerPreviewSamples");
   const previewNotes = fuzzerSetupNode("fuzzerPreviewNotes");
   if (!workspaceLoaded) {
@@ -23980,19 +24028,9 @@ function renderFuzzerSetup() {
     if (samples) samples.textContent = "Add a valid request and payloads to preview.";
     return;
   }
-  const destination = typeof model.effectiveTarget === "string" ? model.effectiveTarget : JSON.stringify(model.effectiveTarget);
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
   summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}${
     model.shortest == null || !model.requestCount ? "" : ` · the list of §${model.shortest + 1} ends first`}`;
-  if (targetSummary) {
-    // The scheme is in the menu beside it. A connection to another host than
-    // the Host header names shows its whole address.
-    const [, scheme, authority] = /^(\w+):\/\/(.*)$/.exec(destination) || [];
-    const named = template?.headers?.find((header) => /^host$/i.test(header.name))?.value || template?.host || "";
-    const shown = authority ? displayHost(authority, scheme) : "";
-    const address = shown && (!model.target || shown === displayHost(named, scheme)) ? shown : destination;
-    targetSummary.textContent = `${authorityMayChange && model.samples?.some((sample) => sample.effectiveTarget !== model.effectiveTarget) ? "Template target: " : ""}${address || "Target unavailable"} · ${model.httpVersion || "Automatic HTTP"}`;
-  }
   const errors = (model.errors || []).filter((message) => !message.startsWith("Mark at least one position") && message !== "Fuzzer needs at least one payload.");
   // A start that failed says so here, beside Start, until the draft changes.
   const failed = state.fuzzerNoticeError && state.fuzzerNotice ? state.fuzzerNotice : "";
@@ -24292,6 +24330,11 @@ function initFuzzerSetupControls() {
   fuzzerSetupNode("fuzzerTransportSelect")?.addEventListener("change", (event) => {
     setFuzzerTransport(event.target.value);
   });
+  for (const id of ["fuzzerHostInput", "fuzzerPortInput"]) {
+    fuzzerSetupNode(id)?.addEventListener("input", () => setFuzzerServer());
+    // A field that was left empty says again where the draft goes.
+    fuzzerSetupNode(id)?.addEventListener("blur", () => renderFuzzerSetup());
+  }
   // The value just marked stays selected, so the second click of a double click
   // would take the marks away again.
   bind("fuzzerMarkSelectionButton", (event) => { if (!(event?.detail > 1)) toggleFuzzerPosition(); });
