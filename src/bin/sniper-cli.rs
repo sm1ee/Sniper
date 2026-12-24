@@ -17851,6 +17851,7 @@ fn store_replay_result(
         request_text: sent.request_text.clone(),
         http_version_mode: sent.http_version_mode.clone(),
         response_record: Some(record.clone()),
+        response_record_id: None,
         notice: notice.clone(),
         target_scheme: sent.target_scheme.clone(),
         target_host: sent.target_host.clone(),

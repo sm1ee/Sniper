@@ -81,6 +81,9 @@ pub struct ReplayHistoryEntryState {
     #[serde(default)]
     pub http_version_mode: String,
     pub response_record: Option<TransactionRecord>,
+    /// See the same field of `ReplayTabState`.
+    #[serde(default, skip_serializing)]
+    pub response_record_id: Option<Uuid>,
     pub notice: String,
     pub target_scheme: String,
     pub target_host: String,
@@ -102,6 +105,10 @@ pub struct ReplayTabState {
     #[serde(default)]
     pub http_version_mode: String,
     pub response_record: Option<TransactionRecord>,
+    /// Stands for the answer in a window's save where the one before left it
+    /// here. `fill_in_named_answers` puts it back, so it is never stored.
+    #[serde(default, skip_serializing)]
+    pub response_record_id: Option<Uuid>,
     #[serde(default, skip_serializing)]
     pub response_record_complete: Option<bool>,
     pub target_scheme: String,
@@ -322,6 +329,42 @@ pub(crate) fn mark_cli_replay_tabs(
             tab.changed_by = Some(actor.to_string());
         }
     }
+}
+
+/// Puts back the answers that a window's save only names, from the workspace in
+/// memory. False when one of them is not there: sniper-cli may have taken it
+/// out since, and the window then sends them all.
+pub(crate) fn fill_in_named_answers(
+    next: &mut WorkspaceStateSnapshot,
+    current: &WorkspaceStateSnapshot,
+) -> bool {
+    // Its own tab first. A copy of a tab finds it in the one it was made from.
+    let find = |tab_id: &str, id: Uuid| {
+        let own = current.replay.tabs.iter().filter(|tab| tab.id == tab_id);
+        own.chain(&current.replay.tabs)
+            .flat_map(|tab| {
+                let past = tab.history_entries.iter();
+                past.map(|entry| &entry.response_record)
+                    .chain([&tab.response_record])
+            })
+            .flatten()
+            .find(|record| record.id == id)
+    };
+    for tab in &mut next.replay.tabs {
+        let past = tab.history_entries.iter_mut();
+        let places = past
+            .map(|entry| (&mut entry.response_record, entry.response_record_id.take()))
+            .chain([(&mut tab.response_record, tab.response_record_id.take())]);
+        for (answer, named) in places {
+            if let (None, Some(id)) = (&answer, named) {
+                let Some(record) = find(&tab.id, id) else {
+                    return false;
+                };
+                *answer = Some(record.clone());
+            }
+        }
+    }
+    true
 }
 
 /// Transform saved state only: draft text, embedded bodies and transaction

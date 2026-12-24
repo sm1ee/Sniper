@@ -1102,6 +1102,8 @@ let workspaceLoaded = false;
 let workspaceSaveVersion = 0;
 let workspaceSaveLastSnapshot = null;
 let workspaceSaveCommittedSnapshot = null;
+// An answer in Replay never changes once it came, so it is measured once.
+const workspaceAnswerSizes = new WeakMap();
 const workspaceClientId = createWorkspaceClientId();
 let workspaceSaveLoopPromise = null;
 let workspaceSaveConflictPending = false;
@@ -4549,10 +4551,8 @@ function adoptExternalReplayResult(existing, incoming, { resultOnly = false } = 
   existing.responseRecord = incoming.response_record || null;
   existing.notice = incoming.notice || "";
   if (baseline) {
-    const adopted = snapshotHttpReplayTab(existing);
-    for (const key of ["history_entries", "history_index", "response_record", "notice"]) {
-      baseline[key] = cloneWorkspaceSnapshotForBaseline(adopted[key]) ?? adopted[key];
-    }
+    const { history_entries, history_index, response_record, notice } = snapshotHttpReplayTab(existing);
+    Object.assign(baseline, cloneWorkspaceSnapshotForBaseline({ history_entries, history_index, response_record, notice }));
   }
   return true;
 }
@@ -4807,11 +4807,29 @@ function nextAnnotationClientVersion() {
 
 function cloneWorkspaceSnapshotForBaseline(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return null;
+  // The copy shares the answers: they do not change, and they are nearly all of
+  // a workspace. The next save tells by them what the server holds.
+  const answers = [];
   try {
-    return JSON.parse(JSON.stringify(snapshot));
+    return JSON.parse(
+      JSON.stringify(snapshot, (key, value) => (key === "response_record" && value ? answers.push(value) : value)),
+      (key, value) => (key === "response_record" && value ? answers[value - 1] : value),
+    );
   } catch (_error) {
     return null;
   }
+}
+
+function workspaceAnswerBytes(record) {
+  if (!workspaceAnswerSizes.has(record)) workspaceAnswerSizes.set(record, utf8ByteLength(JSON.stringify(record)));
+  return workspaceAnswerSizes.get(record);
+}
+
+// The answers that the last confirmed save, or the load, left on the server.
+function savedReplayAnswers() {
+  const tabs = workspaceSaveCommittedSnapshot?.replay?.tabs || [];
+  return new Set(tabs.flatMap((tab) => [tab, ...(tab.history_entries || [])])
+    .map((holder) => holder.response_record).filter(Boolean));
 }
 
 function isUuidString(value) {
@@ -5208,54 +5226,42 @@ async function runQueuedWorkspaceStateSaves(options = {}) {
 // the save and keep all drafts and history intact.
 function boundWorkspaceSnapshotForSave(snapshot) {
   if (!snapshot || typeof snapshot !== "object") return snapshot;
-  const totalBytes = utf8ByteLength(JSON.stringify(snapshot));
-  // A snapshot smaller than the per-record limit cannot contain a record that
-  // breaks it, so the common case still costs one measurement.
-  if (totalBytes <= WORKSPACE_SAVE_SAFE_BYTES && totalBytes <= WORKSPACE_SAVE_RECORD_SAFE_BYTES) {
-    workspaceResponseTrimNoticeShown = false;
-    return snapshot;
-  }
-  // Deep clone so we can null response records in place without touching state.
-  const bounded = JSON.parse(JSON.stringify(snapshot));
-  const tabs = bounded.replay?.tabs || [];
-
-  // Every response record, ordered largest-first, with a setter to drop it.
+  // Copies of what holds a response, so that one can go without touching state.
+  // An answer the save only names counts too: the server puts it back first.
   const responses = [];
-  for (const tab of tabs) {
-    if (tab.response_record) {
-      responses.push({ bytes: utf8ByteLength(JSON.stringify(tab.response_record)), drop: () => { tab.response_record = null; } });
+  const copy = (holder) => {
+    const own = { ...holder };
+    if (own.response_record) {
+      responses.push({ holder: own, record: own.response_record, bytes: workspaceAnswerBytes(own.response_record) });
+      own.response_record = null;
     }
-    for (const entry of tab.history_entries || []) {
-      if (entry.response_record) {
-        responses.push({ bytes: utf8ByteLength(JSON.stringify(entry.response_record)), drop: () => { entry.response_record = null; } });
-      }
-    }
-  }
+    return own;
+  };
+  const tabs = (snapshot.replay?.tabs || []).map((tab) => {
+    const own = copy(tab);
+    if (own.history_entries) own.history_entries = own.history_entries.map(copy);
+    return own;
+  });
+  const bounded = { ...snapshot, replay: { ...snapshot.replay, tabs } };
+  let totalBytes = responses.reduce((sum, { bytes }) => sum + bytes, utf8ByteLength(JSON.stringify(bounded)));
+
   responses.sort((a, b) => b.bytes - a.bytes);
-
   let dropped = false;
-  // A record over the per-record limit has to go whatever the total is —
-  // keeping it rejects the save, and with it every unrelated edit in the
-  // snapshot.
-  for (const r of responses) {
-    if (r.bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES) {
-      r.drop();
-      r.gone = true;
+  for (const { holder, record, bytes } of responses) {
+    // A record over the per-record limit has to go whatever the total is —
+    // keeping it rejects the save, and with it every unrelated edit in the
+    // snapshot.
+    if (bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES || totalBytes > WORKSPACE_SAVE_SAFE_BYTES) {
+      totalBytes -= bytes;
       dropped = true;
+    } else {
+      holder.response_record = record;
     }
-  }
-
-  for (const r of responses) {
-    if (r.gone) continue;
-    if (utf8ByteLength(JSON.stringify(bounded)) <= WORKSPACE_SAVE_SAFE_BYTES) break;
-    r.drop();
-    r.gone = true;
-    dropped = true;
   }
 
   // Responses can be reacquired; request history may contain the only copy of
   // an edited request. Refuse the save rather than silently discard that work.
-  if (utf8ByteLength(JSON.stringify(bounded)) > WORKSPACE_SAVE_SAFE_BYTES) {
+  if (totalBytes > WORKSPACE_SAVE_SAFE_BYTES) {
     const error = new Error("The Replay tabs and their history are too large together. Close tabs or make requests smaller. No history was removed.");
     error.workspaceValidation = true;
     throw error;
@@ -5293,14 +5299,20 @@ async function saveWorkspaceState(snapshot = null, options = {}) {
       throw error;
     }
   }
+  const unbounded = snapshot;
   snapshot = boundWorkspaceSnapshotForSave(snapshot);
 
+  // The server has the answers of the last save, so this one only names them:
+  // sent again with every letter, they were megabytes each time.
+  const held = options.everyAnswer ? new Set() : savedReplayAnswers();
   const response = await fetch("/api/workspace-state", {
     method: "POST",
     headers: {
       "content-type": "application/json",
     },
-    body: JSON.stringify(snapshot),
+    body: JSON.stringify(snapshot, (_key, value) => (value && held.has(value.response_record)
+      ? { ...value, response_record: null, response_record_id: value.response_record.id }
+      : value)),
   });
 
   if (stateGeneration !== workspaceStateGeneration || sessionId !== currentSessionId()) return;
@@ -5308,6 +5320,10 @@ async function saveWorkspaceState(snapshot = null, options = {}) {
     if (response.status === 409) {
       const latest = await response.json().catch(() => null);
       if (stateGeneration !== workspaceStateGeneration || sessionId !== currentSessionId()) return;
+      // Another writer, such as sniper-cli, took one out since.
+      if (latest?.code === "WORKSPACE_ANSWERS_MISSING" && !options.everyAnswer) {
+        return saveWorkspaceState(unbounded, { ...options, everyAnswer: true });
+      }
       throw new WorkspaceStateConflictError(latest);
     }
     const message = await response.text();

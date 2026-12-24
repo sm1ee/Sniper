@@ -82,6 +82,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => replaySizeCallers.includes(name))) {
     names = [...new Set([...names, "replayRequestSizeError", "canStoreReplayRequest", "replayRequestEditCandidate", "acceptReplayRequestEdit"])];
   }
+  if (names.includes("saveWorkspaceState")) {
+    context.workspaceAnswerSizes ??= new WeakMap();
+    names = [...new Set([...names, "savedReplayAnswers", "workspaceAnswerBytes", "utf8ByteLength"])];
+  }
   if (names.includes("syncReplayRequestTextFromEditor")) {
     names = [...new Set([...names, "followReplayRequestUrl", "urlTargetOfEdit", "requestUrlTarget"])];
   }

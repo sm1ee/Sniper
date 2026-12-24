@@ -218,6 +218,7 @@ fn workspace() -> WorkspaceStateSnapshot {
             request_text: "old draft\nwith exact formatting".into(),
             http_version_mode: "http1".into(),
             response_record: Some(response),
+            response_record_id: None,
             notice: "History notice".into(),
             target_scheme: "https".into(),
             target_host: "example.com".into(),

@@ -68,10 +68,10 @@ use crate::{
     ui_settings::AppUiSettingsSnapshot,
     websocket::WebSocketListFilters,
     workspace::{
-        can_replace_snapshot, mark_cli_replay_tabs, validate_workspace_serialized_size,
-        FuzzerWorkspaceState, ReplayTabState, SavedReplayTabOperation, WorkspaceReplaceError,
-        WorkspaceStateSnapshot, WorkspaceTransformError, CLI_WORKSPACE_CLIENT_ID,
-        MAX_WORKSPACE_SERIALIZED_BYTES,
+        can_replace_snapshot, fill_in_named_answers, mark_cli_replay_tabs,
+        validate_workspace_serialized_size, FuzzerWorkspaceState, ReplayTabState,
+        SavedReplayTabOperation, WorkspaceReplaceError, WorkspaceStateSnapshot,
+        WorkspaceTransformError, CLI_WORKSPACE_CLIENT_ID, MAX_WORKSPACE_SERIALIZED_BYTES,
     },
 };
 
@@ -4225,6 +4225,13 @@ async fn update_workspace_state(
     current.session_id = Some(session.id());
     if !can_replace_snapshot(&snapshot, &current) {
         return (StatusCode::CONFLICT, Json(current)).into_response();
+    }
+    if !fill_in_named_answers(&mut snapshot, &current) {
+        let error = serde_json::json!({
+            "code": "WORKSPACE_ANSWERS_MISSING",
+            "error": "The save names a Replay answer that is not stored. Send every answer in full.",
+        });
+        return (StatusCode::CONFLICT, Json(error)).into_response();
     }
     merge_incomplete_workspace_update_ws_frames(&mut snapshot, &current);
     if snapshot.client_id.as_deref() == Some(CLI_WORKSPACE_CLIENT_ID) {
@@ -19084,6 +19091,124 @@ mod tests {
             (&saved["revision"], &saved["replay"]["tabs"][0]["id"]),
             (&serde_json::json!(3), &serde_json::json!("tab"))
         );
+    }
+
+    /// Posts a window's save of Replay `tabs` on top of `revision`.
+    async fn save_replay_tabs(
+        state: &Arc<AppState>,
+        session_id: Uuid,
+        revision: u64,
+        tabs: serde_json::Value,
+    ) -> (reqwest::StatusCode, serde_json::Value) {
+        let body = serde_json::json!({
+            "session_id": session_id, "revision": revision,
+            "client_id": "a-window", "client_version": revision + 1,
+            "replay": {"tab_sequence": 9, "tabs": tabs},
+        });
+        let post = reqwest::Method::POST;
+        let (status, answer) =
+            api_route_json(state.clone(), post, "/api/workspace-state", body).await;
+        let answer = serde_json::from_str(&answer).unwrap_or(serde_json::Value::String(answer));
+        (status, answer)
+    }
+
+    /// An answer in Replay can be megabytes. A window names those the server
+    /// has, and what is kept, in memory and on disk, is the whole document.
+    #[tokio::test]
+    async fn a_windows_save_names_the_answers_that_the_server_has() {
+        let (state, data_dir) = test_state("named-replay-answers");
+        let session = state.session().await;
+        let answers = ["/first", "/second", "/third"]
+            .map(|path| serde_json::to_value(test_replay_response_record(path, 200)).unwrap());
+        let [first, second, third] = &answers;
+        let tabs = serde_json::json!([
+            {"id": "a", "sequence": 1, "response_record": second,
+             "history_entries": [{"response_record": first}, {"response_record": second}]},
+            {"id": "b", "sequence": 2, "history_entries": [{"response_record": third}]},
+        ]);
+        let (status, _) = save_replay_tabs(&state, session.id(), 0, tabs).await;
+        assert_eq!(status, StatusCode::OK);
+
+        // The next names them where they were, and where it put them since: tab
+        // c is a copy of tab b, and a goes back to its first answer.
+        let named = serde_json::json!([
+            {"id": "a", "sequence": 1, "request_text": "edited", "response_record_id": first["id"],
+             "history_entries": [{"response_record_id": first["id"]}, {"response_record_id": second["id"]}]},
+            {"id": "b", "sequence": 2, "history_entries": [{"response_record_id": third["id"]}]},
+            {"id": "c", "sequence": 3, "history_entries": [{"response_record_id": third["id"]}, {}]},
+        ]);
+        let (status, answer) = save_replay_tabs(&state, session.id(), 1, named).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+
+        let memory = serde_json::to_value(session.workspace.snapshot().await).unwrap();
+        let file = std::fs::read(session.storage_dir().join("workspace.json")).unwrap();
+        let disk: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        for kept in [&memory, &disk] {
+            let tabs = &kept["replay"]["tabs"];
+            assert_eq!(tabs[0]["request_text"], "edited");
+            assert_eq!(&tabs[0]["response_record"], first);
+            let of =
+                |tab: usize, entry: usize| &tabs[tab]["history_entries"][entry]["response_record"];
+            assert_eq!((of(0, 0), of(0, 1)), (first, second));
+            assert_eq!((of(1, 0), of(2, 0)), (third, third));
+            assert!(of(2, 1).is_null());
+            assert!(!kept.to_string().contains("response_record_id"));
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// sniper-cli, or a save from before, may have taken the answer out.
+    #[tokio::test]
+    async fn a_save_that_names_an_answer_the_server_lacks_changes_nothing() {
+        let (state, data_dir) = test_state("missing-replay-answer");
+        let session = state.session().await;
+        let kept = serde_json::to_value(test_replay_response_record("/kept", 200)).unwrap();
+        let tabs = serde_json::json!([{"id": "a", "sequence": 1, "response_record": kept}]);
+        save_replay_tabs(&state, session.id(), 0, tabs).await;
+
+        for place in ["response_record_id", "history_entries"] {
+            let mut tab = serde_json::json!({"id": "a", "sequence": 1, "request_text": "edited"});
+            tab[place] = match place {
+                "history_entries" => serde_json::json!([
+                    {"response_record_id": kept["id"]}, {"response_record_id": Uuid::new_v4()}
+                ]),
+                _ => serde_json::json!(Uuid::new_v4()),
+            };
+            let (status, answer) =
+                save_replay_tabs(&state, session.id(), 1, serde_json::json!([tab])).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{place}: {answer}");
+            assert_eq!(answer["code"], "WORKSPACE_ANSWERS_MISSING", "{place}");
+            let after = serde_json::to_value(session.workspace.snapshot().await).unwrap();
+            assert_eq!(after["revision"], 1);
+            assert_eq!(after["replay"]["tabs"][0]["response_record"], kept);
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// What is written is the document with the answers in it, so that is what
+    /// has to stay under the limit.
+    #[tokio::test]
+    async fn an_answer_that_is_only_named_counts_for_the_size_of_the_workspace() {
+        let (state, data_dir) = test_state("named-answers-size");
+        let session = state.session().await;
+        let mut large = test_replay_response_record("/large", 200);
+        large.request.body_preview = "x".repeat(13 * 1024 * 1024);
+        let large = serde_json::to_value(large).unwrap();
+        let tabs = serde_json::json!([{"id": "a", "sequence": 1, "response_record": large}]);
+        let (status, _) = save_replay_tabs(&state, session.id(), 0, tabs).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let naming = |tabs: usize| {
+            let tab =
+                |n| serde_json::json!({"id": n, "sequence": 1, "response_record_id": large["id"]});
+            serde_json::Value::from_iter((0..tabs).map(|n| tab(n.to_string())))
+        };
+        let (status, answer) = save_replay_tabs(&state, session.id(), 1, naming(4)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "52 MB: {answer}");
+        assert_eq!(session.workspace.snapshot().await.revision, 1);
+        let (status, answer) = save_replay_tabs(&state, session.id(), 1, naming(3)).await;
+        assert_eq!(status, StatusCode::OK, "39 MB: {answer}");
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

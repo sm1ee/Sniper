@@ -11137,6 +11137,7 @@ mod tests {
                                 request_text: "POST /login HTTP/1.1".to_string(),
                                 http_version_mode: "HTTP/2".to_string(),
                                 response_record: None,
+                                response_record_id: None,
                                 notice: "Saved".to_string(),
                                 target_scheme: "https".to_string(),
                                 target_host: "example.com".to_string(),
