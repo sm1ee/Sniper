@@ -13942,7 +13942,7 @@ function renderFindingsVirtual() {
         <td class="findings-col-title${group && group.first !== f ? " findings-under" : ""}">${title}</td>
         <td class="findings-col-host">${escapeHtml(displayHost(f.host, f.scheme || "https"))}</td>
         <td class="findings-col-path">${escapeHtml(f.path)}</td>
-        <td class="findings-col-time">${escapeHtml(formatTimestamp(f.found_at))}</td>
+        <td class="findings-col-time" title="${escapeHtml(formatTimestamp(f.found_at))}">${escapeHtml(formatRowTime(f.found_at))}</td>
       </tr>`);
     }
 
@@ -15259,7 +15259,7 @@ function renderOastCallbacks() {
     ? sortedOastCallbacks().map((cb) => {
         const selected = cb.id === state.selectedOastId ? "selected" : "";
         return `<tr class="history-row ${selected}" data-oast-id="${cb.id}">
-          <td>${escapeHtml(formatTimestamp(cb.received_at))}</td>
+          <td title="${escapeHtml(formatTimestamp(cb.received_at))}">${escapeHtml(formatRowTime(cb.received_at))}</td>
           <td>${escapeHtml(cb.protocol.toUpperCase())}</td>
           <td>${escapeHtml(cb.remote_addr)}</td>
           <td>${escapeHtml(cb.correlation_id)}</td>
