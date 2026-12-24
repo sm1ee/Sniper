@@ -244,7 +244,7 @@
         head.classList.toggle("active", on);
         head.setAttribute("aria-sort", on ? (up ? "ascending" : "descending") : "none");
         head.querySelector(".table-sort-indicator").textContent = on ? (up ? "↑" : "↓") : "↕";
-        const gone = open?.ended?.includes(key.slice(3)) && key.startsWith("as:");
+        const gone = key.startsWith("as:") && !!open?.ended?.includes(key.slice(3));
         head.classList.toggle("access-ended", gone);
         head.title = gone ? `${key.slice(3)} looks signed out` : "";
       }

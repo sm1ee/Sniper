@@ -261,6 +261,17 @@ test("a check that was stopped at once does not say that nothing stands out", as
   assert.deepEqual(await said({ rows: [ROWS[1]], ended: ["bob"] }), ["", "Nothing stands out. bob looks signed out."]);
 });
 
+test("no head is marked as signed out before there is a check", async () => {
+  const { controller, get } = fixture();
+  controller.setVisible(true);
+  await settle();
+  const marked = () => get("accessHead").querySelectorAll(".access-ended").length;
+  assert.equal(marked(), 0);
+  // The mark went on and off with each time the heads were drawn.
+  get("accessHead").querySelector("[data-access-sort]").send("click");
+  assert.equal(marked(), 0);
+});
+
 test("the reason that is met most often is told", () => {
   const rows = ["No answer", "Looks signed out", "Looks signed out", undefined].map((not_judged) => ({ not_judged }));
   assert.equal(nothingLine({ rows, ended: [] }), "Nothing stands out. 3 of 4 endpoints were not judged, most often: Looks signed out.");
