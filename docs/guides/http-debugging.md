@@ -438,6 +438,12 @@ count and the marks in HTTP; on a closed row, all of them. **Rescan** does not b
 it back. **⋯ ▸ Hidden** lists the hidden ones, with **Show again**. **Clear
 findings** forgets them.
 
+**Copy report**, in the menu of a row, writes the finding up in Markdown for a bug
+bounty program: what is wrong, the request to send, the part of the response that
+shows it, and what the last retest said. On a closed row it takes all of them, up to
+100. Values that sign in are replaced with `[hidden]`; read the rest before you send
+it to somebody.
+
 **Add finding…**, in the menu of a request in HTTP or in Replay, writes down one of
 your own.
 

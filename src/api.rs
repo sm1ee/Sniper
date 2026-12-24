@@ -638,6 +638,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/findings", get(list_findings).post(add_finding))
         .route("/api/findings/count", get(count_findings))
         .route("/api/findings/:id", get(get_finding))
+        .route("/api/findings/report", get(crate::report::report))
         .route("/api/findings/hide", post(hide_findings))
         .route("/api/findings/clear", post(clear_findings))
         .route("/api/findings/rescan", post(rescan_findings))
@@ -5507,19 +5508,27 @@ async fn get_finding(
     let id = ok_or_return!(parse_uuid_param(&id));
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    match session.scanner.get(id).await {
-        Some(mut finding) => {
-            if finding
-                .rule_id
-                .starts_with(crate::vulndata::findings::RULE_PREFIX)
-            {
-                finding.detail =
-                    crate::vulndata::findings::detail(state.vulndata.index().as_deref(), &finding);
-            }
-            Json(finding).into_response()
-        }
+    match finding_of(&state, &session, id).await {
+        Some(finding) => Json(finding).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// A finding with the detail that it has today.
+pub(crate) async fn finding_of(
+    state: &AppState,
+    session: &SessionContext,
+    id: Uuid,
+) -> Option<crate::scanner::ScannerFinding> {
+    let mut finding = session.scanner.get(id).await?;
+    if finding
+        .rule_id
+        .starts_with(crate::vulndata::findings::RULE_PREFIX)
+    {
+        finding.detail =
+            crate::vulndata::findings::detail(state.vulndata.index().as_deref(), &finding);
+    }
+    Some(finding)
 }
 
 #[derive(Deserialize)]

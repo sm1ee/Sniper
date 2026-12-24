@@ -81,6 +81,15 @@ struct SessionItemIdArgs {
 }
 
 #[derive(Debug, Clone, Args, Serialize)]
+struct FindingReportArgs {
+    /// Finding UUIDs, in the order of the report.
+    #[arg(value_name = "ID", required = true)]
+    ids: Vec<Uuid>,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Args, Serialize)]
 struct FindingRetestArgs {
     #[arg(long)]
     id: Uuid,
@@ -486,6 +495,8 @@ enum FindingsCommand {
     Get(SessionItemIdArgs),
     /// Count all findings currently retained in the session.
     Count(SessionIdArgs),
+    /// Print findings as a report in Markdown, without the values that sign in.
+    Report(FindingReportArgs),
     /// Send the requests of a finding again and say whether it is still there.
     Retest(FindingRetestArgs),
     /// Take a finding out of the list. A rescan does not bring it back.
@@ -5135,7 +5146,7 @@ macro_rules! impl_op_names {
 }
 
 impl_op_names! {
-    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Retest => "findings.retest", Hide => "findings.hide", Unhide => "findings.unhide" };
+    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Retest => "findings.retest", Hide => "findings.hide", Unhide => "findings.unhide" };
     EventLogCommand => { List => "event_log.list" };
     ReplayCommand => {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
@@ -5211,6 +5222,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("findings.hide", "findings hide --id <uuid>", "Take a finding that means nothing here out of the list, the counts and the marks in HTTP. The session keeps it, a rescan does not bring it back, and findings.unhide does. Clearing the findings forgets it. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.unhide", "findings unhide --id <uuid>", "Put a hidden finding back into the list. findings.list with hidden names them. Omitted session_id pins the active session.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.count", "findings count", "Count findings currently retained in one session, and in `hidden` those that were hidden, if there are any. Omitted session_id pins the active session.", Read, false, &[], vec![json!({})]);
+        ("findings.report", "findings report <uuid>...", "Write findings up as a report in Markdown, ready to paste into a bug bounty program: severity, host and path, what the finding says, the raw request, the part of the response that shows it, and what the last retest said. Values that sign in are replaced with [hidden]. The command prints the Markdown; call returns it as a string. At most 100 findings. Omitted session_id pins the active session.", Read, false, &["ids"], vec![json!({"ids":["00000000-0000-0000-0000-000000000000"]})]);
         ("findings.retest", "findings retest --id <uuid>", "Send the requests of a finding again and say whether it is still there. For a finding the agent wrote with a control request: the attack goes out three times and the control once, and Sniper judges the answers by the condition the finding has. A request that can change something, such as a POST, goes out once and only with once. `says` is the result in words, `result` one of still_there, not_reproduced, gone, control_same and signed_out. Exits 0 whatever the result.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("event_log.list", "event-log list", "List newest stored session event messages, which can contain sensitive metadata. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.browser.list", "capture browser list", "List the browsers Sniper knows on this platform: whether each is installed, how an agent drives it, what that driver offers, and what is missing. `default` marks the one that opens when none is named; `preferred` marks the one the user saved; `install_url` is where to download one that is missing.", Read, false, &[], vec![json!({})]);
@@ -7512,6 +7524,7 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
         "findings.list"
             | "findings.get"
             | "findings.count"
+            | "findings.report"
             | "event_log.list"
             | "capture.http.unread"
     ) {
@@ -7551,6 +7564,7 @@ fn session_read_output_schema(operation: &str) -> Option<Value> {
             });
             finding
         }
+        "findings.report" => json!({"type":"string","description":"Markdown."}),
         "findings.count" => json!({
             "type":"object","required":["count"],
             "properties":{
@@ -7955,6 +7969,16 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
                 legacy_uuid_input_schema(false, "Finding UUID."),
             );
         }
+        if properties.contains_key("ids") {
+            properties.insert(
+                "ids".into(),
+                json!({
+                    "type":"array","minItems":1,"maxItems":100,
+                    "items":{"type":"string","format":"uuid"},
+                    "description":"Finding UUIDs, in the order of the report."
+                }),
+            );
+        }
         if properties.contains_key("limit") {
             properties.insert("limit".into(), json!({
                 "type":["integer","null"],"minimum":1,"default":DEFAULT_READ_LIST_LIMIT,
@@ -8084,6 +8108,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "event_log.list" => "session_id limit",
         "findings.get" | "findings.hide" | "findings.unhide" => "id session_id",
         "findings.count" => "session_id",
+        "findings.report" => "ids session_id",
         "findings.retest" => "id session_id once",
         "scanner.config.get" | "scanner.custom.list" => "session_id",
         "scanner.config.set_enabled" => "session_id enabled",
@@ -8236,6 +8261,7 @@ fn command_input_preview(command: &Command) -> Value {
             FindingsCommand::List(args) => json_preview(args),
             FindingsCommand::Get(args) => json_preview(args),
             FindingsCommand::Count(args) => json_preview(args),
+            FindingsCommand::Report(args) => json_preview(args),
             FindingsCommand::Retest(args) => json_preview(args),
             FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => json_preview(args),
         },
@@ -9142,6 +9168,14 @@ fn finding_hide_body(id: Uuid, session_id: Option<Uuid>, hidden: bool) -> Value 
     json!({ "session_id": session_id, "ids": [id], "hidden": hidden })
 }
 
+fn finding_report_path(args: &FindingReportArgs, session_id: Option<Uuid>) -> String {
+    let ids: Vec<_> = args.ids.iter().map(Uuid::to_string).collect();
+    session_query_path(
+        &format!("/api/findings/report?ids={}", ids.join(",")),
+        session_id,
+    )
+}
+
 fn finding_retest_path(args: &FindingRetestArgs, session_id: Option<Uuid>) -> String {
     let once = if args.once { "?once=true" } else { "" };
     session_query_path(
@@ -9157,6 +9191,7 @@ fn findings_api_preview(command: &FindingsCommand) -> Value {
             session_query_path(&format!("/api/findings/{}", args.id), args.session_id)
         }
         FindingsCommand::Count(args) => session_query_path("/api/findings/count", args.session_id),
+        FindingsCommand::Report(args) => finding_report_path(args, args.session_id),
         FindingsCommand::Retest(args) => {
             return api_preview("POST", finding_retest_path(args, args.session_id), None)
         }
@@ -10068,6 +10103,12 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         },
         "findings.count" => Command::Findings {
             command: FindingsCommand::Count(call_session_id(operation, input)?),
+        },
+        "findings.report" => Command::Findings {
+            command: FindingsCommand::Report(FindingReportArgs {
+                ids: call_required(operation, input, "ids")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            }),
         },
         "findings.retest" => Command::Findings {
             command: FindingsCommand::Retest(FindingRetestArgs {
@@ -17589,6 +17630,15 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
             let path = session_query_path("/api/findings/count", Some(session_id));
             let count: FindingsCount = api.get_json(&path).await?;
             print_session_read_json(&count, session_id)
+        }
+        FindingsCommand::Report(args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let path = finding_report_path(&args, Some(session_id));
+            let report: String = api.get_json(&path).await?;
+            if output_context().success_envelope {
+                return print_session_read_json(&report, session_id);
+            }
+            write_stdout_bytes(&mut io::stdout().lock(), report.as_bytes())
         }
         FindingsCommand::Retest(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
@@ -25985,6 +26035,12 @@ mod tests {
                 vec!["findings", "count", "--session-id", session],
                 json!({"session_id":session}),
                 format!("/api/findings/count?session_id={session}"),
+            ),
+            (
+                "findings.report",
+                vec!["findings", "report", id, session, "--session-id", session],
+                json!({"session_id":session,"ids":[id,session]}),
+                format!("/api/findings/report?ids={id},{session}&session_id={session}"),
             ),
             (
                 "event_log.list",

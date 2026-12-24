@@ -93,6 +93,7 @@ session. The other programs have no such switch.
 | Open shop.example.com and put a shirt in the cart | Opens a browser, reads the page, and clicks and types in it, after a card for each round |
 | Make a sequence of the login and the order | Saves both requests, with the token taken from the first response |
 | Try order numbers 1000 to 1050 | Runs them in the Fuzzer, after a card, and reads the results |
+| Write up the open redirect for HackerOne | Reads the report of the finding, without the values that sign in, and gives it to you |
 | Hold requests to /pay | Adds an Intercept rule and turns Intercept on, after a card for each |
 
 Replace, WebSocket messages, TCP, OAST, scans, Recon, sessions and the upstream

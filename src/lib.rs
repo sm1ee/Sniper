@@ -24,6 +24,7 @@ pub mod proxy;
 pub mod recheck;
 pub mod recon;
 pub mod recon_sources;
+mod report;
 pub mod response_changes;
 pub mod runtime;
 pub mod runtime_state;

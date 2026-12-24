@@ -35,6 +35,7 @@ sniper-cli fuzzer run --yes
 sniper-cli findings list --limit 20
 sniper-cli findings get --id <finding-uuid>
 sniper-cli findings count
+sniper-cli findings report <finding-uuid> <finding-uuid>
 sniper-cli findings retest --id <finding-uuid> --yes
 sniper-cli findings hide --id <finding-uuid> --yes
 sniper-cli event-log list --limit 20
@@ -168,6 +169,10 @@ are reads and need no `--yes`. They read the active session, or another one with
 newest 100 entries by default, `--limit` must be positive, and there is no
 paging. `findings get` returns evidence as captured, unredacted, so review it
 before you give it to an agent or save it.
+
+`findings report` prints findings in Markdown, as **Copy report** in
+[Findings](http-debugging.md#findings-in-the-history) copies them. The values that
+sign in are replaced with `[hidden]`.
 
 `findings retest` sends the requests of a finding again and prints what came of it:
 `result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,

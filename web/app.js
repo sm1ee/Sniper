@@ -2481,6 +2481,7 @@ function bindEvents() {
       else if (action === "compare-with-base") compareSelectedFuzzerResult();
       else if (action === "show-in-results") showFuzzerSelection(target.record, target.place);
       else if (action === "hide-finding") hideFindings(target.findings, target.hides);
+      else if (action === "report-finding") copyFindingsReport(target);
       else if (action === "send-to-replay") {
         const isCurrent = createRecordClipboardOwner(target.sessionId, target.clipboardSessionGeneration);
         if (!isCurrent()) return;
@@ -13962,6 +13963,19 @@ async function hideFindings(ids, hidden = true, sessionId = currentSessionId()) 
     handleFindingActionError(error);
   } finally {
     findingsHiding = false;
+  }
+}
+
+// The server writes it, for the CLI and the agent too, and hides what signs in.
+async function copyFindingsReport({ findings, sessionId, clipboardSessionGeneration }) {
+  const isCurrent = createRecordClipboardOwner(sessionId, clipboardSessionGeneration);
+  try {
+    const response = await fetch(sessionQueryPath(`/api/findings/report?ids=${findings}`, sessionId));
+    await requireOkResponse(response, "The report could not be written.");
+    await copyTextToClipboard(await response.json(), { isCurrent });
+    if (isCurrent()) showToast(findings.length > 1 ? `Copied report of ${findings.length} findings` : "Copied report");
+  } catch (error) {
+    if (isCurrent()) handleClipboardActionError(error);
   }
 }
 

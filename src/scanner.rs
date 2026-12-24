@@ -1504,7 +1504,7 @@ fn line_number_for_record_side(
     }
 }
 
-fn raw_request_text_for_finding(record: &TransactionRecord) -> String {
+pub(crate) fn raw_request_text_for_finding(record: &TransactionRecord) -> String {
     let start_line = if matches!(&record.kind, &crate::model::TrafficKind::Tunnel) {
         format!(
             "CONNECT {} {}",
@@ -1548,7 +1548,7 @@ fn request_finding_synthesizes_host(record: &TransactionRecord) -> bool {
             .any(|header| header.name.eq_ignore_ascii_case("host"))
 }
 
-fn raw_response_text_for_finding(record: &TransactionRecord) -> Option<String> {
+pub(crate) fn raw_response_text_for_finding(record: &TransactionRecord) -> Option<String> {
     let response = record.response.as_ref()?;
     let start_line = format!(
         "{} {}",
@@ -1600,6 +1600,16 @@ fn finding_evidence_query(evidence: &str, finding: &ScannerFinding) -> Option<St
         .or_else(|| evidence.lines().map(str::trim).find(|line| line.len() >= 3))?;
     let line = line.trim_end_matches("...").trim();
     (line.len() >= 3).then(|| line.to_string())
+}
+
+/// Where in its line a finding shows, or 0.
+pub(crate) fn column_of_finding(line: &str, finding: &ScannerFinding) -> usize {
+    let query = finding_evidence_query(&finding.evidence, finding);
+    let keywords = finding_location_keywords(finding);
+    let mut texts = query.as_deref().into_iter().chain(keywords);
+    texts
+        .find_map(|text| find_ascii_ci(line.as_bytes(), text.to_ascii_lowercase().as_bytes()))
+        .unwrap_or_default()
 }
 
 fn line_number_for_query(text: &str, query: &str) -> Option<usize> {

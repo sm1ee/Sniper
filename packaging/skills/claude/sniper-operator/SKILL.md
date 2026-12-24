@@ -44,6 +44,7 @@ For a browser that sends its traffic through Sniper, run `sniper-cli capture bro
 
 - A saved sign-in is a name for the cookies and sign-in headers of a captured request (`sign-in save`), for the hosts it was saved for. `--sign-in <name>` puts it on a request and `--signed-out` takes any sign-in off: with `replay open` and `update`, `fuzzer set-template`, and `capture http replay` and `fuzzer`. What they print does not have the values. When answers look signed out, `sign-in update <name>` takes newer values from captured traffic; it sends nothing.
 - `access check` sends captured requests again as other accounts (`--as <name>`, repeated for several) and signed out (`--signed-out`): only GET and HEAD, one for each endpoint. `--dry-run` asks Sniper what would go out. Run it with `--yes` on an authorized target only, then read `access show`. A `verdict` is `same`, `different`, `refused` or `unclear`. `same` for another account where signed out is `refused` is a lead and no proof: the data may be meant for every user.
+- `findings report <id>...` prints findings as Markdown for a bug report: what is wrong, the raw request, the part of the response that shows it. Values that sign in are replaced with `[hidden]`, other captured data is not: read it before it goes to somebody.
 - `findings retest` sends the requests of a finding again and says whether it is still there, for a finding of the panel's agent that has a control request. One that can change something, such as a POST, needs `--once` and goes out once: ask the user first.
 
 ## Fuzzer runs
@@ -292,6 +293,7 @@ sniper-cli access check --host <host> --as "user B" --signed-out --yes
 sniper-cli --output compact access show --id <check-id>
 sniper-cli access stop --id <check-id> --yes
 sniper-cli --output compact findings list --limit 20
+sniper-cli findings report <uuid>
 sniper-cli findings retest --id <uuid> --dry-run
 sniper-cli findings hide --id <uuid> --dry-run
 sniper-cli --output compact findings list --hidden

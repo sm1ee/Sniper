@@ -87,6 +87,8 @@ works.
 - `src/at_once.rs`, `web/at-once.js`: Replay's Send at once. Each request goes
   out as Replay sends it, and a hook in the vendored reqwest keeps its end back
   until the others are there.
+- `src/report.rs`: a finding as Markdown, for the menu in Findings, `sniper-cli` and
+  the agent.
 - `src/response_changes.rs`, `web/replay-changes.js`: what differs between two
   responses. Replay's Changes button, `sniper-cli` and the agent ask the same
   function; the window only finds the place of each change in the text it shows.
