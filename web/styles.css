@@ -5283,6 +5283,13 @@ body.pane-resizing-y {
 .sequence-editor-header > .toolbar-actions {
   margin-left: auto;
 }
+/* Where the buttons go under the name anyway, the rule says so: WebKit keeps
+   the head one line high when only the pane narrows, and they lay over step 1. */
+@container workspace (max-width: 560px) {
+  .sequence-editor-header > .sequence-name-field {
+    flex-basis: 100%;
+  }
+}
 .sequence-editor-heading {
   flex: 1 1 0;
   min-width: 0;
@@ -5326,6 +5333,10 @@ body.pane-resizing-y {
 }
 .sequence-results-card {
   grid-template-rows: auto minmax(0, 1fr) auto minmax(0, 0.7fr);
+}
+/* Two lists share the pane: a least height would push one over the other. */
+.sequence-results-card > .history-table-shell {
+  min-height: 0;
 }
 .sequence-results-card > .panel-toolbar + .history-table-shell ~ .panel-toolbar {
   border-top: 1px solid var(--line);
