@@ -5,7 +5,7 @@ const path = require('node:path');
 const test = require('node:test');
 
 const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
+const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8').replace(/\r\n/g, '\n');
 const fuzzer = html.slice(html.indexOf('<section class="fuzzer-shell'), html.indexOf('<section class="sequence-shell'));
 const tags = [...fuzzer.matchAll(/<([a-z][\w-]*)\b([^>]*?)(\/?)>/gi)].map(([, tag, source]) => {
   const attrs = {};

@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { ago, createController } = require("../web/sign-ins.js");
 
-const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8");
+const read = (name) => fs.readFileSync(path.join(__dirname, name), "utf8").replace(/\r\n/g, "\n");
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 class Node {

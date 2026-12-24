@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { loadFunctions } = require('./frontend-test-helpers.cjs');
-const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
+const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8').replace(/\r\n/g, '\n');
 
 function node(width) {
   const listeners = new Map(), properties = new Map(), classes = new Set();

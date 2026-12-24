@@ -6,7 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
-const web = (file) => fs.readFileSync(path.join(__dirname, "../web", file), "utf8");
+const web = (file) => fs.readFileSync(path.join(__dirname, "../web", file), "utf8").replace(/\r\n/g, "\n");
 
 function field(value) {
   const note = { hidden: true };
