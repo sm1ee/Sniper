@@ -169,8 +169,42 @@ fn has_value(value: &Value) -> bool {
         Value::Number(number) => number.as_f64() != Some(0.0),
         Value::String(text) => text.contains(char::is_alphanumeric),
         Value::Array(items) => items.iter().any(has_value),
-        Value::Object(fields) => fields.values().any(has_value),
+        Value::Object(fields) => {
+            let alone = fields.len() == 1;
+            let told = |(name, value): (&String, &Value)| {
+                let is_envelope = !alone && is_of_the_envelope(name);
+                has_value(value) && (value.is_object() || value.is_array() || !is_envelope)
+            };
+            fields.iter().any(told)
+        }
     }
+}
+
+/// Whether a field is beside the data and has none itself, by its name.
+fn is_of_the_envelope(name: &str) -> bool {
+    matches!(
+        &*plain(name),
+        "code"
+            | "status"
+            | "message"
+            | "msg"
+            | "result"
+            | "resultcode"
+            | "success"
+            | "page"
+            | "size"
+            | "limit"
+            | "offset"
+            | "pagesize"
+            | "pagenumber"
+            | "perpage"
+            | "totalpages"
+    )
+}
+
+/// `page_size` and `pageSize` are one name.
+fn plain(name: &str) -> String {
+    name.to_ascii_lowercase().replace(['_', '-'], "")
 }
 
 /// What a page does not show, and then its tags.
@@ -375,6 +409,28 @@ mod tests {
                 Unclear,
             ),
             (
+                "an empty list in an envelope",
+                [r#"{"code":"0000","message":"success","data":[]}"#; 3].map(|it| json(200, it)),
+                Unclear,
+            ),
+            (
+                "an empty page of a list",
+                [r#"{"content":[],"pageable":{"pageNumber":0,"page_size":20},"totalElements":0}"#;
+                    3]
+                    .map(|it| json(200, it)),
+                Unclear,
+            ),
+            (
+                "data in a field that is named as the envelope is",
+                [r#"{"code":0,"result":{"name":"ada"}}"#; 3].map(|it| json(200, it)),
+                Same,
+            ),
+            (
+                "nothing but a message",
+                [r#"{"message":"Paid on the 4th"}"#; 3].map(|it| json(200, it)),
+                Same,
+            ),
+            (
                 "the token of the form is each session's own",
                 [
                     page(&form(token, "ada")),
@@ -421,9 +477,14 @@ mod tests {
                 Unclear,
             ),
         ];
-        for (what, [owner, again, other], verdict) in table {
-            assert_eq!(judge(&owner, &again, &other).0, verdict, "{what}");
-        }
+        let wrong = table
+            .iter()
+            .filter_map(|(what, [owner, again, other], verdict)| {
+                let (got, why) = judge(owner, again, other);
+                (got != *verdict).then_some((what, got, why))
+            });
+        let wrong: Vec<_> = wrong.collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
