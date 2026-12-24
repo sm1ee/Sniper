@@ -1550,6 +1550,10 @@ fn validate_transaction_query(query: &TransactionQuery) -> std::result::Result<(
     if let Some(status) = query.status {
         validate_status_code(status).ok_or_else(|| invalid_status_filter(&status))?;
     }
+    // One would win without a word. A delete refuses the pair in these words too.
+    if query.status.is_some() && query.status_range.is_some() {
+        return Err("status and status_range cannot be combined".to_string());
+    }
     validate_row_filter_values(
         query.status_classes.as_deref(),
         query.mime_types.as_deref(),
@@ -16832,6 +16836,22 @@ mod tests {
                 "{since}"
             );
         }
+    }
+
+    // The two make one filter that no row fits, or that one of them wins.
+    #[test]
+    fn transaction_query_validation_takes_one_filter_of_the_status() {
+        let query = |status: Option<u16>, range: Option<&str>| TransactionQuery {
+            status,
+            status_range: range.map(str::to_string),
+            ..TransactionQuery::default()
+        };
+        assert_eq!(
+            validate_transaction_query(&query(Some(200), Some("4xx"))).unwrap_err(),
+            "status and status_range cannot be combined"
+        );
+        assert!(validate_transaction_query(&query(Some(200), None)).is_ok());
+        assert!(validate_transaction_query(&query(None, Some("4xx"))).is_ok());
     }
 
     #[test]
