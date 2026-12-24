@@ -15839,7 +15839,6 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
         }
         FuzzerCommand::SetPayloads(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
-            // One list goes with any way to attack, so it leaves that alone.
             if args.file.len() > 1 {
                 let options = &mut workspace.fuzzer.options;
                 let options = options.get_or_insert_with(|| FuzzerDraftOptions {
@@ -15853,6 +15852,9 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 });
                 options.attack_type = FuzzerAttackType::BatteringRam;
                 options.pitchfork = true;
+            } else if let Some(options) = &mut workspace.fuzzer.options {
+                // One list goes with any way to attack but that of several.
+                options.pitchfork = false;
             }
             workspace.fuzzer.payloads_text =
                 read_payloads_input(args.payloads, args.file, args.stdin)?;

@@ -506,6 +506,16 @@ async fn a_file_for_each_position_is_sent_line_by_line() {
     let ram = ["fuzzer", "run", "--attack-type", "battering-ram", "--yes"];
     let (_, record) = fixture.command(&ram).await;
     assert_eq!(paths(&record), ["ann", "ben", "zoe"], "{record}");
+
+    // With one list again it is one payload in all positions, as before the two.
+    let one = ["fuzzer", "set-payloads", "--yes"];
+    let one = [&one[..], &["--payload", "one", "--payload", "two"]].concat();
+    let (exit, draft) = fixture.command(&one).await;
+    assert_eq!(exit, 0, "{draft}");
+    assert_ne!(draft["options"]["pitchfork"], true, "{draft}");
+    let (exit, record) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(exit, 0, "{record}");
+    assert_eq!(paths(&record), ["one", "two"], "{record}");
 }
 
 // `Host` is what is sent, and not where it goes: a draft or a step that has a
