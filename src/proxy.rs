@@ -6643,6 +6643,9 @@ async fn maybe_intercept_request(
     if let Some(client) = client {
         name_headers_as_the_client(&mut shown.headers, client).await;
     }
+    if !is_websocket {
+        take_out_h2c_offer(&mut shown.headers);
+    }
     let resolution = run_abortable_intercept_wait(
         session.id(),
         session.intercepts.enqueue(InterceptRecord {
@@ -6675,6 +6678,30 @@ async fn maybe_intercept_request(
     log_let_go(&session, &session.intercepts.let_go, held, "request").await;
     persist_session_state_quiet(&session);
     resolution
+}
+
+/// Takes out what a client offers its own connection, to go on in HTTP/2 there.
+/// An edit goes out as the editor has it, and a server that takes the offer
+/// answers with a 101 that nobody here can go on from.
+fn take_out_h2c_offer(headers: &mut Vec<HeaderRecord>) {
+    let is = |header: &HeaderRecord, name: &str| header.name.eq_ignore_ascii_case(name);
+    let offers = |header: &HeaderRecord| {
+        is(header, "upgrade") && header.value.trim().eq_ignore_ascii_case("h2c")
+    };
+    if !headers.iter().any(offers) {
+        return;
+    }
+    headers.retain_mut(|header| {
+        if is(header, "connection") {
+            let tokens = header.value.split(',').map(str::trim);
+            let kept = tokens.filter(|token| {
+                !["upgrade", "http2-settings"].contains(&&*token.to_ascii_lowercase())
+            });
+            header.value = kept.collect::<Vec<_>>().join(", ");
+            return !header.value.is_empty();
+        }
+        !is(header, "upgrade") && !is(header, "http2-settings")
+    });
 }
 
 /// Says that a full queue sent on what it held, once for each time it is full,

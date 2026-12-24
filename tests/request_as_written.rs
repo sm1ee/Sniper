@@ -459,6 +459,53 @@ async fn a_rule_does_not_move_an_upgrade_that_the_agent_edited() {
     }
 }
 
+// A client that offers h2c says so in three headers, for its own connection. An
+// edit of another header sent them on, and the server's 101 was the answer.
+#[tokio::test]
+async fn an_edit_does_not_pass_on_the_clients_offer_of_h2c() {
+    let origin = Origin::start().await;
+    let state = state("written-h2c");
+    let proxy = proxy_that_holds(&state).await;
+    let session = state.session().await;
+    let host = origin.addr.to_string();
+    for (sent, kept) in [
+        ("Connection: Upgrade, HTTP2-Settings", ""),
+        (
+            "Connection: close, Upgrade, HTTP2-Settings",
+            "Connection: close\r\n",
+        ),
+    ] {
+        let page = format!(
+            "GET http://{host}/held HTTP/1.1\r\nHost: {host}\r\n{sent}\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n"
+        );
+        let wanted = format!("GET /held HTTP/1.1\r\nHost: {host}\r\n{kept}X-Edited: 1\r\n\r\n");
+        origin.expect(&wanted, OK);
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        client.write_all(page.as_bytes()).await.unwrap();
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let held = session.intercepts.list().await[0].id;
+        let mut request = session.intercepts.get(held).await.unwrap().request;
+        request.headers.push(HeaderRecord {
+            name: "X-Edited".into(),
+            value: "1".into(),
+        });
+        let queue = &session.intercepts;
+        queue.forward(held, request, true).await.unwrap();
+        while session.store.is_empty().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(origin.came(), [wanted], "{sent}");
+        // The row still has what the client sent.
+        let row = session.store.snapshot(None).await.pop().unwrap();
+        let original = row.original_request.expect("it was edited");
+        let mut offered = original.headers.iter();
+        assert!(offered.any(|it| it.name.eq_ignore_ascii_case("http2-settings")));
+        session.store.delete_all().await.unwrap();
+    }
+}
+
 /// Runs an attack to its end.
 async fn attack(
     state: &Arc<AppState>,
