@@ -62,10 +62,12 @@ pub(super) fn read(file: &Value, base: Option<&Url>) -> Option<File> {
     if has_no_host.get() && base.is_none() {
         return Some(File::NoHost);
     }
+    let all = endpoints.len();
     let mut endpoints = distinct(endpoints);
+    let repeated = all - endpoints.len();
     unread += endpoints.len().saturating_sub(MAX_ENDPOINTS);
     endpoints.truncate(MAX_ENDPOINTS);
-    Some(File::Endpoints(endpoints, unread))
+    Some(File::Endpoints(endpoints, unread, repeated))
 }
 
 /// Keeps one. The same file again takes the place of the first.

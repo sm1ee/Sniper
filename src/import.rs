@@ -44,8 +44,9 @@ const MAX_ROW_BYTES: usize = if cfg!(test) { 16 << 20 } else { 512 << 20 };
 #[derive(Debug)]
 enum File {
     Requests(Requests),
-    /// Those of an API definition, and how many are not in it whole.
-    Endpoints(Vec<Named>, usize),
+    /// Those of an API definition, how many are not in it whole, and how many
+    /// are left out because one of the same method and path is there.
+    Endpoints(Vec<Named>, usize, usize),
     /// A definition that does not say at which host its API is.
     NoHost,
 }
@@ -212,7 +213,9 @@ fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, Str
         let value = value_of(file)?;
         if let Some(definition) = definitions::read(&value, base) {
             return match definition {
-                File::Endpoints(all, unread) if all.is_empty() => Err(none_of(unread, "endpoint")),
+                File::Endpoints(all, unread, _) if all.is_empty() => {
+                    Err(none_of(unread, "endpoint"))
+                }
                 definition => Ok(definition),
             };
         }
@@ -325,9 +328,9 @@ pub async fn import(
         Ok(Err(why)) => return refuse(why),
         Err(_) => return refuse("This file could not be read.".into()),
     };
-    let (what, count, unread) = match &file {
-        File::Requests(all) => ("request", all.records.len(), all.unread),
-        File::Endpoints(all, unread) => ("endpoint", all.len(), *unread),
+    let (what, count, unread, repeated) = match &file {
+        File::Requests(all) => ("request", all.records.len(), all.unread, 0),
+        File::Endpoints(all, unread, repeated) => ("endpoint", all.len(), *unread, *repeated),
         File::NoHost => {
             // Only a host that stands there alone is surely the one that is meant.
             let (scope, _) = session.runtime.scope_lists().await;
@@ -343,7 +346,7 @@ pub async fn import(
     };
     let mut answer = json!({
         "session_id": session.id(), "kind": format!("{what}s"), "count": count, "unread": unread,
-        "dry_run": query.dry_run,
+        "repeated": repeated, "dry_run": query.dry_run,
     });
     if query.dry_run {
         return Json(answer).into_response();
@@ -363,7 +366,7 @@ pub async fn import(
                 }
                 "history"
             }
-            File::Endpoints(endpoints, _) => {
+            File::Endpoints(endpoints, ..) => {
                 let new = definitions::Definition {
                     id: Uuid::new_v4(),
                     name: name.clone().unwrap_or_else(|| "API definition".into()),
@@ -379,6 +382,9 @@ pub async fn import(
         let mut message = count_of(count, what);
         if unread > 0 {
             message = format!("{message}, {unread} could not be read");
+        }
+        if repeated > 0 {
+            message = format!("{message}, {repeated} more at an address listed already");
         }
         if let Some(name) = name {
             message = format!("{name}: {message}");
@@ -790,6 +796,101 @@ mod tests {
         assert_eq!(rows().await, [named]);
         drop(session);
         drop(state);
+        let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
+    // Only the first of a file stayed, and one request to the address, whatever
+    // it asked for, took that away as well.
+    #[tokio::test]
+    async fn each_graphql_operation_of_a_file_is_an_endpoint() {
+        let config = config();
+        let state = Arc::new(AppState::new(config.clone()).unwrap());
+        let session = state.session().await;
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["shop.example.com".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        let asks = |host: &str, body: Value| {
+            let url = format!("https://{host}/graphql");
+            json!({ "request": { "method": "POST", "url": url, "body": body } })
+        };
+        let graphql = |query: &str| json!({ "mode": "graphql", "graphql": { "query": query, "variables": "{\"id\": {{id}}}" } });
+        let raw = json!({ "query": "mutation DeleteUser { gone }" }).to_string();
+        let order = |body: &str| {
+            json!({ "request": { "method": "POST", "url": "https://shop.example.com/orders",
+                "body": { "mode": "raw", "raw": body } } })
+        };
+        let collection = json!({ "info": { "name": "Shop" }, "item": [
+            asks("shop.example.com", graphql("query GetOrder($id: ID!) { order(id: $id) { id } }")),
+            asks("shop.example.com", graphql("query Me { me }")),
+            asks("shop.example.com", json!({ "mode": "raw", "raw": raw })),
+            asks("api.example.com", graphql("query Me { me }")),
+            asks("api.example.com", graphql("query Me { me { id } }")),
+            order("{}"),
+            order("{\"gift\":true}"),
+        ] });
+        let query = ImportQuery {
+            session_id: Some(session.id()),
+            expected_active_session_id: None,
+            name: "shop.json".into(),
+            base: String::new(),
+            dry_run: false,
+        };
+        let sent = import(
+            State(state.clone()),
+            Query(query),
+            collection.to_string().into(),
+        );
+        let answer = answer_of(sent.await).await.1;
+        let counts = [&answer["count"], &answer["unread"], &answer["repeated"]];
+        assert_eq!(counts, [5, 0, 2], "{answer}");
+        assert_eq!(
+            session.event_log.list(None).await[0].message,
+            "shop.json: 5 endpoints, 2 more at an address listed already"
+        );
+
+        let rows = || async {
+            let list = crate::not_called::read(&session).await;
+            let row = |it: crate::not_called::NotCalled| {
+                let host = it.origin.trim_start_matches("https://");
+                format!("{host}{} {}", it.path, it.operation.unwrap_or_default())
+            };
+            list.endpoints.into_iter().map(row).collect::<Vec<_>>()
+        };
+        let api = "api.example.com/graphql query Me";
+        let own = [
+            "shop.example.com/graphql mutation DeleteUser",
+            "shop.example.com/graphql query GetOrder",
+            "shop.example.com/graphql query Me",
+            "shop.example.com/orders ",
+        ];
+        assert_eq!(rows().await, [&[api], &own[..]].concat());
+        // One that is not in the file takes none away, and `Me` its own.
+        let called = crate::store::tests::graphql_request("query Other { me }");
+        session.store.insert(called).await;
+        assert_eq!(rows().await, [&[api], &own[..]].concat());
+        let called = crate::store::tests::graphql_request("query Me { me }");
+        session.store.insert(called).await;
+        assert_eq!(rows().await, [api, own[0], own[1], own[3]]);
+        let mut called = crate::store::tests::graphql_request("query Me { me }");
+        called.host = "api.example.com".into();
+        session.store.insert(called).await;
+        assert_eq!(rows().await, [own[0], own[1], own[3]]);
+
+        // A script that has the text of one too adds no second row.
+        let mut script = crate::store::tests::graphql_request("");
+        (script.method, script.path) = ("GET".into(), "/app.js".into());
+        let kind = HeaderMap::from_iter([(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/javascript"),
+        )]);
+        let text = b"a=`mutation DeleteUser { gone }`";
+        script.request = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+        script.response = Some(MessageRecord::from_headers_and_body(&kind, text, 4096));
+        session.store.insert(script).await;
+        assert_eq!(rows().await, [own[0], own[1], own[3]]);
+        drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
     }
 

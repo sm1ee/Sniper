@@ -14851,9 +14851,9 @@ async function importFile(file, { base = "", sessionId = currentSessionId() } = 
     method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file,
   });
   await requireOkResponse(response, "Could not import the file.");
-  const { kind, count, unread, last_id: lastId, needs_base: needsBase, suggested_base: suggested } = await response.json();
+  const { kind, count, unread, repeated, last_id: lastId, needs_base: needsBase, suggested_base: suggested } = await response.json();
   if (needsBase) return askForBaseAddress(file, suggested || "", sessionId);
-  showToast(`Imported ${count.toLocaleString()} ${kind === "endpoints" ? "endpoint" : "request"}${count === 1 ? "" : "s"}${unread ? `, ${unread.toLocaleString()} could not be read` : ""}`);
+  showToast(`Imported ${count.toLocaleString()} ${kind === "endpoints" ? "endpoint" : "request"}${count === 1 ? "" : "s"}${unread ? `, ${unread.toLocaleString()} could not be read` : ""}${repeated ? `, ${repeated.toLocaleString()} more at an address listed already` : ""}`);
   if (sessionId !== currentSessionId()) return;
   if (kind === "endpoints") showNotCalledEndpoints();
   else jumpToTransaction(lastId);

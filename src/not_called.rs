@@ -55,7 +55,8 @@ pub struct NotCalled {
     pub method: Option<String>,
     /// As it was named, with its query; `{id}` is where the script puts a value.
     pub path: String,
-    /// `mutation ImpersonateUser`: one of GraphQL that a script has the text of.
+    /// `mutation ImpersonateUser`: one of GraphQL that a script or an imported
+    /// file has the text of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
     /// The request that brought what names it.
@@ -112,6 +113,9 @@ pub struct Named {
     /// A form and an API description give a URL in whole. The text in a script
     /// can be a part of one: `/me`, with `/api/v2` in another place.
     whole: bool,
+    /// All those of GraphQL have one path, so its name tells it from another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) operation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request: Option<Described>,
 }
@@ -151,6 +155,7 @@ impl Named {
             method: method.map(str::to_ascii_uppercase),
             path: path + &query.unwrap_or_default(),
             whole,
+            operation: None,
             request: None,
         }
     }
@@ -322,16 +327,18 @@ type Called = BTreeMap<(String, Vec<String>), BTreeSet<String>>;
 
 /// Without what was called, what is only an address that called paths start
 /// with, and what is there twice. The second is whether that is all: a name that
-/// `MOST_COMPARED` leaves no room for is in no list.
+/// `MOST_COMPARED` leaves no room for is in no list. That a request went to its
+/// path says nothing of an operation of GraphQL.
 fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, bool) {
     let key = |it: &Named, parts: &[String]| {
         let shape: Vec<_> = parts
             .iter()
             .map(|part| if part.contains('{') { "{}" } else { part })
             .collect();
-        (it.origin.clone(), shape.join("/"), it.method.clone())
+        let shape = (it.origin.clone(), shape.join("/"));
+        (shape, it.method.clone(), it.operation.clone())
     };
-    let mut left: BTreeMap<(String, String, Option<String>), (Named, S)> = BTreeMap::new();
+    let mut left = BTreeMap::new();
     let (valued, fixed): (Vec<_>, Vec<_>) = named
         .into_iter()
         .partition(|(it, _)| it.parts().iter().any(|part| part.contains('{')));
@@ -350,7 +357,9 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
     let mut taken: HashMap<String, HashMap<Vec<String>, BTreeSet<Option<String>>>> = HashMap::new();
     for (it, from) in fixed {
         let at = (it.origin.clone(), it.parts());
-        let is_one = if it.whole {
+        let is_one = if it.operation.is_some() {
+            false
+        } else if it.whole {
             let method = it.method.as_ref();
             let methods = called.get(&at);
             methods.is_some_and(|all| method.is_none_or(|method| all.contains(method)))
@@ -398,24 +407,26 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
             false => ((size, ""), Unbounded),
         };
         let mut paths = by_size.range((Included(paths.0), paths.1));
-        let was_called = paths.any(|((_, origin), paths)| {
-            paths.iter().any(|(path, methods)| {
-                let before = path.len() - size;
-                let is_at = |at: usize| {
-                    let mut methods = methods.iter();
-                    fits(&parts, &path[at..])
-                        && (at < before
-                            || methods.any(|method| {
-                                it.method.as_ref().is_none_or(|it| it == method)
-                                    && !is_taken(&it.origin, &path[at..], method)
-                                    && !is_taken(origin, path, method)
-                            }))
-                };
-                // With a slash at its end it is a part from anywhere in a path.
-                let within = it.path.ends_with('/') && (0..before).any(is_at);
-                within || is_at(before) || is_at(0)
-            })
-        });
+        let is_path = it.operation.is_none();
+        let was_called = is_path
+            && paths.any(|((_, origin), paths)| {
+                paths.iter().any(|(path, methods)| {
+                    let before = path.len() - size;
+                    let is_at = |at: usize| {
+                        let mut methods = methods.iter();
+                        fits(&parts, &path[at..])
+                            && (at < before
+                                || methods.any(|method| {
+                                    it.method.as_ref().is_none_or(|it| it == method)
+                                        && !is_taken(&it.origin, &path[at..], method)
+                                        && !is_taken(origin, path, method)
+                                }))
+                    };
+                    // With a slash at its end it is a part from anywhere in a path.
+                    let within = it.path.ends_with('/') && (0..before).any(is_at);
+                    within || is_at(before) || is_at(0)
+                })
+            });
         if budget.get() == 0 {
             break;
         }
@@ -425,14 +436,12 @@ fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, b
     }
     let with_method: BTreeSet<_> = left
         .keys()
-        .filter(|(.., method)| method.is_some())
-        .map(|(origin, path, _)| (origin.clone(), path.clone()))
+        .filter(|(_, method, _)| method.is_some())
+        .map(|(shape, ..)| shape.clone())
         .collect();
     let left = left
         .into_iter()
-        .filter(|((origin, path, method), _)| {
-            method.is_some() || !with_method.contains(&(origin.clone(), path.clone()))
-        })
+        .filter(|((shape, method, _), _)| method.is_some() || !with_method.contains(shape))
         .map(|(_, it)| it)
         .collect();
     (left, budget.get() > 0)
@@ -487,7 +496,7 @@ impl Row {
         {
             return None;
         }
-        let origin = canonical_origin(&format!("{}://{}", record.scheme, record.host))?;
+        let origin = origin_of(record)?;
         if !in_scope && !imported.contains(&origin) {
             return None;
         }
@@ -503,14 +512,17 @@ impl Row {
                 || matches!(request_kind(record), "script" | "static"),
             path: path.to_string(),
             is_unfilled: has_unfilled_name(path),
-            graphql: record.graphql.clone().filter(|_| in_scope),
-            is_untold: in_scope
-                && record.graphql.is_none()
+            graphql: record.graphql.clone(),
+            is_untold: record.graphql.is_none()
                 && record.request.body_size > 0
                 && (record.request.content_type.as_deref()).is_some_and(|it| it.contains("json")),
             origin,
         })
     }
+}
+
+fn origin_of(record: &TransactionRecord) -> Option<String> {
+    canonical_origin(&format!("{}://{}", record.scheme, record.host))
 }
 
 impl Source {
@@ -558,6 +570,10 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let (include, exclude) = session.runtime.scope_lists().await;
     let definitions = crate::import::definitions::of(session).await;
     let imported = definitions.iter().flat_map(|it| &it.endpoints);
+    let operations = imported.clone().filter(|it| it.operation.is_some());
+    let operations: HashSet<_> = operations
+        .map(|it| (it.origin.clone(), it.path.clone()))
+        .collect();
     let imported: BTreeSet<_> = imported.map(|it| it.origin.clone()).collect();
     let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
     let rows = session
@@ -571,7 +587,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let mut known = BTreeSet::new();
     let mut newest: HashMap<String, (bool, Uuid)> = HashMap::new();
     let mut sources: HashMap<(String, String), (Uuid, Source)> = HashMap::new();
-    // The path that GraphQL last went to at each origin, and its operations.
+    // The path that GraphQL last went to at each origin in Scope, and the
+    // operations of each origin.
     let mut asked_at: BTreeMap<String, (String, Uuid)> = BTreeMap::new();
     let (mut asked, mut untold) = (HashSet::new(), Vec::new());
     let mut loaded = HashSet::new();
@@ -593,8 +610,11 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             sources.insert(key, (id, source));
         }
         if let Some(graphql) = row.graphql {
-            asked.extend(graphql.names);
-            asked_at.insert(row.origin.clone(), (row.path, id));
+            let names = graphql.names.into_iter();
+            asked.extend(names.map(|name| (row.origin.clone(), name)));
+            if row.in_scope {
+                asked_at.insert(row.origin.clone(), (row.path, id));
+            }
         } else if row.is_untold {
             untold.push((row.origin.clone(), row.path, id));
         }
@@ -691,16 +711,18 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let ((named, (written, left), missing, size), unread) = named.unwrap_or_default();
     partial |= size > MAX_NAMED || missing.partial.get() || left == 0;
     let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
-    untold.retain(|(origin, path, _)| is_graphql(origin, path));
-    let untold = untold.into_iter().map(|(.., id)| id).collect();
+    let untold = untold.into_iter().filter_map(|(origin, path, id)| {
+        let is_one = is_graphql(&origin, &path) || operations.contains(&(origin, path));
+        is_one.then_some(id)
+    });
     let tell = |asked: &mut HashSet<_>, record: &TransactionRecord| {
-        asked.extend(
-            graphql::of_record(record)
-                .into_iter()
-                .flat_map(|it| it.names),
-        );
+        let names = graphql::of_record(record).map(|it| it.names);
+        let origin = origin_of(record).unwrap_or_default();
+        let names = names.into_iter().flatten();
+        asked.extend(names.map(|name| (origin.clone(), name)));
     };
-    let told = session.store.visit_these(untold, asked, tell).await;
+    let told = session.store.visit_these(untold.collect(), asked, tell);
+    let asked = told.await.map(|(asked, _)| asked);
     let listed = definitions.iter().map(|it| Imported {
         id: it.id,
         name: it.name.clone(),
@@ -710,6 +732,11 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     // What the person brought in stands before what a script says of the same.
     let all = definitions.into_iter().zip(&listed);
     let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
+    // Nothing is said of an operation when it could have been called.
+    let all = all.filter(|(it, _)| {
+        let one = it.operation.clone().map(|name| (it.origin.clone(), name));
+        one.is_none_or(|one| asked.as_ref().is_some_and(|asked| !asked.contains(&one)))
+    });
     let (left, is_all) = not_called(all.chain(named).collect(), &called);
     partial |= !is_all;
     let mut scripts = missing.scripts;
@@ -724,7 +751,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             origin: it.origin,
             method: it.method,
             path: it.path,
-            operation: None,
+            operation: it.operation,
             named_in,
             named_in_sequence: row.map(|row| row.0),
             named_in_url: match (row, definition) {
@@ -736,10 +763,16 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         }
     });
     let mut endpoints: Vec<_> = endpoints.collect();
-    // Nothing is said of an operation when it could have been called, or when
-    // no request says where GraphQL goes.
-    let left = told.filter(|_| !asked_at.is_empty());
-    let left = left.map(|(asked, _)| graphql::not_called(written, &asked));
+    let of_a_file: HashSet<_> = endpoints
+        .iter()
+        .filter_map(|it| Some((it.origin.clone(), it.operation.clone()?)))
+        .collect();
+    // Nor of one in a script when no request says where GraphQL goes. One to a
+    // host out of Scope does not.
+    let left = asked.filter(|_| !asked_at.is_empty()).map(|mut asked| {
+        asked.retain(|(origin, _)| asked_at.contains_key(origin));
+        graphql::not_called(written, &asked.into_iter().map(|(_, name)| name).collect())
+    });
     let (paths, mut size) = (endpoints.len(), 0);
     for (operation, body, id) in left.into_iter().flatten() {
         size += body.as_ref().map_or(graphql::LONGEST_TEXT, String::len);
@@ -760,6 +793,9 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         else {
             continue;
         };
+        if of_a_file.contains(&(origin.clone(), operation.clone())) {
+            continue;
+        }
         let Some(body) = body else {
             partial = true;
             continue;

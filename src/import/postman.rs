@@ -6,7 +6,10 @@ use std::{cell::Cell, collections::HashMap};
 use serde_json::{json, Value};
 use url::Url;
 
-use crate::not_called::{Described, Named};
+use crate::{
+    graphql,
+    not_called::{Described, Named},
+};
 
 /// How long a text can get by its variables, each of which can name others.
 const MAX_TEXT_BYTES: usize = 256 * 1024;
@@ -175,6 +178,8 @@ fn endpoint(
         }
         _ => {}
     }
+    let asks = graphql::of(&sent.path, &sent.body);
+    named.operation = asks.and_then(|it| it.names.into_iter().next());
     named.request = Some(sent);
     Some(named)
 }
