@@ -315,3 +315,23 @@ test('a target of its own can be taken off, so that the request goes to its host
   assert.equal(f.model().effectiveTarget, 'https://example.com:8080');
   assert.equal(f.state.fuzzerDraftVersion, 1); assert.equal(f.saves, 1);
 });
+
+test('the URL in the request line decides the transport only where the request goes to it', () => {
+  const f = fixture();
+  const line = (scheme, host) => { f.state.fuzzerRequestText = `GET ${scheme}://internal.example.com/a?x=§1§ HTTP/1.1\n${host}\n\n`; };
+  for (const scheme of ['http', 'https']) {
+    line(scheme, 'Host: shop.example.com');
+    f.c.renderFuzzerTransport();
+    assert.equal(f.nodes.fuzzerTransportSelect.disabled, false, scheme);
+    assert.equal(f.nodes.fuzzerTransportHelp.textContent, '', scheme);
+    for (const host of ['Host: internal.example.com', 'X-A: 1']) {
+      line(scheme, host);
+      f.c.renderFuzzerTransport();
+      assert.equal(f.nodes.fuzzerTransportSelect.disabled, true, `${scheme} ${host}`);
+      assert.equal(f.nodes.fuzzerTransportSelect.value, scheme);
+    }
+  }
+  line('https', 'Host: shop.example.com');
+  assert.equal(f.c.setFuzzerTransport('http'), true);
+  assert.equal(f.c.parseFuzzerRequestTemplate(f.state.fuzzerRequestText).scheme, 'http');
+});

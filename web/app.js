@@ -23065,8 +23065,7 @@ function fuzzerTransportState(raw = fuzzerRequestTextForAction(), template = und
     const target = activeFuzzerTargetForRequest(raw);
     const scheme = target?.scheme || template.scheme;
     if (scheme !== "http" && scheme !== "https") throw new Error("Invalid transport");
-    const firstLine = splitRawHttpMessage(raw).head.split("\n").find(line => line.length > 0) || "";
-    if (!target && /^\S+\s+https?:\/\//i.test(firstLine)) {
+    if (!target && requestUrlTarget(state.fuzzerBaseRequest, raw)) {
       return { scheme, disabled: true, help: "To change transport, edit http:// or https:// in the request URL.", target: null };
     }
     return { scheme, disabled: false, help: "", target };
