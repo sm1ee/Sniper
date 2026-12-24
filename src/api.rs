@@ -5836,8 +5836,26 @@ async fn rescan_findings(
             chrono::Utc::now(),
         )
     };
+    // Neither is there right after a start, nor when its file cannot be read. What
+    // the rescan does not look for it must not take away.
+    let known = state.vulndata.index();
+    let mut not_looked_for = Vec::new();
+    if known.is_none() && config.is_rule_enabled(crate::vulndata::findings::CATEGORY) {
+        not_looked_for.push(crate::vulndata::findings::RULE_PREFIX);
+    }
+    // Before the set: the state changes last.
+    let library = state.templates.status();
+    let passive_templates = state.templates.passive_set();
+    let is_unread = match library.state {
+        crate::templates::library::TaskState::Loading => true,
+        crate::templates::library::TaskState::Idle => false,
+        _ => library.library.is_none(),
+    };
+    if passive_templates.is_none() && is_unread {
+        not_looked_for.push(crate::templates::PASSIVE_RULE_PREFIX);
+    }
     // Disabling a noisy template and rescanning is how its findings go away.
-    let rescan_templates = match state.templates.passive_set() {
+    let rescan_templates = match passive_templates {
         Some(set) => {
             let (include, exclude) = session.runtime.scope_lists().await;
             Some(crate::scanner::RescanTemplates {
@@ -5850,7 +5868,7 @@ async fn rescan_findings(
     };
     let rescan = crate::scanner::Rescan::new(config)
         .with_templates(rescan_templates)
-        .with_known_vulnerabilities(state.vulndata.index())
+        .with_known_vulnerabilities(known)
         .with_history(Some(Arc::clone(&session.store)))
         .with_scope(session.runtime.scope_lists().await);
     let rules = rescan.rules();
@@ -5895,6 +5913,7 @@ async fn rescan_findings(
             (finding.found_at >= started_at && !scanned.contains(&finding.record_id))
                 || finding.outlives_rescan()
                 || finding.hidden
+                || (not_looked_for.iter()).any(|prefix| finding.rule_id.starts_with(prefix))
         })
         .cloned()
         .collect();
@@ -28367,6 +28386,76 @@ mod tests {
         drop(session);
         drop(state);
         let _ = std::fs::remove_dir_all(path);
+    }
+
+    // Right after a start neither is read yet, and a file that is broken never
+    // is. A rescan then took these findings away and saved that, without a word.
+    #[tokio::test]
+    async fn a_rescan_keeps_the_findings_that_it_cannot_look_for() {
+        let config = test_app_config("findings-rescan-unread");
+        let data_dir = config.data_dir.clone();
+        // No file, so the library cannot be read.
+        std::fs::create_dir_all(data_dir.join("templates/templates.json")).unwrap();
+        let state = Arc::new(AppState::new(config).unwrap());
+        let of_library = |task| state.templates.status().state == task;
+        for _ in 0..3_000 {
+            if !of_library(crate::templates::library::TaskState::Loading) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(of_library(crate::templates::library::TaskState::Failed));
+        assert!(state.vulndata.index().is_none());
+
+        let session = state.session().await;
+        let mut config = session.scanner.get_config().await;
+        config.enabled = true;
+        session.scanner.update_config(config.clone()).await;
+        let record = test_replay_response_record("/", 200);
+        let record_id = record.id;
+        session.store.insert(record).await;
+        for rule_id in ["known-cve:jquery", "nuclei-passive:example-detect", "gone"] {
+            let finding = crate::scanner::ScannerFinding {
+                id: Uuid::new_v4(),
+                record_id,
+                found_at: Utc::now() - chrono::Duration::hours(1),
+                rule_id: rule_id.to_string(),
+                severity: crate::scanner::Severity::Low,
+                category: "header".to_string(),
+                title: rule_id.to_string(),
+                detail: String::new(),
+                evidence: String::new(),
+                scheme: "https".to_string(),
+                host: "example.com".to_string(),
+                path: "/".to_string(),
+                location: None,
+                check: None,
+                hidden: false,
+                also_at: Vec::new(),
+            };
+            session.scanner.push(finding).await;
+        }
+        let rescan = || async {
+            let query = Query(super::SessionWriteQuery {
+                session_id: None,
+                expected_active_session_id: None,
+            });
+            let response = super::rescan_findings(State(state.clone()), query).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let findings = session.scanner.list(None).await;
+            let mut rules: Vec<_> = findings.into_iter().map(|it| it.rule_id).collect();
+            rules.sort();
+            rules
+        };
+        let both = ["known-cve:jquery", "nuclei-passive:example-detect"];
+        assert_eq!(rescan().await, both);
+        // A rule that is off is how its findings go away.
+        config.rules.insert("known_cve".to_string(), false);
+        session.scanner.update_config(config).await;
+        assert_eq!(rescan().await, both[1..]);
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
