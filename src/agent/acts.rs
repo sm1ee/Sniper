@@ -446,11 +446,20 @@ fn switch(what: &str, body: &Value) -> Act {
     )
 }
 
-/// The templates a call names, by id or by what they have in common.
+/// The templates a call names, by id or by what they have in common. Of the two
+/// its route takes the filter, and all that has it: no page of the list.
 fn templates(body: &Value) -> String {
-    match &body["ids"] {
-        Value::Null => shown(&body["filter"]),
-        ids => shown(ids),
+    let mut filter = body["filter"].clone();
+    let Some(fields) = filter.as_object_mut() else {
+        return shown(&body["ids"]);
+    };
+    for name in ["limit", "offset", "sort", "direction"] {
+        fields.remove(name);
+    }
+    fields.retain(|_, value| value != "");
+    match shown(&filter) {
+        nothing if nothing.is_empty() => "Every template".to_string(),
+        filter => filter,
     }
 }
 
@@ -887,7 +896,7 @@ fn scan(state: &AppState, body: &Value) -> Result<Act, String> {
         .collect::<Result<Vec<_>, _>>()?;
     let targets = scan.targets.join(", ");
     let templates = match scan.ids.is_empty() {
-        true => format!("Templates: {}", shown(&body["filter"])),
+        true => format!("Templates: {}", templates(body)),
         false => format!("Templates ({}): {}", scan.ids.len(), scan.ids.join(", ")),
     };
     let mut detail = format!(

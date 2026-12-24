@@ -15337,6 +15337,31 @@ mod tests {
                 "Turn passive checks off?",
                 "tag: waf",
             ),
+            // The route takes the filter of the two, and all that it finds.
+            (
+                "/api/templates/auto/templates",
+                serde_json::json!({
+                    "enabled": true, "ids": ["git-config"],
+                    "filter": { "severity": "high", "limit": 1, "offset": 3 },
+                }),
+                "Turn templates on for Auto scan?",
+                "severity: high",
+            ),
+            (
+                "/api/templates/passive",
+                serde_json::json!({ "enabled": true, "filter": { "search": "" } }),
+                "Turn passive checks on?",
+                "Every template",
+            ),
+            (
+                "/api/templates/scans",
+                serde_json::json!({
+                    "targets": ["https://shop.example.com"], "filter": { "tag": "waf", "limit": 1 },
+                    "acknowledged": true, "max_requests": 10, "rate": 2,
+                }),
+                "Scan https://shop.example.com?",
+                "Templates: tag: waf\nAt most 10 requests, 2 a second",
+            ),
         ] {
             let mut body = body;
             // The relay's routes take it in the address alone.
