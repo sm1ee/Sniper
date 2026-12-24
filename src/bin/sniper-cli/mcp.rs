@@ -2556,6 +2556,101 @@ mod tests {
         assert!(text.contains("browser_read with from=18"));
     }
 
+    // Sniper reads the text on a card by itself. Where the two read one text in
+    // two ways, a yes would send nothing.
+    #[test]
+    fn a_tab_sends_the_request_that_its_card_showed() {
+        use sniper::{agent::shown::Written, api::names_a_server};
+
+        let base = |host: &str, encoding: &BodyEncoding| EditableRequest {
+            scheme: "http".to_string(),
+            host: host.to_string(),
+            method: "PUT".to_string(),
+            path: "/base".to_string(),
+            headers: Vec::new(),
+            body: "a body that the text no longer has".to_string(),
+            body_encoding: encoding.clone(),
+            preview_truncated: true,
+        };
+        let texts = [
+            "GET / HTTP/1.1\nHost: example.com",
+            "GET /a?b=c d HTTP/2\nhost: example.com:443\n\n",
+            "\n\r\nget /a http/1.0\r\nHost:example.com\r\n\r\nQUJD\r\n\r\nQUJD",
+            "POST /a HTTP/1.1\nHost:  example.com \nX-Empty:\nX: a: b\t\r\n\nQUJD",
+            "POST /a\nHost: example.com:8080\nContent-Length: 3\n\nQUJD",
+            "GET /a HTTP/1.1\nHost: [::1]:8080\n\n\n",
+            "GET /a HTTP/1.1\nHost: Example.com\nHost: other.example.com",
+            "GET /a HTTP/1.1\nHost: a b\n",
+            "GET /a HTTP/1.1\nHost: {{host}}\n",
+            "GET /a HTTP/1.1\nX: no host",
+            "GET /a HTTP/3\nHost: example.com",
+            "GET\nHost: example.com",
+            "GET http://example.com:8080/a HTTP/1.1\nHost: example.com:8080",
+            "GET https://EXAMPLE.com/a HTTP/1.1\nHost: example.com",
+            "GET http://example.com/a HTTP/1.1",
+            "GET http://example.com/a HTTP/1.1\nHost: other.example.com",
+            "GET http://example.com/a HTTP/1.1\nHost: a b",
+            "GET //example.com/a HTTP/1.1\nHost: other.example.com",
+            "GET /a HTTP/1.1\n\u{e9}: \u{ac00}\nHost: example.com\n\n\u{ac00}",
+        ];
+        let targets = [
+            ("", "", ""),
+            ("https", "", ""),
+            ("", "", "8443"),
+            ("https", "example.com", "443"),
+            ("http", "EXAMPLE.com", ""),
+            ("http", "127.0.0.1", "8080"),
+            ("http", "::1", "8080"),
+        ];
+        let mut sent = Vec::new();
+        for text in texts {
+            for (scheme, host, port) in targets {
+                for (base_host, encoding) in [
+                    ("example.com", BodyEncoding::Utf8),
+                    ("base.example.com:81", BodyEncoding::Base64),
+                    ("", BodyEncoding::Utf8),
+                ] {
+                    for mode in ["", "HTTP/2", "http/1.0", "auto"] {
+                        let tab = ReplayTabState {
+                            base_request: Some(base(base_host, &encoding)),
+                            request_text: text.to_string(),
+                            http_version_mode: mode.to_string(),
+                            target_scheme: scheme.to_string(),
+                            target_host: host.to_string(),
+                            target_port: port.to_string(),
+                            ..Default::default()
+                        };
+                        // One that has nowhere to go is not sent.
+                        let going = outgoing(&tab);
+                        let going = going
+                            .ok()
+                            .filter(|going| names_a_server(&going.request.host));
+                        sent.extend(going.map(|going| (tab, going)));
+                    }
+                }
+            }
+        }
+        assert!(sent.len() > 1000, "{}", sent.len());
+        let is = |tab: &ReplayTabState, going: &Outgoing| {
+            let (target, version) = (going.target.as_ref(), going.http_version.as_deref());
+            Written::of(tab).is(&going.request, target, version)
+        };
+        for (tab, going) in &sent {
+            let (text, base) = (&tab.request_text, &tab.base_request);
+            assert!(is(tab, going), "{text:?} {base:?} {:?}", going.target);
+        }
+        // What two texts send is one only where all of it is.
+        let (first, _) = &sent[0];
+        let same = |other: &Outgoing| {
+            let own = outgoing(first).unwrap();
+            let whole = |it: &Outgoing| (it.request.clone(), it.http_version.clone());
+            whole(&own) == whole(other)
+        };
+        for (_, going) in &sent {
+            assert!(same(going) || !is(first, going), "{:?}", going.request);
+        }
+    }
+
     #[test]
     fn a_search_that_shows_a_part_says_how_to_go_on() {
         let hit = |sequence: u64| {

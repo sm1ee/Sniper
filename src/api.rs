@@ -1310,7 +1310,7 @@ fn format_authority_for_origin(host: &str, port: u16, scheme: &str) -> String {
     }
 }
 
-fn authorities_equivalent_for_origin(left: &str, right: &str, scheme: &str) -> bool {
+pub(crate) fn authorities_equivalent_for_origin(left: &str, right: &str, scheme: &str) -> bool {
     let left = authority_to_origin_parts(left, scheme);
     let right = authority_to_origin_parts(right, scheme);
     matches!((left, right), (Some(left), Some(right)) if left == right)
@@ -9617,10 +9617,17 @@ async fn send_replay(
             let mut request = Outgoing::new(&payload.request, payload.target.as_ref());
             request.holds_another = proxy::can_hold_another(&state, &payload.request).await;
             let scope = session.runtime.scope_lists().await;
-            match state
+            let taken = state
                 .agents
-                .take_grant(token, session.id(), grant, &request, &scope)
-            {
+                .take_grant(token, session.id(), grant, &request, &scope);
+            let taken = taken.and_then(|(agent, shown)| {
+                if let Some(shown) = &shown {
+                    let target = payload.target.as_ref();
+                    shown.lets_out(&payload.request, target, http_version.as_deref())?;
+                }
+                Ok((agent, shown.is_some()))
+            });
+            match taken {
                 // A rule can still make one of it, which no card has shown.
                 Ok((agent, true)) if request.holds_another => {
                     proxy::SentFrom::AgentAllowed(agent.name())
@@ -10033,28 +10040,29 @@ async fn answer_agent(
     // older one: a tab with an edit under way does not take what the agent
     // changed in it.
     let card = state.agents.waiting_tab(payload.session_id, payload.item);
+    let mut tab = None;
     if let (Some(id), false) = (card, matches!(payload.answer, Answer::Skip)) {
         let session =
             ok_or_return!(resolve_session_for_required_id(&state, Some(payload.session_id)).await);
         let tabs = session.workspace.snapshot().await.replay.tabs;
-        let stored = tabs
-            .into_iter()
-            .find(|tab| tab.id == id)
-            .map(|tab| ShownRequest {
-                request_text: tab.request_text,
-                target_scheme: tab.target_scheme,
-                target_host: tab.target_host,
-                target_port: tab.target_port,
-            });
+        tab = tabs.into_iter().find(|tab| tab.id == id);
+        let stored = tab.as_ref().map(|tab| ShownRequest {
+            request_text: tab.request_text.clone(),
+            target_scheme: tab.target_scheme.clone(),
+            target_host: tab.target_host.clone(),
+            target_port: tab.target_port.clone(),
+        });
         if stored != payload.shown {
             let why = "The request changed. Look at it again before it is sent.";
             return (StatusCode::CONFLICT, why).into_response();
         }
     }
-    if state
-        .agents
-        .answer(payload.session_id, payload.item, payload.answer)
-    {
+    if state.agents.answer_tab(
+        payload.session_id,
+        payload.item,
+        payload.answer,
+        tab.as_ref(),
+    ) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         (StatusCode::CONFLICT, "This request no longer waits.").into_response()
@@ -12896,6 +12904,37 @@ mod tests {
         }
     }
 
+    /// Leaves a request in the Replay tab "tab", alone there: what the window
+    /// says that a card for it shows.
+    async fn leave_in_a_tab(state: &AppState, request: &EditableRequest) -> serde_json::Value {
+        let session = state.session().await;
+        let EditableRequest { method, path, .. } = request;
+        let (host, port) = request.host.split_once(':').unwrap();
+        let headers = request.headers.iter();
+        let headers: String = headers
+            .map(|header| format!("{}: {}\n", header.name, header.value))
+            .collect();
+        let tab = ReplayTabState {
+            id: "tab".to_string(),
+            request_text: format!("{method} {path} HTTP/1.1\n{headers}\n{}", request.body),
+            target_scheme: request.scheme.clone(),
+            target_host: host.to_string(),
+            target_port: port.to_string(),
+            base_request: Some(request.clone()),
+            ..Default::default()
+        };
+        let shown = serde_json::json!({
+            "request_text": tab.request_text, "target_scheme": tab.target_scheme,
+            "target_host": tab.target_host, "target_port": tab.target_port,
+        });
+        let mut workspace = session.workspace.snapshot().await;
+        workspace.session_id = Some(session.id());
+        workspace.replay.tabs = vec![tab];
+        let saved = state.replace_workspace_state_and_persist(&session, workspace);
+        assert!(saved.await.is_ok());
+        shown
+    }
+
     #[tokio::test]
     async fn the_agent_sends_only_what_it_was_let_send() {
         let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
@@ -12908,8 +12947,12 @@ mod tests {
         let mut request = test_editable_request("/orders/1002");
         request.scheme = "http".to_string();
         request.host = upstream.to_string();
+        request.headers[0].value = upstream.to_string();
+        let shown = leave_in_a_tab(&state, &request).await;
         let ask = serde_json::json!({ "tab_id": "tab", "request": request });
-        let send = serde_json::json!({ "session_id": session.id(), "request": request });
+        let send = serde_json::json!({
+            "session_id": session.id(), "request": request, "http_version": "HTTP/1.1",
+        });
         let call = |path: &str, grant: Option<&str>, body: &serde_json::Value| {
             let mut call = client
                 .post(format!("{base}{path}"))
@@ -12944,6 +12987,7 @@ mod tests {
             "session_id": session.id(),
             "item": waiting_card(&state, session.id()).await,
             "answer": "send",
+            "shown": shown,
         });
         for expected in [204, 409] {
             let (status, _) = api_route_json(
@@ -12993,6 +13037,99 @@ mod tests {
         state.agents.stop(session.id());
         assert_eq!(read(&token).await, 403);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The call that sends comes from the agent's run, and need not be the one
+    // that its tool makes.
+    #[tokio::test]
+    async fn a_yes_sends_the_request_of_its_card_and_no_other() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-yes").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let session = it.state.session().await;
+        let mut request = test_editable_request("/orders/1002");
+        request.method = "POST".to_string();
+        request.scheme = "http".to_string();
+        request.host = upstream.to_string();
+        request.headers[0].value = upstream.to_string();
+        request.body = "note".to_string();
+        let shown = leave_in_a_tab(&it.state, &request).await;
+
+        let yes = || async {
+            let ask = serde_json::json!({ "tab_id": "tab", "request": request });
+            let asked = it.call("POST", "/api/agent/ask", ask);
+            let answer = serde_json::json!({
+                "session_id": session.id(),
+                "item": waiting_card(&it.state, session.id()).await,
+                "answer": "send", "shown": shown,
+            });
+            let post = reqwest::Method::POST;
+            let (status, why) =
+                api_route_json(it.state.clone(), post, "/api/agent/answer", answer).await;
+            assert_eq!(status.as_u16(), 204, "{why}");
+            let (status, body) = asked.await.unwrap();
+            assert_eq!(status, 200, "{body}");
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            body["grant"].as_str().unwrap().to_string()
+        };
+        let send = |grant: String, payload: serde_json::Value| {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let call = client
+                .post(format!("{}/api/replay/send", it.base))
+                .header("x-sniper-agent", &it.token)
+                .header("x-sniper-agent-grant", grant)
+                .json(&payload);
+            async move {
+                let response = call.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let same = serde_json::json!({
+            "session_id": session.id(), "request": request, "http_version": "HTTP/1.1",
+        });
+        let elsewhere = serde_json::json!({
+            "scheme": "http", "host": "localhost", "port": upstream.port().to_string(),
+        });
+        let cookie = serde_json::json!([
+            { "name": "host", "value": upstream.to_string() },
+            { "name": "cookie", "value": "a=b" },
+        ]);
+        for (field, value) in [
+            ("/request/method", serde_json::json!("DELETE")),
+            ("/request/path", serde_json::json!("/orders/1003")),
+            ("/request/headers", cookie),
+            ("/request/body", serde_json::json!("another")),
+            ("/request/body_encoding", serde_json::json!("base64")),
+            ("/request/host", serde_json::json!("other.example.com")),
+            ("/target", elsewhere),
+            ("/http_version", serde_json::json!("HTTP/1.0")),
+        ] {
+            let mut other = same.clone();
+            other["target"] = serde_json::Value::Null;
+            *other.pointer_mut(field).unwrap() = value;
+            let (status, why) = send(yes().await, other).await;
+            assert_eq!(status, 403, "{field}: {why}");
+            assert!(
+                why.contains("not the request that the card showed"),
+                "{field}: {why}"
+            );
+        }
+        assert!(session.store.list(&Default::default()).await.is_empty());
+
+        // Another session is told by the token.
+        let made = serde_json::json!({ "name": "Other", "activate": false });
+        let post = reqwest::Method::POST;
+        let (_, made) = api_route_json(it.state.clone(), post, "/api/sessions", made).await;
+        let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+        let mut other = same.clone();
+        other["session_id"] = made["id"].clone();
+        let grant = yes().await;
+        let (status, why) = send(grant.clone(), other).await;
+        assert_eq!(status, 403, "{why}");
+
+        let (status, body) = send(grant, same).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(session.store.list(&Default::default()).await.len(), 1);
     }
 
     /// What the agent's run changes, with a person who answers each card.

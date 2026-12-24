@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::{
     model::{url_as_written, EditableRequest, RequestTargetOverride},
     scope::{is_host_in_scope, normalize_host_for_matching},
+    workspace::ReplayTabState,
 };
 
 pub mod acts;
@@ -29,10 +30,12 @@ mod kept;
 pub mod pictures;
 mod progress;
 mod run;
+pub mod shown;
 
 use acts::{Act, Destination};
 pub use files::File;
 pub use run::{Installed, Message, Model, Place, Read, Turn, KEPT};
+use shown::Written;
 
 /// The programs the panel can talk to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -419,11 +422,30 @@ struct Waiting {
 }
 
 /// What a card showed that the person let through.
-struct Shown {
+#[derive(Debug)]
+pub struct Shown {
     /// The Replay tab. A change has none.
     tab: Option<String>,
+    /// The request in it then. None when the tab was closed.
+    request: Option<Written>,
     /// Whether it said that the body can hold a second request.
     holds_another: bool,
+}
+
+impl Shown {
+    /// The yes is to the request on the card, whoever makes the call that sends
+    /// one. The error is for the agent.
+    pub fn lets_out(
+        &self,
+        request: &EditableRequest,
+        target: Option<&RequestTargetOverride>,
+        http_version: Option<&str>,
+    ) -> Result<(), String> {
+        let its = self.request.as_ref();
+        its.filter(|its| its.is(request, target, http_version))
+            .map(|_| ())
+            .ok_or_else(|| NOT_SHOWN.to_string())
+    }
 }
 
 enum Asked {
@@ -686,6 +708,8 @@ impl Conversation {
 const STOPPED: &str = "Stopped";
 const RUN_ENDED: &str = "This agent run has ended.";
 const ASK_AGAIN: &str = "The person has to allow this request now. Ask again.";
+const NOT_SHOWN: &str = "This is not the request that the card showed, so nothing is sent: ask \
+                         again, and send what the Replay tab has then.";
 
 /// One agent for each session.
 pub struct Agents {
@@ -969,6 +993,17 @@ impl Agents {
 
     /// The person's answer to a card. False when nothing waits under it.
     pub fn answer(&self, session: Uuid, item: u64, answer: Answer) -> bool {
+        self.answer_tab(session, item, answer, None)
+    }
+
+    /// The same for a card that shows a Replay tab, with that tab as they saw it.
+    pub fn answer_tab(
+        &self,
+        session: Uuid,
+        item: u64,
+        answer: Answer,
+        shown: Option<&ReplayTabState>,
+    ) -> bool {
         self.change(|sessions, revision| {
             let Some(conversation) = sessions.get_mut(&session) else {
                 return false;
@@ -994,7 +1029,11 @@ impl Agents {
                 _ => (None, false),
             };
             let id = Uuid::new_v4();
-            let shown = Shown { tab, holds_another };
+            let shown = Shown {
+                tab,
+                request: shown.map(Written::of),
+                holds_another,
+            };
             conversation.grants.insert(id, Some(shown));
             conversation.settle(item, AskState::Sent, revision);
             let _ = waiting.answer.send(Some(id));
@@ -1028,8 +1067,8 @@ impl Agents {
 
     /// Uses up the permission to send, just before the request goes out. The
     /// tab, Scope and the mode can have changed since it was given, so they
-    /// are looked at again as they are now. Whose it is, and whether the person
-    /// let it through on a card. The error is for the agent.
+    /// are looked at again as they are now. Whose it is, and what the person let
+    /// through if there was a card. The error is for the agent.
     pub fn take_grant(
         &self,
         token: &str,
@@ -1037,7 +1076,7 @@ impl Agents {
         grant: Option<Uuid>,
         request: &Outgoing,
         scope: &(Vec<String>, Vec<String>),
-    ) -> Result<(Kind, bool), String> {
+    ) -> Result<(Kind, Option<Shown>), String> {
         if self.session_of(token) != Some(session) {
             return Err(RUN_ENDED.to_string());
         }
@@ -1048,7 +1087,7 @@ impl Agents {
         if request.holds_another && !shown.as_ref().is_some_and(|shown| shown.holds_another) {
             return Err(ASK_AGAIN.to_string());
         }
-        Ok((kind, shown.is_some()))
+        Ok((kind, shown))
     }
 
     /// The same for a change. True when the person let it through on a card.
@@ -1504,7 +1543,8 @@ mod tests {
         assert!(agents
             .take_grant(&token, Uuid::new_v4(), Some(grant), &get, &unset)
             .is_err());
-        assert_eq!(take(Some(grant)), Ok((Kind::Codex, true)));
+        let taken = take(Some(grant)).map(|(kind, shown)| (kind, shown.is_some()));
+        assert_eq!(taken, Ok((Kind::Codex, true)));
         assert!(take(Some(grant)).is_err(), "a grant is good once");
         assert!(!agents.answer(session, card, Answer::Send));
     }

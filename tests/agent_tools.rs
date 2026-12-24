@@ -319,6 +319,32 @@ impl Fixture {
 }
 
 impl Fixture {
+    /// Answers a card as the window does, with the tab that it shows.
+    async fn press(&self, card: u64, answer: Answer) {
+        let lines = self.lines();
+        let (_, what) = lines.into_iter().find(|(id, _)| *id == card).unwrap();
+        let mut body = json!({ "session_id": self.session, "item": card, "answer": match answer {
+            Answer::Send => "send",
+            Answer::SendAndStopAsking => "send_and_stop_asking",
+            Answer::Skip => "skip",
+        }});
+        if let What::Ask { tab_id, .. } = what {
+            let workspace = self.get("/api/workspace-state").await;
+            let tabs = workspace["replay"]["tabs"].as_array().unwrap();
+            let tab = tabs.iter().find(|tab| tab["id"] == *tab_id).unwrap();
+            for field in [
+                "request_text",
+                "target_scheme",
+                "target_host",
+                "target_port",
+            ] {
+                body["shown"][field] = tab[field].clone();
+            }
+        }
+        let answered = self.post("/api/agent/answer", &body).await;
+        assert_eq!(answered.status().as_u16(), 204);
+    }
+
     /// A call that brings up a card: the card, and what the agent is told once
     /// the person has answered.
     async fn asked(
@@ -335,7 +361,7 @@ impl Fixture {
         let card = self.card().await;
         let lines = self.lines();
         let (_, what) = lines.into_iter().find(|(id, _)| *id == card).unwrap();
-        assert!(self.state.agents.answer(self.session, card, answer));
+        self.press(card, answer).await;
         (what, call.await.unwrap())
     }
 
@@ -2025,10 +2051,7 @@ async fn a_request_leaves_when_the_person_lets_it() {
             *text = json!(text.as_str().unwrap().replace("1002", "1003"));
         })
         .await;
-    assert!(fixture
-        .state
-        .agents
-        .answer(fixture.session, card, Answer::Send));
+    fixture.press(card, Answer::Send).await;
     let answer = sending.await.unwrap().unwrap();
     for part in [
         "#2: GET /orders/1003",
@@ -2058,10 +2081,7 @@ async fn a_request_leaves_when_the_person_lets_it() {
 
     let sending = send();
     let card = fixture.card().await;
-    assert!(fixture
-        .state
-        .agents
-        .answer(fixture.session, card, Answer::Skip));
+    fixture.press(card, Answer::Skip).await;
     let refused = sending.await.unwrap().unwrap_err();
     assert!(refused.contains("skipped"), "{refused}");
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
@@ -2083,10 +2103,7 @@ async fn a_request_leaves_with_its_body() {
     assert!(text.contains("Content-Length: 10"), "{text}");
     let sending = tokio::spawn(async move { tools.call("replay_send", json!({ "tab": 1 })).await });
     let card = fixture.card().await;
-    fixture
-        .state
-        .agents
-        .answer(fixture.session, card, Answer::Send);
+    fixture.press(card, Answer::Send).await;
     let answer = sending.await.unwrap().unwrap();
     assert!(answer.contains("found name=alice"), "{answer}");
 }
@@ -3677,8 +3694,7 @@ async fn the_agent_changes_no_tab_that_a_card_shows() {
     assert_eq!(save(0, "custom_label", json!("Mine")).await.0, 200);
     let another = save(1, "request_text", json!("GET /orders/2 HTTP/1.1")).await;
     assert_eq!(another.0, 200, "{}", another.1);
-    let agents = &fixture.state.agents;
-    assert!(agents.answer(fixture.session, card, Answer::Send));
+    fixture.press(card, Answer::Send).await;
     let sent = sending.await.unwrap().unwrap();
     assert!(sent.contains("order 1"), "{sent}");
     assert_eq!(save(0, "target_port", json!("1")).await.0, 200);
@@ -3702,7 +3718,7 @@ async fn the_agent_changes_no_tab_that_a_card_shows() {
             workspace["replay"]["tabs"][0]["request_text"] = json!(held)
         })
         .await;
-    assert!(agents.answer(fixture.session, card, Answer::Send));
+    fixture.press(card, Answer::Send).await;
     let refused = sending.await.unwrap().unwrap_err();
     assert!(refused.contains("Ask again"), "{refused}");
     assert_eq!(fixture.seen.lock().unwrap().len(), seen);
