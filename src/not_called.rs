@@ -9,6 +9,7 @@ pub(crate) mod scripts;
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    ops::Bound::{Included, Unbounded},
     sync::Arc,
 };
 
@@ -41,6 +42,9 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// What they may name together, about in bytes, and what the bodies of their
 /// GraphQL may take: one text of 100 KB can come to 100 MB.
 const MAX_NAMED: usize = if cfg!(test) { 1024 * 1024 } else { MAX_BYTES };
+/// Parts of paths that are compared for one list, about a second of work: a
+/// script can name a million paths with a value in them.
+const MOST_COMPARED: usize = if cfg!(test) { 100_000 } else { 200_000_000 };
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -309,7 +313,7 @@ fn server(of: &Value) -> Option<String> {
 /// One of each that a file lists: a collection can have an endpoint many times.
 pub(crate) fn distinct(named: Vec<Named>) -> Vec<Named> {
     let named = named.into_iter().map(|it| (it, ())).collect();
-    let left = not_called(named, &Called::new()).into_iter();
+    let left = not_called(named, &Called::new()).0.into_iter();
     left.map(|(it, ())| it).collect()
 }
 
@@ -317,53 +321,106 @@ pub(crate) fn distinct(named: Vec<Named>) -> Vec<Named> {
 type Called = BTreeMap<(String, Vec<String>), BTreeSet<String>>;
 
 /// Without what was called, what is only an address that called paths start
-/// with, and what is there twice.
-fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> Vec<(Named, S)> {
-    let fits = |named: &[String], called: &[String]| {
-        let mut both = named.iter().zip(called);
-        both.all(|(named, called)| named.contains('{') || named == called)
-    };
-    let was_called = |it: &Named, parts: &[String]| {
-        called.iter().any(|((origin, called), methods)| {
-            if it.whole {
-                let method = it.method.as_ref();
-                return *origin == it.origin
-                    && method.is_none_or(|method| methods.contains(method))
-                    && called.len() == parts.len()
-                    && fits(parts, called);
-            }
-            let Some(before) = called.len().checked_sub(parts.len()) else {
-                return false;
-            };
-            // With a slash at its end it is a part from anywhere in a path.
-            let within = it.path.ends_with('/') && (0..before).any(|at| fits(parts, &called[at..]));
-            within || fits(parts, &called[before..]) || fits(parts, called)
-        })
-    };
-    let mut left: BTreeMap<(String, String, Option<String>), (Named, S)> = BTreeMap::new();
-    for (it, from) in named {
-        let parts = it.parts();
-        if was_called(&it, &parts) {
-            continue;
-        }
+/// with, and what is there twice. The second is whether that is all: a name that
+/// `MOST_COMPARED` leaves no room for is in no list.
+fn not_called<S>(named: Vec<(Named, S)>, called: &Called) -> (Vec<(Named, S)>, bool) {
+    let key = |it: &Named, parts: &[String]| {
         let shape: Vec<_> = parts
             .iter()
             .map(|part| if part.contains('{') { "{}" } else { part })
             .collect();
-        let key = (it.origin.clone(), shape.join("/"), it.method.clone());
-        left.entry(key).or_insert((it, from));
+        (it.origin.clone(), shape.join("/"), it.method.clone())
+    };
+    let mut left: BTreeMap<(String, String, Option<String>), (Named, S)> = BTreeMap::new();
+    let (valued, fixed): (Vec<_>, Vec<_>) = named
+        .into_iter()
+        .partition(|(it, _)| it.parts().iter().any(|part| part.contains('{')));
+
+    // Next to a path without a value, in their order, are those that start with
+    // it, so it is compared with one alone. From behind it is the same.
+    let from_the_start = called.keys().map(|(_, path)| path.iter().collect());
+    let from_the_start: BTreeSet<Vec<_>> = from_the_start.collect();
+    let from_behind = called.keys().map(|(_, path)| path.iter().rev().collect());
+    let from_behind: BTreeSet<Vec<_>> = from_behind.collect();
+    let starts_one = |paths: &BTreeSet<Vec<&String>>, name: Vec<&String>| {
+        let next = paths.range::<Vec<_>, _>(&name..).next();
+        next.is_some_and(|path| path.starts_with(&name))
+    };
+    for (it, from) in fixed {
+        let at = (it.origin.clone(), it.parts());
+        let was_called = if it.whole {
+            let method = it.method.as_ref();
+            let methods = called.get(&at);
+            methods.is_some_and(|all| method.is_none_or(|method| all.contains(method)))
+        } else {
+            starts_one(&from_the_start, at.1.iter().collect())
+                || starts_one(&from_behind, at.1.iter().rev().collect())
+        };
+        if !was_called {
+            left.entry(key(&it, &at.1)).or_insert((it, from));
+        }
+    }
+
+    let mut by_size: BTreeMap<(usize, &str), Vec<_>> = BTreeMap::new();
+    for ((origin, path), methods) in called {
+        let same = by_size.entry((path.len(), origin)).or_default();
+        same.push((path.as_slice(), methods));
+    }
+    let budget = Cell::new(MOST_COMPARED);
+    let fits = |named: &[String], called: &[String]| {
+        let mut both = named.iter().zip(called);
+        both.all(|(named, called)| {
+            let has_budget = budget.get() > 0;
+            budget.set(budget.get().saturating_sub(1));
+            has_budget && (named.contains('{') || named == called)
+        })
+    };
+    for (it, from) in valued {
+        let parts = it.parts();
+        let key = key(&it, &parts);
+        if left.contains_key(&key) {
+            continue;
+        }
+        let size = parts.len();
+        let paths = match it.whole {
+            true => ((size, &*it.origin), Included((size, &*it.origin))),
+            false => ((size, ""), Unbounded),
+        };
+        let mut paths = by_size.range((Included(paths.0), paths.1));
+        let was_called = paths.any(|(_, paths)| {
+            paths.iter().any(|(path, methods)| {
+                if it.whole {
+                    let method = it.method.as_ref();
+                    return method.is_none_or(|method| methods.contains(method))
+                        && fits(&parts, path);
+                }
+                let before = path.len() - size;
+                // With a slash at its end it is a part from anywhere in a path.
+                let within =
+                    it.path.ends_with('/') && (0..before).any(|at| fits(&parts, &path[at..]));
+                within || fits(&parts, &path[before..]) || fits(&parts, path)
+            })
+        });
+        if budget.get() == 0 {
+            break;
+        }
+        if !was_called {
+            left.insert(key, (it, from));
+        }
     }
     let with_method: BTreeSet<_> = left
         .keys()
         .filter(|(.., method)| method.is_some())
         .map(|(origin, path, _)| (origin.clone(), path.clone()))
         .collect();
-    left.into_iter()
+    let left = left
+        .into_iter()
         .filter(|((origin, path, method), _)| {
             method.is_some() || !with_method.contains(&(origin.clone(), path.clone()))
         })
         .map(|(_, it)| it)
-        .collect()
+        .collect();
+    (left, budget.get() > 0)
 }
 
 /// A row of History, for what this list wants of it.
@@ -638,7 +695,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     // What the person brought in stands before what a script says of the same.
     let all = definitions.into_iter().zip(&listed);
     let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
-    let left = not_called(all.chain(named).collect(), &called);
+    let (left, is_all) = not_called(all.chain(named).collect(), &called);
+    partial |= !is_all;
     let mut scripts = missing.scripts;
     let endpoints = left.into_iter().map(|(it, by)| {
         let (named_in, definition) = match by {
@@ -895,6 +953,7 @@ mod tests {
             let known = |origin: &str| origin.ends_with(".example.com");
             let named = named_in(&page, kind, text, known, &Cell::default()).into_iter();
             let left: Vec<_> = not_called(named.map(|it| (it, ())).collect(), &paths)
+                .0
                 .into_iter()
                 .map(|(it, ())| {
                     let method = it.method.map(|it| it + " ").unwrap_or_default();
@@ -1012,6 +1071,24 @@ mod tests {
             let list = list_of(vec![("/openapi.json".into(), "application/json", text)]).await;
             assert_eq!(list.partial, partial, "{} {paths}", base.len());
         }
+    }
+
+    // Each name was compared with each called path: a crafted script kept the
+    // list busy for minutes, and with it the exit of Sniper.
+    #[tokio::test]
+    async fn a_script_of_many_names_is_compared_within_a_limit() {
+        let list = |name: fn(usize) -> String| {
+            let script = (0..1_500).map(name).collect::<Vec<_>>().join(";");
+            let mut answers = vec![("/app.js".to_string(), "text/javascript", script)];
+            let called = (0..90).map(|at| format!("/shop/called{at}/page"));
+            answers.extend(called.map(|path| (path, "text/plain", String::new())));
+            list_of(answers)
+        };
+        // One without a value is looked up.
+        let fixed = list(|at| format!("\"/api/name{at}\"")).await;
+        assert_eq!((fixed.partial, fixed.endpoints.len()), (false, 1_500));
+        let valued = list(|at| format!("`/api/${{id}}/name{at}`")).await;
+        assert!(valued.partial && !valued.endpoints.is_empty());
     }
 
     // Each operation comes with the fragments that it uses, and many can use
