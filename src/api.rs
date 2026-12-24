@@ -7444,6 +7444,8 @@ async fn get_target_site_map(
             paths,
         });
     }
+    // By name, so that a host does not move while the map is read.
+    site_map.sort_by(|a, b| (!a.in_scope, &a.host).cmp(&(!b.in_scope, &b.host)));
 
     let bytes = match serde_json::to_vec(&site_map) {
         Ok(bytes) => bytes,
@@ -7472,10 +7474,14 @@ fn target_site_map_hosts(
     let mut hosts = IndexMap::<String, TargetHostAccumulator>::new();
 
     for record in records {
+        // A client may write a host with the port that is its scheme's own or in
+        // capitals. It is one host, as it is in Recon's addresses.
+        let name = crate::store::host_without_default_port(&record.host, &record.scheme)
+            .to_ascii_lowercase();
         let host = hosts
-            .entry(record.host.clone())
+            .entry(name.clone())
             .or_insert_with(|| TargetHostAccumulator {
-                host: record.host.clone(),
+                host: name,
                 schemes: Vec::new(),
                 request_count: 0,
                 paths: IndexMap::new(),
@@ -7511,23 +7517,6 @@ fn target_site_map_hosts(
         path.is_websocket = path.is_websocket || record.is_websocket;
     }
 
-    // Recon normalizes URL authorities (including default ports and hostname
-    // case), while capture retains the original Host spelling. Reuse matching
-    // captured buckets without regrouping or rewriting existing traffic.
-    let mut captured_aliases = IndexMap::<(String, String), Vec<String>>::new();
-    for host in hosts.values() {
-        for scheme in &host.schemes {
-            let Ok(url) = url::Url::parse(&format!("{scheme}://{}/", host.host)) else {
-                continue;
-            };
-            let authority = url[url::Position::BeforeHost..url::Position::AfterPort].to_string();
-            captured_aliases
-                .entry((scheme.clone(), authority))
-                .or_default()
-                .push(host.host.clone());
-        }
-    }
-
     for endpoint in recon_endpoints {
         if endpoint.url.trim() != endpoint.url || endpoint.url.chars().any(char::is_control) {
             continue;
@@ -7544,33 +7533,10 @@ fn target_site_map_hosts(
         }
         let authority = url[url::Position::BeforeHost..url::Position::AfterPort].to_string();
         let path_and_query = url[url::Position::BeforePath..url::Position::AfterQuery].to_string();
-        let aliases = captured_aliases.get(&(url.scheme().to_string(), authority.clone()));
-        let existing_path_host = hosts
-            .get(&authority)
-            .filter(|host| host.paths.contains_key(&path_and_query))
-            .map(|host| host.host.clone())
-            .or_else(|| {
-                aliases.and_then(|aliases| {
-                    aliases
-                        .iter()
-                        .find(|key| hosts[*key].paths.contains_key(&path_and_query))
-                        .cloned()
-                })
-            });
-        let host_key = existing_path_host.unwrap_or_else(|| {
-            if hosts.contains_key(&authority) {
-                authority.clone()
-            } else {
-                aliases
-                    .and_then(|aliases| aliases.first())
-                    .cloned()
-                    .unwrap_or(authority)
-            }
-        });
         let host = hosts
-            .entry(host_key.clone())
+            .entry(authority.clone())
             .or_insert_with(|| TargetHostAccumulator {
-                host: host_key,
+                host: authority,
                 schemes: Vec::new(),
                 request_count: 0,
                 paths: IndexMap::new(),
@@ -23806,11 +23772,13 @@ mod tests {
     }
 
     #[test]
-    fn target_site_map_recon_reuses_capture_default_port_and_case_aliases() {
+    fn target_site_map_has_one_entry_for_a_host_in_all_its_spellings() {
         let now = Utc::now();
         let records = [
             ("https", "EXAMPLE.COM:443", "/secure"),
+            ("https", "example.com", "/secure"),
             ("http", "example.com:80", "/plain"),
+            ("http", "example.com:443", "/other-port"),
         ]
         .into_iter()
         .map(|(scheme, host, path)| crate::store::SiteMapRecord {
@@ -23852,16 +23820,22 @@ mod tests {
             ..Default::default()
         });
         let hosts = super::target_site_map_hosts(records, recon.site_map_endpoints());
-        assert_eq!(hosts.len(), 2, "legacy capture buckets remain intact");
-        let secure = &hosts["EXAMPLE.COM:443"];
-        assert_eq!(secure.request_count, 1);
-        assert!(secure.paths["/secure"].captured);
-        assert_eq!(secure.paths["/secure"].recon_sources, ["wayback"]);
-        assert!(!secure.paths["/new"].captured);
+        // Its scheme's own port says nothing; another port is another host.
         assert_eq!(
-            hosts["example.com:80"].paths["/plain"].recon_sources,
-            ["wayback"]
+            hosts.keys().collect::<Vec<_>>(),
+            ["example.com", "example.com:443"]
         );
+        let host = &hosts["example.com"];
+        assert_eq!(host.request_count, 3);
+        assert_eq!(host.schemes, ["https", "http"]);
+        assert_eq!(
+            host.paths.keys().collect::<Vec<_>>(),
+            ["/secure", "/plain", "/new"]
+        );
+        assert!(host.paths["/secure"].captured);
+        assert_eq!(host.paths["/secure"].recon_sources, ["wayback"]);
+        assert_eq!(host.paths["/plain"].recon_sources, ["wayback"]);
+        assert!(!host.paths["/new"].captured);
     }
 
     #[test]

@@ -20729,7 +20729,7 @@ function renderTarget() {
   const sessionId = currentSessionId();
   const targetTree = els.targetTree;
   const focusedElement = document.activeElement;
-  const focusedButton = focusedElement?.closest(".target-host-toggle");
+  const focusedButton = focusedElement?.closest(".target-host-toggle, .target-path-item");
   const canRestoreHostFocus = () => sessionId && currentSessionId() === sessionId
     && els.targetTree === targetTree && targetTree.isConnected
     && state.activeTool === "target" && !els.targetShell.classList.contains("hidden")
@@ -20738,7 +20738,7 @@ function renderTarget() {
   // Scope-draft sync can reset the editor owner without changing this tree.
   const focusedHost = focusedButton && targetTree.contains(focusedButton)
     && targetTree.dataset.renderedSessionId === sessionId && canRestoreHostFocus()
-    ? focusedButton.dataset.targetHost : null;
+    ? focusedButton.dataset.targetHost || focusedButton.dataset.historySearch : null;
   if (!state.targetScopeDirty) {
     state.targetScopeDraft = formatScopePatternsText(state.runtime?.scope_patterns);
     state.targetScopeExcludeDraft = formatScopePatternsText(
@@ -20783,7 +20783,8 @@ function renderTarget() {
         .map((host) => {
           const hostName = String(host.host || "");
           const paths = Array.isArray(host.paths) ? host.paths : [];
-          const schemes = Array.isArray(host.schemes) ? host.schemes.map(String).filter(Boolean) : [];
+          // TLS is the rule; what was reached in clear is said.
+          const clear = (Array.isArray(host.schemes) ? host.schemes : []).filter((scheme) => scheme === "http" || scheme === "ws");
           const requestCount = Number.isFinite(Number(host.request_count)) ? Number(host.request_count) : 0;
           const expanded = state.targetExpandedHosts.has(hostName);
           // A folded host's paths stay out of the page. They were most of the
@@ -20799,7 +20800,7 @@ function renderTarget() {
               >
                 <div class="target-host-copy">
                   <div class="target-host-title">${escapeHtml(hostName)}</div>
-                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"} · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"} · ${escapeHtml(schemes.join(", ") || "http")}</div>
+                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"} · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"}${clear.length ? ` · ${clear.join(", ")}` : ""}</div>
                 </div>
                 <div class="target-host-actions">
                   ${host.in_scope ? '<span class="detail-chip ok">In scope</span>' : '<span class="detail-chip none">Out of scope</span>'}
@@ -20815,23 +20816,26 @@ function renderTarget() {
                   const discovered = path.discovered === true;
                   const reconSources = Array.isArray(path.recon_sources) ? path.recon_sources.map(String) : [];
                   const reconKinds = Array.isArray(path.recon_kinds) ? path.recon_kinds.map(String) : [];
-                  const provenance = captured ? (discovered ? "Captured + Recon" : "Captured") : "Recon discovery · not captured";
-                  return `
-                    <div class="target-path-item">
-                      <div class="target-path-title">${escapeHtml(path.path || "/")}</div>
-                      <div class="target-path-meta">
-                        ${escapeHtml(provenance)} · ${escapeHtml(methods.join(", "))}${captured ? ` · ${escapeHtml(formatStatus(path.status))}` : ""} · ${captured ? "Last captured" : "Last discovered"}: ${escapeHtml(formatTimestamp(path.last_seen))}${path.is_websocket ? " · websocket" : ""}${noteCount ? ` · ${noteCount} note${noteCount === 1 ? "" : "s"}` : ""}
-                      </div>
-                      ${discovered ? `<div class="target-path-meta">Recon: ${escapeHtml(reconSources.join(", ") || "unknown source")}${reconKinds.length ? ` · ${escapeHtml(reconKinds.join(", "))}` : ""}</div>` : ""}
-                    </div>
-                  `;
+                  const recon = discovered ? `Recon: ${reconSources.join(", ") || "unknown source"}${reconKinds.length ? ` · ${reconKinds.join(", ")}` : ""}` : "";
+                  // Only what is not the rule has a word. A path that was never
+                  // captured has no request to open.
+                  const words = [captured ? "" : "Not captured", path.is_websocket ? "WebSocket" : "", noteCount ? `${noteCount} note${noteCount === 1 ? "" : "s"}` : ""].filter(Boolean).join(" · ");
+                  const cells = `
+                    <span class="target-path-method" title="${escapeHtml(methods.join(", "))}">${escapeHtml(methods.join(", "))}</span>
+                    <span class="target-path-title" title="${escapeHtml(path.path || "/")}">${escapeHtml(path.path || "/")}</span>
+                    <span class="target-path-meta"${recon ? ` title="${escapeHtml(recon)}"` : ""}>${escapeHtml(words)}</span>
+                    <span class="target-path-status status-pill-row ${captured ? statusTone(path.status) : ""}">${captured ? escapeHtml(formatStatus(path.status)) : ""}</span>
+                    <span class="target-path-time" title="${captured ? "Last captured" : "Last discovered"} ${escapeHtml(formatTimestamp(path.last_seen))}">${escapeHtml(formatRowTime(path.last_seen))}</span>`;
+                  return captured
+                    ? `<button class="target-path-item" type="button" data-history-search="${escapeHtml(`${hostName} ${path.path || "/"}`)}">${cells}</button>`
+                    : `<div class="target-path-item">${cells}</div>`;
                 }).join("")}
               </div>
             </section>
           `;
         })
         .join("")
-    : "<p class=\"empty-copy\">No targets yet. Capture proxy traffic or run Recon.</p>";
+    : "<p class=\"empty-copy\">No hosts yet</p>";
   // The site map is read again every 1.2 seconds, and most reads change
   // nothing that is drawn. Writing the same tree again made every node new.
   // A tree drawn for another session, or for none, is replaced even when its
@@ -20861,6 +20865,9 @@ function renderTarget() {
       });
     });
   });
+  targetTree.querySelectorAll("button.target-path-item").forEach((row) => {
+    row.addEventListener("click", () => searchHistoryFor(row.dataset.historySearch));
+  });
   targetTree.dataset.renderedSessionId = sessionId || "";
 
   // Replacing the buttons drops focus to body. A newer focus owner always wins.
@@ -20868,12 +20875,22 @@ function renderTarget() {
   if (focusedHost !== null && canRestoreHostFocus()
     && (!activeElement || activeElement === document.body
       || (activeElement === focusedElement && !focusedElement.isConnected))) {
-    const button = hostButtons.find((candidate) => candidate.dataset.targetHost === focusedHost);
+    const button = Array.from(targetTree.querySelectorAll(".target-host-toggle, button.target-path-item"))
+      .find((candidate) => (candidate.dataset.targetHost || candidate.dataset.historySearch) === focusedHost);
     if (button?.isConnected && !button.disabled && button.tabIndex >= 0
       && button.getClientRects().length && window.getComputedStyle(button).visibility !== "hidden") {
       button.focus({ preventScroll: true });
     }
   }
+}
+
+// HTTP with this text in its search, as if it had been typed there.
+function searchHistoryFor(text) {
+  setActiveTool("proxy");
+  setActiveProxyTab("http-history");
+  renderToolPanels();
+  els.searchInput.value = text;
+  els.searchInput.dispatchEvent(new Event("search"));
 }
 
 function renderFuzzerPayloadsEditor() {
