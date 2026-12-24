@@ -889,8 +889,13 @@ pub(crate) async fn send_replay_at_once(
     let asked = stays.then(|| destination(&request));
     let written = request.headers.clone();
     let (request, mut notes, mut original_request_capture, request_color) =
-        apply_request_match_replace(session.as_ref(), request, state.config.body_preview_bytes)
-            .await;
+        apply_request_match_replace(
+            session.as_ref(),
+            request,
+            None,
+            state.config.body_preview_bytes,
+        )
+        .await;
     if let Some(original) = &mut original_request_capture {
         original.message.headers = written;
     }
@@ -1511,9 +1516,13 @@ pub(crate) async fn send_template_scan_request(
     let started_at = Utc::now();
     let started = Instant::now();
     let (request, mut notes, original_request_capture, request_color) = if apply_match_replace {
-        let applied =
-            apply_request_match_replace(session.as_ref(), request, state.config.body_preview_bytes)
-                .await;
+        let applied = apply_request_match_replace(
+            session.as_ref(),
+            request,
+            None,
+            state.config.body_preview_bytes,
+        )
+        .await;
         // The scan asked Scope about its target, before the rules.
         let proxy = session.runtime.upstream_proxy().await;
         check_scope(&proxy, &applied.0.host, None, &applied.0)
@@ -5977,6 +5986,7 @@ async fn forward_http_request(
             apply_request_match_replace(
                 session.as_ref(),
                 intercepted_request,
+                (!intercept_edited).then_some(&parts),
                 state.config.body_preview_bytes,
             )
             .await
@@ -6069,6 +6079,12 @@ async fn forward_http_request(
             }
         };
     }
+    // An edit or a rule gave the names, where one changed the request.
+    let mut came_with = parts.extensions;
+    if raw_request_headers.is_none() && request_http_version != Version::HTTP_2 {
+        let named = Box::pin(extensions_that_name(&forwarded_request.headers)).await;
+        came_with.extend(named.unwrap_or_default());
+    }
     let route = forward_route(
         session.id(),
         upstream_insecure,
@@ -6116,7 +6132,7 @@ async fn forward_http_request(
             request_color,
             response_rules,
             raw_request_headers,
-            Some(parts.extensions),
+            Some(came_with),
             live,
             as_written,
         ))
@@ -6143,7 +6159,7 @@ async fn forward_http_request(
         Some(response_rules),
         None,
         raw_request_headers,
-        Some(parts.extensions),
+        Some(came_with),
         None,
     )
     .await;
@@ -6311,6 +6327,7 @@ async fn forward_websocket_request(
         apply_request_match_replace(
             session.as_ref(),
             forwarded_request,
+            (!ws_intercept_edited).then_some(&parts),
             state.config.body_preview_bytes,
         )
         .await;
@@ -6429,7 +6446,12 @@ async fn forward_websocket_request(
         &forwarded_request.body_bytes(),
         state.config.body_preview_bytes,
     );
-    name_headers_as_the_client(&mut request_capture.headers, &parts).await;
+    if original_request_capture.is_some() {
+        let names = forwarded_request.headers.iter().map(|it| &*it.name);
+        name_headers(&mut request_capture.headers, names);
+    } else {
+        name_headers_as_the_client(&mut request_capture.headers, &parts).await;
+    }
     let request_path = normalize_request_path(&forwarded_request.path);
     if let Some(message) =
         websocket_upgrade_validation_error_for_editable(&forwarded_request, &request_headers)
@@ -7893,6 +7915,7 @@ async fn execute_streaming_http_exchange(
     live: Option<LiveBody>,
     as_written: Option<AsWritten>,
 ) -> Response<Body> {
+    let changed = raw_request_headers.is_none();
     let request_headers =
         raw_request_headers.unwrap_or_else(|| header_map_from_records(&request.headers));
     let request_headers = with_the_clients_host(request_headers, &request, as_written.as_ref());
@@ -7908,6 +7931,9 @@ async fn execute_streaming_http_exchange(
     if as_written.is_some() {
         over_http2 = std::mem::replace(&mut request_capture.headers, request.headers.clone());
         path.clone_from(&request.path);
+    } else if changed && !over_h2 {
+        let names = request.headers.iter().map(|header| &*header.name);
+        name_headers(&mut request_capture.headers, names);
     } else if let Some(came_with) = came_with.as_ref().filter(|_| !over_h2) {
         name_headers_as_written(&mut request_capture.headers, &request_headers, came_with).await;
     }
@@ -9491,9 +9517,13 @@ fn intercept_request_original(before: &EditableRequest, preview_bytes: usize) ->
     }
 }
 
+/// Runs the rules of a session on a request. `client` is what a request came
+/// with that has every name in lower case still: a rule reads and writes them as
+/// the row has them.
 async fn apply_request_match_replace(
     session: &SessionContext,
-    request: EditableRequest,
+    mut request: EditableRequest,
+    client: Option<&Parts>,
     preview_bytes: usize,
 ) -> (
     EditableRequest,
@@ -9501,6 +9531,14 @@ async fn apply_request_match_replace(
     Option<OriginalRequest>,
     Option<String>,
 ) {
+    if let Some(client) = client.filter(|client| client.version != Version::HTTP_2) {
+        let rules = session
+            .match_replace
+            .applying_to(&request.host, &request.path);
+        if rules.await.iter().any(MatchReplaceRule::is_enabled) {
+            name_headers_as_the_client(&mut request.headers, client).await;
+        }
+    }
     let original_headers = header_map_from_records(&request.headers);
     let original_body = request.body_bytes();
     let original_method = request.method.clone();
@@ -9734,9 +9772,13 @@ async fn name_headers_as_written(
     let head = head.unwrap_or_default();
     let head = String::from_utf8_lossy(&head);
     let lines = head.lines().skip(1);
-    let mut names: Vec<&str> = lines
-        .filter_map(|line| Some(line.split_once(':')?.0))
-        .collect();
+    let names = lines.filter_map(|line| Some(line.split_once(':')?.0));
+    name_headers(headers, names);
+}
+
+/// Gives headers the names that they have among `names`, whatever their case.
+fn name_headers<'a>(headers: &mut [HeaderRecord], names: impl Iterator<Item = &'a str>) {
+    let mut names: Vec<&str> = names.collect();
     for header in headers {
         let same = |name: &&str| name.eq_ignore_ascii_case(&header.name);
         if let Some(at) = names.iter().position(same) {
@@ -9775,6 +9817,40 @@ async fn head_as_written(sent: &HeaderMap, came_with: &http::Extensions) -> Opti
         head = read => head,
         _ = write => None,
     }
+}
+
+/// What a client's request comes with where its headers have these names. hyper
+/// makes that of what it reads alone: so it reads them here, from nobody.
+async fn extensions_that_name(headers: &[HeaderRecord]) -> Option<http::Extensions> {
+    let mut head = b"GET / HTTP/1.1\r\n".to_vec();
+    for HeaderRecord { name, .. } in headers {
+        // The relay sends neither of the two, and hyper acts on both.
+        let of_connection = ["transfer-encoding", "upgrade"];
+        let of_connection = of_connection.iter().any(|it| name.eq_ignore_ascii_case(it));
+        if of_connection || HeaderName::from_bytes(name.as_bytes()).is_err() {
+            continue;
+        }
+        head.extend_from_slice(name.as_bytes());
+        // A number, which a length has to be.
+        head.extend_from_slice(b": 0\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    let (near, mut far) = tokio::io::duplex(64 * 1024);
+    let named = Mutex::new(None);
+    let service = service_fn(|request: Request<Incoming>| {
+        *named.lock().unwrap_or_else(|error| error.into_inner()) =
+            Some(request.into_parts().0.extensions);
+        std::future::ready(Err::<Response<Body>, _>(std::fmt::Error))
+    });
+    let read = hyper::server::conn::http1::Builder::new()
+        .preserve_header_case(true)
+        .max_headers(headers.len() + 1)
+        .serve_connection(TokioIo::new(near), service);
+    let write = tokio::io::AsyncWriteExt::write_all(&mut far, &head);
+    let _ = tokio::join!(read, write);
+    named
+        .into_inner()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 /// A held response, framed the way the editor shows it. As with held requests,
@@ -14795,7 +14871,7 @@ mod tests {
         }];
         let expected = serde_json::to_value(&request).unwrap();
         let (request, notes, original, color) =
-            apply_request_match_replace(&session, request, 1024).await;
+            apply_request_match_replace(&session, request, None, 1024).await;
         assert_eq!(serde_json::to_value(request).unwrap(), expected);
         assert_eq!(notes, ["Rule (request): flag 탐지"]);
         assert!(original.is_none());

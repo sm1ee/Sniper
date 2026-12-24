@@ -413,7 +413,7 @@ async fn the_row_has_the_host_that_went_out_in_place_of_a_renamed_one() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
     tokio::spawn(serve_proxy(listener, state.clone()));
-    rule(&state, "header_name", "host", "x-old").await;
+    rule(&state, "header_name", "Host", "x-old").await;
     let host = origin.addr.to_string();
     for headers in ["Connection: close", UPGRADE] {
         origin.expect("all of it", OK);

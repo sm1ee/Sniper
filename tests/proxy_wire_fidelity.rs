@@ -548,6 +548,58 @@ async fn relayed_headers_keep_the_case_and_the_order_the_client_wrote() {
     );
 }
 
+/// The one rule of the session, for the header names of its requests.
+async fn name_rule(state: &AppState, search: &str, replace: &str) {
+    let rule = serde_json::json!({
+        "id": uuid::Uuid::new_v4(), "enabled": true, "description": "One",
+        "scope": "request", "target": "header_name", "search": search,
+        "replace": replace, "regex": false, "case_sensitive": true,
+    });
+    let rules = vec![serde_json::from_value(rule).unwrap()];
+    state.session().await.match_replace.replace_all(rules).await;
+}
+
+// To the rules every name of a proxied request was in lower case: one that knows
+// the case did nothing to `X-Tok`, and what a rule wrote went out as `x-new`.
+#[tokio::test]
+async fn a_rule_sees_and_writes_header_names_as_the_client_wrote_them() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-rule-names").await;
+    let target = origin.addr;
+    let head = |line: &str, rest: &str| {
+        format!("{line} HTTP/1.1\r\nhOst: {target}\r\nX-Tok: a\r\nx-low: 1\r\n{rest}\r\n")
+    };
+    for (path, (search, replace), wanted) in [
+        ("/named", ("X-Tok", "X-Other"), ("X-Tok", "X-Other")),
+        ("/unlike", ("x-tok", "X-Other"), ("", "")),
+        (
+            "/added",
+            ("", "X-New: 1"),
+            ("x-low: 1", "x-low: 1\r\nX-New: 1"),
+        ),
+    ] {
+        name_rule(&state, search, replace).await;
+        let line = format!("GET http://{target}{path}");
+        through_proxy(proxy, head(&line, "Connection: close\r\n")).await;
+        let (from, to) = wanted;
+        let wanted = head(&format!("GET {path}"), "");
+        let wanted = match from {
+            "" => wanted,
+            from => wanted.replace(from, to),
+        };
+        assert_eq!(origin.request(path).await, wanted);
+        let row = record_for(&state, path).await;
+        let names = row.request.headers.iter().map(|it| format!("{}:", it.name));
+        let names = names.collect::<Vec<_>>().join(" ");
+        for line in to.lines().filter(|line| line.contains("X-")) {
+            assert!(
+                names.contains(line.split(':').next().unwrap()),
+                "{path}: {names}"
+            );
+        }
+    }
+}
+
 // What came after a chunked body was dropped: the client did not get it, and
 // the row did not say so.
 #[tokio::test]
