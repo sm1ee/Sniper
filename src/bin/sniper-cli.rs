@@ -3589,7 +3589,8 @@ struct FuzzerRunArgs {
     /// with several files, else battering-ram
     #[arg(long, value_enum)]
     attack_type: Option<FuzzerAttackTypeArg>,
-    /// Put payloads into the URL and a form body as they are instead of percent-encoding them
+    /// Put payloads in as they are, instead of percent-encoding them in the URL and
+    /// a form body and escaping them in a string of a JSON body
     #[arg(long)]
     raw_payloads: bool,
     /// Requests sent at once, 1-16

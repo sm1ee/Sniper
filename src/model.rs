@@ -251,9 +251,23 @@ impl EditableRequest {
         }) && !self.body_begins_as_json()
     }
 
+    pub(crate) fn has_json_body(&self) -> bool {
+        let json_type = || {
+            self.content_type()
+                .is_some_and(|it| it.to_ascii_lowercase().contains("json"))
+        };
+        self.body_begins_as_json() || json_type()
+    }
+
     /// `{{name}}` is a variable of a Sequence.
-    pub(crate) fn body_begins_as_json(&self) -> bool {
-        let body = self.body_bytes();
+    fn body_begins_as_json(&self) -> bool {
+        let body = match self.body_encoding {
+            BodyEncoding::Utf8 => self.body_bytes(),
+            // With positions of the Fuzzer it is Base64 piece by piece.
+            BodyEncoding::Base64 => {
+                crate::fuzzer::base64_body_originals(&self.body).unwrap_or_default()
+            }
+        };
         let body = body.trim_ascii_start();
         body.starts_with(b"[") || body.starts_with(b"{") && !body.starts_with(b"{{")
     }

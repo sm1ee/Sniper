@@ -359,7 +359,7 @@ pub(super) fn tool_list() -> Vec<Value> {
                 "payloads": texts("The values to put in."),
                 "payload_lists": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "In place of payloads: a list for each position, in their order. The first request takes the first value of each list, and so on until the shortest list ends. For pairs, such as a user and the password that goes with it." },
                 "one_at_a_time": { "type": "boolean", "description": "With several positions, change one and leave the others as they are. Otherwise all take the same value." },
-                "url_encode": { "type": "boolean", "description": "Whether to percent-encode values that go into the URL or a form body. Elsewhere, JSON and headers too, they go in as they are. On unless false." },
+                "url_encode": { "type": "boolean", "description": "Whether a value goes in as its place needs it: percent-encoded in the URL or a form body, escaped in a string of a JSON body. Elsewhere, headers and JSON outside a string too, it goes in as it is. On unless false: that is for a value that must end the string, or is escaped already." },
                 "concurrency": number("Requests at the same time. 1 unless given."),
                 "delay_ms": number("Wait this long before each request."),
                 "stop_on": text("Stop when a response contains this text."),

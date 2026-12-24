@@ -438,9 +438,10 @@ fn sanitize_sequence_step_result(mut result: StepResult) -> Option<StepResult> {
     Some(result)
 }
 
-/// What a `{{variable}}` stands in, which decides how its value is written.
+/// What a `{{variable}}`, or a position of the Fuzzer, stands in, which decides
+/// how its value is written.
 #[derive(Clone, Copy)]
-enum Place {
+pub(crate) enum Place {
     /// The host, a header, or a body that is no form and no JSON.
     AsItIs,
     Target,
@@ -450,16 +451,11 @@ enum Place {
 
 impl Place {
     fn of_body(request: &EditableRequest) -> Self {
-        let json_type = || {
-            request
-                .content_type()
-                .is_some_and(|it| it.to_ascii_lowercase().contains("json"))
-        };
         if request.body_encoding == BodyEncoding::Base64 {
             Self::AsItIs
         } else if request.has_form_body() {
             Self::Form
-        } else if request.body_begins_as_json() || json_type() {
+        } else if request.has_json_body() {
             Self::Json
         } else {
             Self::AsItIs
@@ -470,7 +466,7 @@ impl Place {
 /// Reads what is written of a request so far, to know if the next value is one
 /// of `name=value`, or the text of a JSON string. What stands for a whole link,
 /// a query or a JSON value is neither, and keeps its form.
-struct PlaceReader {
+pub(crate) struct PlaceReader {
     place: Place,
     in_query: bool,
     in_value: bool,
@@ -478,7 +474,7 @@ struct PlaceReader {
 }
 
 impl PlaceReader {
-    fn new(place: Place) -> Self {
+    pub(crate) fn new(place: Place) -> Self {
         Self {
             place,
             in_query: matches!(place, Place::Form),
@@ -487,8 +483,8 @@ impl PlaceReader {
         }
     }
 
-    fn read(&mut self, text: &str) {
-        for byte in text.bytes() {
+    pub(crate) fn read(&mut self, text: &[u8]) {
+        for byte in text {
             match (self.place, byte) {
                 (Place::AsItIs, _) => return,
                 (Place::Json, _) if self.escaped => self.escaped = false,
@@ -503,7 +499,7 @@ impl PlaceReader {
         }
     }
 
-    fn write<'a>(&self, value: &'a str, url_encoded: bool) -> Cow<'a, str> {
+    pub(crate) fn write<'a>(&self, value: &'a str, url_encoded: bool) -> Cow<'a, str> {
         match self.place {
             Place::Json if self.in_value => {
                 let quoted = serde_json::Value::from(value).to_string();
@@ -546,7 +542,7 @@ fn substitute_variables_bounded(
         }
         *remaining -= literal.len();
         output.push_str(literal);
-        reader.read(literal);
+        reader.read(literal.as_bytes());
 
         let name = captures[1].trim();
         let replacement = match variables.get(name) {
@@ -560,7 +556,7 @@ fn substitute_variables_bounded(
         }
         *remaining -= replacement.len();
         output.push_str(&replacement);
-        reader.read(&replacement);
+        reader.read(replacement.as_bytes());
         last_end = whole.end();
     }
     let tail = &text[last_end..];

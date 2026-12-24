@@ -54,7 +54,7 @@ use crate::{
     event_log::{count_of, requests_sent, EventLevel},
     model::{percent_encode, BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
     proxy,
-    sequence::{value_taken, ExtractionRule},
+    sequence::{value_taken, ExtractionRule, Place, PlaceReader},
     session::SessionContext,
     state::AppState,
     store::TransactionStore,
@@ -1505,15 +1505,19 @@ impl RequestExpansionBudget {
             field(&header.name, 1);
             field(&header.value, 1);
         }
+        let encoded = match template {
+            _ if !url_encode => 1,
+            form if form.has_form_body() => 3,
+            // `\u0001` for one byte.
+            json if json.has_json_body() => 6,
+            _ => 1,
+        };
         // Base64 sends 4 bytes for every 3 a payload puts in the body.
-        let is_base64 = template.body_encoding == BodyEncoding::Base64;
         field(
             &template.body,
-            match (url_encode && template.has_form_body(), is_base64) {
-                (true, true) => 4,
-                (true, false) => 3,
-                (false, true) => 2,
-                (false, false) => 1,
+            match template.body_encoding {
+                BodyEncoding::Base64 => (encoded * 4usize).div_ceil(3),
+                BodyEncoding::Utf8 => encoded,
             },
         );
         if literal_host {
@@ -1613,46 +1617,62 @@ fn build_request_with(
     let as_it_is = encoded(str::to_string, false);
     let in_url = encoded(encode_url_payload, url_encode);
     let in_body = encoded(encode_form_payload, url_encode && template.has_form_body());
+    let body_place = match url_encode && !template.has_form_body() && template.has_json_body() {
+        true => Place::Json,
+        false => Place::AsItIs,
+    };
     fn at<'a>(payloads: &'a [Cow<'_, str>], position: usize) -> &'a str {
         payloads.get(position).unwrap_or(&payloads[0])
     }
     let mut next = 0usize;
-    let mut fill = |value: &str, payloads: &[Cow<'_, str>]| -> String {
+    let mut fill = |value: &str, payloads: &[Cow<'_, str>], place: Place| -> String {
+        let (mut reader, mut read) = (PlaceReader::new(place), 0);
         MARKER_REGEX
             .replace_all(value, |captures: &regex::Captures<'_>| {
                 let here = next;
                 next += 1;
-                if position.is_none_or(|position| position == here) {
-                    at(payloads, here).to_string()
-                } else {
-                    captures
-                        .get(1)
-                        .map_or_else(String::new, |original| original.as_str().to_string())
-                }
+                let whole = captures.get(0).unwrap();
+                let original = captures.get(1).map_or("", |original| original.as_str());
+                reader.read(value[read..whole.start()].as_bytes());
+                read = whole.end();
+                let filled = match position.is_none_or(|position| position == here) {
+                    true => reader.write(at(payloads, here), false).into_owned(),
+                    false => original.to_string(),
+                };
+                // The original, also where a payload went: the quote of one
+                // payload must not turn the next position inside out.
+                reader.read(original.as_bytes());
+                filled
             })
             .into_owned()
     };
     let mut request = template.clone();
-    request.method = fill(&request.method, &as_it_is);
-    request.path = fill(&request.path, &in_url);
+    request.method = fill(&request.method, &as_it_is, Place::AsItIs);
+    request.path = fill(&request.path, &in_url, Place::AsItIs);
     if !has_literal_host_header(&request) {
-        request.host = fill(&request.host, &as_it_is);
+        request.host = fill(&request.host, &as_it_is, Place::AsItIs);
     }
     for header in &mut request.headers {
-        header.name = fill(&header.name, &as_it_is);
-        header.value = fill(&header.value, &as_it_is);
+        header.name = fill(&header.name, &as_it_is, Place::AsItIs);
+        header.value = fill(&header.value, &as_it_is, Place::AsItIs);
     }
     request.body = if has_base64_body_positions(template) {
         // The payload goes into the bytes, and the whole body back to Base64.
         let mut bytes = Vec::new();
+        let mut reader = PlaceReader::new(body_place);
         for part in base64_body_parts(&template.body)? {
             match part {
-                BodyPart::Bytes(piece) => bytes.extend(piece),
+                BodyPart::Bytes(piece) => {
+                    reader.read(&piece);
+                    bytes.extend(piece);
+                }
                 BodyPart::Position(original) => {
                     let here = next;
                     next += 1;
+                    let payload = reader.write(at(&in_body, here), false);
+                    reader.read(&original);
                     if position.is_none_or(|position| position == here) {
-                        bytes.extend_from_slice(at(&in_body, here).as_bytes());
+                        bytes.extend_from_slice(payload.as_bytes());
                     } else {
                         bytes.extend(original);
                     }
@@ -1661,7 +1681,7 @@ fn build_request_with(
         }
         STANDARD.encode(bytes)
     } else {
-        fill(&request.body, &in_body)
+        fill(&request.body, &in_body, body_place)
     };
     if let Some(host) = request
         .headers
@@ -1870,14 +1890,14 @@ mod tests {
     }
 
     #[test]
-    fn url_encoding_keeps_a_payload_one_value_and_only_in_the_url() {
+    fn encoding_keeps_a_payload_one_value_where_it_goes() {
         let mut template = query_template("/p?q=§§&n=1");
         template.method = "POST".to_string();
         template.body = "{\"v\":\"§§\"}".to_string();
         let payload = "../a b&c=d%27\"<x>#";
         let built = build_request(&template, payload, None, true).unwrap();
         assert_eq!(built.path, "/p?q=../a%20b%26c%3Dd%27%22%3Cx%3E%23&n=1");
-        assert_eq!(built.body, format!("{{\"v\":\"{payload}\"}}"));
+        assert_eq!(built.body, r#"{"v":"../a b&c=d%27\"<x>#"}"#);
         assert_eq!(
             build_request(&template, "a b", None, false).unwrap().path,
             "/p?q=a b&n=1"
@@ -1939,6 +1959,54 @@ mod tests {
             body(&template, "a b&c", true),
             r#"{"user":"admin","password":"a b&c"}"#
         );
+    }
+
+    #[test]
+    fn a_payload_in_a_json_string_stays_one_value() {
+        let mut template = query_template("/login");
+        template.method = "POST".to_string();
+        let payload = "a\"b\\c\n\u{1}é/";
+        let escaped = r#"a\"b\\c\n\u0001é/"#;
+        let quote = r#"{"id":§1§,"it\"s":"§x§"}"#;
+        for (body, position, sent) in [
+            (quote, Some(1), format!(r#"{{"id":1,"it\"s":"{escaped}"}}"#)),
+            // A number, or a whole value, is not in a string. What goes in there
+            // does not change what the next position is in.
+            (quote, Some(0), format!(r#"{{"id":{payload},"it\"s":"x"}}"#)),
+            (
+                quote,
+                None,
+                format!(r#"{{"id":{payload},"it\"s":"{escaped}"}}"#),
+            ),
+            (
+                r#"[§"x"§,"$payload$"]"#,
+                Some(1),
+                format!(r#"["x","{escaped}"]"#),
+            ),
+            // `{{` begins a template, and this is no JSON.
+            (r#"{{"§x§"}}"#, None, format!(r#"{{{{"{payload}"}}}}"#)),
+            (r#"say "§x§""#, None, format!(r#"say "{payload}""#)),
+        ] {
+            template.body = body.to_string();
+            let built = |encodes| build_request(&template, payload, position, encodes).unwrap();
+            assert_eq!(built(true).body, sent, "{body}");
+            let budget = RequestExpansionBudget::new(&template, true);
+            assert!(budget.size(payload.len(), position) >= rendered_request_size(&built(true)));
+            assert_eq!(built(false).body, sent.replace(escaped, payload), "{body}");
+        }
+        // One whose bytes are not all text.
+        template.body = format!(
+            "{}§{}§{}",
+            STANDARD.encode(b"{\"n\":\"\xff"),
+            STANDARD.encode("x"),
+            STANDARD.encode("\"}"),
+        );
+        template.body_encoding = BodyEncoding::Base64;
+        let built = build_request(&template, payload, None, true).unwrap();
+        let expected = [b"{\"n\":\"\xff", escaped.as_bytes(), b"\"}"].concat();
+        assert_eq!(built.body_bytes(), expected);
+        let budget = RequestExpansionBudget::new(&template, true);
+        assert!(budget.size(payload.len(), None) >= rendered_request_size(&built));
     }
 
     fn binary_template(body: String) -> EditableRequest {
