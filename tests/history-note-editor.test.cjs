@@ -134,7 +134,7 @@ function fixture({ joinAnnotations = false } = {}) {
     countHiddenConnectItems: () => 0, isKnownCount: (value) => typeof value === "number",
     SERVICE_MAP_FILTER_MIME_LABELS: { html: "HTML", script: "script", json: "JSON", css: "CSS", image: "images", websocket: "WebSocket", other: "other types" },
     SERVICE_MAP_FILTER_STATUS_LABELS: { success: "2xx", redirect: "3xx", clientError: "4xx", serverError: "5xx", other: "other status" },
-    renderSortHeaders() {},
+    renderSortHeaders() {}, applyHistoryColumnWidths() {},
     measuredHistoryRowHeight: 30, HISTORY_ROW_HEIGHT: 30, HISTORY_BUFFER_ROWS: 5,
     HTTP_HISTORY_SCROLL_PREFETCH_ROWS: 20, scheduleHistoryBackfill() {}, measuredRowPitch: () => 30,
     adjustHistoryPagingAfterLocalRemoval(count) { state.historyPaging.filteredTotal -= count; },
@@ -1225,6 +1225,18 @@ test("closing a composing editor transfers its pending repaint to another live e
   runTimers(f);
   assert.equal(f.historyWrites.length, 1);
   assert.equal(annotationRequests(f).length, 1);
+});
+
+test("the columns that waited for an open note are fitted when it closes, before its rows are drawn", async () => {
+  const f = fixture(), drawn = [];
+  f.context.applyHistoryColumnWidths = () => drawn.push("columns");
+  f.context.renderHistory = () => drawn.push("rows");
+  for (const pending of [false, true]) {
+    const input = await openSavedNote(f);
+    if (pending) input.dataset.historyRenderPending = "true";
+    input.dispatch("keydown", "Escape");
+    assert.deepEqual(drawn, pending ? ["columns", "rows"] : []);
+  }
 });
 
 async function pendingNoteRead(f, stage = "fetch", cell = f.cell, id = "fixture-record") {

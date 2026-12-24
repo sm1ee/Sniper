@@ -157,3 +157,17 @@ test("the fit watches the width of the list and not its height, which it changes
   const css = fs.readFileSync(path.join(__dirname, "..", "web", "styles.css"), "utf8");
   assert.match(css, /\n#historyColumnResizeHelp \{[^}]*position: static;[^}]*width: auto;[^}]*height: 0;/);
 });
+
+test("the columns stay as they are while a note is edited, since its rows are not drawn anew", () => {
+  const { c, state, styles, drawn } = fixture({ room: 1235 });
+  const input = { dataset: {} }, before = { ...styles };
+  let editor = input;
+  c.els.historyTableBody = { querySelector: (selector) => (selector === "input.note-inline-input" ? editor : null) };
+  c.els.historyTable.parentElement.clientWidth = 847;
+  c.applyHistoryColumnWidths();
+  assert.deepEqual([[...state._historyColumnsGone], drawn, styles], [[], [], before]);
+  assert.equal(input.dataset.historyRenderPending, "true");
+  editor = null;
+  c.applyHistoryColumnWidths();
+  assert.deepEqual([[...state._historyColumnsGone], drawn, styles["--history-table-width"]], [["tls", "edited"], ["header", "rows"], "847px"]);
+});

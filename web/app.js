@@ -31457,6 +31457,12 @@ function applyHistoryColumnWidths(held = null) {
   const widths = held || fittedHistoryColumnWidths();
   const gone = HISTORY_COLUMNS_THAT_GO.filter((key) => !state.historyHiddenColumns.includes(key) && !(key in widths));
   if (gone.join() !== state._historyColumnsGone.join()) {
+    // An open note keeps its rows as they are, so the head waits with them.
+    const noteInput = els.historyTableBody?.querySelector("input.note-inline-input");
+    if (noteInput) {
+      noteInput.dataset.historyRenderPending = "true";
+      return;
+    }
     state._historyColumnsGone = gone;
     renderHistoryHeader();
     renderHistory({ preserveNoteEditor: true });
@@ -38481,6 +38487,7 @@ async function beginNoteEdit(cell, transactionId) {
     if (cell.isConnected) {
       cell.innerHTML = previous;
       if (currentSessionId() === sessionId && input.dataset.historyRenderPending === "true") {
+        applyHistoryColumnWidths();
         renderHistory({ preserveNoteEditor: true });
       }
     }
