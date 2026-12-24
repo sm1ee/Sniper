@@ -269,6 +269,28 @@ async fn the_answers_that_others_get_too_stand_out() {
 }
 
 #[tokio::test]
+async fn the_request_of_one_account_does_not_stand_for_that_of_another() {
+    let app = App::new().await;
+    app.save("bob", BOB).await;
+    let ids = [
+        app.walk("/orders/1001", &[("cookie", ADA)]).await,
+        // Bob signed in later, and saw his own.
+        app.walk("/orders/2002", &[("cookie", BOB)]).await,
+        app.walk("/orders/2003", &[("cookie", BOB)]).await,
+    ];
+    let check = app.check(json!({ "requests": ids, "as": ["bob"], "signed_out": true }));
+    let check = check.await;
+    assert_eq!(
+        check.summary.left_out,
+        BTreeMap::from([(LeftOut::Duplicate, 1)])
+    );
+    let row = check.rows.iter().find(|row| row.path == "/orders/1001");
+    let row = row.expect("the request of ada");
+    assert_eq!(row.owner, None);
+    assert_eq!(row.accounts["bob"].verdict, Some(Verdict::Refused));
+}
+
+#[tokio::test]
 async fn nothing_goes_out_before_it_is_asked_for() {
     let app = App::new().await;
     app.save("bob", BOB).await;

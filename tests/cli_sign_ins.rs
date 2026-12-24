@@ -307,12 +307,13 @@ async fn a_check_of_access_is_counted_started_and_read() {
     let counts = counts.await.unwrap();
     let counts = data(&counts);
     assert_eq!(counts["chosen"], 2, "{counts}");
-    assert_eq!(counts["left_out"], json!({ "duplicate": 1 }), "{counts}");
+    // The one of user B is no duplicate of that of user A.
+    assert_eq!(counts["left_out"], json!({}), "{counts}");
     assert_eq!(
         (&counts["endpoints"], &counts["planned"]),
-        (&json!(1), &json!(3))
+        (&json!(2), &json!(6))
     );
-    assert_eq!(counts["accounts"], json!(["user A"]), "{counts}");
+    assert_eq!(counts["accounts"], json!(["user A", "user B"]), "{counts}");
     let list = access(&["list"]).await.unwrap();
     assert_eq!(data(&list)["checks"], json!([]), "{list}");
     for args in [

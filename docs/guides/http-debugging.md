@@ -571,12 +571,12 @@ A row stands out when an account gets **Same** and signed out gets **Refused** o
 gets **Same** too, the page is public. Press a cell to see both responses with the
 changes marked.
 
-Only GET and HEAD go out, one request for each endpoint, the newest that was
-answered with a 2xx. Left out are static files, WebSockets, paths that sign out, GraphQL
-mutations, URLs with a key or a one-time code, hosts outside Scope and requests
-without a sign-in. When the owner looks signed out or gets no 2xx, the row says so
-and nobody else is asked. Each session keeps its last 20 checks, and the requests
-are in HTTP history.
+Only GET and HEAD go out, one request for each endpoint, the newest that was answered
+with a 2xx. Where saved accounts asked for it too, the newest of each goes out. Left
+out are static files, WebSockets, paths that sign out, GraphQL mutations, URLs with a
+key or a one-time code, hosts outside Scope and requests without a sign-in. When the
+owner looks signed out or gets no 2xx, the row says so and nobody else is asked. Each
+session keeps its last 20 checks, and the requests are in HTTP history.
 
 ```bash
 sniper-cli access check --host app.example.com --as "user B" --signed-out --dry-run

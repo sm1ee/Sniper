@@ -1,7 +1,7 @@
 //! Which of the chosen requests go out again, and what is left out and why.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::LazyLock,
 };
 
@@ -106,12 +106,16 @@ impl Plan {
             chosen: ids.len(),
             ..Self::default()
         };
-        let mut best: HashMap<Key, Candidate> = HashMap::new();
+        // Each account's own: a request of the one that is asked for says
+        // nothing of what it gets of another's.
+        let mut best: HashMap<(Key, Option<String>), Candidate> = HashMap::new();
         for candidate in read {
             let out = match candidate.unwrap_or(Err(LeftOut::Gone)) {
                 Err(why) => why,
-                Ok(new) => {
-                    let had = best.entry(new.key.clone());
+                Ok(mut new) => {
+                    let Endpoint { asks, place, .. } = &new.endpoint;
+                    new.endpoint.owner = sign_ins.carried(&asks.headers, place);
+                    let had = best.entry((new.key.clone(), new.endpoint.owner.clone()));
                     match had {
                         std::collections::hash_map::Entry::Vacant(free) => {
                             free.insert(new);
@@ -128,10 +132,18 @@ impl Plan {
             };
             *plan.left_out.entry(out).or_default() += 1;
         }
+        // What Sniper sent as another account is no request of that account's.
+        let sent_by_sniper = |it: &Candidate| !it.rank.1;
+        let walked = best.values().filter(|it| !sent_by_sniper(it));
+        let walked: HashSet<_> = walked.map(|it| it.key.clone()).collect();
+        let found = best.len();
+        best.retain(|_, it| !sent_by_sniper(it) || !walked.contains(&it.key));
+        if best.len() < found {
+            *plan.left_out.entry(LeftOut::Duplicate).or_default() += found - best.len();
+        }
         let mut saved: HashMap<String, Vec<String>> = HashMap::new();
         for Candidate { mut endpoint, .. } in best.into_values() {
             let place = &endpoint.place;
-            endpoint.owner = sign_ins.carried(&endpoint.asks.headers, place);
             let names = saved.entry(place.clone());
             let names = names.or_insert_with(|| sign_ins.names_for(place)).iter();
             let names = names.filter(|name| Some(*name) != endpoint.owner.as_ref());
