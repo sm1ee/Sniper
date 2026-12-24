@@ -2519,6 +2519,36 @@ fn service_map_reads_every_body_there_is_time_for() {
     assert_eq!(ids(last), ids(evidence), "and the whole map is the same");
 }
 
+// The cache of what was read forgot everything over its cap, so a session of
+// more script and page rows than that began again and again.
+#[test]
+fn service_map_of_more_bodies_than_the_cache_spares_is_read_whole() {
+    let store = TransactionStore::from_records(
+        (1..=200)
+            .map(|i| cache_body_record("/", "text/html", &format!("<p>{i}</p>"), i))
+            .collect(),
+    );
+    let waiting: Vec<_> = (0..40)
+        .map(|_| {
+            store
+                .service_map_all_rows(
+                    Uuid::nil(),
+                    technology::CatalogVersion::V2,
+                    &crate::store::ListFilters::default(),
+                    false,
+                    None,
+                    &[],
+                    &[],
+                    std::time::Duration::ZERO,
+                )
+                .unwrap()
+                .1
+        })
+        .take_while(|waiting| *waiting > 0)
+        .collect();
+    assert!(waiting.len() < 40, "never whole: {waiting:?}");
+}
+
 #[test]
 fn scoped_map_body_budget_skips_excluded_pages() {
     let session = Uuid::from_u128(9877);

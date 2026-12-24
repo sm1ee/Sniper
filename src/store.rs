@@ -1040,13 +1040,18 @@ struct LibraryCaches {
 }
 
 impl LibraryCaches {
-    // ponytail: forget everything at a cap rather than track recency.
-    fn trim(&mut self) {
-        if self.rows.len() > 100_000 || self.bodies.len() > 100_000 {
+    // ponytail: forget everything at a cap rather than track recency. The cap is
+    // over the rows there are, or a session of more would never be read whole.
+    fn trim(&mut self, retained: usize) {
+        let most = retained + SPARE_LIBRARY_ROWS;
+        if self.rows.len() > most || self.bodies.len() > most {
             *self = Self::default();
         }
     }
 }
+
+/// Rows that were read and are gone or changed since, kept beside those there are.
+const SPARE_LIBRARY_ROWS: usize = if cfg!(test) { 16 } else { 100_000 };
 
 /// Bodies still in memory that one map may copy; a row past it waits for a
 /// later map.
@@ -2208,7 +2213,7 @@ impl TransactionStore {
         snapshot: &mut crate::service_map::MetadataSnapshot,
     ) -> Vec<(usize, PendingLibrary)> {
         let mut caches = self.library_caches();
-        caches.trim();
+        caches.trim(inner.entries.len());
         let mut budget = LibraryBudget::default();
         let mut pending = Vec::new();
         for (row_index, row) in snapshot.rows.iter_mut().enumerate() {
@@ -2507,7 +2512,7 @@ impl TransactionStore {
                 }
             }
             let mut caches = self.library_caches();
-            caches.trim();
+            caches.trim(inner.entries.len());
             let mut scope_memo = ScopeMemo::of(filters);
             let from = next.saturating_sub(SERVICE_MAP_CHUNK);
             for index in (from..next).rev() {
