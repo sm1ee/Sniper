@@ -314,12 +314,12 @@ for (const action of ["sendReplay", "followRedirect"]) {
     f.a.historyEntries = [entry("/one", true), entry("/two", true), entry("/draft", false)];
     f.a.historyIndex = 0;
     const answers = () => plain(f.a.historyEntries).map(it => it.responseRecord?.id ?? null);
-    let pending = f.context[action](); await f.resolvePreflight(); await f.finish(pending, "again");
+    let pending = f.context[action](); await settled(); await f.finish(pending, "again");
     assert.deepEqual(answers(), ["/one", "/two", null, "again"]);
     assert.equal(f.a.historyIndex, 3);
     // An unsent edit that goes out is not there twice.
     f.a.historyIndex = 2; f.a.responseRecord = { ...f.a.responseRecord, response: { status: 302, headers: [{ name: "Location", value: "/next" }] } };
-    pending = f.context[action](); await f.resolvePreflight(1); await f.finish(pending, "sent");
+    pending = f.context[action](); await settled(); await f.finish(pending, "sent");
     assert.deepEqual(answers(), ["/one", "/two", "again", "sent"]);
     assert.equal(f.a.historyIndex, 3);
   });
