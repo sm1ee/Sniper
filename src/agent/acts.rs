@@ -17,6 +17,7 @@ use super::{hidden, Outgoing};
 use crate::{
     access::StartCheck,
     api::{keep_held_destination, names_a_server},
+    at_once::{AtOncePayload, AtOnceRequest},
     browser::{
         drive::{self, Drive, Found, Page},
         BrowserKind, Driver,
@@ -213,7 +214,8 @@ impl Act {
         }
     }
 
-    /// Says on the card as whom its requests go out.
+    /// Says on the card as whom its requests go out. The detail is within
+    /// `DETAIL`, and another cut would take its end off.
     pub fn sent_as(&mut self, sign_ins: &SignIns) {
         let whom = |to: &Destination| {
             let place = sign_ins::place(&to.request, to.target.as_ref()).ok()?;
@@ -223,8 +225,7 @@ impl Act {
         names.extend(self.sends.iter().filter_map(whom));
         if !names.is_empty() {
             let names: Vec<_> = names.into_iter().collect();
-            let detail = format!("As {}\n{}", names.join(", "), self.detail);
-            self.detail = cut(&detail, DETAIL);
+            self.detail = format!("As {}\n{}", names.join(", "), self.detail);
         }
     }
 
@@ -831,23 +832,48 @@ fn scan(body: &Value) -> Result<Act, String> {
     Ok(act)
 }
 
+/// Where requests that go out at the same moment go.
+fn origins(requests: &[AtOnceRequest]) -> String {
+    let to = requests.iter();
+    let to = to.map(|it| origin(&it.request, it.target.as_ref()));
+    let to: BTreeSet<_> = to.collect();
+    to.into_iter().collect::<Vec<_>>().join(", ")
+}
+
 /// One card for requests that go out at the same moment.
 fn at_once(body: &Value) -> Result<Act, String> {
-    let asked: crate::at_once::AtOncePayload = read(body)?;
+    let asked: AtOncePayload = read(body)?;
     let count = asked.sends()?.len();
-    let sent = asked.requests.iter();
-    let origins: BTreeSet<_> = sent
-        .map(|it| origin(&it.request, it.target.as_ref()))
-        .collect();
-    let to = origins.into_iter().collect::<Vec<_>>().join(", ");
-    let sent = asked.requests.iter();
-    let each = sent.map(|it| line(&it.request, it.target.as_ref()));
-    let mut detail = each.collect::<Vec<_>>().join("\n");
-    if let [one] = &*asked.requests {
-        detail = format!("{count} × {detail}\n{}", cut(&one.request.body, VALUE));
+    let to = origins(&asked.requests);
+    let many = asked.requests.len();
+    let mut detail = match many {
+        1 => format!("{count} × "),
+        _ => String::new(),
+    };
+    for AtOnceRequest {
+        request, target, ..
+    } in &asked.requests
+    {
+        detail += &format!("{}\n", line(request, target.as_ref()));
+        // Two that look alike may still be different requests. The value can
+        // be what signs one in, and a card is saved.
+        let differs = |header: &&HeaderRecord| {
+            let shown = ["host", "content-length"];
+            let has = |other: &AtOnceRequest| other.request.headers.contains(header);
+            !shown.contains(&&*header.name.to_lowercase()) && !asked.requests.iter().all(has)
+        };
+        let differs = request.headers.iter().filter(differs);
+        let differs: Vec<_> = differs.map(|it| format!("{}: …", it.name)).collect();
+        if !differs.is_empty() {
+            detail += &format!("{}\n", differs.join(", "));
+        }
+        if !request.body.is_empty() {
+            let longest = VALUE.min(DETAIL / 2 / many);
+            detail += &format!("{}\n", cut(&request.body, longest));
+        }
     }
     // One that is cut out could be of any kind.
-    if asked.requests.len() > 1 && detail.chars().count() > DETAIL {
+    if many > 1 && detail.chars().count() > DETAIL {
         return Err("These are more than a card can show. Send fewer.".to_string());
     }
     let sends = asked.requests.iter();
@@ -2139,6 +2165,70 @@ button "Near" @26 https://pay.example.com/b"#,
 
     fn own(texts: &[&str]) -> Vec<String> {
         texts.iter().map(|text| text.to_string()).collect()
+    }
+
+    fn a_group(tabs: &[(&str, &str, Value, &str)]) -> Value {
+        let tab = |(method, path, headers, body): &(&str, &str, Value, &str)| {
+            json!({ "request": {
+                "scheme": "https", "host": "shop.example.com", "method": method, "path": path,
+                "headers": headers, "body": body,
+            } })
+        };
+        let tabs: Vec<_> = tabs.iter().map(tab).collect();
+        json!({ "session_id": Uuid::nil(), "requests": tabs })
+    }
+
+    #[test]
+    fn a_card_for_a_group_shows_what_each_of_its_requests_has() {
+        let host = |more: Value| {
+            let mut headers = vec![json!({ "name": "Host", "value": "shop.example.com" })];
+            headers.extend(more.as_array().unwrap().clone());
+            Value::from(headers)
+        };
+        let none = host(json!([]));
+        let role = host(json!([{ "name": "X-Role", "value": "admin" }]));
+        let long = "a".repeat(5_000);
+        let act = at_once(&a_group(&[
+            ("POST", "/transfer", none.clone(), "amount=1"),
+            ("POST", "/transfer", none.clone(), "amount=9&to=eve"),
+            ("PURGE", "/transfer", role, &long),
+        ]))
+        .unwrap();
+        let line = "https://shop.example.com/transfer";
+        assert_eq!(
+            act.detail,
+            format!(
+                "POST {line}\namount=1\nPOST {line}\namount=9&to=eve\nPURGE {line}\nX-Role: …\n{}…",
+                "a".repeat(VALUE)
+            )
+        );
+
+        // None is off the card: many get less of a body each, and what does
+        // not fit then is refused.
+        let mut tabs = vec![("POST", "/transfer", none.clone(), &*long); 30];
+        tabs.push(("DELETE", "/a/1", none.clone(), ""));
+        let act = at_once(&a_group(&tabs)).unwrap();
+        assert_eq!(act.detail.matches("a…").count(), 30);
+        assert!(act.detail.ends_with("DELETE https://shop.example.com/a/1"));
+        tabs[0].1 = &long;
+        assert!(at_once(&a_group(&tabs)).is_err());
+    }
+
+    // The name was put in front, and the end was cut off for it.
+    #[test]
+    fn whom_a_card_signs_in_takes_nothing_off_it() {
+        let sign_ins = SignIns::load(std::env::temp_dir(), []);
+        let path = format!("/{}", "a".repeat(3_900));
+        let group = a_group(&[
+            ("GET", &path, json!([]), ""),
+            ("DELETE", "/a/1", json!([]), ""),
+        ]);
+        let mut act = at_once(&group).unwrap();
+        act.signed_in.insert("Ann".repeat(26));
+        act.sent_as(&sign_ins);
+        assert!(act.detail.starts_with("As AnnAnn"));
+        let end = act.detail.lines().last();
+        assert_eq!(end, Some("DELETE https://shop.example.com/a/1"));
     }
 
     #[test]
