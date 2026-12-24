@@ -599,7 +599,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         })
         .await;
     let ((named, written, missing, size), unread) = named.unwrap_or_default();
-    partial |= size > MAX_NAMED;
+    partial |= size > MAX_NAMED || missing.partial;
     let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
     untold.retain(|(origin, path, _)| is_graphql(origin, path));
     let untold = untold.into_iter().map(|(.., id)| id).collect();

@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
 
-use super::read_aside;
+use super::{read_aside, requests::MAX_ADDRESS, MAX_ROWS};
 use crate::{
     access::is_conditional,
     api::{
@@ -46,6 +46,15 @@ const BETWEEN: Duration = Duration::from_millis(500);
 /// So many answers without a script, before the first script, end it.
 const IN_VAIN: usize = 5;
 
+/// What is read of one text: the names in it, and webpack's functions that make
+/// some, for each of which the text is searched again.
+const MAX_NAMES: usize = 20_000;
+const MAX_FUNCTIONS: usize = 200;
+/// The first names of Vite's list, one of which tells the base of all.
+const MAX_TRIED: usize = 1_000;
+/// Of the name of a chunk. A build writes less than ten.
+const MAX_PARTS: usize = 100;
+
 /// A script that a captured one names.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NotLoaded {
@@ -63,6 +72,8 @@ pub(super) struct Missing {
     include: Vec<String>,
     exclude: Vec<String>,
     pub(super) scripts: Vec<NotLoaded>,
+    /// Whether a text named more than was read of it.
+    pub(super) partial: bool,
 }
 
 impl Missing {
@@ -76,19 +87,25 @@ impl Missing {
             include,
             exclude,
             scripts: Vec::new(),
+            partial: false,
         }
     }
 
     pub(super) fn read(&mut self, named_by: Uuid, script: Option<&Url>, page: &Url, body: &str) {
+        // The list has no room for more.
+        if self.scripts.len() > MAX_ROWS {
+            return;
+        }
         let site = page.origin().ascii_serialization();
-        let named = match script {
-            Some(_) => named_in(script, page, body),
-            None => {
-                let (base, texts) = inline_scripts(page, body);
-                let named = texts.iter().flat_map(|text| named_in(None, &base, text));
-                named.collect()
+        let mut named = Vec::new();
+        if script.is_some() {
+            self.partial |= !named_in(script, page, body, &mut named);
+        } else {
+            let (base, texts) = inline_scripts(page, body);
+            for text in texts {
+                self.partial |= !named_in(None, &base, text, &mut named);
             }
-        };
+        }
         for url in named {
             let host = host_of(&url);
             // Without a Scope they are those of the page's own site.
@@ -124,8 +141,9 @@ fn regex<'a>(kept: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
 
 /// The scripts that the one at `script`, or one in the page itself, loads, as
 /// Vite, Next.js and webpack write them down. What is not read to the letter
-/// gives none: a name that was made up is a request to nothing.
-fn named_in(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
+/// gives none: a name that was made up is a request to nothing. False when it
+/// names more than is read.
+fn named_in(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) -> bool {
     static IMPORT: OnceLock<Regex> = OnceLock::new();
     static LIST: OnceLock<Regex> = OnceLock::new();
     // What stands before the text. `a.import(` is a method of the app's own.
@@ -136,9 +154,13 @@ fn named_in(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
     // It is in `/_next/static/<build>/`, and its names are below `/_next/`.
     let next = is_manifest.then(|| at.join("../../").ok()).flatten();
 
-    let (mut found, mut listed) = (Vec::new(), Vec::new());
+    let (before_it, mut listed, mut is_whole) = (found.len(), Vec::new(), true);
     let (mut end, mut in_list) = (0, false);
     for literal in js_literals(body) {
+        if found.len() + listed.len() >= MAX_NAMES {
+            is_whole = false;
+            break;
+        }
         // Where its quote is.
         let start = literal.as_ptr() as usize - body.as_ptr() as usize - 1;
         let before = &body[end..start];
@@ -156,11 +178,15 @@ fn named_in(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
     }
     // The list has names below the base of the app, which no text says. One of
     // them is also imported from beside the script, and that tells it.
-    let base = listed.iter().find_map(|name| {
-        let base = |url: &Url| url.as_str().strip_suffix(name.as_str()).map(str::to_string);
-        let base = found.iter().filter_map(base).find(|it| it.ends_with('/'))?;
-        Url::parse(&base).ok()
+    let own = &found[before_it..];
+    let base = listed.iter().take(MAX_TRIED).find_map(|name| {
+        let base = own.iter().find_map(|url| {
+            let base = url.as_str().strip_suffix(name.as_str());
+            base.filter(|it| it.ends_with('/'))
+        });
+        Url::parse(base?).ok()
     });
+    is_whole &= base.is_some() || listed.len() <= MAX_TRIED;
     let listed = listed.iter().filter_map(|name| {
         let base = if is_address(name) {
             Some(at)
@@ -170,8 +196,7 @@ fn named_in(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
         script_at(base?, name)
     });
     found.extend(listed.collect::<Vec<_>>());
-    found.extend(chunks(script, page, body));
-    found
+    chunks(script, page, body, found) && is_whole
 }
 
 /// Whether a name is an address, and not that of a package or below a base.
@@ -182,6 +207,10 @@ fn is_address(name: &str) -> bool {
 }
 
 fn script_at(base: &Url, name: &str) -> Option<Url> {
+    // A long base makes a long text of many short names.
+    if base.path().len() + name.len() > MAX_ADDRESS {
+        return None;
+    }
     // A value, or a place that the server fills in, is in it.
     if name.contains(|it: char| it.is_whitespace() || "\\{}<>".contains(it)) {
         return None;
@@ -209,8 +238,9 @@ enum Part<'a> {
 
 /// The files of webpack's function that makes a name of a chunk's number:
 /// `n.u=e=>"js/"+({12:"admin"}[e]||e)+"."+{12:"4c1f",40:"9d0c"}[e]+".js"`. The
-/// tables have the numbers. In webpack 4 `n.p+` stands before the name.
-fn chunks(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
+/// tables have the numbers. In webpack 4 `n.p+` stands before the name. False
+/// when there are more than are read.
+fn chunks(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>) -> bool {
     static NAME: OnceLock<Regex> = OnceLock::new();
     static PART: OnceLock<Regex> = OnceLock::new();
     static ENTRY: OnceLock<Regex> = OnceLock::new();
@@ -235,12 +265,18 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
     );
     let entry = regex(&ENTRY, &entry);
 
-    let mut found = Vec::new();
-    for function in name.captures_iter(body) {
+    let (mut publics, mut is_whole) = (None, true);
+    for (at, function) in name.captures_iter(body).enumerate() {
+        if at >= MAX_FUNCTIONS {
+            return false;
+        }
         if !function["more"].is_empty() {
             continue;
         }
-        let Some(public) = public_path(&function["of"], body) else {
+        let publics = publics.get_or_insert_with(|| public_paths(body));
+        let public = publics.get(&function["of"]).copied();
+        let public = public.unwrap_or(Some(Public::FromScript("")));
+        let Some(public) = public.filter(|it| it.path().len() <= MAX_ADDRESS) else {
             continue;
         };
         let mut by = None;
@@ -268,46 +304,67 @@ fn chunks(script: Option<&Url>, page: &Url, body: &str) -> Vec<Url> {
             Part::Table(of, or) => Some((or, of)),
             _ => None,
         });
-        let Some((_, numbers)) = tables.min_by_key(|(or, _)| **or).filter(|_| is_one) else {
+        let is_read = is_one && parts.len() <= MAX_PARTS;
+        let Some((_, numbers)) = tables.min_by_key(|(or, _)| **or).filter(|_| is_read) else {
             continue;
         };
         let mut numbers: Vec<_> = numbers.keys().collect();
         numbers.sort_by_key(|number| (number.len(), *number));
+        is_whole &= numbers.len() <= MAX_NAMES;
+        numbers.truncate(MAX_NAMES);
         let made = numbers.into_iter().filter_map(|number| {
-            let part = |part: &Part| match part {
-                Part::Text(text) => Some(text.to_string()),
-                Part::Number => Some(number.clone()),
-                Part::Table(of, or) => match of.get(number) {
-                    Some(value) => Some(value.to_string()),
-                    None => or.then(|| number.clone()),
-                },
-            };
-            parts.iter().map(part).collect::<Option<String>>()
+            parts.iter().try_fold(String::new(), |name, part| {
+                let part = match part {
+                    Part::Text(text) => text,
+                    Part::Number => number.as_str(),
+                    Part::Table(of, or) => match of.get(number) {
+                        Some(value) => value,
+                        None => or.then_some(number.as_str())?,
+                    },
+                };
+                (name.len() + part.len() <= MAX_ADDRESS).then(|| name + part)
+            })
         });
         let whole = function.name("whole").map_or("", |it| it.as_str());
         let whole = part.captures_iter(whole).filter_map(|it| it.name("text"));
         let whole = whole.map(|it| inner(it.as_str()).to_string());
-        let names = whole.chain(made.collect::<Vec<_>>());
-        found.extend(names.filter_map(|name| match &public {
-            Public::Path(path) => script_at(page, &format!("{path}{name}")),
-            Public::FromScript(path) => script_at(script?, &format!("{path}{name}")),
-        }));
+        for name in whole.chain(made) {
+            if found.len() >= MAX_NAMES {
+                return false;
+            }
+            found.extend(match public {
+                Public::Path(path) => script_at(page, &format!("{path}{name}")),
+                Public::FromScript(path) => {
+                    script.and_then(|script| script_at(script, &format!("{path}{name}")))
+                }
+            });
+        }
     }
-    found
+    is_whole
 }
 
 /// Where webpack's files are: a path of the page, or one from the folder of the
 /// script, which is where they are too when nothing is said. One in a page has
 /// no folder.
+#[derive(Clone, Copy)]
 enum Public<'a> {
     Path(&'a str),
     FromScript(&'a str),
 }
 
-/// What `n.p` is set to, for the `n` whose function names the chunks. `None`
-/// where only the running page knows it. The minifier calls other things `n` as
+impl<'a> Public<'a> {
+    fn path(self) -> &'a str {
+        match self {
+            Self::Path(path) | Self::FromScript(path) => path,
+        }
+    }
+}
+
+/// What each `n.p` is set to, by the `n` whose function names the chunks, or
+/// `None` where only the running page knows it. Read once for all functions, as
+/// a text can have a hundred thousand. The minifier calls other things `n` as
 /// well, so one that is not understood counts only where no other is.
-fn public_path<'a>(of: &str, body: &'a str) -> Option<Public<'a>> {
+fn public_paths(body: &str) -> HashMap<&str, Option<Public<'_>>> {
     static SET: OnceLock<Regex> = OnceLock::new();
     let set = regex(
         &SET,
@@ -315,23 +372,32 @@ fn public_path<'a>(of: &str, body: &'a str) -> Option<Public<'a>> {
             r"(?<of>{WORD})\.p\s*=\s*(?:(?<asks>(?:window|self|globalThis)\b)|(?<path>{TEXT})|(?<from>{WORD})(?:\s*\+\s*(?<more>{TEXT}))?)?\s*(?<end>[,;)}}]|$)?"
         ),
     );
-    let (mut path, mut from_script, mut is_unknown) = (None, None, false);
-    for it in set.captures_iter(body).filter(|it| &it["of"] == of) {
+    // How much each says: a path over one from the script, over one that is not
+    // understood. Of two that say as much the last one counts.
+    let mut said: HashMap<&str, (u8, Option<Public>)> = HashMap::new();
+    for it in set.captures_iter(body) {
         let text = |name: &str| it.name(name).map(|it| inner(it.as_str()));
-        if it.name("asks").is_some() {
-            return None;
-        }
-        match (it.name("end"), text("path"), it.name("from")) {
-            (Some(_), Some(text), _) => path = Some(Public::Path(text)),
-            (Some(_), _, Some(_)) => {
-                from_script = Some(Public::FromScript(text("more").unwrap_or_default()));
+        let new = match (
+            it.name("asks"),
+            it.name("end"),
+            text("path"),
+            it.name("from"),
+        ) {
+            (Some(_), ..) => (3, None),
+            (_, Some(_), Some(text), _) => (2, Some(Public::Path(text))),
+            (_, Some(_), _, Some(_)) => {
+                let more = text("more").unwrap_or_default();
+                (1, Some(Public::FromScript(more)))
             }
-            _ => is_unknown = true,
+            _ => (0, None),
+        };
+        let of = it.name("of").map_or("", |it| it.as_str());
+        let old = said.entry(of).or_insert(new);
+        if new.0 >= old.0 {
+            *old = new;
         }
     }
-    let is_silent = !is_unknown;
-    path.or(from_script)
-        .or(is_silent.then_some(Public::FromScript("")))
+    said.into_iter().map(|(of, (_, it))| (of, it)).collect()
 }
 
 fn inner(text: &str) -> &str {
@@ -842,6 +908,102 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
             let named: Vec<_> = missing.scripts.iter().map(|it| &*it.url).collect();
             let named = named.join(" ").replace("https://shop.example.com", "");
             assert_eq!(named, expected, "{why}: {text}");
+            assert!(!missing.partial, "{why}");
         }
+    }
+
+    /// How many scripts one names, the length of their addresses together, and
+    /// whether it names more.
+    fn named_by(script: &str, text: String) -> (usize, usize, bool) {
+        let (send, came) = std::sync::mpsc::channel();
+        let script = Url::parse(script).unwrap();
+        std::thread::spawn(move || {
+            let page = Url::parse("https://shop.example.com/").unwrap();
+            let mut missing = Missing::new(HashSet::new(), vec!["*".into()], Vec::new());
+            missing.read(Uuid::nil(), Some(&script), &page, &text);
+            let urls = missing.scripts.iter().map(|it| it.url.len());
+            let named = (urls.len(), urls.sum(), missing.partial);
+            send.send(named).unwrap();
+        });
+        let wait = Duration::from_secs(30);
+        came.recv_timeout(wait).expect("it takes too long")
+    }
+
+    // Each can be read once and not once more for each of the others.
+    #[test]
+    fn a_script_is_read_in_a_time_that_grows_with_its_size() {
+        const SCRIPT: &str = "https://shop.example.com/js/app.js";
+        let many = |count: usize, one: &dyn Fn(usize) -> String| -> String {
+            (0..count).map(one).collect()
+        };
+        for (why, text) in [
+            (
+                "a name without a table",
+                many(50_000, &|_| r#"n.p+b+"x";"#.into()),
+            ),
+            (
+                "a table for another function each time",
+                many(50_000, &|at| format!(r#"n{at}.p+{{1:"a"}}[b]+"x";"#)),
+            ),
+            (
+                "a comment that has the next ones in it",
+                many(50_000, &|_| r#"n.u=e=>{//n.p+b+"x";"#.into()),
+            ),
+            (
+                "a list and imports that have nothing of each other",
+                format!(
+                    "{}__vite__mapDeps=[{}]",
+                    many(10_000, &|at| format!(r#"import("./a{at}.js");"#)),
+                    many(10_000, &|at| format!(r#""b{at}.js","#)),
+                ),
+            ),
+        ] {
+            let (.., partial) = named_by(SCRIPT, text);
+            assert!(partial, "{why}");
+        }
+    }
+
+    #[test]
+    fn a_script_names_no_more_than_its_limits() {
+        let table = |count: usize| {
+            let entries = (0..count).map(|at| format!(r#"{at}:"c{at}","#));
+            format!("{{{}}}", entries.collect::<String>())
+        };
+        let imports: String = (0..30_000)
+            .map(|at| format!("import('./{at}.js');"))
+            .collect();
+        let long = "x".repeat(3_000);
+        let mut over = Vec::new();
+        for (why, script, text) in [
+            (
+                "a long public path before each name",
+                "/js/app.js".to_string(),
+                format!(
+                    r#"n.p="/{long}{long}{long}/";n.u=e=>{}[e]+".js""#,
+                    table(2_000)
+                ),
+            ),
+            (
+                "a long part of each name",
+                "/js/app.js".to_string(),
+                format!(
+                    r#"n.u=e=>"{long}"+"{long}"+"{long}"+{}[e]+".js""#,
+                    table(2_000)
+                ),
+            ),
+            (
+                "a long folder of the script",
+                format!("/{long}{long}{long}/app.js"),
+                imports.clone(),
+            ),
+            ("too many names", "/js/app.js".to_string(), imports),
+        ] {
+            let script = format!("https://shop.example.com{script}");
+            let (count, size, _) = named_by(&script, text);
+            if count > 20_000 || size > 4 * 1024 * 1024 {
+                over.push((why, count, size));
+            }
+        }
+        assert!(over.is_empty(), "{over:?}");
     }
 }
