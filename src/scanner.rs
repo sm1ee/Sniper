@@ -25,6 +25,8 @@ pub(crate) mod jwt_secrets;
 mod leaks;
 pub(crate) mod returned_input;
 pub(crate) mod sent_links;
+mod served;
+mod sign_in_flow;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// How many other addresses a finding keeps.
@@ -869,6 +871,11 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // One handler writes them all.
         ("error", "Internal server error detail in error response") => String::new(),
         ("error", title) if title.ends_with("debug page in response") => String::new(),
+        // Each file of a repository says the same: all of it is there.
+        ("info", served::REPOSITORY) => String::new(),
+        // One host signs people in to many apps.
+        ("auth", title) if sign_in_flow::TITLES.contains(&title) => finding.evidence.clone(),
+        ("auth", served::COUNTED | served::SHARED_CACHE) => endpoint(),
         // A SQL error or a stack trace on `/search` and on `/login` are two leads.
         ("error", _) => endpoint(),
         ("auth", "Possible open redirect") | (returned_input::CATEGORY, _) => endpoint(),
@@ -901,6 +908,7 @@ const ENDPOINT_INFO_TITLES: &[&str] = &[
     "Directory listing enabled",
     "Git commit metadata exposed",
     "GraphQL introspection enabled",
+    "GraphQL suggests the names of fields",
     "WSDL service definition exposed",
     "PHP source code in response",
     "JSP source code in response",
@@ -1281,9 +1289,12 @@ pub fn scan_transaction(record: &TransactionRecord, config: &ScannerConfig) -> V
         check_exposed_data_files(record, &mut findings);
         check_exposures(record, &mut findings);
         check_actuator(record, &mut findings);
+        served::check(record, &mut findings);
     }
     if config.is_rule_enabled("auth") {
         check_auth_issues(record, &mut findings);
+        served::check_who_gets_it(record, &mut findings);
+        findings.extend(sign_in_flow::finding(record));
     }
 
     // Run enabled custom rules
@@ -13273,13 +13284,24 @@ mod tests {
     fn exposures_the_map_names_are_findings() {
         let git = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
         let found = titles_for("/.git/config", "text/plain", git);
-        assert!(found.contains(&"Git repository config exposed".to_string()));
+        assert!(found.contains(&"Git repository exposed".to_string()));
         assert!(
             !titles_for("/docs/setup", "text/html", &format!("<pre>{git}</pre>"))
                 .iter()
-                .any(|title| title == "Git repository config exposed"),
+                .any(|title| title == "Git repository exposed"),
             "a page quoting the file is not the file"
         );
+        // Each file of it is open for the same reason.
+        let open = |path: &str, body: &str| {
+            let mut record = make_record(vec![], vec![("content-type", "text/plain")], body, 200);
+            record.path = path.to_string();
+            findings_for_rule(&record, "info")
+        };
+        let both = [
+            open("/.git/config", git),
+            open("/.git/HEAD", "ref: refs/heads/main\n"),
+        ];
+        assert_eq!(distinct_findings(both.concat()).len(), 1);
 
         let record = make_record(
             vec![],

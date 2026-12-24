@@ -282,7 +282,7 @@ const PRODUCTS: &[(&str, &str, &str)] = &[
     ("sql_error", "SQL error message", EXPOSURE),
     ("directory_listing", "Directory listing", EXPOSURE),
     ("spring_actuator", "Spring Boot Actuator", EXPOSURE),
-    ("git_config", "Git repository config", EXPOSURE),
+    ("git_config", "Git repository", EXPOSURE),
     ("dotenv", ".env file", EXPOSURE),
     ("go_expvar", "Go expvar", EXPOSURE),
     ("go_pprof", "Go pprof", EXPOSURE),

@@ -127,6 +127,32 @@ told by its date and its last digit; one is **Medium**, those of more people are
 2020 have no such digit and are not found. The `jwt` rule names the claims of a
 token that hold a password, a key or a password hash.
 
+## Files, storage and hosts left behind
+
+The `info` rule names a file by its address and by how it begins, so a server
+that gives its home page for every address causes none: a Git, Subversion or
+Mercurial repository, `.DS_Store`, `web.config`, and the backup copy of a script
+or its settings. It also names a source map that has the code of the app, a
+GraphQL server that suggests the names of fields, a Firebase database that
+answered without a sign-in, a bucket whose access list lets anyone write, and a
+host that leads to a service, such as Amazon S3 or GitHub Pages, where nobody
+has it any more.
+
+## Who else gets it
+
+The `auth` rule looks at answers to signed-in requests:
+
+- `Answer for one person from a shared cache` is **Medium**: the answer sets the
+  cookie of a session or has an email address, a phone number or a date of
+  birth, and `X-Cache: HIT` or `Age` says that a cache had it.
+- `Personal data behind a number that can be counted up` is **Info**: the answer
+  has the same, and its address has a number, as `/users/42` does. Check access
+  sends it with your other sign-ins.
+
+It also reads the first request of an OAuth sign-in: one without `state`, PKCE
+or `nonce`, one that goes back over HTTP, and one that returns the token in the
+address. Requests you send from Sniper do not count.
+
 ## `call` operations
 
 The operations are `scanner.config.get`, `scanner.config.set_enabled`,
