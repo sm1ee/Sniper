@@ -43,11 +43,10 @@ function fixture(rowIds = ["e2", "e3"]) {
     querySelector: () => nodes.get("#" + element.id),
   }));
   const output = { querySelectorAll: () => rows };
-  const hint = node();
   const display = loadFunctions(["decoderOutputShows", "markEmptyDecoderOutputs"], {
-    document: { getElementById: () => output }, els: { toolsOutputHint: hint },
+    document: { getElementById: () => output }, window: { tabs: { encode: 7, cipher: 4 }, hasher: {} }, els: { toolsOutputNote: node() },
   });
-  return { context, values, elements, rows, hint, display, nodes };
+  return { context, values, elements, rows, display, nodes };
 }
 
 const invalidInputs = [
@@ -117,7 +116,7 @@ test("valid binary Base64 remains available as exact hex when it is not UTF-8 te
 });
 
 test("actual Tools updates hide fabricated or stale Base64 results and recover without changing input", () => {
-  const { context, values, elements, rows, hint, display } = fixture();
+  const { context, values, elements, rows, display } = fixture();
   context.hasher.tab = context.tabs.encode;
   const steps = [
     ["aGVsbG8=", "hello", "68656c6c6f", [true, true]],
@@ -135,7 +134,6 @@ test("actual Tools updates hide fabricated or stale Base64 results and recover w
     assert.equal(values.get("#" + elements.e2.id), text, JSON.stringify(input));
     assert.equal(values.get("#" + elements.e3.id), hex, JSON.stringify(input));
     assert.deepEqual(rows.map(row => !row.classList.contains("hidden")), visible, JSON.stringify(input));
-    assert.equal(hint.classList.contains("hidden"), visible.some(Boolean));
     assert.equal(values.get("#input-value"), input);
   }
 });

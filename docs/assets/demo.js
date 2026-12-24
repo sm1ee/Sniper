@@ -2692,9 +2692,9 @@
           const decodedText = `${JSON.stringify(parsed.header, null, 2)}.${JSON.stringify(parsed.payload, null, 2)}.${parsed.sig}`;
           outputBody = `
             <div class="sd-kv-row"><div class="sd-kv-label"><span>Decode</span><button type="button" class="sd-mini-btn" data-act="copy-text" data-val="${esc(decodedText)}">Copy</button></div><div class="sd-kv-val">${esc(decodedText)}</div></div>
-            <div class="sd-kv-row"><div class="sd-kv-label"><span>none Payload</span><button type="button" class="sd-mini-btn" data-act="copy-text" data-val="${esc(parsed.none)}">Copy</button></div><div class="sd-kv-val">${esc(parsed.none)}</div></div>
-            <div class="sd-kv-row"><div class="sd-kv-label"><span>NonE Payload</span><button type="button" class="sd-mini-btn" data-act="copy-text" data-val="${esc(parsed.NonE)}">Copy</button></div><div class="sd-kv-val">${esc(parsed.NonE)}</div></div>
-            <div class="sd-kv-row"><div class="sd-kv-label"><span>NONE Payload</span><button type="button" class="sd-mini-btn" data-act="copy-text" data-val="${esc(parsed.NONE)}">Copy</button></div><div class="sd-kv-val">${esc(parsed.NONE)}</div></div>`;
+            <div class="sd-kv-row"><div class="sd-kv-label"><span>alg: none</span><button type="button" class="sd-mini-btn" data-act="copy-text" data-val="${esc(parsed.none)}">Copy</button></div><div class="sd-kv-val">${esc(parsed.none)}</div></div>
+            <div class="sd-kv-row"><div class="sd-kv-label"><span>alg: NonE</span><button type="button" class="sd-mini-btn" data-act="copy-text" data-val="${esc(parsed.NonE)}">Copy</button></div><div class="sd-kv-val">${esc(parsed.NonE)}</div></div>
+            <div class="sd-kv-row"><div class="sd-kv-label"><span>alg: NONE</span><button type="button" class="sd-mini-btn" data-act="copy-text" data-val="${esc(parsed.NONE)}">Copy</button></div><div class="sd-kv-val">${esc(parsed.NONE)}</div></div>`;
         } else {
           outputBody = `<div class="sd-meta-text">Paste a valid JWT (header.payload.signature) to decode claims and generate <code>alg: none</code> variants.</div>`;
         }

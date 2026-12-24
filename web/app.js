@@ -986,7 +986,7 @@ for (const id of `
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
   historyMeta historyUnread historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
-  toolsShell toolsActiveToolTitle toolsOutputHint replayTabStrip newReplayTabButton
+  toolsShell toolsOutputNote replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
@@ -1920,7 +1920,6 @@ function bindEvents() {
   document.fonts?.addEventListener?.("loadingdone", remeasureEditors);
   document.querySelectorAll(".sub-tabs, .target-tabs, .compare-tabs, .view-tabs").forEach(wireTabIndicator);
   wireTabIndicator(els.displaySettingsModal.querySelector(".settings-tabs"));
-  wireTabIndicator(document.getElementById("tabs"));
   els.displaySettingsModal.addEventListener("click", (event) => {
     if (event.target === els.displaySettingsModal) {
       closeDisplaySettingsModal();
@@ -11059,9 +11058,6 @@ async function bootToolsWorkbench() {
 }
 
 function syncDecoderToolMeta() {
-  const activeTab = document.querySelector("#tabs li.on");
-  const activeLabel = activeTab?.textContent?.trim() || "Decoder";
-  els.toolsActiveToolTitle.textContent = `${activeLabel} output`;
   markEmptyDecoderOutputs();
   markIdleDecoderTabs();
 }
@@ -11142,19 +11138,25 @@ function followDecoderInput(value) {
   return move;
 }
 
-// An output with nothing in it is a row of noise. Rows show once they hold a
-// value; until one does, the header says where results will appear.
+// An output with nothing in it is a row of noise, and so is one that only
+// repeats the input: a line under the list names those. A cipher without a key
+// has a value all the same, made with an empty one.
 function markEmptyDecoderOutputs() {
   const output = document.getElementById("output");
   if (!output) return;
-  let shown = 0;
+  const { tab } = window.hasher;
+  const input = document.getElementById("input-value")?.value;
+  const noKey = tab === window.tabs.cipher && !document.getElementById("input-password")?.value;
+  const unchanged = [];
   for (const element of output.querySelectorAll(".element")) {
     const textarea = element.querySelector("textarea");
-    const empty = !decoderOutputShows(textarea?.value, textarea?.decoderResult);
-    element.classList.toggle("hidden", empty);
-    if (!empty) shown += 1;
+    const shows = !noKey && decoderOutputShows(textarea?.value, textarea?.decoderResult);
+    const same = shows && tab === window.tabs.encode && textarea.value === input;
+    if (same) unchanged.push(element.querySelector(".title").textContent);
+    element.classList.toggle("hidden", !shows || same);
   }
-  els.toolsOutputHint.classList.toggle("hidden", shown > 0);
+  els.toolsOutputNote.textContent = noKey ? "Enter a key." : `Unchanged: ${unchanged.join(", ")}`;
+  els.toolsOutputNote.classList.toggle("hidden", !noKey && !unchanged.length);
 }
 
 function clearToolsInputs() {
@@ -11166,10 +11168,6 @@ function clearToolsInputs() {
   if (password) password.value = "";
   if (url) url.value = "";
   decoderInputKind = null;
-
-  if (typeof window.resizeTextarea === "function" && input) {
-    window.resizeTextarea(input);
-  }
 
   if (state.toolsReady && window.hasher) {
     window.hasher.update();

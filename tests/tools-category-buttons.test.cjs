@@ -9,7 +9,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 test("all Tools categories contain native buttons and preserve library li IDs", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
   const strip = html.match(/<ul id="tabs"[^>]*>([^]*?)<\/ul>/)[1];
-  const categories = [...strip.matchAll(/<li id="([^"]+)"[^>]*><button type="button" aria-pressed="(true|false)">([^<]+)<\/button><\/li>/g)];
+  const categories = [...strip.matchAll(/<li id="([^"]+)"[^>]*><button class="sub-tab" type="button" aria-pressed="(true|false)">([^<]+)<\/button><\/li>/g)];
   assert.deepEqual(categories.map(match => match[1]), ["encode", "string", "number", "json", "jwt", "hash", "hmac", "crc", "cipher", "net", "time", "morse", "password"]);
   assert.deepEqual(categories.filter(match => match[2] === "true").map(match => match[1]), ["encode"]);
 });

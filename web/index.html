@@ -1302,78 +1302,44 @@
         </section>
 
         <section class="tools-shell hidden" id="toolsShell">
+          <ul id="tabs" class="sub-tabs tools-tool-list" data-tab-active=".on" aria-label="Tools">
+            <li id="encode" class="on"><button class="sub-tab" type="button" aria-pressed="true">Encode</button></li>
+            <li id="string"><button class="sub-tab" type="button" aria-pressed="false">Strings</button></li>
+            <li id="number"><button class="sub-tab" type="button" aria-pressed="false">Number</button></li>
+            <li id="json"><button class="sub-tab" type="button" aria-pressed="false">JSON</button></li>
+            <li id="jwt"><button class="sub-tab" type="button" aria-pressed="false">JWT</button></li>
+            <li id="hash"><button class="sub-tab" type="button" aria-pressed="false">Hash</button></li>
+            <li id="hmac"><button class="sub-tab" type="button" aria-pressed="false">HMAC</button></li>
+            <li id="crc"><button class="sub-tab" type="button" aria-pressed="false">CRC</button></li>
+            <li id="cipher"><button class="sub-tab" type="button" aria-pressed="false">Cipher</button></li>
+            <li id="net"><button class="sub-tab" type="button" aria-pressed="false">Net</button></li>
+            <li id="time"><button class="sub-tab" type="button" aria-pressed="false">Time</button></li>
+            <li id="morse"><button class="sub-tab" type="button" aria-pressed="false">Morse</button></li>
+            <li id="password"><button class="sub-tab" type="button" aria-pressed="false">Password</button></li>
+          </ul>
           <section class="tools-workbench">
-            <section class="panel-card tools-input-card">
-              <div>
-                <div class="panel-toolbar">
-                  <div>
-                    <h2>Tools</h2>
-                    <p class="settings-inline-status error hidden" id="toolsLoadError" role="status" aria-live="polite" aria-atomic="true">Tools failed to load. Save unsaved work, then reload.</p>
-                  </div>
-                </div>
-                <div class="tools-tool-strip">
-                  <ul id="tabs" class="tools-tool-list" data-tab-active=".on">
-                    <li id="encode" class="on"><button type="button" aria-pressed="true">Encode</button></li>
-                    <li id="string"><button type="button" aria-pressed="false">Strings</button></li>
-                    <li id="number"><button type="button" aria-pressed="false">Num</button></li>
-                    <li id="json"><button type="button" aria-pressed="false">JSON</button></li>
-                    <li id="jwt"><button type="button" aria-pressed="false">JWT</button></li>
-                    <li id="hash"><button type="button" aria-pressed="false">Hash</button></li>
-                    <li id="hmac"><button type="button" aria-pressed="false">HMAC</button></li>
-                    <li id="crc"><button type="button" aria-pressed="false">CRC</button></li>
-                    <li id="cipher"><button type="button" aria-pressed="false">Cipher</button></li>
-                    <li id="net"><button type="button" aria-pressed="false">Net</button></li>
-                    <li id="time"><button type="button" aria-pressed="false">Time</button></li>
-                    <li id="morse"><button type="button" aria-pressed="false">Morse</button></li>
-                    <li id="password"><button type="button" aria-pressed="false">Password</button></li>
-                  </ul>
-                </div>
-              </div>
-
-              <div class="tools-input-stack">
-                <label class="tools-field" for="input-value">
-                  <span>Input</span>
-                  <textarea
-                    id="input-value"
-                    class="request-editor tools-input-editor"
-                    data-autosize="decoder"
-                    spellcheck="false"
-                    placeholder="Paste text, JSON, JWT, or encoded data…"
-                  ></textarea>
-                </label>
-
-                <label class="tools-field tools-inline-field" id="input-password-wrapper" style="display: none;" for="input-password">
-                  <span>Password</span>
-                  <input
-                    id="input-password"
-                    class="tools-inline-input"
-                    type="password"
-                    autocomplete="off"
-                    placeholder="Required for HMAC and cipher tools"
-                  />
-                </label>
-
-                <label class="tools-field tools-inline-field" id="input-url-wrapper" style="display: none;" for="input-url">
-                  <span>Attack payload URL</span>
-                  <input
-                    id="input-url"
-                    class="tools-inline-input"
-                    type="text"
-                    autocomplete="off"
-                    placeholder="https://trusted.example@attacker.example"
-                  />
-                </label>
-              </div>
+            <section class="panel-card tools-input-card" aria-label="Input">
+              <textarea
+                id="input-value"
+                class="request-editor"
+                aria-label="Input"
+                spellcheck="false"
+                placeholder="Paste text, JSON, JWT, or encoded data…"
+              ></textarea>
+              <label class="tools-field" id="input-password-wrapper" style="display: none;" for="input-password">
+                <span>Key</span>
+                <input id="input-password" class="tools-inline-input" type="password" autocomplete="off" />
+              </label>
+              <label class="tools-field" id="input-url-wrapper" style="display: none;" for="input-url">
+                <span>jku, x5u and kid value</span>
+                <input id="input-url" class="tools-inline-input" type="text" autocomplete="off" placeholder="https://trusted.example@attacker.example" />
+              </label>
             </section>
 
-            <section class="panel-card tools-output-card">
-              <header class="panel-toolbar tools-output-toolbar">
-                <div>
-                  <h2 id="toolsActiveToolTitle">Encode output</h2>
-                  <p class="inline-copy" id="toolsOutputHint">Enter input to decode.</p>
-                </div>
-              </header>
+            <section class="panel-card tools-output-card" aria-label="Output">
+              <p class="settings-inline-status error hidden" id="toolsLoadError" role="status" aria-live="polite" aria-atomic="true">Tools failed to load. Save unsaved work, then reload.</p>
               <div id="output" class="tools-output-list"></div>
+              <p class="tools-output-note hidden" id="toolsOutputNote"></p>
             </section>
           </section>
         </section>
