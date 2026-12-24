@@ -4575,6 +4575,12 @@ fn is_http_token_byte(byte: u8) -> bool {
         )
 }
 
+/// Whether a request line can have this byte beside its spaces. Clients send
+/// UTF-8 in a URL as it is.
+fn is_request_line_byte(byte: u8) -> bool {
+    byte.is_ascii_graphic() || !byte.is_ascii()
+}
+
 fn looks_like_http_request_line(line: &[u8]) -> bool {
     if line == b"PRI * HTTP/2.0" {
         return true;
@@ -4588,8 +4594,32 @@ fn looks_like_http_request_line(line: &[u8]) -> bool {
     !method.is_empty()
         && method.iter().all(|byte| is_http_token_byte(*byte))
         && !target.is_empty()
-        && target.iter().all(|byte| byte.is_ascii_graphic())
+        && target.iter().all(|byte| is_request_line_byte(*byte))
+        && std::str::from_utf8(target).is_ok()
         && matches!(version, b"HTTP/1.1" | b"HTTP/1.0")
+}
+
+/// Whether this is UTF-8, or would be with the rest of its last character.
+fn is_utf8_so_far(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).map_or_else(|error| error.error_len().is_none(), |_| true)
+}
+
+/// Whether a text without a line break is the beginning of a request line with
+/// a long target, such as a sign-in link. It may be cut anywhere behind that.
+fn begins_a_long_request_line(head: &[u8]) -> bool {
+    let mut parts = head.splitn(3, |byte| *byte == b' ');
+    let (Some(method), Some(target)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let version = parts.next().unwrap_or_default();
+    method.iter().all(|byte| is_http_token_byte(*byte))
+        && [&b"/"[..], b"http://", b"https://"]
+            .iter()
+            .any(|start| target.starts_with(start))
+        && target.iter().all(|byte| is_request_line_byte(*byte))
+        && [b"HTTP/1.1\r", b"HTTP/1.0\r"]
+            .iter()
+            .any(|line_end| line_end.starts_with(version))
 }
 
 /// Tells what a tunnel's first bytes are, or `None` while too few have come.
@@ -4611,14 +4641,17 @@ fn tunnel_start(head: &[u8], complete: bool) -> Option<TunnelStart> {
                     })
                 }
                 // A request line is printable, so any other byte settles it.
-                None if !complete
-                    && head
-                        .iter()
-                        .all(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\r')) =>
+                None if !head
+                    .iter()
+                    .all(|byte| is_request_line_byte(*byte) || matches!(byte, b' ' | b'\r'))
+                    || !is_utf8_so_far(head) =>
                 {
-                    None
+                    Some(TunnelStart::Other)
                 }
-                None => Some(TunnelStart::Other),
+                None if head.len() >= TUNNEL_HEAD_BYTES && begins_a_long_request_line(head) => {
+                    Some(TunnelStart::Http)
+                }
+                None => complete.then_some(TunnelStart::Other),
             }
         }
         _ => Some(TunnelStart::Other),
@@ -17693,6 +17726,13 @@ mod tests {
     #[test]
     fn a_tunnels_first_bytes_tell_tls_http_and_everything_else() {
         use TunnelStart::{Http, Other, Tls};
+        let long = |start: &str, more: &str| {
+            let mut line = [start, &more.repeat(TUNNEL_HEAD_BYTES)]
+                .concat()
+                .into_bytes();
+            line.truncate(TUNNEL_HEAD_BYTES);
+            line
+        };
         for (head, complete, start) in [
             (&b""[..], false, None),
             (b"", true, Some(Tls)),
@@ -17713,6 +17753,34 @@ mod tests {
             (b"SET k v\x00", false, Some(Other)),
             (b"\x00\x01ping", false, Some(Other)),
             (b"*1\r\n$4\r\nPING\r\n", false, Some(Other)),
+            // A client may send UTF-8 as it is. What the HTTP path would refuse
+            // stays with the relay.
+            (
+                "GET /search?q=한글 HTTP/1.1\r\n".as_bytes(),
+                false,
+                Some(Http),
+            ),
+            (b"GET /search?q=\xed\x95", false, None),
+            (b"GET /search?q=\xed\x95 HTTP/1.1\r\n", false, Some(Other)),
+            (b"GET /search?q=\xff\xfe", false, Some(Other)),
+            (b"GET /search?q=a b HTTP/1.1\r\n", false, Some(Other)),
+            // A line longer than what is read of it.
+            (&long("GET /?next=", "a"), true, Some(Http)),
+            (&long("GET /?next=", "한"), true, Some(Http)),
+            (
+                &long("GET http://example.com/?next=", "a"),
+                true,
+                Some(Http),
+            ),
+            (
+                &long(&format!("GET /{} HTTP/", "a".repeat(8_181)), "1"),
+                true,
+                Some(Http),
+            ),
+            (&long("GET /?next=", "a b "), true, Some(Other)),
+            (&long("GET /?next=\u{1}", "a"), true, Some(Other)),
+            (&long("PASS ", "a"), true, Some(Other)),
+            (&long("a", "a"), true, Some(Other)),
         ] {
             assert_eq!(
                 tunnel_start(head, complete),

@@ -1513,6 +1513,9 @@ async fn a_server_that_greets_late_through_connect_is_still_relayed() {
     handle.abort();
 }
 
+// Clients send UTF-8 in a URL as it is, and a sign-in link can be longer than
+// the part of a request line that tells what a tunnel carries. Both went to TCP
+// history, past Intercept and the Replace rules.
 #[tokio::test]
 async fn plain_http_through_connect_is_recorded_as_http() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1522,42 +1525,39 @@ async fn plain_http_through_connect_is_recorded_as_http() {
         axum::serve(upstream, app).await.unwrap();
     });
     let (state, proxy, handle) = start_proxy("connect-http").await;
-    let mut tunnel = open_tunnel(proxy, target).await;
-    tunnel
-        .write_all(
-            format!("GET /hello HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut response))
-        .await
-        .unwrap()
-        .unwrap();
-    let response = String::from_utf8_lossy(&response);
-    assert!(
-        response.starts_with("HTTP/1.1 200") && response.ends_with("\r\n\r\nworld"),
-        "{response}"
-    );
-
-    let session = state.session().await;
-    let mut found = None;
-    for _ in 0..1_200 {
-        found = session
-            .store
-            .snapshot(Some(10))
+    let long = format!("/hello?next={}", "a".repeat(9_000));
+    for path in ["/hello", "/hello?q=한글", &long] {
+        let mut tunnel = open_tunnel(proxy, target).await;
+        tunnel
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: {target}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
             .await
-            .into_iter()
-            .find(|record| record.method == "GET" && record.path == "/hello");
-        if found.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.ends_with("\r\n\r\nworld"),
+            "{response}"
+        );
     }
-    let record = found.expect("the request inside the tunnel is in HTTP history");
-    assert_eq!(record.scheme, "http");
-    assert_eq!(record.status, Some(200));
+
+    // A CONNECT row and a GET row for each.
+    let rows = rows(&state, 6).await;
+    for path in ["/hello", "/hello?q=한글", &long] {
+        let record = rows
+            .iter()
+            .find(|record| record.method == "GET" && record.path == path)
+            .expect("the request inside the tunnel is in HTTP history");
+        assert_eq!(record.scheme, "http");
+        assert_eq!(record.status, Some(200));
+    }
+    let session = state.session().await;
     assert!(session.tcp_capture.summaries().await.is_empty());
     handle.abort();
     upstream_handle.abort();
