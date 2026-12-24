@@ -576,6 +576,99 @@ async fn a_websocket_text_that_is_not_utf_8_ends_the_socket_with_its_reason() {
     ends_for_its_bad_text(&proxy).await;
 }
 
+// The library that reads the frames answered a ping at each side: the server got
+// no ping, and the history had a pong that it never sent.
+#[tokio::test]
+async fn a_websocket_ping_goes_to_the_other_side_which_answers_it_or_not() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = listener.local_addr().unwrap();
+    let (told, mut heard) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let head = read_head(&mut socket).await;
+        let key = header(&head, "sec-websocket-key").unwrap();
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        // Its first ping comes with the head.
+        let answer = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+        let answer = [answer.as_bytes(), &[0x89, 2, b'u', b'p']].concat();
+        socket.write_all(&answer).await.unwrap();
+        while let Some((kind, payload)) = read_frame(&mut socket).await {
+            let answer: &[u8] = match &*payload {
+                // What no library would say.
+                b"hi" => &[0x8a, 3, b'h', b'i', b'!'],
+                b"ok" => &[0x81, 2, b'o', b'k'],
+                _ if kind == 0x88 => &[0x88, 0],
+                _ => &[],
+            };
+            let _ = told.send((kind, String::from_utf8(payload).unwrap()));
+            let _ = socket.write_all(answer).await;
+        }
+    });
+    let proxy = Proxy::start("websocket-pings").await;
+    let mut client = TcpStream::connect(proxy.address).await.unwrap();
+    let request = format!("GET http://{site}/chat HTTP/1.1\r\nHost: {site}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n");
+    client.write_all(request.as_bytes()).await.unwrap();
+    assert!(read_head(&mut client).await.contains(" 101 "));
+    // Masked with zeros. The server says nothing to the ping `no`.
+    let frame = |kind: u8, text: &str| {
+        [
+            &[kind, 0x80 | text.len() as u8, 0, 0, 0, 0],
+            text.as_bytes(),
+        ]
+        .concat()
+    };
+    for (sent, answer) in [
+        (vec![], (0x89, "up")),
+        (
+            [frame(0x8a, "up!"), frame(0x89, "hi")].concat(),
+            (0x8a, "hi!"),
+        ),
+        (
+            [frame(0x89, "no"), frame(0x81, "ok")].concat(),
+            (0x81, "ok"),
+        ),
+        (frame(0x88, ""), (0x88, "")),
+    ] {
+        client.write_all(&sent).await.unwrap();
+        let came = tokio::time::timeout(Duration::from_secs(30), read_frame(&mut client)).await;
+        let (kind, text) = came.unwrap().expect("a frame");
+        assert_eq!((kind, &*String::from_utf8(text).unwrap()), answer);
+    }
+    for wanted in [
+        (0x8a, "up!"),
+        (0x89, "hi"),
+        (0x89, "no"),
+        (0x81, "ok"),
+        (0x88, ""),
+    ] {
+        let (kind, text) = heard.recv().await.unwrap();
+        assert_eq!((kind, &*text), wanted, "the server");
+    }
+    use sniper::model::{WebSocketFrameDirection::*, WebSocketFrameKind::*};
+    let row = ended_websocket(&proxy).await;
+    let frames = row
+        .frames
+        .iter()
+        .map(|frame| (&frame.direction, &frame.kind));
+    assert_eq!(
+        format!("{:?}", frames.collect::<Vec<_>>()),
+        format!(
+            "{:?}",
+            [
+                (ServerToClient, Ping),
+                (ClientToServer, Pong),
+                (ClientToServer, Ping),
+                (ServerToClient, Pong),
+                (ClientToServer, Ping),
+                (ClientToServer, Text),
+                (ServerToClient, Text),
+                (ClientToServer, Close),
+                (ServerToClient, Close),
+            ]
+        )
+    );
+}
+
 // The relay ended with the client's close. What the server said after it was in
 // no history, its own close neither, and nothing told so.
 #[tokio::test]

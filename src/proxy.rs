@@ -18,7 +18,7 @@ use bytes::{Bytes, BytesMut};
 use chrono::Utc;
 use futures_util::{
     future::{AbortHandle, Abortable},
-    FutureExt, Sink, SinkExt, Stream, StreamExt,
+    FutureExt, Sink, SinkExt, Stream, StreamExt, TryStreamExt,
 };
 use http::{
     header::{
@@ -130,7 +130,6 @@ const PROXY_ACCEPT_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 const WEBSOCKET_CAPTURE_PREVIEW_BYTES: usize = 64 * 1024;
 
 type ProxyClient = Client;
-type UpstreamWebSocket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 const MAX_PROXY_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PROXY_BUFFERED_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -6829,7 +6828,7 @@ async fn forward_websocket_request(
     remember_live_websocket_relay(relay_id, recorder.clone(), &session, relay_abort);
 
     spawn_tracked_proxy_task(session.id(), PROXY_WORK_WEBSOCKET, async move {
-        let relay = relay_websocket_session(on_upgrade, response.websocket, recorder.clone());
+        let relay = relay_websocket_session(on_upgrade, response, recorder.clone());
         // Both sockets are closed by now, before their end is recorded: that
         // waits for the frames still to be written.
         let ended = Abortable::new(relay, relay_registration).await;
@@ -10540,8 +10539,17 @@ fn websocket_upgrade_transaction_note(capture_enabled: bool) -> &'static str {
 }
 
 pub(crate) struct ConnectedWebSocket {
-    pub(crate) websocket: UpstreamWebSocket,
+    stream: MaybeTlsStream<tokio::net::TcpStream>,
+    /// What came with the head of the answer.
+    read: Vec<u8>,
     upstream_headers: HeaderMap,
+}
+
+impl ConnectedWebSocket {
+    /// Its frames, where nobody else answers a ping.
+    pub(crate) async fn websocket(self) -> WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>> {
+        WebSocketStream::from_partially_read(self.stream, self.read, Role::Client, None).await
+    }
 }
 
 pub(crate) enum UpstreamWebSocketConnectError {
@@ -10749,8 +10757,8 @@ pub(crate) async fn open_upstream_websocket(
     }
 
     Ok(ConnectedWebSocket {
-        websocket: WebSocketStream::from_partially_read(stream, read.into(), Role::Client, None)
-            .await,
+        stream,
+        read: read.into(),
         upstream_headers: headers,
     })
 }
@@ -12453,17 +12461,21 @@ async fn append_captured_websocket_frames(
 
 async fn relay_websocket_session(
     on_upgrade: hyper::upgrade::OnUpgrade,
-    upstream_ws: UpstreamWebSocket,
+    server: ConnectedWebSocket,
     recorder: Option<WebSocketRecorder>,
 ) -> Result<String> {
     let upgraded = on_upgrade
         .await
         .context("client websocket upgrade did not complete")?;
-    let client_ws =
-        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+    let (client_ws, client_pings) =
+        crate::ws_pings::side_of_a_relay(TokioIo::new(upgraded), Vec::new(), Role::Server).await;
+    let (upstream_ws, server_pings) =
+        crate::ws_pings::side_of_a_relay(server.stream, server.read, Role::Client).await;
 
-    let (mut client_sink, mut client_stream) = client_ws.split();
-    let (mut upstream_sink, mut upstream_stream) = upstream_ws.split();
+    let (mut client_sink, client_stream) = client_ws.split();
+    let (mut upstream_sink, upstream_stream) = upstream_ws.split();
+    let mut client_stream = client_stream.map_ok(|message| client_pings.as_sent(message));
+    let mut upstream_stream = upstream_stream.map_ok(|message| server_pings.as_sent(message));
     let not_passed_on = AtomicUsize::new(0);
     let mut server_closed = true;
     let (by_client, end) = {
@@ -12592,21 +12604,6 @@ async fn relay_websocket_frames(
         if let Some(recorder) = recorder {
             recorder.frame(direction.clone(), &message).await;
         }
-        if !should_relay_websocket_frame(&message) {
-            if let (Some(recorder), WebSocketMessage::Ping(payload)) = (recorder, &message) {
-                let answered = match direction {
-                    WebSocketFrameDirection::ClientToServer => {
-                        WebSocketFrameDirection::ServerToClient
-                    }
-                    WebSocketFrameDirection::ServerToClient => {
-                        WebSocketFrameDirection::ClientToServer
-                    }
-                };
-                let reply = WebSocketMessage::Pong(payload.clone());
-                recorder.frame(answered, &reply).await;
-            }
-            continue;
-        }
         let should_close = message.is_close();
         match to.send(message).await {
             // That side is closing, and the library sends it nothing more. What
@@ -12627,10 +12624,6 @@ async fn relay_websocket_frames(
         }
     }
     Ok(Some("ended.".to_string()))
-}
-
-fn should_relay_websocket_frame(message: &WebSocketMessage) -> bool {
-    !message.is_ping()
 }
 
 fn capture_websocket_frame(
@@ -17624,29 +17617,14 @@ mod tests {
             format!("{refused:#}"),
             "TLS handshake failed: invalid peer certificate: UnknownIssuer"
         );
-        let Ok(mut connected) = connect_upstream_websocket(&request, true, &direct, None).await
-        else {
+        let Ok(connected) = connect_upstream_websocket(&request, true, &direct, None).await else {
             panic!("the WebSocket does not open");
         };
         assert_eq!(
-            connected.websocket.next().await.unwrap().unwrap(),
+            connected.websocket().await.next().await.unwrap().unwrap(),
             WebSocketMessage::text("over TLS")
         );
         let _ = std::fs::remove_dir_all(data_dir);
-    }
-
-    #[test]
-    fn websocket_relay_only_auto_handles_ping_frames() {
-        assert!(!should_relay_websocket_frame(&WebSocketMessage::Ping(
-            b"ping".to_vec().into()
-        )));
-        assert!(should_relay_websocket_frame(&WebSocketMessage::Pong(
-            b"pong".to_vec().into()
-        )));
-        assert!(should_relay_websocket_frame(&WebSocketMessage::Text(
-            "hello".into()
-        )));
-        assert!(should_relay_websocket_frame(&WebSocketMessage::Close(None)));
     }
 
     #[test]

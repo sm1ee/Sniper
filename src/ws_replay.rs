@@ -425,7 +425,7 @@ impl WsReplayStore {
                 match open_upstream_websocket(request, upstream_insecure, &proxy, name).await {
                     Ok(connected) => {
                         drop(log_in);
-                        let mut ws_stream = connected.websocket;
+                        let mut ws_stream = connected.websocket().await;
                         if !connection_is_current(&connections, id, &conn).await {
                             let _ = ws_stream.close(None).await;
                             return;

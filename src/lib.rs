@@ -71,6 +71,7 @@ pub mod upstream_proxy;
 pub mod vulndata;
 pub mod websocket;
 pub mod workspace;
+mod ws_pings;
 pub mod ws_replay;
 pub mod ws_tls;
 
