@@ -423,6 +423,11 @@ where {
         self.verbose.1 = sent;
     }
 
+    // Sniper
+    pub(crate) fn set_holds(&mut self, holds: Option<crate::HoldsEach>) {
+        self.verbose.2 = holds;
+    }
+
     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
         match &mut self.inner {
             #[cfg(feature = "default-tls")]
@@ -1968,18 +1973,28 @@ mod verbose {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    pub(super) const OFF: Wrapper = Wrapper(false, None);
+    pub(super) const OFF: Wrapper = Wrapper(false, None, None);
 
-    // Sniper: the second is what an HTTP/1 connection carries, whichever way
-    // it was made: every one passes here.
+    // Sniper: the second is what an HTTP/1 connection carries, and the third
+    // keeps back a part of it, whichever way it was made: every one passes
+    // here.
     #[derive(Clone)]
     pub(super) struct Wrapper(
         pub(super) bool,
         pub(super) Option<crate::as_written::AsWritten>,
+        pub(super) Option<crate::HoldsEach>,
     );
 
     impl Wrapper {
         pub(super) fn wrap<T: super::AsyncConnWithInfo>(&self, conn: T) -> super::BoxConn {
+            let Some(holds) = &self.2 else {
+                return self.wrap_as_written(conn);
+            };
+            let holds = holds(conn.connected().is_negotiated_h2());
+            self.wrap_as_written(crate::held::HeldConn::new(conn, holds))
+        }
+
+        fn wrap_as_written<T: super::AsyncConnWithInfo>(&self, conn: T) -> super::BoxConn {
             if let Some(sent) = self.1.as_ref().filter(|_| !conn.connected().is_negotiated_h2()) {
                 return Box::new(crate::as_written::AsWrittenConn {
                     inner: conn,

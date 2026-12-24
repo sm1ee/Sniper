@@ -11613,6 +11613,10 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .access-choices:empty { display: none; }
 .access-form { width: min(460px, 100%); }
 .access-form .modal-body { display: grid; gap: 14px; }
+.at-once-what { overflow-wrap: anywhere; }
+.at-once-answers { display: flex; flex-wrap: wrap; gap: 8px; }
+.at-once-answers .secondary-action { min-height: var(--control-h); padding: 0 12px; font-size: var(--font-xs); }
+.at-once-answers[hidden], .access-form .recon-help:empty { display: none; }
 @container workspace (max-width: 700px) {
   .access-panes { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(2, minmax(0, 1fr)); }
   .access-panes > .message-pane + .message-pane { border-left: 0; border-top: 1px solid var(--line); }

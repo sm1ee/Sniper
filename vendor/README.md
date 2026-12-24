@@ -19,8 +19,8 @@ Changing escaping is not an equivalent fix.
 
 ## Local changes
 
-Four files differ from the published source, `src/as_written.rs` is added, and
-each place is marked with `Sniper`: `src/async_impl/request.rs`,
+Four files differ from the published source, `src/as_written.rs` and
+`src/held.rs` are added, and each place is marked with `Sniper`: `src/async_impl/request.rs`,
 `src/async_impl/client.rs`, `src/connect.rs` and `src/lib.rs`.
 
 ### The target
@@ -73,6 +73,15 @@ error, so that an answer sent before the end of the request is still read.
 Only Replay, the Fuzzer and Sequence set it, on a client they make for that one
 request.
 
+### The end of a request
+
+`ClientBuilder::hold_writes(holds)` wraps each connection of the client in
+`HeldConn` (`src/held.rs`), under `AsWrittenConn`. What hyper writes goes to a
+`Holds` of the caller, which says what goes on the wire by now, and sees what
+comes back. Sniper keeps the end of a request back with it, until the others that
+are to arrive at the same moment are there (`src/at_once.rs`). An error from a
+`Holds` ends the connection. Only Replay's Send at once sets it.
+
 ### The case of header names
 
 `RequestBuilder::header_case_of(extensions)` takes the extensions of a request
@@ -104,7 +113,7 @@ passes it on, so that the client knows whether it can send the request again.
    dependency changes. Update this provenance and review the complete upstream
    source diff, including redirect/retry ordering.
 4. Run `cargo test --release --test raw_request_target_transport --test
-   request_as_written`, the normal
+   request_as_written --test at_once`, the normal
    release suite, and `python tests/raw_request_target_smoke.py target/release`
    against rebuilt binaries. The latter covers running-instance HTTP, HTTPS
    MITM, Replay, capture/wire equality, request bodies/headers, redirects and

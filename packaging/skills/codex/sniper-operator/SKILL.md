@@ -238,6 +238,7 @@ sniper-cli call capture.http.clear --input '{"session_id":"<session-uuid>"}' --y
 - `capture.intercept_rule.update` patches a rule by UUID, and `capture.intercept_rule.set_enabled` sets its `enabled` boolean. Both accept `session_id`. Omitted fields keep their values. An empty `host_pattern` or `path_pattern` clears that matcher; `method_filter: []` or `--clear-methods` clears the methods, and repeated `--method` replaces them. A missing rule ID fails without creating a rule. Neither changes the runtime intercept switch or forwards queued traffic.
 - A label-only `replay.update` sets `custom_label` on a saved HTTP or WebSocket tab and changes no other input. `label: ""` clears it; whitespace collapses and the limit is 80 characters. Request and target inputs stay HTTP-only. It sends no traffic.
 - Give the Replay tabs of one task the same `group`, named after the task: the person sees them as one group they can fold. `replay.open` and `replay.update` take it, for HTTP tabs. `group: ""` takes a tab out.
+- `replay.at_once` sends the request of a tab `count` times (20 unless given, 50 at most), or each HTTP tab of a `group` once, so that all arrive at the same moment: for a race, where a check and the write after it meet twice. The result has how many went `together`, `server_takes` when the server's HTTP/2 stream limit cut the number, and the `answers` by kind with the `transaction_ids` of their rows. It can change data as often as it sends: use it on an authorized target alone, after `--dry-run`.
 - The person sees what you do in Replay. Tabs you open or duplicate sit on a blue row of their own under your name (`opened_by`), a group of them too, but not in a group that holds a tab of theirs; a change you make to a tab they opened sets `changed_by`, a blue dot until they select the tab. The name is `SNIPER_ACTOR` when set, else `Codex` or `Claude` when either runs the command, else `CLI`; any other agent runs `SNIPER_ACTOR=<its name> sniper-cli ...`.
 - Prefer an explicit session UUID, and reread the saved state after a conflict or uncertain response. They do not use `saved.v1` receipts.
 
@@ -267,6 +268,7 @@ sniper-cli replay list
 sniper-cli replay open --transaction-id <uuid> --label "login: no password" --group "login" --dry-run
 sniper-cli replay update --tab-id <tab-id> --label "IDOR: other user's profile" --yes
 sniper-cli replay send --tab-id <tab-id> --dry-run
+sniper-cli replay at-once --tab-id <tab-id> --count 20 --dry-run
 sniper-cli --output compact sign-in list
 sniper-cli sign-in save --request <uuid> --name "user B" --session-id <session-uuid> --dry-run
 sniper-cli replay update --tab-id <tab-id> --sign-in "user B" --dry-run

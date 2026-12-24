@@ -541,6 +541,25 @@ tab to move it to a group, or drag it in, and click the group's name to fold it.
 Cmd-click (Ctrl-click on Windows and Linux) or Shift-click selects several tabs
 to move together.
 
+### Requests at the same moment
+
+A coupon that can be redeemed once may be redeemed twice when two requests meet
+between the check and the write. **Send at once…**, in the menu beside **Send**,
+sends the request of the tab 2 to 50 times, 20 unless you say otherwise. The same
+item in the menu of a tab group sends each of its tabs once. From the CLI:
+
+```bash
+sniper-cli replay at-once --tab-id <tab-id> --count 20 --dry-run
+sniper-cli replay at-once --group "checkout" --dry-run
+```
+
+Sniper holds back the end of each request until all the others are there, then
+lets the ends go: over HTTP/2 the last frames in one write on one connection,
+over HTTP/1.1 the last byte of each connection. A server that takes fewer HTTP/2
+requests at a time gets no more than that, and the result says so. The answers
+are counted by kind, such as `18 × 200, 2 × 409`; press one to open a row of it
+in HTTP. An end that waits 10 seconds goes without the others.
+
 ### Sending as another user
 
 Sign in as user B in a browser of its own session, right-click one of those

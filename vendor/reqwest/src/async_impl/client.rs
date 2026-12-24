@@ -170,6 +170,7 @@ struct Config {
     connect_timeout: Option<Duration>,
     connection_verbose: bool,
     as_written: Option<crate::as_written::AsWritten>,
+    holds: Option<crate::HoldsEach>,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
     tcp_keepalive: Option<Duration>,
@@ -300,6 +301,7 @@ impl ClientBuilder {
                 connect_timeout: None,
                 connection_verbose: false,
                 as_written: None,
+                holds: None,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
                 tcp_keepalive: Some(Duration::from_secs(15)),
@@ -919,6 +921,7 @@ impl ClientBuilder {
         connector_builder.set_timeout(config.connect_timeout);
         connector_builder.set_verbose(config.connection_verbose);
         connector_builder.set_as_written(config.as_written);
+        connector_builder.set_holds(config.holds);
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -1503,6 +1506,13 @@ impl ClientBuilder {
         answer: Arc<std::sync::Mutex<Vec<u8>>>,
     ) -> ClientBuilder {
         self.config.as_written = Some(crate::as_written::AsWritten { request, answer });
+        self
+    }
+
+    /// Sniper: `holds` makes for every connection the one that says when what
+    /// is written on it goes out.
+    pub fn hold_writes(mut self, holds: crate::HoldsEach) -> ClientBuilder {
+        self.config.holds = Some(holds);
         self
     }
 

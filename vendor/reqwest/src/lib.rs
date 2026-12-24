@@ -372,6 +372,9 @@ if_hyper! {
     #[cfg(feature = "blocking")]
     pub mod blocking;
     mod connect;
+    // Sniper
+    mod held;
+    pub use held::{Holds, HoldsEach};
     #[cfg(feature = "cookies")]
     pub mod cookie;
     pub mod dns;

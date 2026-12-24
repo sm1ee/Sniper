@@ -753,6 +753,11 @@ pub enum SentFrom {
     Access {
         by_agent: bool,
     },
+    /// Requests that go out at the same moment, and whether the agent beside
+    /// the session asked for them.
+    AtOnce {
+        by_agent: bool,
+    },
     /// The agent beside the session, by its name.
     Agent(&'static str),
 }
@@ -762,9 +767,10 @@ impl SentFrom {
     fn is_bound(self) -> bool {
         match self {
             Self::Replay => false,
-            Self::Fuzzer { by_agent } | Self::Sequence { by_agent } | Self::Access { by_agent } => {
-                by_agent
-            }
+            Self::Fuzzer { by_agent }
+            | Self::Sequence { by_agent }
+            | Self::Access { by_agent }
+            | Self::AtOnce { by_agent } => by_agent,
             Self::Agent(_) => true,
         }
     }
@@ -823,6 +829,32 @@ pub async fn try_send_replay_request_for_session(
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
     sent_from: SentFrom,
+) -> std::result::Result<TransactionRecord, ReplaySendError> {
+    send_replay_at_once(
+        state,
+        session,
+        request,
+        target,
+        source_transaction_id,
+        http_version,
+        sent_from,
+        None,
+    )
+    .await
+}
+
+/// The same for one of several that go out at the same moment: `at_once` is
+/// its place among them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_replay_at_once(
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    request: EditableRequest,
+    target: Option<RequestTargetOverride>,
+    source_transaction_id: Option<Uuid>,
+    http_version: Option<String>,
+    sent_from: SentFrom,
+    at_once: Option<&crate::at_once::Place>,
 ) -> std::result::Result<TransactionRecord, ReplaySendError> {
     request
         .try_body_bytes()
@@ -909,7 +941,7 @@ pub async fn try_send_replay_request_for_session(
         .map_err(ReplaySendError::without_record)?;
     let chain = chain_reads_request(&upstream_proxy, &request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
-    let as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
+    let mut as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
         notes.extend(as_written::wrong_length_note(&request));
         notes.extend(as_written::no_host_note(&request));
         AsWritten::new(
@@ -918,20 +950,38 @@ pub async fn try_send_replay_request_for_session(
             chain.then_some(&upstream_proxy),
         )
     });
-    let client = build_replay_client(
-        upstream_insecure,
-        &upstream_proxy,
-        &request,
-        target.as_ref(),
-        requested_http_version,
-        sent_from.timeouts(),
-        as_written.as_ref(),
-    )
-    .await
-    .map_err(ReplaySendError::without_record)?;
+    let holds = at_once.map(|place| place.holds(as_written.as_ref().map(AsWritten::len)));
+    if let Some(as_written) = &mut as_written {
+        as_written.holds.clone_from(&holds);
+    }
+    let is_for_http1 = requested_http_version.is_some_and(|version| version < Version::HTTP_2);
+    let shared = at_once.filter(|_| !is_for_http1);
+    let client = match shared.and_then(crate::at_once::Place::client) {
+        Some(client) => client,
+        None => build_replay_client(
+            upstream_insecure,
+            &upstream_proxy,
+            &request,
+            target.as_ref(),
+            requested_http_version,
+            sent_from.timeouts(),
+            as_written.as_ref(),
+            holds,
+        )
+        .await
+        .map_err(ReplaySendError::without_record)?,
+    };
+    if let Some(place) = at_once {
+        place.has(&client);
+        // Before what follows: the list of HTTP shows the first words alone.
+        notes.push(crate::model::AT_ONCE_NOTE.to_string());
+    }
     notes.push(
         match sent_from {
-            SentFrom::Replay | SentFrom::Sequence { .. } => crate::model::REPLAY_NOTE,
+            SentFrom::AtOnce { by_agent: true } => crate::model::AGENT_NOTE,
+            SentFrom::Replay | SentFrom::Sequence { .. } | SentFrom::AtOnce { .. } => {
+                crate::model::REPLAY_NOTE
+            }
             SentFrom::Fuzzer { .. } => crate::model::FUZZER_NOTE,
             SentFrom::Access { .. } => crate::model::ACCESS_NOTE,
             SentFrom::Agent(_) => crate::model::AGENT_NOTE,
@@ -1005,7 +1055,7 @@ pub async fn try_send_replay_request_for_session(
     let line = match sent_from {
         SentFrom::Replay | SentFrom::Sequence { .. } => Some(("replay", sent)),
         SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
-        SentFrom::Fuzzer { .. } | SentFrom::Access { .. } => None,
+        SentFrom::Fuzzer { .. } | SentFrom::Access { .. } | SentFrom::AtOnce { .. } => None,
     };
     // The row first: a send that is stopped here has one.
     store_sent_record(&state, &session, record.clone()).await;
@@ -2141,6 +2191,7 @@ fn parse_replay_http_version(value: Option<&str>) -> Result<Option<Version>> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_replay_client(
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
@@ -2149,6 +2200,7 @@ async fn build_replay_client(
     http_version: Option<Version>,
     timeouts: RequestTimeouts,
     as_written: Option<&AsWritten>,
+    holds: Option<reqwest::HoldsEach>,
 ) -> Result<ProxyClient> {
     let mut builder = timeouts.apply(
         proxy
@@ -2159,6 +2211,9 @@ async fn build_replay_client(
     );
     if let Some(as_written) = as_written {
         builder = as_written.on(builder);
+    }
+    if let Some(holds) = holds {
+        builder = builder.hold_writes(holds);
     }
 
     // Force HTTP version if specified
@@ -12857,6 +12912,7 @@ mod tests {
             None,
             SHORT_LIMITS,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -12928,6 +12984,7 @@ mod tests {
             None,
             None,
             limits,
+            None,
             None,
         )
         .await
@@ -16849,6 +16906,7 @@ mod tests {
             Some(Version::HTTP_2),
             REPLAY_TIMEOUTS,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -16958,6 +17016,7 @@ mod tests {
             Some(&target),
             None,
             REPLAY_TIMEOUTS,
+            None,
             None,
         )
         .await

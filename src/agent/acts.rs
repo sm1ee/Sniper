@@ -831,6 +831,37 @@ fn scan(body: &Value) -> Result<Act, String> {
     Ok(act)
 }
 
+/// One card for requests that go out at the same moment.
+fn at_once(body: &Value) -> Result<Act, String> {
+    let asked: crate::at_once::AtOncePayload = read(body)?;
+    let count = asked.sends()?.len();
+    let sent = asked.requests.iter();
+    let origins: BTreeSet<_> = sent
+        .map(|it| origin(&it.request, it.target.as_ref()))
+        .collect();
+    let to = origins.into_iter().collect::<Vec<_>>().join(", ");
+    let sent = asked.requests.iter();
+    let each = sent.map(|it| line(&it.request, it.target.as_ref()));
+    let mut detail = each.collect::<Vec<_>>().join("\n");
+    if let [one] = &*asked.requests {
+        detail = format!("{count} × {detail}\n{}", cut(&one.request.body, VALUE));
+    }
+    // One that is cut out could be of any kind.
+    if asked.requests.len() > 1 && detail.chars().count() > DETAIL {
+        return Err("These are more than a card can show. Send fewer.".to_string());
+    }
+    let sends = asked.requests.iter();
+    let sends = sends.flat_map(|sent| Destination::all(&sent.request, sent.target.as_ref()));
+    Ok(Act::asks(
+        format!("Send {count} requests at the same moment to {to}?"),
+        "Send",
+        format!("Sent {count} requests at the same moment to {to}"),
+    )
+    .detail(detail.trim_end())
+    .on("replay")
+    .sending(sends.collect()))
+}
+
 /// One card for all that a check of access sends.
 async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
     let check: StartCheck = read(body)?;
@@ -1897,6 +1928,7 @@ pub async fn read_act(
             .on("findings")
             .again("the passive scan")
         }
+        ("POST", ["replay", "at-once"]) => at_once(body)?,
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
         ("POST", ["access", "checks", _, "stop"]) => {
             Act::free("Stopped the check of access").on("access")

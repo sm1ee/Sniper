@@ -2796,6 +2796,54 @@ async fn a_finding_with_a_control_is_checked_as_it_is_written() {
     assert_eq!(fixture.last_step().screen.as_deref(), Some("findings"));
 }
 
+// One card for all that go at the same moment, and the next ones ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_at_once_ask_with_their_number_each_time() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let shop = format!("http://{}", fixture.shop);
+    for order in ["1001", "1002"] {
+        let open = json!({ "url": format!("{shop}/orders/{order}") });
+        tools.call("replay_open", open).await.unwrap();
+    }
+    for tab in [1, 2] {
+        let group = json!({ "tab_id": tab, "group": "race" });
+        let update = json!({ "operation": "replay.update", "input": group });
+        tools.call("action", update).await.unwrap();
+    }
+    let sent = || fixture.seen.lock().unwrap().len();
+    let before = sent();
+    let one = format!("5 × GET {shop}/orders/1001");
+    let two = format!("GET {shop}/orders/1001\nGET {shop}/orders/1002");
+    let mut expected = before;
+    for (input, count, asks) in [
+        (json!({ "tab_id": 1, "count": 5 }), 5, &one),
+        (json!({ "tab_id": 1, "count": 5 }), 5, &one),
+        (json!({ "group": "race" }), 2, &two),
+    ] {
+        let send = json!({ "operation": "replay.at_once", "input": input });
+        for answer in [Answer::Skip, Answer::SendAndStopAsking] {
+            let sends = matches!(answer, Answer::SendAndStopAsking);
+            let (card, told) = fixture.asked(&tools, "action", send.clone(), answer).await;
+            let What::Allow { title, detail, .. } = card else {
+                panic!("{card:?}")
+            };
+            let asked = format!("Send {count} requests at the same moment to {shop}?");
+            assert_eq!((title, &detail), (asked, asks));
+            if sends {
+                let told = told.unwrap();
+                assert!(told.contains(&format!("\"together\":{count}")), "{told}");
+                expected += count;
+            }
+            assert_eq!(sent(), expected);
+        }
+    }
+    let many = json!({ "operation": "replay.at_once", "input": { "tab_id": 1, "count": 51 } });
+    let refused = tools.call("action", many).await.unwrap_err();
+    assert!(refused.contains("2 to 50"), "{refused}");
+    assert_eq!(sent(), expected);
+}
+
 // The server refuses it to the agent each time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_is_told_that_only_the_person_sends_some_findings_again() {

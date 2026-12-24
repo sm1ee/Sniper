@@ -23,6 +23,9 @@ use crate::{
 pub(crate) struct AsWritten {
     bytes: Bytes,
     answer: Arc<Mutex<Vec<u8>>>,
+    /// Keeps back its end, for requests that go out at once: also in the retry
+    /// over an older TLS, which makes a client of its own.
+    pub(crate) holds: Option<reqwest::HoldsEach>,
 }
 
 impl AsWritten {
@@ -60,11 +63,20 @@ impl AsWritten {
         Self {
             bytes: bytes.into(),
             answer: Arc::default(),
+            holds: None,
         }
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub(crate) fn on(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-        builder.http1_as_written(self.bytes.clone(), self.answer.clone())
+        let builder = builder.http1_as_written(self.bytes.clone(), self.answer.clone());
+        match &self.holds {
+            Some(holds) => builder.hold_writes(Arc::clone(holds)),
+            None => builder,
+        }
     }
 
     /// The first line that came back, whatever it is. For the row alone: it is

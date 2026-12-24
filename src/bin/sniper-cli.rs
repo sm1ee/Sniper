@@ -3447,6 +3447,9 @@ enum ReplayCommand {
     /// Set saved HTTP tab pin state without sending traffic or changing focus.
     SetPinned(ReplaySetPinnedArgs),
     Send(ReplaySendArgs),
+    /// Send one tab's request many times, or each tab of a group once, all at
+    /// the same moment.
+    AtOnce(ReplayAtOnceArgs),
 }
 
 #[derive(Args, Debug, Default, Serialize)]
@@ -3553,6 +3556,22 @@ struct ReplaySetPinnedArgs {
 struct ReplaySendArgs {
     #[arg(long)]
     tab_id: String,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+#[derive(Args, Debug, Serialize)]
+#[command(group(ArgGroup::new("what").args(["tab_id", "group"]).required(true)))]
+struct ReplayAtOnceArgs {
+    /// Send the request of this tab `--count` times
+    #[arg(long)]
+    tab_id: Option<String>,
+    /// Send each HTTP tab of this group once
+    #[arg(long, value_name = "NAME", conflicts_with = "count")]
+    group: Option<String>,
+    /// How many times, 2 to 50; 20 unless given
+    #[arg(long)]
+    count: Option<usize>,
     #[arg(long)]
     session_id: Option<Uuid>,
 }
@@ -5093,6 +5112,7 @@ impl_op_names! {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
         Close => "replay.close", Duplicate => "replay.duplicate",
         SetPinned => "replay.set_pinned", Send => "replay.send",
+        AtOnce => "replay.at_once",
     };
     FuzzerCommand => {
         SetTemplate => "fuzzer.set_template", SetPayloads => "fuzzer.set_payloads",
@@ -5221,6 +5241,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("replay.duplicate", "replay duplicate --tab-id <exact-id> [--session-id <uuid>]", "Duplicate one saved HTTP Replay tab unchanged with a new UUID, unpinned and without changing focus. No traffic is sent; conflicts and lost responses are never retried.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1"})]);
         ("replay.set_pinned", "replay set-pinned --tab-id <exact-id> --pinned <true|false> [--session-id <uuid>]", "Set one saved HTTP tab's pin state using one revision-checked write. Focus and saved array order are preserved; no traffic is sent.", Write, true, &["tab_id", "pinned"], vec![json!({"tab_id":"tab-1","pinned":true})]);
         ("replay.send", "replay send --tab-id <id>", "Send a Replay tab request to the network.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1"})]);
+        ("replay.at_once", "replay at-once --tab-id <id> [--count <2-50>] | --group <name>", "Send the request of a Replay tab `count` times (20 unless given, 50 at most), or each HTTP tab of a group once, so that all of them arrive at the same moment: for a race, where a check and what follows it meet twice. Counts the answers by kind and gives the ids of their rows in History; the tab does not change.", Write, true, &[], vec![json!({"tab_id":"tab-1","count":20}), json!({"group":"checkout"})]);
         ("fuzzer.set_template", "fuzzer set-template", "Set the Fuzzer request template.", Write, false, &[], vec![json!({"transaction_id":"00000000-0000-0000-0000-000000000000"})]);
         ("fuzzer.set_payloads", "fuzzer set-payloads", "Set Fuzzer payloads. With several `files`, one list for each position, for attack_type pitchfork.", Write, false, &[], vec![json!({"payloads":["admin","test"]}), json!({"files":["users.txt","passwords.txt"]})]);
         ("fuzzer.run", "fuzzer run", "Run the Fuzzer, sending the HTTP requests its positions and payloads make, and wait for the attack to end unless `async` is set.", Write, true, &[], vec![ json!({}), json!({"attack_type":"sniper","concurrency":4}), json!({"attack_type":"pitchfork"}), json!({"attack_type":"sniper","delay":"200-800","stop_on_match":"Welcome"}), ]);
@@ -7731,6 +7752,24 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "description":"odd: the results that answered unlike the others first, each with a number `odd`, 0 when most of the attack answered as it did. Omitted or null keeps the order of the attack."
         }));
     }
+    if operation == "replay.at_once" {
+        for (name, about) in [
+            (
+                "tab_id",
+                json!({"type":["string","null"],"description":"Send the request of this HTTP tab `count` times. One of tab_id and group."}),
+            ),
+            (
+                "group",
+                json!({"type":["string","null"],"description":"Send each HTTP tab of this group once, pinned ones left out."}),
+            ),
+            (
+                "count",
+                json!({"type":["integer","null"],"minimum":2,"maximum":50,"description":"How many times a tab goes out; omitted or null is 20."}),
+            ),
+        ] {
+            properties.insert(name.into(), about);
+        }
+    }
     if operation == "examples" {
         properties.insert("operation".into(), json!({
             "type":["string","null"],
@@ -8236,6 +8275,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "signed_out",
         ],
         "replay.send" => &["tab_id", "session_id"],
+        "replay.at_once" => &["tab_id", "group", "count", "session_id"],
         "fuzzer.set_payloads" => &[
             "session_id",
             "payloads",
@@ -8528,6 +8568,7 @@ fn replay_input_preview(command: &ReplayCommand) -> Value {
             input
         }
         ReplayCommand::Send(args) => json_preview(args),
+        ReplayCommand::AtOnce(args) => json_preview(args),
     }
 }
 
@@ -8970,6 +9011,11 @@ fn replay_api_preview(command: &ReplayCommand) -> Value {
             "POST",
             "/api/replay/send",
             Some(json!({ "note": "sends the selected Replay tab request" })),
+        ),
+        ReplayCommand::AtOnce(_) => api_preview(
+            "POST",
+            "/api/replay/at-once",
+            Some(json!({ "note": "sends the requests of the tabs at the same moment" })),
         ),
     }
 }
@@ -9460,7 +9506,12 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
     }
     if matches!(
         command.operation_name(),
-        "replay.send" | "fuzzer.run" | "sequence.run" | "tcp.replay" | "findings.retest"
+        "replay.send"
+            | "replay.at_once"
+            | "fuzzer.run"
+            | "sequence.run"
+            | "tcp.replay"
+            | "findings.retest"
     ) {
         notes.push("This operation may send traffic; failed sends should not be retried blindly.");
     }
@@ -10580,6 +10631,25 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 session_id: call_optional(operation, input, "session_id")?,
             }),
         },
+        "replay.at_once" => {
+            let args = ReplayAtOnceArgs {
+                tab_id: call_optional(operation, input, "tab_id")?,
+                group: call_optional(operation, input, "group")?,
+                count: call_optional(operation, input, "count")?,
+                session_id: call_optional(operation, input, "session_id")?,
+            };
+            if args.tab_id.is_some() == args.group.is_some() {
+                bail!("operation `{operation}` takes one of `tab_id` and `group`");
+            }
+            if args.group.is_some() && args.count.is_some() {
+                bail!(
+                    "operation `{operation}` sends each tab of a `group` once: leave out `count`"
+                );
+            }
+            Command::Replay {
+                command: ReplayCommand::AtOnce(args),
+            }
+        }
         "fuzzer.set_template" => {
             let transaction_id = call_optional(operation, input, "transaction_id")?;
             let request_file = call_optional_path(operation, input, "request_file")?;
@@ -14894,17 +14964,51 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             handle_saved_replay_tab(&api, args.tab, SavedReplayTabAction::SetPinned(args.pinned))
                 .await
         }
+        ReplayCommand::AtOnce(args) => {
+            let workspace = load_workspace_state(&api, args.session_id).await?;
+            let replay = &workspace.replay;
+            let mut copies = 1;
+            let tabs = if let Some(id) = &args.tab_id {
+                copies = args.count.unwrap_or(20);
+                let tab = find_replay_tab(replay, id)?;
+                ensure_http_replay_tab(tab, id)?;
+                vec![tab]
+            } else {
+                let name = args.group.as_deref().unwrap_or_default().trim();
+                let is_in = |tab: &&ReplayTabState| {
+                    !name.is_empty()
+                        && !tab.pinned
+                        && tab.tab_type != "websocket"
+                        && tab.group.as_deref() == Some(name)
+                };
+                let tabs: Vec<_> = replay.tabs.iter().filter(is_in).collect();
+                if tabs.len() < 2 {
+                    bail!(
+                        "the group {name} has {} HTTP tabs: it takes two",
+                        tabs.len()
+                    );
+                }
+                tabs
+            };
+            let mut requests = Vec::new();
+            for tab in tabs {
+                let (request, target, http_version) = replay_tab_request(tab)?;
+                requests.push(json!({
+                    "request": request, "target": target, "http_version": http_version,
+                    "source_transaction_id": tab.source_transaction_id,
+                }));
+            }
+            let body = json!({
+                "session_id": workspace.session_id, "requests": requests, "copies": copies,
+            });
+            let sent: Value = api.post_json_long("/api/replay/at-once", &body).await?;
+            print_json(&sent)
+        }
         ReplayCommand::Send(args) => {
             let workspace = load_workspace_state(&api, args.session_id).await?;
             let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
             ensure_http_replay_tab(tab, &args.tab_id)?;
-            let parsed_request = parse_editable_raw_request_with_version(
-                &tab.request_text,
-                tab.base_request.as_ref(),
-            )?;
-            let http_version = replay_send_http_version(tab, &parsed_request);
-            let request = parsed_request.request;
-            let target = replay_send_target_for_tab(tab, &request)?;
+            let (request, target, http_version) = replay_tab_request(tab)?;
             let payload = ReplaySendPayload {
                 session_id: workspace.session_id,
                 expected_active_session_id: expected_active_session_for_implicit_write(
@@ -19961,6 +20065,21 @@ fn normalize_http_version(value: Option<&str>) -> Option<&'static str> {
         "HTTP/2" | "HTTP/2.0" | "2" | "2.0" => Some("HTTP/2"),
         _ => None,
     }
+}
+
+/// What a send of the tab asks, where, and in which version.
+fn replay_tab_request(
+    tab: &ReplayTabState,
+) -> Result<(
+    EditableRequest,
+    Option<RequestTargetOverride>,
+    Option<String>,
+)> {
+    let parsed =
+        parse_editable_raw_request_with_version(&tab.request_text, tab.base_request.as_ref())?;
+    let http_version = replay_send_http_version(tab, &parsed);
+    let target = replay_send_target_for_tab(tab, &parsed.request)?;
+    Ok((parsed.request, target, http_version))
 }
 
 fn replay_send_http_version(

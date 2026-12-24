@@ -466,6 +466,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/replay-changes.js", get(replay_changes_js))
         .route("/sign-ins.js", get(sign_ins_js))
         .route("/access.js", get(access_js))
+        .route("/at-once.js", get(at_once_js))
         .route("/fuzzer-workflow.js", get(fuzzer_workflow_js))
         .route("/grpc-envelope.js", get(grpc_envelope_js))
         .route("/graphql-query.js", get(graphql_query_js))
@@ -737,6 +738,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             post(drop_response_intercept),
         )
         .route("/api/replay/send", post(send_replay))
+        .route("/api/replay/at-once", post(crate::at_once::start))
         .route("/api/replay/compare", post(compare_replay_responses))
         .route(
             "/api/fuzzer/attacks",
@@ -3267,7 +3269,7 @@ fn validate_serialized_size<T: Serialize>(
     Ok(())
 }
 
-fn normalize_replay_http_version(
+pub(crate) fn normalize_replay_http_version(
     value: Option<&str>,
 ) -> std::result::Result<Option<String>, String> {
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
@@ -11190,6 +11192,13 @@ async fn access_js() -> Response {
     asset_response(
         "application/javascript; charset=utf-8",
         include_str!("../web/access.js"),
+    )
+}
+
+async fn at_once_js() -> Response {
+    asset_response(
+        "application/javascript; charset=utf-8",
+        include_str!("../web/at-once.js"),
     )
 }
 

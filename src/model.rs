@@ -625,6 +625,9 @@ pub struct TransactionRecord {
 /// The note a row sent from Replay carries.
 pub const REPLAY_NOTE: &str = "Sent from Replay.";
 
+/// What a row says as well that went out at the same moment as others.
+pub const AT_ONCE_NOTE: &str = "Sent at the same moment as others.";
+
 /// The note a row Active Scan sent carries; only matched ones are kept.
 pub const TEMPLATE_SCAN_NOTE: &str = "Sent by Active Scan.";
 /// The same note on rows sent before the scans took the Active Scan name.

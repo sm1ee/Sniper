@@ -291,6 +291,7 @@ function menu(run) {
         getBoundingClientRect: () => ({ width: 180, height: 90 }), querySelector: () => input }; return element; }, body: { appendChild() {} } },
       window: { innerWidth: 1000, innerHeight: 800 },
       moveReplayTabsToGroup: (...args) => calls.push(["move", ...args]),
+      sendReplayTabsAtOnce: (tabs, summary) => calls.push(["at once", tabs.map((tab) => tab.id), summary]),
       renameReplayTabGroup: (...args) => calls.push(["rename", ...args]),
       closeReplayTabGroup: (...args) => calls.push(["close", ...args]),
       beginReplayTabRename: (id) => calls.push(["rename tab", id]),
@@ -381,7 +382,7 @@ test("no name, a composing Enter and Escape make no group", () => {
 
 test("a group's menu renames it, ends it or closes its tabs", () => {
   const m = menu((context, event) => context.showReplayTabGroupMenu(event, "login"));
-  const opened = m.open({ replayTabs: [{ id: "b", group: "login" }] });
+  const opened = m.open({ replayTabs: [{ id: "b", group: "login" }, { id: "w", group: "login", type: "websocket" }] });
   assert.deepEqual(opened.items, ["Rename group", "Ungroup", "Close group"]);
   opened.pick("Rename group");
   assert.match(opened.element.innerHTML, /value="login"/);
@@ -390,6 +391,15 @@ test("a group's menu renames it, ends it or closes its tabs", () => {
   opened.pick("Ungroup");
   opened.pick("Close group");
   assert.deepEqual(plain(m.calls.filter(([name]) => name !== "closed")), [["rename", "login", "sign up"], ["rename", "login", ""], ["close", "login"]]);
+});
+
+test("the tabs of a group go at once when there are two that can", () => {
+  const m = menu((context, event) => context.showReplayTabGroupMenu(event, "login"));
+  const tab = (id, more) => ({ id, group: "login", ...more });
+  const opened = m.open({ replayTabs: [tab("a"), tab("p", { pinned: true }), tab("w", { type: "websocket" }), tab("b")] });
+  assert.equal(opened.items[0], "Send at once…");
+  opened.pick("Send at once…");
+  assert.deepEqual(plain(m.calls.filter(([name]) => name !== "closed")), [["at once", ["a", "b"], "The 2 tabs of “login”, each once."]]);
 });
 
 test("closing a group asks first, and closes its tabs but not a pinned one", async () => {

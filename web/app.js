@@ -115,7 +115,7 @@ const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "status
 // What Sniper notes on a row by itself, as the Notes column says it.
 const HISTORY_OWN_NOTES = [
   ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent by the agent.", "Agent"], ["Sent by Active Scan.", "Active scan"],
-  ["WebSocket upgrade proxied", "WebSocket"],
+  ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
 ];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
@@ -1047,7 +1047,7 @@ for (const id of `
   replaySchemeSelect replayHostInput replayPortInput replayHostError
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
-  curlImportModal accessModal compareModal replayResponseSearchMeta sendReplayButton
+  curlImportModal accessModal compareModal replayResponseSearchMeta sendReplayButton replaySendMenuButton
   replayBackButton replayForwardButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
   matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
@@ -2521,6 +2521,7 @@ function bindEvents() {
   }
 
   els.sendReplayButton.addEventListener("click", replaySendClicked);
+  els.replaySendMenuButton.addEventListener("click", showReplaySendMenu);
   els.newReplayTabButton.addEventListener("click", () => {
     openBlankReplayTab();
   });
@@ -12993,7 +12994,7 @@ document.addEventListener("click", slideDetails);
 document.addEventListener("contextmenu", () => closeSessionContextMenu());
 
 // Puts a window that is made for one use over the app, and gives what closes it.
-function openOneUseDialog(backdrop, apply) {
+function openOneUseDialog(backdrop, apply, onClose) {
   compareLoadGeneration += 1;
   activeConfirmDialog?.close();
   const returnFocus = document.activeElement;
@@ -13002,6 +13003,7 @@ function openOneUseDialog(backdrop, apply) {
   const close = () => {
     if (closed) return;
     closed = true;
+    onClose?.();
     // It goes out of view like the other windows, and then for good.
     backdrop.classList.add("hidden");
     setTimeout(() => backdrop.remove(), MOTION.duration);
@@ -19710,6 +19712,7 @@ function renderReplay(options = {}) {
     updateReplaySearchPane("request", "");
     updateReplaySearchPane("response", "No response yet.");
     els.sendReplayButton.disabled = true;
+    if (els.replaySendMenuButton) els.replaySendMenuButton.disabled = true;
     syncReplayHistoryButtons(null);
     els.replayFollowRedirectButton.classList.add("hidden");
     return;
@@ -20641,6 +20644,7 @@ function syncReplayToolbar(tab, { force = false } = {}) {
   }
   const sending = isReplayTabSending(tab.id);
   els.sendReplayButton.disabled = false;
+  if (els.replaySendMenuButton) els.replaySendMenuButton.disabled = false;
   syncReplaySendButton(tab);
   if (els.replayFollowRedirectButton) {
     els.replayFollowRedirectButton.disabled = sending;
@@ -28135,11 +28139,51 @@ function reopenReplayTabItem() {
 }
 
 function showReplayTabGroupMenu(event, name) {
+  const sends = replayGroupTabs(name).filter((tab) => tab.type !== "websocket");
   openReplayStripMenu(event, [
+    ...(sends.length > 1 ? [["Send at once…", () => sendReplayTabsAtOnce(sends, `The ${sends.length} tabs of “${name}”, each once.`)]] : []),
     ["Rename group", (click) => askReplayGroupName(click, name, (next) => renameReplayTabGroup(name, next))],
     ["Ungroup", () => renameReplayTabGroup(name, "")],
     ["Close group", () => closeReplayTabGroup(name)],
   ]);
+}
+
+function showReplaySendMenu(event) {
+  const tab = getActiveReplayTab();
+  if (!tab || tab.type === "websocket") return;
+  // The document closes a menu on a click that reaches it.
+  event.stopPropagation();
+  showChoiceMenu(els.replaySendMenuButton, [{ rows: [{ label: "Send at once…", pick: () => sendReplayTabsAtOnce([tab]) }] }]);
+}
+
+// Each of `tabs` once, or a single one many times.
+function sendReplayTabsAtOnce(tabs, summary) {
+  let requests;
+  try {
+    if (tabs.length > SniperAtOnce.MOST) throw new Error(`No more than ${SniperAtOnce.MOST} requests go out at once.`);
+    requests = tabs.map((tab) => {
+      const request = parseEditableRawRequest(tab.requestText || "", tab.baseRequest || createDefaultEditableRequest());
+      if (request.preview_truncated) throw new Error("Cannot send Replay because the request body is preview-truncated. Edit the body or reopen it from the original capture.");
+      return {
+        request,
+        target: replayTargetOverridePayload(tab, request, getRepeaterTargetConfig(tab, request)),
+        source_transaction_id: tab.sourceTransactionId,
+        http_version: replayEffectiveHttpVersion(request, tab.requestText || "", tab.httpVersionMode),
+      };
+    });
+  } catch (error) {
+    showToast(error.message || "Failed to parse request.", "error");
+    return;
+  }
+  const [{ request, target }] = requests;
+  const host = target ? joinAuthority(target.host, target.port) : request.host;
+  SniperAtOnce.open({
+    document,
+    request: (path, options) => fetch(path, options),
+    sessionId: currentSessionId,
+    openDialog: (backdrop, onClose) => openOneUseDialog(backdrop, undefined, onClose),
+    openRow: jumpToTransaction,
+  }, { requests, summary: summary || `${request.method} ${target?.scheme || request.scheme}://${host}${request.path}` });
 }
 
 // Each item is its label and what a click on it does. The click then reaches
