@@ -69,6 +69,7 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, "sequenceShownText", "sequenceStoredText", "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
       "followSequenceStepEdit", "urlTargetOfEdit", "requestUrlTarget"])];
   }
+  if (["resetFuzzer", "confirmFuzzerReset"].some(name => names.includes(name))) names = [...new Set([...names, "openedFuzzerBase"])];
   if (names.includes("updateFuzzerRequestText")) {
     names = [...new Set([...names, "followFuzzerRequestEdit", "bindFuzzerTarget", "fuzzerRequestAuthorityFromText",
       "urlTargetOfEdit", "requestUrlTarget", "splitRawHttpMessage"])];

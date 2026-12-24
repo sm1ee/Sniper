@@ -482,13 +482,15 @@ test('Reset puts back the server and transport that a captured request came with
     [captured('example.com:8080'), ['http', 'example.com', '8080']],
     // Read through a tunnel to an address, under a name of another server.
     [captured('192.0.2.10:8443', { scheme: 'https', headers: [{ name: 'Host', value: 'shop.example.com' }] }), ['https', '192.0.2.10', '8443']],
+    // From a file: HTTP/2 without a Host header, so the text has the one of the base.
+    [captured('example.com:8080', { http_version: 'HTTP/2.0', headers: [] }), ['http', 'example.com', '8080']],
   ]) {
     const f = resetFixture(); f.state.fuzzerPayloadsText = ''; f.c.openFuzzerFromRecord(request);
     const text = f.state.fuzzerRequestText, opened = plain(f.c.snapshotFuzzerWorkspace(f.state));
     assert.deepEqual(f.shown(), server);
     f.c.setFuzzerTransport(server[0] === 'http' ? 'https' : 'http'); f.c.resetFuzzer();
     assert.deepEqual(f.shown(), server);
-    f.type('127.0.0.1', '9443'); f.paste(text.replace(/Host: .*/, 'Host: other.example.com')); f.c.resetFuzzer();
+    f.type('127.0.0.1', '9443'); f.paste(text.replace(/Host: .*/i, 'Host: other.example.com')); f.c.resetFuzzer();
     assert.equal(f.state.fuzzerRequestText, text);
     assert.deepEqual(f.shown(), server);
     assert.deepEqual(plain(f.c.snapshotFuzzerWorkspace(f.state)), opened);

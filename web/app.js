@@ -4308,7 +4308,7 @@ function applyFuzzerWorkspace(fields, sessionId, { keepShownRun = false } = {}) 
   });
   if (workspaceSnapshotValueChanged(draft(state), draft({ ...state, ...rest }))) {
     state._fuzzerServerError = null;
-    state._fuzzerOpenedServer = rest.fuzzerBaseRequest && { scheme: rest.fuzzerBaseRequest.scheme, target: rest.fuzzerTarget };
+    state._fuzzerOpenedServer = rest.fuzzerBaseRequest && { scheme: rest.fuzzerBaseRequest.scheme, host: rest.fuzzerBaseRequest.host, target: rest.fuzzerTarget };
     if (state._fuzzerFileGeneration) state._fuzzerFileGeneration += 1;
     const workflow = state.fuzzerResultsWorkflow;
     if (sessionId === currentSessionId() && workflow?.sessionId === sessionId) {
@@ -22647,7 +22647,7 @@ async function readFuzzerSavedRun(action) {
           state.fuzzerTarget = target;
           state.fuzzerTargetRequestText = null;
           if (target) bindFuzzerTarget(requestText);
-          state._fuzzerOpenedServer = { scheme: baseRequest.scheme, target };
+          state._fuzzerOpenedServer = { scheme: baseRequest.scheme, host: baseRequest.host, target };
           clearFuzzerAttackRecord();
           state.fuzzerNotice = `Check the ${target ? "" : "target and the "}HTTP version before you start.`;
           scheduleWorkspaceStateSave();
@@ -24569,7 +24569,7 @@ async function openFuzzerFromReplay() {
   state.fuzzerTarget = normalizeFuzzerTargetOverride(target);
   state.fuzzerTargetRequestText = null;
   bindFuzzerTarget(tab.requestText);
-  state._fuzzerOpenedServer = { scheme: request.scheme, target: state.fuzzerTarget };
+  state._fuzzerOpenedServer = { scheme: request.scheme, host: request.host, target: state.fuzzerTarget };
   state.fuzzerNotice = "";
   state.fuzzerRequestText = tab.requestText;
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
@@ -24648,7 +24648,7 @@ function openFuzzerFromRecord(record) {
   state.fuzzerSourceTransactionId = record.id;
   state.fuzzerTarget = target || normalizeFuzzerTargetOverride(authorityToTargetState(request.host, request.scheme));
   state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromEditableRequest(request);
-  state._fuzzerOpenedServer = { scheme: request.scheme, target: state.fuzzerTarget };
+  state._fuzzerOpenedServer = { scheme: request.scheme, host: request.host, target: state.fuzzerTarget };
   state.fuzzerNotice = isRequestPreviewTruncated(record)
     ? buildTruncatedBodyNotice(record, "Fuzzer")
     : "";
@@ -24824,10 +24824,17 @@ function initFuzzerResizers() {
   }
 }
 
+// The base with the server that the draft was opened with. A Host that is typed
+// goes into the base, and there an HTTP/2 request without the header has it from.
+function openedFuzzerBase() {
+  const { scheme, host } = state._fuzzerOpenedServer || state.fuzzerBaseRequest;
+  return { ...state.fuzzerBaseRequest, scheme, host };
+}
+
 function confirmFuzzerReset() {
   if (!workspaceLoaded || state.fuzzerRunning || state.fuzzerRunningAttackId) return false;
   const requestText = fuzzerRequestTextForAction();
-  const resetText = state.fuzzerBaseRequest ? buildEditableRawRequest(state.fuzzerBaseRequest) : "";
+  const resetText = state.fuzzerBaseRequest ? buildEditableRawRequest(openedFuzzerBase()) : "";
   const savedRequestText = state.fuzzerRequestText;
   const savedPayloadsText = state.fuzzerPayloadsText;
   const currentPayloadsText = () => String(els.fuzzerPayloadsEditor?.value ?? state.fuzzerPayloadsText ?? "");
@@ -24873,7 +24880,7 @@ function resetFuzzer() {
   invalidateFuzzerRun();
   // A request that was pasted came with no server of its own.
   const opened = state._fuzzerOpenedServer;
-  if (opened) keepFuzzerBase({ ...state.fuzzerBaseRequest, scheme: opened.scheme });
+  if (opened) keepFuzzerBase(openedFuzzerBase());
   updateFuzzerRequestText(
     state.fuzzerBaseRequest ? buildEditableRawRequest(state.fuzzerBaseRequest) : "",
     { userEdit: true },
@@ -33250,7 +33257,7 @@ function openFuzzerFromPacket(source, captured) {
   state.fuzzerSourceTransactionId = null;
   state.fuzzerTarget = target || normalizeFuzzerTargetOverride(authorityToTargetState(request.host, request.scheme));
   state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromEditableRequest(request);
-  state._fuzzerOpenedServer = { scheme: request.scheme, target: state.fuzzerTarget };
+  state._fuzzerOpenedServer = { scheme: request.scheme, host: request.host, target: state.fuzzerTarget };
   state.fuzzerNotice = "";
   state.fuzzerRequestText = packetRequestText(request);
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
