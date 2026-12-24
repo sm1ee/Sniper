@@ -3183,25 +3183,25 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
     if annotation_note_bytes > crate::match_replace::MAX_RULE_ANNOTATION_NOTES_BYTES {
         return Err("rule annotation notes exceed the configured byte limit".to_string());
     }
-    validate_serialized_size(&rules, "match-replace rules", MAX_MATCH_REPLACE_RULES_BYTES)?;
+    validate_serialized_size(&rules, "Replace rules", MAX_MATCH_REPLACE_RULES_BYTES)?;
     if rules.len() > MAX_MATCH_REPLACE_RULES {
         return Err(format!(
-            "match-replace cannot contain more than {MAX_MATCH_REPLACE_RULES} rules"
+            "Replace cannot contain more than {MAX_MATCH_REPLACE_RULES} rules"
         ));
     }
     for rule in rules {
         validate_text_field(
-            "match-replace description",
+            "Replace rule description",
             &rule.description,
             MAX_MATCH_REPLACE_FIELD_BYTES,
         )?;
         validate_text_field(
-            "match-replace search",
+            "Replace rule search",
             &rule.search,
             MAX_MATCH_REPLACE_FIELD_BYTES,
         )?;
         validate_text_field(
-            "match-replace replacement",
+            "Replace rule replacement",
             &rule.replace,
             MAX_MATCH_REPLACE_FIELD_BYTES,
         )?;
@@ -3211,7 +3211,7 @@ fn validate_match_replace_rules(rules: &[MatchReplaceRule]) -> std::result::Resu
                 .build()
                 .map_err(|error| {
                     format!(
-                        "match-replace rule {} has invalid regex: {error}",
+                        "Replace rule {} has invalid regex: {error}",
                         rule.description
                     )
                 })?;
@@ -16639,7 +16639,7 @@ mod tests {
         };
         assert!(validate_match_replace_rules(&[rule])
             .unwrap_err()
-            .contains("match-replace search"));
+            .contains("Replace rule search"));
 
         let rules = (0..=super::MAX_MATCH_REPLACE_RULES)
             .map(|_| MatchReplaceRule {

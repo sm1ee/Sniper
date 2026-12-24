@@ -1853,7 +1853,7 @@
         <section class="scan-shell hidden" id="scanShell" aria-label="Scan">
           <nav class="sub-tabs" aria-label="Scan tools">
             <button class="sub-tab" data-scan-tool="recon" type="button">Recon</button>
-            <button class="sub-tab" data-scan-tool="templates" type="button">Active Scan</button>
+            <button class="sub-tab" data-scan-tool="templates" type="button">Active scan</button>
           </nav>
         <section class="recon-shell hidden" id="reconShell" aria-labelledby="reconTitle">
           <section class="panel-card recon-setup">
@@ -1933,7 +1933,7 @@
           </section>
         </section>
 
-        <section class="templates-shell hidden" id="templatesShell" aria-label="Active Scan">
+        <section class="templates-shell hidden" id="templatesShell" aria-label="Active scan">
           <div class="templates-side">
           <section class="panel-card templates-scan" aria-labelledby="templatesScanTitle">
             <header class="panel-toolbar">
@@ -1973,7 +1973,7 @@
                   <label class="recon-field" for="templatesScanConcurrency">Parallel<input id="templatesScanConcurrency" type="number" min="1" max="8" value="4" title="Templates sent at once" /></label>
                   <label class="recon-field" for="templatesScanMaxRequests">Max requests<input id="templatesScanMaxRequests" type="number" min="1" max="50000" value="10000" /></label>
                 </div>
-                <label class="recon-check"><input id="templatesScanMatchReplace" type="checkbox" /> Apply Match &amp; Replace</label>
+                <label class="recon-check"><input id="templatesScanMatchReplace" type="checkbox" /> Apply Replace rules</label>
                 <label class="recon-check"><input id="templatesScanKeepAll" type="checkbox" checked /> Save all requests to HTTP history</label>
               </details>
               <p class="recon-help" id="templatesScanPlan" aria-live="polite"></p>

@@ -3,7 +3,7 @@
 Sniper runs the community templates of
 [projectdiscovery/nuclei-templates](https://github.com/projectdiscovery/nuclei-templates)
 (MIT license) with its own engine, which implements a subset of the template
-language. It does not need the `nuclei` program. In **Scan ▸ Active Scan**,
+language. It does not need the `nuclei` program. In **Scan ▸ Active scan**,
 download the latest release or main's newest commit, or import a release
 archive. Templates then run in two ways:
 
@@ -145,7 +145,7 @@ session's Interactsh server, set up in **Capture ▸ OAST**.
   and the job counts it as `redirects_not_followed`. Hops follow Go's HTTP
   client, as in Nuclei. `Authorization` and `Cookie` headers stay with their
   host.
-- With **Apply Match & Replace rules** on (off by default), the session's
+- With **Apply Replace rules** on (off by default), the session's
   request rules apply. A request that a rule would send to another scheme or
   host is not sent and counts as `blocked`.
 
@@ -204,7 +204,7 @@ Templates tagged `dos` are never sent.
 The auto scan needs no target list. Each new origin the proxy captures gets
 the templates turned on for it, once, as Burp's live audit does with proxied
 traffic. Turn templates on in the list's On column, then turn on
-**Scan ▸ Active Scan ▸ Auto scan**.
+**Scan ▸ Active scan ▸ Auto scan**.
 
 - **On** means *use automatically*. A template that can judge captured
   traffic checks it as a passive template does. One that must send its own
@@ -264,7 +264,7 @@ is left for whoever runs it (`username: '{{username}}'`) is not sent.
   fields, not a Go layout. `generate_java_gadget` is not supported.
 - `header` holds the status line and Go-canonical header names. Header values
   are also available by lower snake name (`content_type`). Matchers see the
-  response the server sent, even when a Match & Replace rule rewrote it.
+  response the server sent, even when a Replace rule rewrote it.
 - `{{Hostname}}` includes the port only when the URL names one; `{{Host}}` is
   the bare host.
 

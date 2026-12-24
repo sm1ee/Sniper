@@ -297,7 +297,7 @@ test("preflight reports one planned request per payload, repeated markers, exact
   assert.equal(checked.samples[1].payload, "é");
   assert.equal(checked.samples[1].request.path, "/items?q=é");
   assert.equal(checked.samples[1].request.body, "é");
-  assert.match(checked.warnings.join(" "), /Match and Replace/);
+  assert.match(checked.warnings.join(" "), /Replace rules/);
   const sniper = workflow.preflight(template, ["", "é\r", "😀", "extra"], { attackType: "sniper" });
   assert.equal(sniper.requestCount, 8, "each of the two positions takes every payload");
   assert.deepEqual(sniper.samples.map(sample => sample.position), [0, 0, 0]);

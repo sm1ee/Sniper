@@ -326,7 +326,7 @@ test('ready setup keeps target, count and protocol visible with details off the 
   assert.equal(nodes.fuzzerPositionCount.textContent, '1 position');
   assert.match(nodes.fuzzerTargetSummary.textContent, /127\.0\.0\.1:8443.*HTTP\/1\.0/);
   assert.equal(nodes.fuzzerPreflightNotice.textContent, '');
-  assert.match(nodes.fuzzerPreviewNotes.textContent, /Match and Replace/);
+  assert.match(nodes.fuzzerPreviewNotes.textContent, /Replace rules/);
   f.state.fuzzerRequestText = raw.replace('one', '$payload$').replace('two%2Fthree', '$payload$');
   f.c.renderFuzzerSetup();
   assert.match(nodes.fuzzerPreflightSummary.textContent, /^2 requests$/);

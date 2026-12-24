@@ -501,7 +501,7 @@
     const validation = validatePayloads(payloads);
     const budget = requestBudget(template, urlEncode);
     const errors = validation.errors.slice();
-    const warnings = ["Match and Replace rules can still change what is sent."];
+    const warnings = ["Replace rules can still change what is sent."];
     if (!budget.markers) errors.push("Mark at least one position: choose a value and mark it, or write §value§ or $payload$ in the request.");
     if (budget.markers > limits.markers) errors.push(`Fuzzer request templates cannot contain more than ${limits.markers} positions`);
     const plan = planRequests(attackType, budget.markers, validation.count);

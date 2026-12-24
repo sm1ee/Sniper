@@ -9351,7 +9351,7 @@ async function loadMatchReplaceRules() {
     return;
   }
   const response = await fetch(sessionQueryPath("/api/match-replace", sessionId));
-  await requireOkResponse(response, "Failed to load match-replace rules.");
+  await requireOkResponse(response, "Failed to load Replace rules.");
   const rules = jsonArray(await response.json());
   if (sessionId !== currentSessionId() || workspaceGeneration !== workspaceStateGeneration
     || saveToken !== (state.matchReplaceSaveToken || 0) || acknowledgedToken !== owner.acknowledgedToken
@@ -9435,7 +9435,7 @@ async function saveMatchReplaceRules(options = {}) {
       body: JSON.stringify({ session_id: sessionId, rules: payload, expected_rules: write.expected }),
     });
     if (sessionId === currentSessionId() && await adoptNewerMatchReplaceRules(response, write)) return false;
-    await requireOkResponse(response, "Failed to save match-replace rules.");
+    await requireOkResponse(response, "Failed to save Replace rules.");
     const rules = jsonArray(await response.json());
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
@@ -9467,7 +9467,7 @@ async function flushMatchReplaceDraft(options = {}) {
     return (await saveMatchReplaceRules(options)) !== false;
   } catch (error) {
     console.error(error);
-    showToast(error?.message || "Failed to save match-replace rule", "error");
+    showToast(error?.message || "Failed to save the Replace rule", "error");
     return false;
   }
 }
@@ -22239,7 +22239,7 @@ async function saveMatchReplaceSwitch(ruleId, enabled) {
       body: JSON.stringify({ session_id: owner.sessionId, rules: payload, expected_rules: write.expected }),
     });
     if (await adoptNewerMatchReplaceRules(response, write)) return false;
-    await requireOkResponse(response, "Failed to save match-replace rules.");
+    await requireOkResponse(response, "Failed to save Replace rules.");
     const rules = jsonArray(await response.json());
     if (!matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
@@ -23761,7 +23761,7 @@ async function runFuzzerAttack() {
     const fuzzerReqText = fuzzerRequestTextForAction();
     if (!fuzzerReqText.trim()) {
       clearFuzzerAttackRecord();
-      state.fuzzerNotice = "Request template is empty. Paste a raw HTTP request and mark the values to fuzz, or send one from HTTP History (Command+I).";
+      state.fuzzerNotice = "Request template is empty. Paste a raw HTTP request and mark the values to fuzz, or send one from HTTP (Command+I).";
       scheduleWorkspaceStateSave();
       renderFuzzer();
       return;

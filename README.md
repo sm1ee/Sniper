@@ -132,7 +132,7 @@ Defaults: the proxy on `127.0.0.1:8080`, the headless server's UI on `127.0.0.1:
 | **TCP** | Relays for non-HTTP protocols: TCP or UDP listeners to a target, with TLS decryption and other devices if you allow them, plus CONNECT tunnels that are not TLS or HTTP. Each connection reads as a conversation in Hex or Text, split into messages and searchable; Intercept holds, edits, forwards or drops reads, and Replay resends them ([guide](docs/guides/tcp-relay.md)) |
 | **Findings** | Passive checks for sensitive data, CORS, missing headers, JWT issues, and the management endpoints and backend addresses the Service Map names. One entry per issue per host, endpoint or value, and those of one issue on one host are one row that opens; **Rescan** re-checks captured traffic |
 | **Scan ▸ Recon** | Endpoint discovery per session from a scoped crawler, urlscan and Wayback, with consent per external service and optional limits |
-| **Scan ▸ Active Scan** | Nuclei community templates: turned-on templates check captured in-scope traffic without sending anything; a manual scan sends the ones you pick to targets you name |
+| **Scan ▸ Active scan** | Nuclei community templates: turned-on templates check captured in-scope traffic without sending anything; a manual scan sends the ones you pick to targets you name |
 | **Known vulnerabilities** | Advisories for detected front-end library versions, from retire.js, CISA KEV and FIRST EPSS files fetched once a day and matched locally: Info findings and Service Map badges, leads to confirm |
 | **Replay** | Edit and resend any captured request, override host and port, render the response. Related tabs go in groups that fold. **Fields** reads Protobuf (without a schema), MessagePack, CBOR, gRPC and gRPC-Web bodies and edits Protobuf, MessagePack and CBOR request fields. **GraphQL** shows the query of a request with its line breaks, and the variables, and writes an edit back. A body that is not text, such as a file upload, is edited one character per byte, as in Burp's Raw view, and bytes left alone are sent unchanged. Text in a charset that its type names, such as EUC-KR, is edited as text and sent in that charset. **Import cURL** reads `-F` forms |
 | **Fuzzer** | Payload lists sent at marked positions (Sniper or Battering ram), also inside a binary body such as a file upload, in the background with progress, Stop, a delay between requests and a stop on matching responses. Sort the results by Odd to see first those that answered unlike the others |
@@ -171,12 +171,12 @@ Edit a captured request, send it again and read the answer beside it.
   <img src="docs/assets/sniper-v0.4.0-replay.jpg" width="800" alt="Replay with a pinned tab named Cart total check: a POST /v1/cart request on the left and its 201 JSON response on the right" />
 </p>
 
-### Scan ▸ Active Scan
+### Scan ▸ Active scan
 
 Run Nuclei templates against targets you name; a match opens with the exchange that proved it.
 
 <p align="center">
-  <img src="docs/assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan, Active Scan: 14,224 Nuclei templates in the library, a finished manual scan of admin.example.com with three matches, and the matched /actuator/health request and response" />
+  <img src="docs/assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan, Active scan: 14,224 Nuclei templates in the library, a finished manual scan of admin.example.com with three matches, and the matched /actuator/health request and response" />
 </p>
 
 ### Intercept

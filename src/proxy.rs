@@ -1499,8 +1499,7 @@ pub(crate) async fn send_template_scan_request(
     }
 }
 
-const MOVED_BY_A_RULE: &str =
-    "A Match & Replace rule would send this somewhere else, so nothing is sent.";
+const MOVED_BY_A_RULE: &str = "A Replace rule would send this somewhere else, so nothing is sent.";
 
 /// Where a request goes: the scheme, the host, and each host it names.
 pub(crate) fn destination(request: &EditableRequest) -> Vec<String> {
@@ -5725,7 +5724,7 @@ async fn forward_http_request(
         // A rule replaces in a whole one.
         Some(live) if live.over_limit => {
             let note = format!(
-                "The request body is over {} MiB: it is passed on as it comes. Intercept and Match & Replace left the request alone, and only the first part of the body is kept.",
+                "The request body is over {} MiB: it is passed on as it comes. Intercept and Replace left the request alone, and only the first part of the body is kept.",
                 MAX_PROXY_REQUEST_BODY_BYTES >> 20
             );
             (intercepted_request, vec![note], None, None)

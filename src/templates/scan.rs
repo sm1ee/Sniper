@@ -2048,9 +2048,7 @@ impl Run {
                     self.update(|job| {
                         job.blocked += 1;
                         job.log(ScanLogEntry {
-                            error: Some(
-                                "not sent: a Match & Replace rule changed its destination".into(),
-                            ),
+                            error: Some("not sent: a Replace rule changed its destination".into()),
                             ..entry
                         });
                     });

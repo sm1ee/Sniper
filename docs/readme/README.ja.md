@@ -106,7 +106,7 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
 | **TCP** | 非HTTPプロトコル向けリレー。ターゲットへのTCP/UDPリスナー（TLS復号、許可時の他端末アクセス対応）および非TLS/非HTTPのCONNECTトンネルを処理。接続ごとにHex/Textでメッセージ単位に表示・検索でき、Interceptで読み込みデータの保留・編集・転送・破棄、Replayで再送可能（[ガイド](../guides/tcp-relay.md)） |
 | **Findings** | 機密データ、CORS、不足ヘッダー、JWTの問題、Service Mapが特定した管理エンドポイントやバックエンドアドレスのパッシブ検査。ホスト・エンドポイント・値ごとに重複排除し、**Rescan** で既存トラフィックを再検査 |
 | **Scan ▸ Recon** | スコープ内クローラー、urlscan、Waybackによるセッションごとのエンドポイント探索。外部サービスごとの同意確認と上限設定に対応 |
-| **Scan ▸ Active Scan** | Nucleiコミュニティテンプレート。有効化したテンプレートは通信を送らずキャプチャ済みのスコープ内トラフィックを検査し、手動スキャンでは選択したテンプレートを指定ターゲットへ送信 |
+| **Scan ▸ Active scan** | Nucleiコミュニティテンプレート。有効化したテンプレートは通信を送らずキャプチャ済みのスコープ内トラフィックを検査し、手動スキャンでは選択したテンプレートを指定ターゲットへ送信 |
 | **Known vulnerabilities** | retire.js、CISA KEV、FIRST EPSSのファイルを1日1回取得してローカル照合し、検出されたフロントエンドライブラリのバージョンに対するアドバイザリを表示（確認用の手がかりとしてInfo検出結果とService Mapバッジを付与） |
 | **Replay** | キャプチャ済みリクエストの編集・再送、ホストとポートの上書き、レスポンス描画。関連するタブはグループにまとめて折りたためる。**Fields** でスキーマなしのProtobuf、MessagePack、CBOR、gRPCボディを読み取り、Protobuf・MessagePack・CBORのリクエストフィールドを編集可能。ファイルアップロードなどの非テキストボディはBurpのRawビューと同様に1バイト1文字で表示し、未編集バイトはそのまま送信。**Import cURL** は `-F` フォームに対応 |
 | **Fuzzer** | マーク位置へのペイロード送信（Sniper / Battering ram方式）。ファイルアップロードなどのバイナリボディにも対応。バックグラウンド実行で進捗表示、Stop、リクエスト間隔設定、一致レスポンスでの停止をサポート |
@@ -139,12 +139,12 @@ node --test tests/*.test.cjs      # フィクスチャのみのフロントエ�
   <img src="../assets/sniper-v0.4.0-replay.jpg" width="800" alt="Cart total checkという名前のピン留めタブを開いたReplay画面。左にPOST /v1/cartリクエスト、右に201 JSONレスポンスを表示" />
 </p>
 
-### Scan ▸ Active Scan
+### Scan ▸ Active scan
 
 指定したターゲットに対してNucleiテンプレートを実行します。一致項目を開くと根拠となった通信が表示されます。
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan ▸ Active Scan画面。ライブラリ内の14,224件のNucleiテンプレート、admin.example.comに対する完了済み手動スキャンと3件の一致、一致した/actuator/healthのリクエストとレスポンスを表示" />
+  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan ▸ Active scan画面。ライブラリ内の14,224件のNucleiテンプレート、admin.example.comに対する完了済み手動スキャンと3件の一致、一致した/actuator/healthのリクエストとレスポンスを表示" />
 </p>
 
 ### Intercept

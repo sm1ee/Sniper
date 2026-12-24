@@ -137,7 +137,7 @@ ventana en `127.0.0.1:23001`.
 | **TCP** | Relés para protocolos no HTTP: listeners TCP o UDP hacia un destino, con descifrado TLS y acceso desde otros dispositivos si lo permites, además de túneles CONNECT que no sean TLS ni HTTP. Cada conexión se lee como conversación en Hex o Texto, dividida en mensajes y buscable; Intercept retiene, edita, reenvía o descarta lecturas, y Replay las vuelve a enviar ([guía](../guides/tcp-relay.md)) |
 | **Findings** | Comprobaciones pasivas de datos sensibles, CORS, cabeceras faltantes, problemas de JWT y los endpoints de gestión y direcciones de backend que detecta Service Map. Una entrada por problema y host, endpoint o valor; **Rescan** vuelve a revisar el tráfico capturado |
 | **Scan ▸ Recon** | Descubrimiento de endpoints por sesión con un rastreador limitado al Scope, urlscan y Wayback, con consentimiento por servicio externo y límites opcionales |
-| **Scan ▸ Active Scan** | Plantillas comunitarias de Nuclei: las plantillas activadas revisan el tráfico capturado dentro del Scope sin enviar nada; un escaneo manual envía las que elijas a los destinos que indiques |
+| **Scan ▸ Active scan** | Plantillas comunitarias de Nuclei: las plantillas activadas revisan el tráfico capturado dentro del Scope sin enviar nada; un escaneo manual envía las que elijas a los destinos que indiques |
 | **Known vulnerabilities** | Avisos para versiones detectadas de librerías frontend, a partir de retire.js, CISA KEV y FIRST EPSS descargados una vez al día y contrastados en local: hallazgos Info e insignias en Service Map, pistas para confirmar |
 | **Replay** | Edita y reenvía cualquier petición capturada, sobrescribe host y puerto y renderiza la respuesta. Las pestañas relacionadas van en grupos que se pliegan. **Fields** lee cuerpos Protobuf (sin esquema), MessagePack, CBOR y gRPC, y edita campos de peticiones Protobuf, MessagePack y CBOR. Un cuerpo no textual, como una subida de archivo, se edita un carácter por byte —como en la vista Raw de Burp— y los bytes sin tocar se envían intactos. **Import cURL** lee formularios `-F` |
 | **Fuzzer** | Listas de payloads enviadas en posiciones marcadas (Sniper o Battering ram), incluso dentro de un cuerpo binario como una subida de archivo, en segundo plano con progreso, Stop, retardo entre peticiones y parada al coincidir una respuesta |
@@ -170,12 +170,12 @@ Edita una petición capturada, vuelve a enviarla y lee la respuesta al lado.
   <img src="../assets/sniper-v0.4.0-replay.jpg" width="800" alt="Replay con una pestaña fijada llamada Cart total check: petición POST /v1/cart a la izquierda y respuesta JSON 201 a la derecha" />
 </p>
 
-### Scan ▸ Active Scan
+### Scan ▸ Active scan
 
 Ejecuta plantillas de Nuclei contra los destinos que indiques; cada coincidencia se abre con el intercambio que la demuestra.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan, Active Scan: 14 224 plantillas de Nuclei en la biblioteca, un escaneo manual completado sobre admin.example.com con tres coincidencias y la petición y respuesta coincidentes de /actuator/health" />
+  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan, Active scan: 14 224 plantillas de Nuclei en la biblioteca, un escaneo manual completado sobre admin.example.com con tres coincidencias y la petición y respuesta coincidentes de /actuator/health" />
 </p>
 
 ### Intercept

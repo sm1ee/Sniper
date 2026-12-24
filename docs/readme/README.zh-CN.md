@@ -106,7 +106,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 | **TCP** | 非 HTTP 协议中继：指向目标的 TCP 或 UDP 监听器，支持 TLS 解密，开启后可接受其他设备接入，同时接管非 TLS、非 HTTP 的 CONNECT 隧道。每条连接可按 Hex 或 Text 以对话形式查看，支持分段与搜索；Intercept 可拦下、编辑、放行或丢弃读取内容，Replay 可重发对话（[指南](../guides/tcp-relay.md)） |
 | **Findings** | 针对敏感数据、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个主机、端点或值同类问题只记一条；**Rescan** 可重扫已捕获流量 |
 | **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
-| **Scan ▸ Active Scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
+| **Scan ▸ Active scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
 | **Known vulnerabilities** | 前端库已知漏洞通告：每日拉取一次 retire.js、CISA KEV 和 FIRST EPSS 数据并在本地匹配检测到的版本，以 Info 发现项和 Service Map 标记呈现，作为待复核线索 |
 | **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。相关标签页可归入可折叠的分组。**Fields** 无需 schema 即可解析 Protobuf、MessagePack、CBOR 和 gRPC 正文，并可直接编辑 Protobuf、MessagePack 和 CBOR 请求字段。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。**Import cURL** 支持解析 `-F` 表单 |
 | **Fuzzer** | 向标记位置批量发送 payload 列表（Sniper 或 Battering ram 模式），也支持文件上传等二进制正文内部位置；后台运行并显示进度，支持 **Stop**、请求间隔延迟和命中响应即停 |
@@ -139,12 +139,12 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
   <img src="../assets/sniper-v0.4.0-replay.jpg" width="800" alt="Replay 页面中名为 Cart total check 的置顶标签页：左侧为 POST /v1/cart 请求，右侧为 201 JSON 响应" />
 </p>
 
-### Scan ▸ Active Scan
+### Scan ▸ Active scan
 
 对指定目标运行 Nuclei 模板；命中项会连同验证该结果的完整请求与响应一并展开。
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan ▸ Active Scan：模板库包含 14,224 个 Nuclei 模板，针对 admin.example.com 的手动扫描已完成并命中 3 项，右侧展示命中的 /actuator/health 请求与响应" />
+  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan ▸ Active scan：模板库包含 14,224 个 Nuclei 模板，针对 admin.example.com 的手动扫描已完成并命中 3 项，右侧展示命中的 /actuator/health 请求与响应" />
 </p>
 
 ### Intercept

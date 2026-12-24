@@ -106,7 +106,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 | **TCP** | 비-HTTP 프로토콜 릴레이. 대상별 TCP/UDP 리스너(TLS 복호화 및 허용 시 외부 기기 접속 포함)와 비-TLS/비-HTTP CONNECT 터널을 잡는다. 연결마다 Hex/Text 대화로 보고 검색한다. Intercept로 읽기를 멈춰 고치거나 버리고 Replay로 다시 보낸다([가이드](../guides/tcp-relay.md)) |
 | **Findings** | 민감 정보, CORS, 누락된 보안 헤더, JWT 문제, Service Map이 찾아낸 관리 엔드포인트·백엔드 주소를 패시브로 점검한다. 호스트·엔드포인트·값 단위로 중복을 묶고 **Rescan**으로 기존 트래픽을 다시 검사한다 |
 | **Scan ▸ Recon** | 범위 지정 크롤러, urlscan, Wayback으로 세션별 엔드포인트를 찾는다. 외부 서비스마다 동의를 따로 받고 요청 한도도 정한다 |
-| **Scan ▸ Active Scan** | Nuclei 커뮤니티 템플릿. 켜 둔 패시브 템플릿은 외부 요청 없이 범위 내 트래픽만 검사하고 수동 스캔은 고른 템플릿을 지정한 대상에만 보낸다 |
+| **Scan ▸ Active scan** | Nuclei 커뮤니티 템플릿. 켜 둔 패시브 템플릿은 외부 요청 없이 범위 내 트래픽만 검사하고 수동 스캔은 고른 템플릿을 지정한 대상에만 보낸다 |
 | **Known vulnerabilities** | 감지된 프론트엔드 라이브러리 버전의 취약점 권고. retire.js, CISA KEV, FIRST EPSS 파일을 하루 한 번 받아 로컬에서 대조해 Info finding과 Service Map 배지로 띄운다 |
 | **Replay** | 잡힌 요청을 고쳐 다시 보내고 호스트·포트를 바꿔 응답을 렌더링한다. 관련 탭은 그룹으로 묶어 접을 수 있다. **Fields**는 스키마 없이 Protobuf, MessagePack, CBOR, gRPC 본문을 읽고 Protobuf·MessagePack·CBOR 요청 필드를 편집한다. 파일 업로드 같은 바이너리 본문은 Burp Raw 뷰처럼 1바이트당 1문자로 편집하며 건드리지 않은 바이트는 그대로 보낸다. **Import cURL**은 `-F` 폼도 읽는다 |
 | **Fuzzer** | 지정한 위치에 payload 목록을 보낸다(Sniper / Battering ram). 파일 업로드 같은 바이너리 본문 내부에도 넣을 수 있고 백그라운드 진행률, Stop, 요청 간 지연, 응답 일치 시 중지를 지원한다 |
@@ -139,12 +139,12 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
   <img src="../assets/sniper-v0.4.0-replay.jpg" width="800" alt="Cart total check 고정 탭이 열린 Replay 화면: 왼쪽 POST /v1/cart 요청과 오른쪽 201 JSON 응답" />
 </p>
 
-### Scan ▸ Active Scan
+### Scan ▸ Active scan
 
 지정한 대상에 Nuclei 템플릿을 돌리고 일치 항목을 근거 요청·응답과 함께 연다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan Active Scan 화면: 라이브러리 내 14,224개 Nuclei 템플릿, admin.example.com 수동 스캔 일치 3건과 /actuator/health 요청·응답" />
+  <img src="../assets/sniper-v0.4.0-scan.jpg" width="800" alt="Scan Active scan 화면: 라이브러리 내 14,224개 Nuclei 템플릿, admin.example.com 수동 스캔 일치 3건과 /actuator/health 요청·응답" />
 </p>
 
 ### Intercept

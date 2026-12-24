@@ -828,7 +828,7 @@ async fn the_agent_is_told_what_sniper_did_to_a_request() {
 
     let changed = read(1).await;
     for part in [
-        "Match and replace applied response rule: Swap the body",
+        "Replace rule applied to the response: Swap the body",
         "Sniper changed this response",
         r#"{"user":"alice","#,
         r#"{"user":"administrator","#,
@@ -2288,7 +2288,7 @@ async fn what_the_agent_sends_stays_where_it_may_go() {
     session.match_replace.replace_all(vec![rule]).await;
     let refused = send(7, format!("http://{}/orders/2", fixture.shop)).await;
     let refused = refused.unwrap_err();
-    assert!(refused.contains("Match & Replace"), "{refused}");
+    assert!(refused.contains("A Replace rule"), "{refused}");
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
 }
 

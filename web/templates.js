@@ -1064,7 +1064,7 @@
       field(fields, "Not sent to", job.skipped_targets);
       field(fields, "Allowed risks", job.allow_risks);
       field(fields, "Pace", paceLine(job));
-      if (job.apply_match_replace) field(fields, "Match & Replace", "Applied");
+      if (job.apply_match_replace) field(fields, "Replace", "Applied");
       field(fields, "History", job.history === "all" ? "Every request" : "Matched requests");
       els.Detail.append(fields);
       for (const warning of job.warnings || []) els.Detail.append(element("p", "recon-warning", warning));

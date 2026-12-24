@@ -638,7 +638,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
 
         if matched {
             notes.push(format!(
-                "Match and replace applied request rule: {}",
+                "Replace rule applied to the request: {}",
                 rule.description
             ));
         }
@@ -841,7 +841,7 @@ pub(crate) fn apply_response_rules_with_bodyless(
 
         if matched {
             notes.push(format!(
-                "Match and replace applied response rule: {}",
+                "Replace rule applied to the response: {}",
                 rule.description
             ));
         }
