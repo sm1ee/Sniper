@@ -989,6 +989,9 @@ async fn unseen_by(
     Some(state.unseen(session, wanted).await)
 }
 
+const OWN_SESSION: &str =
+    "The agent changes only the session it works in, so name that one as the session.";
+
 /// Holds a run of the agent to what the person lets it do. A run that was
 /// stopped does nothing, not even read.
 async fn agent_run_guard(
@@ -1127,7 +1130,7 @@ async fn allow_act(
     if named.iter().any(|id| Uuid::parse_str(id) != Ok(session))
         || (named.is_empty() && !of_no_session)
     {
-        return Err("The agent changes only the session it works in.".to_string());
+        return Err(OWN_SESSION.to_string());
     }
     let look = || async {
         let context = resolve_session_for_required_id(state, Some(session))
@@ -4270,6 +4273,12 @@ async fn update_workspace_state(
     headers: HeaderMap,
     Json(mut snapshot): Json<WorkspaceStateSnapshot>,
 ) -> Response {
+    // Its cards and its grants are those of its own session, so nothing holds
+    // it back in the tabs of another.
+    let of_the_run = agent_token(&headers).map(|token| state.agents.session_of(token));
+    if of_the_run.is_some_and(|its| its.is_none() || its != snapshot.session_id) {
+        return (StatusCode::FORBIDDEN, OWN_SESSION).into_response();
+    }
     let Some(target_session_id) = snapshot.session_id else {
         let active_session = state.session().await;
         let mut current = active_session.workspace.snapshot().await;
@@ -13262,6 +13271,49 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.data_dir);
         }
+    }
+
+    #[tokio::test]
+    async fn the_agent_saves_the_workspace_of_its_own_session_alone() {
+        let it = AgentActs::new("sniper-route-agent-workspace").await;
+        let made = serde_json::json!({ "name": "Other", "activate": false });
+        let post = reqwest::Method::POST;
+        let (_, made) = api_route_json(it.state.clone(), post, "/api/sessions", made).await;
+        let made: serde_json::Value = serde_json::from_str(&made).unwrap();
+        let other: Uuid = made["id"].as_str().unwrap().parse().unwrap();
+
+        let save = |session: Option<Uuid>, version: u64| {
+            let tab = serde_json::json!({
+                "id": "tab", "sequence": 1, "request_text": "GET / HTTP/1.1\nHost: example.com",
+            });
+            let mut workspace = serde_json::json!({
+                "client_id": "sniper-cli", "client_version": version, "replay": { "tabs": [tab] },
+            });
+            workspace["session_id"] = serde_json::json!(session);
+            workspace
+        };
+        for (session, version) in [(Some(other), 1), (None, 2)] {
+            let body = save(session, version);
+            let (status, why) = it.at_once("POST", "/api/workspace-state", body).await;
+            assert_eq!(status, 403, "{session:?}: {why}");
+            assert!(why.contains("only the session it works in"), "{why}");
+        }
+        let theirs = it.state.session_context_for_id(other).await.unwrap();
+        assert!(theirs.workspace.snapshot().await.replay.tabs.is_empty());
+
+        let body = save(Some(it.session), 3);
+        let (status, why) = it.at_once("POST", "/api/workspace-state", body).await;
+        assert_eq!(status, 200, "{why}");
+        // The person's window and sniper-cli save any session.
+        let post = reqwest::Method::POST;
+        let (status, why) = api_route_json(
+            it.state.clone(),
+            post,
+            "/api/workspace-state",
+            save(Some(other), 4),
+        )
+        .await;
+        assert_eq!(status.as_u16(), 200, "{why}");
     }
 
     #[tokio::test]
