@@ -107,7 +107,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 | **Findings** | 针对敏感数据、CORS、缺失响应头、JWT 问题，以及 Service Map 识别出的管理端点与后端地址进行被动检测。每个主机、端点或值同类问题只记一条，同一主机上的同类问题合并为一行，可展开；**Rescan** 可重扫已捕获流量 |
 | **Scan ▸ Recon** | 按会话发现端点：支持限定作用域的爬虫、urlscan 和 Wayback，外部服务逐一授权确认，支持设置上限 |
 | **Scan ▸ Active scan** | Nuclei 社区模板：已启用的模板直接检查已捕获的作用域内流量，不发出请求；手动扫描将所选模板发往指定目标 |
-| **Scan ▸ Access** | 请求菜单中的 **Check access…** 以你的其他账号和未登录状态发送该请求，或为列表中每个端点各发送一条，并指出谁得到相同的数据。只发送 GET 和 HEAD |
+| **Scan ▸ Access** | 请求菜单中的 **Check access…** 以你的其他账号和未登录状态发送该请求，或为列表中每个端点各发送一条，并指出谁得到相同的数据。只发送 GET、HEAD 和 GraphQL 查询 |
 | **Sign-ins** | **Save sign-in…** 将请求中的 Cookie 和登录请求头以名称保存。Replay、Check access、`sniper-cli` 和 Agent 都可用该名称使用这个账号 |
 | **Known vulnerabilities** | 前端库已知漏洞通告：每日拉取一次 retire.js、CISA KEV 和 FIRST EPSS 数据并在本地匹配检测到的版本，以 Info 发现项和 Service Map 标记呈现，作为待复核线索 |
 | **Replay** | 编辑并重发任意已捕获请求，覆盖目标主机与端口，渲染响应。HTTP/1.x 下每个字节都按你写的发送。**Changes** 标出与上一次响应的不同之处。相关标签页可归入可折叠的分组。Send 旁菜单中的 **Send at once…** 将一个请求最多发送 50 次，或将分组中的每个标签页各发送一次，使它们同时到达。**Fields** 可解析 Protobuf（无需 schema）、MessagePack、CBOR、gRPC 和 gRPC-Web 正文，并可编辑 Protobuf、MessagePack 和 CBOR 请求字段。**GraphQL** 按原有换行显示请求的查询及变量，并将修改写回请求。文件上传等非文本正文采用单字符对应单字节方式编辑（与 Burp 的 Raw 视图一致），未改动的字节原样发送。类型中注明字符集（如 EUC-KR）的文本按文本编辑，并以该字符集发送。**Import cURL** 支持解析 `-F` 表单 |
@@ -115,7 +115,7 @@ node --test tests/*.test.cjs      # 仅使用测试固件的前端回归测试�
 | **Tools** | 编解码、哈希、JWT 读取与签名、数据转换 |
 | **Sessions** | 独立工作区，各自保存记录、Scope 和状态，常驻各工具左侧：单击即可切换查看，行内显示流量来源、待处理拦截数以及运行中或已完成的任务。单个会话可启用独立代理端口，与其他会话并行抓包，并拥有独立的浏览器和 TCP 监听器。列表支持分组、置顶和排序，行名称下方可自选展示内容：域名、最后捕获时间、创建时间、请求数 |
 | **Scope** | 在已捕获主机与路径旁配置主机和通配符过滤规则，并可用开关阻止发往 Scope 外的请求 |
-| **Map** | 基于已捕获流量被动构建 Service Map，呈现各源站、关联关系与提供的 API。**Not called** 列出已捕获的脚本、表单和 OpenAPI 文档中提到、但没有请求访问过的端点 |
+| **Map** | 基于已捕获流量被动构建 Service Map，呈现各源站、关联关系与提供的 API。**Not called** 列出已捕获的脚本、表单和 OpenAPI 文档中提到、但没有请求访问过的端点。每个 GraphQL 操作单独占一行 |
 | **Agent** | 在会话旁的面板中运行已安装的 Claude Code、Codex、OMP 或 OpenCode。告诉它要做什么：它会读取流量、发送请求、在浏览器中打开页面，并替你使用 Scope、Sequence、Fuzzer 等界面。每次更改和发送由你批准，或允许它在 Scope 内发送（[指南](../integrations/agent-panel.md)） |
 | **Themes** | 12 套主题：7 套深色，5 套浅色 |
 | **CLI** | `sniper-cli`，面向脚本的 JSON 优先命令行接口 |

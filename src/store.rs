@@ -1217,7 +1217,7 @@ impl CachedSummary {
         // finds a path's requests by both. A port that is left out is found too.
         let shown_host = host_without_default_port(&summary.host, &summary.scheme);
         let quick_haystack = format!(
-            "{} {} {} {} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {}",
             summary.id,
             summary.sequence,
             summary.method,
@@ -1243,6 +1243,7 @@ impl CachedSummary {
             } else {
                 &summary.host
             },
+            summary.operation.as_deref().unwrap_or(""),
         )
         .to_ascii_lowercase();
         let advanced_haystack = format!(
@@ -1607,6 +1608,7 @@ impl TransactionStore {
 
     async fn insert_locked(&self, mut record: TransactionRecord) -> TransactionInsertOutcome {
         record.sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+        record.graphql = crate::graphql::of_record(&record);
         let journal_fallback_required = match &self.journal_tx {
             Some(tx) => match encode_transaction_insert_journal_line(&record) {
                 Some(line) => {
@@ -3454,13 +3456,15 @@ impl TransactionStore {
 
     /// The parameters one endpoint was called with, from its newest retained
     /// rows. Queries come from row metadata; bodies are read here, on request,
-    /// never to build the map.
+    /// never to build the map. Without an `operation`, the rows of every GraphQL
+    /// operation of a path count.
     pub async fn service_map_parameters(
         &self,
         session_id: Uuid,
         origin: &str,
         method: &str,
         path: &str,
+        operation: Option<&str>,
     ) -> crate::service_map_parameters::EndpointParameters {
         use crate::service_map_parameters::{
             read_bodies, EndpointParameters, ParameterTally, ReturnedTally, MAX_ANSWERS,
@@ -3469,12 +3473,17 @@ impl TransactionStore {
         let mut result =
             EndpointParameters::new(session_id, origin.into(), method.into(), path.into());
         let mut rows = Vec::new();
+        let is_asked = |record: &TransactionRecord| {
+            operation.is_none()
+                || record.graphql.as_ref().and_then(|it| it.title()).as_deref() == operation
+        };
         let file_generation = {
             let inner = self.inner.read().await;
             for (index, record) in inner.entries.iter().enumerate().rev() {
                 let (record_path, query) = path_and_query(&record.path);
                 if record.method != method
                     || record_path != path
+                    || !is_asked(record)
                     || record.is_a_guess()
                     || crate::service_map::canonical_origin(&format!(
                         "{}://{}",
@@ -3511,7 +3520,7 @@ impl TransactionStore {
                 .iter()
                 .enumerate()
                 .rev()
-                .filter(|it| of_this(it.1));
+                .filter(|it| of_this(it.1) && is_asked(it.1));
             for (index, record) in of_this.take(MAX_ANSWERS) {
                 let (_, query) = path_and_query(&record.path);
                 let generation = self.saved_cursor_generation;
@@ -4343,6 +4352,9 @@ impl TransactionStore {
         };
         update(&mut updated_record);
         updated_record.id = id;
+        // A body can come whole only now, and a row of an older version has no
+        // operations yet.
+        updated_record.graphql = crate::graphql::of_record(&updated_record);
         let mut journaled = false;
         if let Some(tx) = &self.journal_tx {
             if let Some(line) = encode_transaction_journal_line(&TransactionJournalEntry::Update {
@@ -8922,7 +8934,13 @@ pub(crate) mod tests {
             assert_eq!(parameters.len(), 1, "{parameters:?}");
             assert_eq!(parameters[0]["name"], "page");
             let read = store
-                .service_map_parameters(Uuid::new_v4(), "https://api.example.com", "GET", "/orders")
+                .service_map_parameters(
+                    Uuid::new_v4(),
+                    "https://api.example.com",
+                    "GET",
+                    "/orders",
+                    None,
+                )
                 .await;
             assert_eq!((read.rows, read.parameters.len()), (1, 1));
             assert_eq!(read.parameters[0].name, "page");
@@ -9022,7 +9040,7 @@ pub(crate) mod tests {
                 let (store, dir) = fixture_store(&rows, saved).await;
                 let read = |method: &'static str, path: &'static str| {
                     let origin = "https://api.example.com";
-                    store.service_map_parameters(Uuid::new_v4(), origin, method, path)
+                    store.service_map_parameters(Uuid::new_v4(), origin, method, path, None)
                 };
                 let update = read("PATCH", "/users/7").await;
                 let names: Vec<_> = update.returned.iter().map(|it| &*it.name).collect();
@@ -9062,7 +9080,8 @@ pub(crate) mod tests {
                 }
                 let (store, dir) = fixture_store(&rows, true).await;
                 let origin = "https://api.example.com";
-                let read = store.service_map_parameters(Uuid::new_v4(), origin, "PATCH", "/me");
+                let read =
+                    store.service_map_parameters(Uuid::new_v4(), origin, "PATCH", "/me", None);
                 let read = read.await;
                 let names: Vec<_> = read.returned.iter().map(|it| &*it.name).collect();
                 assert_eq!(names, ["plan"], "newest: {newest}");
@@ -9083,7 +9102,13 @@ pub(crate) mod tests {
             );
             let (store, dir) = fixture_store(&[row], true).await;
             let read = store
-                .service_map_parameters(Uuid::new_v4(), "https://api.example.com", "GET", "/big")
+                .service_map_parameters(
+                    Uuid::new_v4(),
+                    "https://api.example.com",
+                    "GET",
+                    "/big",
+                    None,
+                )
                 .await;
             assert_eq!((read.rows, read.unread_bodies), (1, 0));
             assert_eq!(read.parameters[0].name, "page");
@@ -14355,6 +14380,54 @@ pub(crate) mod tests {
             value: "Mozilla/5.0 ExampleApp/1.0 Chrome/140.0.0.0 Electron/38.0.0".into(),
         });
         record
+    }
+
+    pub(crate) fn graphql_request(query: &str) -> TransactionRecord {
+        let body = serde_json::json!({ "query": query, "variables": { "id": 1001 } });
+        let mut record = test_record("shop.example.com");
+        record.method = "POST".into();
+        record.path = "/graphql".into();
+        record.request.content_type = Some("application/json".into());
+        record.request.body_preview = body.to_string();
+        record.request.body_size = record.request.body_preview.len();
+        record
+    }
+
+    #[tokio::test]
+    async fn a_graphql_request_is_found_by_the_name_of_its_operation() {
+        let store = TransactionStore::new();
+        let row = graphql_request("query GetOrder { order { id } }");
+        // The row of a large upload is there before its body is.
+        let mut early = graphql_request("mutation PayOrder { pay }");
+        let body = std::mem::take(&mut early.request.body_preview);
+        let older = graphql_request("query OfAnOlderVersion { a }");
+        let (named, late, old) = (row.id, early.id, older.id);
+        store.replace_all(vec![older]).await;
+        store.insert(row).await;
+        store.insert(early).await;
+
+        let found = |query: &'static str| {
+            let filters = ListFilters {
+                query: Some(query.into()),
+                ..Default::default()
+            };
+            let store = &store;
+            async move {
+                let rows = store.list(&filters).await;
+                rows.into_iter()
+                    .map(|row| (row.id, row.operation))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let expected = Some("query GetOrder".to_string());
+        assert_eq!(found("getorder").await, [(named, expected)]);
+        assert!(found("payorder").await.is_empty() && found("older").await.is_empty());
+        let update = |row: &mut TransactionRecord| row.request.body_preview = body;
+        store.update_record(late, update).await;
+        let expected = Some("mutation PayOrder".to_string());
+        assert_eq!(found("payorder").await, [(late, expected)]);
+        store.update_record(old, |row| row.status = Some(204)).await;
+        assert_eq!(found("older").await.len(), 1);
     }
 
     // The person said that it is the target, so it must not go unseen.

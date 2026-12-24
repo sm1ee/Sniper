@@ -634,6 +634,14 @@ pub struct TransactionRecord {
     /// Why Sniper could not read this CONNECT tunnel's TLS, where it was to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread: Option<crate::unread::UnreadTls>,
+    /// The GraphQL operations that it asks for. The store fills it in, and the
+    /// rows of older versions have none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::graphql::if_known"
+    )]
+    pub graphql: Option<crate::graphql::Operations>,
 }
 
 /// The note a row sent from Replay carries.
@@ -786,6 +794,7 @@ impl TransactionRecord {
             observed_socket_peer: None,
             client_address: None,
             unread: None,
+            graphql: None,
         }
     }
 
@@ -862,6 +871,7 @@ impl TransactionRecord {
             observed_socket_peer: None,
             client_address: None,
             unread: None,
+            graphql: None,
         }
     }
 
@@ -896,6 +906,7 @@ impl TransactionRecord {
             note_preview: note_preview(self.user_note.as_ref(), &self.notes),
             annotation_revision: self.annotation_revision,
             browser_request: self.is_a_browser_request(),
+            operation: self.graphql.as_ref().and_then(|it| it.title()),
             header_search_text: self.header_search_text(),
         }
     }
@@ -1000,6 +1011,9 @@ pub struct TransactionSummary {
     /// See `TransactionRecord::is_the_browsers_own`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub browser_request: bool,
+    /// `query GetOrder +3`: what a GraphQL request asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     /// Complete current request/response header lines for history filtering.
     /// This is derived from the record, never persisted as a second header copy.
     /// A preview cap would silently hide matches in long or later headers.

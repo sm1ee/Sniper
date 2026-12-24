@@ -907,7 +907,7 @@ async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let mut whom = plan.accounts();
     whom.extend(check.signed_out.then(|| "signed out".to_string()));
     let mut detail = format!(
-        "{} in all, GET and HEAD only: {} as captured, and as {}",
+        "{} in all, GET, HEAD and GraphQL queries: {} as captured, and as {}",
         count_of(plan.sends(check.signed_out), "request"),
         count_of(plan.endpoints.len(), "endpoint"),
         whom.join(", "),

@@ -39,7 +39,7 @@ pub(crate) mod plan;
 pub mod verdict;
 
 use plan::{told, Endpoint, LeftOut, Plan};
-use verdict::{judge, may_be_the_token, Verdict, CUT_OFF, OWNERS_TOKEN, SIGNED_OUT};
+use verdict::{graphql_error, judge, may_be_the_token, Verdict, CUT_OFF, OWNERS_TOKEN, SIGNED_OUT};
 
 const MOST_CHECKS: usize = 20;
 /// Rows of all checks of a session. Every save of its state writes them again.
@@ -95,6 +95,9 @@ pub struct AccessRow {
     /// `scheme://host[:port]`
     pub host: String,
     pub path: String,
+    /// `query GetOrder`: what of GraphQL it asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     /// The request of History that stands for the endpoint.
     pub request: Uuid,
     pub number: u64,
@@ -196,8 +199,16 @@ impl AccessStore {
         }
     }
 
+    /// What is written to disk. An older version could not read a reason that
+    /// it does not know, nor the rest of the file then.
     pub fn snapshot(&self) -> Vec<AccessCheck> {
-        self.checks.lock().unwrap().clone()
+        let mut checks = self.checks.lock().unwrap().clone();
+        for AccessCheck { summary, .. } in &mut checks {
+            if let Some(count) = summary.left_out.remove(&LeftOut::NoText) {
+                *summary.left_out.entry(LeftOut::Method).or_default() += count;
+            }
+        }
+        checks
     }
 
     /// The newest first.
@@ -543,6 +554,9 @@ impl Sent {
         };
         match record.status {
             _ if looks_signed_out(record) => Some(SIGNED_OUT.to_string()),
+            Some(200..=299) if graphql_error(record).is_some() => {
+                Some("The owner gets an error".to_string())
+            }
             Some(200..=299) => None,
             Some(status) => Some(format!("The owner gets {status}")),
             None => Some("No answer".to_string()),
@@ -627,6 +641,7 @@ impl Run {
             method: asks.method.clone(),
             host: place.clone(),
             path: asks.path.clone(),
+            operation: endpoint.operation.clone(),
             request: endpoint.request,
             number: endpoint.number,
             stands_out: false,
@@ -677,13 +692,13 @@ impl Run {
                 for (who, Sent { answer, record }, token) in &mut others {
                     let (verdict, why) = match record {
                         Some(it) if may_be_the_token(*token, it) => {
-                            (Verdict::Unclear, Some(OWNERS_TOKEN))
+                            (Verdict::Unclear, Some(OWNERS_TOKEN.to_string()))
                         }
                         Some(record) => judge(owner, again, record, who.is_none()),
                         None => (Verdict::Unclear, None),
                     };
                     answer.verdict = Some(verdict);
-                    answer.why = why.map(str::to_string).or(answer.why.take());
+                    answer.why = why.or(answer.why.take());
                 }
             }
             others

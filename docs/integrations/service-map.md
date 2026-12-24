@@ -281,7 +281,8 @@ The APIs tab and the API catalog list endpoints by method and path. Paths that
 differ only in an ID share one row under a template, carried as `path_group`
 (`/web/chats/{number}/posts/{hex}`). An ID is up to 18 digits, a UUID, or 16 to
 128 hex digits mixing digits and letters. Both lists filter the loaded snapshot
-by method and path substring, case-sensitive, without new reads.
+by method and path substring, case-sensitive, without new reads. A path of GraphQL
+has a row for each operation, `/graphql · query GetOrder`, with its own parameters.
 
 A request that the Fuzzer or Active scan sent counts for its origin and for no
 endpoint, here and in the OpenAPI document: its path is a guess. A path is
@@ -309,7 +310,9 @@ them.
 
 **Not called** lists what the app names and no request went to: paths in captured
 scripts and in the scripts of pages, forms, and the operations of captured OpenAPI
-documents, for the hosts in Scope. `{id}` is where a script puts a value. A row
+documents, for the hosts in Scope. Where the site had a GraphQL request, it lists the
+operations too whose text a script has, such as `mutation ImpersonateUser`: one opens
+with its text, the fragments it uses and null for each variable. `{id}` is where a script puts a value. A row
 opens in Replay with the headers of the newest request to that origin; nothing is
 sent. A script names strings, not endpoints, so Sniper leaves out static files,
 other sites, routes such as `/orders/:id`, a path that is the end of a called one

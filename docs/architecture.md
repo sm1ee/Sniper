@@ -73,6 +73,9 @@ works.
   tooling.
 - `src/unread.rs`: which hosts a session was to read over HTTPS and could not,
   and why. The store keeps it up to date as rows come.
+- `src/graphql.rs`: the operations of a GraphQL request, by name and kind. The
+  store reads them once, when a request is recorded; HTTP, the map, Check access
+  and Not called use what it kept.
 - `src/scanner.rs`: the passive vulnerability scanner.
 - `src/intercept.rs`, `src/match_replace.rs`: the request intercept queue and
   the Replace rules.

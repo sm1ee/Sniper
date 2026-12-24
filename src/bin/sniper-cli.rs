@@ -5238,7 +5238,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("sign_in.save", "sign-in save --request <id or number> --name <name>", "Save the cookies and sign-in headers of a captured request under a name, for the host the request was sent to. The same name saved from a request to another host adds that host. A name belongs to one session.", Write, false, &["request", "name"], vec![json!({"request":"128","name":"user B"})]);
         ("sign_in.update", "sign-in update <name>", "Take newer values of a sign-in from the session it was saved from: the newest request to each of its hosts that signs in and was not answered as signed out. Sends nothing.", Write, false, &["name"], vec![json!({"name":"user B"})]);
         ("sign_in.remove", "sign-in remove <name>", "Remove a saved sign-in from every host. Requests it was put on keep it.", Write, false, &["name"], vec![json!({"name":"user B"})]);
-        ("access.check", "access check --request <id or number> --as <name> --signed-out", "Send captured requests again as other accounts (saved sign-ins) and signed out, to see which endpoints give another user what they give the first. Only GET and HEAD go out, one request for each endpoint, and nothing that signs out, is static, carries no sign-in or is outside Scope; the answer counts what was left out. The captured request goes out twice as it is, which shows what changes by itself. Returns once the check starts; read it with access.show. dry_run gives the counts and sends nothing.", Write, true, &[], vec![json!({"requests":[128,131],"as":["user B"],"signed_out":true}), json!({"host":"app.example.com","signed_out":true,"dry_run":true})]);
+        ("access.check", "access check --request <id or number> --as <name> --signed-out", "Send captured requests again as other accounts (saved sign-ins) and signed out, to see which endpoints give another user what they give the first. Only GET, HEAD and GraphQL queries go out, one request for each endpoint, and nothing that signs out, is static, carries no sign-in or is outside Scope; the answer counts what was left out. The captured request goes out twice as it is, which shows what changes by itself. Returns once the check starts; read it with access.show. dry_run gives the counts and sends nothing.", Write, true, &[], vec![json!({"requests":[128,131],"as":["user B"],"signed_out":true}), json!({"host":"app.example.com","signed_out":true,"dry_run":true})]);
         ("access.list", "access list", "List the checks of access in a session, the newest first, without their endpoints.", Read, false, &[], vec![json!({})]);
         ("access.show", "access show --id <uuid>", "Read one check: a row for each endpoint, those that stand out first, with an answer for each account and signed out. verdict is `same` (given what the first user is given), `different` (an answer of their own), `refused` or `unclear`. A row stands out where an account has `same` and signed out has not: a lead to look at, not a finding. `number` is the request in HTTP history.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("access.stop", "access stop --id <uuid>", "Stop a running check. What it has done stays.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
@@ -5556,6 +5556,7 @@ fn service_map_not_called_output_schema() -> Value {
                     "origin":{"type":"string"},
                     "method":{"type":"string","description":"Absent when only a script names it."},
                     "path":{"type":"string","description":"As it was named, with its query. {id} is where a script puts a value."},
+                    "operation":{"type":"string","description":"A GraphQL operation that only a script has, such as `mutation ImpersonateUser`."},
                     "named_in":{"type":"string","format":"uuid","description":"The request that brought what names it. Absent for an imported one."},
                     "named_in_sequence":{"type":"integer","minimum":0},
                     "named_in_url":{"type":"string","description":"Its URL, or the name of the imported file."},
@@ -6404,7 +6405,9 @@ fn service_map_output_schema(operation: &str) -> Option<Value> {
         "request_count":count,"statuses":{"type":"array","items":port},
         "content_types":strings,"evidence":strings
     }));
-    // Optional: older servers, and endpoints whose rows named no method, omit it.
+    // Optional: older servers, and endpoints whose rows named no method or no
+    // operation, omit them.
+    endpoint["properties"]["operation"] = json!({"type":"string","description":"The GraphQL operation, such as `query GetOrder`: a path has an endpoint for each."});
     endpoint["properties"]["auth"] = json!({
         "type":"array","maxItems":15,"items":{"type":"string","enum":sniper::service_map_auth::KINDS},
         "description":"How this endpoint's rows authenticated, in the order of the kinds list."
@@ -7451,6 +7454,7 @@ fn history_list_output_schema(operation: &str) -> Option<Value> {
     item["properties"]["label"] = json!({"type":"string"});
     // Not in the schema that saved.v1 has too: that one is closed.
     item["properties"]["browser_request"] = json!({"type":"boolean","description":"True where a browser sent the request by itself; omitted otherwise."});
+    item["properties"]["operation"] = json!({"type":"string","description":"The GraphQL operation, such as `query GetOrder`, or `query GetOrder +3` for several; omitted otherwise."});
     item["required"].as_array_mut()?.push(json!("label"));
     let items = json!({"type":"array","items":item});
     let count = json!({"type":["integer","null"],"minimum":0});

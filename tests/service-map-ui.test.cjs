@@ -3373,6 +3373,38 @@ test('an imported file is named above its endpoints, and goes away with them', a
   assert.equal(f.requests.length, reads + 1, 'the list is read again');
 });
 
+test('each operation of GraphQL is a row, found and kept by its name', async () => {
+  const f = fixture();
+  const named = (operation, id) => ({ ...endpoint('/graphql', 'POST', id), operation });
+  const [order, pay] = [named('query GetOrder', 'e1'), named('mutation <b>Pay', 'e2')];
+  await f.load(snapshot([origin(originA, [order, pay])]));
+  f.controller.setVisible(true, 'apis');
+  assert.match(f.els.catalog.innerHTML, />\/<wbr>graphql · query GetOrder</);
+  assert.match(f.els.catalog.innerHTML, />\/<wbr>graphql · mutation &lt;b&gt;Pay</);
+  f.controller.selectOrigin(originA, 1);
+  const asked = () => new URL(f.parameterRequests.at(-1).url, originA).searchParams.get('operation');
+  assert.equal(asked(), 'mutation <b>Pay');
+  // A new operation came before it.
+  await f.load(snapshot([origin(originA, [named('query Added', 'e3'), order, pay])], undefined, { generation: 'generation-two' }));
+  assert.equal(f.controller.getState().endpointIndex, 2);
+  f.controller.selectOrigin(originA, 1);
+  assert.equal(asked(), 'query GetOrder');
+});
+
+test('an operation that nobody called opens in Replay with its body', async () => {
+  const sent = [];
+  const f = fixture({ sendToReplay: (...args) => sent.push(args) }, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.els.notCalled.dispatch('click');
+  const row = { origin: originA, method: 'POST', path: '/graphql', operation: 'query {order, me}', request: { path: '/graphql', body: '{"query":"…"}' }, named_in_url: originA, like: 'newest' };
+  f.requests.at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [row] }));
+  await flush();
+  assert.match(f.els.catalog.innerHTML, />\/<wbr>graphql · query \{order, me\}</, 'not marked as a value of the path');
+  f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceNotCalled: '0' } }) } });
+  assert.equal(JSON.stringify(sent[0][2]), JSON.stringify({ method: 'POST', path: '/graphql', origin: originA, request: row.request }));
+});
+
 test('an answer for the session before is not shown', async () => {
   const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
   await f.load();

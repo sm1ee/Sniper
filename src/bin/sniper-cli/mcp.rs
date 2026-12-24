@@ -1793,12 +1793,13 @@ fn row_text(row: &TransactionSummary) -> String {
     // The preview is of the person's own note where there is one.
     let note = row.note_preview.as_ref().filter(|_| !row.has_user_note);
     format!(
-        "#{} {} {}://{}{} {} {} {} B{}{}{}\n",
+        "#{} {} {}://{}{}{} {} {} {} B{}{}{}\n",
         row.sequence,
         row.method,
         row.scheme,
         row.host,
         cut(&row.path, 300),
+        operation_text(&row.operation),
         status.as_deref().unwrap_or("no response"),
         mime.split(';').next().unwrap_or(mime),
         row.response_bytes,
@@ -2132,9 +2133,10 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
         for endpoint in origin.endpoints.iter().take(endpoints) {
             let statuses: Vec<_> = endpoint.statuses.iter().map(u16::to_string).collect();
             text += &format!(
-                "  {} {} {} ×{}\n",
+                "  {} {}{} {} ×{}\n",
                 endpoint.method,
                 cut(&endpoint.path, 200),
+                operation_text(&endpoint.operation),
                 statuses.join(","),
                 endpoint.request_count
             );
@@ -2147,6 +2149,12 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
         }
     }
     text
+}
+
+/// The GraphQL operation that stands behind a path.
+fn operation_text(operation: &Option<String>) -> String {
+    let operation = operation.as_ref().map(|name| format!(" · {name}"));
+    operation.unwrap_or_default()
 }
 
 fn not_called_text(endpoints: &[NotCalled], whole: bool) -> String {
@@ -2166,7 +2174,8 @@ fn not_called_text(endpoints: &[NotCalled], whole: bool) -> String {
             None => cut(&it.named_in_url, 60),
         };
         let method = method.collect::<String>();
-        text += &format!("  {method}{}, in {named_in}\n", cut(&url, 200));
+        let operation = operation_text(&it.operation);
+        text += &format!("  {method}{}{operation}, in {named_in}\n", cut(&url, 200));
     }
     if endpoints.len() > shown {
         text += &format!("  and {} more\n", endpoints.len() - shown);

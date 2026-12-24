@@ -147,6 +147,7 @@ fn shrink_string(s: &str, still_fails: impl Fn(&str) -> bool) -> String {
 fn sample_record(seq: u64, host: &str, status: u16, ct: &str, body: String) -> TransactionRecord {
     let size = body.len();
     TransactionRecord {
+        graphql: None,
         id: Uuid::new_v4(),
         started_at: Utc::now(),
         kind: TrafficKind::Http,

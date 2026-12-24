@@ -118,7 +118,7 @@ function fixture({ checks = [], preview = {}, shown = ["q1", "q2"] } = {}) {
 }
 
 test("the lines say how many requests there are and why the rest is left out", () => {
-  assert.equal(countsLine({ chosen: 143, endpoints: 61 }), "143 requests, 61 after duplicates, GET and HEAD only");
+  assert.equal(countsLine({ chosen: 143, endpoints: 61 }), "143 requests, 61 after duplicates, GET, HEAD and GraphQL queries");
   assert.equal(countsLine({ chosen: 1, endpoints: 0 }), "1 request, none to check");
   assert.equal(leftOutLine({ static_file: 12, duplicate: 40, out_of_scope: 1 }), "40 duplicates, 12 static files, 1 outside Scope");
   assert.equal(leftOutLine({ static_file: 1 }), "1 static file");
@@ -126,7 +126,7 @@ test("the lines say how many requests there are and why the rest is left out", (
   const plan = read("../src/access/plan.rs");
   const snake = (name) => name.replace(/(?!^)([A-Z])/g, "_$1").toLowerCase();
   const words = [...plan.matchAll(/Self::(\w+) => "([^"]+)"/g)];
-  assert.equal(words.length, 11);
+  assert.equal(words.length, 12);
   for (const [, name, text] of words) assert.equal(leftOutLine({ [snake(name)]: 2 }), `2 ${text}`);
 });
 
@@ -189,7 +189,7 @@ test("the dialog counts, and sends nothing before Check is pressed", async () =>
   const [one, all] = f.get("accessWhich").querySelectorAll("input");
   all.send("change");
   await settle();
-  assert.equal(f.get("accessCounts").textContent, "2 requests, 1 after duplicates, GET and HEAD only");
+  assert.equal(f.get("accessCounts").textContent, "2 requests, 1 after duplicates, GET, HEAD and GraphQL queries");
   one.send("change");
   await settle();
   assert.deepEqual(f.sent.at(-1).requests, ["q2"]);

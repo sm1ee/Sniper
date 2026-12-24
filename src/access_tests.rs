@@ -18,8 +18,37 @@ use crate::{
 const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
 const BOB: &str = "sid=9c8b7a6d5e4f3a2b1c0d";
 
+const ADAS_TOKEN: &str = "3f9a8b7c-of-ada";
+const BOBS_TOKEN: &str = "9c8b7a6d-of-bob";
+
+/// Asks each operation of GraphQL for its own check, or for none.
+fn graphql(who: Option<&str>, token: Option<&str>, asks: &str) -> axum::response::Response {
+    let answer = |body: Value| Json(body).into_response();
+    let error = |why: &str| answer(json!({ "errors": [{ "message": why }], "data": null }));
+    let own = match who {
+        Some("ada") => ADAS_TOKEN,
+        _ => BOBS_TOKEN,
+    };
+    if token.is_some_and(|token| token != own) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let order = json!({ "id": 1001, "owner": "ada", "street": "1 Main Street" });
+    let asks: Value = serde_json::from_str(asks).unwrap_or_default();
+    let text = asks["query"].as_str().unwrap_or_default();
+    match (text.split(['{', '(', ' ']).nth(1), who) {
+        (_, None) => error("Sign in first"),
+        (Some("GetOrder"), Some("ada")) => answer(json!({ "data": { "order": order } })),
+        (Some("GetOrder"), _) => answer(json!({
+            "errors": [{ "message": "This is not your order" }], "data": { "order": null }
+        })),
+        (Some("GetInvoice"), _) => answer(json!({ "data": { "invoice": order } })),
+        (Some("Broken"), _) => error("Something went wrong"),
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
 /// A shop in which each path is right or wrong in its own way.
-async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
+async fn shop(headers: HeaderMap, uri: Uri, body: String) -> axum::response::Response {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     let cookie = headers.get("cookie").map(|it| it.to_str().unwrap());
     let who = match cookie {
@@ -31,6 +60,10 @@ async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
     let given = |data: Value| Json(data).into_response();
     let refused = |status: StatusCode| (status, Json(json!({ "error": "no" }))).into_response();
     match (uri.path(), who) {
+        ("/graphql", _) => {
+            let token = headers.get("x-csrf-token");
+            graphql(who, token.map(|it| it.to_str().unwrap()), &body)
+        }
         ("/slow", _) => std::future::pending().await,
         ("/news", _) => given(json!({ "news": "We are open" })),
         // Public, and its head says who is signed in.
@@ -145,6 +178,19 @@ impl App {
             None,
             None,
         );
+        let id = record.id;
+        self.session.store.insert(record).await;
+        id
+    }
+
+    /// The same for a request of GraphQL.
+    async fn ask_graphql(&self, asks: Value, headers: &[(&'static str, &str)]) -> Uuid {
+        let id = self.walk("/", headers).await;
+        let mut record = self.session.store.get(id).await.unwrap();
+        record.id = Uuid::new_v4();
+        (record.method, record.path) = ("POST".to_string(), "/graphql".to_string());
+        record.request.body_preview = asks.to_string();
+        record.request.body_size = record.request.body_preview.len();
         let id = record.id;
         self.session.store.insert(record).await;
         id
@@ -297,6 +343,106 @@ async fn the_answers_that_others_get_too_stand_out() {
         let record = app.session.store.get(endpoint.request).await.unwrap();
         assert!(!record.is_sent_by_sniper(), "{}", record.path);
     }
+}
+
+#[tokio::test]
+async fn each_operation_of_graphql_is_asked_as_the_others() {
+    use Verdict::*;
+    let app = App::new().await;
+    app.save("ada", ADA).await;
+    app.save("bob", BOB).await;
+    let query = |name: &str, id: u32| {
+        let text = format!("query {name}($id: ID!) {{ order(id: $id) {{ id }} }}");
+        json!({ "query": text, "variables": { "id": id } })
+    };
+    let mut ids = Vec::new();
+    for (name, id) in [
+        ("GetOrder", 1000),
+        ("GetOrder", 1001),
+        ("GetInvoice", 7),
+        ("Broken", 1),
+    ] {
+        ids.push(app.ask_graphql(query(name, id), &[("cookie", ADA)]).await);
+    }
+    let hash = json!({ "extensions": { "persistedQuery": { "sha256Hash": "9f86d0818" } } });
+    for asks in [
+        json!({ "query": "mutation PayOrder { pay }" }),
+        json!([query("GetOrder", 1001), { "query": "mutation PayOrder { pay }" }]),
+        hash,
+    ] {
+        ids.push(app.ask_graphql(asks, &[("cookie", ADA)]).await);
+    }
+    let body = json!({ "requests": ids, "as": ["bob"], "signed_out": true });
+    let check = app.check(body).await;
+    let rows = check.rows.iter().map(|row| {
+        let bob = row.accounts.get("bob");
+        let why = bob
+            .and_then(|it| it.why.as_deref())
+            .or(row.not_judged.as_deref());
+        (
+            row.operation.as_deref().unwrap(),
+            bob.and_then(|it| it.verdict),
+            why,
+            row.stands_out,
+        )
+    });
+    let rows: Vec<_> = rows.collect();
+    let expected = [
+        ("query GetInvoice", Some(Same), None, true),
+        (
+            "query GetOrder",
+            Some(Refused),
+            Some("This is not your order"),
+            false,
+        ),
+        // Two equal errors are not the same data.
+        ("query Broken", None, Some("The owner gets an error"), false),
+    ];
+    assert_eq!(rows, expected);
+    let nobody = check.rows[1].signed_out.as_ref().unwrap();
+    assert_eq!(
+        (nobody.verdict, nobody.why.as_deref()),
+        (Some(Refused), Some("Sign in first"))
+    );
+    let left_out = [
+        (LeftOut::Duplicate, 1),
+        (LeftOut::Mutation, 2),
+        (LeftOut::NoText, 1),
+    ];
+    assert_eq!(check.summary.left_out, BTreeMap::from(left_out));
+    // The owner twice and each of the others once, and nothing but queries.
+    let sent = app.sent().await;
+    assert_eq!(sent.len(), 9);
+    assert!(sent
+        .iter()
+        .all(|(it, _)| it.graphql.as_ref().unwrap().does == crate::graphql::Kind::Query));
+
+    // An older version reads this file too, and knows no such reason.
+    let kept = json!(app.session.access.snapshot());
+    assert_eq!(
+        kept[0]["left_out"],
+        json!({ "duplicate": 1, "mutation": 2, "method": 1 })
+    );
+}
+
+#[tokio::test]
+async fn an_account_is_asked_with_its_own_token_or_nothing_is_said_of_its_refusal() {
+    let app = App::new().await;
+    app.save("ada", ADA).await;
+    app.save("bob", BOB).await;
+    let asks = json!({ "query": "query GetInvoice { invoice { id } }" });
+    let owners = [("cookie", ADA), ("x-csrf-token", ADAS_TOKEN)];
+    let id = app.ask_graphql(asks, &owners).await;
+    let body = json!({ "requests": [id], "as": ["bob"] });
+    let check = app.check(body.clone()).await;
+    let bob = &check.rows[0].accounts["bob"];
+    let why = (bob.verdict, bob.status, bob.why.as_deref());
+    assert_eq!(why, (Some(Verdict::Unclear), Some(403), Some(OWNERS_TOKEN)));
+
+    app.walk("/me", &[("cookie", BOB), ("x-csrf-token", BOBS_TOKEN)])
+        .await;
+    let check = app.check(body).await;
+    assert_eq!(check.rows[0].accounts["bob"].verdict, Some(Verdict::Same));
 }
 
 #[tokio::test]

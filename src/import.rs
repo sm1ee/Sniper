@@ -619,6 +619,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(config.data_dir);
     }
 
+    // Both can name GraphQL: the file its endpoint, and a script an operation.
+    #[tokio::test]
+    async fn an_imported_graphql_endpoint_stands_beside_the_operations_of_a_script() {
+        let config = config();
+        let state = Arc::new(AppState::new(config.clone()).unwrap());
+        let session = state.session().await;
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["shop.example.com".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        let asks = |name: &str, host: &str| {
+            json!({ "name": name, "request": {
+                "method": "POST", "url": format!("https://{host}/graphql"),
+                "body": { "mode": "graphql", "graphql": { "query": "query Me { me }" } },
+            } })
+        };
+        let collection = json!({
+            "info": {
+                "name": "Shop",
+                "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+            },
+            "item": [asks("Shop", "shop.example.com"), asks("API", "api.example.com")],
+        });
+        let query = ImportQuery {
+            session_id: Some(session.id()),
+            expected_active_session_id: None,
+            name: "shop.json".into(),
+            base: String::new(),
+            dry_run: false,
+        };
+        let sent = import(
+            State(state.clone()),
+            Query(query),
+            collection.to_string().into(),
+        );
+        assert_eq!(answer_of(sent.await).await.0, StatusCode::OK);
+
+        let mut script = crate::store::tests::graphql_request("");
+        script.method = "GET".into();
+        script.path = "/app.js".into();
+        let kind = HeaderMap::from_iter([(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/javascript"),
+        )]);
+        let text = b"a=`mutation ImpersonateUser { act }`";
+        script.request = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+        script.response = Some(MessageRecord::from_headers_and_body(&kind, text, 4096));
+        session.store.insert(script).await;
+        let rows = || async {
+            let list = crate::not_called::read(&session).await;
+            let row = |it: crate::not_called::NotCalled| {
+                let body: Value = serde_json::from_str(&it.request.unwrap().body).unwrap();
+                let query = body["query"].as_str().unwrap().to_string();
+                format!("{}{} in {}: {query}", it.origin, it.path, it.named_in_url)
+            };
+            list.endpoints.into_iter().map(row).collect::<Vec<_>>()
+        };
+        let shop = "https://shop.example.com/graphql in shop.json: query Me { me }";
+        let api = "https://api.example.com/graphql in shop.json: query Me { me }";
+        assert_eq!(rows().await, [api, shop]);
+
+        // An answer from out of Scope says nothing of where the script asks.
+        let mut called = crate::store::tests::graphql_request("query Me { me }");
+        called.host = "api.example.com".into();
+        session.store.insert(called).await;
+        assert_eq!(rows().await, [shop]);
+        let called = crate::store::tests::graphql_request("query Me { me }");
+        session.store.insert(called).await;
+        let named = "https://shop.example.com/graphql in https://shop.example.com/app.js: \
+                     mutation ImpersonateUser { act }";
+        assert_eq!(rows().await, [named]);
+        drop(session);
+        drop(state);
+        let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
     // It must behave as a captured one in every screen, and it is one that
     // Sniper did not send.
     #[tokio::test]

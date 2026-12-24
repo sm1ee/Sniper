@@ -210,6 +210,7 @@ async fn list_http(state: &Arc<AppState>, input: Value) -> Response {
     // The schema of this answer is closed, and an older sniper-cli checks it.
     for item in &mut page.items {
         item.browser_request = false;
+        item.operation = None;
     }
     let continuation = if page.has_more {
         page.items.last().map(|item| json!({"session_id":session.id(),"before_sequence":item.sequence,"limit":limit,"store_generation":store_generation}))
@@ -524,7 +525,7 @@ mod tests {
 
     // An older sniper-cli refuses an answer with a field that its schema lacks.
     #[tokio::test]
-    async fn a_saved_list_keeps_its_closed_schema_for_a_request_of_the_browser_itself() {
+    async fn a_saved_list_keeps_its_closed_schema_for_newer_fields_of_a_row() {
         let data_dir = std::env::temp_dir().join(format!("sniper-saved-list-{}", Uuid::new_v4()));
         let config = crate::config::AppConfig {
             proxy_addr: "127.0.0.1:0".parse().unwrap(),
@@ -537,10 +538,12 @@ mod tests {
         let state = Arc::new(AppState::new(config).unwrap());
         let row = crate::store::tests::browser_request("/ListAccounts");
         state.session().await.store.insert(row).await;
+        let row = crate::store::tests::graphql_request("{ order }");
+        state.session().await.store.insert(row).await;
         let response = list_http(&state, json!({})).await;
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX);
         let answer: Value = serde_json::from_slice(&bytes.await.unwrap()).unwrap();
-        assert_eq!(answer["data"]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(answer["data"]["items"].as_array().unwrap().len(), 2);
         saved_contract::validate_output("saved.v1.http.list", &answer["data"]).unwrap();
         drop(state);
         std::fs::remove_dir_all(data_dir).unwrap();

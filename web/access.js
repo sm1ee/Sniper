@@ -10,7 +10,7 @@
   // As LeftOut::words says them.
   const LEFT_OUT = {
     duplicate: "duplicates", method: "not GET or HEAD", web_socket: "WebSocket or CONNECT", static_file: "static files",
-    signs_out: "signing out", mutation: "GraphQL mutations", no_sign_in: "without a sign-in", key_in_url: "with a key in the URL",
+    signs_out: "signing out", mutation: "GraphQL mutations", no_text: "GraphQL without its text", no_sign_in: "without a sign-in", key_in_url: "with a key in the URL",
     out_of_scope: "outside Scope", no_other_account: "without another account", gone: "no longer in HTTP",
   };
   // The columns that every check has; an account's is `as:` and its name.
@@ -31,8 +31,10 @@
   function countsLine({ chosen, endpoints }, asked = 0) {
     if (chosen === 1 && endpoints) return asked ? `Sends ${count(2 + asked, "request")}` : "1 request";
     const requests = count(chosen, "request");
-    return endpoints ? `${requests}, ${endpoints.toLocaleString()} after duplicates, GET and HEAD only` : `${requests}, none to check`;
+    return endpoints ? `${requests}, ${endpoints.toLocaleString()} after duplicates, GET, HEAD and GraphQL queries` : `${requests}, none to check`;
   }
+
+  const nameOf = ({ path, operation }) => operation ? `${path} · ${operation}` : path;
 
   function answerAt(row, column) {
     if (column === OWNER) return row.owner_answer;
@@ -58,7 +60,7 @@
     if (!key) return rows;
     const value = (row) => {
       if (key === "method") return row.method;
-      if (key === "path") return row.host + row.path;
+      if (key === "path") return row.host + nameOf(row);
       return cellOf(row, key).text;
     };
     const turn = direction === "desc" ? -1 : 1;
@@ -255,8 +257,8 @@
       els.Rows.replaceChildren(...rows.map((row) => {
         const line = element("tr", row.request === selected?.request ? "recon-selected" : "");
         line.dataset.request = row.request;
-        const path = element("td", "recon-url-cell", row.path);
-        path.title = `#${row.number} ${row.host}${row.path}`;
+        const path = element("td", "recon-url-cell", nameOf(row));
+        path.title = `#${row.number} ${row.host}${nameOf(row)}`;
         line.append(element("td", "recon-method", row.method), path);
         for (const column of columns) {
           const { text, verdict, title } = cellOf(row, column);

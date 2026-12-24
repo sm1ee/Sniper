@@ -614,6 +614,14 @@ sniper-cli replay open --transaction-id <transaction-id> --sign-in "user B" --ye
 take `--sign-in <name>` or `--signed-out`. `sign-in list` shows names, hosts and
 the names of the headers, never the values.
 
+### Telling GraphQL requests apart
+
+A GraphQL service answers everything at one path, so HTTP history names the operation
+behind it: `/graphql · query GetOrder`, or `/graphql · query GetOrder +3` for a batch
+with three more. The search field finds the name, and **Map ▸ APIs** has a row for each
+operation. One without a name is told by its fields, such as `query {order, me}`.
+Requests that an earlier version captured have no name.
+
 ### Checking who else gets the same
 
 Walk through a service as one user, then right-click a request in HTTP history and
@@ -629,7 +637,7 @@ shows a column for each account:
 | --- | --- |
 | **Same** | The owner's, with the same status and nothing different that counts |
 | **Different** | A 2xx with other data, such as `/me` gives |
-| **Refused** | 401, 403, a sign-in page, or a 404 or 405 where the owner gets a 2xx |
+| **Refused** | 401, 403, a sign-in page, a 404 or 405 where the owner gets a 2xx, or a GraphQL error without data |
 | **Unclear** | Everything else: no answer, one cut off, too large, or with nothing in it |
 
 A row stands out when an account gets **Same** and signed out is not given the data:
@@ -638,14 +646,15 @@ data may be meant for every user. Where signed out gets **Same** too, or **Uncle
 as nearly the same, the page is public: the links in its head change when somebody
 signs in. Press a cell to see both responses with the changes marked.
 
-Only GET and HEAD go out, one request for each endpoint, the newest that was answered
-with a 2xx. Where saved accounts asked for it too, the newest of each goes out. A
+Only GET, HEAD and GraphQL queries go out, one request for each endpoint, the newest
+that was answered with a 2xx. Each GraphQL operation is an endpoint, whatever its
+variables. Where saved accounts asked for it too, the newest of each goes out. A
 value such as that of `route=` or `action=` chooses a page, so each one is an
 endpoint. Left out are static files, WebSockets, paths that sign out, GraphQL
-mutations, URLs with a key or a one-time code, hosts outside Scope, requests without a
+mutations, GraphQL without its text (a persisted query that sends only a hash), URLs with a key or a one-time code, hosts outside Scope, requests without a
 sign-in and, with **Signed out** off, hosts that none of the accounts is saved for.
-When the owner looks signed out or gets no 2xx, the row says so and nobody else is
-asked. Each session keeps its last 20 checks, or fewer when they have more than 5,000
+When the owner looks signed out, gets no 2xx or gets a GraphQL error, the row says so
+and nobody else is asked. Each session keeps its last 20 checks, or fewer when they have more than 5,000
 endpoints in all. The requests are in HTTP history.
 
 ```bash

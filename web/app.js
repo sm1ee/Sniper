@@ -10918,6 +10918,7 @@ function summaryQuickSearchHaystack(item) {
     formatSize(length),
     startedAt,
     formattedTime,
+    item.operation || "",
   ].join(" ").toLowerCase();
 }
 
@@ -27831,7 +27832,8 @@ function openReconEndpointInReplay(endpoint, sourceIsCurrent = () => false) {
 
 // A request that nobody made, with the headers of one to the same origin but
 // for those that are about its body and its answer. `described` is what an API
-// description has for it, whose origin no request may have gone to.
+// description has for it, whose origin no request may have gone to, or the text
+// of an operation of GraphQL.
 function openLikeRequestInReplay(record, { method, path, fields, origin, request: described }, isCurrent) {
   const { protocol, host } = record ? {} : new URL(origin);
   const like = record ? editableRequestFromRecord(record)
@@ -31295,7 +31297,7 @@ function renderHistoryCell(colKey, item, entry) {
     case "method":
       return `<td><span class="method-pill ${methodTone(item.method)}">${escapeHtml(item.method)}</span></td>`;
     case "path":
-      return `<td class="cell-url">${escapeHtml(item.path || "(CONNECT tunnel)")}</td>`;
+      return `<td class="cell-url">${escapeHtml([item.path || "(CONNECT tunnel)", item.operation].filter(Boolean).join(" · "))}</td>`;
     case "status":
       return `<td><span class="status-pill-row ${statusTone(item.status)}">${escapeHtml(formatStatus(item.status))}</span></td>`;
     case "length":

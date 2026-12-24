@@ -576,7 +576,8 @@ pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
 /// The words that a token against forgery has in its name.
 const AGAINST_FORGERY: [&str; 4] = ["csrf", "xsrf", "authenticity_token", "verificationtoken"];
 
-fn is_against_forgery(name: &str) -> bool {
+/// Whether a text names such a token.
+pub(crate) fn is_against_forgery(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     AGAINST_FORGERY.iter().any(|word| name.contains(word))
 }

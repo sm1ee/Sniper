@@ -7060,6 +7060,8 @@ struct ServiceMapParametersQuery {
     origin: String,
     method: String,
     path: String,
+    #[serde(default)]
+    operation: Option<String>,
 }
 
 // One endpoint's parameters, read on request. It reads retained request
@@ -7094,7 +7096,13 @@ async fn get_target_service_map_parameters(
     Json(
         session
             .store
-            .service_map_parameters(session.id(), &query.origin, &query.method, &query.path)
+            .service_map_parameters(
+                session.id(),
+                &query.origin,
+                &query.method,
+                &query.path,
+                query.operation.as_deref(),
+            )
             .await,
     )
     .into_response()
@@ -13331,7 +13339,7 @@ mod tests {
         assert_eq!(title, format!("Check access at http://{upstream}?"));
         assert_eq!(
             detail,
-            "8 requests in all, GET and HEAD only: 2 endpoints as captured, and as user B, signed out"
+            "8 requests in all, GET, HEAD and GraphQL queries: 2 endpoints as captured, and as user B, signed out"
         );
         assert!(session.access.list().is_empty());
         let (status, why) = it.at_once("POST", path, check(&[3])).await;
@@ -22932,6 +22940,7 @@ mod tests {
                 origin: "https://example.com".into(),
                 method: "GET".into(),
                 path: "/items".into(),
+                operation: None,
             };
             let response =
                 super::get_target_service_map_parameters(State(state.clone()), Query(query)).await;
@@ -26615,6 +26624,65 @@ mod tests {
         assert_eq!(status, 200, "{text}");
         assert!(read().await.endpoints.is_empty());
 
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[tokio::test]
+    async fn not_called_names_an_operation_that_only_a_script_has() {
+        let (state, path) = test_state("graphql-not-called");
+        let session = state.session().await;
+        let script = b"a=`query GetOrder { order { id } }`;b=`query OldOne { a }`;\
+                       c=\"mutation ImpersonateUser($id: ID!) {\\n act(id: $id) { ...P } }\";\
+                       d=`fragment P on User { id }`";
+        let kind = HeaderMap::from_iter([(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/javascript"),
+        )]);
+        let script = TransactionRecord::http(
+            Utc::now(),
+            "GET".into(),
+            "https".into(),
+            "shop.example.com".into(),
+            "/app.js".into(),
+            Some(200),
+            1,
+            MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 4096),
+            Some(MessageRecord::from_headers_and_body(&kind, script, 4096)),
+            vec![],
+            None,
+            None,
+        );
+        // One of a version that did not name them.
+        let (asks, script_id) = (crate::store::tests::graphql_request, script.id);
+        let old = vec![script, asks("query OldOne { a }")];
+        session.store.replace_all(old).await;
+        let list = crate::not_called::read(&session).await;
+        assert!(list.endpoints.is_empty(), "nothing says where GraphQL goes");
+
+        let called = asks("query GetOrder { order { id } }");
+        session.store.insert(called.clone()).await;
+        let list = crate::not_called::read(&session).await;
+        let [one] = &list.endpoints[..] else {
+            panic!("{list:?}");
+        };
+        assert_eq!(one.operation.as_deref(), Some("mutation ImpersonateUser"));
+        assert_eq!(
+            (one.method.as_deref(), &*one.path),
+            (Some("POST"), "/graphql")
+        );
+        assert_eq!((one.like, one.named_in), (Some(called.id), Some(script_id)));
+        let request = one.request.as_ref().unwrap();
+        assert_eq!(request.headers[0].value, "application/json");
+        let body: serde_json::Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body["variables"], serde_json::json!({ "id": null }));
+        assert!(body["query"]
+            .as_str()
+            .unwrap()
+            .ends_with("fragment P on User { id }"));
+
+        let sent = asks("mutation ImpersonateUser { act { id } }");
+        session.store.insert(sent).await;
+        assert!(crate::not_called::read(&session).await.endpoints.is_empty());
         let _ = std::fs::remove_dir_all(path);
     }
 

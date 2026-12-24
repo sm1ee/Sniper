@@ -4,7 +4,7 @@
 
 mod requests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,6 +12,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
+    graphql,
     model::{BodyEncoding, TrafficKind, TransactionRecord},
     recon_sources::{extract_named, is_javascript_document},
     scanner::origin_is_same_site,
@@ -37,6 +38,9 @@ pub struct NotCalled {
     pub method: Option<String>,
     /// As it was named, with its query; `{id}` is where the script puts a value.
     pub path: String,
+    /// `mutation ImpersonateUser`: one of GraphQL that a script has the text of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<String>,
     /// The request that brought what names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub named_in: Option<Uuid>,
@@ -51,7 +55,7 @@ pub struct NotCalled {
     /// imported endpoint can be at an origin that no request went to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub like: Option<Uuid>,
-    /// What an API description has for it.
+    /// What an API description has for it, or the text of an operation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Described>,
 }
@@ -333,6 +337,10 @@ struct Row {
     /// Whether its headers are those of a call or a page, and not of a file.
     is_file: bool,
     source: Option<Source>,
+    path: String,
+    graphql: Option<graphql::Operations>,
+    /// It has a body in JSON, and an older version did not say of what kind.
+    is_untold: bool,
 }
 
 /// A captured script, page or API description.
@@ -375,6 +383,12 @@ impl Row {
             parts: parts(path),
             is_file: record.status == Some(101)
                 || matches!(request_kind(record), "script" | "static"),
+            path: path.to_string(),
+            graphql: record.graphql.clone().filter(|_| in_scope),
+            is_untold: in_scope
+                && record.graphql.is_none()
+                && record.request.body_size > 0
+                && (record.request.content_type.as_deref()).is_some_and(|it| it.contains("json")),
             origin,
         })
     }
@@ -434,6 +448,9 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let mut known = BTreeSet::new();
     let mut newest: HashMap<String, (bool, Uuid)> = HashMap::new();
     let mut sources: HashMap<(String, String), (Uuid, Source)> = HashMap::new();
+    // The path that GraphQL last went to at each origin, and its operations.
+    let mut asked_at: BTreeMap<String, (String, Uuid)> = BTreeMap::new();
+    let (mut asked, mut untold) = (HashSet::new(), Vec::new());
     for (id, row) in ids.into_iter().flatten().zip(rows) {
         let Some(row) = row else { continue };
         if row.in_scope {
@@ -449,6 +466,12 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             // The newest of each, and one of a page that there are many of.
             let key = (row.origin.clone(), row.parts.join("/"));
             sources.insert(key, (id, source));
+        }
+        if let Some(graphql) = row.graphql {
+            asked.extend(graphql.names);
+            asked_at.insert(row.origin.clone(), (row.path, id));
+        } else if row.is_untold {
+            untold.push((row.origin.clone(), row.path, id));
         }
         let key = (row.origin, row.parts);
         called.entry(key).or_default().insert(row.method);
@@ -500,7 +523,8 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let pages: HashMap<_, _> = from.iter().map(|(id, it)| (*id, it.2.clone())).collect();
     let named = session
         .store
-        .visit_these(ids, Vec::new(), move |named, record| {
+        .visit_these(ids, Default::default(), move |both, record| {
+            let (named, written): &mut (Vec<_>, Vec<_>) = both;
             let Some(response) = &record.response else {
                 return;
             };
@@ -517,9 +541,24 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
                 known,
             );
             named.extend(found.into_iter().map(|it| (it, By::Request(record.id))));
+            if !content_type.contains("json") {
+                let found = graphql::in_script(&response.body_preview);
+                written.extend(found.into_iter().map(|it| (it, record.id)));
+            }
         })
         .await;
-    let (named, unread) = named.unwrap_or_default();
+    let ((named, written), unread) = named.unwrap_or_default();
+    let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
+    untold.retain(|(origin, path, _)| is_graphql(origin, path));
+    let untold = untold.into_iter().map(|(.., id)| id).collect();
+    let tell = |asked: &mut HashSet<_>, record: &TransactionRecord| {
+        asked.extend(
+            graphql::of_record(record)
+                .into_iter()
+                .flat_map(|it| it.names),
+        );
+    };
+    let told = session.store.visit_these(untold, asked, tell).await;
     let listed = definitions.iter().map(|it| Imported {
         id: it.id,
         name: it.name.clone(),
@@ -529,9 +568,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     // What the person brought in stands before what a script says of the same.
     let all = definitions.into_iter().zip(&listed);
     let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
-    let mut left = not_called(all.chain(named).collect(), &called);
-    partial |= unread > 0 || left.len() > MAX_ROWS;
-    left.truncate(MAX_ROWS);
+    let left = not_called(all.chain(named).collect(), &called);
     let endpoints = left.into_iter().map(|(it, by)| {
         let (named_in, definition) = match by {
             By::Request(id) => (Some(id), None),
@@ -543,6 +580,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             origin: it.origin,
             method: it.method,
             path: it.path,
+            operation: None,
             named_in,
             named_in_sequence: row.map(|row| row.0),
             named_in_url: match (row, definition) {
@@ -553,7 +591,46 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             request: it.request,
         }
     });
-    let endpoints = endpoints.collect();
+    let mut endpoints: Vec<_> = endpoints.collect();
+    // Nothing is said of an operation when it could have been called.
+    let left = told.map(|(asked, _)| graphql::not_called(written, &asked));
+    for (operation, body, id) in left.into_iter().flatten() {
+        // The text says nothing of where it goes: to the GraphQL of its page.
+        let page = from[&id].2.origin().ascii_serialization();
+        let of_the_site = || {
+            let mut others = asked_at.iter();
+            others.find(|(origin, _)| {
+                let (scheme, host) = origin.split_once("://").unwrap_or_default();
+                origin_is_same_site(&page, scheme, host)
+            })
+        };
+        let Some((origin, (path, like))) = asked_at.get_key_value(&page).or_else(of_the_site)
+        else {
+            continue;
+        };
+        let mut request = Described {
+            path: path.clone(),
+            body,
+            ..Default::default()
+        };
+        request.push_header("Content-Type", "application/json");
+        endpoints.push(NotCalled {
+            origin: origin.clone(),
+            method: Some("POST".to_string()),
+            path: path.clone(),
+            operation: Some(operation),
+            named_in: Some(id),
+            named_in_sequence: Some(from[&id].0),
+            named_in_url: from[&id].1.clone(),
+            definition: None,
+            like: Some(*like),
+            request: Some(request),
+        });
+    }
+    // One of GraphQL stands behind the paths of its origin.
+    endpoints.sort_by(|a, b| a.origin.cmp(&b.origin));
+    partial |= unread > 0 || endpoints.len() > MAX_ROWS;
+    endpoints.truncate(MAX_ROWS);
     NotCalledList {
         schema_version: 1,
         session_id: session.id(),

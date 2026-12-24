@@ -1377,6 +1377,7 @@
         technology_observations_present: Object.prototype.hasOwnProperty.call(item, "technology_observations"),
         endpoints: array(item.endpoints).map((endpoint) => ({
           method: String(endpoint.method || "?"), path: safePath(endpoint.path), path_group: safePath(endpoint.path_group || endpoint.path),
+          operation: typeof endpoint.operation === "string" ? endpoint.operation : "",
           request_count: count(endpoint.request_count), statuses: array(endpoint.statuses), content_types: array(endpoint.content_types),
           evidence: array(endpoint.evidence).filter((id) => typeof id === "string" && id.length > 0),
           auth: array(endpoint.auth).filter((kind) => AUTH_KINDS.includes(kind)).slice(0, AUTH_KINDS.length),
@@ -3007,7 +3008,7 @@
       replayActionId += 1;
       const changedOrigin = state.selectedOrigin !== origin;
       const endpoint = endpointIndex === null ? null : item.endpoints[endpointIndex];
-      if (changedOrigin || state.endpointSelection?.method !== endpoint?.method || state.endpointSelection?.path !== endpoint?.path) cancelParameters();
+      if (changedOrigin || state.endpointSelection?.method !== endpoint?.method || state.endpointSelection?.path !== endpoint?.path || state.endpointSelection?.operation !== endpoint?.operation) cancelParameters();
       state.highlightedRelation = null;
       state.selectedSite = null;
       state.selectedClient = null;
@@ -3024,7 +3025,7 @@
       state.endpointIndex = endpointIndex;
       // Keep only the exact identity when invalidation clears all displayed data.
       // An array index cannot safely survive scope filtering or history removal.
-      state.endpointSelection = endpoint ? { method: endpoint.method, path: endpoint.path } : null;
+      state.endpointSelection = endpoint ? { method: endpoint.method, path: endpoint.path, operation: endpoint.operation } : null;
       if (endpoint) {
         const entry = { origin: item, endpoint, index: endpointIndex };
         const index = loadedEndpointEntries([item]).findIndex((candidate) => sameEndpoint(candidate, endpointIdentity(entry)));
@@ -3165,7 +3166,7 @@
     // Not the history version: every captured row moves it, and would reread
     // an open endpoint's parameters each poll.
     const endpointParametersKey = (originId, endpoint) => JSON.stringify([
-      getSessionId(), state.snapshot?.snapshot.generation, originId, endpoint.method, endpoint.path,
+      getSessionId(), state.snapshot?.snapshot.generation, originId, endpoint.method, endpoint.path, endpoint.operation,
     ]);
     async function loadParameters(originId, endpoint) {
       const key = endpointParametersKey(originId, endpoint);
@@ -3180,6 +3181,7 @@
       renderDetail();
       try {
         const params = new URLSearchParams({ session_id: sessionId, origin: originId, method: endpoint.method, path: endpoint.path });
+        if (endpoint.operation) params.set("operation", endpoint.operation);
         const response = await request(`/api/target/service-map/parameters?${params}`, { signal: parametersAbort.signal });
         if (!response.ok) throw new Error("Parameters unavailable");
         const result = await response.json();
@@ -3319,7 +3321,7 @@
         if (state.selectedOrigin) state.selectionInitialized = true;
         const origin = selectedOrigin();
         if (state.endpointSelection) {
-          const index = origin?.endpoints.findIndex((endpoint) => endpoint.method === state.endpointSelection.method && endpoint.path === state.endpointSelection.path) ?? -1;
+          const index = origin?.endpoints.findIndex((endpoint) => endpoint.method === state.endpointSelection.method && endpoint.path === state.endpointSelection.path && endpoint.operation === state.endpointSelection.operation) ?? -1;
           state.endpointIndex = index < 0 ? null : index;
           if (index < 0) { state.endpointSelection = null; cancelEvidence(); }
         }
@@ -3371,15 +3373,17 @@
         }
       }
     }
+    // One path of a GraphQL site has a row for each of its operations.
+    const endpointName = ({ path, operation }) => operation ? `${path} · ${operation}` : path;
     function evidenceItems(origin) {
       if (!origin || !origin.captured) return [];
       const endpoint = state.endpointIndex === null ? null : origin.endpoints[state.endpointIndex];
       const items = [];
       const seen = new Set();
       const add = (ids, label) => ids.forEach((id) => { if (!seen.has(id)) { seen.add(id); items.push({ id, label }); } });
-      if (endpoint) add(endpoint.evidence, `${endpoint.method} ${endpoint.path}`);
+      if (endpoint) add(endpoint.evidence, `${endpoint.method} ${endpointName(endpoint)}`);
       else {
-        origin.endpoints.forEach((item) => add(item.evidence, `${item.method} ${item.path}`));
+        origin.endpoints.forEach((item) => add(item.evidence, `${item.method} ${endpointName(item)}`));
         origin.technology_clues.forEach((item) => add(item.evidence, `${item.name} · header clue`));
         origin.technology_observations.forEach((item) => add(item.evidence, productText(item)));
         origin.redirects.forEach((item) => add(item.evidence, `Redirect instruction → ${item.target_origin}`));
@@ -4008,7 +4012,7 @@
       } else els.graphBounds.textContent = `${shownOrigins} / ${origins.length} matching origins${untyped ? ` · ${untyped} with no typed response hidden` : ""}${stages.queryHidden ? ` · ${stages.queryHidden} hidden by query` : ""}${stages.productHidden ? ` · ${stages.productHidden} hidden by products/versions` : ""}${origins.length > shownOrigins ? ` · ${origins.length - shownOrigins} omitted by ${MAX_CARDS}-card cap` : ""}${state.omittedGraphReferences ? ` · Reference-card cap ${MAX_REFERENCE_CARDS}; ${state.omittedGraphReferences} reference declarations omitted` : ""}${origins.length > MAX_CARDS ? " · Filter to find more" : ""}${layout.edgeCount > MAX_EDGES ? ` · ${MAX_EDGES} / ${layout.edgeCount} arrows shown` : ""}${selectionNotice ? ` · ${selectionNotice}` : ""}${state.modeNotice ? ` · ${state.modeNotice}` : ""}`;
     }
     function endpointMatches(endpoint) {
-      return (!state.endpointMethod || endpoint.method === state.endpointMethod) && endpoint.path.includes(state.endpointPath);
+      return (!state.endpointMethod || endpoint.method === state.endpointMethod) && endpointName(endpoint).includes(state.endpointPath);
     }
     function loadedEndpointEntries(origins = filteredOrigins(), filtered = true) {
       return origins.flatMap((origin) => origin.endpoints.map((endpoint, index) => ({ origin, endpoint, index })))
@@ -4028,9 +4032,9 @@
       }
       return units;
     }
-    const endpointIdentity = ({ origin, endpoint }) => ({ origin: origin.origin, method: endpoint.method, path: endpoint.path });
+    const endpointIdentity = ({ origin, endpoint }) => ({ origin: origin.origin, method: endpoint.method, path: endpoint.path, operation: endpoint.operation });
     const sameEndpoint = (entry, identity) => !!identity && entry.origin.origin === identity.origin
-      && entry.endpoint.method === identity.method && entry.endpoint.path === identity.path;
+      && entry.endpoint.method === identity.method && entry.endpoint.path === identity.path && entry.endpoint.operation === identity.operation;
     function reconcileEndpointPages() {
       // Selection and pagination use exact retained identities, never old array
       // offsets. Missing anchors clamp the previous page without choosing a row.
@@ -4092,7 +4096,7 @@
     const apiAuthTag = (kinds) => kinds.length ? `<span class="service-map-api-auth" title="${escape(kinds.map((kind) => AUTH_LABELS[kind][1]).join(", "))}">${LOCK_ICON}<span>${escape(kinds.map((kind) => AUTH_LABELS[kind][0]).join(" · "))}</span></span>` : "";
     function endpointButton(endpoint, origin, index) {
       const method = endpoint.method;
-      return `<button class="service-map-api-row ${state.selectedOrigin === origin.origin && state.endpointIndex === index ? "selected" : ""}" type="button" data-service-endpoint="${index}" data-service-origin="${escape(origin.origin)}" data-service-focus="api:${escape(JSON.stringify([origin.origin, endpoint.method, endpoint.path]))}"><span class="service-map-method method-pill ${methodTone(method)}" title="${escape(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(endpoint.path)}">${pathMarkup(endpoint.path)}</span></span>${apiAuthTag(endpoint.auth || [])}<span class="service-map-api-count">${endpoint.request_count.toLocaleString()}<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
+      return `<button class="service-map-api-row ${state.selectedOrigin === origin.origin && state.endpointIndex === index ? "selected" : ""}" type="button" data-service-endpoint="${index}" data-service-origin="${escape(origin.origin)}" data-service-focus="api:${escape(JSON.stringify([origin.origin, endpoint.method, endpointName(endpoint)]))}"><span class="service-map-method method-pill ${methodTone(method)}" title="${escape(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(endpointName(endpoint))}">${pathMarkup(endpoint.path)}${escape(endpointName(endpoint).slice(endpoint.path.length))}</span></span>${apiAuthTag(endpoint.auth || [])}<span class="service-map-api-count">${endpoint.request_count.toLocaleString()}<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
     }
     // A template's row: its ID segments marked, how many paths and rows it
     // stands for; open, it lists them. The selected path keeps it open.
@@ -4296,13 +4300,13 @@
       // The picker and panes are one block sized to the inspector; inspections
       // and peers follow it, so opening one never shrinks the panes.
       const rowLabel = row ? `${row.method} ${row.path} · ${row.status ?? "No response"} · ${formatTime(row.started_at)}` : "";
-      return `<div class="packet-block"><div class="packet-source">${picker}${!row && endpoint ? `<span>${escape(endpoint.method)} <strong>${escape(endpoint.path)}</strong></span>` : ""}${row ? `<span title="${escape(rowLabel)}">${escape(rowLabel)}</span>` : ""}${variants}${info}</div>${inactive}${items.length > 30 ? `<p class="service-map-muted">30 of ${items.length} samples</p>` : ""}
+      return `<div class="packet-block"><div class="packet-source">${picker}${!row && endpoint ? `<span>${escape(endpoint.method)} <strong>${escape(endpointName(endpoint))}</strong></span>` : ""}${row ? `<span title="${escape(rowLabel)}">${escape(rowLabel)}</span>` : ""}${variants}${info}</div>${inactive}${items.length > 30 ? `<p class="service-map-muted">30 of ${items.length} samples</p>` : ""}
         ${message ? `<p role="status">${escape(message)}</p>${!state.evidenceLoading && !state.packetLoading ? '<button type="button" class="secondary-action" data-service-packet-retry="true">Retry</button>' : ""}` : ""}
         ${state.packet && packetViewerMarkup ? `<div data-service-packet>${packetViewerMarkup(packetInspectOptions())}</div>` : !message && !row ? '<p class="empty-copy">Select a captured sample.</p>' : ""}</div>
         ${selectedInspectionMarkup()}${peerOriginMarkup(origin)}`;
     }
     function replaceDetail(html) {
-      const identity = JSON.stringify([state.sessionId, state.selectedOrigin, state.endpointSelection?.method, state.endpointSelection?.path, state.detailTab, state.evidenceId, state.packetVariant]);
+      const identity = JSON.stringify([state.sessionId, state.selectedOrigin, state.endpointSelection?.method, state.endpointSelection?.path, state.endpointSelection?.operation, state.detailTab, state.evidenceId, state.packetVariant]);
       const sameSource = detailRender?.identity === identity && detailRender.evidence === state.evidence;
       // Native disclosures and browser HTML serialization change innerHTML.
       // Compare our generated markup locally so unchanged polls leave the
@@ -4394,13 +4398,15 @@
     function notCalledMarkup() {
       const has = (text, part) => text.toLowerCase().includes(part.trim().toLowerCase());
       const rows = (state.notCalled?.rows || []).map((row, index) => ({ row, index }))
-        .filter(({ row }) => has(row.path, state.endpointPath) && has(row.origin, state.query));
+        .filter(({ row }) => has(endpointName(row), state.endpointPath) && has(row.origin, state.query));
       const list = rows.map(({ row, index }, at) => {
         const method = typeof row.method === "string" ? row.method : "";
-        const path = pathMarkup(row.path).replace(/\{[^{}]*\}/g, '<span class="service-map-path-id">$&</span>');
+        const name = endpointName(row);
+        // What is in braces of an operation is no value of a path.
+        const path = pathMarkup(row.path).replace(/\{[^{}]*\}/g, '<span class="service-map-path-id">$&</span>') + escape(name.slice(row.path.length));
         const source = String(row.named_in_url || "");
         const file = source.split(/[?#]/)[0].split("/").pop() || "/";
-        return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, row.path]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(row.path)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count">Open in Replay<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
+        return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, name]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(name)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count">Open in Replay<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
       }).join("");
       const empty = state.notCalledError || (state.notCalled ? "No endpoints" : "Reading the captured scripts…");
       const files = (state.notCalled?.definitions || []).map(({ id, name, endpoints }) => `<span class="agent-chip" title="${escape(`${name}: ${amount(endpoints, "endpoint")}`)}"><span>${escape(name)}</span><button type="button" data-service-definition="${escape(id)}" data-service-focus="definition:${escape(id)}" aria-label="Remove ${escape(name)}" title="Remove">×</button></span>`).join("");

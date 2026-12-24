@@ -107,7 +107,7 @@ async fn parameter_cap_signal_distinguishes_query_and_body_boundaries() {
             };
             let store = store(vec![row]);
             let parameters = store
-                .service_map_parameters(Uuid::nil(), ORIGIN, method, "/fields")
+                .service_map_parameters(Uuid::nil(), ORIGIN, method, "/fields", None)
                 .await;
             assert!(parameters.available);
             assert_eq!(parameters.rows, 1);
@@ -232,7 +232,7 @@ async fn parameter_cap_signal_is_not_an_overall_sampling_completeness_claim() {
             .collect(),
     );
     let parameters = store
-        .service_map_parameters(Uuid::nil(), ORIGIN, "GET", "/sampled")
+        .service_map_parameters(Uuid::nil(), ORIGIN, "GET", "/sampled", None)
         .await;
     assert_eq!(parameters.rows, 21);
     assert_eq!(parameters.parameters.len(), 21);

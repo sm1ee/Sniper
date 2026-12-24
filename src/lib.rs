@@ -11,6 +11,7 @@ pub mod cli_path;
 pub mod config;
 pub mod event_log;
 pub mod fuzzer;
+pub mod graphql;
 pub mod history_retention;
 pub mod history_selection;
 mod import;

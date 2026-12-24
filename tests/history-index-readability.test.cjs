@@ -18,6 +18,12 @@ for (const sequence of [0, 1, 9999, 10000, 999999]) {
   });
 }
 
+test("the URL cell names the operation of a GraphQL request", () => {
+  const cell = item => cellContext().renderHistoryCell("path", item, { index: 0 });
+  assert.equal(cell({ path: "/graphql", operation: "query GetOrder +3" }), '<td class="cell-url">/graphql · query GetOrder +3</td>');
+  assert.equal(cell({ path: "/orders" }), '<td class="cell-url">/orders</td>');
+});
+
 for (const sequence of [undefined, null]) {
   test(`${sequence} sequence keeps the one-based loaded-entry fallback`, () => {
     assert.equal(cellContext().renderHistoryCell("index", { sequence }, { index: 9999 }),
