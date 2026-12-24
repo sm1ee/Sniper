@@ -4271,6 +4271,39 @@ async fn the_agent_takes_the_person_to_a_screen() {
     }
 }
 
+/// Stop ends a run and not the conversation, which goes on with a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tabs_of_an_agent_that_was_stopped_stay_its_own() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    for _ in 0..3 {
+        tools
+            .call("replay_open", json!({ "from": 1 }))
+            .await
+            .unwrap();
+    }
+    // Dragging a tab out of the agent's row makes it the person's.
+    fixture
+        .save_as_the_window(|workspace| {
+            workspace["replay"]["tabs"][1]["opened_by"] = Value::Null;
+            workspace["replay"]["tabs"][2]["opened_by"] = json!("Codex");
+        })
+        .await;
+    fixture.state.agents.stop(fixture.session);
+    let (tools, _messages) = fixture.agent();
+    let change = json!({ "tab": 1, "url": "/orders/1001" });
+    let told = tools.call("replay_open", change).await.unwrap();
+    assert!(told.starts_with("Changed tab 1."), "{told}");
+    let told = tools.call("replay_send", json!({ "tab": 1 })).await;
+    assert!(told.unwrap().contains("GET /orders/1001"));
+    for other in [2, 3, 9] {
+        let told = tools.call("replay_send", json!({ "tab": other })).await;
+        assert!(told.unwrap_err().contains("you did not open tab"));
+    }
+}
+
 /// A step made from a request that went elsewhere than its `Host` says goes
 /// there too, unless the agent names a whole URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

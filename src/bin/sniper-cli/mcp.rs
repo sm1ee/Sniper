@@ -383,7 +383,8 @@ struct Tools {
     /// Held while a request waits for the person and goes out: the tab they
     /// look at stays as it is, and one card is up at a time.
     sending: tokio::sync::Mutex<()>,
-    /// The tabs this run opened, by number. It changes and sends no other.
+    /// The agent's tabs that this run opened or used, by number. It changes and
+    /// sends no other.
     opened: Mutex<HashMap<usize, String>>,
     /// What to keep out of bodies and messages too.
     secrets: Mutex<Secrets>,
@@ -1666,19 +1667,27 @@ impl Tools {
         Ok(tab.map(|tab| (workspace, tab)))
     }
 
-    /// A tab this run opened, as it is now.
+    /// A tab of the agent, as it is now.
     async fn own_tab(&self, number: usize) -> Result<(WorkspaceStateSnapshot, ReplayTabState)> {
-        let id = self.own(number)?;
-        self.tab(|tab| tab.id == id)
-            .await?
-            .with_context(|| format!("the person closed tab {number}"))
+        if let Some(id) = self.own(number) {
+            let tab = self.tab(|tab| tab.id == id).await?;
+            return tab.with_context(|| format!("the person closed tab {number}"));
+        }
+        // The run before opened it, and the person stopped that one.
+        let me = env::var("SNIPER_ACTOR").ok();
+        let is_own = |tab: &ReplayTabState| {
+            tab.sequence == number && tab.opened_by.is_some() && tab.opened_by == me
+        };
+        let found = self.tab(is_own).await?.with_context(|| {
+            format!("you did not open tab {number}: `from_tab` in replay_open makes a copy of it")
+        })?;
+        let id = found.1.id.clone();
+        self.opened.lock().unwrap().insert(number, id);
+        Ok(found)
     }
 
-    fn own(&self, number: usize) -> Result<String> {
-        let id = self.opened.lock().unwrap().get(&number).cloned();
-        id.with_context(|| {
-            format!("you did not open tab {number}: `from_tab` in replay_open makes a copy of it")
-        })
+    fn own(&self, number: usize) -> Option<String> {
+        self.opened.lock().unwrap().get(&number).cloned()
     }
 
     async fn change_workspace<T>(
@@ -1768,7 +1777,7 @@ impl Tools {
         let going = json!({ "request": going.request, "target": going.target });
         self.api.post_status("/api/agent/open", &going).await?;
 
-        let own = open.tab.map(|number| self.own(number)).transpose()?;
+        let own = open.tab.and_then(|number| self.own(number));
         tab.id = own.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
         let (number, label) = self
             .change_workspace(|workspace| {
@@ -1844,7 +1853,7 @@ impl Tools {
     }
 
     async fn replay_send(&self, send: ReplaySend) -> Result<String> {
-        self.own(send.tab)?;
+        self.own_tab(send.tab).await?;
         let _alone = self.sending.lock().await;
         let (_, tab) = self.own_tab(send.tab).await?;
         let asked = tab.request_text.clone();
