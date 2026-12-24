@@ -1042,7 +1042,7 @@ pub(crate) async fn send_replay_at_once(
         if message != error.message {
             record.notes.push(message.clone());
         }
-        store_sent_record(&state, &session, record.clone()).await;
+        store_sent_record(&state, &session, &mut record).await;
         return Err(ReplaySendError::with_record(message, record));
     }
 
@@ -1054,7 +1054,7 @@ pub(crate) async fn send_replay_at_once(
             record.response_http_version().unwrap_or("unknown")
         );
         record.notes.push(message.clone());
-        store_sent_record(&state, &session, record.clone()).await;
+        store_sent_record(&state, &session, &mut record).await;
         return Err(ReplaySendError::with_record(message, record));
     }
 
@@ -1069,7 +1069,7 @@ pub(crate) async fn send_replay_at_once(
         | SentFrom::Script => None,
     };
     // The row first: a send that is stopped here has one.
-    store_sent_record(&state, &session, record.clone()).await;
+    store_sent_record(&state, &session, &mut record).await;
     if let Some((source, message)) = line {
         session
             .event_log
@@ -7390,17 +7390,22 @@ async fn in_a_task_of_its_own(session: Uuid, work: impl Future<Output = ()> + Se
 }
 
 /// For a send that a person can stop. A template scan stores in its own worker
-/// instead, because nothing may be written once its Stop has returned.
+/// instead, because nothing may be written once its Stop has returned. The
+/// record gets the number that its row has.
 async fn store_sent_record(
     state: &Arc<AppState>,
     session: &Arc<SessionContext>,
-    record: TransactionRecord,
+    record: &mut TransactionRecord,
 ) {
-    let (state, session) = (state.clone(), session.clone());
+    let (state, its_session, row) = (state.clone(), session.clone(), record.clone());
     in_a_task_of_its_own(session.id(), async move {
-        store_record_and_scan_unconditionally(&state, &session, record).await;
+        store_record_and_scan_unconditionally(&state, &its_session, row).await;
     })
     .await;
+    // Capture can have pushed the row out by now.
+    if let Some(number) = crate::access::number_of(session, Some(record.id)).await {
+        record.sequence = number;
+    }
 }
 
 /// The same, for traffic the operator asked for by hand. A replay send is an
@@ -16166,7 +16171,7 @@ mod tests {
         }))
         .unwrap();
         let capture = super::intercept_request_original(&request, 4096).message;
-        let record = TransactionRecord::http(
+        let mut record = TransactionRecord::http(
             Utc::now(),
             "GET".to_string(),
             "http".to_string(),
@@ -16182,7 +16187,7 @@ mod tests {
         );
         let id = record.id;
         let busy = session.store.hold_inserts().await;
-        let store = super::store_sent_record(&state, &session, record);
+        let store = super::store_sent_record(&state, &session, &mut record);
         assert!(tokio::time::timeout(Duration::from_millis(50), store)
             .await
             .is_err());

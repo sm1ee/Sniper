@@ -301,7 +301,7 @@ async fn named(session: &SessionContext, request: &str) -> Result<Uuid, String> 
 }
 
 /// The number of a request, which comes with its place in History.
-async fn number_of(session: &SessionContext, id: Option<Uuid>) -> Option<u64> {
+pub(crate) async fn number_of(session: &SessionContext, id: Option<Uuid>) -> Option<u64> {
     let number = |record: &TransactionRecord| Some(record.sequence);
     let numbers = session.store.read_without_bodies(&[id], number).await;
     numbers.into_iter().next().flatten()

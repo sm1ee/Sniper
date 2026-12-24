@@ -371,6 +371,7 @@ async fn tabs_that_are_sent_at_the_same_time_each_show_their_answer() {
     let sends = tabs.iter().chain(std::iter::repeat_n(&tabs[0], 5));
     let sent = futures_util::future::join_all(sends.map(|id| async {
         let record = fixture.send(id).await;
+        assert!(record["sequence"].as_u64().unwrap() > 0, "{record}");
         (id.clone(), record["id"].clone())
     }))
     .await;
@@ -381,6 +382,22 @@ async fn tabs_that_are_sent_at_the_same_time_each_show_their_answer() {
         let mut records = entries.iter().map(|it| &it["response_record"]["id"]);
         assert!(records.any(|it| *it == record), "{id}");
         assert_eq!(entries.len(), if id == "tab-0" { 6 } else { 1 });
+    }
+}
+
+// It was the number before the row had one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_gives_the_number_that_history_has() {
+    let fixture = Fixture::start().await;
+    fixture.open("sent", "/sent").await;
+    for _ in 0..2 {
+        let record = fixture.send("sent").await;
+        let row = fixture.requests().await.remove(0);
+        assert_eq!(row["id"], record["id"]);
+        assert_eq!(row["sequence"], record["sequence"], "{record}");
+        assert!(row["sequence"].as_u64().unwrap() > 0);
+        let shown = fixture.tab("sent").await["response_record"]["sequence"].clone();
+        assert_eq!(shown, record["sequence"]);
     }
 }
 
