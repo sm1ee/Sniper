@@ -1789,7 +1789,7 @@ fn row_text(row: &TransactionSummary) -> String {
     // The preview is of the person's own note where there is one.
     let note = row.note_preview.as_ref().filter(|_| !row.has_user_note);
     format!(
-        "#{} {} {}://{}{} {} {} {} B{}{}\n",
+        "#{} {} {}://{}{} {} {} {} B{}{}{}\n",
         row.sequence,
         row.method,
         row.scheme,
@@ -1800,6 +1800,10 @@ fn row_text(row: &TransactionSummary) -> String {
         row.response_bytes,
         match row.has_match_replace {
             true => ", changed by Sniper",
+            false => "",
+        },
+        match row.browser_request {
+            true => ", sent by the browser itself",
             false => "",
         },
         note.map_or(String::new(), |note| format!(

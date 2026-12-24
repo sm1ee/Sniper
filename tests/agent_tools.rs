@@ -22,7 +22,7 @@ use sniper::{
     agent::{Answer, AskState, Kind, Mode, Step, Turn, What},
     config::AppConfig,
     match_replace::MatchReplaceRule,
-    model::{MessageRecord, TransactionRecord},
+    model::{HeaderRecord, MessageRecord, TransactionRecord},
     state::AppState,
 };
 use tokio::{
@@ -818,7 +818,21 @@ async fn the_agent_is_told_what_sniper_did_to_a_request() {
             None,
             None,
         );
-        session.store.insert(record).await;
+        session.store.insert(record.clone()).await;
+        if status == 200 {
+            // One that no page made is listed too, and says so.
+            let mut own = record;
+            own.id = Uuid::new_v4();
+            own.notes.clear();
+            own.request.headers = ["site: none", "mode: no-cors", "dest: empty"]
+                .map(|it| it.split_once(": ").unwrap())
+                .map(|(name, value)| HeaderRecord {
+                    name: format!("sec-fetch-{name}"),
+                    value: value.into(),
+                })
+                .into();
+            session.store.insert(own).await;
+        }
     }
     fixture.state.agents.set_mode(fixture.session, Mode::Never);
     let (tools, _messages) = fixture.agent();
@@ -856,6 +870,8 @@ async fn the_agent_is_told_what_sniper_did_to_a_request() {
     assert!(row(1).contains(" B, changed by Sniper"), "{rows}");
     assert!(row(2).ends_with("29 B, note: Request dropped in intercept."));
     assert!(!row(3).contains("changed"), "{rows}");
+    assert!(!row(3).contains("browser"), "{rows}");
+    assert!(row(4).ends_with(" B, sent by the browser itself"), "{rows}");
 
     let url = format!("http://{}/orders/2", fixture.shop);
     let open = json!({ "label": "Order", "url": url });
