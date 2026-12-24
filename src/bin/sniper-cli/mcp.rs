@@ -7,6 +7,7 @@
 //! and sign-in headers. The requests it makes carry them all the same.
 
 use std::{
+    cell::RefCell,
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -2494,46 +2495,28 @@ fn not_loaded_text(list: &NotCalledList) -> String {
 
 /// A header the agent wrote, with each value it was not shown put back from
 /// the headers the request had.
-fn restored(
-    name: &str,
-    value: &str,
-    had: &[HeaderRecord],
-    stand_in: &dyn Fn(&str) -> String,
-) -> Result<String> {
+fn restored(name: &str, value: &str, had: &[HeaderRecord], secrets: &Secrets) -> Result<String> {
     if !value.contains(HIDDEN) {
         return Ok(value.to_string());
     }
-    let mut same = had
+    let line = |value: &str| format!("{name}: {}", value.trim());
+    let same = had
         .iter()
         .filter(|header| header.name.eq_ignore_ascii_case(name));
-    if name.eq_ignore_ascii_case("cookie") {
-        let real: HashMap<_, _> = same
-            .flat_map(|header| header.value.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .collect();
-        let pairs: Option<Vec<_>> = value
-            .split(';')
-            .map(|pair| match pair.trim().split_once('=') {
-                Some((cookie, hidden)) if hidden.starts_with(HIDDEN) => real
-                    .get(cookie)
-                    .filter(|value| stand_in(value.trim()) == hidden)
-                    .map(|value| format!("{cookie}={value}")),
-                _ => (!pair.contains(HIDDEN)).then(|| pair.trim().to_string()),
-            })
-            .collect();
-        if let Some(pairs) = pairs {
-            return Ok(pairs.join("; "));
-        }
-    } else if let Some(header) =
-        same.find(|header| mask(name, &header.value, stand_in) == value.trim())
-    {
-        return Ok(header.value.clone());
-    }
-    bail!(
-        "The value of {name} is hidden, and the request this starts from does not have it. \
-         Leave the header out to keep it as it is, or take the sign-in of a captured request with \
-         `sign_in_from`."
-    )
+    let held: Vec<_> = same.map(|header| line(&header.value)).collect();
+    let value_of = |line: &str| line[name.len() + 2..].to_string();
+    let numbers = RefCell::new(secrets.clone());
+    let stand_in = |value: &str| numbers.borrow_mut().stand_in(value);
+    let masked = |text: &str| line(&mask(name, &value_of(text), &stand_in));
+    let whole = secrets.put_back(&line(value), &held, &masked);
+    let whole = whole.with_context(|| {
+        format!(
+            "The value of {name} is hidden, and the request this starts from does not have it there. \
+             Leave the header out to keep it as it is, or take the sign-in of a captured request with \
+             `sign_in_from`."
+        )
+    })?;
+    Ok(value_of(&whole))
 }
 
 /// Sets where a tab goes. Nothing but a whole URL moves a request, also one
@@ -2568,7 +2551,6 @@ fn change(
     sign_in: Option<&[HeaderRecord]>,
     secrets: &Mutex<Secrets>,
 ) -> Result<()> {
-    let stand_in = |value: &str| secrets.lock().unwrap().stand_in(value);
     // A value of the URL goes back to the URL, and one of the body to the body.
     let given_back = |text: &str, had: &[String]| {
         let secrets = secrets.lock().unwrap();
@@ -2641,9 +2623,10 @@ fn change(
             Some(HeaderTexts::One(text)) => std::slice::from_ref(text),
             Some(HeaderTexts::Each(texts)) => texts.as_slice(),
         };
+        let secrets = secrets.lock().unwrap();
         let texts = texts
             .iter()
-            .map(|text| restored(name, in_one_line("headers", text)?, &had, &stand_in))
+            .map(|text| restored(name, in_one_line("headers", text)?, &had, &secrets))
             .collect::<Result<_>>()?;
         named(&mut request.headers, name.trim(), texts);
     }
@@ -3006,36 +2989,59 @@ mod tests {
         }
     }
 
-    fn stand_in(value: &str) -> String {
-        format!("{HIDDEN}: value {}]", value.len())
-    }
-
     #[test]
     fn a_hidden_value_comes_back_or_is_refused() {
+        const LONG: &str = "0f3a9c71be5d4e26a8";
         let had = [
             header("cookie", "session=s1; theme=dark"),
             header("authorization", "Bearer t1"),
+            // Hidden by a name in the value, and as a value of the session.
+            header(
+                "Referer",
+                &format!("https://example.com/cb?access_token={LONG}&page=2"),
+            ),
+            header("Vendor-Thing", &format!("a {LONG}")),
         ];
-        let back = |name: &str, value: String| restored(name, &value, &had, &stand_in);
-        let (two, six) = (stand_in("s1"), stand_in("s1-old"));
-        assert_eq!(
-            back("Cookie", format!("theme=light; session={two}")).unwrap(),
-            "theme=light; session=s1"
-        );
-        assert_eq!(
-            back("Authorization", format!("Bearer {two}")).unwrap(),
-            "Bearer t1"
-        );
-        assert_eq!(back("Accept", "*/*".to_string()).unwrap(), "*/*");
-        for (name, value) in [
-            ("Cookie", format!("other={two}")),
-            ("Cookie", format!("session=x{two}")),
-            // The number of another value, which this request does not have.
-            ("Cookie", format!("session={six}")),
-            ("Authorization", format!("Basic {two}")),
-            ("X-Api-Key", two.clone()),
+        let mut secrets = Secrets::default();
+        let [s1, dark, old, t1, long] =
+            ["s1", "dark", "s1-old-0f3a9c71be", "t1", LONG].map(|value| secrets.stand_in(value));
+        let back = |name: &str, value: &str| restored(name, value, &had, &secrets);
+        let referer = |page: u8| {
+            let (shown, real) = (&long, LONG);
+            [shown, real].map(|it| format!("https://example.com/cb?access_token={it}&page={page}"))
+        };
+        let [same, same_back] = referer(2);
+        let [next, next_back] = referer(3);
+        for (name, written, sent) in [
+            (
+                "Cookie",
+                format!("theme=light; session={s1}"),
+                "theme=light; session=s1",
+            ),
+            (
+                "Cookie",
+                format!("session={s1}; theme={dark}"),
+                "session=s1; theme=dark",
+            ),
+            ("Authorization", format!("Bearer {t1}"), "Bearer t1"),
+            ("Accept", "*/*".to_string(), "*/*"),
+            ("referer", same, &same_back),
+            ("Referer", next, &next_back),
+            ("Vendor-Thing", format!("a {long}"), &format!("a {LONG}")),
         ] {
-            assert!(back(name, value.clone()).is_err(), "{name}: {value}");
+            assert_eq!(back(name, &written).unwrap(), sent, "{name}: {written}");
+        }
+        for (name, value) in [
+            ("Cookie", format!("other={s1}")),
+            ("Cookie", format!("session=x{s1}")),
+            // The number of another value, which this request does not have.
+            ("Cookie", format!("session={old}")),
+            ("Authorization", format!("Basic {t1}")),
+            ("X-Api-Key", s1.clone()),
+            ("Referer", format!("https://example.com/cb?page={long}")),
+            ("X-Note", format!("a {long}")),
+        ] {
+            assert!(back(name, &value).is_err(), "{name}: {value}");
         }
     }
 }
