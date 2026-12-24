@@ -718,7 +718,7 @@ fn says_login(word: &str) -> bool {
 /// Cookies that count visits or spread the load. They change while the person
 /// stays who they are.
 // shortcut: the usual names only, extend it when a sign-in is not recognised.
-const NOT_WHO: [&str; 17] = [
+const NOT_WHO: [&str; 22] = [
     "_ga",
     "_gid",
     "_gcl",
@@ -736,6 +736,11 @@ const NOT_WHO: [&str; 17] = [
     "ak_bmsc",
     "bm_",
     "datadome",
+    "_abck",
+    "_pk_",
+    "_uet",
+    "mp_",
+    "wcs_bt",
 ];
 
 /// The name of a cookie, in lower case.

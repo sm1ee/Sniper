@@ -778,6 +778,31 @@ async fn two_accounts_behind_one_credential_are_two_sign_ins() {
 }
 
 #[tokio::test]
+async fn a_cookie_that_changes_from_page_to_page_is_not_who_somebody_is() {
+    let place = "https://shop.example.com";
+    for name in [
+        "_abck",
+        "wcs_bt",
+        "_pk_id.1.1fff",
+        "_uetsid",
+        "mp_shop_mixpanel",
+    ] {
+        let app = App::new();
+        let session = app.session("a").await;
+        let sent = |value: &str| format!("{A}; {name}={value}");
+        let old = sent("A1B2c3D4e5F6g7H8i9J0");
+        let record = row("https://shop.example.com/me", &[("Cookie", &old)], 200, &[]);
+        app.save(&session, "user A", record).await.unwrap();
+        let new = sent("Z9y8X7w6V5u4T3s2R1q0");
+        let carried = app
+            .state
+            .sign_ins
+            .carried(&headers(&[("Cookie", &new)]), place);
+        assert_eq!(carried.as_deref(), Some("user A"), "{name}");
+    }
+}
+
+#[tokio::test]
 async fn an_update_takes_the_newest_request_that_is_signed_in() {
     let app = App::new();
     let session = app.session("a").await;
