@@ -827,6 +827,8 @@ pub struct SessionContext {
     /// Each full save holds a clone until the journals are empty, so the count
     /// says whether one is under way.
     full_save: Arc<()>,
+    /// When the last full save began that rows waited for, and whether it worked.
+    pub(crate) last_immediate_save: AsyncMutex<Option<(std::time::Instant, bool)>>,
     confirmed_transaction_compaction_sequence: Arc<AtomicU64>,
     /// Held through the write, not just the debounce: a slow disk must not
     /// accumulate a new context-owning task every debounce interval.
@@ -1043,6 +1045,7 @@ impl SessionContext {
             mutation_lock: Arc::new(AsyncMutex::new(())),
             persist_lock: Arc::new(AsyncMutex::new(())),
             full_save: Arc::new(()),
+            last_immediate_save: Default::default(),
             confirmed_transaction_compaction_sequence: Arc::new(AtomicU64::new(0)),
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),

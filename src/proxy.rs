@@ -11250,12 +11250,28 @@ async fn persist_session_immediate_quiet(state: &Arc<AppState>, session: &Arc<Se
         let mut last = LAST_PERSIST.lock().unwrap_or_else(|e| e.into_inner());
         *last = Some(Instant::now());
     }
-    if let Err(error) = state.persist_session_context(session).await {
-        warn!(
-            ?error,
-            session_id = %session.id(),
-            "failed to immediately persist session snapshot"
-        );
+    // Where the journal fails, each row of a batch asks. A save has every row
+    // that was there when it began, so what became of it holds for each of them.
+    let asked = Instant::now();
+    let mut last = session.last_immediate_save.lock().await;
+    let saved = match *last {
+        Some((began, saved)) if began > asked => saved,
+        _ => {
+            let began = Instant::now();
+            let saved = state.persist_session_context(session).await;
+            if let Err(error) = &saved {
+                warn!(
+                    ?error,
+                    session_id = %session.id(),
+                    "failed to immediately persist session snapshot"
+                );
+            }
+            *last = Some((began, saved.is_ok()));
+            saved.is_ok()
+        }
+    };
+    drop(last);
+    if !saved {
         mark_persist_dirty_generation(session.id(), generation);
         schedule_delayed_persist(state, session, PERSIST_DEBOUNCE, generation);
         return;
@@ -14580,6 +14596,47 @@ mod tests {
         let reloaded = state.sessions.load_context(session.id()).unwrap();
         assert!(reloaded.store.get(record_id).await.is_some());
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // No row of a batch got into the journal, and each asked for a full save of
+    // its own. One of a large session takes many seconds, and a client waits for
+    // all that are before its own.
+    #[tokio::test]
+    async fn rows_that_wait_for_a_full_save_share_one() {
+        use crate::session::SnapshotTestPhase::Prepared;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-shared-save");
+        let inactive = state.sessions.create_session(None).unwrap();
+        // A session that is only read has no journal.
+        let session = state.read_session_context_for_id(inactive.id).await;
+        let session = session.unwrap();
+        let (entered, resume) = session.pause_next_snapshot(Prepared);
+        let mut captures = Vec::new();
+        for _ in 0..4 {
+            let (state, session) = (Arc::clone(&state), Arc::clone(&session));
+            captures.push(tokio::spawn(async move {
+                let record = captured_transaction("example.com");
+                let outcome = session.store.insert(record).await;
+                assert!(outcome.immediate_snapshot_required());
+                persist_transaction_insert_outcome(&state, &session, outcome).await;
+            }));
+        }
+        entered.await.unwrap();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        let (entered, resume_the_second) = session.pause_next_snapshot(Prepared);
+        resume.send(()).unwrap();
+        entered.await.unwrap();
+        let (a_third, _resume) = session.pause_next_snapshot(Prepared);
+        resume_the_second.send(()).unwrap();
+        tokio::select! {
+            Ok(()) = a_third => panic!("the rest wait for a save of their own"),
+            _ = futures_util::future::join_all(captures) => {}
+        }
+        assert!(!session_has_pending_persist(session.id()));
+        let reloaded = state.sessions.load_context(session.id()).unwrap();
+        assert_eq!(reloaded.store.len().await, 4);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
