@@ -1980,7 +1980,11 @@ fn header_line(line: &str) -> String {
     match line.split_once(':') {
         Some((name, value)) => {
             let shown = mask(name, value, &|_| format!("{HIDDEN}]"));
-            format!("{name}: {shown}")
+            // Not written anew: `192.0.2.10:443` in a note is no header.
+            match shown == value.trim() {
+                true => line.to_string(),
+                false => format!("{name}: {shown}"),
+            }
         }
         None => line.to_string(),
     }
@@ -2534,6 +2538,15 @@ mod tests {
         assert_eq!(part_that_differs("aXa", "a"), "aXa");
         let other = part_that_differs(&"a".repeat(9_000), "none");
         assert_eq!(other.chars().count(), 4_001);
+    }
+
+    #[test]
+    fn a_line_with_nothing_to_hide_stays_as_it_is() {
+        for line in ["Connected to 192.0.2.10:443", "Accept:*/*", "no colon"] {
+            assert_eq!(header_line(line), line);
+        }
+        let hidden = format!("Cookie: session={HIDDEN}]");
+        assert_eq!(header_line("Cookie:session=s1"), hidden);
     }
 
     #[test]
