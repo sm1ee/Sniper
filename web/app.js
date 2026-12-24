@@ -27527,6 +27527,7 @@ async function sendReplay() {
           target: targetPayload,
           source_transaction_id: tab.sourceTransactionId,
           http_version: httpVersion,
+          unspaced: unspacedHeaders(requestText),
         }),
         signal: replayController.signal,
       });
@@ -28587,7 +28588,7 @@ function sendReplayTabsAtOnce(tabs, summary) {
   let requests;
   try {
     if (tabs.length > SniperAtOnce.MOST) throw new Error(`No more than ${SniperAtOnce.MOST} requests go out at once.`);
-    requests = tabs.map(replayTabSend);
+    requests = tabs.map((tab) => ({ ...replayTabSend(tab), unspaced: unspacedHeaders(tab.requestText) }));
   } catch (error) {
     showToast(error.message || "Could not parse the request.", "error");
     return;
@@ -33795,6 +33796,13 @@ function parseEditableRawRequest(text, fallback, binarySafe = false, { bytes = f
     });
   }
   return request;
+}
+
+// Which headers of a request text have no space after the colon, by their place.
+// A parsed header cannot say it, and Replay sends them as they are typed.
+function unspacedHeaders(text) {
+  const lines = splitRawHttpMessage(text).head.split("\n").filter((line) => line.length > 0).slice(1);
+  return lines.flatMap((line, index) => (line[line.indexOf(":") + 1] === " " ? [] : [index]));
 }
 
 // Whether a request can go to what its Host says. One that names no server is a

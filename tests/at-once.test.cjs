@@ -127,6 +127,8 @@ test("Replay gives the requests of its tabs, each with its target and version", 
   sendReplayTabsAtOnce([tabs[1]]);
   sendReplayTabsAtOnce(tabs, "The 2 tabs");
   assert.deepEqual(opened.map((it) => it.summary), ["GET https://shop.example.com/a", "GET http://127.0.0.1:8080/b", "The 2 tabs"]);
+  sendReplayTabsAtOnce([{ requestText: "GET / HTTP/1.1\nHost:a.example.com\nX-A: 1\nX-B:  2\nX-C:\t3\nX-D:\n\nX-E:4" }]);
+  assert.deepEqual(plain(opened.pop().requests[0].unspaced), [0, 3, 4], "the headers with no space after the colon");
   const [first, second] = plain(opened[2].requests);
   assert.deepEqual([first.request.path, first.target, first.source_transaction_id, first.http_version], ["/a", null, "r1", "HTTP/2"]);
   assert.deepEqual([second.request.path, second.target], ["/b", target]);

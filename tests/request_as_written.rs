@@ -195,10 +195,10 @@ fn read(text: &str, host: &str) -> (EditableRequest, String) {
     let (line, version) = lines.next().unwrap().rsplit_once(' ').unwrap();
     let (method, path) = line.split_once(' ').unwrap();
     let headers = lines
-        .map(|line| line.split_once(": ").unwrap())
+        .map(|line| line.split_once(':').unwrap())
         .map(|(name, value)| HeaderRecord {
             name: name.into(),
-            value: value.into(),
+            value: value.strip_prefix(' ').unwrap_or(value).into(),
         })
         .collect();
     let request = EditableRequest {
@@ -354,6 +354,53 @@ async fn an_edited_held_request_goes_out_as_written() {
 
 const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
 
+/// Replay's routes, as a window or `sniper-cli` calls them.
+async fn replay_api(state: &Arc<AppState>) -> (reqwest::Client, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}/api/replay", listener.local_addr().unwrap());
+    let app = sniper::api::router(state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    (client, api)
+}
+
+// A header went out as `name: value` however it was typed, and nothing said so.
+// The space is not in the value, so whoever read the text counts those without.
+#[tokio::test]
+async fn a_header_goes_out_without_the_space_that_was_not_typed() {
+    let origin = Origin::start().await;
+    let state = state("written-space");
+    let session = state.session().await;
+    let (client, api) = replay_api(&state).await;
+    let host = origin.addr.to_string();
+    let typed =
+        format!("GET /x HTTP/1.1\r\nHost:{host}\r\nZ: a\r\nZ:a\r\nW:\tb\r\nX-Empty:\r\n\r\n");
+    let (request, _) = read(&typed, &host);
+    for (rules, wanted) in [(false, typed.clone()), (true, typed.replace('a', "c"))] {
+        if rules {
+            rule(&state, "header_value", "a", "c").await;
+        }
+        origin.expect(&wanted, OK);
+        let one = serde_json::json!({
+            "request": request, "http_version": "HTTP/1.1", "unspaced": [0, 2, 3, 4],
+        });
+        let mut send = one.clone();
+        send["session_id"] = serde_json::json!(session.id());
+        let sent = client.post(format!("{api}/send")).json(&send);
+        assert!(sent.send().await.unwrap().status().is_success());
+        assert_eq!(origin.came(), [wanted.clone()], "rules: {rules}");
+        let row = session.store.snapshot(None).await.pop().unwrap();
+        let note = "Sent with no space after the colon: Host, Z, W, X-Empty.";
+        assert!(row.notes.iter().any(|it| it == note), "{:?}", row.notes);
+
+        let sends =
+            serde_json::json!({ "session_id": session.id(), "requests": [one], "copies": 2 });
+        let sent = client.post(format!("{api}/at-once")).json(&sends);
+        assert!(sent.send().await.unwrap().status().is_success());
+        assert_eq!(origin.came(), [wanted.clone(), wanted], "rules: {rules}");
+    }
+}
+
 // A WebSocket tab sent another handshake than the one in it: the last `Host`
 // alone, names in lower case, two cookies as one, a key and a version of its
 // own. It said nothing of that.
@@ -362,11 +409,7 @@ async fn a_websocket_tab_sends_its_handshake_as_written() {
     let origin = Origin::start().await;
     let state = state("written-websocket");
     let session = state.session().await.id();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = format!("http://{}/api/replay", listener.local_addr().unwrap());
-    let app = sniper::api::router(state.clone());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (client, api) = replay_api(&state).await;
     let host = origin.addr.to_string();
 
     let odd = format!("x-b: 1\r\nHost: {host}\r\nHost: second.example.com\r\nX-Aa:  two\r\nCookie: a=1\r\nCookie: b=2\r\nX-Odd : 1\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Version: 8\r\nSec-WebSocket-Key: short\r\n");
@@ -690,8 +733,21 @@ async fn a_body_without_a_length_gets_one_unless_lengths_are_kept() {
     let with_length = format!("POST /x HTTP/1.1\r\nHost: {host}\r\nContent-Length: 5\r\n\r\nhello");
     origin.expect(&with_length, OK);
     let row = replay(&state, &request, None).await.unwrap();
-    assert_eq!(origin.came(), [with_length]);
+    assert_eq!(origin.came(), [with_length.clone()]);
     assert_eq!(row.request.headers.last().unwrap().value, "5");
+    let added = "Sniper added Content-Length: 5.".to_string();
+    assert!(row.notes.contains(&added), "{:?}", row.notes);
+
+    let proxy = proxy_that_holds(&state).await;
+    let session = state.session().await;
+    session.store.delete_all().await.unwrap();
+    send_held(&state, proxy, &request, false).await;
+    assert_eq!(origin.came(), [with_length]);
+    while session.store.is_empty().await {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let row = session.store.snapshot(None).await.pop().unwrap();
+    assert!(row.notes.contains(&added), "{:?}", row.notes);
 
     keep_lengths(&state).await;
     origin.expect(&bare, OK);

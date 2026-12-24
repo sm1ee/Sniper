@@ -845,12 +845,14 @@ pub async fn try_send_replay_request_for_session(
         http_version,
         sent_from,
         None,
+        &[],
     )
     .await
 }
 
 /// The same for one of several that go out at the same moment: `at_once` is
-/// its place among them.
+/// its place among them. `unspaced` has the places of the headers that were
+/// typed without a space after the colon.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_replay_at_once(
     state: Arc<AppState>,
@@ -861,6 +863,7 @@ pub(crate) async fn send_replay_at_once(
     http_version: Option<String>,
     sent_from: SentFrom,
     at_once: Option<&crate::at_once::Place>,
+    unspaced: &[usize],
 ) -> std::result::Result<TransactionRecord, ReplaySendError> {
     request
         .try_body_bytes()
@@ -891,7 +894,7 @@ pub(crate) async fn send_replay_at_once(
         )
         .await;
     if let Some(original) = &mut original_request_capture {
-        original.message.headers = written;
+        original.message.headers.clone_from(&written);
     }
     if let Some(asked) = asked {
         // Scope and the person let through what the agent asked for, and Check
@@ -910,7 +913,7 @@ pub(crate) async fn send_replay_at_once(
     let mut request = build_replay_exchange_request(&request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
     if state.ui_settings.snapshot().await.auto_content_length {
-        as_written::say_length_of_body(&mut request);
+        notes.extend(as_written::say_length_of_body(&mut request));
     }
     let upstream_insecure = session.runtime.upstream_insecure().await;
     let upstream_proxy = session.runtime.upstream_proxy().await;
@@ -951,10 +954,18 @@ pub(crate) async fn send_replay_at_once(
     let mut as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
         notes.extend(as_written::wrong_length_note(&request));
         notes.extend(as_written::no_host_note(&request.headers));
+        // A rule that took a header out has moved the rest.
+        let is_there = |place: &usize| {
+            let (now, was) = (request.headers.get(*place), written.get(*place));
+            now.zip(was).is_some_and(|(now, was)| now.name == was.name)
+        };
+        let unspaced: Vec<_> = unspaced.iter().copied().filter(is_there).collect();
+        notes.extend(as_written::unspaced_note(&request.headers, &unspaced));
         AsWritten::new(
             &request,
             requested_http_version.unwrap_or(Version::HTTP_11),
             chain.as_deref().map(|server| (&upstream_proxy, server)),
+            &unspaced,
         )
     });
     let holds = at_once.map(|place| place.holds(as_written.as_ref().map(AsWritten::len)));
@@ -1771,17 +1782,17 @@ pub(crate) async fn check_agent_ask(
 }
 
 /// Whether an edited held request may go out as it is written, with the length
-/// of its body said where that is left to Sniper.
+/// of its body said where that is left to Sniper, and the note of that.
 pub(crate) async fn check_edit(
     state: &AppState,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &mut EditableRequest,
     by_agent: bool,
-) -> Result<()> {
-    if state.ui_settings.snapshot().await.auto_content_length {
-        as_written::say_length_of_body(request);
-    }
-    check_read_one_way(proxy, request, None, by_agent, true).await
+) -> Result<Option<String>> {
+    let says_length = state.ui_settings.snapshot().await.auto_content_length;
+    let note = says_length.then(|| as_written::say_length_of_body(request));
+    check_read_one_way(proxy, request, None, by_agent, true).await?;
+    Ok(note.flatten())
 }
 
 /// Whether a rule wrote what the relay has a way of its own with: a second
@@ -1830,7 +1841,7 @@ async fn edit_as_written(
     }
     // A rule can write a line break, which would start a header or a request.
     crate::api::validate_runnable_editable_request(request).map_err(anyhow::Error::msg)?;
-    check_edit(state, proxy, request, by_agent).await?;
+    notes.extend(check_edit(state, proxy, request, by_agent).await?);
     if needs_its_own_connection(session.id(), request)
         || RelayedOver::for_client(client_version, request, proxy) == RelayedOver::Http2
     {
@@ -1845,6 +1856,7 @@ async fn edit_as_written(
         request,
         Version::HTTP_11,
         chain.as_deref().map(|server| (proxy, server)),
+        &[],
     )))
 }
 
@@ -10678,7 +10690,7 @@ pub(crate) async fn open_upstream_websocket(
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let path = url.path_and_query().map_or("/", |path| path.as_str());
-        let mut head = as_written::head(&format!("GET {path} HTTP/1.1"), handshake);
+        let mut head = as_written::head(&format!("GET {path} HTTP/1.1"), handshake, &[]);
         head.extend_from_slice(b"\r\n");
         let mut stream = if secure {
             let name = tls_name.unwrap_or(host.trim_matches(['[', ']'])).to_owned();

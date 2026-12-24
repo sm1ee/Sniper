@@ -119,6 +119,7 @@ impl CheckChange {
             target: self.target.clone(),
             source_transaction_id: self.source_transaction_id,
             http_version: self.http_version.clone(),
+            unspaced: Vec::new(),
         };
         write.check()?;
         let name = self.account.as_deref();
@@ -655,6 +656,7 @@ impl Run {
             target: None,
             source_transaction_id: Some(captured.id),
             http_version: captured.http_version.clone(),
+            unspaced: Vec::new(),
         };
         let write = self.plan.write.clone();
         let is_as = |sent: &AtOnceRequest, record: &TransactionRecord| {

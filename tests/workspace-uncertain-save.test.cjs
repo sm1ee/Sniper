@@ -287,7 +287,7 @@ function setupPreflight(action) {
   Object.assign(f.context, {
     AbortController,
     setReplayTargetInputValidity() {}, setReplaySending() {},
-    parseEditableRawRequest: (_text, fallback) => f.plain(fallback),
+    parseEditableRawRequest: (_text, fallback) => f.plain(fallback), unspacedHeaders: () => [],
     replayEffectiveHttpVersion: () => "HTTP/1.1",
     cloneReplayTabState: tab => f.plain(tab),
     restoreReplayTabConflictState: (tab, snapshot) => {

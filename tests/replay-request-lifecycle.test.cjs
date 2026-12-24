@@ -48,7 +48,7 @@ function setup() {
   for (const name of [
     "sendReplay", "saveWorkspaceBesideReplay", "replayTargetFieldsAreValid", "followRedirect", "isReplayTabStillCurrent", "setReplaySending", "cancelReplaySend", "clearReplaySendInFlight",
     "takeBackReplaySends", "replayTabOfSend", "showFailedReplaySend",
-    "parseEditableRawRequest", "splitRawHttpMessage", "parseReplayHttpVersionToken", "headerValue",
+    "parseEditableRawRequest", "unspacedHeaders", "splitRawHttpMessage", "parseReplayHttpVersionToken", "headerValue",
     "editableRequestBodyLength", "validateRawHttpBodyFraming", "httpRequestAuthoritiesEquivalent", "normalizeHttpRequestAuthority",
     "replayEffectiveHttpVersion", "buildUrlFromTarget", "joinAuthority", "isDefaultPortForScheme",
     "redirectTargetsSameOrigin", "isRedirectCredentialHeader", "isRedirectRequestBodyHeader",

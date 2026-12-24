@@ -1754,6 +1754,7 @@ impl Tools {
                 target: going.target.clone(),
                 source_transaction_id: tab.source_transaction_id,
                 http_version: going.http_version.clone(),
+                unspaced: unspaced_headers(&tab.request_text),
             };
             match self.api.send_replay(&payload, Some(&grant)).await {
                 Err(error) if tries < 5 && is_workspace_conflict(&error) => tries += 1,

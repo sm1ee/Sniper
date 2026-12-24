@@ -368,6 +368,9 @@ pub struct AtOnceRequest {
     pub target: Option<RequestTargetOverride>,
     pub source_transaction_id: Option<Uuid>,
     pub http_version: Option<String>,
+    /// As in a send of Replay.
+    #[serde(default)]
+    pub unspaced: Vec<usize>,
 }
 
 impl AtOnceRequest {
@@ -519,6 +522,7 @@ pub(crate) async fn send(
                 sent.http_version,
                 from,
                 Some(&place),
+                &sent.unspaced,
             );
             (slot, sent.await)
         }

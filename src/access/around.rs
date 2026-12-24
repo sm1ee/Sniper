@@ -250,6 +250,7 @@ impl TryAround {
             source_transaction_id: Some(captured.id),
             // Over HTTP/2 a path does not go out as it is written.
             http_version: Some("HTTP/1.1".to_string()),
+            unspaced: Vec::new(),
         };
         refused.check()?;
         let (nowhere, names) = Names::of(&refused);

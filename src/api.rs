@@ -3543,6 +3543,10 @@ struct ReplaySendPayload {
     target: Option<RequestTargetOverride>,
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
+    /// The headers that were typed without a space after the colon, by their
+    /// place among the headers.
+    #[serde(default)]
+    unspaced: Vec<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -8768,9 +8772,10 @@ async fn forward_intercept(
             // What is refused here stays held, for another edit.
             let chain = session.runtime.upstream_proxy().await;
             match validate_runnable_editable_request(&edited) {
-                Ok(()) => proxy::check_edit(&state, &chain, &mut edited, by_agent)
+                // The length that this adds is added again, with its note, as it goes.
+                Ok(()) => proxy::check_edit(&state, &chain, &mut edited.clone(), by_agent)
                     .await
-                    .map(|()| edited)
+                    .map(|_| edited)
                     .map_err(|error| error.to_string()),
                 Err(error) => Err(error),
             }
@@ -9601,7 +9606,7 @@ async fn send_replay(
             }
         }
     };
-    match proxy::try_send_replay_request_for_session(
+    match proxy::send_replay_at_once(
         state,
         session,
         payload.request,
@@ -9609,6 +9614,8 @@ async fn send_replay(
         payload.source_transaction_id,
         http_version,
         sent_from,
+        None,
+        &payload.unspaced,
     )
     .await
     {
@@ -28845,6 +28852,7 @@ mod tests {
                     target: None,
                     source_transaction_id: None,
                     http_version: None,
+                    unspaced: Vec::new(),
                 }),
             )
         };
@@ -29067,6 +29075,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -29114,6 +29123,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -29166,6 +29176,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -29227,6 +29238,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -29286,6 +29298,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: Some("HTTP/3".to_string()),
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -29340,6 +29353,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -29401,6 +29415,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         )
         .await;
@@ -29475,6 +29490,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: None,
+                unspaced: Vec::new(),
             }),
         ));
 
@@ -29533,6 +29549,7 @@ mod tests {
                 target: None,
                 source_transaction_id: None,
                 http_version: Some("HTTP/3".to_string()),
+                unspaced: Vec::new(),
             }),
         )
         .await;

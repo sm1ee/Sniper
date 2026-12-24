@@ -196,6 +196,7 @@ fn the_values_of_a_request() {
             target: None,
             source_transaction_id: None,
             http_version: None,
+            unspaced: Vec::new(),
         };
         let found = inputs(&sent.request, graphql);
         // What stands there is the value, and a sign goes in without a loss.

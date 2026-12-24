@@ -5091,6 +5091,7 @@ struct ReplaySendPayload {
     target: Option<RequestTargetOverride>,
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
+    unspaced: Vec<usize>,
 }
 
 enum ReplaySendApiResult {
@@ -15314,6 +15315,7 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 requests.push(json!({
                     "request": request, "target": target, "http_version": http_version,
                     "source_transaction_id": tab.source_transaction_id,
+                    "unspaced": unspaced_headers(&tab.request_text),
                 }));
             }
             let body = json!({
@@ -15338,6 +15340,7 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     target,
                     source_transaction_id: tab.source_transaction_id,
                     http_version,
+                    unspaced: unspaced_headers(&tab.request_text),
                 })
             };
             let send = async |payload: &ReplaySendPayload| api.send_replay(payload, None).await;
@@ -20619,6 +20622,18 @@ fn replay_tab_request(
     Ok((parsed.request, target, http_version))
 }
 
+/// Which headers of a request text have no space after the colon, by their
+/// place. A parsed header cannot say it, and Replay sends them as they are typed.
+fn unspaced_headers(text: &str) -> Vec<usize> {
+    let (head, _) = split_raw_http_message(after_empty_lines(text));
+    let headers = head.lines().skip(1).filter(|line| !line.is_empty());
+    let unspaced = headers.enumerate().filter(|(_, line)| {
+        let value = line.split_once(':').map_or("", |(_, value)| value);
+        !value.starts_with(' ')
+    });
+    unspaced.map(|(place, _)| place).collect()
+}
+
 fn replay_send_http_version(
     tab: &ReplayTabState,
     parsed_request: &ParsedEditableRequest,
@@ -23895,6 +23910,12 @@ mod tests {
                 "{line}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn a_header_typed_without_a_space_is_counted() {
+        let text = "\r\nGET / HTTP/1.1\r\nHost:a.example.com\r\nX-A: 1\r\nX-B:  2\r\nX-C:\t3\r\nX-D:\r\n\r\nX-E:4";
+        assert_eq!(super::unspaced_headers(text), [0, 3, 4]);
     }
 
     #[test]

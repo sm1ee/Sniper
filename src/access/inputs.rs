@@ -292,6 +292,7 @@ impl CheckInputs {
             target: None,
             source_transaction_id: Some(captured.id),
             http_version: captured.http_version.clone(),
+            unspaced: Vec::new(),
         };
         request.check()?;
         Ok(Plan {

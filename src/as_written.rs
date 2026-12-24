@@ -31,11 +31,12 @@ pub(crate) struct AsWritten {
 impl AsWritten {
     /// `chain` is the HTTP proxy that is asked for a plain HTTP request itself,
     /// not for a tunnel, and the server: the request line names that, whatever
-    /// `Host` says, and the headers sign in.
+    /// `Host` says, and the headers sign in. `unspaced` is for `head`.
     pub(crate) fn new(
         request: &EditableRequest,
         version: Version,
         chain: Option<(&UpstreamProxy, &str)>,
+        unspaced: &[usize],
     ) -> Self {
         let EditableRequest { method, path, .. } = request;
         let target = match chain.map(|(_, server)| format!("http://{server}")) {
@@ -43,7 +44,11 @@ impl AsWritten {
             Some(server) if path == "*" => server,
             _ => path.clone(),
         };
-        let mut bytes = head(&format!("{method} {target} {version:?}"), &request.headers);
+        let mut bytes = head(
+            &format!("{method} {target} {version:?}"),
+            &request.headers,
+            unspaced,
+        );
         let signs_in = chain.map(|(chain, _)| chain).filter(|chain| {
             !chain.username.is_empty() && named(&request.headers, "proxy-authorization").is_none()
         });
@@ -80,15 +85,29 @@ impl AsWritten {
 }
 
 /// A request line and the headers after it as they are written, up to where more
-/// of them or the empty line can follow.
-pub(crate) fn head(line: &str, headers: &[HeaderRecord]) -> Vec<u8> {
+/// of them or the empty line can follow. `unspaced` has the places of those that
+/// were typed without a space after the colon, which no `HeaderRecord` says.
+pub(crate) fn head(line: &str, headers: &[HeaderRecord], unspaced: &[usize]) -> Vec<u8> {
     let mut bytes = format!("{line}\r\n").into_bytes();
-    for HeaderRecord { name, value } in headers {
-        for part in [name, ": ", value, "\r\n"] {
+    for (place, HeaderRecord { name, value }) in headers.iter().enumerate() {
+        let colon = match unspaced.contains(&place) {
+            true => ":",
+            false => ": ",
+        };
+        for part in [name, colon, value, "\r\n"] {
             bytes.extend_from_slice(part.as_bytes());
         }
     }
     bytes
+}
+
+/// Names the headers that went out like that, since the row shows the space.
+pub(crate) fn unspaced_note(headers: &[HeaderRecord], unspaced: &[usize]) -> Option<String> {
+    let without = unspaced.iter().filter_map(|place| headers.get(*place));
+    let mut names: Vec<_> = without.map(|header| header.name.trim()).collect();
+    names.dedup();
+    let names = names.join(", ");
+    (!names.is_empty()).then(|| format!("Sent with no space after the colon: {names}."))
 }
 
 /// Makes what was written for an upgrade to a WebSocket one that Sniper can go
@@ -141,18 +160,19 @@ pub(crate) fn named<'a>(headers: &'a [HeaderRecord], name: &str) -> Option<&'a H
 
 /// Gives a body its length when no header says how long it is. A request from
 /// the API or an agent often leaves that to Sniper, and a server that is not
-/// told reads no body.
-pub(crate) fn say_length_of_body(request: &mut EditableRequest) {
+/// told reads no body. The note is for whoever left it out on purpose.
+pub(crate) fn say_length_of_body(request: &mut EditableRequest) -> Option<String> {
     let length = request.body_bytes().len();
     let framed = ["content-length", "transfer-encoding"]
         .iter()
         .any(|name| named(&request.headers, name).is_some());
-    if length > 0 && !framed {
+    (length > 0 && !framed).then(|| {
         request.headers.push(HeaderRecord {
             name: "Content-Length".to_string(),
             value: length.to_string(),
         });
-    }
+        format!("Sniper added Content-Length: {length}.")
+    })
 }
 
 /// Whether every proxy finds one request in this, for the host that its `Host`

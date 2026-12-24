@@ -52,6 +52,10 @@ function loadFunctions(names, globals = {}) {
     names = [...new Set([...names, ...["showFindingCheck"].filter(name => !(name in globals))])];
   }
   if (names.includes("loadFindings")) context.refreshFindingCheck ??= async () => {};
+  // A send says which headers were typed without a space after the colon.
+  if (names.includes("sendReplayTabsAtOnce")) {
+    names = [...new Set([...names, ...["unspacedHeaders", "splitRawHttpMessage"].filter(name => !(name in globals))])];
+  }
   if (names.includes("replayChangesHost")) names = [...new Set([...names, "compareResponses"])];
   if (names.includes("renderSequencePanel")) {
     names = [...new Set([...names, "renderSequenceRuns", "sequenceRunStatusLabel", "sequenceDisplayName"])];
