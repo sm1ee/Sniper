@@ -1027,7 +1027,7 @@ for (const id of `
   interceptRequestEditorPanel interceptResponseEditorPanel interceptResponseHighlight
   interceptResponseEditor interceptRequestActions responseInterceptActions
   forwardResponseInterceptButton dropResponseInterceptButton interceptQueueTabRequest
-  interceptQueueTabResponse websocketMeta websocketSearchInput websocketTableBody
+  interceptQueueTabResponse websocketMeta wsHideClosed websocketSearchInput websocketTableBody
   websocketDetailTitle websocketRequestView websocketResponseView websocketFramesBody
   frameDetailPanel frameDetailResizer frameDetailMeta frameDetailBody frameDetailClose
   refreshWebsocketsButton websocketWorkbench websocketHandshakeColumn websocketFramesColumn
@@ -18623,6 +18623,7 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
     Boolean(state.websocketPaging?.hasMore),
     Boolean(state.websocketPaging?.capReached),
   );
+  els.wsHideClosed.hidden = !sortedEntries.length && !websocketFilterIsActive();
 
   updateWebsocketSortIndicators();
 
@@ -21095,6 +21096,7 @@ function eventLogNode(row, lead) {
 // the pointer's row and the place that is read.
 function drawEventLog() {
   const list = els.eventLogList, view = eventLogView, top = list.scrollTop;
+  els.clearEventLogButton.hidden = !state.eventLog.length;
   const isSeen = (node) => node.offsetTop + node.offsetHeight > top && node.offsetTop < top + list.clientHeight;
   // At the top with nothing chosen the log is followed. Else a row in sight
   // stays where it is: the chosen one, or the first.

@@ -184,7 +184,7 @@ for (const [closed_at, duration_ms, expected] of [
   test(`WebSocket history presents optional duration as ${expected}`, () => {
     const session = Object.freeze({ id: "synthetic-session", host: "example.com", path: "/",
       status: null, frame_count: 0, started_at: "2026-10-19T12:34:56Z", closed_at, duration_ms });
-    const els = { websocketSearchInput: node(), websocketMeta: node(), websocketTableBody: node() };
+    const els = { websocketSearchInput: node(), websocketMeta: node(), wsHideClosed: node(), websocketTableBody: node() };
     const c = fixture(["renderWebsocketSessionTable"], {
       els, state: { websocketQuery: "", websocketSessions: [session] },
       websocketRenderedSessionWindow: entries => ({ renderedEntries: entries, topPadding: 0, bottomPadding: 0 }),
@@ -199,7 +199,7 @@ for (const [closed_at, duration_ms, expected] of [
 }
 
 test("drawing the WebSocket list again leaves the space just typed in its search", () => {
-  const els = { websocketSearchInput: node(), websocketMeta: node(), websocketTableBody: node() };
+  const els = { websocketSearchInput: node(), websocketMeta: node(), wsHideClosed: node(), websocketTableBody: node() };
   els.websocketSearchInput.value = "chat ";
   const state = { websocketQuery: "chat", websocketSessions: [] };
   const c = fixture(["renderWebsocketSessionTable"], {
@@ -209,9 +209,13 @@ test("drawing the WebSocket list again leaves the space just typed in its search
   });
   c.renderWebsocketSessionTable([]);
   assert.equal(els.websocketSearchInput.value, "chat ");
+  assert.equal(els.wsHideClosed.hidden, false, "a filter may be why there is none");
   state.websocketQuery = "other";
   c.renderWebsocketSessionTable([]);
   assert.equal(els.websocketSearchInput.value, "other");
+  c.websocketFilterIsActive = () => false;
+  c.renderWebsocketSessionTable([]);
+  assert.equal(els.wsHideClosed.hidden, true);
 });
 
 for (const duration_ms of [null, 0, 1250]) {

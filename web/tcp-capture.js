@@ -311,6 +311,7 @@
       ].filter(Boolean).join(" · "));
       // An empty list can still have records that were set aside unread.
       el("tcpClearHistory").disabled = unavailable || live > 0 && records.length === live;
+      if (el("tcpLiveOnly")) el("tcpLiveOnly").hidden = !records.length && !liveOnly;
     }
     const LISTENER_SORT = {
       local_port: listener => Number(listener.settings?.local_port) || 0,
