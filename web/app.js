@@ -26930,6 +26930,7 @@ async function followRedirect() {
     renderReplayViewContent("request");
   } else if (getCMView("replayReq")) {
     getCMView("replayReq").setContent(replayRequestEditorText(requestText));
+    updateReplaySearchPane("request", requestText, { scrollToFirst: false });
   } else if (els.replayRequestEditor) {
     els.replayRequestEditor.value = requestText;
     renderReplayRequestHighlight(requestText);
@@ -26940,6 +26941,8 @@ async function followRedirect() {
     syncReplayToolbar(tab);
     renderReplayViewTabs();
   }
+  // Its name is its path.
+  renderReplayTabs();
 
   const followingTabId = tab.id;
   const followingSessionId = state.activeSession?.id || null;

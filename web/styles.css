@@ -1165,7 +1165,8 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 .main-tab,
 .sub-tab,
 .view-tab,
-.replay-view-tab {
+.replay-view-tab,
+.replay-fields-tab {
   position: relative;
   border: none;
   border-radius: var(--radius-md);
@@ -1190,7 +1191,8 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 .main-tab:hover,
 .sub-tab:hover,
 .view-tab:hover,
-.replay-view-tab:hover {
+.replay-view-tab:hover,
+.replay-fields-tab:hover {
   color: var(--text);
   background: color-mix(in srgb, var(--text) 5%, transparent);
   background: color-mix(in srgb, var(--text) 7%, transparent);
@@ -1203,7 +1205,8 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
 .main-tab.active,
 .sub-tab.active,
 .view-tab.active,
-.replay-view-tab.active {
+.replay-view-tab.active,
+.replay-fields-tab.active {
   color: var(--tab-active, var(--point));
 }
 
@@ -4334,7 +4337,8 @@ input.switch-input:focus-visible {
 }
 
 .view-tab,
-.replay-view-tab {
+.replay-view-tab,
+.replay-fields-tab {
   padding: 4px 10px;
 }
 
@@ -8930,7 +8934,8 @@ button.utility-button.replay-tab-add {
 .modal-close,
 .sub-tab,
 .view-tab,
-.replay-view-tab {
+.replay-view-tab,
+.replay-fields-tab {
   transition: opacity 0.08s, background 0.08s, border-color 0.15s, color 0.15s;
 }
 
@@ -8942,7 +8947,8 @@ button.utility-button.replay-tab-add {
 .modal-close:active,
 .sub-tab:active,
 .view-tab:active,
-.replay-view-tab:active {
+.replay-view-tab:active,
+.replay-fields-tab:active {
   /* A press dims the control. It shrank to 92% before, tabs included. */
   opacity: 0.8;
 }
@@ -10699,7 +10705,8 @@ button.utility-button.replay-tab-add {
 .has-tab-indicator .main-tab,
 .has-tab-indicator .sub-tab,
 .has-tab-indicator .view-tab,
-.has-tab-indicator .replay-view-tab {
+.has-tab-indicator .replay-view-tab,
+.has-tab-indicator .replay-fields-tab {
   position: relative;
   z-index: 1;
 }
@@ -11940,9 +11947,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 #matchReplacePanel .match-replace-col-place { width: calc(23ch + 24px); }
 
 /* Fields is an inspection overlay; hiding the editor preserves its draft/history. */
-.replay-fields-tab { background: transparent; border: 0; color: var(--text-soft); padding: 6px 10px; cursor: pointer; }
-.replay-fields-tab.active { color: var(--accent); box-shadow: inset 0 -2px var(--accent); }
-.replay-fields-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .protobuf-fields-open > .editor-panel,
 .protobuf-fields-open > .render-view,
 .protobuf-fields-open > .replay-hex-pager,
