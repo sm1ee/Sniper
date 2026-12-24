@@ -620,6 +620,17 @@ test("a value picked in Pretty is the one of the response as it came", () => {
   for (const value of ["user=ann; Path=/y", "/y"]) {
     assert.equal(pick(html, "", value, { head: cookies })(""), "The column would show an earlier set-cookie.");
   }
+  // One that only begins like the selected value has another.
+  for (const [earlier, its, value, nth] of [
+    ["set-cookie: a=1; Path=/app", "set-cookie: b=2; Path=/", "/", 3],
+    ["set-cookie: a=1; Max-Age=36000", "set-cookie: b=2; Max-Age=3600", "3600", 2],
+    ["vary: Accept-Encoding", "vary: Accept", "Accept", 2],
+  ]) {
+    const head = `\n${earlier}\n${its}`, name = its.split(":")[0];
+    assert.equal(pick("x", "", value, { head, nth })(""), `The column would show an earlier ${name}.`);
+    pick("x", "", value, { head: `\n${its}\n${earlier}`, nth: nth - 1 });
+    assert.ok(rule, "and as the first it is taken");
+  }
   const lists = `\nx-list: ${"a; ".repeat(40)}b\nx-list: ${"a; ".repeat(42)}ann`, began = performance.now();
   pick(html, "", "ann", { head: lists });
   assert.equal(new RegExp(rule.pattern.slice("x-list: ".length)).exec(`${"a; ".repeat(42)}ben`)[1], "ben");

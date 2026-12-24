@@ -662,13 +662,15 @@
     const rule = { variable_name: header, source: "response_header", pattern: header, group: 1 };
     const isWhole = from === start + head.length && to === start + line.length;
     const { name, pattern, takes } = isWhole ? { takes: value => value } : valuePattern(line.slice(head.length), from - start - head.length, to - start - head.length);
+    const own = takes(line.slice(head.length));
+    if (!own?.startsWith(selected)) throw new Error(NOT_FOUND);
     // The server takes the first header of this name that the rule fits.
     for (const other of text.slice(0, headEnd).split("\n").slice(1)) {
       const [its, itsName] = /^([^:\s]+):\s*/.exec(other) || [];
       if (itsName?.toLowerCase() !== header.toLowerCase()) continue;
       const taken = takes(other.slice(its.length));
-      if (taken?.startsWith(selected)) break;
-      if (taken !== undefined) throw new Error(other === line ? NOT_FOUND : `The column would show an earlier ${header}.`);
+      if (taken === own) break;
+      if (taken !== undefined) throw new Error(`The column would show an earlier ${header}.`);
     }
     return isWhole ? rule : { ...rule, variable_name: name || header, pattern: `${header}: ${pattern}` };
   }
