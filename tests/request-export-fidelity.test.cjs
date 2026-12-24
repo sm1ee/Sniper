@@ -94,3 +94,25 @@ test("chunks that are written by hand are left out of a copy, with the reason", 
   assert.equal(c.requestFormatExportBlockedReason(post("Transfer-Encoding: chunked", "hello"), "curl"), "");
   assert.equal(c.requestFormatExportBlockedReason(post("X-A: chunked", "5\r\nhello"), "curl"), "");
 });
+
+test("headers that no copied command sends as written are left out of a copy, with the reason", () => {
+  const post = (...lines) => parse(`POST /x HTTP/1.1\nHost: example.com\n${lines.join("\n")}\nContent-Type: text/plain\n\nhello`);
+  const blocked = (...lines) => c.requestFormatExportBlockedReason(post(...lines), "curl");
+  try {
+    for (const update of [true, false]) {
+      c.state.autoContentLength = update;
+      assert.match(blocked("Content-Length : 99", "Content-Length: 5"), /"Content-Length "/);
+      assert.match(blocked("Transfer-Encoding : chunked", "Content-Length: 5"), /"Transfer-Encoding "/);
+      assert.match(blocked("@/etc/hosts: 1"), /"@\/etc\/hosts"/);
+      assert.match(blocked("X-A: 1", " X-B: 2"), /" X-B"/);
+      assert.match(blocked("Content-Length: 5", "Content-Length: 5"), /Content-Length/);
+      assert.match(blocked("Transfer-Encoding: chunked", "Content-Length: 5"), /Content-Length/);
+      assert.equal(blocked("Content-Length: 5"), "");
+      assert.equal(blocked("Transfer-Encoding: chunked"), "");
+      // Send puts a stale length right, unless it was told to keep it.
+      assert.equal(blocked("Content-Length: 3"), update ? "" : "This request has a Content-Length of its own, and no copied command can send it.");
+    }
+  } finally {
+    delete c.state.autoContentLength;
+  }
+});

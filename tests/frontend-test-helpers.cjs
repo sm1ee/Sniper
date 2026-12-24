@@ -118,6 +118,7 @@ function loadFunctions(names, globals = {}) {
       .filter(name => !(name in globals))])];
   }
   // A copied command says what its library changes in the URL.
+  if (names.includes("requestFormatExportBlockedReason")) context.state ??= {};
   if (names.some(name => ["requestToPython", "requestToFetch", "requestToPowerShell", "requestFormatExportBlockedReason"].includes(name))) {
     names = [...new Set([...names, ...["encodedUrlNote", "rawPathFromUrlString", "beginsWithAChunk"].filter(name => !(name in globals))])];
   }
