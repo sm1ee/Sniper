@@ -777,10 +777,12 @@ impl Tools {
             (Some(number), None) => {
                 let record = self.record(number).await?;
                 let mut request = record.editable_request();
+                // None for the HTTP/3 of an imported row, which cannot be sent.
+                let version = normalize_http_version(record.http_version.as_deref());
                 let going = Outgoing {
                     target: keep_captured_target(&mut request)?,
                     request,
-                    http_version: record.http_version.clone(),
+                    http_version: version.map(str::to_string),
                     unspaced: Vec::new(),
                 };
                 Ok((going, Some(record.id)))

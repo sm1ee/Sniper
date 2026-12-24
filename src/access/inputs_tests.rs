@@ -657,6 +657,21 @@ async fn only_a_request_in_scope_with_a_value_goes_out() {
     assert!(app.sent().await.is_empty());
 }
 
+// A HAR file of a browser has such rows, and Sniper sends none over HTTP/3.
+#[tokio::test]
+async fn a_row_of_http_3_goes_out_over_what_the_server_speaks() {
+    let app = serve(|q, _| results(q)).await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    record.http_version = Some("HTTP/3".to_string());
+    let id = record.id;
+    app.session.store.insert(record).await;
+    let answer = run(&app, id, json!({})).await.unwrap();
+    assert_eq!(answer["sent"], app.sent().await.len(), "{answer}");
+    assert!(answer["sent"].as_u64().unwrap() > 0, "{answer}");
+}
+
 #[tokio::test]
 async fn it_ends_where_the_server_has_enough() {
     let cases: [(Page, &str, usize); 3] = [

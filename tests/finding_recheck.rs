@@ -568,6 +568,27 @@ async fn the_check_says_what_came_of_it() {
     }
 }
 
+// A HAR file of a browser has such rows, and Sniper sends none over HTTP/3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_of_http_3_go_out_over_what_the_server_speaks() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let store = &fixture.state.session().await.store;
+    let mut rows = Vec::new();
+    for order in [1002, 1001] {
+        let row = fixture.capture("GET", order, ALICE).await;
+        let mut row = store.get(row).await.unwrap();
+        (row.id, row.http_version) = (Uuid::new_v4(), Some("HTTP/3".to_string()));
+        rows.push(row.id);
+        store.insert(row).await;
+    }
+    let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+    let finding = fixture.finding(rows[0], rows[1], shows);
+    let id = fixture.add(&token, finding).await.unwrap();
+    let told = fixture.retest(None, id, "").await.unwrap();
+    assert_eq!(told["says"], "Still there");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_control_that_gives_the_same_now_is_told() {
     let fixture = Fixture::start().await;

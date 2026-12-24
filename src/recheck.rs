@@ -23,7 +23,7 @@ use crate::{
     },
     api::{
         agent_token, begin_session_proxy_operation, guard_session_write_operation,
-        resolve_session_for_optional_id, validate_runnable_editable_request,
+        resolve_session_for_optional_id, validate_runnable_editable_request, version_to_send_again,
     },
     model::{EditableRequest, TransactionRecord},
     proxy::{self, SentFrom},
@@ -280,7 +280,7 @@ impl Going {
             request,
             source: id,
             asks_password: asks_password(&record),
-            http_version: record.http_version,
+            http_version: version_to_send_again(record.http_version.as_deref()),
             sign_in: now.map(|(name, _)| name),
         })
     }

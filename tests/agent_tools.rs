@@ -4527,6 +4527,25 @@ async fn a_sequence_step_with_a_whole_url_goes_to_it() {
     }
 }
 
+// A HAR file of a browser has such rows, and a step cannot ask for HTTP/3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_step_starts_from_a_row_of_http_3() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders").await;
+    let store = &fixture.state.session().await.store;
+    let rows = store.list(&Default::default()).await;
+    let mut row = store.get(rows[0].id).await.unwrap();
+    (row.id, row.http_version) = (Uuid::new_v4(), Some("HTTP/3".to_string()));
+    store.insert(row).await;
+    let (tools, _messages) = fixture.agent();
+    let save = json!({ "name": "Orders", "steps": [{ "request": 2 }] });
+    let saved = tools.call("sequence_save", save).await;
+    assert!(
+        saved.as_ref().is_ok_and(|it| it.starts_with("Saved.")),
+        "{saved:?}"
+    );
+}
+
 // The window and `sniper-cli` said it, and the agent read only "Saved".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agent_is_told_of_a_variable_that_no_step_sets() {

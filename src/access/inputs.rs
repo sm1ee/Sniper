@@ -31,7 +31,7 @@ use super::{
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
-    api::agent_token,
+    api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
     event_log::count_of,
     model::{percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord},
@@ -297,7 +297,7 @@ impl CheckInputs {
             request,
             target: None,
             source_transaction_id: Some(captured.id),
-            http_version: captured.http_version.clone(),
+            http_version: version_to_send_again(captured.http_version.as_deref()),
             unspaced: Vec::new(),
         };
         request.check()?;

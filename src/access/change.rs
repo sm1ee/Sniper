@@ -27,6 +27,7 @@ use super::{
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
+    api::version_to_send_again,
     at_once::AtOnceRequest,
     model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord},
     recheck::{asks_password, is_cut},
@@ -665,7 +666,7 @@ impl Run {
             request,
             target: None,
             source_transaction_id: Some(captured.id),
-            http_version: captured.http_version.clone(),
+            http_version: version_to_send_again(captured.http_version.as_deref()),
             unspaced: Vec::new(),
         };
         let write = self.plan.write.clone();

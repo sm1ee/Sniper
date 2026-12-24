@@ -3338,6 +3338,12 @@ pub(crate) fn normalize_replay_http_version(
     }
 }
 
+/// The version that a captured row goes out in again. None where Sniper cannot
+/// send its own, such as the HTTP/3 of an imported one: the connection settles it.
+pub(crate) fn version_to_send_again(captured: Option<&str>) -> Option<String> {
+    normalize_replay_http_version(captured).unwrap_or_default()
+}
+
 impl From<TransactionListPage> for TransactionPageResponse {
     fn from(page: TransactionListPage) -> Self {
         Self {

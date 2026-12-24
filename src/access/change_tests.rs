@@ -196,6 +196,23 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
     }
 }
 
+// A HAR file of a browser has such rows, and Sniper sends none over HTTP/3.
+#[tokio::test]
+async fn a_look_of_http_3_goes_out_over_what_the_server_speaks() {
+    let (app, _shop) = app().await;
+    let look = app.walk("/orders/any", &[("cookie", ADA)]).await;
+    let mut record = app.session.store.get(look).await.unwrap();
+    record.id = Uuid::new_v4();
+    record.http_version = Some("HTTP/3".to_string());
+    let look = record.id.to_string();
+    app.session.store.insert(record).await;
+    let sent = json!({ "status": "cancelled" });
+    let mut asked = asks(&app, "PATCH", "/orders/any", sent);
+    (asked["as"], asked["look"]) = ("bob".into(), look.into());
+    let answer = run(&app, asked).await.unwrap();
+    assert_eq!(answer["verdict"], "changed", "{answer}");
+}
+
 #[tokio::test]
 async fn a_value_that_signs_in_is_in_no_answer() {
     let (app, _shop) = app().await;
