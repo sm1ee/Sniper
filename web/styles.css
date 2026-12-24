@@ -11401,16 +11401,13 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
   min-height: 0;
   display: grid;
   grid-template-columns: minmax(290px, 340px) minmax(340px, 1fr);
-  /* Jobs take the room they need, up to a little over a quarter. */
-  grid-template-rows: fit-content(28%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   /* Beside the agent panel the endpoints can lie past the edge. */
   overflow: auto hidden;
 }
 .recon-shell .panel-card { min-width: 0; min-height: 0; }
-.recon-setup { grid-row: 1 / 3; overflow: auto; }
-.recon-form { display: grid; gap: 12px; padding: 14px; }
-/* The card is taller than its form; keep the rows at their own height. */
-.recon-setup .recon-form { align-content: start; }
+.recon-setup { display: block; overflow: auto; }
+.recon-form { display: grid; gap: 10px; padding: 14px; }
 .recon-start { justify-self: start; }
 .recon-field { display: grid; gap: 4px; color: var(--text-soft); }
 .recon-shell input:not([type="checkbox"]), .recon-shell select {
@@ -11432,16 +11429,12 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .recon-limit-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 10px; }
 .recon-notice { margin: 0; padding: 10px; color: var(--info); overflow-wrap: anywhere; }
 .recon-notice.recon-error, .recon-warning { color: var(--warning); }
-.recon-jobs-panel { display: grid; grid-template-rows: auto minmax(0, 1fr); }
 .recon-jobs { overflow: auto; }
-.recon-job { padding: 10px 14px; border-bottom: 1px solid var(--line); }
-.recon-job:last-child { border-bottom: 0; }
-.recon-job-header { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
-.recon-job-target { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-weight: 500; user-select: text; -webkit-user-select: text; }
-.recon-badge { padding: 2px 6px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--info); white-space: nowrap; }
-.recon-badge-warning { color: var(--warning); }
-.recon-job-sources { display: grid; gap: 4px; margin-top: 6px; }
-.recon-source-status { font-size: var(--font-sm); color: var(--text-soft); }
+.recon-job { padding: 10px 16px; border-top: 1px solid var(--line); }
+.recon-job-header { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; }
+.recon-job-target { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: var(--font-xs); font-weight: 500; user-select: text; -webkit-user-select: text; }
+.recon-load-status { display: flex; align-items: center; gap: 10px; padding-right: 10px; }
+.recon-load-status > .recon-notice { flex: 1; }
 .recon-warning { margin: 4px 0; overflow-wrap: anywhere; }
 .recon-inventory { display: flex; flex-direction: column; overflow: hidden; }
 .recon-inventory-toolbar { flex-wrap: wrap; align-items: center; gap: 10px; }
@@ -11454,8 +11447,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 #findingsPanel:has(#findingsDetailContent.hidden) > :is(.findings-detail-resizer, .findings-detail-panel),
 .oast-detail[hidden], .stack-resizer:has(+ .oast-detail[hidden]) { display: none; }
 .oast-list:has(~ .oast-detail[hidden]) { flex: 1 1 0; }
-.recon-jobs-panel[hidden] { display: none; }
-.recon-jobs-panel[hidden] + .recon-inventory { grid-row: 1 / -1; }
 .recon-results:has(> .recon-detail[hidden]) { grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 .recon-results:has(> .recon-detail[hidden]) > .list-detail-resizer { display: none; }
 .recon-table-scroll { min-width: 0; overflow: auto; }
@@ -11473,8 +11464,8 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .mini-table .table-col-resize { right: 0; width: 10px; }
 .mini-table .table-col-resize::after { left: auto; right: 0; transform: none; }
 .recon-table .recon-selected { background: var(--selection); }
-.recon-method { font-family: var(--mono); }
-.recon-url-cell { font-family: var(--mono); }
+.recon-method, .recon-url-cell { font-family: var(--mono); }
+#reconEndpoints tr[data-endpoint-key] td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .recon-empty { padding: 14px; margin: 0; color: var(--text-dim); }
 .recon-detail > .recon-empty { padding: 0; }
 .recon-detail { overflow: auto; border-left: 1px solid var(--line); padding: 12px; background: var(--panel-code-alt); user-select: text; -webkit-user-select: text; }
@@ -11484,10 +11475,10 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .recon-detail h4 { margin: 16px 0 8px; font-size: var(--font-sm); color: var(--text-soft); }
 .recon-detail-fields { margin: 0; display: grid; gap: 4px; }
 .recon-detail-fields dt { color: var(--text-dim); font-size: var(--font-xs); }
-.recon-detail-fields dd { margin: 0 0 8px; overflow-wrap: anywhere; font-family: var(--mono); }
+.recon-detail-fields dd { margin: 0 0 8px; overflow-wrap: anywhere; font-family: var(--mono); white-space: pre-line; }
+.recon-detail > .toolbar-actions { justify-content: flex-start; margin-bottom: 12px; }
 .recon-raw-urls { margin: 0; padding-left: 16px; font-family: var(--mono); overflow-wrap: anywhere; }
 .recon-raw-urls li { margin-bottom: 6px; }
-.recon-evidence-item + .recon-evidence-item { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 8px; }
 .recon-pagination { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-top: 1px solid var(--line); color: var(--text-dim); }
 /* Beside the form the list has the room for one of the two: the details go under it. */
 @container workspace (max-width: 1100px) {
@@ -11499,7 +11490,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 @container workspace (max-width: 600px) {
   .recon-shell { display: flex; flex-direction: column; overflow: auto; }
   .recon-setup { flex: 0 0 auto; overflow: visible; }
-  .recon-jobs-panel { flex: 0 0 200px; }
   .recon-inventory { flex: 0 0 650px; }
   .recon-pagination { flex-wrap: wrap; }
 }
@@ -11515,7 +11505,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 :is(.recon-setup, .templates-side) .panel-toolbar :is(h2, .secondary-action) { white-space: nowrap; }
 .templates-side .panel-toolbar { flex-wrap: wrap; }
 .templates-side .panel-toolbar .toolbar-actions { flex-wrap: nowrap; margin-left: auto; }
-.recon-setup .recon-form { gap: 10px; }
 
 .recon-scan-options { display: grid; gap: 10px; padding: 10px; border: 1px solid var(--point-border); background: var(--point-soft); border-radius: 5px; }
 .recon-scan-options .recon-check { overflow-wrap: anywhere; }
@@ -11564,7 +11553,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 /* The list's filters keep their own width beside the search box: sized to the
    column like the form's controls, the search box shrinks to nothing. */
 .templates-shell .recon-search-controls select { width: auto; min-width: 130px; }
-.templates-shell .recon-form { gap: 10px; padding: 8px 14px 12px; }
+.templates-shell .recon-form { padding: 8px 14px 12px; }
 .templates-run-actions > button { width: 100%; }
 .templates-scan textarea { min-height: 5em; }
 .templates-scan #templatesScanPlan:empty { display: none; }
@@ -11602,9 +11591,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 .templates-chip-toggle input:checked + span { color: var(--point); border-color: var(--point-border); background: var(--point-soft); }
 .templates-chip-toggle input:focus-visible + span { outline: 2px solid var(--info); outline-offset: 1px; }
 .templates-tag { margin-right: 4px; }
-.templates-scan .recon-job { padding: 10px 16px; border-top: 1px solid var(--line); border-bottom: 0; }
-.templates-scan .recon-job-header { gap: 6px; margin-bottom: 2px; }
-.templates-scan .recon-job-target { font-size: var(--font-xs); }
 .templates-detail-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; margin: -4px 0 10px; }
 .templates-detail-id { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); color: var(--text-dim); font-size: var(--font-xs); }
 .templates-description { margin: 0 0 12px; color: var(--text-soft); line-height: 1.5; }
