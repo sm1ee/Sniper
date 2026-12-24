@@ -2927,13 +2927,14 @@ async fn handle_forwardable_request(
     let passes = on_upgrade.is_none()
         && !special_host::is_special_host(absolute_uri.host().unwrap_or_default());
     let (request_bytes, live) = if passes && LiveBody::fits(&session, &parts, &absolute_uri).await {
-        let live = LiveBody::new(Bytes::new(), body, max_preview);
+        let live = LiveBody::new(Bytes::new(), body, parts.version, max_preview);
         (Bytes::new(), Some(live))
     } else {
         match collect_body(&mut body).await {
             Ok(bytes) => (bytes, None),
             Err(BodyCollectionError::TooLarge { read, .. }) if passes => {
-                (Bytes::new(), Some(LiveBody::new(read, body, max_preview)))
+                let live = LiveBody::new(read, body, parts.version, max_preview);
+                (Bytes::new(), Some(live))
             }
             Err(error) => {
                 warn!(%peer_addr, ?error, "failed to read request body");
@@ -3057,7 +3058,7 @@ struct HeardBody {
 }
 
 impl LiveBody {
-    fn new(read: Bytes, rest: Incoming, max_preview: usize) -> Self {
+    fn new(read: Bytes, rest: Incoming, version: Version, max_preview: usize) -> Self {
         // A site that is down takes nothing, and the row has this nevertheless.
         let mut first = Vec::new();
         append_body_preview(&mut first, &read, max_preview);
@@ -3072,6 +3073,7 @@ impl LiveBody {
         let body = ReadOn {
             read,
             rest,
+            over_h2: version == Version::HTTP_2,
             heard: heard.clone(),
             max_preview,
         };
@@ -3102,23 +3104,32 @@ impl LiveBody {
 struct ReadOn {
     read: Bytes,
     rest: Incoming,
+    over_h2: bool,
     heard: Heard,
     max_preview: usize,
 }
 
 impl hyper::body::Body for ReadOn {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = axum::BoxError;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> std::task::Poll<Option<std::result::Result<Frame<Bytes>, axum::BoxError>>> {
         if !self.read.is_empty() {
             let read = std::mem::take(&mut self.read);
             return std::task::Poll::Ready(Some(Ok(Frame::data(read))));
         }
         let frame = std::task::ready!(std::pin::Pin::new(&mut self.rest).poll_frame(context));
+        let frame = match frame {
+            // hyper tells of a stream that its client cancelled as of one that
+            // ended, and the server would take the part for the whole.
+            None if self.over_h2 && !self.rest.is_end_stream() => {
+                Some(Err("the client cancelled its request".into()))
+            }
+            frame => frame.map(|frame| frame.map_err(Into::into)),
+        };
         let mut heard = self.heard.lock().unwrap_or_else(|error| error.into_inner());
         match &frame {
             Some(Ok(frame)) => {

@@ -569,6 +569,7 @@ async fn a_replayed_call_says_how_it_went() {
 }
 
 /// HTTP/2 by hand, for what a library does not do, or does not tell.
+const DATA: u8 = 0;
 const HEADERS: u8 = 1;
 const RST_STREAM: u8 = 3;
 const SETTINGS: u8 = 4;
@@ -615,14 +616,24 @@ async fn read_frame(stream: &mut TcpStream) -> Option<(u8, u8, u32)> {
 
 /// An origin without TLS that answers each request with these frames.
 async fn origin_by_hand(answer: fn(u32) -> Vec<u8>) -> SocketAddr {
+    origin_that_tells(answer).await.0
+}
+
+/// One that also tells which frames came: the kind, the flags and the stream.
+async fn origin_that_tells(
+    answer: fn(u32) -> Vec<u8>,
+) -> (SocketAddr, mpsc::UnboundedReceiver<(u8, u8, u32)>) {
+    let (tells, told) = mpsc::unbounded_channel();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let tells = tells.clone();
             tokio::spawn(async move {
                 stream.read_exact(&mut [0; 24]).await.unwrap();
                 stream.write_all(&frame(SETTINGS, 0, 0, &[])).await.unwrap();
                 while let Some((kind, flags, id)) = read_frame(&mut stream).await {
+                    let _ = tells.send((kind, flags, id));
                     let said = match kind {
                         SETTINGS if flags == 0 => frame(SETTINGS, 1, 0, &[]),
                         HEADERS => answer(id),
@@ -633,10 +644,26 @@ async fn origin_by_hand(answer: fn(u32) -> Vec<u8>) -> SocketAddr {
             });
         }
     });
-    address
+    (address, told)
 }
 
 const ANSWER: [(&str, &str); 2] = [(":status", "200"), ("content-type", "application/grpc")];
+
+/// A call of a client that writes its frames by hand, its first on a connection.
+fn call_by_hand(origin: SocketAddr, method: &str, flags: u8) -> Vec<u8> {
+    let asks = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", &format!("/echo.Echo/{method}")),
+        (":authority", &format!("localhost:{}", origin.port())),
+        ("content-type", "application/grpc"),
+        ("te", "trailers"),
+    ];
+    let mut call = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    call.extend(frame(SETTINGS, 0, 0, &[]));
+    call.extend(head(flags, 1, &asks));
+    call
+}
 
 // `Internal: server closed the stream without sending trailers` is what a gRPC
 // library made of an error whose headers did not end the stream.
@@ -660,22 +687,9 @@ async fn an_error_without_a_message_ends_with_its_headers() {
         let origin = origin_by_hand(answer).await;
         let (state, proxy) = start_proxy("grpc-error").await;
         let mut stream = tunnel(proxy, origin).await;
-        let to = format!("localhost:{}", origin.port());
-        let asks = [
-            (":method", "POST"),
-            (":scheme", "http"),
-            (":path", "/echo.Echo/Refused"),
-            (":authority", &to),
-            ("content-type", "application/grpc"),
-            ("te", "trailers"),
-        ];
         let ends = if uploads { 0 } else { END_STREAM };
-        stream
-            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-            .await
-            .unwrap();
-        stream.write_all(&frame(SETTINGS, 0, 0, &[])).await.unwrap();
-        stream.write_all(&head(ends, 1, &asks)).await.unwrap();
+        let ask = call_by_hand(origin, "Refused", ends);
+        stream.write_all(&ask).await.unwrap();
         let flags = loop {
             let (kind, flags, id) = soon("a frame", read_frame(&mut stream)).await.unwrap();
             if (kind, id) == (HEADERS, 1) {
@@ -690,6 +704,41 @@ async fn an_error_without_a_message_ends_with_its_headers() {
             .iter()
             .any(|it| it.name == "grpc-status" && it.value == "7"));
         assert!(record.notes.is_empty(), "{what}: {:?}", record.notes);
+    }
+}
+
+// hyper tells of a stream that was cancelled as of one that ended. A server that
+// got that end kept a part of the data as the whole.
+#[tokio::test]
+async fn an_upload_that_its_client_cancels_does_not_end_at_the_server() {
+    fn nothing(_: u32) -> Vec<u8> {
+        Vec::new()
+    }
+    fn begins(stream: u32) -> Vec<u8> {
+        head(0, stream, &ANSWER)
+    }
+    for (what, answer) in [
+        ("before its answer", nothing as fn(u32) -> Vec<u8>),
+        ("in its answer", begins),
+    ] {
+        let (origin, mut told) = origin_that_tells(answer).await;
+        let (_state, proxy) = start_proxy("grpc-cancelled").await;
+        let mut stream = tunnel(proxy, origin).await;
+        let ask = call_by_hand(origin, "Upload", 0);
+        let said = frame(DATA, 0, 1, &message("one"));
+        stream.write_all(&[ask, said].concat()).await.unwrap();
+        while soon("the message", told.recv()).await.unwrap().0 != DATA {}
+        stream.write_all(&reset(1, 8)).await.unwrap();
+        let next = async {
+            loop {
+                match told.recv().await.unwrap() {
+                    (_, _, 0) => {}
+                    frame => return frame,
+                }
+            }
+        };
+        let (kind, flags, _) = soon("the reset", next).await;
+        assert_eq!((kind, flags), (RST_STREAM, 0), "{what}");
     }
 }
 
@@ -927,7 +976,7 @@ async fn the_original_of_a_call_has_its_body_too() {
 #[tokio::test]
 async fn an_answer_that_a_server_gave_up_is_no_whole_one() {
     fn given_up(stream: u32) -> Vec<u8> {
-        let said = frame(0, 0, stream, &message("one"));
+        let said = frame(DATA, 0, stream, &message("one"));
         [head(0, stream, &ANSWER), said, reset(stream, 8)].concat()
     }
     let origin = origin_by_hand(given_up).await;
