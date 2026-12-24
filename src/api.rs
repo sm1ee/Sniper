@@ -266,6 +266,18 @@ fn constant_time_token_eq(expected: &str, candidate: &str) -> bool {
     difference == 0
 }
 
+/// The route of a script of the page.
+macro_rules! script {
+    ($file:literal) => {
+        get(|| async {
+            asset_response(
+                "application/javascript; charset=utf-8",
+                include_str!(concat!("../web/", $file)),
+            )
+        })
+    };
+}
+
 #[derive(RustEmbed)]
 #[folder = "web/decoder/"]
 struct DecoderAssets;
@@ -458,25 +470,25 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/tcp/connections/:id/close", post(tcp_close_connection))
         .route("/", get(index))
         .route("/decoder/*path", get(decoder_asset))
-        .route("/app.js", get(app_js))
-        .route("/tcp-capture.js", get(tcp_capture_js))
-        .route("/agent.js", get(agent_js))
-        .route("/replay-changes.js", get(replay_changes_js))
-        .route("/sign-ins.js", get(sign_ins_js))
-        .route("/access.js", get(access_js))
-        .route("/at-once.js", get(at_once_js))
-        .route("/fuzzer-workflow.js", get(fuzzer_workflow_js))
-        .route("/grpc-envelope.js", get(grpc_envelope_js))
-        .route("/graphql-query.js", get(graphql_query_js))
-        .route("/cbor-reader.js", get(cbor_reader_js))
-        .route("/cbor-editor.js", get(cbor_editor_js))
-        .route("/msgpack-reader.js", get(msgpack_reader_js))
-        .route("/msgpack-editor.js", get(msgpack_editor_js))
-        .route("/protobuf-wire.js", get(protobuf_wire_js))
-        .route("/protobuf-edit.js", get(protobuf_edit_js))
-        .route("/protobuf-fields.js", get(protobuf_fields_js))
-        .route("/recon.js", get(recon_js))
-        .route("/templates.js", get(templates_js))
+        .route("/app.js", script!("app.js"))
+        .route("/tcp-capture.js", script!("tcp-capture.js"))
+        .route("/agent.js", script!("agent.js"))
+        .route("/replay-changes.js", script!("replay-changes.js"))
+        .route("/sign-ins.js", script!("sign-ins.js"))
+        .route("/access.js", script!("access.js"))
+        .route("/at-once.js", script!("at-once.js"))
+        .route("/fuzzer-workflow.js", script!("fuzzer-workflow.js"))
+        .route("/grpc-envelope.js", script!("grpc-envelope.js"))
+        .route("/graphql-query.js", script!("graphql-query.js"))
+        .route("/cbor-reader.js", script!("cbor-reader.js"))
+        .route("/cbor-editor.js", script!("cbor-editor.js"))
+        .route("/msgpack-reader.js", script!("msgpack-reader.js"))
+        .route("/msgpack-editor.js", script!("msgpack-editor.js"))
+        .route("/protobuf-wire.js", script!("protobuf-wire.js"))
+        .route("/protobuf-edit.js", script!("protobuf-edit.js"))
+        .route("/protobuf-fields.js", script!("protobuf-fields.js"))
+        .route("/recon.js", script!("recon.js"))
+        .route("/templates.js", script!("templates.js"))
         .route("/api/recon", get(crate::recon::list))
         .route("/api/recon/jobs", post(crate::recon::start))
         .route("/api/recon/jobs/:id/stop", post(crate::recon::stop))
@@ -537,9 +549,9 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/access/checks/:id", get(crate::access::get))
         .route("/api/access/checks/:id/stop", post(crate::access::stop))
         .route("/api/templates/:id", get(crate::templates::library::get))
-        .route("/service-map.js", get(service_map_js))
-        .route("/product-icons.js", get(product_icons_js))
-        .route("/codemirror.js", get(codemirror_js))
+        .route("/service-map.js", script!("service-map.js"))
+        .route("/product-icons.js", script!("product-icons.js"))
+        .route("/codemirror.js", script!("codemirror.bundle.js"))
         .route("/styles.css", get(styles_css))
         .route("/favicon.svg", get(favicon_svg))
         .route("/logo.svg", get(logo_svg))
@@ -11155,160 +11167,6 @@ async fn styles_css() -> Response {
     asset_response("text/css; charset=utf-8", include_str!("../web/styles.css"))
 }
 
-async fn app_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/app.js"),
-    )
-}
-
-async fn tcp_capture_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/tcp-capture.js"),
-    )
-}
-
-async fn agent_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/agent.js"),
-    )
-}
-
-async fn replay_changes_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/replay-changes.js"),
-    )
-}
-
-async fn sign_ins_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/sign-ins.js"),
-    )
-}
-
-async fn access_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/access.js"),
-    )
-}
-
-async fn at_once_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/at-once.js"),
-    )
-}
-
-async fn fuzzer_workflow_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/fuzzer-workflow.js"),
-    )
-}
-
-async fn grpc_envelope_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/grpc-envelope.js"),
-    )
-}
-
-async fn graphql_query_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/graphql-query.js"),
-    )
-}
-
-async fn cbor_reader_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/cbor-reader.js"),
-    )
-}
-
-async fn cbor_editor_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/cbor-editor.js"),
-    )
-}
-
-async fn msgpack_reader_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/msgpack-reader.js"),
-    )
-}
-
-async fn msgpack_editor_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/msgpack-editor.js"),
-    )
-}
-
-async fn protobuf_wire_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/protobuf-wire.js"),
-    )
-}
-
-async fn protobuf_edit_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/protobuf-edit.js"),
-    )
-}
-
-async fn protobuf_fields_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/protobuf-fields.js"),
-    )
-}
-
-async fn recon_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/recon.js"),
-    )
-}
-
-async fn templates_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/templates.js"),
-    )
-}
-
-async fn service_map_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/service-map.js"),
-    )
-}
-
-async fn product_icons_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/product-icons.js"),
-    )
-}
-
-async fn codemirror_js() -> Response {
-    asset_response(
-        "application/javascript; charset=utf-8",
-        include_str!("../web/codemirror.bundle.js"),
-    )
-}
-
 fn asset_response(content_type: &'static str, body: &'static str) -> Response {
     (
         [
@@ -12146,6 +12004,48 @@ mod tests {
         let config = test_app_config(name);
         let data_dir = config.data_dir.clone();
         (Arc::new(AppState::new(config).unwrap()), data_dir)
+    }
+
+    #[tokio::test]
+    async fn every_script_of_the_page_is_served_as_its_file_is() {
+        let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web");
+        let html = std::fs::read_to_string(web.join("index.html")).unwrap();
+        let mut files: Vec<_> = html
+            .split("<script src=\"/")
+            .skip(1)
+            .map(|rest| rest.split('"').next().unwrap())
+            .map(|name| name.replace("codemirror.js", "codemirror.bundle.js"))
+            .collect();
+        let (state, data_dir) = test_state("page-scripts");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, super::router(state)).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for file in &files {
+            let route = file.replace(".bundle", "");
+            let response = client.get(format!("{base}/{route}")).send().await.unwrap();
+            assert_eq!(response.status(), 200, "{route}");
+            assert_eq!(
+                response.headers()["content-type"],
+                "application/javascript; charset=utf-8",
+                "{route}"
+            );
+            let sent = response.bytes().await.unwrap();
+            assert!(sent == std::fs::read(web.join(file)).unwrap(), "{route}");
+        }
+        server.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+        // A script that the page does not name is one that nobody loads.
+        let mut written: Vec<_> = std::fs::read_dir(&web)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".js"))
+            .collect();
+        files.sort();
+        written.sort();
+        assert_eq!(files, written);
     }
 
     async fn api_route_response(
@@ -35350,23 +35250,6 @@ fn tcp_intercept_error(error: crate::tcp_capture::InterceptError) -> (StatusCode
         InterceptError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
     };
     (status, error.to_string())
-}
-
-#[cfg(test)]
-mod tcp_asset_tests {
-    #[tokio::test]
-    async fn tcp_capture_asset_has_javascript_type_and_exact_embedded_bytes() {
-        let response = super::tcp_capture_js().await;
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        assert_eq!(
-            response.headers()[axum::http::header::CONTENT_TYPE],
-            "application/javascript; charset=utf-8"
-        );
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(bytes.as_ref(), include_bytes!("../web/tcp-capture.js"));
-    }
 }
 
 #[cfg(test)]

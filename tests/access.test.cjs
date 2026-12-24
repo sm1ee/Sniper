@@ -339,13 +339,12 @@ test("after the dialog the arrow keys move in the table, and no button has the f
   assert.deepEqual(given, [["the item of the menu", els.trafficRegion]]);
 });
 
-test("the page has what the script draws in, and the server gives the script", () => {
-  const html = read("../web/index.html"), api = read("../src/api.rs"), app = read("../web/app.js"), script = read("../web/access.js");
+test("the page has what the script draws in", () => {
+  const html = read("../web/index.html"), app = read("../web/app.js"), script = read("../web/access.js");
   const parts = script.match(/fromEntries\(\[([^\]]+)\]/)[1].match(/\w+/g);
   for (const part of parts) assert.equal(html.split(`id="access${part}"`).length, 2, part);
   assert.match(html, /data-action="check-access"[^>]*>Check access…</);
   assert.ok(html.indexOf('src="/access.js"') > 0 && html.indexOf('src="/access.js"') < html.indexOf('src="/app.js"'));
-  assert.match(api, /include_str!\("\.\.\/web\/access\.js"\)/);
   assert.match(app, /action === "check-access"/);
   assert.match(app, /access: \["templates", "access"\]/);
   assert.match(read("../src/bin/sniper-cli/actions.rs"), /\("access", "Access"\)/);

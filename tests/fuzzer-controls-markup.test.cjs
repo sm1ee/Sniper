@@ -120,12 +120,6 @@ test('helpers load before app and disclosures keep bounded responsive controls',
   assert.match(css, /\.fuzzer-disclosure > summary:focus-visible/);
 });
 
-test('helper script has an embedded API route and is loaded before app initialization', () => {
-  const api = fs.readFileSync(path.join(__dirname, '../src/api.rs'), 'utf8');
-  assert.match(api, /\.route\("\/fuzzer-workflow\.js", get\(fuzzer_workflow_js\)\)/);
-  assert.match(api, /include_str!\("\.\.\/web\/fuzzer-workflow\.js"\)/);
-});
-
 function disclosureDepthAt(id) {
   const prefix = fuzzer.slice(0, fuzzer.indexOf(`id="${id}"`));
   return [...prefix.matchAll(/<details\b[^>]*>|<\/details>/g)].reduce((depth, [tag]) => depth + (tag.startsWith('</') ? -1 : 1), 0);

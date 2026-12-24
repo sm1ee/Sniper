@@ -42,9 +42,7 @@ test('read-only message picker selects frames and rejects invalid index',()=>{
  picker().value='999';picker().fire('change');assert.equal(picker().value,'2');
 });
 test('native assets loaded before fields',()=>{
- const api=fs.readFileSync('src/api.rs','utf8'),html=fs.readFileSync('web/index.html','utf8');
- assert.match(api,/route\("\/grpc-envelope.js", get\(grpc_envelope_js\)\)/);
- assert.match(api,/include_str!\("..\/web\/grpc-envelope.js"\)/);
+ const html=fs.readFileSync('web/index.html','utf8');
  assert.ok(html.indexOf('src="/grpc-envelope.js"')<html.indexOf('src="/protobuf-fields.js"'));
 });
 

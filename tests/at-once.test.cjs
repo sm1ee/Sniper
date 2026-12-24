@@ -147,6 +147,5 @@ test("the page has the script and the button, and what was captured is written a
   const html = read("../web/index.html");
   assert.ok(html.indexOf('src="/at-once.js"') > 0 && html.indexOf('src="/at-once.js"') < html.indexOf('src="/app.js"'));
   assert.match(html, /id="replaySendMenuButton"[^>]*aria-haspopup="menu"/);
-  assert.match(read("../src/api.rs"), /include_str!\("\.\.\/web\/at-once\.js"\)/);
   assert.doesNotMatch(read("../web/at-once.js"), /innerHTML|insertAdjacentHTML/);
 });

@@ -195,11 +195,8 @@ test("the Hex view is read only, and a request that is no GraphQL keeps its Fiel
   assert.equal(other.button.textContent, "Fields");
 });
 
-test("the module is served and loaded before the view that uses it", () => {
-  const api = fs.readFileSync(path.join(__dirname, "../src/api.rs"), "utf8");
+test("the module is loaded before the view that uses it", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
-  assert.match(api, /route\("\/graphql-query\.js", get\(graphql_query_js\)\)/);
-  assert.match(api, /include_str!\("\.\.\/web\/graphql-query\.js"\)/);
   assert.ok(html.indexOf('src="/graphql-query.js"') > 0);
   assert.ok(html.indexOf('src="/graphql-query.js"') < html.indexOf('src="/protobuf-fields.js"'));
 });

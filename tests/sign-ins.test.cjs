@@ -324,15 +324,13 @@ test("a time is said as the person reads it", () => {
   assert.deepEqual(said.map((time) => ago(time, now)), ["just now", "just now", "2 min ago", "2 h ago", "1 day ago", "3 days ago"]);
 });
 
-test("the page has what the script draws in, and the server gives the script", () => {
-  const html = read("../web/index.html"), api = read("../src/api.rs"), app = read("../web/app.js");
+test("the page has what the script draws in", () => {
+  const html = read("../web/index.html"), app = read("../web/app.js");
   for (const id of ["replaySignInMenu", "replaySignInLine", "replaySignInText", "replaySignInUpdate"]) {
     assert.equal(html.split(`id="${id}"`).length, 2, id);
   }
   assert.match(html, /data-action="save-sign-in"[^>]*>Save sign-in…</);
   assert.ok(html.indexOf('src="/sign-ins.js"') > 0 && html.indexOf('src="/sign-ins.js"') < html.indexOf('src="/app.js"'));
-  assert.match(api, /\.route\("\/sign-ins\.js", get\(sign_ins_js\)\)/);
-  assert.match(api, /include_str!\("\.\.\/web\/sign-ins\.js"\)/);
   // What was captured is written as text.
   assert.doesNotMatch(read("../web/sign-ins.js"), /innerHTML|insertAdjacentHTML/);
   assert.match(app, /action === "save-sign-in"/);

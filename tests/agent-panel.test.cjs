@@ -1666,9 +1666,6 @@ test("whether a session has traffic is read from History, or from the list of se
   assert.equal(agentHasTraffic({ querySignature: "q", loading: false, total: 0 }, 3), false, "History was cleared");
 });
 
-test("the panel is served, and the page loads it before the app", () => {
-  const api = fs.readFileSync(path.join(__dirname, "../src/api.rs"), "utf8");
-  assert.match(api, /\.route\("\/agent\.js", get\(agent_js\)\)/);
-  assert.match(api, /async fn agent_js\(\)[^}]*include_str!\("\.\.\/web\/agent\.js"\)/);
+test("the page loads the panel before the app", () => {
   assert.ok(html.indexOf('src="/agent.js"') > 0 && html.indexOf('src="/agent.js"') < html.indexOf('src="/app.js"'));
 });

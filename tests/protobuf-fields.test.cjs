@@ -72,15 +72,6 @@ test('integration loads codec first and does not add persistent mode', () => {
   assert.match(app,/SniperProtobufFields\?\.sync\(\)/);
   assert.doesNotMatch(app,/replayMessageViews\[target\] = "fields"/);
 });
-test('native asset router serves both inspector scripts as JavaScript', () => {
-  const api=fs.readFileSync(path.join(__dirname,'../src/api.rs'),'utf8');
-  for (const name of ['wire','fields']) {
-    assert.ok(api.includes(`.route("/protobuf-${name}.js", get(protobuf_${name}_js))`));
-    const handler=api.match(new RegExp(`async fn protobuf_${name}_js\\(\\) -> Response \\{([^]*?)\\n\\}`));
-    assert.ok(handler); assert.ok(handler[1].includes('"application/javascript; charset=utf-8"'));
-    assert.ok(handler[1].includes(`include_str!("../web/protobuf-${name}.js")`));
-  }
-});
 
 test('compact Fields spacing is scoped and header wraps', () => {
   const css=fs.readFileSync(path.join(__dirname,'../web/styles.css'),'utf8');
@@ -147,7 +138,6 @@ test('edit asset and app source guard ownership revision and framing before appl
  assert.match(app,/current !== snapshot.owner/);assert.match(app,/current.protobufEditRevision/);assert.match(app,/current.requestText !== snapshot.requestText/);
  assert.match(app,/const updated = parseEditableRawRequest\(next, current.baseRequest\)/);
  const html=fs.readFileSync(path.join(__dirname,'../web/index.html'),'utf8'); assert.ok(html.includes('/protobuf-edit.js')); assert.ok(html.indexOf('/protobuf-wire.js') < html.indexOf('/protobuf-edit.js')); assert.ok(html.indexOf('/protobuf-edit.js') < html.indexOf('/protobuf-fields.js'));
- const api=fs.readFileSync(path.join(__dirname,'../src/api.rs'),'utf8');assert.ok(api.includes('.route("/protobuf-edit.js", get(protobuf_edit_js))'));assert.ok(api.includes('include_str!("../web/protobuf-edit.js")'));
 });
 
 test('deep groups do not materialize repeated full raw hex strings',()=>{
@@ -247,10 +237,8 @@ test('MessagePack duplicate occurrence edit, width refusal, stale guard and key 
  delete global.document;
 });
 
-test('MessagePack editor script is served and loaded after reader',()=>{
- const api=fs.readFileSync('src/api.rs','utf8'), html=fs.readFileSync('web/index.html','utf8');
- assert.ok(api.includes('.route("/msgpack-editor.js", get(msgpack_editor_js))'));
- assert.ok(api.includes('include_str!("../web/msgpack-editor.js")'));
+test('MessagePack editor script is loaded after reader',()=>{
+ const html=fs.readFileSync('web/index.html','utf8');
  assert.ok(html.indexOf('/msgpack-reader.js')<html.indexOf('/msgpack-editor.js'));
  assert.ok(html.indexOf('/msgpack-editor.js')<html.indexOf('/protobuf-fields.js'));
 });

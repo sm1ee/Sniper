@@ -23,8 +23,7 @@ test('cbor MIME contextual read only and assets',()=>{
  assert.equal(fields.showFieldsButton({owner:{},views:{request:'raw'}},'request',m),true);
  assert.equal(fields.editBlockReason(m,'cbor'),'');
  assert.equal(fields.formatFromMime({headers:[{name:'Content-Type',value:'application/cbor-seq'}]}),'');
- const api=fs.readFileSync('src/api.rs','utf8'),html=fs.readFileSync('web/index.html','utf8');
- assert.match(api,/route\("\/cbor-reader.js", get\(cbor_reader_js\)\)/);assert.match(api,/include_str!\("..\/web\/cbor-reader.js"\)/);
+ const html=fs.readFileSync('web/index.html','utf8');
  assert.match(html,/script src="\/cbor-reader.js" defer/);
 });
 
@@ -63,6 +62,6 @@ test('CBOR scalar UI edits only values, blocks tag/key/chunk branches',()=>{
  assert.ok(blocked.rows.find(x=>x.field==='$[0].tagged').keyBranch);
  assert.ok(blocked.rows.find(x=>x.field==='$[1].chunk[0]').keyBranch);
  assert.ok(blocked.rows.find(x=>x.field==='$[2][0].key[0]').keyBranch);
- const api=fs.readFileSync('src/api.rs','utf8'),html=fs.readFileSync('web/index.html','utf8');
- assert.match(api,/route\("\/cbor-editor.js", get\(cbor_editor_js\)\)/);assert.match(api,/include_str!\("..\/web\/cbor-editor.js"\)/);assert.match(html,/script src="\/cbor-editor.js" defer/);
+ const html=fs.readFileSync('web/index.html','utf8');
+ assert.match(html,/script src="\/cbor-editor.js" defer/);
 });
