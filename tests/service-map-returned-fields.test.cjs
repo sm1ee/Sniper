@@ -7,7 +7,8 @@ const { loadFunctions } = require('./frontend-test-helpers.cjs');
 const { requestWithFields } = loadFunctions(['requestWithFields', 'headerValue', 'normalizedHeaders', 'headerNameEquals'], { TextEncoder, URLSearchParams });
 const json = 'application/json';
 const form = 'application/x-www-form-urlencoded';
-const fields = [['is_admin', false], ['plan', 'pro "x"']];
+// Each value is the text of it that the server gives.
+const fields = [['is_admin', 'false'], ['plan', '"pro \\"x\\""']];
 
 for (const [what, type, body, expected] of [
   ['JSON', json, '{"id": 12345678901234567890, "name": "A" }', '{"id": 12345678901234567890, "name": "A" ,"is_admin":false,"plan":"pro \\"x\\""}'],
@@ -34,7 +35,19 @@ for (const [body, expected] of [
   ['{"name":"A"}', '{"name":"A","role":"member","beta":1}'],
 ]) test(`a field goes where the answer has it: ${body.trim()}`, () => {
   const request = { headers: [{ name: 'Content-Type', value: json }], body, body_encoding: 'utf8' };
-  assert.equal(requestWithFields(request, [['role', 'member', true], ['beta', 1, false]]).body, expected);
+  assert.equal(requestWithFields(request, [['role', '"member"', true], ['beta', '1', false]]).body, expected);
+});
+
+// Written by JavaScript it is 1766580123456789000, an ID that nobody has.
+test('a number that JavaScript cannot hold goes in digit for digit', () => {
+  const owner = [['owner', '{"id":1766580123456789013}'], ['org', '9007199254740993'], ['rate', '1.0']];
+  for (const [type, body, expected] of [
+    [json, '{"name":"A"}', '{"name":"A","owner":{"id":1766580123456789013},"org":9007199254740993,"rate":1.0}'],
+    [form, 'name=A', `name=A&owner=${encodeURIComponent('{"id":1766580123456789013}')}&org=9007199254740993&rate=1.0`],
+  ]) {
+    const request = { headers: [{ name: 'Content-Type', value: type }], body, body_encoding: 'utf8' };
+    assert.equal(requestWithFields(request, owner).body, expected);
+  }
 });
 
 for (const [what, request] of [

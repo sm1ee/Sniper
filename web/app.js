@@ -27878,15 +27878,16 @@ function openLikeRequestInReplay(record, { method, path, fields, origin, request
 }
 
 // The request with these names and values in its body, which is not written
-// anew: a number too long for JavaScript would come out as another one. The
-// third of a field says that it goes beside the `user` of `{"user": {…}}`.
+// anew: a number too long for JavaScript would come out as another one. So is
+// each value the JSON text of it. The third of a field says that it goes beside
+// the `user` of `{"user": {…}}`.
 function requestWithFields(request, fields) {
   const body = request.body || "";
   const type = headerValue(request.headers, "content-type") || (body ? "" : "application/json");
   const text = request.body_encoding !== "base64" && !request.preview_truncated;
   let changed = null;
   if (text && /^application\/x-www-form-urlencoded/i.test(type)) {
-    const more = new URLSearchParams(fields.map(([name, value]) => [name, typeof value === "string" ? value : JSON.stringify(value)]));
+    const more = new URLSearchParams(fields.map(([name, value]) => [name, value.startsWith('"') ? JSON.parse(value) : value]));
     changed = body + (body ? "&" : "") + more;
   } else if (text && /json/i.test(type)) {
     let sent = {};
@@ -27899,7 +27900,7 @@ function requestWithFields(request, fields) {
         [inner[0], /\}\s*\}\s*$/, fields.filter(([, , beside]) => wrapped && !beside)],
         [sent, /\}\s*$/, fields.filter(([, , beside]) => !wrapped || beside)],
       ]) {
-        const more = some.map(([name, value]) => `${JSON.stringify(name)}:${JSON.stringify(value)}`).join(",");
+        const more = some.map(([name, value]) => `${JSON.stringify(name)}:${value}`).join(",");
         if (more) changed = changed.replace(end, (rest) => `${Object.keys(object).length ? "," : ""}${more}${rest}`);
       }
     }

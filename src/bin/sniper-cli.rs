@@ -5525,9 +5525,10 @@ fn service_map_parameters_output_schema() -> Value {
         "name":{"type":"string"},
         "rows":{"type":"integer","minimum":1,"maximum":MAX_ANSWERS},
         "value":{"description":"As the newest answer that has it shows it."},
+        "text":{"type":"string","description":"The value as JSON text, for a reader that would round a number of 64 bits."},
         "beside_wrapper":{"type":"boolean","enum":[true],"description":"The answer has it beside an object that the requests send, such as user in {\"user\": {}}, so it belongs there in a request too. Absent when it belongs in that object, or the requests send none."}
     }));
-    returned["required"] = json!(["name", "rows", "value"]);
+    returned["required"] = json!(["name", "rows", "value", "text"]);
     let mut result = service_map_object(json!({
         "schema_version":{"type":"integer","enum":[1]},
         "session_id":{"type":"string"},
@@ -25567,6 +25568,7 @@ mod tests {
             name: "is_admin".into(),
             rows: 1,
             value: json!(false),
+            text: "false".into(),
             beside_wrapper: true,
         }];
         assert!(super::validate_service_map_parameters_response(&returned, &args).is_ok());

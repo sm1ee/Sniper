@@ -3192,7 +3192,7 @@
           items: array(result.parameters).filter((item) => typeof item?.name === "string" && ["query", "form", "json", "multipart"].includes(item.location))
             .map((item) => ({ name: item.name, location: item.location, rows: count(item.rows), examples: array(item.examples).filter((value) => typeof value === "string") })),
           newest: typeof result.newest === "string" ? result.newest : null,
-          returned: array(result.returned).filter((item) => typeof item?.name === "string").map(({ name, value, beside_wrapper: beside }) => ({ name, value, beside: beside === true })),
+          returned: array(result.returned).filter((item) => typeof item?.name === "string" && typeof item.text === "string").map(({ name, text, beside_wrapper: beside }) => ({ name, text, beside: beside === true })),
         } : null;
         state.parametersError = result.available === true ? "" : array(result.reasons).includes("inactive_session") ? "Parameters are read only in the session the proxy records into." : "Parameters unavailable.";
       } catch {
@@ -4216,8 +4216,8 @@
         : state.parametersError ? `<p class="service-map-muted">${escape(state.parametersError)}</p>`
         : !result?.items.length ? `<p class="service-map-muted">No parameters in the newest ${rows(result?.rows || 0)}.</p>`
         : `<ul class="service-map-parameters">${result.items.map((item) => `<li><div><span class="service-map-parameter-name">${escape(item.name)}</span><span class="service-map-muted">${item.location} · ${rows(item.rows)}</span></div>${item.examples.length ? `<div class="service-map-parameter-values">${item.examples.map((value) => `<code>${escape(value)}</code>`).join("")}</div>` : ""}</li>`).join("")}</ul>${notes.length ? `<p class="service-map-muted">${notes.join(" · ")}.</p>` : ""}`;
-      const returned = result?.returned.length && result.newest ? `<p class="service-map-returned">Returned, never sent: ${result.returned.map(({ name, value }) =>
-        `<button class="service-map-returned-field" type="button" data-service-returned="${escape(name)}" data-service-focus="returned:${escape(name)}" aria-pressed="${returnedChosen.has(name)}" title="${escape(JSON.stringify(value))}">${escape(name)}</button>`).join(", ")}${returnedChosen.size
+      const returned = result?.returned.length && result.newest ? `<p class="service-map-returned">Returned, never sent: ${result.returned.map(({ name, text }) =>
+        `<button class="service-map-returned-field" type="button" data-service-returned="${escape(name)}" data-service-focus="returned:${escape(name)}" aria-pressed="${returnedChosen.has(name)}" title="${escape(text)}">${escape(name)}</button>`).join(", ")}${returnedChosen.size
         ? ' <button class="secondary-action" type="button" data-service-returned-replay data-service-focus="returned-replay">Open in Replay</button>' : ""}</p>` : "";
       return `<section class="service-map-parameters-section" aria-label="Parameters"><h4>Parameters</h4>${body}${returned}</section>`;
     }
@@ -4524,7 +4524,7 @@
         renderDetail();
       } else if (data.serviceReturnedReplay !== undefined) {
         const { newest, returned } = state.parameters || {}, actionId = replayActionId;
-        const fields = (returned || []).filter(({ name }) => returnedChosen.has(name)).map(({ name, value, beside }) => [name, value, beside]);
+        const fields = (returned || []).filter(({ name }) => returnedChosen.has(name)).map(({ name, text, beside }) => [name, text, beside]);
         if (fields.length) sendToReplay?.(newest, () => actionId === replayActionId && visible, { fields });
       } else if (data.serviceNotCalled !== undefined) openNotCalled(Number(data.serviceNotCalled));
       else if (data.serviceDefinition) takeDefinitionAway(data.serviceDefinition);

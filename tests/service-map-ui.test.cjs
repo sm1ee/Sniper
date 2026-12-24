@@ -3424,21 +3424,22 @@ test('what the server returns and no request sends is one line, and what is chos
   f.controller.selectOrigin(originA, 0);
   const answer = { schema_version: 1, session_id: 'session-one', available: true, origin: originA, method: 'PATCH', path: '/me', rows: 1, more_rows: false, omitted_parameters: 0,
     parameters: [{ name: 'name', location: 'json', rows: 1, examples: ['A'] }], newest: 'newest',
-    returned: [{ name: 'is_admin', rows: 2, value: false, beside_wrapper: true }, { name: '<b>role', rows: 1, value: 'member' }] };
+    returned: [{ name: 'owner_id', rows: 2, value: 1766580123456789013, text: '1766580123456789013', beside_wrapper: true }, { name: '<b>role', rows: 1, value: 'member', text: '"member"' }] };
   f.parameterRequests.at(-1).resolve(response(answer));
   await flush();
   const click = (dataset) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset }) } });
   click({ serviceDetailTab: 'apis' });
   const line = () => f.els.detail.innerHTML.match(/Returned, never sent:[^]*?<\/p>/)?.[0] || '';
-  assert.match(line(), /is_admin[^]*&lt;b&gt;role/);
+  assert.match(line(), /owner_id[^]*&lt;b&gt;role/);
+  assert.match(line(), /title="1766580123456789013"/);
   assert.doesNotMatch(line(), /Open in Replay/, 'nothing is chosen');
-  click({ serviceReturned: 'is_admin' });
-  assert.match(line(), /data-service-returned="is_admin"[^>]*aria-pressed="true"/);
+  click({ serviceReturned: 'owner_id' });
+  assert.match(line(), /data-service-returned="owner_id"[^>]*aria-pressed="true"/);
   assert.match(line(), /Open in Replay/);
   click({ serviceReturned: '<b>role' });
   click({ serviceReturnedReplay: '' });
-  assert.equal(JSON.stringify([sent[0][0], sent[0][2]]), JSON.stringify(['newest', { fields: [['is_admin', false, true], ['<b>role', 'member', false]] }]));
+  assert.equal(JSON.stringify([sent[0][0], sent[0][2]]), JSON.stringify(['newest', { fields: [['owner_id', '1766580123456789013', true], ['<b>role', '"member"', false]] }]));
   click({ serviceReturned: '<b>role' });
-  click({ serviceReturned: 'is_admin' });
+  click({ serviceReturned: 'owner_id' });
   assert.doesNotMatch(line(), /Open in Replay/);
 });
