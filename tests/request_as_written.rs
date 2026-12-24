@@ -352,6 +352,8 @@ async fn an_edited_held_request_goes_out_as_written() {
     assert!(changed.is_empty(), "{}", changed.join("\n"));
 }
 
+const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+
 /// The one rule of the session, for what it sends.
 async fn rule(state: &AppState, target: &str, search: &str, replace: &str) {
     let rule = serde_json::json!({
@@ -401,6 +403,39 @@ async fn a_rule_leaves_a_path_that_can_be_sent() {
     assert_eq!(row.status, Some(400));
 }
 
+// The relay's HTTP client puts in a Host that a rule took out, and the row has
+// what went out.
+#[tokio::test]
+async fn the_row_has_the_host_that_went_out_in_place_of_a_renamed_one() {
+    let origin = Origin::start().await;
+    let state = state("written-rule-host");
+    let session = state.session().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    tokio::spawn(serve_proxy(listener, state.clone()));
+    rule(&state, "header_name", "host", "x-old").await;
+    let host = origin.addr.to_string();
+    for headers in ["Connection: close", UPGRADE] {
+        origin.expect("all of it", OK);
+        let mut client = TcpStream::connect(proxy).await.unwrap();
+        let page = format!("GET http://{host}/a HTTP/1.1\r\nHost: {host}\r\n{headers}\r\n\r\n");
+        client.write_all(page.as_bytes()).await.unwrap();
+        while session.store.is_empty().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let row = session.store.snapshot(None).await.pop().unwrap();
+        session.store.delete_all().await.unwrap();
+        let came = origin.came().join("").to_ascii_lowercase();
+        for name in ["host", "x-old"] {
+            let line = format!("\r\n{name}: {host}\r\n");
+            assert!(came.contains(&line), "{headers}: {came}");
+        }
+        let mut listed = row.request.headers.iter();
+        let listed = listed.any(|it| it.name.eq_ignore_ascii_case("host") && it.value == host);
+        assert!(listed, "{headers}: {:?}", row.request.headers);
+    }
+}
+
 // The agent's edit of an upgrade goes where it was checked, or nowhere.
 #[tokio::test]
 async fn a_rule_does_not_move_an_upgrade_that_the_agent_edited() {
@@ -409,14 +444,13 @@ async fn a_rule_does_not_move_an_upgrade_that_the_agent_edited() {
     let proxy = proxy_that_holds(&state).await;
     let session = state.session().await;
     let host = origin.addr.to_string();
-    let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
     let elsewhere = host.replace("127.0.0.1", "localhost");
     rule(&state, "header_value", &host, &elsewhere).await;
-    for kept in [upgrade, "X-A: 1"] {
+    for kept in [UPGRADE, "X-A: 1"] {
         let text = format!("GET /edited HTTP/1.1\r\nHost: {host}\r\n{kept}\r\n\r\n");
         origin.expect("", OK);
         let (request, _) = read(&text, &host);
-        let answer = send_held_with(&state, proxy, upgrade, &request, true).await;
+        let answer = send_held_with(&state, proxy, UPGRADE, &request, true).await;
         assert!(answer.contains("somewhere else"), "{kept}: {answer}");
         assert_eq!(origin.came(), [""; 0], "{kept}");
         let row = session.store.snapshot(None).await.pop().unwrap();

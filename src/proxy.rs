@@ -6208,6 +6208,7 @@ async fn forward_websocket_request(
     }
 
     let request_headers = header_map_from_records(&forwarded_request.headers);
+    let request_headers = with_the_clients_host(request_headers, &forwarded_request, None);
     let request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
         &forwarded_request.body_bytes(),
@@ -7426,6 +7427,7 @@ async fn execute_streaming_http_exchange(
 ) -> Response<Body> {
     let request_headers =
         raw_request_headers.unwrap_or_else(|| header_map_from_records(&request.headers));
+    let request_headers = with_the_clients_host(request_headers, &request, as_written.as_ref());
     let request_body = request.body_bytes();
     let mut request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
@@ -8464,6 +8466,7 @@ async fn execute_http_exchange_with_rules(
             verbatim_header_map_from_records(&request.headers)
         }
     });
+    let request_headers = with_the_clients_host(request_headers, &request, as_written.as_ref());
     let request_body = request.body_bytes();
     let mut request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
@@ -9356,6 +9359,19 @@ fn with_host(headers: HeaderMap, authority: &str) -> HeaderMap {
     with_host.insert(HOST, host);
     with_host.extend(headers);
     with_host
+}
+
+/// The HTTP client puts in a `Host` that is missing, as where a rule took it
+/// out. It is put in here, so that the row has it too.
+fn with_the_clients_host(
+    headers: HeaderMap,
+    request: &EditableRequest,
+    as_written: Option<&AsWritten>,
+) -> HeaderMap {
+    match as_written {
+        Some(_) => headers,
+        None => with_host(headers, &request.host),
+    }
 }
 
 fn normalize_h2_cookie_headers_if_needed(
