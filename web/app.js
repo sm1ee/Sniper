@@ -11428,7 +11428,7 @@ function renderDashboard({ selectedRow = null } = {}) {
       KINDS[entry.kind] || escapeHtml(entry.kind),
       entry.status && entry.status !== "completed" ? escapeHtml(entry.status) : "", escapeHtml(entry.target),
       entry.matched != null ? `${Number(entry.matched).toLocaleString()} matched` : "",
-      escapeHtml(formatTimestamp(entry.started_at)),
+      escapeHtml(formatTimestamp(entry.started_at)).replaceAll(" ", "&nbsp;"),
     ].filter(Boolean).join(" · "));
     const findingBadges = SEVERITIES.filter((name) => overview.findings?.[name])
       .map((name) => `<span class="dashboard-severity"><span class="severity-badge severity-${name}">${severityLabel(name)}</span>${Number(overview.findings[name]).toLocaleString()}</span>`)
@@ -37683,10 +37683,10 @@ const SHORTCUT_REFERENCE = [
     ["up / down", "Previous or next request"],
     ["mod+a", "Select the whole message pane"],
   ]],
-  ["WebSocket history", [
+  ["WebSocket", [
     ["mod+r", "Send the selected frame to Replay"],
-    ["up / down", "Previous or next session or frame"],
-    ["esc", "Back from frames to sessions"],
+    ["up / down", "Previous or next connection or frame"],
+    ["esc", "Back from frames to connections"],
   ]],
   ["Intercept", [
     ["mod+enter", "Forward"],
