@@ -3339,6 +3339,12 @@ test('APIs lists what a script names and nobody called, and a row opens in Repla
   await flush();
   assert.doesNotMatch(f.els.catalog.innerHTML, /admin/);
 
+  // A list that a limit cut to nothing is not the same as none.
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  f.requests.findLast((it) => it.url.includes('not-called')).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [], partial: true }));
+  await flush();
+  assert.match(f.els.catalog.innerHTML, />No endpoints in the part that was read</);
+
   f.els.called.dispatch('click');
   assert.equal(f.els.catalog.innerHTML, calledRows);
 });
