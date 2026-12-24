@@ -1,17 +1,19 @@
 //! A Postman collection, 2.0 or 2.1. Its scripts are not run, its files are not
 //! opened, and its Authorization tab is not read.
 
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 use serde_json::{json, Value};
 use url::Url;
 
 use crate::not_called::{Described, Named};
 
-/// How long a text can get by its variables, each of which can name others,
-/// and all the requests of a file together.
+/// How long a text can get by its variables, each of which can name others.
 const MAX_TEXT_BYTES: usize = 256 * 1024;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+/// And all texts of a file together, with each step on the way to them. One
+/// without a letter takes some room too.
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const TEXT_BYTES: usize = 32;
 
 /// The variables that the collection itself has.
 type Variables = HashMap<String, String>;
@@ -29,7 +31,7 @@ pub(super) fn read(file: &Value, place: impl Fn(&str) -> Option<Url>) -> (Vec<Na
             Some((name.to_string(), plain(&it["value"])))
         })
         .collect();
-    let (mut named, mut unread, mut left) = (Vec::new(), 0, MAX_BYTES);
+    let (mut named, mut unread, left) = (Vec::new(), 0, Cell::new(MAX_BYTES));
     let mut items: Vec<_> = list(&file["item"]).collect();
     items.reverse();
     while let Some(item) = items.pop() {
@@ -38,17 +40,8 @@ pub(super) fn read(file: &Value, place: impl Fn(&str) -> Option<Url>) -> (Vec<Na
             items.extend(list(&item["item"]));
             items[at..].reverse();
         } else {
-            let read = endpoint(&item["request"], &variables, &place);
-            let size = |it: &Named| {
-                it.request
-                    .as_ref()
-                    .map_or(0, |it| it.path.len() + it.body.len())
-            };
-            match read.filter(|it| size(it) <= left) {
-                Some(it) => {
-                    left -= size(&it);
-                    named.push(it);
-                }
+            match endpoint(&item["request"], &variables, &left, &place) {
+                Some(it) => named.push(it),
                 None => unread += 1,
             }
         }
@@ -56,19 +49,21 @@ pub(super) fn read(file: &Value, place: impl Fn(&str) -> Option<Url>) -> (Vec<Na
     (named, unread)
 }
 
+/// None too when its texts are longer than what is `left` for the file.
 fn endpoint(
     request: &Value,
     variables: &Variables,
+    left: &Cell<usize>,
     place: &impl Fn(&str) -> Option<Url>,
 ) -> Option<Named> {
-    let fill = |value: &Value| filled(plain(value), variables);
+    let fill = |value: &Value| filled(plain(value), variables, left);
     // A request can be its URL alone, and a URL its text.
     let url = if request.is_string() {
         request
     } else {
         &request["url"]
     };
-    let text = fill(if url.is_string() { url } else { &url["raw"] });
+    let text = fill(if url.is_string() { url } else { &url["raw"] })?;
     let text = text.trim().split('#').next().unwrap_or_default();
     if text.is_empty() {
         return None;
@@ -87,27 +82,41 @@ fn endpoint(
     };
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     // `:id` is a value that the collection can have.
+    let mut own: HashMap<&str, &Value> = HashMap::new();
+    for it in list(&url["variable"]) {
+        own.entry(it["key"].as_str().unwrap_or_default())
+            .or_insert(&it["value"]);
+    }
     let values = |part: &str, or: &dyn Fn(&str) -> String| {
         let Some(name) = part.strip_prefix(':').filter(|name| !name.is_empty()) else {
-            return part.to_string();
+            return Some(part.to_string());
         };
-        let value = list(&url["variable"]).find(|it| it["key"] == name);
-        let value = value.map(|it| fill(&it["value"])).unwrap_or_default();
-        if value.is_empty() {
+        let value = match own.get(name) {
+            Some(value) => fill(value)?,
+            None => String::new(),
+        };
+        Some(if value.is_empty() {
             format!("{{{name}}}")
         } else {
             or(&value)
-        }
+        })
     };
     let shape = |part: &str| values(part, &|_| format!("{{{}}}", &part[1..]));
     let value = |part: &str| values(part, &str::to_string);
-    let join = |of: &dyn Fn(&str) -> String| path.split('/').map(of).collect::<Vec<_>>().join("/");
+    let join = |of: &dyn Fn(&str) -> Option<String>| {
+        Some(
+            path.split('/')
+                .map(of)
+                .collect::<Option<Vec<_>>>()?
+                .join("/"),
+        )
+    };
 
     let method = request["method"].as_str().filter(|it| !it.is_empty());
-    let method = fill(&json!(method.unwrap_or("GET")));
-    let mut named = Named::described(&address, &join(&shape), &method)?;
+    let method = fill(&json!(method.unwrap_or("GET")))?;
+    let mut named = Named::described(&address, &join(&shape)?, &method)?;
     let mut sent = Described {
-        path: Named::described(&address, &join(&value), &method)?
+        path: Named::described(&address, &join(&value)?, &method)?
             .path()
             .to_string(),
         ..Described::default()
@@ -119,11 +128,12 @@ fn endpoint(
     let is_on = |it: &&Value| it["disabled"] != true;
     if let Some(lines) = request["header"].as_str() {
         for (name, value) in lines.lines().filter_map(|line| line.split_once(':')) {
-            sent.push_header(name.trim(), &filled(value.to_string(), variables));
+            let value = filled(value.to_string(), variables, left)?;
+            sent.push_header(name.trim(), &value);
         }
     }
     for header in list(&request["header"]).filter(is_on) {
-        sent.push_header(&fill(&header["key"]), &fill(&header["value"]));
+        sent.push_header(&fill(&header["key"])?, &fill(&header["value"])?);
     }
     let body = &request["body"];
     let mode = body["mode"].as_str().unwrap_or_default();
@@ -133,30 +143,29 @@ fn endpoint(
         .any(|it| it.name.eq_ignore_ascii_case("content-type"));
     match mode {
         "raw" => {
-            sent.body = fill(&body["raw"]);
+            sent.body = fill(&body["raw"])?;
             if !has_kind && body.pointer("/options/raw/language") == Some(&json!("json")) {
                 sent.push_header("Content-Type", "application/json");
             }
         }
         "graphql" => {
-            let variables = fill(&body["graphql"]["variables"]);
+            let variables = fill(&body["graphql"]["variables"])?;
             let variables: Value = serde_json::from_str(&variables).unwrap_or(json!({}));
-            let body = json!({ "query": fill(&body["graphql"]["query"]), "variables": variables });
+            let body = json!({ "query": fill(&body["graphql"]["query"])?, "variables": variables });
             sent.body = body.to_string();
             if !has_kind {
                 sent.push_header("Content-Type", "application/json");
             }
         }
         "urlencoded" | "formdata" => {
-            let fields: Vec<_> = list(&body[mode])
-                .filter(is_on)
-                .map(|it| {
-                    (
-                        fill(&it["key"]),
-                        (it["type"] != "file").then(|| fill(&it["value"])),
-                    )
-                })
-                .collect();
+            let fields = list(&body[mode]).filter(is_on).map(|it| {
+                let value = match it["type"] == "file" {
+                    true => None,
+                    false => Some(fill(&it["value"])?),
+                };
+                Some((fill(&it["key"])?, value))
+            });
+            let fields: Vec<_> = fields.collect::<Option<_>>()?;
             sent.headers
                 .retain(|it| !it.name.eq_ignore_ascii_case("content-type"));
             sent.set_form(mode == "formdata", &fields);
@@ -168,7 +177,7 @@ fn endpoint(
 }
 
 /// With the variables that the collection has. Any other stays as it is.
-fn filled(mut text: String, variables: &Variables) -> String {
+fn filled(mut text: String, variables: &Variables, left: &Cell<usize>) -> Option<String> {
     // A value can name another.
     for _ in 0..5 {
         let (mut whole, mut rest, mut is_done) = (String::new(), text.as_str(), true);
@@ -187,12 +196,18 @@ fn filled(mut text: String, variables: &Variables) -> String {
             rest = &rest[end + 2..];
         }
         whole += rest;
+        let Some(rest) = left.get().checked_sub(whole.len() + TEXT_BYTES) else {
+            // A shorter one may still find room, but not after any number.
+            left.set(left.get().saturating_sub(MAX_TEXT_BYTES));
+            return None;
+        };
+        left.set(rest);
         text = whole;
         if is_done {
             break;
         }
     }
-    text
+    Some(text)
 }
 
 fn list(value: &Value) -> impl Iterator<Item = &Value> {
@@ -279,6 +294,74 @@ mod tests {
         ));
         assert!(!shown[3].contains("passwd") && shown[3].contains("filename=\"file\""));
         assert_eq!(shown[4], "GET http://localhost:3000/plain -> /plain ");
+    }
+
+    // One long variable can stand in any number of places of a request.
+    #[test]
+    fn a_collection_makes_no_more_text_than_its_limit() {
+        let variables = HashMap::from([("v".to_string(), "x".repeat(200_000))]);
+        let fields = |mode: &str| {
+            let fields = vec![json!({ "key": "a", "value": "{{v}}" }); 500];
+            json!({ "url": "http://example.com/", "body": { "mode": mode, mode: fields } })
+        };
+        for (why, request) in [
+            (
+                "its headers",
+                json!({ "url": "http://example.com/", "header": vec![json!({ "key": "a", "value": "{{v}}" }); 500] }),
+            ),
+            (
+                "its headers as text",
+                json!({ "url": "http://example.com/", "header": "a: {{v}}\n".repeat(500) }),
+            ),
+            (
+                "its path",
+                json!({ "url": {
+                    "raw": format!("http://example.com{}", "/:a".repeat(500)),
+                    "variable": [{ "key": "a", "value": "{{v}}" }],
+                } }),
+            ),
+            ("its form", fields("urlencoded")),
+            ("its form in parts", fields("formdata")),
+            (
+                "fields without a text",
+                json!({ "url": "http://example.com/", "body": {
+                    "mode": "formdata", "formdata": vec![json!({}); 1_000_000],
+                } }),
+            ),
+        ] {
+            let left = Cell::new(MAX_BYTES);
+            let made = endpoint(&request, &variables, &left, &|_| None);
+            let size = made.map_or(0, |it| it.request.unwrap().size());
+            assert!(size < 2 * MAX_BYTES, "{why}: {size}");
+            assert!(left.get() < MAX_BYTES / 2, "{why}");
+        }
+        // One that has no room leaves it to the others.
+        let raw = "x".repeat(MAX_BYTES);
+        let (shown, unread) = shown(
+            json!([
+                { "request": { "url": "http://example.com/", "body": { "mode": "raw", "raw": raw } } },
+                { "request": "http://example.com/plain" },
+            ]),
+            None,
+        );
+        assert_eq!((shown.len(), unread), (1, 1));
+    }
+
+    #[test]
+    fn the_values_of_a_path_are_found_without_reading_all_for_each() {
+        let all = |one: &dyn Fn(usize) -> String| (0..60_000).map(one).collect::<String>();
+        let variables: Vec<_> = (0..60_000)
+            .map(|at| json!({ "key": format!("a{at}"), "value": "1" }))
+            .collect();
+        let raw = format!("http://example.com{}", all(&|at| format!("/:a{at}")));
+        let request = json!({ "url": { "raw": raw, "variable": variables } });
+        let (send, came) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (shown, _) = shown(json!([{ "request": request }]), None);
+            let _ = send.send(shown[0].ends_with("/1/1/1 "));
+        });
+        let wait = std::time::Duration::from_secs(30);
+        assert!(came.recv_timeout(wait).expect("it takes too long"));
     }
 
     #[test]
