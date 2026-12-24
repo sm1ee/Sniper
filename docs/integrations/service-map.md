@@ -211,10 +211,13 @@ running anything. It reads licence banners and runtime values in scripts
 hosts). An asset's products go to the page that loaded it (its Referer) when
 that page is in the map, so a CDN bundle names the page's framework.
 
-One map reads the bodies of at most 256 rows, 32 MiB in all, and later reads
-continue with the rest. Products can therefore keep appearing after
-`snapshot.complete` is true. The inspector lists them under **Front-end**, and
-the API and the CLI carry `front_technologies`, at most 32 per origin.
+One map reads bodies for up to a second, the GUI's first one for 0.1 seconds,
+and later reads continue with the rest. Products can therefore keep appearing
+after `snapshot.complete` is true. A read of every row says how many bodies are
+left in the `x-sniper-service-map-waiting` header. The GUI shows that number
+above the map and reads on until none is left. The inspector lists products
+under **Front-end**, and the API and the CLI carry `front_technologies`, at most
+32 per origin.
 
 ## Server technologies and exposures
 

@@ -119,11 +119,15 @@
     } catch (_) { return ""; }
   }
   const MAP_ERROR_HEADER = "x-sniper-service-map-error";
+  // Script and page bodies that the server has yet to read for the whole map.
+  const MAP_WAITING_HEADER = "x-sniper-service-map-waiting";
   const SWAGGER_EDITOR_URL = "https://editor.swagger.io/";
   // Busy answers in a row before refresh pauses; the server waits up to 20 s
   // for the running read before each.
   const MAX_BUSY_RETRIES = 5;
   const AUTO_REFRESH_MS = 5000;
+  // While bodies wait, each map reads more of them, so the next is asked for soon.
+  const READ_ON_MS = 200;
   const MAP_FAILURES = new Map([
     ["busy", { status: 429, message: "Service map is busy." }],
     ["scope_work_limit", { status: 422, message: "Scope matching exceeded the service map work limit. Simplify scope rules or use a smaller CLI --max-records window." }],
@@ -1972,7 +1976,7 @@
       parameters: null, parametersKey: null, parametersLoading: false, parametersError: "", parametersRequestId: 0, busyRetries: 0,
       advisories: new Map(),
       htmlGenerators: null, htmlGeneratorsLoading: false, htmlGeneratorsError: "", htmlGeneratorsRequestId: 0, htmlGeneratorsSource: null,
-      inactiveSessionId: null, historyVersion: 0, stale: false, anchorOrigin: null, modeNotice: "", zoomScale: 1,
+      inactiveSessionId: null, waitingBodies: 0, historyVersion: 0, stale: false, anchorOrigin: null, modeNotice: "", zoomScale: 1,
       flowOrigin: null, flow: null, flowLoading: false, flowError: "", flowRequestId: 0,
       showNotCalled: false, notCalled: null, notCalledError: "", scriptsSaid: "",
     };
@@ -2040,7 +2044,7 @@
       refreshTimer = root.setTimeout(() => {
         refreshTimer = null;
         refresh();
-      }, AUTO_REFRESH_MS);
+      }, state.waitingBodies ? READ_ON_MS : AUTO_REFRESH_MS);
     }
     function suspendRefresh() {
       copyActionId += 1;
@@ -2967,7 +2971,7 @@
       Object.assign(state, { flowOrigin: null, flow: null, flowLoading: false, flowError: "", notCalled: null, scriptsSaid: "" });
       gettingScripts?.abort();
       gettingScripts = null;
-      Object.assign(state, { sessionId: getSessionId(), snapshot: null, snapshotTag: null, order: [], selectedOrigin: null, selectedClient: null, selectedSite: null,
+      Object.assign(state, { sessionId: getSessionId(), snapshot: null, snapshotTag: null, waitingBodies: 0, order: [], selectedOrigin: null, selectedClient: null, selectedSite: null,
         inactiveSessionId: null, selectionInitialized: false, endpointIndex: null, endpointSelection: null, endpointMethod: "", endpointPath: "", productId: "", productVersion: "", pageAnchor: null, detailPageAnchor: null, expandedEndpointGroups: new Set(), loading: false, backgroundLoading: false, error: "", refreshPaused: false, page: 0, detailPage: 0, stale: false, anchorOrigin: null, modeNotice: "", zoomScale: 1 });
       render();
       scheduleAutomaticRefresh();
@@ -3308,7 +3312,7 @@
         // unchanged or recent whole-history map from its cache. A history event
         // bypasses the build-cost cooldown without the manual Reload's resets;
         // fresh=true still reuses a complete, unchanged map. Clean polls keep
-        // progressing body enrichment, whose completion is private to the cache
+        // progressing body enrichment, whose completion the header alone says
         // and is deliberately not inferred from snapshot.complete (display caps).
         const params = new URLSearchParams({ ...filterQuery, session_id: sessionId, in_scope_only: String(scopeOnly), all_rows: "true", ...(force || !state.snapshot || state.stale ? { fresh: "true" } : {}) });
         // The map asks again every five seconds and is mostly answered with
@@ -3324,6 +3328,7 @@
         const snapshot = unchanged ? state.snapshot : normalizeSnapshot(await response.json(), sessionId);
         const snapshotTag = unchanged ? state.snapshotTag : response.headers?.get?.("etag") || null;
         if (!current()) return false;
+        state.waitingBodies = count(Number(response.headers?.get?.(MAP_WAITING_HEADER)));
         if (!force && !state.stale && historyVersion === state.historyVersion
           && typeof snapshot.snapshot.id === "string" && snapshot.snapshot.id
           && snapshot.snapshot.id === state.snapshot?.snapshot.id
@@ -3424,6 +3429,7 @@
         // Polling, visibility and event reconnects must not turn a bounded
         // failure into an automatic retry loop, including with older servers.
         state.refreshPaused = true;
+        state.waitingBodies = 0;
         state.stale = true;
         state.error = failure?.message || (state.snapshot ? "Reload failed." : "Could not load the service map.");
         render();
@@ -3749,10 +3755,12 @@
         ? `${state.error} Automatic refresh paused. ${snapshot ? "Showing the previous snapshot as stale; use Reload to retry." : "Use Reload to retry."}` : state.error;
       if (activeInspectionsBlocked()) status += ` · ${INACTIVE_SESSION_NOTICE}`;
       els.status.textContent = error ? `${error}${snapshot ? ` ${status}` : ""}` : status;
-      // Above the map, only what needs attention: an error, or the first load.
-      // Counts, coverage and windows stay under Details.
+      // Above the map, only what needs attention: an error, the first load, or
+      // that products may still be missing. Counts, coverage and windows stay
+      // under Details.
       if (els.alert) {
-        const alert = error || (state.loading && !snapshot ? "Loading retained HTTP metadata…" : "");
+        const alert = error || (state.loading && !snapshot ? "Loading retained HTTP metadata…"
+          : snapshot && state.waitingBodies ? `Reading responses… ${state.waitingBodies.toLocaleString()} left` : "");
         els.alert.textContent = alert;
         els.alert.classList.toggle("hidden", !alert);
         els.alert.classList.toggle("service-map-error", !!state.error);

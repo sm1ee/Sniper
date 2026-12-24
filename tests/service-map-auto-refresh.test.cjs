@@ -130,6 +130,28 @@ test('clean cached snapshots preserve DOM, selection, scroll and filters while c
   f.controller.destroy();
 });
 
+test('a map that is not whole yet says so and is asked for again soon; a whole one every five seconds', async () => {
+  const f = fixture();
+  f.els.alert = node();
+  const answer = (rows, waiting) => ({ ...response(snapshot(`map-${rows}`, rows)), headers: { get: name => name === 'x-sniper-service-map-waiting' ? waiting : null } });
+  await f.advance(5000); f.maps().at(-1).resolve(answer(1, '12345')); await tick();
+  assert.equal(f.els.alert.textContent, 'Reading responses… 12,345 left');
+  assert.equal(f.els.alert.classList.contains('hidden'), false);
+  await f.advance(200); assert.equal(f.maps().length, 2, 'the next map reads the rest');
+  assert.equal(f.els.alert.textContent, 'Reading responses… 12,345 left', 'and the line stays meanwhile');
+  f.maps().at(-1).resolve(answer(2, null)); await tick();
+  assert.equal(f.els.alert.textContent, '');
+  assert.equal(f.els.alert.classList.contains('hidden'), true);
+  await f.advance(4999); assert.equal(f.maps().length, 2);
+  await f.advance(1); assert.equal(f.maps().length, 3);
+  // A failed read says so itself, and is no reason to ask again soon.
+  f.maps().at(-1).resolve(answer(3, '7')); await tick();
+  await f.advance(200); f.maps().at(-1).resolve(fail()); await tick();
+  assert.doesNotMatch(f.els.alert.textContent, /Reading/);
+  assert.equal(f.state.waitingBodies, 0);
+  f.controller.destroy();
+});
+
 for (const boundary of ['document', 'page', 'tool', 'view', 'destroy']) test(`${boundary} transition cancels old timer/read and prevents late publication`, async () => {
   const f = fixture(); await f.load(); await f.advance(5000); const old = f.maps().at(-1), previous = f.state.snapshot;
   if (boundary === 'document') f.visibility(true);

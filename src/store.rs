@@ -1048,17 +1048,14 @@ impl LibraryCaches {
     }
 }
 
-/// Body reads one map may make; a row past it waits for a later map.
+/// Bodies still in memory that one map may copy; a row past it waits for a
+/// later map.
 #[derive(Default)]
 struct LibraryBudget {
-    reads: usize,
     bytes: usize,
-    exhausted: bool,
+    waiting: usize,
 }
 
-/// The libraries a script or page row declares when read before (`Ok`); or,
-/// within the budget, how to read them (`Err`); None when the row declares
-/// nothing to read, or must wait for a later map.
 /// Below this many pending bodies one thread reads them faster than starting
 /// the others.
 const PARALLEL_LIBRARY_READS_MIN: usize = 64;
@@ -1099,6 +1096,9 @@ fn summarize_records(entries: &[TransactionRecord]) -> Vec<CachedSummary> {
     })
 }
 
+/// The libraries a script or page row declares when read before (`Ok`); or,
+/// within the budget, how to read them (`Err`); None when the row declares
+/// nothing to read, or must wait for a later map.
 fn library_lookup(
     inner: &StoreInner,
     caches: &mut LibraryCaches,
@@ -1108,7 +1108,7 @@ fn library_lookup(
     use crate::{
         service_map::EvidenceKey,
         service_map_body::BodySource,
-        service_map_libraries::{kind, MAX_BYTES_PER_MAP, MAX_READS, MAX_ROW_BYTES},
+        service_map_libraries::{kind, MAX_BYTES_PER_MAP, MAX_ROW_BYTES},
     };
     let body_kind = kind(row)?;
     let key = EvidenceKey::parse(&row.evidence_id)?;
@@ -1133,19 +1133,15 @@ fn library_lookup(
     if locator.is_some_and(|locator| locator.len as usize > MAX_ROW_BYTES) {
         return None;
     }
-    let size = locator.map_or(response.body_preview.len().min(MAX_ROW_BYTES), |l| {
-        l.len as usize
-    });
-    if budget.reads >= MAX_READS || budget.bytes + size > MAX_BYTES_PER_MAP {
-        budget.exhausted = true;
-        return None;
-    }
-    budget.reads += 1;
-    budget.bytes += size;
     let source = match locator {
         Some(locator) => LibrarySource::Retained(locator, inner.file_generation),
         None => {
             let mut end = response.body_preview.len().min(MAX_ROW_BYTES);
+            if budget.bytes + end > MAX_BYTES_PER_MAP {
+                budget.waiting += 1;
+                return None;
+            }
+            budget.bytes += end;
             if response.body_encoding == crate::model::BodyEncoding::Base64 {
                 // Whole base64 quanta only, so the copy still decodes.
                 end -= end % 4;
@@ -1193,6 +1189,15 @@ fn note_folded(
     }
     read.truncate(8_192);
 }
+
+/// How long one map reads bodies that no map read before. The window shows
+/// nothing yet while it waits for its first map; for the next ones it has a map,
+/// and the longer each reads, the fewer times the rows are folded until every
+/// body is read. A test reads them all, however busy its machine.
+pub(crate) const FIRST_LIBRARY_READS: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 30_000 } else { 100 });
+pub(crate) const MORE_LIBRARY_READS: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 30_000 } else { 1_000 });
 
 /// Where the rows a whole-history read has yet to fold end, after rows were
 /// removed: at the oldest of the last rows it read that is still retained, found
@@ -2189,7 +2194,8 @@ impl TransactionStore {
             self.service_map_snapshot_locked(&inner, session_id, max_records, catalog, filters);
         let pending = self.cached_library_versions(&inner, &mut snapshot);
         drop(inner);
-        self.read_library_versions(&mut snapshot, pending);
+        // Who reads a window of the rows, as the CLI does, need not ask again.
+        self.read_library_versions(&mut snapshot, pending, MORE_LIBRARY_READS);
         (snapshot, epoch)
     }
 
@@ -2219,73 +2225,76 @@ impl TransactionStore {
         &self,
         snapshot: &mut crate::service_map::MetadataSnapshot,
         pending: Vec<(usize, PendingLibrary)>,
+        read_for: std::time::Duration,
     ) {
-        if pending.is_empty() {
-            return;
-        }
-        let mut file = self.transactions_file();
         let (rows, items): (Vec<_>, Vec<_>) = pending.into_iter().unzip();
-        for (row_index, found) in rows.into_iter().zip(self.read_libraries(&mut file, items)) {
+        for (row_index, found) in rows.into_iter().zip(self.read_libraries(items, read_for)) {
             if let Some(found) = found {
                 merge_libraries(&mut snapshot.rows[row_index].libraries, found);
             }
         }
     }
 
-    /// The libraries of each pending body, in order. Reading and searching
-    /// the bodies is most of a map's first build after a session opens, and
-    /// each body stands alone: a large batch is read on every core, each
-    /// worker with its own handle on the file.
+    /// The libraries of each pending body, in order; None for one that waits for
+    /// a later map, as `read_for` was over or a save moved it meanwhile. Reading
+    /// and searching the bodies is most of a map's first builds after a session
+    /// opens, and each body stands alone: several threads read them, each with
+    /// its own handle on the file.
     fn read_libraries(
         &self,
-        file: &mut Option<fs::File>,
         items: Vec<PendingLibrary>,
+        read_for: std::time::Duration,
     ) -> Vec<Option<Vec<crate::service_map_libraries::Detection>>> {
-        let threads = std::thread::available_parallelism()
-            .map(|count| count.get())
-            .unwrap_or(1);
-        if threads < 2 || items.len() < PARALLEL_LIBRARY_READS_MIN {
-            return items
-                .into_iter()
-                .map(|item| self.read_library(file, item))
-                .collect();
+        let mut read: Vec<_> = items.iter().map(|_| None).collect();
+        if items.is_empty() {
+            return read;
         }
-        let per_worker = items.len().div_ceil(threads);
-        let mut items = items.into_iter();
-        let mut chunks = Vec::with_capacity(threads);
-        loop {
-            let chunk: Vec<_> = items.by_ref().take(per_worker).collect();
-            if chunk.is_empty() {
-                break;
+        // As `visit_records`: the proxy and the window go on.
+        let threads = if items.len() < PARALLEL_LIBRARY_READS_MIN {
+            1
+        } else {
+            thread::available_parallelism().map_or(2, |all| (all.get() / 2).clamp(2, 4))
+        };
+        let started = std::time::Instant::now();
+        let items = Mutex::new(items.into_iter().enumerate());
+        let work = || {
+            let mut file = self.transactions_file();
+            let mut found = Vec::new();
+            loop {
+                // A row that was taken is read: those left for a later map are
+                // older than these, so that the evidence keeps its order.
+                let Some((at, item)) = items.lock().unwrap().next() else {
+                    return found;
+                };
+                found.push((at, self.read_library(&mut file, item)));
+                // The first body waits for the rules to be made ready.
+                if found.len() >= 8 && started.elapsed() >= read_for {
+                    return found;
+                }
             }
-            chunks.push(chunk);
-        }
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = chunks
-                .into_iter()
-                .map(|chunk| {
-                    scope.spawn(move || {
-                        let mut file = self.transactions_file();
-                        chunk
-                            .into_iter()
-                            .map(|item| self.read_library(&mut file, item))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|handle| {
-                    handle
+        };
+        let found = thread::scope(|scope| {
+            let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+            let mut found = work();
+            for other in others {
+                found.extend(
+                    other
                         .join()
-                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                })
-                .collect()
-        })
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                );
+            }
+            found
+        });
+        for (at, found) in found {
+            read[at] = found;
+        }
+        read
     }
 
     /// Scans a copied or retained body without the store lock. A retained row
-    /// must still own its locator in this file, as for a body inspection.
+    /// must still own its locator in this file, as for a body inspection: None
+    /// when it does not, and a later map finds where it is now. A body that
+    /// cannot be read declares nothing, or maps would ask for it for ever.
     fn read_library(
         &self,
         file: &mut Option<fs::File>,
@@ -2294,9 +2303,8 @@ impl TransactionStore {
         use crate::service_map_libraries::{detect, drop_library_source_map, read_body, scan_text};
         use rsa::sha2::{Digest, Sha256};
         let body = match item.source {
-            LibrarySource::Resident(body, encoding) => scan_text(body, encoding)?,
+            LibrarySource::Resident(body, encoding) => scan_text(body, encoding),
             LibrarySource::Retained(locator, file_generation) => {
-                let file = file.as_mut()?;
                 validate_service_map_body_locator(
                     &self.inner.blocking_read(),
                     &item.key,
@@ -2304,17 +2312,22 @@ impl TransactionStore {
                     locator,
                 )
                 .ok()?;
-                read_body(file, locator, item.key.record_id)?
+                let Some(file) = file else {
+                    return Some(Vec::new());
+                };
+                read_body(file, locator, item.key.record_id)
             }
         };
-        // Hash only the budgeted scan text, after validating and reading this
-        // row's own body. Repeated content skips detection, never verification.
-        let body_key = (item.kind, Sha256::digest(body.as_bytes()).into());
-        let cached = self.library_caches().bodies.get(&body_key).cloned();
-        let mut found = cached.unwrap_or_else(|| {
-            let found = detect(&body, item.kind);
-            self.library_caches().bodies.insert(body_key, found.clone());
-            found
+        let mut found = body.map_or_else(Vec::new, |body| {
+            // Hash only the budgeted scan text, after validating and reading this
+            // row's own body. Repeated content skips detection, never verification.
+            let body_key = (item.kind, Sha256::digest(body.as_bytes()).into());
+            let cached = self.library_caches().bodies.get(&body_key).cloned();
+            cached.unwrap_or_else(|| {
+                let found = detect(&body, item.kind);
+                self.library_caches().bodies.insert(body_key, found.clone());
+                found
+            })
         });
         // This suppression depends on the file name, not just its contents.
         drop_library_source_map(&mut found, &item.url);
@@ -2412,10 +2425,10 @@ impl TransactionStore {
     /// updates during the read wait for the next map. Retention at its limit
     /// removes a row with every capture, which moves the rows not yet read, so
     /// the read continues below the oldest row it read that is still retained;
-    /// only losing all of the last rows it read ends it as HistoryChanged. The flag says
-    /// whether every script and page body was read, or some wait for a later map.
+    /// only losing all of the last rows it read ends it as HistoryChanged. The
+    /// number says how many script and page bodies wait for a later map.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn service_map_all_rows_blocking(
+    pub(crate) fn service_map_all_rows(
         &self,
         session_id: Uuid,
         catalog: crate::service_map_technology::CatalogVersion,
@@ -2424,7 +2437,8 @@ impl TransactionStore {
         origin_filter: Option<String>,
         include: &[String],
         exclude: &[String],
-    ) -> Result<(crate::service_map::ServiceMap, bool), ServiceMapStreamError> {
+        read_for: std::time::Duration,
+    ) -> Result<(crate::service_map::ServiceMap, usize), ServiceMapStreamError> {
         use crate::service_map::{
             evidence_id, library_page, project_record, project_record_for_catalog, BoundedScope,
             MapBuilder, MetadataSnapshot,
@@ -2596,23 +2610,49 @@ impl TransactionStore {
             note_folded(&mut read, &inner, from..next);
             next = from;
         }
-        let mut file = self.transactions_file();
         let (items, rows): (Vec<_>, Vec<_>) = pending
             .into_iter()
             .map(|(item, page, origin, evidence, found)| (item, (page, origin, evidence, found)))
             .unzip();
         for ((page, origin, evidence, mut found), more) in
-            rows.into_iter().zip(self.read_libraries(&mut file, items))
+            rows.into_iter().zip(self.read_libraries(items, read_for))
         {
-            if let Some(more) = more {
-                merge_libraries(&mut found, more);
+            match more {
+                Some(more) => merge_libraries(&mut found, more),
+                None => budget.waiting += 1,
             }
             builder.add_libraries(page, origin, found, evidence);
         }
         Ok((
             builder.finish(session_id, meta, retained.max(1)),
-            !budget.exhausted,
+            budget.waiting,
         ))
+    }
+
+    /// `service_map_all_rows`, for as long as it takes, and whether it read all.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn service_map_all_rows_blocking(
+        &self,
+        session_id: Uuid,
+        catalog: crate::service_map_technology::CatalogVersion,
+        filters: &ListFilters,
+        in_scope_only: bool,
+        origin_filter: Option<String>,
+        include: &[String],
+        exclude: &[String],
+    ) -> Result<(crate::service_map::ServiceMap, bool), ServiceMapStreamError> {
+        self.service_map_all_rows(
+            session_id,
+            catalog,
+            filters,
+            in_scope_only,
+            origin_filter,
+            include,
+            exclude,
+            std::time::Duration::from_secs(30),
+        )
+        .map(|(map, waiting)| (map, waiting == 0))
     }
 
     /// A whole-history map from the last read with the same key, when history
@@ -2620,7 +2660,8 @@ impl TransactionStore {
     /// rebuilt no more often than four times its build time, at least every
     /// 1.2 seconds' poll, unless the caller asks for a fresh map. Retention at
     /// its limit removes a row with every capture, so a recent map is served
-    /// whatever changed, and shows rows removed since until the next.
+    /// whatever changed, and shows rows removed since until the next. A map that
+    /// some bodies still wait for is never served again: the next reads them.
     #[cfg(test)]
     pub(crate) fn cached_service_map(&self, key: &str, fresh: bool) -> Option<bytes::Bytes> {
         self.cached_service_map_with_etag(key, fresh)
@@ -2637,8 +2678,10 @@ impl TransactionStore {
             .service_map_result
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let cached = cache.as_ref().filter(|cached| cached.key == key)?;
-        let unchanged = cached.complete && cached.token == token;
+        let cached = cache
+            .as_ref()
+            .filter(|cached| cached.key == key && cached.complete)?;
+        let unchanged = cached.token == token;
         let recent = !fresh
             && cached.built.elapsed()
                 < (cached.cost * 4).max(std::time::Duration::from_millis(1_200));
@@ -9363,6 +9406,81 @@ pub(crate) mod tests {
                     "{build} map: a row over the cap is never read, so no map waits for it"
                 );
             }
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        // A save that puts its file in place while a map reads the bodies left the
+        // rest of them unread, and the map still counted as whole.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_map_made_during_a_save_counts_the_bodies_it_left_out() {
+            let page = r#"<meta name="generator" content="WordPress 6.5.2">"#;
+            let rows: Vec<_> = (1..=100).map(|it| body_record(page, it)).collect();
+            let (store, dir) = fixture_store(&rows, true).await;
+            let locators = store.inner.read().await.locators.clone();
+            let read = store.clone();
+            let maps = tokio::task::spawn_blocking(move || {
+                for _ in 0..20 {
+                    *read.library_caches() = LibraryCaches::default();
+                    let (map, waiting) = read
+                        .service_map_all_rows(
+                            Uuid::new_v4(),
+                            crate::service_map_technology::CatalogVersion::V2,
+                            &ListFilters::default(),
+                            false,
+                            None,
+                            &[],
+                            &[],
+                            std::time::Duration::from_secs(30),
+                        )
+                        .unwrap();
+                    let found = &map.origins[0].front_technologies;
+                    assert_eq!(found.first().map_or(0, |it| it.row_count) + waiting, 100);
+                }
+            });
+            while !maps.is_finished() {
+                store.adopt_written_locators(locators.clone()).await;
+                tokio::task::yield_now().await;
+            }
+            maps.await.unwrap();
+            drop(store);
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        // One that cannot be read at all must not wait, or no map is ever whole.
+        #[tokio::test]
+        async fn a_body_that_a_save_moved_waits_and_a_damaged_one_does_not() {
+            let (store, dir) = fixture_store(&[body_record("<p>", 1)], true).await;
+            let id = token(&store, Uuid::new_v4(), 1).await;
+            let file = dir.join("transactions.ndjson");
+            fs::write(
+                &file,
+                vec![b'x'; fs::metadata(&file).unwrap().len() as usize],
+            )
+            .unwrap();
+            let read = store.clone();
+            tokio::task::spawn_blocking(move || {
+                let key = crate::service_map::EvidenceKey::parse(&id).unwrap();
+                let row = (key.record_id, key.revision);
+                let (locator, generation) = {
+                    let inner = read.inner.blocking_read();
+                    (inner.locators[&key.record_id], inner.file_generation)
+                };
+                let found = |generation| {
+                    let item = PendingLibrary {
+                        key: crate::service_map::EvidenceKey::parse(&id).unwrap(),
+                        kind: crate::service_map_libraries::Kind::Page,
+                        url: "https://source.example.com/".into(),
+                        source: LibrarySource::Retained(locator, generation),
+                    };
+                    let found = read.read_libraries(vec![item], std::time::Duration::ZERO);
+                    (found, read.library_caches().rows.contains_key(&row))
+                };
+                assert_eq!(found(Uuid::new_v4()), (vec![None], false), "moved");
+                assert_eq!(found(generation), (vec![Some(vec![])], true), "damaged");
+            })
+            .await
+            .unwrap();
             drop(store);
             fs::remove_dir_all(dir).unwrap();
         }

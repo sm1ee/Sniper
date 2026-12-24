@@ -2462,10 +2462,12 @@ fn service_map_cache_retained_bundles_keep_each_rows_version() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+// 256 bodies a map, and a map every five seconds, took seven minutes for a
+// session of 20,000: a map now reads for as long as it is given.
 #[test]
-fn service_map_cache_duplicate_bodies_converge_within_read_budget() {
-    let count = crate::service_map_libraries::MAX_READS + 1;
-    let records = (1..=count)
+fn service_map_reads_every_body_there_is_time_for() {
+    let count = 300;
+    let records: Vec<_> = (1..=count)
         .map(|i| {
             cache_body_record(
                 "/vendor.js",
@@ -2475,10 +2477,9 @@ fn service_map_cache_duplicate_bodies_converge_within_read_budget() {
             )
         })
         .collect();
-    let store = TransactionStore::from_records(records);
-    let read = || {
-        store
-            .service_map_all_rows_blocking(
+    let read = |store: &TransactionStore, seconds| {
+        let (map, waiting) = store
+            .service_map_all_rows(
                 Uuid::nil(),
                 technology::CatalogVersion::V2,
                 &crate::store::ListFilters::default(),
@@ -2486,22 +2487,36 @@ fn service_map_cache_duplicate_bodies_converge_within_read_budget() {
                 None,
                 &[],
                 &[],
+                std::time::Duration::from_secs(seconds),
             )
-            .unwrap()
+            .unwrap();
+        (
+            map.origins[0].front_technologies[0].row_count,
+            map.origins[0].front_technologies[0].evidence.clone(),
+            waiting,
+        )
     };
-    let (first, complete) = read();
-    assert!(
-        !complete,
-        "each distinct response must be verified within the read cap"
-    );
-    assert_eq!(first.origins[0].front_technologies[0].row_count, count - 1);
-    let (second, complete) = read();
-    assert!(
-        complete,
-        "row caches let the next map finish the remaining response"
-    );
-    assert_eq!(second.origins[0].front_technologies[0].row_count, count);
-    assert!(read().1, "a fully cached map needs no body reads");
+    let store = TransactionStore::from_records(records.clone());
+    let (rows, evidence, waiting) = read(&store, 30);
+    assert_eq!((rows, waiting), (count, 0), "one map reads them all");
+
+    // With no time each map reads a few, and says how many wait.
+    let store = TransactionStore::from_records(records);
+    let mut before = count;
+    let last = loop {
+        let (rows, evidence, waiting) = read(&store, 0);
+        assert_eq!(rows + waiting, count);
+        assert!(waiting < before, "each map reads some of them");
+        if waiting == 0 {
+            break evidence;
+        }
+        before = waiting;
+    };
+    let ids = |evidence: Vec<String>| -> Vec<String> {
+        let id = |it: &String| it.rsplit('.').next().unwrap().to_string();
+        evidence.iter().map(id).collect()
+    };
+    assert_eq!(ids(last), ids(evidence), "and the whole map is the same");
 }
 
 #[test]
@@ -2604,7 +2619,7 @@ fn scoped_map_cdn_bodies_use_captured_page_scope_spelling() {
 
 #[test]
 fn scoped_map_cdn_read_budget_converges_without_double_counting() {
-    let count = crate::service_map_libraries::MAX_READS + 1;
+    let count = 65;
     let mut records: Vec<_> = (1..=count)
         .map(|i| {
             let mut row = filter_fixture(
@@ -2631,7 +2646,7 @@ fn scoped_map_cdn_read_budget_converges_without_double_counting() {
     let store = TransactionStore::from_records(records);
     let read = || {
         store
-            .service_map_all_rows_blocking(
+            .service_map_all_rows(
                 Uuid::nil(),
                 technology::CatalogVersion::V2,
                 &crate::store::ListFilters::default(),
@@ -2639,17 +2654,20 @@ fn scoped_map_cdn_read_budget_converges_without_double_counting() {
                 None,
                 &["www.example.com".into()],
                 &[],
+                std::time::Duration::ZERO,
             )
             .unwrap()
     };
-    let (first, complete) = read();
-    assert!(!complete);
-    assert!(first.snapshot.complete);
-    assert_eq!(first.origins[0].front_technologies[0].row_count, count - 1);
-    let (second, complete) = read();
-    assert!(complete);
-    assert_eq!(second.origins[0].front_technologies[0].row_count, count);
-    assert!(read().1);
+    // The page is the oldest row, so it is read last.
+    let mut waiting = count + 1;
+    while waiting > 0 {
+        let (map, left) = read();
+        assert!(left < waiting);
+        assert!(map.snapshot.complete);
+        let read = count - left.saturating_sub(1);
+        assert_eq!(map.origins[0].front_technologies[0].row_count, read);
+        waiting = left;
+    }
 }
 
 #[test]

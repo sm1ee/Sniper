@@ -230,3 +230,39 @@ async fn service_map_cache_body_versions_keep_exact_api_evidence() {
     drop(state);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// The window asks again soon while the header is there, and says that the map is
+// not whole yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn service_map_says_how_many_bodies_it_has_yet_to_read() {
+    let (state, api, server, dir) = setup().await;
+    let session = state.session().await;
+    // Of bodies in memory, one map copies 32 MiB at most.
+    let body = " ".repeat(8 << 20);
+    for _ in 0..5 {
+        let mut page = row();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("content-type", "text/html".parse().unwrap());
+        page.response = Some(MessageRecord::from_headers_and_body(
+            &headers,
+            body.as_bytes(),
+            body.len(),
+        ));
+        session.store.insert(page).await;
+    }
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{api}/api/target/service-map?all_rows=true");
+    let mut waiting = Vec::new();
+    for _ in 0..3 {
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let header = response.headers().get("x-sniper-service-map-waiting");
+        waiting.push(header.map(|it| it.to_str().unwrap().to_string()));
+    }
+    assert_eq!(waiting, [Some("1".to_string()), None, None]);
+    server.abort();
+    let _ = server.await;
+    drop(session);
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}

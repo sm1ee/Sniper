@@ -6736,6 +6736,9 @@ fn service_map_catalog(
 }
 
 const SERVICE_MAP_ERROR_HEADER: &str = "x-sniper-service-map-error";
+/// How many bodies a whole-history map has yet to read. Not there once it has
+/// read them all.
+const SERVICE_MAP_WAITING_HEADER: &str = "x-sniper-service-map-waiting";
 
 #[derive(Clone, Copy, Debug)]
 enum ServiceMapReadError {
@@ -6852,6 +6855,13 @@ async fn get_target_service_map_impl(
     let worker_include = include.clone();
     let worker_exclude = exclude.clone();
     let worker_session = session.clone();
+    // The window shows nothing until its first map is there; for the next ones it
+    // has a tag. The CLI has none either, but asks once, and never for a fresh one.
+    let read_for = if fresh && !headers.contains_key(header::IF_NONE_MATCH) {
+        crate::store::FIRST_LIBRARY_READS
+    } else {
+        crate::store::MORE_LIBRARY_READS
+    };
     let result = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some((paused, resume)) = worker_hook {
@@ -6863,12 +6873,12 @@ async fn get_target_service_map_impl(
         if all_rows {
             let store = &worker_session.store;
             if let Some((bytes, tag)) = store.cached_service_map_with_etag(&cache_key, fresh) {
-                return Ok((bytes, tag, None, permit));
+                return Ok((bytes, tag, 0, None, permit));
             }
             let started = std::time::Instant::now();
             let token = store.service_map_history_token();
-            let (mut map, complete) = store
-                .service_map_all_rows_blocking(
+            let (mut map, waiting) = store
+                .service_map_all_rows(
                     worker_session.id(),
                     catalog,
                     &row_filters,
@@ -6876,6 +6886,7 @@ async fn get_target_service_map_impl(
                     origin,
                     &worker_include,
                     &worker_exclude,
+                    read_for,
                 )
                 .map_err(|error| match error {
                     crate::store::ServiceMapStreamError::HistoryChanged => {
@@ -6896,10 +6907,10 @@ async fn get_target_service_map_impl(
                 cache_key,
                 token,
                 started.elapsed(),
-                complete,
+                waiting == 0,
                 bytes.clone(),
             );
-            return Ok((bytes, tag, None, permit));
+            return Ok((bytes, tag, waiting, None, permit));
         }
         let (snapshot, epoch) = worker_session
             .store
@@ -6927,10 +6938,10 @@ async fn get_target_service_map_impl(
             serde_json::to_vec(&map).map_err(|_| ServiceMapReadError::BuildFailed)?,
         );
         let tag = crate::store::service_map_etag(&bytes);
-        Ok::<_, ServiceMapReadError>((bytes, tag, Some(epoch), permit))
+        Ok::<_, ServiceMapReadError>((bytes, tag, 0, Some(epoch), permit))
     })
     .await;
-    let (bytes, tag, epoch, _permit) = match result {
+    let (bytes, tag, waiting, epoch, _permit) = match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => return error.into_response(),
         Err(_) => return ServiceMapReadError::BuildFailed.into_response(),
@@ -6978,6 +6989,7 @@ async fn get_target_service_map_impl(
             .into_response();
     }
     (
+        (waiting > 0).then(|| [(SERVICE_MAP_WAITING_HEADER, waiting.to_string())]),
         [
             (header::CONTENT_TYPE, "application/json".to_string()),
             (header::ETAG, tag),

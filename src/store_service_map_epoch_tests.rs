@@ -406,6 +406,8 @@ async fn whole_history_cache_fresh_bypasses_changed_history_cooldown() {
     .unwrap();
 }
 
+// The next poll of a map that some bodies still wait for reads more of them: the
+// cooldown is for a map that is whole.
 #[test]
 fn whole_history_cache_clean_polls_continue_private_enrichment() {
     let store = TransactionStore::from_records(vec![row(1)]);
@@ -416,16 +418,8 @@ fn whole_history_cache_clean_polls_continue_private_enrichment() {
         store.service_map_history_token(),
         std::time::Duration::from_secs(10),
         false,
-        bytes.clone(),
+        bytes,
     );
-    assert_eq!(store.cached_service_map("filter", false), Some(bytes));
-    store
-        .service_map_result
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .built = std::time::Instant::now() - std::time::Duration::from_secs(60);
     assert!(store.cached_service_map("filter", false).is_none());
     assert!(store.cached_service_map("filter", true).is_none());
 }
