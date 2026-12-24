@@ -137,9 +137,9 @@ pub(crate) struct Place {
 }
 
 impl Place {
-    /// The connection that is there already, for a request that HTTP/2 can say.
-    /// It leads to the target for the host it was made for alone, and a rule
-    /// may have given this request another: any other name is looked up.
+    /// The connection that is there already, for a request that HTTP/2 can say
+    /// and that names the same `host`: a rule may have given this one another,
+    /// and a client is made for the server and what is named to it.
     pub(crate) fn client(&self, host: &str) -> Option<Client> {
         let now = self.moment.now();
         let lane = now.lanes.get(self.lane)?;

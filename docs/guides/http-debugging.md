@@ -549,8 +549,7 @@ charset. A character that the charset does not have is sent as UTF-8, and a
 message names it. A Fuzzer payload goes into such a body as UTF-8.
 
 `--host`, `--port` and `--scheme` on `replay open` and `replay update` change
-where the request goes without touching its `Host:` header. A request whose
-`Host:` is an IP address reaches another target over HTTP/1.1 only.
+where the request goes without touching its `Host:` header.
 
 A request read with `--request-file` or `--stdin` has no scheme of its own.
 `--scheme`, or the scheme of a URL given to `--host`, sets it and is not an
@@ -571,6 +570,19 @@ name starts one: `replay open --request-file login.txt --group "login" --yes`.
 tab to move it to a group, or drag it in, and click the group's name to fold it.
 Cmd-click (Ctrl-click on Windows and Linux) or Shift-click selects several tabs
 to move together.
+
+### Another Host
+
+To see what a server does with a `Host` that is not its own, change the header:
+in Replay, the Fuzzer or Sequence, in a request that Intercept holds, or with a
+Replace rule. The request still goes to its server, with the server's name in TLS,
+and only `Host` is new. HTTP/2 calls it `:authority`. HTTP lists the request under
+the server, and its details show the `Host` that went out.
+
+An IP address as the target is different over HTTPS: TLS then asks for the name in
+`Host`, which is how to ask the server behind a CDN for a site. An upstream proxy
+cannot carry that: use the server's name as the target, or put the address under
+**Connect directly to**.
 
 ### Requests at the same moment
 

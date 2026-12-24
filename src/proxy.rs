@@ -914,13 +914,9 @@ pub(crate) async fn send_replay_at_once(
     };
     // History and the Service Map show where it went. The name in the request
     // may be another one, and is in its `Host` header.
-    let sent_to = match &dialled {
-        Some((host, port)) if default_port_for_scheme(&request.scheme).ok() == Some(*port) => {
-            Some(build_authority_without_port(host))
-        }
-        Some((host, port)) => Some(format!("{}:{port}", build_authority_without_port(host))),
-        None => None,
-    };
+    let sent_to = dialled
+        .as_ref()
+        .map(|(host, port)| server_authority(&request.scheme, host, *port));
     check_scope(&upstream_proxy, connects_to, asked, &request)
         .map_err(|refusal| ReplaySendError::without_record(refusal.into()))?;
     let requested_http_version = parse_replay_http_version(http_version.as_deref())
@@ -939,7 +935,7 @@ pub(crate) async fn send_replay_at_once(
     check_read_one_way(&upstream_proxy, &request, target.as_ref(), by_agent, true)
         .await
         .map_err(ReplaySendError::without_record)?;
-    let chain = chain_reads_request(&upstream_proxy, &request, target.as_ref())
+    let chain = chain_asked_for(&upstream_proxy, &request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
     let mut as_written = (requested_http_version != Some(Version::HTTP_2)).then(|| {
         notes.extend(as_written::wrong_length_note(&request));
@@ -947,7 +943,7 @@ pub(crate) async fn send_replay_at_once(
         AsWritten::new(
             &request,
             requested_http_version.unwrap_or(Version::HTTP_11),
-            chain.then_some(&upstream_proxy),
+            chain.as_deref().map(|server| (&upstream_proxy, server)),
         )
     });
     let holds = at_once.map(|place| place.holds(as_written.as_ref().map(AsWritten::len)));
@@ -956,7 +952,7 @@ pub(crate) async fn send_replay_at_once(
     }
     let is_for_http1 = requested_http_version.is_some_and(|version| version < Version::HTTP_2);
     let shared = at_once.filter(|_| !is_for_http1);
-    let client = match shared.and_then(|place| place.client(&request.host)) {
+    let client = match shared.and_then(|place| place.client(host_as_written(&request))) {
         Some(client) => client,
         None => build_replay_client(
             upstream_insecure,
@@ -968,11 +964,10 @@ pub(crate) async fn send_replay_at_once(
             as_written.as_ref(),
             holds,
         )
-        .await
         .map_err(ReplaySendError::without_record)?,
     };
     if let Some(place) = at_once {
-        place.has(&request.host, &client);
+        place.has(host_as_written(&request), &client);
         // Before what follows: the list of HTTP shows the first words alone.
         notes.push(crate::model::AT_ONCE_NOTE.to_string());
     }
@@ -1074,15 +1069,19 @@ pub(crate) async fn send_replay_at_once(
     Ok(record)
 }
 
-/// Whether an HTTP proxy is asked for the request itself, not for a tunnel. A
-/// target override goes around the chain.
-fn chain_reads_request(
+/// The server that an HTTP proxy is asked for in the request itself, where it is
+/// not asked for a tunnel.
+fn chain_asked_for(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
-) -> Result<bool> {
-    let around = build_replay_outbound_uri_authority(request, target)?.is_some();
-    Ok(!around && request.scheme == "http" && asks_http_proxy_for(proxy, &request.host))
+) -> Result<Option<String>> {
+    if request.scheme != "http" {
+        return Ok(None);
+    }
+    let server = build_replay_outbound_uri_authority(request, target)?;
+    let server = server.unwrap_or_else(|| request.host.clone());
+    Ok(asks_http_proxy_for(proxy, &server).then_some(server))
 }
 
 /// Whether plain HTTP to `host` is asked of an HTTP proxy, which wants the
@@ -1403,14 +1402,11 @@ fn forward_route(
     })
 }
 
-/// Whether Intercept or a rule gave a request another `Host` than its client.
-fn host_changed(client: &EditableRequest, sent: &EditableRequest) -> bool {
-    let host = |request: &EditableRequest| -> Option<String> {
-        let mut headers = request.headers.iter();
-        let host = headers.find(|header| header.name.eq_ignore_ascii_case("host"))?;
-        Some(host.value.clone())
-    };
-    host(client) != host(sent)
+/// The `Host` that a request says, or its server where it has none.
+fn host_as_written(request: &EditableRequest) -> &str {
+    let mut headers = request.headers.iter();
+    let host = headers.find(|header| header.name.eq_ignore_ascii_case("host"));
+    host.map_or(&request.host, |host| &host.value)
 }
 
 /// The start of every client that carries a client's or the operator's own
@@ -1629,11 +1625,19 @@ pub(crate) fn goes_to(
     target: Option<&RequestTargetOverride>,
 ) -> Result<String> {
     let (scheme, host, port) = connects_to(request, target)?;
-    let place = format!("{scheme}://{}", build_authority_without_port(&host));
-    if port == default_port_for_scheme(&scheme)? {
-        return Ok(place);
+    Ok(format!(
+        "{scheme}://{}",
+        server_authority(&scheme, &host, port)
+    ))
+}
+
+/// A server as a URL names it: its port only where that is not the scheme's own.
+fn server_authority(scheme: &str, host: &str, port: u16) -> String {
+    let host = build_authority_without_port(host);
+    if default_port_for_scheme(scheme).ok() == Some(port) {
+        return host;
     }
-    Ok(format!("{place}:{port}"))
+    format!("{host}:{port}")
 }
 
 /// What the agent is kept from: where Sniper listens, and the ports that
@@ -1715,7 +1719,7 @@ async fn check_read_one_way(
     let Err(why) = as_written::is_read_one_way(request) else {
         return Ok(());
     };
-    let limited = if chain_reads_request(proxy, request, target)? {
+    let limited = if chain_asked_for(proxy, request, target)?.is_some() {
         by_agent || proxy.blocks_outside.is_some()
     } else if by_agent {
         leads_to_this_machine(proxy, request, target, looks_up).await?
@@ -1814,11 +1818,11 @@ async fn edit_as_written(
     }
     notes.extend(as_written::wrong_length_note(request));
     notes.extend(as_written::no_host_note(request));
-    let chain = chain_reads_request(proxy, request, None)?;
+    let chain = chain_asked_for(proxy, request, None)?;
     Ok(Some(AsWritten::new(
         request,
         Version::HTTP_11,
-        chain.then_some(proxy),
+        chain.as_deref().map(|server| (proxy, server)),
     )))
 }
 
@@ -2000,6 +2004,7 @@ fn build_legacy_tls_client(
     proxy: &crate::upstream_proxy::UpstreamProxy,
     timeouts: Option<RequestTimeouts>,
     as_written: Option<&AsWritten>,
+    connects_to: Option<&Uri>,
 ) -> Option<ProxyClient> {
     // A TLS compatibility retry must use the configured chain as well, and the
     // limits of the attempt it repeats: browser traffic has none, a Replay has
@@ -2016,6 +2021,9 @@ fn build_legacy_tls_client(
         .use_native_tls();
     if let Some(as_written) = as_written {
         builder = as_written.on(builder);
+    }
+    if let Some(server) = connects_to {
+        builder = builder.connects_to(server.clone());
     }
     match timeouts {
         Some(timeouts) => timeouts.apply(builder),
@@ -2210,7 +2218,7 @@ fn parse_replay_http_version(value: Option<&str>) -> Result<Option<Version>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_replay_client(
+fn build_replay_client(
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     request: &EditableRequest,
@@ -2247,74 +2255,28 @@ async fn build_replay_client(
         }
     }
 
-    if let Some(target) = target {
-        let request_scheme = request.scheme.trim();
-        let target_scheme = target.scheme.trim();
-        let effective_scheme = if target_scheme.is_empty() {
-            request_scheme
-        } else {
-            target_scheme
-        };
-        let request_authority = parse_request_authority(&request.host, request_scheme)?;
-        let target_host = target.host.trim();
-        let target_authority = if target_host.is_empty() {
-            None
-        } else {
-            Some(parse_replay_target_authority(
-                target_host,
-                effective_scheme,
-            )?)
-        };
-        let changes_target = target_authority.is_some()
-            || !target.port.trim().is_empty()
-            || !target_scheme.is_empty();
-        if changes_target {
-            let target_port = replay_target_port(
-                target.port.trim(),
-                effective_scheme,
-                target_authority
-                    .as_ref()
-                    .and_then(|authority| authority.port)
-                    .or(request_authority.port),
-            )?;
-            let request_port = request_authority
-                .port
-                .unwrap_or(default_port_for_scheme(request_scheme)?);
-            let dial_host = target_authority
-                .as_ref()
-                .map(|authority| authority.host.as_str())
-                .unwrap_or(request_authority.host.as_str());
-            if effective_scheme.eq_ignore_ascii_case(request_scheme)
-                && dial_host.eq_ignore_ascii_case(&request_authority.host)
-                && target_port == request_port
-            {
-                return builder
-                    .build()
-                    .context("failed to build replay HTTP client");
+    let server = build_replay_outbound_uri_authority(request, target)?;
+    if let Some(address) = address_under_host_name(request, target)? {
+        // The chain looks names up itself. An address on the bypass list is
+        // dialled directly, and the list is checked here: the client sees the
+        // name alone.
+        if proxy.enabled {
+            if !proxy.bypasses(&address.ip().to_string()) {
+                bail!("An upstream proxy cannot reach an IP address as the target under the name in Host. Use the server's name as the target.");
             }
-            if proxy.enabled {
-                // The chain resolves names itself, so it cannot honour an override.
-                // A destination on the bypass list is dialled directly, where the
-                // override works as it does without a chain. The list is checked
-                // against the dialled host here: the client only sees the request's.
-                if !proxy.bypasses(dial_host) {
-                    bail!("Replay destination overrides cannot be combined with an upstream proxy; edit the request destination instead");
-                }
-                builder = builder.no_proxy();
-            }
-            if request_authority.host.parse::<IpAddr>().is_ok() {
-                // An address is not looked up, so no lookup can lead it to the
-                // target. The URL names the target, and `Host` has the address
-                // (`build_replay_outbound_uri_authority`). HTTP/2 has one name
-                // for both, so it cannot say this.
-                if http_version == Some(Version::HTTP_2) {
-                    bail!("Over HTTP/2 a request whose host is an IP address goes to that address only. Send it over HTTP/1.1 to reach another target.");
-                }
-                builder = builder.http1_only();
-            } else if target_authority.is_some() || !target.port.trim().is_empty() {
-                let resolved_addrs = resolve_target_host(dial_host, target_port).await?;
-                builder = builder.resolve_to_addrs(&request_authority.host, &resolved_addrs);
-            }
+            builder = builder.no_proxy();
+        }
+        let named = parse_request_authority(&request.host, &request.scheme)?;
+        builder = builder.resolve_to_addrs(&named.host, &[address]);
+    }
+    // HTTP/2 says `Host` where a URL says the server. An HTTP proxy that reads
+    // the request would go by it.
+    let is_http1 = http_version.is_some_and(|version| version < Version::HTTP_2);
+    if !is_http1 && chain_asked_for(proxy, request, target)?.is_none() {
+        let url = url_of_its_server(request, server.as_deref())?;
+        let host = HeaderValue::from_str(host_as_written(request));
+        if host.is_ok_and(|host| !host_is_authority_of(&host, &url)) {
+            builder = builder.connects_to(url);
         }
     }
 
@@ -2397,6 +2359,28 @@ fn replay_dial_target(
     Ok(Some((dial_host, target_port)))
 }
 
+/// The address that a request over TLS connects to under the name in its `Host`,
+/// which is then the name in its URL too: so one asks the server behind a CDN for
+/// a site. A target of any other kind is named itself.
+fn address_under_host_name(
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+) -> Result<Option<SocketAddr>> {
+    let dialed = replay_dial_target(request, target)?;
+    let Some((host, port)) = dialed.filter(|_| request.scheme.eq_ignore_ascii_case("https")) else {
+        return Ok(None);
+    };
+    let named = parse_request_authority(&request.host, &request.scheme)?.host;
+    let address = host
+        .parse()
+        .ok()
+        .filter(|_: &IpAddr| named.parse::<IpAddr>().is_err());
+    Ok(address.map(|ip| SocketAddr::new(ip, port)))
+}
+
+/// The server in the URL of a request with a target of its own. The name in TLS,
+/// the certificate that is checked and what a chain is asked for are those of
+/// the URL, and `Host` is what the request says.
 fn build_replay_outbound_uri_authority(
     request: &EditableRequest,
     target: Option<&RequestTargetOverride>,
@@ -2411,11 +2395,14 @@ fn build_replay_outbound_uri_authority(
     if dial_host.eq_ignore_ascii_case(&request_authority.host) && target_port == request_port {
         return Ok(None);
     }
-    if request_authority.host.parse::<IpAddr>().is_ok() {
-        let target = build_authority_without_port(&dial_host);
-        return Ok(Some(format!("{target}:{target_port}")));
+    if address_under_host_name(request, target)?.is_some() {
+        return Ok(Some(build_authority_without_port(&request_authority.host)));
     }
-    Ok(Some(build_authority_without_port(&request_authority.host)))
+    Ok(Some(server_authority(
+        &request.scheme,
+        &dial_host,
+        target_port,
+    )))
 }
 
 fn parse_request_authority(authority: &str, scheme: &str) -> Result<ParsedAuthority> {
@@ -2486,29 +2473,6 @@ fn build_authority_without_port(host: &str) -> String {
         format!("[{host}]")
     } else {
         host.to_string()
-    }
-}
-
-async fn resolve_target_host(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(
-        REPLAY_CONNECT_TIMEOUT,
-        tokio::net::lookup_host((host, port)),
-    )
-    .await
-    .with_context(|| format!("timed out resolving replay target host {host}:{port}"))?
-    .with_context(|| format!("failed to resolve replay target host {host}:{port}"))?
-    .collect();
-
-    if addrs.is_empty() {
-        Err(anyhow!(
-            "replay target host {host}:{port} resolved to no addresses"
-        ))
-    } else {
-        Ok(addrs)
     }
 }
 
@@ -5977,7 +5941,7 @@ async fn forward_http_request(
         asked.as_ref(),
         request_http_version,
         as_written.as_ref(),
-        host_changed(&client_request, &forwarded_request),
+        host_as_written(&client_request) != host_as_written(&forwarded_request),
     );
     let ForwardRoute {
         client,
@@ -6276,7 +6240,7 @@ async fn forward_websocket_request(
             asked.as_ref(),
             request_http_version,
             None,
-            host_changed(&client_request, &forwarded_request),
+            host_as_written(&client_request) != host_as_written(&forwarded_request),
         );
         let ForwardRoute { client, named, .. } = match route {
             Ok(route) => route,
@@ -7739,7 +7703,8 @@ async fn execute_streaming_http_exchange(
     if live.is_none() && as_written.is_none() {
         note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
     }
-    let authority = match host_as_authority(client, &request_headers) {
+    let host = replay_host_override(&request_headers, outbound_uri_authority, &request.host);
+    let authority = match host_as_authority(client, host.as_ref()) {
         None if over_h2 => {
             authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await
         }
@@ -7845,7 +7810,6 @@ async fn execute_streaming_http_exchange(
     if let Err(error) = &send_result {
         // Not under another name: that client would look it up.
         if outbound_uri_authority.is_none()
-            && !client.connects_to_one()
             && heard.is_none()
             && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
         {
@@ -7856,6 +7820,7 @@ async fn execute_streaming_http_exchange(
                 &upstream_proxy,
                 None,
                 as_written.as_ref(),
+                client.connects_to_one().then_some(&absolute_uri),
             ) {
                 peer_capture.use_attempt(upstream_proxy.route_snapshot());
                 let retried = build_outbound(&legacy_client).send().await;
@@ -8859,7 +8824,8 @@ async fn execute_http_exchange_with_rules(
         || (!is_proxied
             && requested_http_version.is_none()
             && absolute_uri.scheme_str() == Some("https"));
-    let authority = match host_as_authority(client, &request_headers) {
+    let host = replay_host_override(&request_headers, outbound_uri_authority, &request.host);
+    let authority = match host_as_authority(client, host.as_ref()) {
         None if came_over_h2 => {
             authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await
         }
@@ -8948,11 +8914,11 @@ async fn execute_http_exchange_with_rules(
     let mut first_hint = "";
     if let Err(error) = &send_result {
         // Never retry on the generic legacy TLS client when a Replay target
-        // override is active (that client has neither resolve_to_addrs nor
-        // override bypass and would leak the request to the real host) or when
-        // HTTP/2 was explicitly requested (legacy client is http1_only).
-        if outbound_uri_authority.is_none()
-            && !client.connects_to_one()
+        // override dials an address under another name (that client has neither
+        // resolve_to_addrs nor override bypass and would leak the request to the
+        // real host) or when HTTP/2 was explicitly requested (legacy client is
+        // http1_only).
+        if (outbound_uri_authority.is_none() || outbound_uri_authority == sent_to)
             && requested_http_version != Some(Version::HTTP_2)
             && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
         {
@@ -8963,6 +8929,7 @@ async fn execute_http_exchange_with_rules(
                 &upstream_proxy,
                 retry_timeouts,
                 as_written.as_ref(),
+                client.connects_to_one().then_some(&absolute_uri),
             ) {
                 peer_capture.use_attempt(upstream_proxy.route_snapshot());
                 let retried = build_outbound(&legacy_client).send().await;
@@ -9821,8 +9788,8 @@ fn replay_host_override(
 /// The `:authority` of a request whose client connects to one server, whatever
 /// is named: its `Host`, as it is written. One that is no authority goes beside
 /// that of the URL.
-fn host_as_authority(client: &ProxyClient, headers: &HeaderMap) -> Option<Authority> {
-    let host = headers.get(HOST).filter(|_| client.connects_to_one())?;
+fn host_as_authority(client: &ProxyClient, host: Option<&HeaderValue>) -> Option<Authority> {
+    let host = host.filter(|_| client.connects_to_one())?;
     host.to_str().ok()?.parse().ok()
 }
 
@@ -13057,8 +13024,12 @@ mod tests {
 
     #[test]
     fn a_legacy_tls_client_can_be_built() {
-        assert!(super::build_legacy_tls_client(true, &Default::default(), None, None).is_some());
-        assert!(super::build_legacy_tls_client(false, &Default::default(), None, None).is_some());
+        assert!(
+            super::build_legacy_tls_client(true, &Default::default(), None, None, None).is_some()
+        );
+        assert!(
+            super::build_legacy_tls_client(false, &Default::default(), None, None, None).is_some()
+        );
     }
 
     /// A server that reads the request and then says nothing.
@@ -13107,7 +13078,6 @@ mod tests {
             None,
             None,
         )
-        .await
         .unwrap();
         let started = Instant::now();
         let error = client
@@ -13128,9 +13098,14 @@ mod tests {
     #[tokio::test]
     async fn the_legacy_tls_retry_keeps_the_limits_of_the_first_attempt() {
         let address = silent_upstream().await;
-        let client =
-            super::build_legacy_tls_client(false, &Default::default(), Some(SHORT_LIMITS), None)
-                .unwrap();
+        let client = super::build_legacy_tls_client(
+            false,
+            &Default::default(),
+            Some(SHORT_LIMITS),
+            None,
+            None,
+        )
+        .unwrap();
         let started = Instant::now();
         let error = client
             .get(format!("http://{address}/"))
@@ -13180,7 +13155,6 @@ mod tests {
             None,
             None,
         )
-        .await
         .unwrap();
         let started = Instant::now();
         let response = client
@@ -17102,31 +17076,6 @@ mod tests {
         assert_eq!(rewritten.headers[0].value, "origin.example:443");
     }
 
-    #[tokio::test]
-    async fn replay_target_override_over_http2_needs_a_name_as_request_host() {
-        let request = editable_request("192.0.2.1:443");
-        let target = RequestTargetOverride {
-            scheme: "https".to_string(),
-            host: "127.0.0.2".to_string(),
-            port: "9443".to_string(),
-        };
-
-        let error = build_replay_client(
-            false,
-            &Default::default(),
-            &request,
-            Some(&target),
-            Some(Version::HTTP_2),
-            REPLAY_TIMEOUTS,
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-
-        assert!(error.to_string().contains("Send it over HTTP/1.1"));
-    }
-
     // A Host header test: the server is the target's, the name it reads is not.
     #[tokio::test]
     async fn a_request_whose_host_is_an_address_reaches_another_target() {
@@ -17232,7 +17181,6 @@ mod tests {
             None,
             None,
         )
-        .await
         .expect("equivalent target override should be treated as a no-op");
     }
 

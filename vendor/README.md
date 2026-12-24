@@ -65,7 +65,8 @@ proxy, a lookup or TLS reads the name. hyper-util makes `:authority` and the
 connection of the same URI, so this is how an HTTP/2 request names another site
 to the server it goes to. The authority is set after the proxy's sign-in was
 added by the URL, which still has the server. The pool keeps the names apart.
-Only the relay sets it, where `Host` was changed on the way.
+Only the relay and Replay's send path set it, where `Host` names another server
+than the one that the request goes to.
 
 ### The whole request
 

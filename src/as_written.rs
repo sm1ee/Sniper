@@ -30,14 +30,15 @@ pub(crate) struct AsWritten {
 
 impl AsWritten {
     /// `chain` is the HTTP proxy that is asked for a plain HTTP request itself,
-    /// not for a tunnel: its line names the server, and its headers sign in.
+    /// not for a tunnel, and the server: the request line names that, whatever
+    /// `Host` says, and the headers sign in.
     pub(crate) fn new(
         request: &EditableRequest,
         version: Version,
-        chain: Option<&UpstreamProxy>,
+        chain: Option<(&UpstreamProxy, &str)>,
     ) -> Self {
         let EditableRequest { method, path, .. } = request;
-        let target = match chain.map(|_| format!("http://{}", request.host)) {
+        let target = match chain.map(|(_, server)| format!("http://{server}")) {
             Some(server) if path.starts_with('/') => format!("{server}{path}"),
             Some(server) if path == "*" => server,
             _ => path.clone(),
@@ -51,7 +52,7 @@ impl AsWritten {
         for header in &request.headers {
             write(&header.name, &header.value);
         }
-        let signs_in = chain.filter(|chain| {
+        let signs_in = chain.map(|(chain, _)| chain).filter(|chain| {
             !chain.username.is_empty() && named(&request.headers, "proxy-authorization").is_none()
         });
         if let Some(chain) = signs_in {

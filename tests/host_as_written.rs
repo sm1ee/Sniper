@@ -4,7 +4,10 @@ use std::{
     convert::Infallible,
     future::Future,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -22,7 +25,14 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
 };
 use serde_json::{json, Value};
-use sniper::{config::AppConfig, model::TransactionRecord, proxy::serve_proxy, state::AppState};
+use sniper::{
+    config::AppConfig,
+    fuzzer::{start_attack, FuzzerAttackOptions, FuzzerAttackType},
+    model::{EditableRequest, RequestTargetOverride, TransactionRecord},
+    proxy::{send_replay_request, serve_proxy},
+    sequence::{run_sequence, SequenceDefinition},
+    state::AppState,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -43,6 +53,13 @@ impl Over {
         match self {
             Self::Http => "http",
             _ => "https",
+        }
+    }
+
+    fn version(self) -> &'static str {
+        match self {
+            Self::Http2 => "HTTP/2",
+            _ => "HTTP/1.1",
         }
     }
 
@@ -74,6 +91,8 @@ impl Over {
 struct Site {
     addr: SocketAddr,
     came: Arc<Mutex<Vec<String>>>,
+    /// How many connections it still hangs up on at once.
+    cuts: Arc<AtomicUsize>,
 }
 
 impl Site {
@@ -95,9 +114,14 @@ impl Site {
             .unwrap();
         config.alpn_protocols = over.alpn();
         let tls = TlsAcceptor::from(Arc::new(config));
-        let kept = came.clone();
+        let cuts = Arc::<AtomicUsize>::default();
+        let (kept, left) = (came.clone(), cuts.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                if left.load(Ordering::SeqCst) > 0 {
+                    left.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
                 let (tls, kept) = (tls.clone(), kept.clone());
                 tokio::spawn(async move {
                     if over == Over::Http {
@@ -111,12 +135,20 @@ impl Site {
                 });
             }
         });
-        Self { addr, came }
+        Self { addr, came, cuts }
     }
 
     /// The name that the certificate has, and the port.
     fn place(&self) -> String {
         format!("localhost:{}", self.addr.port())
+    }
+
+    fn as_target(&self, over: Over, host: &str) -> RequestTargetOverride {
+        RequestTargetOverride {
+            scheme: over.scheme().to_string(),
+            host: host.to_string(),
+            port: self.addr.port().to_string(),
+        }
     }
 
     fn came(&self) -> Vec<String> {
@@ -317,6 +349,16 @@ impl Bench {
     }
 }
 
+/// `/a` of whoever `host` is, as an editor keeps it.
+fn get(over: Over, host: &str) -> EditableRequest {
+    serde_json::from_value(json!({
+        "scheme": over.scheme(), "host": host, "method": "GET", "path": "/a",
+        "headers": [{ "name": "Host", "value": host }],
+        "body": "", "body_encoding": "utf8", "preview_truncated": false,
+    }))
+    .unwrap()
+}
+
 /// A Replace rule for header values, as the editor makes one.
 fn host_rule(place: &str, host: &str) -> Value {
     json!([{
@@ -336,6 +378,11 @@ fn host_of(row: &TransactionRecord) -> &str {
 enum By {
     Rule,
     Intercept,
+    Replay,
+    /// Replay, when nobody chose the version.
+    ReplayAsItComes,
+    Fuzzer,
+    Sequence,
 }
 
 /// Every way to change `Host` of a request to `localhost`, over each protocol.
@@ -355,6 +402,12 @@ async fn host_changed_by(ways: &[By]) {
         for host in &names {
             for by in ways {
                 let what = format!("{by:?} over {over:?}, Host: {host}");
+                let version = Some(over.version().to_string());
+                let target = Some(site.as_target(over, "localhost"));
+                let send = |version| {
+                    let request = get(over, host);
+                    send_replay_request(bench.state.clone(), request, target.clone(), None, version)
+                };
                 match by {
                     By::Rule => {
                         bench.rules(host_rule(&place, host)).await;
@@ -365,6 +418,59 @@ async fn host_changed_by(ways: &[By]) {
                         let page = bench.browse(over, &place);
                         let status = bench.edit_host_of(page, host).await;
                         assert_eq!(status, 200, "{what}");
+                    }
+                    By::Replay => {
+                        let sent = send(version).await;
+                        sent.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                    }
+                    By::ReplayAsItComes => {
+                        let sent = send(None).await;
+                        sent.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                    }
+                    By::Fuzzer => {
+                        let mut template = get(over, host);
+                        template.path = "/$payload$".to_string();
+                        let session = bench.state.session().await;
+                        let options = FuzzerAttackOptions {
+                            attack_type: FuzzerAttackType::Sniper,
+                            url_encode: false,
+                            concurrency: 1,
+                            delay: None,
+                            stop_match: None,
+                            by_agent: false,
+                        };
+                        let attack = start_attack(
+                            bench.state.clone(),
+                            session.clone(),
+                            template,
+                            vec!["a".to_string()],
+                            None,
+                            version,
+                            target.clone(),
+                            options,
+                        );
+                        let mut attack = attack.await.unwrap();
+                        while attack.running {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            attack = session.fuzzer.get(attack.id).await.unwrap();
+                        }
+                        assert_eq!(attack.results[0].note, None, "{what}");
+                    }
+                    By::Sequence => {
+                        let definition: SequenceDefinition = serde_json::from_value(json!({
+                            "id": Uuid::new_v4(), "name": "Host",
+                            "steps": [{
+                                "id": Uuid::new_v4(), "label": "", "request": get(over, host),
+                                "http_version": version, "target": target, "extractions": [],
+                            }],
+                        }))
+                        .unwrap();
+                        let session = bench.state.session().await;
+                        let run =
+                            run_sequence(bench.state.clone(), session, definition, None, None)
+                                .await
+                                .unwrap();
+                        assert_eq!(run.step_results[0].error, None, "{what}");
                     }
                 }
                 let (version, tls) = (over.on_the_wire(), over.tls_name());
@@ -395,6 +501,12 @@ async fn a_rule_that_changes_host_does_not_move_the_request() {
 #[tokio::test]
 async fn an_edit_in_intercept_that_changes_host_does_not_move_the_request() {
     host_changed_by(&[By::Intercept]).await;
+}
+
+#[tokio::test]
+async fn a_send_to_a_target_asks_it_by_its_own_name_whatever_host_says() {
+    let ways = [By::Replay, By::ReplayAsItComes, By::Fuzzer, By::Sequence];
+    host_changed_by(&ways).await;
 }
 
 // A client that looks names up itself opens its tunnel to an address and asks
@@ -461,6 +573,28 @@ async fn chain_to(site: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     (address, asked)
 }
 
+// An address as the target asks the server behind a CDN for a site, which it
+// finds by the name in TLS. A rule that changes `Host` does not change that name.
+#[tokio::test]
+async fn a_target_that_is_an_address_is_asked_for_the_site_in_host() {
+    let bench = Bench::start("host-at-an-address").await;
+    let site_name = "shop.example.com";
+    for over in [Over::Https, Over::Http2] {
+        let site = Site::start(over).await;
+        for host in [site_name, "evil.example.com"] {
+            bench.rules(host_rule(site_name, host)).await;
+            let request = get(over, site_name);
+            let target = Some(site.as_target(over, "127.0.0.1"));
+            let version = Some(over.version().to_string());
+            let sent = send_replay_request(bench.state.clone(), request, target, None, version);
+            let row = sent.await.unwrap();
+            let came = format!("{} | {site_name} | {host}", over.on_the_wire());
+            assert_eq!(site.came(), [came], "{over:?}");
+            assert_eq!((&*row.host, host_of(&row)), (&*site.addr.to_string(), host));
+        }
+    }
+}
+
 // The proxy on the way is asked for the server, by a tunnel or in the request
 // line, and `Host` says the new name.
 #[tokio::test]
@@ -479,13 +613,19 @@ async fn an_upstream_proxy_is_asked_for_the_server_and_not_for_the_new_host() {
             Over::Http => format!("GET http://{place}/a HTTP/1.1 | {host}"),
             _ => format!("CONNECT {place} HTTP/1.1"),
         };
-        for by in [By::Rule, By::Intercept] {
+        for by in [By::Rule, By::Intercept, By::Replay] {
             let what = format!("{by:?} over {over:?}");
             let status = if let By::Rule = by {
                 bench.rules(host_rule(&place, host)).await;
                 let status = bench.browse(over, &place).await;
                 bench.rules(json!([])).await;
                 status
+            } else if let By::Replay = by {
+                let target = Some(site.as_target(over, "localhost"));
+                let version = Some(over.version().to_string());
+                let state = bench.state.clone();
+                let sent = send_replay_request(state, get(over, host), target, None, version);
+                sent.await.unwrap().status.unwrap()
             } else {
                 bench.edit_host_of(bench.browse(over, &place), host).await
             };
@@ -497,6 +637,41 @@ async fn an_upstream_proxy_is_asked_for_the_server_and_not_for_the_new_host() {
             assert_eq!(site.came(), [came], "{what}");
             assert_eq!(bench.row().await.host, place, "{what}");
         }
+        // A tunnel cannot be asked for an address and a name in TLS at once.
+        let target = Some(site.as_target(over, "127.0.0.1"));
+        let sent = send_replay_request(bench.state.clone(), get(over, host), target, None, None);
+        let sent = sent.await;
+        if over == Over::Http {
+            let line = format!("GET http://{}/a HTTP/1.1 | {host}", site.addr);
+            assert_eq!(*asked.lock().unwrap(), [line]);
+            assert_eq!(sent.unwrap().host, site.addr.to_string());
+        } else {
+            let why = sent.unwrap_err().to_string();
+            assert!(why.contains("Use the server's name"), "{why}");
+            assert_eq!(site.came(), [""; 0]);
+        }
+    }
+}
+
+// A server that has only what the system's TLS still offers gets a second try,
+// which goes where the first one went.
+#[tokio::test]
+async fn the_second_try_of_a_handshake_keeps_the_server_and_the_host() {
+    let bench = Bench::start("host-in-a-second-try").await;
+    let host = "evil.example.com";
+    for with_target in [true, false] {
+        let site = Site::start(Over::Https).await;
+        site.cuts.store(1, Ordering::SeqCst);
+        let mut request = get(Over::Https, host);
+        let target = with_target.then(|| site.as_target(Over::Https, "localhost"));
+        if !with_target {
+            request.host = site.place();
+        }
+        let sent = send_replay_request(bench.state.clone(), request, target, None, None);
+        assert_eq!(sent.await.unwrap().status, Some(200), "{with_target}");
+        assert_eq!(site.cuts.load(Ordering::SeqCst), 0);
+        let came = format!("HTTP/1.1 | localhost | {host}");
+        assert_eq!(site.came(), [came], "{with_target}");
     }
 }
 
