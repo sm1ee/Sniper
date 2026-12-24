@@ -3300,3 +3300,57 @@ test('API docs close on Escape and name an inactive session, and only API origin
   assert.match(f.els.detail.innerHTML, /Hide from map/);
   assert.doesNotMatch(f.els.detail.innerHTML, /data-service-api-docs/);
 });
+
+const flush = () => new Promise((done) => setImmediate(done));
+test('APIs lists what a script names and nobody called, and a row opens in Replay', async () => {
+  const sent = [];
+  const f = fixture({ sendToReplay: (...args) => sent.push(args) }, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  assert.equal(f.els.callControls.classList.contains('hidden'), true, 'the map has no such choice');
+  f.controller.setVisible(true, 'apis');
+  assert.equal(f.els.callControls.classList.contains('hidden'), false);
+  assert.equal(f.els.called.attributes['aria-pressed'], 'true');
+  const calledRows = f.els.catalog.innerHTML;
+  assert.equal(f.requests.length, 1, 'nothing is read before it is asked for');
+
+  f.els.notCalled.dispatch('click');
+  assert.equal(f.els.notCalled.attributes['aria-pressed'], 'true');
+  assert.equal(f.requests.at(-1).url, '/api/target/service-map/not-called?session_id=session-one');
+  const row = (path, more = {}) => ({ origin: originA, path, named_in: 'source', named_in_sequence: 3, named_in_url: `${originA}/js/app.js?v=2`, like: 'newest', ...more });
+  const answer = (rows, session = 'session-one') => response({ schema_version: 1, session_id: session, endpoints: rows });
+  f.requests.at(-1).resolve(answer([row('/admin/{id}?x=<img src=x>'), row('/refund', { method: 'POST' })]));
+  await flush();
+  const html = f.els.catalog.innerHTML;
+  assert.match(html, /\/admin\/<span class="service-map-path-id">\{id\}<\/span>\?x=&lt;img src=x&gt;/);
+  assert.doesNotMatch(html, /<img/);
+  assert.match(html, />POST</);
+  assert.match(html, /<small[^>]*>app\.js<\/small>/, 'where it is named');
+
+  const click = (index) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceNotCalled: String(index) } }) } });
+  click(0); click(1);
+  assert.equal(JSON.stringify(sent.map(([id, , change]) => [id, change])), JSON.stringify([
+    ['newest', { method: 'GET', path: '/admin/{id}?x=<img src=x>' }],
+    ['newest', { method: 'POST', path: '/refund' }],
+  ]));
+
+  // It is read again when the person comes back, since they may have called one.
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  f.requests.findLast((it) => it.url.includes('not-called')).resolve(answer([row('/refund', { method: 'POST' })]));
+  await flush();
+  assert.doesNotMatch(f.els.catalog.innerHTML, /admin/);
+
+  f.els.called.dispatch('click');
+  assert.equal(f.els.catalog.innerHTML, calledRows);
+});
+
+test('an answer for the session before is not shown', async () => {
+  const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.els.notCalled.dispatch('click');
+  const old = f.requests.at(-1);
+  f.setSession('session-two'); f.controller.reset();
+  old.resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [{ origin: originA, path: '/old', named_in_url: originA, like: 'x' }] }));
+  await flush();
+  assert.doesNotMatch(f.els.catalog.innerHTML, /\/old/);
+});

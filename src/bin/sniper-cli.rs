@@ -3047,6 +3047,18 @@ enum ServiceMapCommand {
         after_help = "Reads the session's whole map (every retained row) and gathers each origin's unnamed signals: Server and X-Powered-By banners, header names and cookie names no rule names. Each signal comes with how many origins and rows carried it, up to five of those origins and three evidence tokens to open with `scope service-map-evidence`. Most widespread first; --kind keeps one kind and --limit bounds the list. snapshot preserves source-map coverage, including complete, stopped_by and omitted_rows; omitted_signals counts only signals hidden by --limit, after --kind. No target requests or body reads beyond the map's own."
     )]
     Unnamed(ServiceMapUnnamedArgs),
+    /// List the endpoints that captured scripts, forms and API descriptions name and that no request went to.
+    #[command(
+        after_help = "Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A script names a path without its method, and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
+    )]
+    NotCalled(ServiceMapNotCalledArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct ServiceMapNotCalledArgs {
+    /// Session UUID; the active session when omitted.
+    #[arg(long)]
+    session_id: Option<Uuid>,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -5043,6 +5055,7 @@ impl TargetCommand {
                 Some(ServiceMapCommand::Openapi(_)) => "target.service_map.openapi.get",
                 Some(ServiceMapCommand::Flow(_)) => "target.service_map.flow.get",
                 Some(ServiceMapCommand::Unnamed(_)) => "target.service_map.unnamed.get",
+                Some(ServiceMapCommand::NotCalled(_)) => "target.service_map.not_called.get",
                 None => "target.service_map.get",
             },
             TargetCommand::ServiceMapEvidence(_) => "target.service_map.evidence.get",
@@ -5431,6 +5444,31 @@ fn service_map_flow_output_schema() -> Value {
     });
     flow["description"] = json!("One origin's retained requests and those of the origins it links to directly, in time order, one phase per page load. A step's count folds the same request in one page load; evidence holds its first and newest rows, and record_id the newest.");
     flow
+}
+
+fn service_map_not_called_output_schema() -> Value {
+    json!({
+        "type":"object",
+        "required":["schema_version","session_id","endpoints"],
+        "properties":{
+            "schema_version":{"const":1},
+            "session_id":{"type":"string","format":"uuid"},
+            "endpoints":{"type":"array","maxItems":sniper::not_called::MAX_ROWS,"items":{
+                "type":"object",
+                "required":["origin","path","named_in","named_in_sequence","named_in_url","like"],
+                "properties":{
+                    "origin":{"type":"string"},
+                    "method":{"type":"string","description":"Absent when only a script names it."},
+                    "path":{"type":"string","description":"As it was named, with its query. {id} is where a script puts a value."},
+                    "named_in":{"type":"string","format":"uuid","description":"The request that brought what names it."},
+                    "named_in_sequence":{"type":"integer","minimum":0},
+                    "named_in_url":{"type":"string"},
+                    "like":{"type":"string","format":"uuid","description":"The newest request to the origin, whose headers a new one can have."}
+                }
+            }},
+            "partial":{"type":"boolean","description":"Present and true when there is more to read or to list than the bounds."}
+        }
+    })
 }
 
 fn service_map_openapi_output_schema() -> Value {
@@ -6126,8 +6164,12 @@ fn service_map_output_schema(operation: &str) -> Option<Value> {
             | "target.service_map.openapi.get"
             | "target.service_map.flow.get"
             | "target.service_map.unnamed.get"
+            | "target.service_map.not_called.get"
     ) {
         return None;
+    }
+    if operation == "target.service_map.not_called.get" {
+        return Some(service_map_not_called_output_schema());
     }
     if operation == "target.service_map.packet.get" {
         return Some(service_map_packet_output_schema());
@@ -6522,6 +6564,12 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
                 "max_records":{"type":["integer","null"],"minimum":1,"maximum":50000,"default":10000,"description":"Newest retained rows to read."}
             }
         })),
+        "target.service_map.not_called.get" => Some(json!({
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "session_id":legacy_uuid_input_schema(true, "Session UUID; the active session when omitted.")
+            }
+        })),
         "target.service_map.openapi.get" => Some(json!({
             "type":"object", "additionalProperties":false, "required":["session_id","origin"],
             "properties":{
@@ -6641,6 +6689,10 @@ fn service_map_openapi_path(args: &ServiceMapOpenApiArgs) -> String {
     )
 }
 
+fn service_map_not_called_path(args: &ServiceMapNotCalledArgs) -> String {
+    session_query_path("/api/target/service-map/not-called", args.session_id)
+}
+
 fn service_map_html_generators_path(args: &ServiceMapEvidenceIdArgs) -> String {
     let query = encode_query(vec![("evidence_id".into(), args.evidence_id.clone())]);
     session_query_path(
@@ -6677,6 +6729,7 @@ fn service_map_manifest_operations() -> Vec<CliOperationSpec> {
         ("target.service_map.parameters.get", "scope service-map parameters --session-id <uuid> --origin <origin> --method <method> --path <path>", "List the parameters one endpoint was called with, from its newest 200 retained rows: query string pairs and form, top-level JSON or multipart body fields, each with where it was sent, the rows that carried it and up to three values as captured, cut to 80 characters. Active session only; inactive sessions return unavailable without loading or activation. Reads retained request bodies from their first 64 KiB, at most 32 MiB per read; no target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin", "method", "path"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","method":"GET","path":"/search"})]);
         ("target.service_map.unnamed.get", "scope service-map unnamed [--session-id <uuid>] [--kind banners|headers|cookies] [--limit <n>]", "List what no rule names across the session's whole map: Server and X-Powered-By banners, response header names and Set-Cookie names, each with how many origins and rows carried it, up to five of those origins and three evidence tokens. Most widespread first. Reads the same whole-history map as `scope service-map --all-rows`; no target requests. Judge a signal by opening its evidence, then record a conclusion with `capture http annotate`.", CliSideEffect::Read, false, &["session_id", "kind", "limit"], vec![json!({}), json!({"kind":"headers","limit":50})]);
         ("target.service_map.openapi.get", "scope service-map openapi --session-id <uuid> --origin <origin>", "Describe one origin's API as an OpenAPI 3.1 document built from all its retained rows: each method and path template with ID segments as {number}, {uuid}, {hex} or mixed {id}, query and body field names with native JSON types preserved and text types guessed from their values, response statuses and media types, and the credentials the rows showed as security schemes. No captured value is included; operations that only served pages or static files are left out, and at most 500 are listed. Active session only; an inactive session is refused without loading or activation. No target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com"})]);
+        ("target.service_map.not_called.get", "scope service-map not-called [--session-id <uuid>]", "List the endpoints that captured scripts, forms and API descriptions of the hosts in Scope name and that no request of the session went to: the path as it was named, the method if it is known, the request that names it, and `like`, a request whose headers a new one can have. Static files, other sites and addresses that called paths start with are left out. No target requests.", CliSideEffect::Read, false, &[], vec![json!({})]);
         ("target.service_map.flow.get", "scope service-map flow --origin <origin> [--session-id <uuid>] [--in-scope-only] [--max-records N]", "Show one origin's retained requests and those of the origins it links to directly by Origin, Referer or a redirect, in time order with one phase per page load. The same request in one page load folds into a count; each step names its newest row's record_id. Reads the newest max_records rows (default 10000) without bodies and sends nothing to targets.", CliSideEffect::Read, false, &["origin"], vec![json!({"origin":"https://example.com"}), json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","max_records":50000})]);
         ("target.service_map.html_generators.get", "scope service-map html-generators --session-id <uuid> --evidence-id <token>", "Explicitly inspect one retained UTF-8 text/html response preview for literal WordPress or Drupal meta generator declarations. Active session only; no loading or activation. Fixed generator catalog 1, independent of response-header catalogs and URL references. One inspection GET after existing identity checks, with no target requests, automatic/batch reads, retries, or fallback. Returns safe products, numeric versions, bounded counters and original preview byte spans, never raw content. Inspect completeness, head closure, truncation and parser stop; partial/unsupported never means no generator found. Declarations do not prove installed software or ownership.", CliSideEffect::Read, false, &["session_id", "evidence_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000"})]);
         ("target.service_map.link_declarations.get", "scope service-map link-declarations --session-id <uuid> --evidence-id <token>", "Explicitly inspect bounded retained response Link headers for one exact active-session GET or HEAD status 200 row. Fixed relation catalog 1 recognizes service-doc, service-desc, describedby, and preconnect, independently of technology catalogs and body inspectors. One inspection GET after identity checks; no bodies, inactive loading, target requests, automatic/batch reads, retries, redirects, or fallback. Returns origin-only literal declarations and original retained-header UTF-8 spans. Partial/unsupported never means no declarations exist; completeness is within the fixed grammar only. Declarations do not prove calls, ownership, or connections.", CliSideEffect::Read, false, &["session_id", "evidence_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000"})]);
@@ -8099,6 +8152,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         "target.service_map.openapi.get" => &["session_id", "origin"],
         "target.service_map.flow.get" => &["session_id", "origin", "in_scope_only", "max_records"],
         "target.service_map.unnamed.get" => &["session_id", "kind", "limit"],
+        "target.service_map.not_called.get" => &["session_id"],
         "target.service_map.socket_peer_matches.get" => {
             &["session_id", "evidence_id", "in_scope_only", "max_records"]
         }
@@ -8341,6 +8395,7 @@ fn command_input_preview(command: &Command) -> Value {
                 Some(ServiceMapCommand::Openapi(args)) => json_preview(args),
                 Some(ServiceMapCommand::Flow(args)) => json_preview(args),
                 Some(ServiceMapCommand::Unnamed(args)) => json_preview(args),
+                Some(ServiceMapCommand::NotCalled(args)) => json_preview(args),
                 None => {
                     let mut preview = json!({
                         "session_id": args.session_id,
@@ -8652,6 +8707,9 @@ fn command_api_preview(command: &Command) -> Result<Value> {
                 }
                 Some(ServiceMapCommand::Flow(args)) => {
                     api_preview("GET", service_map_flow_path(args), None)
+                }
+                Some(ServiceMapCommand::NotCalled(args)) => {
+                    api_preview("GET", service_map_not_called_path(args), None)
                 }
                 Some(ServiceMapCommand::Unnamed(args)) => service_map_catalog_api_preview(
                     service_map_path(&args.map_args(), args.session_id),
@@ -9264,8 +9322,11 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
             | "target.service_map.openapi.get"
             | "target.service_map.flow.get"
             | "target.service_map.unnamed.get"
+            | "target.service_map.not_called.get"
     ) {
-        if command.operation_name() == "target.service_map.packet.get" {
+        if command.operation_name() == "target.service_map.not_called.get" {
+            notes.push("Reads captured bodies of the session and sends nothing. That a script names a path does not say that the server has it.");
+        } else if command.operation_name() == "target.service_map.packet.get" {
             notes.push("One exact-key retained packet read in the active session. Both selected messages are read together; original missing fields stay unavailable. No target requests, session activation, UUID fallback, decoding or retry.");
             notes.push("Returned headers/body previews can contain sensitive captured data. They are stored representations, not a wire transcript. Whole response and serialized disk row are independently capped at 2 MiB; limit refusal does not mean the capture was empty.");
         } else if command.operation_name() == "target.service_map.flow.get" {
@@ -10237,6 +10298,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 max_records,
             };
             service_map_subcmd(ServiceMapCommand::Flow(args))
+        }
+        "target.service_map.not_called.get" => {
+            let session_id = call_present(operation, input, "session_id")?;
+            let args = ServiceMapNotCalledArgs { session_id };
+            service_map_subcmd(ServiceMapCommand::NotCalled(args))
         }
         "target.service_map.openapi.get" => {
             let origin: String = call_required(operation, input, "origin")?;
@@ -11432,6 +11498,7 @@ async fn run(cli: Cli) -> Result<()> {
                     | "target.service_map.openapi.get"
                     | "target.service_map.flow.get"
                     | "target.service_map.unnamed.get"
+                    | "target.service_map.not_called.get"
                     | "capture.http.upstream_peer.get"
                     | "capture.http.upstream_peer.set"
             ) {
@@ -14474,6 +14541,13 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                 let map = read_service_map(&api, &args.map_args()).await?;
                 let summary = summarize_unnamed(&map, args.kind.as_deref(), args.limit as usize);
                 print_session_read_json(&summary, summary.session_id)
+            }
+            Some(ServiceMapCommand::NotCalled(args)) => {
+                let client = service_map_read_client()?;
+                let path = service_map_not_called_path(&args);
+                let list: sniper::not_called::NotCalledList =
+                    service_map_get(&api, &client, &path).await?;
+                print_session_read_json(&list, list.session_id)
             }
             Some(ServiceMapCommand::LinkDeclarations(args)) => {
                 let result = read_service_map_link_declarations(&api, args).await?;
@@ -25128,6 +25202,25 @@ mod tests {
             "inactive_session",
         );
         assert!(super::validate_service_map_parameters_response(&unavailable, &args).is_ok());
+    }
+
+    #[test]
+    fn the_endpoints_that_nobody_called_are_read_from_one_session() {
+        let operation = "target.service_map.not_called.get";
+        let id = "00000000-0000-0000-0000-000000000000";
+        for (input, session) in [
+            (json!({}), String::new()),
+            (json!({ "session_id": id }), format!("?session_id={id}")),
+        ] {
+            let command = command_from_operation_input(operation, &input).unwrap();
+            assert_eq!(command.operation_name(), operation);
+            assert!(!command.requires_confirmation());
+            let preview = super::command_api_preview(&command).unwrap();
+            let path = format!("/api/target/service-map/not-called{session}");
+            assert_eq!(preview["path"], path);
+        }
+        let other = json!({ "origin": "https://example.com" });
+        assert!(command_from_operation_input(operation, &other).is_err());
     }
 
     // What no rule names: gathered across origins, most widespread first,

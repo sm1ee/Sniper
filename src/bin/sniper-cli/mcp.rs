@@ -20,6 +20,7 @@ use sniper::{
     },
     browser::drive,
     model::MessageRecord,
+    not_called::{NotCalled, NotCalledList},
     recheck::Shows,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth::mask,
@@ -206,7 +207,7 @@ fn tool_list() -> Vec<Value> {
         tool(
             "service_map",
             true,
-            "The hosts of this session: endpoints, how requests sign in, server and front-end technology, known vulnerabilities, and the Scope.",
+            "The hosts of this session: endpoints, how requests sign in, server and front-end technology, known vulnerabilities, the Scope, and the endpoints that a script or a form names and nobody called.",
             json!({ "origin": text("One origin in full, such as https://shop.example.com.") }),
             &[],
         ),
@@ -1249,8 +1250,17 @@ impl Tools {
         let runtime: RuntimeSettingsSnapshot = self
             .get(&session_query_path("/api/runtime", Some(self.session)))
             .await?;
+        let path = "/api/target/service-map/not-called";
+        let mut named: NotCalledList = self
+            .get(&session_query_path(path, Some(self.session)))
+            .await?;
+        let whole = read.origin.is_some();
+        if whole {
+            let read = |origin: &str| map.origins.iter().any(|it| it.origin == origin);
+            named.endpoints.retain(|it| read(&it.origin));
+        }
         self.step("Read the service map", None, None).await;
-        Ok(map_text(&map, &runtime, read.origin.is_some()))
+        Ok(map_text(&map, &runtime, whole) + &not_called_text(&named.endpoints, whole))
     }
 
     async fn findings_read(&self, read: FindingsRead) -> Result<String> {
@@ -2127,6 +2137,30 @@ fn map_text(map: &ServiceMap, runtime: &RuntimeSettingsSnapshot, whole: bool) ->
                 origin.endpoints.len() - endpoints
             );
         }
+    }
+    text
+}
+
+fn not_called_text(endpoints: &[NotCalled], whole: bool) -> String {
+    if endpoints.is_empty() {
+        return String::new();
+    }
+    let shown = if whole { 200 } else { 40 };
+    let mut text = "\nNamed but never called\n".to_string();
+    for it in endpoints.iter().take(shown) {
+        let method = it.method.iter().map(|method| format!("{method} "));
+        let url = format!("{}{}", it.origin, it.path);
+        let named_in = it.named_in_url.splitn(4, '/').last().unwrap_or("");
+        text += &format!(
+            "  {}{}, in #{} /{}\n",
+            method.collect::<String>(),
+            cut(&url, 200),
+            it.named_in_sequence,
+            cut(named_in, 60),
+        );
+    }
+    if endpoints.len() > shown {
+        text += &format!("  and {} more\n", endpoints.len() - shown);
     }
     text
 }

@@ -15,6 +15,7 @@ pub mod history_selection;
 pub mod intercept;
 pub mod match_replace;
 pub mod model;
+pub mod not_called;
 pub mod oast;
 pub mod platform;
 pub mod proxy;

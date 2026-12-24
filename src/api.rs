@@ -679,6 +679,10 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
             get(get_target_service_map_openapi),
         )
         .route(
+            "/api/target/service-map/not-called",
+            get(get_target_service_map_not_called),
+        )
+        .route(
             "/api/target/service-map/flow",
             get(get_target_service_map_flow),
         )
@@ -7083,6 +7087,32 @@ async fn get_target_service_map_openapi(
         None => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "The OpenAPI description could not be built",
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ServiceMapNotCalledQuery {
+    #[serde(default)]
+    session_id: Option<Uuid>,
+}
+
+async fn get_target_service_map_not_called(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ServiceMapNotCalledQuery>,
+) -> Response {
+    let session =
+        ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
+    // It looks at every row and compares every path: no work for a thread that
+    // the proxy needs.
+    let runtime = tokio::runtime::Handle::current();
+    let read = move || runtime.block_on(crate::not_called::read(&session));
+    match tokio::task::spawn_blocking(read).await {
+        Ok(list) => Json(list).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "The captured scripts could not be read",
         )
             .into_response(),
     }
@@ -26191,6 +26221,119 @@ mod tests {
         assert!(hidden().await.is_empty());
         rescan().await;
         assert!(listed().await.iter().any(|it| it == version));
+
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    // A script is often on a host of its own, and what it names is on the
+    // page's. The scripts of another site name paths too.
+    #[tokio::test]
+    async fn the_map_lists_the_endpoints_that_nobody_called() {
+        let (state, path) = test_state("not-called");
+        let session = state.session().await;
+        let row = |host: &str, path: &str, kind: &str, referer: &str, body: &str| {
+            let with = |name: &'static str, value: &str| {
+                let mut headers = HeaderMap::new();
+                headers.insert(name, value.parse().unwrap());
+                headers
+            };
+            let request =
+                MessageRecord::from_headers_and_body(&with("referer", referer), b"", 4096);
+            let answer = MessageRecord::from_headers_and_body(
+                &with("content-type", kind),
+                body.as_bytes(),
+                4096,
+            );
+            TransactionRecord::http(
+                Utc::now(),
+                "GET".into(),
+                "https".into(),
+                host.into(),
+                path.into(),
+                Some(200),
+                1,
+                request,
+                Some(answer),
+                vec![],
+                None,
+                None,
+            )
+        };
+        let (shop, script) = ("https://shop.example.com/", "text/javascript");
+        let names = r#"import("./part.js"); get("/api/me"); get("/api/admin/export")"#;
+        let rows = [
+            row("shop.example.com", "/", "text/html", "", "<html></html>"),
+            row("static.example.com", "/app.js", script, shop, names),
+            row(
+                "static.example.com",
+                "/part.js",
+                script,
+                "https://static.example.com/app.js",
+                "post(`/api/gifts/${id}`)",
+            ),
+            row("example.org", "/t.js", script, shop, r#""/collect/it""#),
+            row(
+                "shop.example.com",
+                "/api/me",
+                "application/json",
+                shop,
+                "{}",
+            ),
+            row("shop.example.com", "/logo.svg", "image/svg+xml", shop, ""),
+        ];
+        for row in &rows {
+            session.store.insert(row.clone()).await;
+        }
+        let read = || async {
+            let route = format!(
+                "/api/target/service-map/not-called?session_id={}",
+                session.id()
+            );
+            let (status, text) = api_route_json(
+                state.clone(),
+                reqwest::Method::GET,
+                &route,
+                serde_json::json!({}),
+            )
+            .await;
+            assert_eq!(status, 200, "{text}");
+            serde_json::from_str::<crate::not_called::NotCalledList>(&text).unwrap()
+        };
+        let list = read().await;
+        let paths: Vec<_> = (list.endpoints.iter())
+            .map(|it| (it.origin.as_str(), it.path.as_str(), it.named_in))
+            .collect();
+        let origin = "https://shop.example.com";
+        assert_eq!(
+            paths,
+            [
+                (origin, "/api/admin/export", rows[1].id),
+                (origin, "/api/gifts/{id}", rows[2].id),
+            ]
+        );
+        assert!(!list.partial);
+        // A new request starts from the last call there, and not from a picture.
+        assert!(list.endpoints.iter().all(|it| it.like == rows[4].id));
+        assert_eq!(
+            list.endpoints[0].named_in_url,
+            "https://static.example.com/app.js"
+        );
+
+        // It is called, so it is gone. The Fuzzer only guesses a path.
+        let mut export = row("shop.example.com", "/api/admin/export", "text/csv", "", "");
+        export.notes = vec![crate::model::FUZZER_NOTE.into()];
+        session.store.insert(export.clone()).await;
+        assert_eq!(read().await.endpoints.len(), 2);
+        (export.id, export.notes) = (Uuid::new_v4(), vec![]);
+        session.store.insert(export).await;
+        assert_eq!(read().await.endpoints.len(), 1);
+
+        // Only what is in Scope is read.
+        let scope = serde_json::json!({ "scope_patterns": ["shop.example.com"] });
+        let (status, text) =
+            api_route_json(state.clone(), reqwest::Method::POST, "/api/runtime", scope).await;
+        assert_eq!(status, 200, "{text}");
+        assert!(read().await.endpoints.is_empty());
 
         let _ = std::fs::remove_dir_all(path);
     }

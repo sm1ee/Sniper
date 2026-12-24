@@ -2031,6 +2031,50 @@ async fn the_map_says_what_its_limits_left_out() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
+    let fixture = Fixture::start().await;
+    let mut kind = HeaderMap::new();
+    kind.insert("content-type", "text/javascript".parse().unwrap());
+    let script = format!(r#"get("/orders/1"); get("/admin/export?api_key={TOKEN}")"#);
+    fixture.row("https", "shop.example.com", "/orders/1").await;
+    fixture.row("https", "example.org", "/").await;
+    let record = TransactionRecord::http(
+        chrono::Utc::now(),
+        "GET".into(),
+        "https".into(),
+        "shop.example.com".into(),
+        "/app.js".into(),
+        Some(200),
+        1,
+        MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0),
+        Some(MessageRecord::from_headers_and_body(
+            &kind,
+            script.as_bytes(),
+            4096,
+        )),
+        vec![],
+        None,
+        None,
+    );
+    fixture.state.session().await.store.insert(record).await;
+
+    let (tools, _messages) = fixture.agent();
+    let named = "\nNamed but never called\n";
+    let map = tools.call("service_map", json!({})).await.unwrap();
+    let (_, listed) = map.split_once(named).unwrap_or_else(|| panic!("{map}"));
+    assert!(
+        listed.starts_with("  https://shop.example.com/admin/export?api_key=[hidden by Sniper"),
+        "{listed}"
+    );
+    assert!(listed.ends_with(", in #3 /app.js\n"), "{listed}");
+    let read = |origin: &str| tools.call("service_map", json!({ "origin": origin }));
+    let shop = read("https://shop.example.com").await.unwrap();
+    assert!(shop.contains(named), "{shop}");
+    let other = read("https://example.org").await.unwrap();
+    assert!(!other.contains(named), "{other}");
+}
+
 // No cookie and no known header of the session has these: their names tell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_whose_name_signs_in_is_hidden_in_every_answer() {

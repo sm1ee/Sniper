@@ -21176,6 +21176,9 @@ function initializeTargetWorkspace() {
       scope: document.getElementById("serviceMapScopeOnly"),
       mapControls: document.getElementById("serviceMapViewControls"),
       allOrigins: document.getElementById("serviceMapAllOrigins"),
+      callControls: document.getElementById("serviceMapCallControls"),
+      called: document.getElementById("serviceMapCalled"),
+      notCalled: document.getElementById("serviceMapNotCalled"),
       directRelations: document.getElementById("serviceMapDirectRelations"),
       flow: document.getElementById("serviceMapFlow"),
       flowMermaid: document.getElementById("serviceMapFlowMermaid"),
@@ -21224,7 +21227,7 @@ function initializeTargetWorkspace() {
     copyText: (text, label, isCurrent = () => true) => copyTextToClipboard(text, { isCurrent })
       .then(() => { if (isCurrent()) showToast(label); })
       .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); }),
-    sendToReplay: (id, isCurrent = () => true) => {
+    sendToReplay: (id, isCurrent = () => true, change = null) => {
       const sessionId = currentSessionId(), generation = workspaceStateGeneration;
       // Dialog openers already invalidate pending Compare reveals. Share that
       // intent token so opening and closing Settings cannot revive this send.
@@ -21236,7 +21239,8 @@ function initializeTargetWorkspace() {
         .then((record) => {
           if (!ownsAction()) return;
           if (record?.id !== id) throw new Error("The request could not be loaded.");
-          openTransactionRecordInReplay(record);
+          if (change) openLikeRequestInReplay(record, change, ownsAction);
+          else openTransactionRecordInReplay(record);
         })
         .catch((error) => { if (ownsAction()) showToast(error?.message || "Failed to open Replay", "error"); });
     },
@@ -27416,6 +27420,17 @@ function openReconEndpointInReplay(endpoint, sourceIsCurrent = () => false) {
   if (new TextEncoder().encode(requestText).length > 2 * 1024 * 1024) throw new Error("This discovery exceeds Replay draft limits. The inventory is unchanged.");
   return appendUnsentReplayDraft({ baseRequest: request, requestText, notice, sourceTransactionId: null, httpVersionMode: "HTTP/1.1" },
     () => sourceIsCurrent() && ownsSession(), "opening a Recon draft");
+}
+
+// A request that nobody made, with the headers of one to the same origin but
+// for those that are about its body and its answer.
+function openLikeRequestInReplay(record, { method, path }, isCurrent) {
+  const like = editableRequestFromRecord(record);
+  const request = {
+    ...like, method, path, body: "", body_encoding: "utf8", preview_truncated: false,
+    headers: like.headers.filter(({ name }) => !/^(content-|transfer-encoding$|trailer$|expect$|range$|if-)/i.test(name)),
+  };
+  return appendUnsentReplayDraft({ baseRequest: request, requestText: buildEditableRawRequest(request), sourceTransactionId: null }, isCurrent, "opening a request");
 }
 
 function openBlankReplayTab() {

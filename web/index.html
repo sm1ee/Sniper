@@ -1716,6 +1716,10 @@
                 <button class="service-map-mode" id="serviceMapAllOrigins" type="button" aria-pressed="true" title="Captured origins and how they relate">Origins</button>
                 <button class="service-map-mode" id="serviceMapFlow" type="button" aria-pressed="false" title="Show the selected origin's requests in time order, one band per page load">Flow</button>
               </div>
+              <div class="service-map-view-controls hidden" id="serviceMapCallControls" role="group" aria-label="Endpoints">
+                <button class="service-map-mode" id="serviceMapCalled" type="button" aria-pressed="true">Called</button>
+                <button class="service-map-mode" id="serviceMapNotCalled" type="button" aria-pressed="false" title="Endpoints that a captured script or form names and no request went to">Not called</button>
+              </div>
               <div class="service-map-zoom-controls" id="serviceMapZoomControls" role="group" aria-label="Map zoom">
                 <button class="secondary-action" id="serviceMapZoomOut" type="button" aria-label="Zoom out">−</button>
                 <button class="secondary-action service-map-zoom-reset" id="serviceMapZoomReset" type="button" aria-label="Zoom 100%. Fit the map, or back to 100% once fitted" title="Fit the map; fitted, back to 100%">100%</button>

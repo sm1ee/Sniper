@@ -292,6 +292,20 @@ session, up to 64 KiB each; multipart gives names only.
 sniper-cli scope service-map parameters --session-id <active-session-uuid> --origin https://example.com --method GET --path /search
 ```
 
+**Not called** lists what the app names and no request went to: paths in captured
+scripts and in the scripts of pages, forms, and the operations of captured OpenAPI
+documents, for the hosts in Scope. `{id}` is where a script puts a value. A row
+opens in Replay with the headers of the newest request to that origin; nothing is
+sent. A script names strings, not endpoints, so Sniper leaves out static files,
+other sites, routes such as `/orders/:id`, a path that is the end of a called one
+(`/me` of `/api/v2/me`) and one that called paths only start with (`/api/v2`). A
+page address of the app's own router, or the half of a path that a script puts
+together, can still be in the list.
+
+```bash
+sniper-cli scope service-map not-called
+```
+
 ## OpenAPI
 
 **OpenAPI**, in the inspector of an API or sign-in origin, opens an OpenAPI 3.1
@@ -483,6 +497,7 @@ Entries are removed when their source can no longer be verified:
 - `GET /api/target/service-map?session_id=<uuid>&in_scope_only=false&all_rows=true&fresh=true`
 - `GET /api/target/service-map/parameters?session_id=<active-uuid>&origin=<origin>&method=<method>&path=<path>`
 - `GET /api/target/service-map/openapi?session_id=<active-uuid>&origin=<origin>`
+- `GET /api/target/service-map/not-called?session_id=<uuid>`
 - `GET /api/target/service-map/favicon?session_id=<active-uuid>&evidence_id=<origin-favicon-token>`
 - `GET /api/target/service-map/evidence?session_id=<uuid>&evidence_id=<opaque-token>`
 - `GET /api/target/service-map/socket-peer-matches?session_id=<active-uuid>&evidence_id=<opaque-token>`

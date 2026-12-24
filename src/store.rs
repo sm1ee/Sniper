@@ -3757,13 +3757,25 @@ impl TransactionStore {
     /// if the walk itself failed.
     pub async fn visit_records<T: Send + 'static>(
         &self,
+        accumulator: T,
+        visit: impl Fn(&mut T, &TransactionRecord) + Send + 'static,
+    ) -> Option<(T, usize)> {
+        self.visit_these(self.ids().await, accumulator, visit).await
+    }
+
+    /// The IDs of the retained records, oldest first.
+    pub(crate) async fn ids(&self) -> Vec<Uuid> {
+        let inner = self.inner.read().await;
+        inner.entries.iter().map(|record| record.id).collect()
+    }
+
+    /// `visit_records` for these alone, in this order.
+    pub(crate) async fn visit_these<T: Send + 'static>(
+        &self,
+        ids: Vec<Uuid>,
         mut accumulator: T,
         visit: impl Fn(&mut T, &TransactionRecord) + Send + 'static,
     ) -> Option<(T, usize)> {
-        let ids: Vec<Uuid> = {
-            let inner = self.inner.read().await;
-            inner.entries.iter().map(|record| record.id).collect()
-        };
         let storage_dir = self.storage_dir.clone();
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {

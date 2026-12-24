@@ -3721,7 +3721,7 @@ fn is_serialized_cors_origin(origin: &str) -> bool {
 /// it for cookies: the same scheme and registrable domain. `www.example.com`
 /// and `api.example.com` are one site; an `http:` page on it is not, since
 /// anyone on the network can write into it.
-fn origin_is_same_site(origin: &str, request_scheme: &str, request_host: &str) -> bool {
+pub(crate) fn origin_is_same_site(origin: &str, request_scheme: &str, request_host: &str) -> bool {
     let parse = |url: &str| {
         let url = url::Url::parse(url).ok()?;
         Some((

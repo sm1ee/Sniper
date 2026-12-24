@@ -1591,6 +1591,7 @@ fn js_candidates(
     out: &mut Vec<Discovery>,
     seen: &mut HashSet<(String, String, String)>,
     cancel: Option<&AtomicBool>,
+    named: bool,
 ) -> bool {
     // String-literal heuristics only. No interpolation, JS evaluation, guessed
     // variable contents, or inferred response/HTTP-method claims.
@@ -1602,6 +1603,7 @@ fn js_candidates(
             .replace("\\/", "/")
             .replace("\\u002f", "/")
             .replace("\\u002F", "/");
+        let literal = if named { with_names(&literal) } else { literal };
         if literal.contains("${")
             || literal.contains('\\')
             || literal.chars().any(char::is_whitespace)
@@ -1652,7 +1654,30 @@ pub fn is_javascript_document(base: &Url, content_type: &str) -> bool {
 /// Static extraction has no implicit byte, token, URL, or discovery budget;
 /// the boolean reports incomplete extraction (for example, cancellation).
 pub fn extract_document(base: &Url, content_type: &str, body: &str) -> (Vec<Discovery>, bool) {
-    extract_document_inner(base, content_type, body, None)
+    extract_document_inner(base, content_type, body, None, false)
+}
+
+/// The same with what a template is made of: `/orders/${order.id}` is
+/// `/orders/{id}`. For a list to read only, since a request to it is to nothing.
+pub(crate) fn extract_named(base: &Url, content_type: &str, body: &str) -> Vec<Discovery> {
+    extract_document_inner(base, content_type, body, None, true).0
+}
+
+/// `${API}/orders/${order.id}` as `/orders/{id}`: the last name in the braces,
+/// and no address in front, which only the script knows.
+fn with_names(literal: &str) -> String {
+    static VALUE: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    let value = VALUE.get_or_init(|| Regex::new(r"\$\{([^{}]*)\}").expect("a valid pattern"));
+    let name = NAME.get_or_init(|| Regex::new(r"[A-Za-z_$][\w$]*").expect("a valid pattern"));
+    let named = value.replace_all(literal, |found: &regex::Captures| {
+        let last = name.find_iter(&found[1]).last();
+        format!("{{{}}}", last.map_or("", |name| name.as_str()))
+    });
+    match named.split_once('}') {
+        Some((_, rest)) if named.starts_with('{') && rest.starts_with('/') => rest.to_string(),
+        _ => named.into_owned(),
+    }
 }
 
 /// The cancellation-aware crawler path preserves evidence collected before stop.
@@ -1662,7 +1687,7 @@ pub fn extract_document_cancellable(
     body: &str,
     cancel: &AtomicBool,
 ) -> (Vec<Discovery>, bool) {
-    extract_document_inner(base, content_type, body, Some(cancel))
+    extract_document_inner(base, content_type, body, Some(cancel), false)
 }
 
 fn extract_document_inner(
@@ -1670,6 +1695,7 @@ fn extract_document_inner(
     content_type: &str,
     body: &str,
     cancel: Option<&AtomicBool>,
+    named: bool,
 ) -> (Vec<Discovery>, bool) {
     if is_cancelled(cancel) {
         return (Vec::new(), true);
@@ -1684,7 +1710,7 @@ fn extract_document_inner(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     if is_javascript_document(base, &content_type) {
-        truncated |= js_candidates(base, body, &mut out, &mut seen, cancel);
+        truncated |= js_candidates(base, body, &mut out, &mut seen, cancel, named);
         return (out, truncated);
     }
     if base.path().ends_with("/robots.txt") {
@@ -1906,6 +1932,7 @@ fn extract_document_inner(
                     &mut out,
                     &mut seen,
                     cancel,
+                    named,
                 );
             }
         }

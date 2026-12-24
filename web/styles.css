@@ -11227,6 +11227,10 @@ button.utility-button.replay-tab-add {
 .service-map-api-copy { display: grid; gap: 2px; min-width: 12ch; flex: 1; font-family: var(--mono); overflow-wrap: anywhere; font-size: var(--font-xs); }
 .service-map-api-copy small { color: var(--text-dim); font-family: var(--sans); }
 /* An ID template's placeholders, and the paths it stands for once opened. */
+/* These choose among requests, and here there are none. */
+.shows-not-called :is(#serviceMapScopeOnly, #serviceMapFilterButton, #serviceMapFilterSummary, .service-map-product-filters) { display: none; }
+/* Its one action, shown where the pointer or the focus is. */
+.service-map-not-called:not(:hover, :focus-visible) .service-map-api-count { visibility: hidden; }
 .service-map-path-id { color: var(--token-url-color); }
 .service-map-api-members { margin-left: 18px; border-left: 1px solid var(--line); }
 /* API docs: an origin's OpenAPI document laid out as Swagger UI lays one out. */
