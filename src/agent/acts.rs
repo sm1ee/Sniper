@@ -7,7 +7,7 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use axum::http::Method;
+use axum::{http::Method, Extension};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -99,6 +99,23 @@ pub struct Act {
     pub needs_person: Option<&'static str>,
     /// Sends bytes in which Sniper reads no request.
     pub bytes: bool,
+    /// What the route reads by an id, all of it: a card cuts most of that.
+    pub reads: Value,
+}
+
+/// What the guard let through, for a route that reads by an id what the card
+/// was made of. None where the person made the call.
+pub type Allowed = Option<Extension<Arc<Act>>>;
+
+pub const CHANGED: &str = "It changed while the person looked at it. Ask again.";
+
+/// Asked by a route once it has read what it sends: the names of the hosts are
+/// looked up between the yes and that, which takes a while.
+pub fn is_as_allowed(allowed: &Allowed, reads: impl FnOnce() -> Value) -> Result<(), String> {
+    match allowed {
+        Some(Extension(act)) if act.reads != reads() => Err(CHANGED.to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// They may ask a proxy on this machine for Sniper's own API, or for any other
@@ -208,7 +225,8 @@ impl Destination {
 /// The same question, for the look at it after the person has answered.
 impl PartialEq for Act {
     fn eq(&self, other: &Self) -> bool {
-        self.title == other.title && self.detail == other.detail && self.pages == other.pages
+        (&self.title, &self.detail, &self.pages, &self.reads)
+            == (&other.title, &other.detail, &other.pages, &other.reads)
     }
 }
 
@@ -256,6 +274,11 @@ impl Act {
 
     fn risky(mut self) -> Self {
         self.risky = true;
+        self
+    }
+
+    fn reading(mut self, reads: Value) -> Self {
+        self.reads = reads;
         self
     }
 
@@ -805,14 +828,16 @@ fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
     let name = cut(&definition.name, 80);
     let count = definition.steps.len();
     let requests = if count == 1 { "request" } else { "requests" };
-    Ok(Act::asks(
+    let act = Act::asks(
         format!("Run the sequence “{name}”, {count} {requests}?"),
         "Run",
         format!("Ran the sequence “{name}”"),
-    )
-    .detail(detail)
-    .on("sequence")
-    .sending(sends))
+    );
+    Ok(act
+        .detail(detail)
+        .on("sequence")
+        .reading(json!(definition))
+        .sending(sends))
 }
 
 /// The requests of a finding, sent again to look whether it is still there.
@@ -842,6 +867,7 @@ fn recheck(plan: &Plan) -> Result<Act, String> {
     )
     .detail(detail.trim_end())
     .on("findings")
+    .reading(plan.reads())
     .sending(sends);
     act.record_id = Some(plan.finding.record_id);
     let going = std::iter::once(&plan.attack).chain(&plan.control);
@@ -849,7 +875,7 @@ fn recheck(plan: &Plan) -> Result<Act, String> {
     Ok(act)
 }
 
-fn scan(body: &Value) -> Result<Act, String> {
+fn scan(state: &AppState, body: &Value) -> Result<Act, String> {
     let scan: StartScan = read(body)?;
     if scan.preview {
         return Ok(Act::free(""));
@@ -880,6 +906,7 @@ fn scan(body: &Value) -> Result<Act, String> {
     )
     .detail(detail)
     .on("scan")
+    .reading(scan.reads(&state.templates))
     .sending(sends);
     act.always_asks = true;
     Ok(act)
@@ -985,6 +1012,7 @@ async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Res
     )
     .detail(detail)
     .on("access")
+    .reading(plan.reads())
     .sending(sends);
     act.always_asks = true;
     // The next to know the address can read them.
@@ -1031,6 +1059,7 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     )
     .detail(detail)
     .on("replay")
+    .reading(plan.reads())
     .sending(sends)
     .risky();
     act.always_asks = true;
@@ -2073,6 +2102,7 @@ pub async fn read_act(
                     )
                     .detail(detail)
                     .again("sequences")
+                    .reading(json!(had))
                     .risky()
                 }
                 None => Act::free(format!("Saved the sequence “{name}”")),
@@ -2133,7 +2163,7 @@ pub async fn read_act(
             recheck(&Plan::of(state, session, id).await?)?
         }
         ("POST", ["target", "service-map", "get-scripts"]) => get_scripts(session.clone()).await?,
-        ("POST", ["templates", "scans"]) => scan(body)?,
+        ("POST", ["templates", "scans"]) => scan(state, body)?,
         ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),
         ("POST", ["templates", "auto"]) => {
             // Its own list lets it go past Scope.

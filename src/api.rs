@@ -37,7 +37,7 @@ use uuid::Uuid;
 use crate::{
     agent::{
         self,
-        acts::{in_the_browser, read_act, Act, Destination},
+        acts::{in_the_browser, is_as_allowed, read_act, Act, Allowed, Destination, CHANGED},
         hidden::{touches, Text, Unseen},
         is_from_agent, pictures, About, Agents, Answer, Changes, Choice, Installed, Job, Mode,
         Outgoing, Place, Step, RUN_HEADER,
@@ -541,7 +541,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/templates", get(crate::templates::library::list))
         .route(
             "/api/templates/scans",
-            get(crate::templates::scan::list).post(crate::templates::scan::start),
+            get(crate::templates::scan::list).post(crate::templates::scan::start_allowed),
         )
         .route("/api/templates/scans/:id", get(crate::templates::scan::get))
         .route(
@@ -1063,9 +1063,10 @@ async fn agent_run_guard(
         let named = format!("{path}?{query}&session_id={session}").parse();
         parts.uri = named.expect("a path, a query and an id make an address");
     }
+    // For a route that reads more than its call says.
+    parts.extensions.insert(Arc::new(act.clone()));
     if parts.uri.path() == "/api/browser/page" {
-        // A round holds to what was allowed, and says itself how far it came.
-        parts.extensions.insert(Arc::new(act.clone()));
+        // A round says itself how far it came.
         act.done.clear();
     }
     let mut response = next.run(Request::from_parts(parts, body.into())).await;
@@ -1171,7 +1172,7 @@ async fn allow_act(
     let grant = state.agents.allow(token, &act, &scope).await?;
     let (now, scope, context) = look().await?;
     if now != act {
-        return Err("It changed while the person looked at it. Ask again.".to_string());
+        return Err(CHANGED.to_string());
     }
     let by_person = state.agents.take_allowance(token, grant, &act, &scope)?;
     // Looking a name up tells it to others, so not before this.
@@ -8377,7 +8378,7 @@ async fn read_browser_page(
 /// Uses the browser step by step, once the guard has let the steps through.
 async fn use_browser_page(
     State(state): State<Arc<AppState>>,
-    allowed: Option<axum::Extension<Arc<Act>>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Json(wanted): Json<drive::Wanted>,
 ) -> Response {
@@ -9471,6 +9472,7 @@ async fn delete_sequence(
 
 async fn run_sequence(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Path(id): Path<String>,
     Json(payload): Json<SequenceRunPayload>,
@@ -9493,6 +9495,9 @@ async fn run_sequence(
         Some(def) => def,
         None => return (StatusCode::NOT_FOUND, "Sequence not found").into_response(),
     };
+    if let Err(why) = is_as_allowed(&allowed, || serde_json::json!(definition)) {
+        return (StatusCode::CONFLICT, why).into_response();
+    }
     if let Err(error) = validate_sequence_definition(&definition) {
         return (StatusCode::BAD_REQUEST, error).into_response();
     }
@@ -12942,6 +12947,9 @@ mod tests {
                             crate::agent::What::Ask {
                                 state: crate::agent::AskState::Waiting,
                                 ..
+                            } | crate::agent::What::Allow {
+                                state: crate::agent::AskState::Waiting,
+                                ..
                             }
                         )
                     })
@@ -13293,6 +13301,25 @@ mod tests {
             };
             assert!(self.state.agents.answer(self.session, at, answer));
             (title, detail)
+        }
+
+        /// A call as its route gets it, once the guard has let `allowed` through.
+        async fn let_through(
+            &self,
+            allowed: &crate::agent::acts::Act,
+            path: &str,
+            body: &serde_json::Value,
+        ) -> (u16, String) {
+            let allowed = axum::Extension(Arc::new(allowed.clone()));
+            let routes = super::router(self.state.clone()).layer(allowed);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let response = client.post(url).json(body).send().await.unwrap();
+            let answer = (response.status().as_u16(), response.text().await.unwrap());
+            server.abort();
+            answer
         }
 
         fn items(&self) -> Vec<What> {
@@ -14154,6 +14181,189 @@ mod tests {
         assert_eq!(title, "Change the sequence “Order”?");
         let (status, text) = it.at_once("POST", &run, own).await;
         assert_eq!((status, text.contains("Only the person")), (403, true));
+    }
+
+    // The card has neither the headers of a step nor the end of a long body, and
+    // the names of its hosts are looked up between the yes and the first request.
+    #[tokio::test]
+    async fn a_sequence_runs_as_it_was_when_the_person_was_asked() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-sequence-held").await;
+        let (upstream, _accepted, _release) = echo_upstream_holding_one().await;
+        let session = it.state.session().await;
+        let id = Uuid::new_v4();
+        let sequence = |account: &str| {
+            let mut request = test_editable_request("/orders");
+            request.scheme = "http".to_string();
+            request.host = upstream.to_string();
+            request.headers = vec![HeaderRecord {
+                name: "X-Account".to_string(),
+                value: account.to_string(),
+            }];
+            serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Order", "steps": [{
+                    "id": id, "label": "List", "request": request, "extractions": [],
+                }],
+            })
+        };
+        let edit = |account| {
+            let definition = serde_json::from_value(sequence(account)).unwrap();
+            session.sequence.upsert_definition(definition)
+        };
+        let run = format!("/api/sequences/{id}/run");
+        let own = serde_json::json!({ "session_id": it.session });
+        let within = Duration::from_secs(30);
+
+        // While the card waits.
+        edit("7").await;
+        let mut call = it.call("POST", &run, own.clone());
+        waiting_card(&it.state, it.session).await;
+        edit("8").await;
+        it.answer(&mut call, super::Answer::Send).await;
+        let (status, why) = call.await.unwrap();
+        assert_eq!(status, 403, "{why}");
+        assert!(why.contains("Ask again"), "{why}");
+
+        // After the yes, before the first step goes out.
+        let lock = it.state.session_operation_lock(it.session).await;
+        let held = lock.clone().lock_owned().await;
+        let others = Arc::strong_count(&lock);
+        let mut call = it.call("POST", &run, own.clone());
+        it.answer(&mut call, super::Answer::Send).await;
+        let waits = async {
+            while Arc::strong_count(&lock) == others {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waits = tokio::time::timeout(within, waits).await;
+        waits.expect("the run waits for the session");
+        edit("9").await;
+        drop(held);
+        let (status, why) = call.await.unwrap();
+        assert_eq!(status, 409, "{why}");
+        assert!(why.contains("Ask again"), "{why}");
+        assert_eq!(session.store.len().await, 0);
+
+        let (_, _, status, why) = it.asked("POST", &run, own, super::Answer::Send).await;
+        assert_eq!(status, 200, "{why}");
+        assert_eq!(session.store.len().await, 1);
+
+        // A change of the agent does not take one of the person with it.
+        let mut call = it.call("POST", "/api/sequences", sequence("10"));
+        waiting_card(&it.state, it.session).await;
+        edit("the person's").await;
+        it.answer(&mut call, super::Answer::Send).await;
+        assert_eq!(call.await.unwrap().0, 403);
+        let kept = session.sequence.get_definition(id).await.unwrap();
+        assert_eq!(kept.steps[0].request.headers[0].value, "the person's");
+    }
+
+    // Each of these reads by an id what its card was about.
+    #[tokio::test]
+    async fn a_check_sends_what_its_card_was_about() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-check-held").await;
+        let session = it.state.session().await;
+        let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counts = Arc::clone(&sent);
+        let shop = axum::Router::new().fallback(move || {
+            counts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "{}" }
+        });
+        let sent = || sent.load(std::sync::atomic::Ordering::SeqCst);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, shop).await });
+
+        let (ada, bob) = ("sid=3f9a8b7c6d5e4f3a2b1c", "sid=9c8b7a6d5e4f3a2b1c0d");
+        let walk = |host: &str, path: &str, status: u16, cookie: &str| {
+            let mut record = test_replay_response_record(path, status);
+            record.id = Uuid::new_v4();
+            record.scheme = "http".to_string();
+            record.host = format!("{host}:{port}");
+            record.response = Some(record.request.clone());
+            record.request.headers = vec![HeaderRecord {
+                name: "Cookie".to_string(),
+                value: cookie.to_string(),
+            }];
+            record
+        };
+        let order = walk("127.0.0.1", "/orders/7", 200, ada);
+        let elsewhere = walk("localhost", "/orders/7", 200, ada);
+        let control = walk("127.0.0.1", "/orders/8", 403, ada);
+        for record in [&order, &elsewhere, &control] {
+            session.store.insert(record.clone()).await;
+        }
+        let sign_ins = &it.state.sign_ins;
+        let of_bob = walk("127.0.0.1", "/me", 200, bob);
+        sign_ins.save(it.session, "user B", &of_bob).await.unwrap();
+        let scope = |hosts: &[&str]| crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(hosts.iter().map(|host| host.to_string()).collect()),
+            ..Default::default()
+        };
+        session.runtime.update(scope(&["127.0.0.1"])).await.unwrap();
+        let look = |path: String, body: serde_json::Value| {
+            let (state, session) = (it.state.clone(), session.clone());
+            async move {
+                let post = axum::http::Method::POST;
+                super::read_act(&state, &session, &post, &path, &body)
+                    .await
+                    .unwrap()
+            }
+        };
+        let is_refused = |(status, why): (u16, String), so_far: usize| {
+            assert_eq!(status, 409, "{why}");
+            assert!(why.contains("Ask again"), "{why}");
+            assert_eq!(sent(), so_far);
+        };
+
+        // The request of a finding has the name of an account by then.
+        let finding = serde_json::json!({
+            "session_id": it.session, "record_id": order.id, "severity": "high",
+            "title": "Orders of others", "detail": "", "evidence": "",
+            "control_id": control.id, "shows": [{ "status": 200 }],
+        });
+        let post = reqwest::Method::POST;
+        let (_, finding) = api_route_json(it.state.clone(), post, "/api/findings", finding).await;
+        let finding: serde_json::Value = serde_json::from_str(&finding).expect(&finding);
+        let path = format!("/api/findings/{}/retest", finding["id"].as_str().unwrap());
+        let body = serde_json::Value::Null;
+        let allowed = look(path.clone(), body.clone()).await;
+        sign_ins.save(it.session, "user A", &order).await.unwrap();
+        is_refused(it.let_through(&allowed, &path, &body).await, 0);
+        let allowed = look(path.clone(), body.clone()).await;
+        let (status, why) = it.let_through(&allowed, &path, &body).await;
+        assert_eq!((status, sent()), (200, 4), "{why}");
+
+        // The page that shows a change is another one.
+        let mut request = order.editable_request();
+        request.method = "PATCH".to_string();
+        request.headers.clear();
+        let body = serde_json::json!({
+            "session_id": it.session, "request": request, "as": "user B",
+        });
+        let path = "/api/access/change".to_string();
+        let allowed = look(path.clone(), body.clone()).await;
+        let newer = walk("127.0.0.1", "/orders/7?view=all", 200, ada);
+        session.store.insert(newer).await;
+        is_refused(it.let_through(&allowed, &path, &body).await, 4);
+        let allowed = look(path.clone(), body.clone()).await;
+        let (status, why) = it.let_through(&allowed, &path, &body).await;
+        assert_eq!((status, sent()), (200, 8), "{why}");
+
+        // A request that was left out is in Scope.
+        let body = serde_json::json!({
+            "session_id": it.session, "requests": [order.id, elsewhere.id], "signed_out": true,
+        });
+        let path = "/api/access/checks".to_string();
+        let allowed = look(path.clone(), body.clone()).await;
+        let both = scope(&["127.0.0.1", "localhost"]);
+        session.runtime.update(both).await.unwrap();
+        is_refused(it.let_through(&allowed, &path, &body).await, 8);
+        assert!(session.access.list().is_empty());
+        let allowed = look(path.clone(), body.clone()).await;
+        let (status, why) = it.let_through(&allowed, &path, &body).await;
+        assert_eq!(status, 200, "{why}");
     }
 
     /// Waits for the end of the attack that `started` answered with.
@@ -32917,6 +33127,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -32965,6 +33176,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state.clone()),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -33025,6 +33237,7 @@ mod tests {
 
         let mut run_future = Box::pin(super::run_sequence(
             State(state.clone()),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -33110,6 +33323,7 @@ mod tests {
 
         let response_task = tokio::spawn(super::run_sequence(
             State(state.clone()),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {
@@ -33353,6 +33567,7 @@ mod tests {
 
         let response = super::run_sequence(
             State(state),
+            None,
             HeaderMap::new(),
             Path(definition.id.to_string()),
             Json(super::SequenceRunPayload {

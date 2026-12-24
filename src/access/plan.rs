@@ -207,6 +207,12 @@ impl Plan {
         Ok(())
     }
 
+    /// The requests that go out, and as whom.
+    pub(crate) fn reads(&self) -> serde_json::Value {
+        let each = |it: &Endpoint| serde_json::json!([it.request, it.owner, it.others]);
+        self.endpoints.iter().map(each).collect()
+    }
+
     /// How many requests go out, if each is answered: the owner's twice. Without
     /// those through a cache.
     pub(crate) fn sends(&self, signed_out: bool) -> usize {

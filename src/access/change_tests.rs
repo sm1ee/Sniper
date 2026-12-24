@@ -109,7 +109,7 @@ fn asks(app: &App, method: &str, path: &str, body: Value) -> Value {
 async fn run(app: &App, asked: Value) -> Result<Value, String> {
     let asked = serde_json::from_value(asked).unwrap();
     let state = Arc::clone(&app.state);
-    match checked(state, &HeaderMap::new(), asked).await {
+    match checked(state, &None, &HeaderMap::new(), asked).await {
         Ok(answer) => Ok(answer),
         Err(response) => {
             let body = axum::body::to_bytes(response.into_body(), 4096).await;

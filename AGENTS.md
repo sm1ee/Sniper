@@ -137,6 +137,8 @@ Changes that must land in more than one place:
   how automation and AI agents drive Sniper; an API-only feature is invisible to
   them. The Agent panel's agent gets the new subcommand by itself. A write is
   refused to it until `read_act` (`src/agent/acts.rs`) says what its card shows.
+  If the route reads by an id what the card is about, put that in `Act::reads`
+  and ask `is_as_allowed` once the route has read it: it can have changed since.
 - **A new screen or tab** needs a name in `SCREENS`
   (`src/bin/sniper-cli/actions.rs`) and in `AGENT_SCREENS` (`web/app.js`), so
   that the agent can go there.

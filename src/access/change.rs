@@ -26,6 +26,7 @@ use super::{
     wait_for, with_why, Sender, Sent,
 };
 use crate::{
+    agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
     model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord},
     recheck::{asks_password, is_cut},
@@ -101,6 +102,15 @@ pub(crate) struct Plan {
     pub looks: Vec<Look>,
     /// Why there is none. Only a preview goes on without.
     no_look: Option<String>,
+}
+
+impl Plan {
+    /// The page it looks at, and as whom. Not which request of it is the
+    /// newest: a page that loads itself again would never be let through.
+    pub(crate) fn reads(&self) -> Value {
+        let look = self.looks.first().map(|it| (&it.path, &it.owner));
+        serde_json::json!((&self.place, look))
+    }
 }
 
 impl CheckChange {
@@ -735,10 +745,11 @@ impl Run {
 /// Says what a check would send, or runs it and comes back with what it found.
 pub async fn check(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Json(asked): Json<CheckChange>,
 ) -> Response {
-    match checked(state, &headers, asked).await {
+    match checked(state, &allowed, &headers, asked).await {
         Ok(answer) => Json(answer).into_response(),
         Err(response) => response,
     }
@@ -746,6 +757,7 @@ pub async fn check(
 
 async fn checked(
     state: Arc<AppState>,
+    allowed: &Allowed,
     headers: &HeaderMap,
     asked: CheckChange,
 ) -> Result<Value, Response> {
@@ -766,6 +778,8 @@ async fn checked(
             "planned": SENDS,
         }));
     }
+    let changed = |why: String| (StatusCode::CONFLICT, why).into_response();
+    is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
     wait_for(state, session, headers, |sender| async move {
         let run = Run {
             sender,

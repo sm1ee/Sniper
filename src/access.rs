@@ -28,6 +28,7 @@ use tokio::{
 use uuid::Uuid;
 
 use crate::{
+    agent::acts::{is_as_allowed, Allowed},
     api::{agent_token, begin_session_proxy_operation},
     at_once::AtOnceRequest,
     event_log::{count_of, requests_sent, EventLevel},
@@ -435,6 +436,7 @@ pub async fn get(
 
 pub async fn start(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Json(asked): Json<StartCheck>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -461,6 +463,7 @@ pub async fn start(
     }
     let by_agent = crate::agent::is_from_agent(&headers);
     let changed = |why: &str| (StatusCode::CONFLICT, why.to_string());
+    is_as_allowed(&allowed, || plan.reads()).map_err(|why| changed(&why))?;
     let operation_lock = state.session_operation_lock(session.id()).await;
     let _operation_guard = operation_lock.lock_owned().await;
     if !state.sessions.contains_session(session.id())

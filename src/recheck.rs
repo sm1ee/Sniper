@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    agent::{acts, hidden::CUT},
+    agent::{
+        acts::{self, is_as_allowed, Allowed},
+        hidden::CUT,
+    },
     api::{
         agent_token, begin_session_proxy_operation, guard_session_write_operation,
         resolve_session_for_optional_id, validate_runnable_editable_request,
@@ -325,6 +328,13 @@ impl Plan {
         })
     }
 
+    /// The requests that go out, and whose sign-ins they get: the values can be
+    /// newer by the time they do.
+    pub(crate) fn reads(&self) -> serde_json::Value {
+        let going = [Some(&self.attack), self.control.as_ref()];
+        serde_json::json!(going.map(|it| it.map(|it| (it.source, &it.sign_in))))
+    }
+
     /// Why it does not go out: the agent sends no request again that can change
     /// something, and the person once, when they have confirmed it.
     pub(crate) fn refuses(&self, by_agent: bool) -> Option<String> {
@@ -492,11 +502,12 @@ struct Retest {
 
 async fn retest(
     State(state): State<Arc<AppState>>,
+    allowed: Allowed,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(query): Query<Retest>,
 ) -> Response {
-    match retested(&state, &headers, id, query).await {
+    match retested(&state, &allowed, &headers, id, query).await {
         Ok(checked) => Json(checked).into_response(),
         Err(response) => response,
     }
@@ -504,6 +515,7 @@ async fn retest(
 
 async fn retested(
     state: &Arc<AppState>,
+    allowed: &Allowed,
     headers: &HeaderMap,
     id: Uuid,
     query: Retest,
@@ -522,6 +534,7 @@ async fn retested(
         None => None,
     };
     let plan = Plan::of(state, &session, id).await.map_err(refuse)?;
+    is_as_allowed(allowed, || plan.reads()).map_err(refuse)?;
     let confirmed = agent.is_none() && query.once;
     if let Some(why) = plan.refuses(agent.is_some()).filter(|_| !confirmed) {
         return Err(refuse(why));
