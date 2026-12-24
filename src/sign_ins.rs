@@ -546,7 +546,7 @@ pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
     let new = pairs(sign_in).into_iter().filter(|(_, is_who)| *is_who);
     let new: BTreeMap<String, String> = new.map(|(pair, _)| pair).collect();
     for header in headers {
-        let name = header.name.to_ascii_lowercase();
+        let name = header.name.trim().to_ascii_lowercase();
         if name != "cookie" {
             header.value = new.get(&name).unwrap_or(&header.value).clone();
             continue;

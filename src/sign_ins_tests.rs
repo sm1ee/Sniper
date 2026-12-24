@@ -254,6 +254,11 @@ fn newer_values_leave_the_rest_of_a_request_as_it_was_tried() {
         ("X-Forwarded-For", "127.0.0.1"),
     ];
     assert_eq!(request, headers(&expected));
+
+    // It goes out as it is written, and many servers read it.
+    let mut blank = headers(&[("Cookie ", A)]);
+    renew(&mut blank, &headers(&[("cookie", B)]));
+    assert_eq!(blank, headers(&[("Cookie ", B)]));
 }
 
 #[test]
