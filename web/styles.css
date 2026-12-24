@@ -2066,9 +2066,9 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   align-items: center;
 }
 
-/* What it may do stands apart from who answers. */
+/* What it may do stands beside Send, apart from who answers. */
 #agentMode {
-  margin-right: auto;
+  margin-left: auto;
 }
 
 /* An arrow, and a square while it works. */

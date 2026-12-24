@@ -191,7 +191,7 @@ do. It leaves the browser alone until you write to it again.
 
 ## What it may send
 
-Choose it at the left under the message box.
+Choose it beside the send button.
 
 | Setting | In Scope | No Scope set | Outside Scope |
 | --- | --- | --- | --- |
