@@ -13326,7 +13326,7 @@ function updateFindingsBadge() {
   const atCap = Number.isFinite(Number(cap)) && Number(cap) > 0 && count >= Number(cap);
   els.findingsBadge.textContent = count > 0 ? formatCappedCount(count, cap) : "";
   els.findingsBadge.title = atCap
-    ? `${count} findings retained (oldest are dropped past this limit)`
+    ? `The newest ${count}. Older ones were dropped.`
     : "";
   els.findingsBadge.classList.toggle("hidden", count === 0);
   els.findingsBadge.classList.toggle("severe", findingsBadgeSevere);
@@ -15255,7 +15255,7 @@ async function rescanFindings() {
       && sessionId === currentSessionId()
       && refreshGeneration === findingsStateGeneration
     ) {
-      showToast("Rescan completed, but findings could not be refreshed. Reopen the Findings tab to retry.", "error");
+      showToast("Rescan done, but the list is old. Open Findings again.", "error");
     }
     return true;
   } catch (error) {
@@ -16105,7 +16105,7 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
       && paging.querySignature
       && isCurrentHistoryQuerySignature(paging.querySignature);
     if (onlyTunnels) {
-      return "Only CONNECT tunnels are retained in this session, and they are hidden from HTTP history. If you expected decrypted HTTPS traffic, check whether the client trusts the Sniper Root CA.";
+      return "This session has only CONNECT tunnels, which the list hides. To read HTTPS here, the client must trust the Sniper Root CA.";
     }
     return "No HTTP traffic matches the current filter settings. CONNECT tunnels are hidden from HTTP history.";
   }
@@ -20029,14 +20029,15 @@ function updateReplaySearchPane(target, text, options = {}) {
   }
 
   if (!meta) return;
+  const rebuilt = state.replayMessageViews[target] === "hex" ? " · headers rebuilt" : "";
+  const counts = (lines, matches) => buildSearchMeta(lines, matches) + rebuilt;
 
   // CM path for request
   if (isRequest) {
     const cv = getCMView("replayReq");
     if (cv) {
       const result = cv.applySearch(query || "", { scrollToFirst });
-      const mode = state.replayMessageViews[target] || "pretty";
-      meta.innerHTML = buildSearchMeta(cv.view.state.doc.lines, result.matchCount);
+      meta.innerHTML = counts(cv.view.state.doc.lines, result.matchCount);
       return;
     }
   }
@@ -20049,8 +20050,7 @@ function updateReplaySearchPane(target, text, options = {}) {
   // CM path for response (via existing _replayResponseCMView)
   if (!isRequest && _replayResponseCMView) {
     const result = _replayResponseCMView.applySearch(query || "", { scrollToFirst });
-    const mode = state.replayMessageViews[target] || "pretty";
-    meta.innerHTML = withTime(buildSearchMeta(_replayResponseCMView.view.state.doc.lines, result.matchCount));
+    meta.innerHTML = withTime(counts(_replayResponseCMView.view.state.doc.lines, result.matchCount));
     return;
   }
 
@@ -20058,8 +20058,7 @@ function updateReplaySearchPane(target, text, options = {}) {
   if (!view) return;
 
   const searchResult = applyCodeSearch(view, query);
-  const mode = state.replayMessageViews[target] || "pretty";
-  meta.innerHTML = withTime(buildSearchMeta(countLines(text), searchResult.count));
+  meta.innerHTML = withTime(counts(countLines(text), searchResult.count));
 }
 
 function syncReplayToolbar(tab, { force = false } = {}) {
@@ -31095,7 +31094,7 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   pill.classList.toggle("paused", !capturing && !unconfirmed);
   pill.textContent = unconfirmed ? "Capture unconfirmed" : idle ? "Not receiving" : capturing ? "Capturing" : "Paused";
   if (unconfirmed) {
-    pill.title = `Capture state is unconfirmed. Last confirmed: ${capturing ? "Capturing" : "Paused"}. Click to request capture ${capturing ? "off" : "on"}. Traffic still passes through.`;
+    pill.title = `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`;
     return;
   }
   pill.title = idle

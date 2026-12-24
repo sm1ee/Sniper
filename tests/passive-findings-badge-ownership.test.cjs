@@ -273,7 +273,7 @@ test("count remains session-global and capped display remains unchanged", async 
   const f = fixture(); f.state.settings.max_entries = 3;
   f.els.findingsFilterSearch = { value: "hidden locally" }; f.els.findingsFilterSeverity = { value: "info" };
   await complete(f.list(), 3, rows(1));
-  assert.equal(f.snapshot().text, "3+"); assert.match(f.snapshot().title, /^3 findings retained/);
+  assert.equal(f.snapshot().text, "3+"); assert.match(f.snapshot().title, /^The newest 3\. Older ones were dropped\.$/);
   assert.equal(f.requests.length, 2);
   for (const request of f.requests) assert.doesNotMatch(request.url, /severity|category|search|scope/);
 });

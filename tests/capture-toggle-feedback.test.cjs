@@ -96,8 +96,7 @@ function assertIdle(f, capturing, { unconfirmed = false } = {}) {
   assert.equal(f.classes.has("active"), capturing && !unconfirmed);
   assert.equal(f.classes.has("paused"), !capturing && !unconfirmed);
   if (unconfirmed) {
-    assert.match(f.button.title, capturing ? /Last confirmed: Capturing/ : /Last confirmed: Paused/);
-    assert.match(f.button.title, capturing ? /Click to request capture off/ : /Click to request capture on/);
+    assert.equal(f.button.title, `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`);
   } else {
     assert.match(f.button.title, capturing ? /Click to pause/ : /Click to resume/);
   }

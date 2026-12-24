@@ -219,7 +219,7 @@
                 <button class="color-dot-btn" data-color="purple" type="button" title="Purple" aria-label="Filter purple"><span class="color-dot color-dot-purple"></span></button>
               </div>
               <button class="scope-pill" id="httpInScopeToggle" type="button" title="Show only in-scope hosts">In scope</button>
-              <button class="scope-pill active" id="httpFindingsToggle" type="button" aria-pressed="true" title="Mark requests with passive scan findings: severity in Notes, a row tint, and the evidence in the request and response">Findings</button>
+              <button class="scope-pill active" id="httpFindingsToggle" type="button" aria-pressed="true" title="Mark findings in the list">Findings</button>
               <button class="scope-pill scope-pill-run" id="httpCaptureToggle" type="button" title="Pause recording proxied traffic">Capturing</button>
               <button class="secondary-action" id="clearHistoryButton" type="button" title="Remove every captured request in this session">
                 Clear
@@ -287,7 +287,7 @@
                   <button class="view-tab active" data-target="response" data-view="pretty">Pretty</button>
                   <button class="view-tab" data-target="response" data-view="raw">Raw</button>
                   <button class="view-tab" data-target="response" data-view="hex">Hex</button>
-                  <button class="view-tab" data-target="response" data-view="render" title="The page as a browser draws it, sandboxed: no scripts, forms, navigation or network">Render</button>
+                  <button class="view-tab" data-target="response" data-view="render" title="Without scripts or network">Render</button>
                 </div>
               </header>
               <div class="editor-shell">
@@ -2460,7 +2460,7 @@
       </div>
       <div class="context-menu-divider hidden" id="contextMenuNotesDivider"></div>
       <div class="context-menu-section hidden" id="contextMenuNotesSection">
-        <span class="context-menu-label">Recorded notes</span>
+        <span class="context-menu-label">Notes</span>
         <div class="context-menu-notes" id="contextMenuNotes"></div>
       </div>
     </div>

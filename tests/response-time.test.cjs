@@ -26,6 +26,10 @@ test("the response's foot says how long the exchange took", () => {
   const none = fixture(null);
   none.context.updateReplaySearchPane("response", "");
   assert.equal(none.meta.innerHTML, "53 lines", "nothing sent yet");
+  // The hex pane is not what came over the wire: its headers are made again.
+  f.context.state.replayMessageViews.response = "hex";
+  f.context.updateReplaySearchPane("response", "");
+  assert.equal(f.meta.innerHTML, "53 lines · headers rebuilt · 249 ms");
 });
 
 test("over a response there is no status, time or type, in Replay or the Fuzzer", () => {

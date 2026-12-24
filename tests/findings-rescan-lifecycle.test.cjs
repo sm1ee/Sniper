@@ -331,7 +331,7 @@ test("same-owner structured Rescan error retains its server feedback and precise
   assert.equal(f.snapshot(), before); assert.equal(f.els.findingsRescanButton.disabled, false);
 });
 
-const refreshFailureMessage = "Rescan completed, but findings could not be refreshed. Reopen the Findings tab to retry.";
+const refreshFailureMessage = "Rescan done, but the list is old. Open Findings again.";
 async function failList(request, outcome) {
   if (outcome === "HTTP error") request.resolve({ ok: false });
   else if (outcome === "fetch rejection") request.reject(new Error("Synthetic findings refresh failure"));

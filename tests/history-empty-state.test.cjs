@@ -93,8 +93,7 @@ test("the filter summary is the match count and what the filter dialog hides", (
 test("exact complete counts allow a conditional CA hint for an entirely tunnel-only session", () => {
   const f = fixture([tunnel]);
   const html = f.render();
-  assert.match(html, /Only CONNECT tunnels are retained in this session/);
-  assert.match(html, /If you expected decrypted HTTPS traffic/);
+  assert.match(html, /This session has only CONNECT tunnels, which the list hides\./);
   assert.match(html, /Sniper Root CA/);
   assert.doesNotMatch(html, /data-browser-launcher/);
 });
