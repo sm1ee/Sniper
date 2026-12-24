@@ -32,6 +32,7 @@ use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::{
+    agent::Step,
     api,
     event_log::{count_of, EventLevel},
     model::{EditableRequest, RequestTargetOverride},
@@ -392,6 +393,14 @@ pub struct SentAtOnce {
     pub answers: Vec<AnswerKind>,
 }
 
+impl SentAtOnce {
+    /// One of the rows, if there is any.
+    fn row(&self) -> Option<Uuid> {
+        let rows = self.answers.iter().flat_map(|kind| &kind.transaction_ids);
+        rows.copied().next()
+    }
+}
+
 type Ended = (
     usize,
     Result<crate::model::TransactionRecord, proxy::ReplaySendError>,
@@ -615,10 +624,9 @@ async fn log(session: &SessionContext, what: &str, sent: &SentAtOnce) {
         sent.asked,
         answers.join(", ")
     );
-    let row = sent.answers.iter().flat_map(|kind| &kind.transaction_ids);
     let title = "Requests sent at once";
     let log = &session.event_log;
-    match row.copied().next() {
+    match sent.row() {
         Some(row) => {
             let about = ("history", row);
             log.push_about(EventLevel::Info, "replay", title, message, about)
@@ -647,7 +655,19 @@ pub async fn start(
         Err(response) => return response,
     };
     let by_agent = crate::agent::is_from_agent(&headers);
-    Json(send(&state, &session, sends, by_agent).await).into_response()
+    let sent = send(&state, &session, sends, by_agent).await;
+    if let Some(token) = api::agent_token(&headers) {
+        let to = crate::agent::acts::origins(&asked.requests);
+        let (went, all) = (sent.together, sent.asked);
+        let step = Step {
+            text: format!("{went} of {all} requests sent at the same moment to {to}"),
+            record_id: sent.row(),
+            screen: Some("replay".to_string()),
+            ..Step::default()
+        };
+        state.agents.step(token, step);
+    }
+    Json(sent).into_response()
 }
 
 #[cfg(test)]

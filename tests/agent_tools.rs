@@ -2850,6 +2850,9 @@ async fn requests_at_once_ask_with_their_number_each_time() {
                 let told = told.unwrap();
                 assert!(told.contains(&format!("\"together\":{count}")), "{told}");
                 expected += count;
+                let step = fixture.last_step();
+                let went = format!("{count} of {count} requests sent at the same moment to {shop}");
+                assert_eq!((step.text, step.record_id.is_some()), (went, true));
             }
             assert_eq!(sent(), expected);
         }
@@ -2858,6 +2861,18 @@ async fn requests_at_once_ask_with_their_number_each_time() {
     let refused = tools.call("action", many).await.unwrap_err();
     assert!(refused.contains("2 to 50"), "{refused}");
     assert_eq!(sent(), expected);
+
+    // What the panel keeps says how many went, not how many were asked for.
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let gone = format!("http://{}", nobody.local_addr().unwrap());
+    drop(nobody);
+    let open = json!({ "url": format!("{gone}/") });
+    tools.call("replay_open", open).await.unwrap();
+    let send = json!({ "operation": "replay.at_once", "input": { "tab_id": 3, "count": 5 } });
+    let (_, told) = fixture.asked(&tools, "action", send, Answer::Send).await;
+    told.unwrap();
+    let went = format!("0 of 5 requests sent at the same moment to {gone}");
+    assert_eq!(fixture.last_step().text, went);
 }
 
 // The server refuses it to the agent each time.

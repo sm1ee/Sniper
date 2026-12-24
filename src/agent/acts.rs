@@ -833,7 +833,7 @@ fn scan(body: &Value) -> Result<Act, String> {
 }
 
 /// Where requests that go out at the same moment go.
-fn origins(requests: &[AtOnceRequest]) -> String {
+pub(crate) fn origins(requests: &[AtOnceRequest]) -> String {
     let to = requests.iter();
     let to = to.map(|it| origin(&it.request, it.target.as_ref()));
     let to: BTreeSet<_> = to.collect();
@@ -881,7 +881,8 @@ fn at_once(body: &Value) -> Result<Act, String> {
     Ok(Act::asks(
         format!("Send {count} requests at the same moment to {to}?"),
         "Send",
-        format!("Sent {count} requests at the same moment to {to}"),
+        // How many went is known when they went: the route says it.
+        String::new(),
     )
     .detail(detail.trim_end())
     .on("replay")
