@@ -4773,6 +4773,8 @@ const WORKSPACE_SAVE_RECORD_SAFE_BYTES: usize = 15 * 1024 * 1024;
 /// limit the server refuses the whole save. Every request stays, and HTTP
 /// history has the responses. The newest goes last, being what the person looks
 /// for in its tab, and the tab's own copy of it after the one in its history.
+/// Where one was, the notice of the tab or the entry says so, or the window
+/// shows "No response yet".
 fn bound_workspace_for_save(workspace: &mut WorkspaceStateSnapshot) -> Result<()> {
     fn size(value: &impl Serialize) -> Result<usize> {
         let encoded = serde_json::to_vec(value).context("failed to measure workspace state")?;
@@ -4785,26 +4787,30 @@ fn bound_workspace_for_save(workspace: &mut WorkspaceStateSnapshot) -> Result<()
     let mut responses = Vec::new();
     for tab in &mut workspace.replay.tabs {
         let history = tab.history_entries.iter_mut();
-        for response in history
-            .map(|entry| &mut entry.response_record)
-            .chain([&mut tab.response_record])
+        for (response, notice) in history
+            .map(|entry| (&mut entry.response_record, &mut entry.notice))
+            .chain([(&mut tab.response_record, &mut tab.notice)])
         {
             if let Some(record) = response {
-                responses.push((size(record)?, record.started_at, response));
+                responses.push((size(record)?, record.started_at, response, notice));
             }
         }
     }
-    let newest = responses.iter().map(|(_, started_at, _)| *started_at).max();
-    responses.sort_by_key(|(bytes, started_at, _)| {
+    let newest = responses
+        .iter()
+        .map(|(_, started_at, ..)| *started_at)
+        .max();
+    responses.sort_by_key(|(bytes, started_at, ..)| {
         let fits = *bytes <= WORKSPACE_SAVE_RECORD_SAFE_BYTES;
         (
             fits && Some(*started_at) == newest,
             std::cmp::Reverse(*bytes),
         )
     });
-    for (bytes, _, response) in responses {
+    for (bytes, _, response, notice) in responses {
         if bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES || total > WORKSPACE_SAVE_SAFE_BYTES {
             *response = None;
+            *notice = "The response was too large to keep here. It is in Capture ▸ HTTP.".into();
             total -= bytes;
         }
     }
@@ -23781,9 +23787,16 @@ mod tests {
             super::bound_workspace_for_save(&mut workspace).unwrap();
             let tab = &workspace.replay.tabs[0];
             let history = tab.history_entries.iter();
-            history
-                .map(|entry| entry.response_record.is_some())
-                .chain([tab.response_record.is_some()])
+            let left = history
+                .map(|entry| (entry.response_record.is_some(), &entry.notice))
+                .chain([(tab.response_record.is_some(), &tab.notice)]);
+            // One that is gone does not look like one that never came.
+            let says = |kept| match kept {
+                true => "",
+                false => "The response was too large to keep here. It is in Capture ▸ HTTP.",
+            };
+            left.inspect(|(kept, notice)| assert_eq!(*notice, says(*kept)))
+                .map(|(kept, _)| kept)
                 .collect()
         }
 

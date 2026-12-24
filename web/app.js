@@ -5287,6 +5287,8 @@ function boundWorkspaceSnapshotForSave(snapshot) {
     // snapshot.
     if (bytes > WORKSPACE_SAVE_RECORD_SAFE_BYTES || totalBytes > WORKSPACE_SAVE_SAFE_BYTES) {
       totalBytes -= bytes;
+      // Or the tab says "No response yet" when it is opened again.
+      holder.notice = "The response was too large to keep here. It is in Capture ▸ HTTP.";
       dropped = true;
     } else {
       holder.response_record = record;

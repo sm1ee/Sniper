@@ -35,6 +35,19 @@ test("the large-response warning shows once while the response stays, and again 
   assert.equal(JSON.parse(f.requests.at(-1).options.body).replay.tabs[0].response_record, null, "still left out");
   assert.equal(warnings(), 1, "once while the large response stays");
 
+  // The tab says it too, when it is opened again: it had a response.
+  const saved = () => JSON.parse(f.requests.at(-1).options.body).replay.tabs[0];
+  const left = "The response was too large to keep here. It is in Capture ▸ HTTP.";
+  assert.equal(saved().notice, left);
+  assert.equal(tab.notice, "", "this window still has it");
+  tab.historyEntries = [
+    { request: tab.baseRequest, requestText: tab.requestText, notice: "", responseRecord: record("tx-1") },
+    { request: tab.baseRequest, requestText: tab.requestText, notice: "Refused.", responseRecord: null },
+  ];
+  await save();
+  assert.deepEqual(saved().history_entries.map((entry) => entry.notice), [left, "Refused."]);
+  tab.historyEntries = [];
+
   tab.responseRecord = null;
   await save();
   tab.responseRecord = record("tx-2");
