@@ -4597,12 +4597,35 @@ fn response_is_open(record: &TransactionRecord) -> bool {
     (record.notes.iter()).any(|note| note == STREAMING_NOTE || note == UNSAVED_RESPONSE_NOTE)
 }
 
+fn take_annotations(row: &mut TransactionRecord, from: &TransactionRecord) {
+    row.notes.clone_from(&from.notes);
+    row.color_tag.clone_from(&from.color_tag);
+    row.user_note.clone_from(&from.user_note);
+    row.annotation_revision = from.annotation_revision;
+    (row.annotation_client_versions).clone_from(&from.annotation_client_versions);
+}
+
+/// `line` with the annotations of its row in the metadata, if it differs from
+/// that in nothing else: its bodies are the row's then.
+fn line_under_annotations(
+    line: &TransactionRecord,
+    row: &TransactionRecord,
+) -> Option<TransactionRecord> {
+    let mut annotated = line.clone();
+    take_annotations(&mut annotated, row);
+    crate::store::strip_transaction_bodies(&mut annotated);
+    let [line, row] = [&annotated, row].map(|row| serde_json::to_vec(row).ok());
+    (line.is_some() && line == row).then_some(annotated)
+}
+
 /// The rows the metadata file has and `read` does not: the transactions file
 /// lost them. Their bodies are gone with it, the rest is not. For one that was
 /// finished or changed after a save, `read` can still have the line of that save.
+/// Where only its annotations changed, that line has its bodies, and `read` gets
+/// the annotations.
 fn rows_only_in_metadata(
     storage_dir: &Path,
-    read: &TransactionLines,
+    read: &mut TransactionLines,
 ) -> Option<(Vec<TransactionRecord>, usize)> {
     let len = fs::metadata(transactions_path(storage_dir)).map_or(0, |file| file.len());
     // The one of the longer file has the rows that were added last.
@@ -4613,26 +4636,35 @@ fn rows_only_in_metadata(
     let of = known.len();
     // Only where a line was cut: metadata that a crash left beside a whole new
     // file can have offsets past its end too.
-    let cut_off = |at: &BodyLocator| read.skipped > 0 && at.offset + u64::from(at.len) > len;
-    let lines: HashMap<_, _> = (read.records.iter())
-        .map(|(record, _)| (record.id, record))
+    let was_cut = read.skipped > 0;
+    let cut_off = |at: &BodyLocator| was_cut && at.offset + u64::from(at.len) > len;
+    let lines: HashMap<_, _> = (read.records.iter().enumerate())
+        .map(|(index, (record, _))| (record.id, index))
         .collect();
     let mut seen = HashSet::new();
-    let rows = known
-        .into_iter()
-        .filter(|(record, at)| {
-            lines.get(&record.id).is_none_or(|line| {
-                response_is_open(line) && !response_is_open(record)
-                    // One ID with two numbers is two rows.
-                    || line.sequence == record.sequence
-                        && (cut_off(at) || record.annotation_revision > line.annotation_revision)
-            }) && seen.insert(record.id)
-        })
-        .map(|(mut record, _)| {
+    let mut rows = Vec::new();
+    for (mut record, at) in known {
+        if let Some(index) = lines.get(&record.id) {
+            let line = &mut read.records[*index].0;
+            let was_open = response_is_open(line) && !response_is_open(&record);
+            let is_newer = record.annotation_revision > line.annotation_revision;
+            // One ID with two numbers is two rows.
+            let is_older_line = line.sequence == record.sequence && (cut_off(&at) || is_newer);
+            if !was_open && !is_older_line {
+                continue;
+            }
+            if let Some(annotated) = line_under_annotations(line, &record).filter(|_| !was_open) {
+                if record.annotation_revision >= line.annotation_revision {
+                    *line = annotated;
+                }
+                continue;
+            }
+        }
+        if seen.insert(record.id) {
             record.notes.push(LOST_BODIES_NOTE.to_string());
-            record
-        })
-        .collect();
+            rows.push(record);
+        }
+    }
     Some((rows, of))
 }
 
@@ -5274,8 +5306,8 @@ fn load_session_snapshot_with_mode(
         Some(located) => Some(located),
         None => {
             let mut lines = read_transaction_lines(storage_dir)?;
-            let none = TransactionLines::default();
-            let read = lines.as_ref().unwrap_or(&none);
+            let mut none = TransactionLines::default();
+            let read = lines.as_mut().unwrap_or(&mut none);
             let (lost, of, listed) = match rows_only_in_metadata(storage_dir, read) {
                 Some((rows, of)) => {
                     without_bodies = rows;
@@ -5312,11 +5344,7 @@ fn load_session_snapshot_with_mode(
                     .ok_or_else(|| {
                         anyhow!("failed to read a repeated transaction row from its stored offset")
                     })?;
-                full.notes = record.notes;
-                full.color_tag = record.color_tag;
-                full.user_note = record.user_note;
-                full.annotation_revision = record.annotation_revision;
-                full.annotation_client_versions = record.annotation_client_versions;
+                take_annotations(&mut full, &record);
                 records.push(full);
             } else {
                 let mut record = record;
@@ -13797,12 +13825,63 @@ mod tests {
                 } else {
                     assert_eq!(row.duration_ms, 42, "{what}");
                 }
-                assert!(super::bodies_are_lost(&row), "{what}");
+                // The line of the save before has the bodies that a note is on,
+                // and of an update nobody knows what it changed.
+                let lost = usize::from(change == "an update");
+                assert_eq!(super::bodies_are_lost(&row), lost == 1, "{what}");
                 drop(opened);
                 let (rows, with_bodies, events, copies) = opened_history(&registry, id).await;
-                assert_eq!((rows, with_bodies), (ids.clone(), 5), "{what}");
-                assert_eq!((events.len(), copies), (1, 1), "{what}");
-                assert!(events[0].starts_with("1 of 6 requests"), "{events:?}");
+                assert_eq!((rows, with_bodies), (ids.clone(), 6 - lost), "{what}");
+                assert_eq!((events.len(), copies), (lost, lost), "{what}");
+                assert!(events.iter().all(|it| it.starts_with("1 of 6 requests")));
+            }
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    // The note was in the metadata and the bodies in the line of the save before,
+    // and the row had lost its bodies.
+    #[tokio::test]
+    async fn a_history_file_cut_short_keeps_the_bodies_under_a_note() {
+        let changes = [
+            (None, Some("one")),
+            (Some("red"), None),
+            (Some("blue"), Some("two")),
+        ];
+        for (tenths, (color, note)) in (1..10).flat_map(|at| changes.map(|change| (at, change))) {
+            let (data_dir, registry, session, ids) = six_saved_rows().await;
+            let (id, dir) = (session.id(), session.storage_dir().to_path_buf());
+            let own = |text: Option<&str>| text.map(|text| Some(text.to_string()));
+            let noted = (session.store).update_annotations(ids[1], own(color), own(note));
+            noted.await.unwrap();
+            session.store.settle_journal().await.unwrap();
+            drop(session);
+            // A load adds the row at the end, and leaves the line it had.
+            drop(registry.load_context(id).unwrap());
+            cut_history_file(&dir, tenths);
+            let left = std::fs::read(super::transactions_path(&dir)).unwrap();
+            let left: HashSet<_> = (left.split(|byte| *byte == b'\n'))
+                .filter_map(|line| serde_json::from_slice::<TransactionRecord>(line).ok())
+                .map(|row| row.id)
+                .collect();
+            let lost = 6 - left.len();
+            for time in ["opened", "opened again"] {
+                let what = format!("{tenths} tenths left, {time}");
+                let (rows, with_bodies, events, copies) = opened_history(&registry, id).await;
+                assert_eq!((rows, with_bodies), (ids.clone(), left.len()), "{what}");
+                let damaged = usize::from(lost > 0);
+                assert_eq!((events.len(), copies), (damaged, damaged), "{what}");
+                let says = format!("{lost} of 6 requests");
+                assert!(events.iter().all(|it| it.starts_with(&says)), "{events:?}");
+                let opened = registry.load_context(id).unwrap();
+                let row = opened.store.get(ids[1]).await.unwrap();
+                let has = (row.color_tag.as_deref(), row.user_note.as_deref());
+                assert_eq!((has, row.annotation_revision), ((color, note), 1), "{what}");
+                // What a save makes of it has all that the load had.
+                opened.persist().await.unwrap();
+                let rows = whole_rows(&opened).await;
+                drop(opened);
+                assert_opens_with(&registry, id, &rows, &what).await;
             }
             let _ = std::fs::remove_dir_all(data_dir);
         }
