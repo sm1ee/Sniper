@@ -8,6 +8,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
@@ -283,6 +284,7 @@ pub struct TransactionStore {
     events: broadcast::Sender<TransactionEvent>,
     retention_events: broadcast::Sender<TransactionRetentionEvent>,
     in_progress: Arc<InProgressTransactions>,
+    late_syncs: Arc<LateSyncs>,
     retention_trim_sequence: AtomicU64,
     retention_compacted_sequence: AtomicU64,
     journal_tx: Option<mpsc::Sender<TransactionJournalCommand>>,
@@ -314,6 +316,7 @@ pub struct TransactionPersistenceSnapshot {
     body_generations: HashMap<Uuid, Uuid>,
     file_generation: Uuid,
     complete_capture: bool,
+    failed_syncs: u64,
     pub latest_event_sequence: u64,
     pub journal_rotation_confirmed: bool,
 }
@@ -374,6 +377,29 @@ impl InProgressTransactions {
         if remove {
             self.notify.notify_one();
         }
+    }
+}
+
+/// The syncs of the journal that captured rows did not wait for. The rows of one
+/// that failed are in memory and perhaps not on disk, and nobody is left to hear
+/// of it: the session's worker is woken to ask for the full save that has them.
+struct LateSyncs {
+    failed: AtomicU64,
+    /// How many of `failed` a full save has made up for.
+    made_good: AtomicU64,
+    worker: Arc<Notify>,
+}
+
+impl LateSyncs {
+    // Windows syncs each row before it is acknowledged.
+    #[cfg_attr(windows, allow(dead_code))]
+    fn tell_failed(&self) {
+        self.failed.fetch_add(1, Ordering::AcqRel);
+        self.worker.notify_one();
+    }
+
+    fn unsaved(&self) -> bool {
+        self.failed.load(Ordering::Acquire) > self.made_good.load(Ordering::Acquire)
     }
 }
 
@@ -508,6 +534,9 @@ struct TransactionJournalInsert<'a> {
 enum TransactionJournalCommand {
     Append {
         line: Vec<u8>,
+        /// Given for a captured row, which is acknowledged once it is written:
+        /// where to tell that its sync failed. Anything else waits for its own.
+        late: Option<Arc<LateSyncs>>,
         ack: Option<oneshot::Sender<io::Result<()>>>,
     },
     Rotate {
@@ -1369,13 +1398,19 @@ impl TransactionStore {
         }
         // Resume sequence from the highest existing number.
         let max_seq = inner.entries.iter().map(|r| r.sequence).max().unwrap_or(0);
+        let in_progress = Arc::new(InProgressTransactions::default());
         Self {
             saved_cursor_generation: Uuid::new_v4(),
             inner: Arc::new(RwLock::new(inner)),
             insert_lock: Arc::new(AsyncMutex::new(())),
             events,
             retention_events,
-            in_progress: Arc::new(InProgressTransactions::default()),
+            late_syncs: Arc::new(LateSyncs {
+                failed: AtomicU64::new(0),
+                made_good: AtomicU64::new(0),
+                worker: Arc::clone(&in_progress.notify),
+            }),
+            in_progress,
             retention_trim_sequence: AtomicU64::new(0),
             retention_compacted_sequence: AtomicU64::new(0),
             journal_tx: None,
@@ -1505,7 +1540,8 @@ impl TransactionStore {
         let journal_fallback_required = match &self.journal_tx {
             Some(tx) => match encode_transaction_insert_journal_line(&record) {
                 Some(line) => {
-                    if let Err(error) = append_transaction_journal(tx, line).await {
+                    let late = Some(Arc::clone(&self.late_syncs));
+                    if let Err(error) = append_transaction_journal(tx, line, late).await {
                         warn!(
                             ?error,
                             "failed to append transaction insert journal entry before storing; record will rely on full snapshot persistence"
@@ -1668,7 +1704,7 @@ impl TransactionStore {
         // InvalidInput is reserved for selection checks before an append. Even
         // that OS error can follow a written tombstone (for example at fsync),
         // so callers must treat every append/ack failure as uncertain persistence.
-        append_transaction_journal(tx, line)
+        append_transaction_journal(tx, line, None)
             .await
             .map_err(io::Error::other)?;
 
@@ -4034,6 +4070,8 @@ impl TransactionStore {
         Ok(TransactionPersistenceSnapshot {
             complete_capture: entries.len() == inner.entries.len(),
             entries,
+            // The rotation synced all there was, and nothing has come since.
+            failed_syncs: self.late_syncs.failed.load(Ordering::Acquire),
             body_generations,
             file_generation: inner.file_generation,
             latest_event_sequence: self.latest_event_sequence(),
@@ -4119,7 +4157,8 @@ impl TransactionStore {
             if let Some(line) = encode_transaction_journal_line(&TransactionJournalEntry::Update {
                 record: updated_record.clone(),
             }) {
-                if let Err(error) = append_transaction_journal(tx, line).await {
+                let late = Some(Arc::clone(&self.late_syncs));
+                if let Err(error) = append_transaction_journal(tx, line, late).await {
                     if require_journal_append {
                         return Err(error);
                     }
@@ -4278,7 +4317,7 @@ impl TransactionStore {
                         )),
                     })
                 {
-                    if let Err(error) = append_transaction_journal(tx, line).await {
+                    if let Err(error) = append_transaction_journal(tx, line, None).await {
                         if require_journal_append {
                             return Err(error);
                         }
@@ -4389,7 +4428,7 @@ impl TransactionStore {
             });
             match line {
                 Ok(line) => {
-                    if let Err(error) = append_transaction_journal(tx, line).await {
+                    if let Err(error) = append_transaction_journal(tx, line, None).await {
                         journal_error = Some(error);
                     }
                 }
@@ -4516,13 +4555,21 @@ impl TransactionStore {
         inner
             .unsaved
             .retain(|_, refused| *refused >= snapshot.latest_event_sequence);
+        self.late_syncs
+            .made_good
+            .fetch_max(snapshot.failed_syncs, Ordering::AcqRel);
         Ok(())
     }
 
     /// Whether a crash now would lose a record, or what became of one.
     pub(crate) async fn has_unsaved(&self) -> bool {
         let inner = self.inner.read().await;
-        inner.unsaved.keys().any(|id| inner.by_id.contains_key(id))
+        self.late_sync_failed() || inner.unsaved.keys().any(|id| inner.by_id.contains_key(id))
+    }
+
+    /// Whether rows were acknowledged that only a full save can still put on disk.
+    pub(crate) fn late_sync_failed(&self) -> bool {
+        self.late_syncs.unsaved()
     }
 
     /// Single-worker notification with a retained permit. Register a waiter
@@ -4539,7 +4586,11 @@ impl TransactionStore {
     /// cannot be written: an empty line goes through the writer like any other.
     pub(crate) async fn settle_journal(&self) -> io::Result<()> {
         let tx = self.journal_tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
-        append_transaction_journal(tx, Vec::new()).await
+        append_transaction_journal(tx, Vec::new(), None).await?;
+        if self.late_sync_failed() {
+            return Err(io::Error::other("captured rows could not be synced"));
+        }
+        Ok(())
     }
 
     fn protected_existing_ids(
@@ -4871,7 +4922,38 @@ fn start_transaction_journal_writer(
 
             // Set while the file ends in half a line that could not be cut off.
             let mut whole_len = None;
-            while let Ok(command) = rx.recv() {
+            // Since when captured rows wait for a sync, and where to tell of it.
+            let mut unsynced: Option<(Instant, Arc<LateSyncs>)> = None;
+            // What the next captured row is told, so that it asks for a full save.
+            let mut failed_sync: Option<io::Error> = None;
+            loop {
+                let command = match &unsynced {
+                    None => rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                    Some((since, _)) => match SYNC_WITHIN.checked_sub(since.elapsed()) {
+                        Some(left) => rx.recv_timeout(left),
+                        None => Err(mpsc::RecvTimeoutError::Timeout),
+                    },
+                };
+                // Only another captured row may join them. Whatever else comes,
+                // the end of the writer too, finds them on disk.
+                #[cfg(not(windows))]
+                if !matches!(
+                    command,
+                    Ok(TransactionJournalCommand::Append { late: Some(_), .. })
+                ) {
+                    if let Some((_, late)) = unsynced.take() {
+                        if let Err(error) = sync_journal_file(&file, &journal_path) {
+                            warn!(?error, path = %journal_path.display(), "failed to sync captured rows in the transaction journal");
+                            late.tell_failed();
+                            failed_sync = Some(error);
+                        }
+                    }
+                }
+                let command = match command {
+                    Ok(command) => command,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 #[cfg(windows)]
                 let mut file = match open_private_append_file(&journal_path) {
                     Ok(file) => file,
@@ -4883,11 +4965,25 @@ fn start_transaction_journal_writer(
                     }
                 };
                 match command {
-                    TransactionJournalCommand::Append { line, ack } => {
-                        let result =
-                            append_journal(&mut file, &journal_path, &line, &mut whole_len);
-                        if let Err(error) = &result {
-                            warn!(?error, path = %journal_path.display(), "failed to append transaction journal entry");
+                    TransactionJournalCommand::Append { line, late, ack } => {
+                        // The file is closed after each command there.
+                        let late = late.filter(|_| cfg!(not(windows)));
+                        let mut result = append_journal(
+                            &mut file,
+                            &journal_path,
+                            &line,
+                            &mut whole_len,
+                            late.is_none(),
+                        );
+                        match (&result, late) {
+                            (Ok(()), Some(late)) => {
+                                unsynced.get_or_insert_with(|| (Instant::now(), late));
+                                result = failed_sync.take().map_or(Ok(()), Err);
+                            }
+                            (Ok(()), None) => {}
+                            (Err(error), _) => {
+                                warn!(?error, path = %journal_path.display(), "failed to append transaction journal entry");
+                            }
                         }
                         #[cfg(windows)]
                         drop(file);
@@ -4940,6 +5036,38 @@ fn start_transaction_journal_writer(
 #[cfg(test)]
 pub(crate) static FULL_DISKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// How long a captured row may wait for its sync, which the rows after it share.
+/// One sync a row made parallel captures wait in line, and wrote ten times as much.
+const SYNC_WITHIN: Duration = Duration::from_millis(50);
+
+/// For a test: the syncs of a journal, and how much of it they put on disk.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct WatchedSyncs {
+    pub(crate) journal: PathBuf,
+    pub(crate) count: usize,
+    pub(crate) synced: u64,
+    pub(crate) fails: bool,
+}
+
+#[cfg(test)]
+pub(crate) static WATCHED_SYNCS: std::sync::Mutex<Vec<WatchedSyncs>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn sync_journal_file(file: &fs::File, _path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    for watched in WATCHED_SYNCS.lock().unwrap().iter_mut() {
+        if watched.journal == _path {
+            if watched.fails {
+                return Err(io::Error::other("injected failed sync"));
+            }
+            watched.count += 1;
+            watched.synced = file.metadata()?.len();
+        }
+    }
+    crate::platform::sync_journal(file)
+}
+
 /// Appends whole lines to a journal, or none of them. A full disk can take half
 /// a line, and a replay ends there, so what follows it would be lost. The file
 /// is cut back to `whole_len`, now or, if that fails too, before the next line.
@@ -4948,6 +5076,7 @@ pub(crate) fn append_journal(
     path: &Path,
     lines: &[u8],
     whole_len: &mut Option<u64>,
+    sync: bool,
 ) -> io::Result<()> {
     cut_torn_line(path, whole_len)?;
     let len = file.metadata()?.len();
@@ -4959,7 +5088,10 @@ pub(crate) fn append_journal(
         }
         file.write_all(lines)?;
         file.flush()?;
-        crate::platform::sync_journal(file)
+        if sync {
+            sync_journal_file(file, path)?;
+        }
+        Ok(())
     })();
     if result.is_err() {
         *whole_len = Some(len);
@@ -5001,10 +5133,12 @@ async fn rotate_transaction_journal(
 async fn append_transaction_journal(
     tx: &mpsc::Sender<TransactionJournalCommand>,
     line: Vec<u8>,
+    late: Option<Arc<LateSyncs>>,
 ) -> io::Result<()> {
     let (ack, rx) = oneshot::channel();
     tx.send(TransactionJournalCommand::Append {
         line,
+        late,
         ack: Some(ack),
     })
     .map_err(|_| {
@@ -9054,6 +9188,7 @@ pub(crate) mod tests {
             let TransactionJournalCommand::Append {
                 line,
                 ack: Some(ack),
+                ..
             } = rx.try_recv().unwrap()
             else {
                 panic!("expected acknowledged tombstone");
@@ -9157,6 +9292,7 @@ pub(crate) mod tests {
                 let TransactionJournalCommand::Append {
                     line,
                     ack: Some(ack),
+                    ..
                 } = rx.try_recv().unwrap()
                 else {
                     panic!("expected acknowledged tombstone");
@@ -10055,6 +10191,7 @@ pub(crate) mod tests {
         let TransactionJournalCommand::Append {
             line,
             ack: Some(ack),
+            ..
         } = command
         else {
             panic!("expected acknowledged deletion")
@@ -10208,6 +10345,130 @@ pub(crate) mod tests {
             })
             .collect();
         assert_eq!(kinds, ["\"insert\"", "\"insert\"", "\"delete\""]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn watch_syncs(journal: &Path) {
+        WATCHED_SYNCS.lock().unwrap().push(WatchedSyncs {
+            journal: journal.to_path_buf(),
+            ..Default::default()
+        });
+    }
+
+    fn watched_syncs(journal: &Path) -> WatchedSyncs {
+        let all = WATCHED_SYNCS.lock().unwrap();
+        all.iter()
+            .find(|watched| watched.journal == journal)
+            .cloned()
+            .unwrap()
+    }
+
+    fn fail_syncs(journal: &Path, fails: bool) {
+        let mut all = WATCHED_SYNCS.lock().unwrap();
+        let watched = all.iter_mut().find(|watched| watched.journal == journal);
+        watched.unwrap().fails = fails;
+    }
+
+    async fn publish(store: &Arc<TransactionStore>, snapshot: TransactionPersistenceSnapshot) {
+        let store = Arc::clone(store);
+        let locator = crate::session::BodyLocator { offset: 0, len: 1 };
+        let locators = snapshot.iter().map(|(row, _)| (row.id, locator)).collect();
+        tokio::task::spawn_blocking(move || {
+            store.publish_persistence_snapshot(&snapshot, locators, || Ok(()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    async fn until(what: &str, ready: impl Fn() -> bool) {
+        let limit = Instant::now() + std::time::Duration::from_secs(30);
+        while !ready() {
+            assert!(Instant::now() < limit, "{what}");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    // Each captured request was synced twice, and each capture waited for the
+    // syncs of all those before it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn captured_rows_share_a_sync_and_a_tag_has_its_own() {
+        let dir = std::env::temp_dir().join(format!("sniper-shared-sync-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = TransactionStore::from_records_with_journal(Vec::new(), journal.clone(), None);
+        watch_syncs(&journal);
+        let len = || fs::metadata(&journal).unwrap().len();
+        for _ in 0..100 {
+            store.insert(test_record("example.com")).await;
+        }
+        assert!(watched_syncs(&journal).count < 100);
+        // The last ones get theirs without another row.
+        until("the last rows were not synced", || {
+            watched_syncs(&journal).synced == len()
+        })
+        .await;
+
+        let row = test_record("example.com");
+        store.insert(row.clone()).await;
+        let tagged = store
+            .update_annotations(row.id, Some(Some("red".into())), None)
+            .await;
+        assert!(tagged.is_some());
+        assert_eq!(watched_syncs(&journal).synced, len());
+
+        store.insert(test_record("example.com")).await;
+        store.settle_journal().await.unwrap();
+        assert_eq!(watched_syncs(&journal).synced, len());
+        store.insert(test_record("example.com")).await;
+        let written = len();
+        drop(store);
+        until("the end of the writer left rows unsynced", || {
+            watched_syncs(&journal).synced == written
+        })
+        .await;
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    // Nobody waits for the sync of a captured row, so nobody would hear of it.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn a_captured_row_whose_sync_failed_is_unsaved_until_a_full_save() {
+        let dir = std::env::temp_dir().join(format!("sniper-late-sync-{}", Uuid::new_v4()));
+        let journal = dir.join("transactions.journal");
+        let store = Arc::new(TransactionStore::from_records_with_journal(
+            Vec::new(),
+            journal.clone(),
+            None,
+        ));
+        watch_syncs(&journal);
+        let journaled = |outcome: TransactionInsertOutcome| !outcome.immediate_snapshot_required();
+        fail_syncs(&journal, true);
+        let first = test_record("example.com");
+        assert!(journaled(store.insert(first.clone()).await));
+        until("the failed sync was not told", || store.late_sync_failed()).await;
+        fail_syncs(&journal, false);
+
+        // A delete does reach the disk, and says so. That does not save the row.
+        let deleted = test_record("example.com");
+        assert!(store.settle_journal().await.is_err());
+        assert!(!journaled(store.insert(deleted.clone()).await));
+        assert!(journaled(store.insert(test_record("example.com")).await));
+        assert_eq!(store.delete_ids(&[deleted.id]).await.unwrap(), 1);
+        assert!(store.has_unsaved().await);
+
+        let snapshot = store.snapshot_for_persistence(None).await.unwrap();
+        publish(&store, snapshot).await;
+        assert!(!store.has_unsaved().await);
+        store.settle_journal().await.unwrap();
+
+        // A failure since that save's rotation is not made good by it.
+        let snapshot = store.snapshot_for_persistence(None).await.unwrap();
+        fail_syncs(&journal, true);
+        store.insert(test_record("example.com")).await;
+        until("the failed sync was not told", || store.late_sync_failed()).await;
+        publish(&store, snapshot).await;
+        assert!(store.has_unsaved().await);
         let _ = fs::remove_dir_all(dir);
     }
 

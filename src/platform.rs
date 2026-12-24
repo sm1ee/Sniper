@@ -22,8 +22,10 @@ pub fn default_data_dir() -> PathBuf {
 /// and its response while each capture waits for the one before it. That was
 /// most of what the proxy added to a request. `F_BARRIERFSYNC` hands the write
 /// to the drive and orders it before every later one, as Apple advises for
-/// write-ahead logs: a crash of the app or of the system leaves the journal
-/// whole, and a power cut can lose its last lines but never one before them.
+/// write-ahead logs. A crash or a kill of the app loses nothing that was written.
+/// Captured rows share a sync (`SYNC_WITHIN` in `store.rs`), so a crash of the
+/// system or a power cut can lose the last 50 ms of them, and a power cut what
+/// the drive still held of the lines synced last too, but never one before them.
 /// A full sync written later, as every snapshot is, flushes them too.
 pub fn sync_journal(file: &fs::File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]

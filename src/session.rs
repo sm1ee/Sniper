@@ -5530,6 +5530,7 @@ fn start_websocket_journal_writer(
                             &journal_path,
                             &line,
                             &mut whole_len,
+                            true,
                         );
                         if let Err(error) = &result {
                             warn!(?error, path = %journal_path.display(), "failed to append websocket journal entry");
