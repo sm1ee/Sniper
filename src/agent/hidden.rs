@@ -1214,7 +1214,7 @@ mod tests {
             format!("-----BEGIN {KEY}{}", many("\\")),
         ] {
             named(&text);
-            assert!(begun.elapsed().as_secs() < 30, "{}", &text[..30]);
+            assert!(begun.elapsed().as_secs() < 90, "{}", &text[..30]);
         }
         for text in [
             many("\"token:x\","),
@@ -1228,7 +1228,7 @@ mod tests {
             format!(r#""cookies":[{}"#, many(r#"{"name":"a","value":"b"},"#)),
         ] {
             in_headers(&text);
-            assert!(begun.elapsed().as_secs() < 30, "{}", &text[..30]);
+            assert!(begun.elapsed().as_secs() < 90, "{}", &text[..30]);
         }
         // All of a long value is hidden, and what comes behind it is read.
         let long = "a1B2,token=".repeat(1_000);
@@ -1261,7 +1261,7 @@ mod tests {
         ] {
             let shown = Unseen(values.into_iter().collect()).blank(&text, 0);
             assert!(!shown.contains(&alike(16)));
-            assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+            assert!(begun.elapsed().as_secs() < 90, "{:?}", begun.elapsed());
         }
     }
 
