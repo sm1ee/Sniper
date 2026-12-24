@@ -3169,6 +3169,11 @@ enum ServiceMapCommand {
         after_help = "Lists every endpoint of the definitions that capture http import brought in, on any host. Reads the captured scripts, pages and OpenAPI documents of the hosts in Scope, the newest of each and at most 64 MiB. A script names a path without its method, and {id} is where it puts a value. Left out are static files, other sites, a path that is the end of a called one, and one that called paths only start with. Nothing says that the server has an endpoint before a request to it. `like` is a request whose headers a new one can have."
     )]
     NotCalled(ServiceMapNotCalledArgs),
+    /// Get the scripts that the captured ones name and that nobody loaded.
+    #[command(
+        after_help = "An app loads the code of a screen when it is opened, so the endpoints of the screens that nobody opened are in scripts that HTTP does not have. Reads the names that Vite, Next.js and webpack write into a captured script, and guesses none. Sends a GET for each, one after the other, at most two a second and 300 in one call, to hosts in Scope alone (without a Scope, those of the page's own site), with the headers of the script that names it; another origin gets no sign-in. Follows no redirect. Ends at 429 or 503, when the first five answers are no scripts, and with this command. The scripts come into HTTP, and what they name into `scope service-map not-called`. With --dry-run it lists them and sends nothing."
+    )]
+    GetScripts(ServiceMapGetScriptsArgs),
     /// Take an imported API definition away again. Requests to its endpoints stay.
     RemoveDefinition(ServiceMapRemoveDefinitionArgs),
 }
@@ -3195,6 +3200,17 @@ struct ServiceMapNotCalledArgs {
     /// Session UUID; the active session when omitted.
     #[arg(long)]
     session_id: Option<Uuid>,
+}
+
+#[derive(Args, Debug, Serialize)]
+struct ServiceMapGetScriptsArgs {
+    /// Session UUID; the active session when omitted.
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run: only Sniper knows which scripts these are.
+    #[arg(skip)]
+    #[serde(skip)]
+    dry_run: bool,
 }
 
 #[derive(Args, Debug, Serialize)]
@@ -5231,6 +5247,7 @@ impl TargetCommand {
                 Some(ServiceMapCommand::Flow(_)) => "target.service_map.flow.get",
                 Some(ServiceMapCommand::Unnamed(_)) => "target.service_map.unnamed.get",
                 Some(ServiceMapCommand::NotCalled(_)) => "target.service_map.not_called.get",
+                Some(ServiceMapCommand::GetScripts(_)) => "target.service_map.scripts.get",
                 Some(ServiceMapCommand::RemoveDefinition(_)) => {
                     "target.service_map.definition.remove"
                 }
@@ -5678,6 +5695,15 @@ fn service_map_not_called_output_schema() -> Value {
                     }}
                 }
             }},
+            "scripts":{"type":"array","maxItems":sniper::not_called::MAX_ROWS,"description":"The scripts that captured ones name and that HTTP does not have. target.service_map.scripts.get gets them. Absent when there are none.","items":{
+                "type":"object",
+                "required":["url","named_in"],
+                "properties":{
+                    "url":{"type":"string"},
+                    "named_in":{"type":"string","format":"uuid","description":"The request that brought the script that names it."}
+                }
+            }},
+            "getting":{"type":"integer","minimum":0,"description":"How many scripts are left while they are being fetched."},
             "partial":{"type":"boolean","description":"Present and true when there is more to read or to list than the bounds."}
         }
     })
@@ -6778,7 +6804,7 @@ fn service_map_input_schema(operation: &str) -> Option<Value> {
                 "max_records":{"type":["integer","null"],"minimum":1,"maximum":50000,"default":10000,"description":"Newest retained rows to read."}
             }
         })),
-        "target.service_map.not_called.get" => Some(json!({
+        "target.service_map.not_called.get" | "target.service_map.scripts.get" => Some(json!({
             "type":"object", "additionalProperties":false,
             "properties":{
                 "session_id":legacy_uuid_input_schema(true, "Session UUID; the active session when omitted.")
@@ -6910,6 +6936,8 @@ fn service_map_openapi_path(args: &ServiceMapOpenApiArgs) -> String {
     )
 }
 
+const GET_SCRIPTS_PATH: &str = "/api/target/service-map/get-scripts";
+
 fn service_map_not_called_path(args: &ServiceMapNotCalledArgs) -> String {
     session_query_path("/api/target/service-map/not-called", args.session_id)
 }
@@ -6951,6 +6979,7 @@ fn service_map_manifest_operations() -> Vec<CliOperationSpec> {
         ("target.service_map.unnamed.get", "scope service-map unnamed [--session-id <uuid>] [--kind banners|headers|cookies] [--limit <n>]", "List what no rule names across the session's whole map: Server and X-Powered-By banners, response header names and Set-Cookie names, each with how many origins and rows carried it, up to five of those origins and three evidence tokens. Most widespread first. Reads the same whole-history map as `scope service-map --all-rows`; no target requests. Judge a signal by opening its evidence, then record a conclusion with `capture http annotate`.", CliSideEffect::Read, false, &["session_id", "kind", "limit"], vec![json!({}), json!({"kind":"headers","limit":50})]);
         ("target.service_map.openapi.get", "scope service-map openapi --session-id <uuid> --origin <origin>", "Describe one origin's API as an OpenAPI 3.1 document built from all its retained rows: each method and path template with ID segments as {number}, {uuid}, {hex} or mixed {id}, query and body field names with native JSON types preserved and text types guessed from their values, response statuses and media types, and the credentials the rows showed as security schemes. No captured value is included; operations that only served pages or static files are left out, and at most 500 are listed. Active session only; an inactive session is refused without loading or activation. No target requests or automatic reads.", CliSideEffect::Read, false, &["session_id", "origin"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com"})]);
         ("target.service_map.not_called.get", "scope service-map not-called [--session-id <uuid>]", "List the endpoints that captured scripts, forms and API descriptions of the hosts in Scope name, or an imported API definition on any host, and that no request of the session went to: the path as it was named, the method if it is known, the request or the file that names it, `request`, which is what an API description has for it, and `like`, a request whose headers a new one can have. Static files, other sites and addresses that called paths start with are left out. No target requests.", CliSideEffect::Read, false, &[], vec![json!({})]);
+        ("target.service_map.scripts.get", "scope service-map get-scripts [--session-id <uuid>]", "Get the scripts that captured ones name and that nobody loaded, `scripts` of `scope service-map not-called`: the code of screens that were not opened, whose endpoints then come into that list. Sends one GET after the other, at most two a second and 300 in one call, in Scope alone and following no redirect. Ends at 429 or 503, and when the first five answers are no scripts. `says` is the result in words.", CliSideEffect::Write, true, &[], vec![json!({})]);
         ("target.service_map.definition.remove", "scope service-map remove-definition --id <uuid> [--session-id <uuid>]", "Take an imported API definition and its endpoints out of `scope service-map not-called`. Requests that went to them stay. Import the file again to have it back.", CliSideEffect::Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("target.service_map.flow.get", "scope service-map flow --origin <origin> [--session-id <uuid>] [--in-scope-only] [--max-records N]", "Show one origin's retained requests and those of the origins it links to directly by Origin, Referer or a redirect, in time order with one phase per page load. The same request in one page load folds into a count; each step names its newest row's record_id. Reads the newest max_records rows (default 10000) without bodies and sends nothing to targets.", CliSideEffect::Read, false, &["origin"], vec![json!({"origin":"https://example.com"}), json!({"session_id":"00000000-0000-0000-0000-000000000000","origin":"https://example.com","max_records":50000})]);
         ("target.service_map.html_generators.get", "scope service-map html-generators --session-id <uuid> --evidence-id <token>", "Explicitly inspect one retained UTF-8 text/html response preview for literal WordPress or Drupal meta generator declarations. Active session only; no loading or activation. Fixed generator catalog 1, independent of response-header catalogs and URL references. One inspection GET after existing identity checks, with no target requests, automatic/batch reads, retries, or fallback. Returns safe products, numeric versions, bounded counters and original preview byte spans, never raw content. Inspect completeness, head closure, truncation and parser stop; partial/unsupported never means no generator found. Declarations do not prove installed software or ownership.", CliSideEffect::Read, false, &["session_id", "evidence_id"], vec![json!({"session_id":"00000000-0000-0000-0000-000000000000","evidence_id":"v1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000.1.00000000-0000-0000-0000-000000000000.00000000-0000-0000-0000-000000000000"})]);
@@ -8412,6 +8441,7 @@ fn command_input_preview(command: &Command) -> Value {
                 Some(ServiceMapCommand::Flow(args)) => json_preview(args),
                 Some(ServiceMapCommand::Unnamed(args)) => json_preview(args),
                 Some(ServiceMapCommand::NotCalled(args)) => json_preview(args),
+                Some(ServiceMapCommand::GetScripts(args)) => json_preview(args),
                 Some(ServiceMapCommand::RemoveDefinition(args)) => json_preview(args),
                 None => {
                     let mut preview = json!({
@@ -8730,6 +8760,11 @@ fn command_api_preview(command: &Command) -> Result<Value> {
                 Some(ServiceMapCommand::NotCalled(args)) => {
                     api_preview("GET", service_map_not_called_path(args), None)
                 }
+                Some(ServiceMapCommand::GetScripts(args)) => api_preview(
+                    "POST",
+                    GET_SCRIPTS_PATH.to_string(),
+                    Some(json!({ "session_id": args.session_id })),
+                ),
                 Some(ServiceMapCommand::RemoveDefinition(args)) => {
                     api_preview("DELETE", args.path(args.session_id, None), None)
                 }
@@ -10398,6 +10433,13 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             let args = ServiceMapNotCalledArgs { session_id };
             service_map_subcmd(ServiceMapCommand::NotCalled(args))
         }
+        "target.service_map.scripts.get" => {
+            let args = ServiceMapGetScriptsArgs {
+                session_id: call_present(operation, input, "session_id")?,
+                dry_run: false,
+            };
+            service_map_subcmd(ServiceMapCommand::GetScripts(args))
+        }
         "target.service_map.definition.remove" => {
             let args = ServiceMapRemoveDefinitionArgs {
                 id: call_required(operation, input, "id")?,
@@ -11553,6 +11595,16 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             *asked |= dry_run;
             *asked
+        }
+        Command::Scope {
+            command:
+                TargetCommand::ServiceMap(ServiceMapArgs {
+                    command: Some(ServiceMapCommand::GetScripts(args)),
+                    ..
+                }),
+        } => {
+            args.dry_run = dry_run;
+            dry_run
         }
         _ => false,
     };
@@ -14650,6 +14702,24 @@ async fn handle_target(api: ApiClient, command: TargetCommand) -> Result<()> {
                 let list: sniper::not_called::NotCalledList =
                     service_map_get(&api, &client, &path).await?;
                 print_session_read_json(&list, list.session_id)
+            }
+            Some(ServiceMapCommand::GetScripts(args)) => {
+                let session_id = pinned_read_session_id(&api, args.session_id).await?;
+                let session = ServiceMapNotCalledArgs {
+                    session_id: Some(session_id),
+                };
+                if args.dry_run {
+                    let list: sniper::not_called::NotCalledList =
+                        api.get_json(&service_map_not_called_path(&session)).await?;
+                    let named = json!({
+                        "session_id": session_id,
+                        "named": list.scripts.len(),
+                        "scripts": sniper::not_called::first_to_get(list.scripts),
+                    });
+                    return print_json(&named);
+                }
+                let got: Value = api.post_json_long(GET_SCRIPTS_PATH, &session).await?;
+                print_json(&got)
             }
             Some(ServiceMapCommand::RemoveDefinition(args)) => {
                 let (session_id, expected) =
@@ -25752,6 +25822,14 @@ mod tests {
         }
         let other = json!({ "origin": "https://example.com" });
         assert!(command_from_operation_input(operation, &other).is_err());
+
+        let operation = "target.service_map.scripts.get";
+        let command = command_from_operation_input(operation, &json!({})).unwrap();
+        assert_eq!(command.operation_name(), operation);
+        assert!(command.requires_confirmation());
+        let preview = super::command_api_preview(&command).unwrap();
+        assert_eq!(preview["method"], "POST");
+        assert_eq!(preview["path"], "/api/target/service-map/get-scripts");
 
         let operation = "target.service_map.definition.remove";
         let command = command_from_operation_input(operation, &json!({ "id": id })).unwrap();

@@ -2292,7 +2292,9 @@ async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
     let fixture = Fixture::start().await;
     let mut kind = HeaderMap::new();
     kind.insert("content-type", "text/javascript".parse().unwrap());
-    let script = format!(r#"get("/orders/1"); get("/admin/export?api_key={TOKEN}")"#);
+    let script = format!(
+        r#"get("/orders/1"); get("/admin/export?api_key={TOKEN}"); import("./reports.js")"#
+    );
     fixture.row("https", "shop.example.com", "/orders/1").await;
     fixture.row("https", "example.org", "/").await;
     let record = TransactionRecord::http(
@@ -2323,12 +2325,29 @@ async fn the_map_ends_with_what_a_script_names_and_nobody_called() {
         listed.starts_with("  https://shop.example.com/admin/export?api_key=[hidden by Sniper"),
         "{listed}"
     );
-    assert!(listed.ends_with(", in #3 /app.js\n"), "{listed}");
+    let (listed, scripts) = listed.split_once("\n\n").unwrap();
+    assert!(listed.ends_with(", in #3 /app.js"), "{listed}");
+    let not_loaded = "Scripts that the app names and did not load: 1, at shop.example.com.";
+    assert!(scripts.starts_with(not_loaded), "{scripts}");
+    assert!(
+        scripts.contains("action target.service_map.scripts.get"),
+        "{scripts}"
+    );
+    let get = json!({ "operation": "target.service_map.scripts.get", "input": {} });
+    let (card, got) = fixture.asked(&tools, "action", get, Answer::Skip).await;
+    let What::Allow { title, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(title, "Get 1 script from shop.example.com?");
+    assert!(got.is_err(), "{got:?}");
     let read = |origin: &str| tools.call("service_map", json!({ "origin": origin }));
     let shop = read("https://shop.example.com").await.unwrap();
-    assert!(shop.contains(named), "{shop}");
+    assert!(shop.contains(named) && shop.contains(not_loaded), "{shop}");
     let other = read("https://example.org").await.unwrap();
-    assert!(!other.contains(named), "{other}");
+    assert!(
+        !other.contains(named) && !other.contains("did not load"),
+        "{other}"
+    );
 }
 
 // A name and its value are two fields here, and the name is what tells.

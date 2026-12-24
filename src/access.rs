@@ -636,7 +636,7 @@ fn is_kept(it: &AccessAnswer) -> bool {
 }
 
 /// Without these the server would say that nothing has changed, and no more.
-fn is_conditional(header: &HeaderRecord) -> bool {
+pub(crate) fn is_conditional(header: &HeaderRecord) -> bool {
     let name = header.name.to_ascii_lowercase();
     matches!(name.as_str(), "if-none-match" | "if-modified-since")
 }

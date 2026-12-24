@@ -3405,6 +3405,82 @@ test('an operation that nobody called opens in Replay with its body', async () =
   assert.equal(JSON.stringify(sent[0][2]), JSON.stringify({ method: 'POST', path: '/graphql', origin: originA, request: row.request }));
 });
 
+test('the scripts that the app did not load are fetched by one button, and Stop gives them up', async (t) => {
+  // The list is read again every two seconds; the timer runs when the test says.
+  const timers = new Map();
+  let id = 0;
+  context.setTimeout = (run, wait) => { id += 1; if (wait === 2000) timers.set(id, run); return id; };
+  context.clearTimeout = (id) => timers.delete(id);
+  t.after(() => { delete context.setTimeout; delete context.clearTimeout; });
+  const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
+  await f.load();
+  f.controller.setVisible(true, 'apis');
+  f.controller.showNotCalled();
+  const lists = () => f.requests.filter((it) => it.url.includes('/not-called?'));
+  const runs = () => f.requests.filter((it) => it.url === '/api/target/service-map/get-scripts');
+  const list = async (names, more = {}) => {
+    const scripts = names.map((url) => ({ url, named_in: 'source' }));
+    lists().at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [], ...(names.length && { scripts }), ...more }));
+    await flush();
+  };
+  const line = () => f.els.catalog.innerHTML.match(/<div class="service-map-scripts"[^]*?<\/div>/)?.[0] || '';
+  const words = () => line().replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const click = (dataset) => f.els.panel.dispatch('click', { target: { closest: () => ({ dataset }) } });
+
+  await list([]);
+  assert.equal(line(), '', 'nothing is said where nothing is missing');
+  f.els.notCalled.dispatch('click');
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  await list([`${originA}/js/1.js`]);
+  assert.equal(words(), 'The app names 1 script that was not loaded, at app.example.com. Get it');
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  await list([`${originA}/js/1.js`, `${originA}/js/<b>.js`, `${originB}/js/2.js`]);
+  assert.equal(words(), 'The app names 3 scripts that were not loaded, at 2 hosts. Get them');
+  assert.match(line(), /title="app\.example\.com, api\.example\.com"/);
+
+  click({ serviceGetScripts: '' });
+  assert.equal(runs().length, 1);
+  assert.equal(runs()[0].options.method, 'POST');
+  assert.equal(runs()[0].options.body, '{"session_id":"session-one"}');
+  assert.equal(words(), 'Getting scripts… Stop');
+  await list([`${originA}/js/1.js`, `${originB}/js/2.js`], { getting: 2 });
+  assert.equal(words(), 'Getting scripts, 2 left Stop');
+  const read = lists().length;
+  assert.equal(timers.size, 1);
+  timers.values().next().value();
+  assert.equal(lists().length, read + 1, 'the list grows by itself');
+  await list([`${originB}/js/2.js`], { getting: 1 });
+  assert.equal(words(), 'Getting scripts, 1 left Stop');
+
+  runs()[0].resolve(response({ says: '2 scripts read, 5 endpoints more. 1 of 3 did not come' }));
+  await flush();
+  await list([]);
+  assert.equal(words(), '2 scripts read, 5 endpoints more. 1 of 3 did not come');
+  assert.equal(timers.size, 0, 'and is left alone after it');
+
+  // Stop is the end of the request, and what was left is offered again.
+  f.controller.setVisible(false); f.controller.setVisible(true, 'apis');
+  await list([`${originB}/js/2.js`]);
+  assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it', 'what was said is not said for ever');
+  click({ serviceGetScripts: '' });
+  click({ serviceStopScripts: '' });
+  assert.equal(runs()[1].options.signal.aborted, true);
+  runs()[1].reject(new Error('aborted'));
+  await flush();
+  await list([`${originB}/js/2.js`]);
+  assert.equal(words(), 'The app names 1 script that was not loaded, at api.example.com. Get it');
+
+  // Somebody else's run has no Stop here, and a refusal is said as it is.
+  click({ serviceGetScripts: '' });
+  runs()[2].resolve({ ok: false, status: 409, text: async () => 'The scripts are being fetched already.' });
+  await flush();
+  await list([`${originB}/js/2.js`], { getting: 1 });
+  assert.equal(words(), 'Getting scripts, 1 left');
+  // Another session: its scripts are its own.
+  f.setSession('session-two'); f.controller.reset();
+  assert.equal(line(), '');
+});
+
 test('an answer for the session before is not shown', async () => {
   const f = fixture({}, { callControls: node(), called: node(), notCalled: node() });
   await f.load();

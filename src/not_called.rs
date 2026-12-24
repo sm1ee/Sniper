@@ -1,10 +1,15 @@
 //! Endpoints that a site's scripts, forms and API descriptions name and that no
 //! request went to. Read from what was captured and from the definitions that
-//! were imported, when the list is opened.
+//! were imported, when the list is opened. With them go the scripts that a
+//! captured one names and that are not in HTTP.
 
 mod requests;
+pub(crate) mod scripts;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +20,7 @@ use crate::{
     graphql,
     model::{BodyEncoding, TrafficKind, TransactionRecord},
     recon_sources::{extract_named, is_javascript_document},
-    scanner::origin_is_same_site,
+    scanner::{origin_is_same_site, percent_decode},
     scope::is_host_in_scope,
     service_map::{canonical_origin, path_group, request_kind},
     service_map_openapi::static_path,
@@ -24,6 +29,7 @@ use crate::{
 
 pub use requests::Described;
 use requests::Examples;
+pub use scripts::{first_to_get, NotLoaded};
 
 pub const MAX_ROWS: usize = 2_000;
 /// Bodies read for one list, the newest first.
@@ -75,6 +81,12 @@ pub struct NotCalledList {
     pub endpoints: Vec<NotCalled>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definitions: Vec<Imported>,
+    /// The scripts that the captured ones name and that HTTP does not have.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<NotLoaded>,
+    /// How many are left of those that are being fetched now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub getting: Option<usize>,
     /// There are more than `MAX_ROWS`, or more to read than `MAX_BYTES`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
@@ -336,6 +348,8 @@ struct Row {
     parts: Vec<String>,
     /// Whether its headers are those of a call or a page, and not of a file.
     is_file: bool,
+    /// The path of a script that the server gave, or said that it has not.
+    script: Option<String>,
     source: Option<Source>,
     path: String,
     graphql: Option<graphql::Operations>,
@@ -376,7 +390,9 @@ impl Row {
             return None;
         }
         let path = record.path.split(['?', '#']).next().unwrap_or("");
+        let is_answer = matches!(record.status, Some(200..=299 | 404 | 410));
         Some(Self {
+            script: (is_answer && scripts::is_script(path)).then(|| percent_decode(path)),
             source: (in_scope.then(|| Source::of(record, &origin))).flatten(),
             in_scope,
             method: record.method.clone(),
@@ -431,6 +447,9 @@ enum By<'a> {
 
 /// The endpoints that no request of the session went to: those that the hosts
 /// in Scope name, and those that were imported.
+///
+/// It looks at every row and compares every path, which is no work for a thread
+/// that the proxy needs: `read_aside` has one of its own.
 pub async fn read(session: &SessionContext) -> NotCalledList {
     let (include, exclude) = session.runtime.scope_lists().await;
     let definitions = crate::import::definitions::of(session).await;
@@ -451,6 +470,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     // The path that GraphQL last went to at each origin, and its operations.
     let mut asked_at: BTreeMap<String, (String, Uuid)> = BTreeMap::new();
     let (mut asked, mut untold) = (HashSet::new(), Vec::new());
+    let mut loaded = HashSet::new();
     for (id, row) in ids.into_iter().flatten().zip(rows) {
         let Some(row) = row else { continue };
         if row.in_scope {
@@ -462,6 +482,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         if like.0 || !row.is_file {
             *like = (row.is_file, id);
         }
+        loaded.extend(row.script.map(|path| (row.origin.clone(), path)));
         if let Some(source) = row.source {
             // The newest of each, and one of a page that there are many of.
             let key = (row.origin.clone(), row.parts.join("/"));
@@ -514,17 +535,24 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     });
     let mut partial = chosen.len() < all;
 
+    let pages: HashMap<_, _> = chosen
+        .iter()
+        .map(|(_, id, source, page)| {
+            let script = source.script.then(|| source.url.clone());
+            (*id, (page.clone(), script))
+        })
+        .collect();
     let from: HashMap<Uuid, (u64, String, Url)> = chosen
         .into_iter()
         .map(|(sequence, id, source, page)| (id, (sequence, source.url.to_string(), page)))
         .collect();
     let mut ids: Vec<_> = from.keys().copied().collect();
     ids.sort_by_key(|id| std::cmp::Reverse(from[id].0));
-    let pages: HashMap<_, _> = from.iter().map(|(id, it)| (*id, it.2.clone())).collect();
+    let missing = scripts::Missing::new(loaded, include, exclude);
+    let read = (Vec::new(), Vec::new(), missing);
     let named = session
         .store
-        .visit_these(ids, Default::default(), move |both, record| {
-            let (named, written): &mut (Vec<_>, Vec<_>) = both;
+        .visit_these(ids, read, move |(named, written, missing), record| {
             let Some(response) = &record.response else {
                 return;
             };
@@ -534,20 +562,20 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             let content_type = response.content_type.as_deref().unwrap_or("");
             let content_type = content_type.to_ascii_lowercase();
             let known = |origin: &str| known.contains(origin);
-            let found = named_in(
-                &pages[&record.id],
-                &content_type,
-                &response.body_preview,
-                known,
-            );
+            let (page, script) = &pages[&record.id];
+            let body = &response.body_preview;
+            if let Some(script) = script {
+                missing.read(record.id, script, page, body);
+            }
+            let found = named_in(page, &content_type, body, known);
             named.extend(found.into_iter().map(|it| (it, By::Request(record.id))));
             if !content_type.contains("json") {
-                let found = graphql::in_script(&response.body_preview);
+                let found = graphql::in_script(body);
                 written.extend(found.into_iter().map(|it| (it, record.id)));
             }
         })
         .await;
-    let ((named, written), unread) = named.unwrap_or_default();
+    let ((named, written, missing), unread) = named.unwrap_or_default();
     let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
     untold.retain(|(origin, path, _)| is_graphql(origin, path));
     let untold = untold.into_iter().map(|(.., id)| id).collect();
@@ -569,6 +597,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let all = definitions.into_iter().zip(&listed);
     let all = all.flat_map(|(of, it)| of.endpoints.into_iter().map(|one| (one, By::File(it))));
     let left = not_called(all.chain(named).collect(), &called);
+    let mut scripts = missing.scripts;
     let endpoints = left.into_iter().map(|(it, by)| {
         let (named_in, definition) = match by {
             By::Request(id) => (Some(id), None),
@@ -629,15 +658,25 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     }
     // One of GraphQL stands behind the paths of its origin.
     endpoints.sort_by(|a, b| a.origin.cmp(&b.origin));
-    partial |= unread > 0 || endpoints.len() > MAX_ROWS;
+    partial |= unread > 0 || endpoints.len().max(scripts.len()) > MAX_ROWS;
     endpoints.truncate(MAX_ROWS);
+    scripts.truncate(MAX_ROWS);
     NotCalledList {
         schema_version: 1,
         session_id: session.id(),
         endpoints,
         definitions: listed,
+        scripts,
+        getting: session.scripts_left.now(),
         partial,
     }
+}
+
+pub(crate) async fn read_aside(
+    session: Arc<SessionContext>,
+) -> Result<NotCalledList, tokio::task::JoinError> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(read(&session))).await
 }
 
 #[cfg(test)]

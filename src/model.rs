@@ -665,6 +665,10 @@ pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
 /// The note a row that Check access sent carries.
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
 
+/// The note a row carries of a script that Sniper got because another one names
+/// it.
+pub const SCRIPT_NOTE: &str = "Sent by Get scripts.";
+
 /// The note a row carries that came in from a file. Sniper did not send it.
 pub const IMPORTED_NOTE: &str = "Imported";
 
@@ -737,6 +741,7 @@ impl TransactionRecord {
                 FUZZER_NOTE,
                 SEQUENCE_NOTE,
                 ACCESS_NOTE,
+                SCRIPT_NOTE,
                 AGENT_NOTE,
             ]
             .contains(&note.as_str())

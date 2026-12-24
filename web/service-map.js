@@ -1974,7 +1974,7 @@
       htmlGenerators: null, htmlGeneratorsLoading: false, htmlGeneratorsError: "", htmlGeneratorsRequestId: 0, htmlGeneratorsSource: null,
       inactiveSessionId: null, historyVersion: 0, stale: false, anchorOrigin: null, modeNotice: "", zoomScale: 1,
       flowOrigin: null, flow: null, flowLoading: false, flowError: "", flowRequestId: 0,
-      showNotCalled: false, notCalled: null, notCalledError: "",
+      showNotCalled: false, notCalled: null, notCalledError: "", scriptsSaid: "",
     };
     Object.defineProperty(state, "bodyReferenceOverlay", { get: () => state.relationLayers.at(-1) || null });
     let abort = null;
@@ -1985,7 +1985,9 @@
     let peerMatchesAbort = null;
     let htmlGeneratorsAbort = null;
     let parametersAbort = null;
-    let notCalledAbort = null;
+    let notCalledAbort = null, notCalledTimer = null;
+    // The request that gets the scripts of the app, while it is out.
+    let gettingScripts = null;
     // Names that the server returns and the person wants in a request.
     const returnedChosen = new Set();
     // Both exports target the same clipboard. Latest intent wins even when
@@ -2960,7 +2962,9 @@
       cancelParameters();
       state.advisories.clear();
       flowAbort?.abort();
-      Object.assign(state, { flowOrigin: null, flow: null, flowLoading: false, flowError: "", notCalled: null });
+      Object.assign(state, { flowOrigin: null, flow: null, flowLoading: false, flowError: "", notCalled: null, scriptsSaid: "" });
+      gettingScripts?.abort();
+      gettingScripts = null;
       Object.assign(state, { sessionId: getSessionId(), snapshot: null, snapshotTag: null, order: [], selectedOrigin: null, selectedClient: null, selectedSite: null,
         inactiveSessionId: null, selectionInitialized: false, endpointIndex: null, endpointSelection: null, endpointMethod: "", endpointPath: "", productId: "", productVersion: "", pageAnchor: null, detailPageAnchor: null, expandedEndpointGroups: new Set(), loading: false, backgroundLoading: false, error: "", refreshPaused: false, page: 0, detailPage: 0, stale: false, anchorOrigin: null, modeNotice: "", zoomScale: 1 });
       render();
@@ -2971,6 +2975,8 @@
     // through every captured script for it.
     async function loadNotCalled() {
       notCalledAbort?.abort();
+      if (notCalledTimer !== null) root.clearTimeout?.(notCalledTimer);
+      notCalledTimer = null;
       const sessionId = getSessionId();
       if (!visible || state.view !== "apis" || !state.showNotCalled || !sessionId) return;
       const abort = notCalledAbort = new AbortController();
@@ -2981,19 +2987,51 @@
         if (!response.ok) throw new Error("Not read");
         const result = await response.json();
         if (!current() || result.session_id !== sessionId) return;
-        state.notCalled = { partial: result.partial === true, definitions: array(result.definitions), rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
+        const getting = Number.isSafeInteger(result.getting) ? result.getting : null;
+        if (getting !== null && !gettingScripts) state.scriptsSaid = "";
+        state.notCalled = { partial: result.partial === true, definitions: array(result.definitions), scripts: array(result.scripts).filter((script) => typeof script?.url === "string"), getting, rows: array(result.endpoints).filter((row) => typeof row?.path === "string" && typeof row.origin === "string") };
       } catch {
         if (!current()) return;
         state.notCalledError = "The captured scripts could not be read.";
       }
       renderCatalog();
+      // It grows while scripts come in, whoever gets them.
+      if (gettingScripts || (state.notCalled?.getting ?? null) !== null) notCalledTimer = root.setTimeout?.(loadNotCalled, 2000) ?? null;
+    }
+    // It goes on for as long as somebody waits for its answer, so Stop is to
+    // wait no longer.
+    async function getScripts() {
+      const sessionId = getSessionId();
+      if (gettingScripts || !sessionId) return;
+      const run = gettingScripts = new AbortController();
+      state.scriptsSaid = "";
+      const going = request("/api/target/service-map/get-scripts", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ session_id: sessionId }), signal: run.signal });
+      if (state.notCalled) state.notCalled.getting = null;
+      renderCatalog();
+      loadNotCalled();
+      let said = "";
+      try {
+        const response = await going;
+        said = response.ok ? String((await response.json()).says || "") : await response.text();
+      } catch {
+        if (!run.signal.aborted) said = "The scripts could not be fetched.";
+      }
+      if (gettingScripts !== run) return;
+      gettingScripts = null;
+      state.scriptsSaid = said;
+      const owned = doc?.activeElement?.dataset?.serviceFocus === "scripts";
+      await loadNotCalled();
+      if (owned) keepFocusInList();
+    }
+    // The button that had the focus is gone.
+    function keepFocusInList() {
+      if (doc.activeElement === doc.body) els.catalog.querySelector?.('[data-service-endpoint-filter="path"]')?.focus();
     }
     async function takeDefinitionAway(id) {
       const sessionId = getSessionId(), owned = doc?.activeElement?.dataset?.serviceDefinition === id;
       if (!await removeDefinition?.(id) || sessionId !== getSessionId()) return;
       await loadNotCalled();
-      // The button that had the focus is gone.
-      if (owned && doc.activeElement === doc.body) els.catalog.querySelector?.('[data-service-endpoint-filter="path"]')?.focus();
+      if (owned) keepFocusInList();
     }
     function setShowNotCalled(on) {
       if (state.showNotCalled === on) return;
@@ -4395,6 +4433,18 @@
         <div class="service-map-detail-tabs" role="tablist" aria-label="Origin details"><button type="button" role="tab" id="serviceMapDetailApisTab" aria-controls="serviceMapDetailBody" aria-selected="${state.detailTab === "apis"}" tabindex="${state.detailTab === "apis" ? 0 : -1}" data-service-detail-tab="apis" data-service-focus="detail:apis">APIs</button><button type="button" role="tab" id="serviceMapDetailEvidenceTab" aria-controls="serviceMapDetailBody" aria-selected="${state.detailTab === "evidence"}" tabindex="${state.detailTab === "evidence" ? 0 : -1}" data-service-detail-tab="evidence" data-service-focus="detail:evidence">Details</button></div>
         <div class="service-map-detail-body${state.detailTab === "apis" ? "" : " packet-details"}" id="serviceMapDetailBody" role="tabpanel" aria-labelledby="${state.detailTab === "apis" ? "serviceMapDetailApisTab" : "serviceMapDetailEvidenceTab"}">${endpointSelectionNotice(origin)}${state.detailTab === "evidence" ? evidenceMarkup(origin) : `${authMarkup(origin)}${state.endpointIndex === null ? "" : parametersMarkup(origin, origin.endpoints[state.endpointIndex])}${origin.endpoints.length ? endpointFiltersMarkup("serviceMapDetail") : ""}${endpointCoverageMarkup(units.length, origin.endpoints.length, start, 0, 0, entries.length)}${origin.endpoints.length ? `<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit)).join("") || '<p class="empty-copy">No loaded endpoints match these filters.</p>'}</div>` : ""}${pageCount > 1 ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage - 1}" ${state.detailPage === 0 ? "disabled" : ""}>Previous</button><span>${state.detailPage + 1} / ${pageCount}</span><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage + 1}" ${state.detailPage + 1 >= pageCount ? "disabled" : ""}>Next</button></div>` : ""}${peerOriginMarkup(origin)}${technologyMarkup(origin.technology_observations, origin)}${serverTechnologiesMarkup(origin)}${frontTechnologiesMarkup(origin)}${unnamedMarkup(origin)}${relationshipMarkup(origin)}<div class="service-map-evidence-summary"><p>${amount(origin.request_count, "request")} · ${amount(origin.redirects.length, "redirect")}</p></div>`}</div>`);
     }
+    function scriptsMarkup() {
+      const { scripts = [], getting = null } = state.notCalled || {};
+      const line = (said, button = "") => `<div class="service-map-scripts">${said.map(([text, title = ""]) => `<span${title && ` title="${escape(title)}"`}>${escape(text)}</span>`).join("")}${button}</div>`;
+      const button = (name, label) => `<button class="secondary-action" type="button" data-service-${name}-scripts data-service-focus="scripts">${label}</button>`;
+      if (gettingScripts || getting !== null) return line([[getting ? `Getting scripts, ${getting.toLocaleString()} left` : "Getting scripts…"]], gettingScripts ? button("stop", "Stop") : "");
+      const said = state.scriptsSaid ? [[state.scriptsSaid]] : [];
+      if (!scripts.length) return said.length ? line(said) : "";
+      const hosts = [...new Set(scripts.map(({ url }) => { try { return new URL(url).host; } catch { return url; } }))];
+      const one = scripts.length === 1;
+      said.push([`The app names ${amount(scripts.length, "script")} that ${one ? "was" : "were"} not loaded, at ${hosts.length === 1 ? hosts[0] : amount(hosts.length, "host")}.`, hosts.length > 1 ? hosts.join(", ") : ""]);
+      return line(said, button("get", one ? "Get it" : "Get them"));
+    }
     function notCalledMarkup() {
       const has = (text, part) => text.toLowerCase().includes(part.trim().toLowerCase());
       const rows = (state.notCalled?.rows || []).map((row, index) => ({ row, index }))
@@ -4410,7 +4460,7 @@
       }).join("");
       const empty = state.notCalledError || (state.notCalled ? "No endpoints" : "Reading the captured scripts…");
       const files = (state.notCalled?.definitions || []).map(({ id, name, endpoints }) => `<span class="agent-chip" title="${escape(`${name}: ${amount(endpoints, "endpoint")}`)}"><span>${escape(name)}</span><button type="button" data-service-definition="${escape(id)}" data-service-focus="definition:${escape(id)}" aria-label="Remove ${escape(name)}" title="Remove">×</button></span>`).join("");
-      return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${pathFilterMarkup("serviceMapCatalog")}${files && `<div class="service-map-definitions" role="group" aria-label="Imported files">${files}</div>`}</div></div><div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
+      return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${pathFilterMarkup("serviceMapCatalog")}${files && `<div class="service-map-definitions" role="group" aria-label="Imported files">${files}</div>`}</div></div>${scriptsMarkup()}<div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
     }
     function openNotCalled(index) {
       const row = state.notCalled?.rows[index];
@@ -4527,6 +4577,8 @@
         const fields = (returned || []).filter(({ name }) => returnedChosen.has(name)).map(({ name, text, beside }) => [name, text, beside]);
         if (fields.length) sendToReplay?.(newest, () => actionId === replayActionId && visible, { fields });
       } else if (data.serviceNotCalled !== undefined) openNotCalled(Number(data.serviceNotCalled));
+      else if (data.serviceGetScripts !== undefined) getScripts();
+      else if (data.serviceStopScripts !== undefined) gettingScripts?.abort();
       else if (data.serviceDefinition) takeDefinitionAway(data.serviceDefinition);
       else if (data.serviceEndpoint !== undefined) {
         if (state.view === "apis") {
@@ -4826,6 +4878,8 @@
           cancelPeerMatches();
         }
         if (!value || view !== state.view) closeApiDocs(false);
+        // What came of it has been read. What ends out of sight is still to be.
+        if ((!value || view !== state.view) && !gettingScripts) state.scriptsSaid = "";
         visible = value;
         state.view = view;
         if (state.sessionId !== getSessionId()) reset();
@@ -4841,6 +4895,8 @@
         if (destroyed) return;
         destroyed = true;
         visible = false;
+        gettingScripts?.abort();
+        if (notCalledTimer !== null) root.clearTimeout?.(notCalledTimer);
         closeProductFilters();
         suspendRefresh();
         replayActionId += 1;

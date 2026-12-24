@@ -11135,7 +11135,7 @@ button.utility-button.replay-tab-add {
 .service-map-returned .secondary-action { min-height: 0; padding: 2px 8px; font-size: var(--font-xs); }
 .service-map-parameter-values { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .service-map-parameter-values code { max-width: 100%; padding: 0 4px; border-radius: 4px; background: var(--panel-code); font-family: var(--mono); overflow-wrap: anywhere; }
-.service-map-origin-actions .secondary-action { min-height: 0; padding: 4px 10px; font-size: var(--font-xs); }
+:is(.service-map-origin-actions, .service-map-scripts) .secondary-action { min-height: 0; padding: 4px 10px; font-size: var(--font-xs); }
 .service-map-card-copy { display: grid; gap: 4px; min-width: 0; width: 100%; }
 .service-map-card-copy strong { font-size: var(--font-sm); line-height: var(--service-map-line-height); display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 4px; }
 .service-map-card-scheme, .service-map-card-meta { color: var(--text-soft); font-size: var(--font-xs); line-height: var(--service-map-line-height); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -11206,6 +11206,7 @@ button.utility-button.replay-tab-add {
 /* These choose among requests, and here there are none. */
 .shows-not-called :is(#serviceMapScopeOnly, #serviceMapFilterButton, #serviceMapFilterSummary, .service-map-product-filters) { display: none; }
 .service-map-definitions { display: flex; flex-wrap: wrap; align-content: center; gap: 6px; min-width: 0; }
+.service-map-scripts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 8px 0; color: var(--text-dim); font-size: var(--font-xs); font-variant-numeric: tabular-nums; }
 /* Its one action, shown where the pointer or the focus is. */
 .service-map-not-called:not(:hover, :focus-visible) .service-map-api-count { visibility: hidden; }
 .service-map-path-id { color: var(--token-url-color); }

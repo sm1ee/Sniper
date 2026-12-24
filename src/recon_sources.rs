@@ -1456,7 +1456,7 @@ fn js_close(text: &[u8], from: usize, closer: u8, lines: bool) -> Result<usize, 
 /// The string literals of a script, templates included, in order. It reads
 /// just enough of JavaScript to pass over the quotes in comments and regular
 /// expressions, where one odd quote would turn strings and code around.
-fn js_literals(body: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn js_literals(body: &str) -> impl Iterator<Item = &str> {
     const BEFORE_VALUE: [&str; 14] = [
         "await",
         "case",

@@ -582,6 +582,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/session-groups/rename", post(rename_session_group))
         .merge(crate::sign_ins::routes::routes())
         .merge(crate::recheck::routes())
+        .merge(crate::not_called::scripts::routes())
         .route(
             "/api/runtime",
             get(get_runtime_settings).post(update_runtime_settings),
@@ -7170,11 +7171,7 @@ async fn get_target_service_map_not_called(
 ) -> Response {
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
-    // It looks at every row and compares every path: no work for a thread that
-    // the proxy needs.
-    let runtime = tokio::runtime::Handle::current();
-    let read = move || runtime.block_on(crate::not_called::read(&session));
-    match tokio::task::spawn_blocking(read).await {
+    match crate::not_called::read_aside(session).await {
         Ok(list) => Json(list).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,

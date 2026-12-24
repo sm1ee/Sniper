@@ -758,6 +758,9 @@ pub enum SentFrom {
     AtOnce {
         by_agent: bool,
     },
+    /// The scripts that a captured one names. A captured text chose where they
+    /// go, so they keep to the limits of the agent whoever asked for them.
+    Script,
     /// The agent beside the session, by its name.
     Agent(&'static str),
 }
@@ -771,13 +774,13 @@ impl SentFrom {
             | Self::Sequence { by_agent }
             | Self::Access { by_agent }
             | Self::AtOnce { by_agent } => by_agent,
-            Self::Agent(_) => true,
+            Self::Script | Self::Agent(_) => true,
         }
     }
 
     fn timeouts(self) -> RequestTimeouts {
         match self {
-            Self::Access { .. } => ACCESS_TIMEOUTS,
+            Self::Access { .. } | Self::Script => ACCESS_TIMEOUTS,
             _ => REPLAY_TIMEOUTS,
         }
     }
@@ -978,6 +981,7 @@ pub(crate) async fn send_replay_at_once(
             SentFrom::Fuzzer { .. } => crate::model::FUZZER_NOTE,
             SentFrom::Sequence { .. } => crate::model::SEQUENCE_NOTE,
             SentFrom::Access { .. } => crate::model::ACCESS_NOTE,
+            SentFrom::Script => crate::model::SCRIPT_NOTE,
             SentFrom::Agent(_) => crate::model::AGENT_NOTE,
         }
         .to_string(),
@@ -1050,7 +1054,10 @@ pub(crate) async fn send_replay_at_once(
         SentFrom::Replay => Some(("replay", sent)),
         SentFrom::Sequence { .. } => Some(("sequence", sent)),
         SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
-        SentFrom::Fuzzer { .. } | SentFrom::Access { .. } | SentFrom::AtOnce { .. } => None,
+        SentFrom::Fuzzer { .. }
+        | SentFrom::Access { .. }
+        | SentFrom::AtOnce { .. }
+        | SentFrom::Script => None,
     };
     // The row first: a send that is stopped here has one.
     store_sent_record(&state, &session, record.clone()).await;

@@ -8,7 +8,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -20,7 +20,7 @@ use sniper::{
     },
     browser::drive,
     model::MessageRecord,
-    not_called::{NotCalled, NotCalledList},
+    not_called::{NotCalled, NotCalledList, NotLoaded},
     recheck::Shows,
     service_map::{ServiceMapSnapshot, ServiceOrigin},
     service_map_auth::mask,
@@ -1302,9 +1302,14 @@ impl Tools {
         if whole {
             let read = |origin: &str| map.origins.iter().any(|it| it.origin == origin);
             named.endpoints.retain(|it| read(&it.origin));
+            let origin = |url: &str| sniper::service_map::canonical_origin(url);
+            named
+                .scripts
+                .retain(|it| origin(&it.url).is_some_and(|it| read(&it)));
         }
         self.step("Read the service map", None, None).await;
-        Ok(map_text(&map, &runtime, whole) + &not_called_text(&named.endpoints, whole))
+        let scripts = not_loaded_text(&named.scripts);
+        Ok(map_text(&map, &runtime, whole) + &not_called_text(&named.endpoints, whole) + &scripts)
     }
 
     async fn findings_read(&self, read: FindingsRead) -> Result<String> {
@@ -2294,6 +2299,25 @@ fn not_called_text(endpoints: &[NotCalled], whole: bool) -> String {
         text += &format!("  and {} more\n", endpoints.len() - shown);
     }
     text
+}
+
+fn not_loaded_text(scripts: &[NotLoaded]) -> String {
+    if scripts.is_empty() {
+        return String::new();
+    }
+    let hosts = scripts.iter().filter_map(|it| {
+        url::Url::parse(&it.url)
+            .ok()?
+            .host_str()
+            .map(str::to_string)
+    });
+    let hosts: Vec<_> = hosts.collect::<BTreeSet<_>>().into_iter().collect();
+    format!(
+        "\nScripts that the app names and did not load: {}, at {}. What they name is not listed \
+         before action target.service_map.scripts.get has got them.\n",
+        scripts.len(),
+        cut(&hosts.join(", "), 200)
+    )
 }
 
 /// A header the agent wrote, with each value it was not shown put back from

@@ -116,7 +116,7 @@ const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "status
 // What Sniper notes on a row by itself, as the Notes column says it.
 const HISTORY_OWN_NOTES = [
   ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by the agent.", "Agent"],
-  ["Sent by Check access.", "Access"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
+  ["Sent by Check access.", "Access"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
 ];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
@@ -155,7 +155,7 @@ const EVENT_LOG_LIMIT = 20_000;
 const EVENT_LOG_PAGE = 200;
 // A source by the name its place has in the app.
 const EVENT_LOG_PLACES = {
-  access: "Access", agent: "Agent", capture: "Capture", config: "Settings", fuzzer: "Fuzzer", intercept: "Intercept", match_replace: "Replace",
+  access: "Access", agent: "Agent", capture: "Capture", config: "Settings", fuzzer: "Fuzzer", intercept: "Intercept", map: "Map", match_replace: "Replace",
   oast: "OAST", proxy: "Proxy", replay: "Replay", runtime: "Sniper", scope: "Scope", sequence: "Sequence", settings: "Settings",
   templates: "Scan", websocket: "WebSocket",
 };

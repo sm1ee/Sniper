@@ -5,7 +5,7 @@
 //! run. A call that is not here is refused, so a new route is closed to the
 //! agent until somebody has decided what it needs.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::http::Method;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -1017,6 +1017,46 @@ async fn around(state: &AppState, session: &SessionContext, body: &Value) -> Res
     Ok(act)
 }
 
+/// One card for all the scripts that the app names and did not load.
+async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
+    let list = crate::not_called::read_aside(session).await;
+    let list = list.map_err(|_| "The captured scripts could not be read.")?;
+    let scripts = crate::not_called::first_to_get(list.scripts);
+    if scripts.is_empty() {
+        return Err("No script is named that HTTP does not have.".to_string());
+    }
+    let urls: Vec<_> = scripts
+        .iter()
+        .filter_map(|it| url::Url::parse(&it.url).ok())
+        .collect();
+    let origins: BTreeSet<_> = urls
+        .iter()
+        .map(|it| it.origin().ascii_serialization())
+        .collect();
+    let sends = origins.iter().map(|origin| Destination::url(origin));
+    let sends = sends.collect::<Result<Vec<_>, _>>()?;
+    let hosts = match &*sends {
+        [host] => host.request.host.clone(),
+        many => count_of(many.len(), "host"),
+    };
+    let what = format!("{} from {hosts}", count_of(scripts.len(), "script"));
+    let line = |url: &url::Url| match sends.len() {
+        1 => format!("GET {}", &url[url::Position::BeforePath..]),
+        _ => format!("GET {url}"),
+    };
+    let lines: Vec<_> = urls.iter().map(|url| cut(&line(url), VALUE)).collect();
+    let mut act = Act::asks(
+        format!("Get {what}?"),
+        "Get",
+        format!("Fetched scripts from {hosts}"),
+    )
+    .detail(cut(&lines.join("\n"), DETAIL))
+    .on("map")
+    .sending(sends);
+    act.always_asks = true;
+    Ok(act)
+}
+
 fn recon(body: &Value) -> Result<Act, String> {
     let recon: StartRecon = read(body)?;
     let target = Destination::url(&recon.target_url)?;
@@ -1735,7 +1775,7 @@ async fn of_the_relay(
 /// What a write of the agent does. The error is for the agent to read.
 pub async fn read_act(
     state: &AppState,
-    session: &SessionContext,
+    session: &Arc<SessionContext>,
     method: &Method,
     path: &str,
     body: &Value,
@@ -1980,6 +2020,7 @@ pub async fn read_act(
             let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a finding.")?;
             recheck(&Plan::of(state, session, id).await?)?
         }
+        ("POST", ["target", "service-map", "get-scripts"]) => get_scripts(session.clone()).await?,
         ("POST", ["templates", "scans"]) => scan(body)?,
         ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),
         ("POST", ["templates", "auto"]) => {
