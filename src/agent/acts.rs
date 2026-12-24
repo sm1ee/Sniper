@@ -80,8 +80,9 @@ pub struct Act {
     pub pages: Vec<String>,
     /// Where its requests go. None for a change that sends nothing itself.
     pub sends: Vec<Destination>,
-    /// What every request goes through from now on. Kept from Sniper itself
-    /// like `sends`, and not held to Scope: a proxy is no target.
+    /// What every request goes through from now on, and the server that Sniper
+    /// asks for OAST callbacks. Kept from Sniper itself like `sends`, and not
+    /// held to Scope: neither is a target.
     pub through: Vec<Destination>,
     /// The saved sign-ins that Sniper itself puts on its requests. One that has
     /// a value more by now is not known by what they carry.
@@ -524,10 +525,11 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot, holds: bool) -> Act {
     };
     act.risky = risky;
     // The address of a chain can be `socks5h`, which no request goes to.
-    let chain = body["upstream_proxy"]["url"].as_str();
-    let chain = chain.and_then(|url| url::Url::parse(url).ok());
-    act.through = chain
+    let servers = [&body["upstream_proxy"]["url"], &body["oast_server_url"]];
+    let servers = servers.map(|url| url::Url::parse(url.as_str()?).ok());
+    act.through = servers
         .iter()
+        .flatten()
         .filter_map(|url| Some((url.host_str()?, url.port_or_known_default()?)))
         .map(|(host, port)| Destination::port(host, port))
         .collect();

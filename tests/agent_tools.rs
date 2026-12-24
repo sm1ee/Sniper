@@ -3600,6 +3600,33 @@ async fn a_card_lets_out_only_the_request_it_showed() {
     assert!(sending.await.unwrap().unwrap().contains("order 1002"));
 }
 
+// Sniper polls that address itself, in every mode, so it is no more Sniper's
+// own than one that a request goes to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_sets_no_oast_server_that_is_sniper() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let port = fixture.api.rsplit(':').next().unwrap();
+    let set = |url: String| {
+        json!({
+            "operation": "capture.oast.configure",
+            "input": { "provider": "custom", "url": url, "enable": false },
+        })
+    };
+    for host in ["127.0.0.1", "localhost"] {
+        let own = set(format!("http://{host}:{port}"));
+        let told = tools.call("action", own).await.unwrap_err();
+        assert!(told.contains("This is Sniper itself"), "{host}: {told}");
+    }
+    // Outside Scope it may be: it is no target.
+    let scope = json!({ "session_id": fixture.session, "scope_patterns": ["shop.example.com"] });
+    let done = fixture.post("/api/runtime", &scope).await;
+    assert!(done.status().is_success());
+    let other = set(format!("http://{}", fixture.shop));
+    tools.call("action", other).await.unwrap();
+}
+
 // What the person reads on a card is what goes out, whatever else the run
 // does meanwhile. The person's own edit goes, unless it needs another card.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
