@@ -66,7 +66,12 @@ fn endpoint(
     } else {
         &request["url"]
     };
-    let text = fill(if url.is_string() { url } else { &url["raw"] })?;
+    let whole = url.as_str().or(url["raw"].as_str()).unwrap_or_default();
+    let text = match whole {
+        "" => of_its_parts(url),
+        whole => whole.to_string(),
+    };
+    let text = filled(text, variables, left)?;
     let text = text.trim().split('#').next().unwrap_or_default();
     if text.is_empty() {
         return None;
@@ -187,6 +192,35 @@ fn endpoint(
     named.operation = operations.and_then(|it| it.names.into_iter().next());
     named.request = Some(sent);
     Some(named)
+}
+
+/// The text of a URL that has its parts alone, as the schema lets a tool write it.
+fn of_its_parts(url: &Value) -> String {
+    let joined = |of: &Value, by: &str| {
+        let parts = list(of).map(|it| plain(it.get("value").unwrap_or(it)));
+        let parts = parts.collect::<Vec<_>>().join(by);
+        of.as_str().map_or(parts, str::to_string)
+    };
+    let query = list(&url["query"]).filter(|it| it["disabled"] != true);
+    let query = query.map(|it| match &it["value"] {
+        Value::Null => plain(&it["key"]),
+        value => format!("{}={}", plain(&it["key"]), plain(value)),
+    });
+    let path = joined(&url["path"], "/");
+    let mut text = joined(&url["host"], ".");
+    for (before, part) in [
+        (":", plain(&url["port"])),
+        ("/", path.trim_start_matches('/').to_string()),
+        ("?", query.collect::<Vec<_>>().join("&")),
+    ] {
+        if !part.is_empty() {
+            text = text + before + &part;
+        }
+    }
+    match url["protocol"].as_str() {
+        Some(protocol) if !text.is_empty() => format!("{protocol}://{text}"),
+        _ => text,
+    }
 }
 
 /// With the variables that the collection has. Any other stays as it is.
@@ -337,6 +371,47 @@ mod tests {
             );
             assert_eq!(named[0].operation.as_deref(), Some("query Get"));
         }
+    }
+
+    // The schema lets a tool write the parts alone. Such a request was one that
+    // could not be read.
+    #[test]
+    fn a_url_without_its_text_is_made_of_its_parts() {
+        for (url, expected) in [
+            (
+                json!({ "protocol": "https", "host": ["api", "example", "com"], "port": "8443",
+                    "path": ["v2", "orders", ":id"],
+                    "query": [{ "key": "page", "value": "2" }, { "key": "off", "value": "1", "disabled": true },
+                              { "key": "all" }],
+                    "variable": [{ "key": "id", "value": "1042" }] }),
+                "https://api.example.com:8443/v2/orders/{id} -> /v2/orders/1042?page=2&all",
+            ),
+            (
+                json!({ "host": ["{{root}}"], "path": ["orders"] }),
+                "https://api.example.com/v2/orders -> /v2/orders",
+            ),
+            (
+                json!({ "host": "example.com", "path": "/plain/one" }),
+                "http://example.com/plain/one -> /plain/one",
+            ),
+            (
+                json!({ "host": ["{{baseUrl}}"] }),
+                "https://shop.example.com/api/ -> /api/",
+            ),
+            (
+                json!({ "protocol": "https", "host": ["example", "com"],
+                    "path": ["a", { "type": "string", "value": "b" }] }),
+                "https://example.com/a/b -> /a/b",
+            ),
+        ] {
+            let one = json!([{ "request": { "url": url } }]);
+            let (shown, unread) = shown(one, Some("https://shop.example.com/api/"));
+            assert_eq!(shown, [format!("GET {expected} ")], "{url}");
+            assert_eq!(unread, 0);
+        }
+        // One without either has no address.
+        let none = json!([{ "request": { "url": { "path": [] } } }, { "request": { "url": {} } }]);
+        assert_eq!(shown(none, Some("https://shop.example.com/")).1, 2);
     }
 
     // Those that sign in have the address to go back to in their query.
