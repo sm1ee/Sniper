@@ -2067,6 +2067,39 @@ async fn a_websocket_with_much_data_both_ways_does_not_hang() {
     handle.abort();
 }
 
+// The library takes 16 MiB in one frame if nobody says otherwise. An upload in a
+// larger one ended the connection, and without Sniper it arrives.
+#[tokio::test]
+async fn a_websocket_frame_of_17_mib_goes_both_ways() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
+
+    let takes_all = Some(WebSocketConfig::default().max_frame_size(None));
+    let (_state, proxy, handle) = start_proxy("websocket-large-frame").await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (socket, _) = upstream.accept().await.unwrap();
+        let echo = tokio_tungstenite::accept_async_with_config(socket, takes_all);
+        let mut echo = echo.await.unwrap();
+        while let Some(Ok(message)) = echo.next().await {
+            if message.is_binary() {
+                echo.send(message).await.unwrap();
+            }
+        }
+    });
+    let tunnel = open_tunnel(proxy, target).await;
+    let url = format!("ws://{target}/live");
+    let socket = tokio_tungstenite::client_async_with_config(url, tunnel, takes_all);
+    let (mut socket, _) = socket.await.unwrap();
+    let frame = vec![7; 17 << 20];
+    socket.send(Message::binary(frame.clone())).await.unwrap();
+    let echo = tokio::time::timeout(Duration::from_secs(30), socket.next()).await;
+    let echo = echo.expect("the frame comes back").unwrap().unwrap();
+    assert!(echo.into_data() == frame);
+    handle.abort();
+}
+
 // A full save rewrites all captured traffic: gigabytes on a large session. A
 // WebSocket's frames and its end are in `websockets.journal` already, and a
 // page with a heartbeat made Sniper rewrite that file every two seconds.

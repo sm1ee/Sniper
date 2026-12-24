@@ -10627,7 +10627,8 @@ pub(crate) struct ConnectedWebSocket {
 impl ConnectedWebSocket {
     /// Its frames, where nobody else answers a ping.
     pub(crate) async fn websocket(self) -> WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>> {
-        WebSocketStream::from_partially_read(self.stream, self.read, Role::Client, None).await
+        let config = Some(crate::ws_pings::frames_config());
+        WebSocketStream::from_partially_read(self.stream, self.read, Role::Client, config).await
     }
 }
 
@@ -17589,6 +17590,8 @@ mod tests {
                 };
                 let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 websocket.send("over TLS".into()).await.unwrap();
+                // More than the library takes in one frame by itself.
+                let _ = websocket.send(vec![7; 17 << 20].into()).await;
             }
         });
 
@@ -17610,10 +17613,12 @@ mod tests {
         else {
             panic!("the WebSocket does not open");
         };
+        let mut websocket = connected.websocket().await;
         assert_eq!(
-            connected.websocket().await.next().await.unwrap().unwrap(),
+            websocket.next().await.unwrap().unwrap(),
             WebSocketMessage::text("over TLS")
         );
+        assert_eq!(websocket.next().await.unwrap().unwrap().len(), 17 << 20);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

@@ -15,7 +15,10 @@ use std::{
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::{
-    tungstenite::{protocol::Role, Message},
+    tungstenite::{
+        protocol::{Role, WebSocketConfig},
+        Message,
+    },
     WebSocketStream,
 };
 
@@ -42,6 +45,14 @@ impl Pings {
     }
 }
 
+/// What Sniper takes of a WebSocket. The library's own 16 MiB for one frame ends
+/// a connection whose two sides agree on more. There is a limit since the head of
+/// a frame claims a length, and the library makes room for that before any of it
+/// comes.
+pub(crate) fn frames_config() -> WebSocketConfig {
+    WebSocketConfig::default().max_frame_size(Some(64 << 20))
+}
+
 /// One side of a relay. `read` is what came of its frames already.
 pub(crate) async fn side_of_a_relay<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
@@ -56,7 +67,8 @@ pub(crate) async fn side_of_a_relay<S: AsyncRead + AsyncWrite + Unpin>(
         rest: 0,
     };
     stream.pass(&mut read);
-    let side = WebSocketStream::from_partially_read(stream, read, role, None).await;
+    let side =
+        WebSocketStream::from_partially_read(stream, read, role, Some(frames_config())).await;
     (side, pings)
 }
 
