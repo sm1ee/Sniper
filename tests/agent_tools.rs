@@ -4186,7 +4186,8 @@ async fn a_card_names_the_place_and_the_host_it_is_asked_for_there() {
         panic!("{card:?}");
     };
     assert_eq!(title, format!("Send 1 Fuzzer request to {place}?"));
-    assert!(detail.contains("\nHost: shop.example.com\n"), "{detail}");
+    let line = format!("GET {place}/orders/§1§ (Host: shop.example.com) HTTP/1.1\n");
+    assert!(detail.starts_with(&line), "{detail}");
 
     let save = json!({ "name": "Orders", "steps": [{ "request": 1 }] });
     let saved = tools.call("sequence_save", save).await.unwrap();
@@ -4196,7 +4197,7 @@ async fn a_card_names_the_place_and_the_host_it_is_asked_for_there() {
     let What::Allow { detail, .. } = card else {
         panic!("{card:?}");
     };
-    let step = format!("1. GET {place}/orders/1 (Host: shop.example.com)\n");
+    let step = format!("1. GET {place}/orders/1 (Host: shop.example.com) HTTP/1.1");
     assert_eq!(detail, step);
     // Nothing but what was captured has reached the shop.
     assert_eq!(fixture.seen.lock().unwrap().len(), 1);
@@ -4335,7 +4336,7 @@ async fn a_card_reads_a_step_as_the_run_does() {
         panic!("{card:?}");
     };
     let place = format!("http://{}", fixture.shop);
-    let steps = format!("1. GET {place}/orders/1 (Host: 127.0.0.1:9)\n2. GET {place}/orders/2\n");
+    let steps = format!("1. GET {place}/orders/1 (Host: 127.0.0.1:9)\n2. GET {place}/orders/2");
     assert_eq!(detail, steps);
     told.unwrap();
     assert_eq!(fixture.seen.lock().unwrap().len(), 2);

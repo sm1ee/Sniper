@@ -322,7 +322,7 @@ fn code(text: &str) -> String {
 
 /// Says where something is hidden, and leaves out the characters that a
 /// terminal acts on: the CLI prints this.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     let mut last = ' ';
     for letter in text.chars() {

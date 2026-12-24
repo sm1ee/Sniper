@@ -13671,7 +13671,115 @@ mod tests {
         let (_, detail, _, _) = it
             .asked("POST", "/api/fuzzer/attacks", attack, super::Answer::Skip)
             .await;
-        assert!(detail.starts_with("As user B\nGET /orders/"), "{detail}");
+        assert!(
+            detail.starts_with("As user B\nGET https://shop.example.com/orders/"),
+            "{detail}"
+        );
+        let _ = std::fs::remove_dir_all(&it.data_dir);
+    }
+
+    // The person lets the whole request go out, and the card had one of its
+    // lines and a part of its body.
+    #[tokio::test]
+    async fn an_attack_and_a_sequence_show_the_requests_they_send() {
+        let it = AgentActs::new("sniper-route-agent-as-sent").await;
+        let mut request = test_editable_request("/orders?id=§1§");
+        (request.scheme, request.method) = ("https".to_string(), "POST".to_string());
+        request.host = "shop.example.com".to_string();
+        let headers = [
+            ("Host", "shop.example.com"),
+            ("Cookie", "session=9c8b7a6d5e4f3a2b1c0d"),
+            ("X-Role", "admin"),
+            ("Content-Length", "1"),
+        ];
+        let headers = headers.map(|(name, value)| HeaderRecord {
+            name: name.to_string(),
+            value: value.to_string(),
+        });
+        request.headers = headers.to_vec();
+        request.body = "role=admin\npassword=9c8b7a6d5e4f\n".to_string();
+        let attack = |request: &EditableRequest, version: Option<&str>| {
+            serde_json::json!({
+                "session_id": it.session, "template": request, "http_version": version,
+                "payloads": ["1", "2"],
+            })
+        };
+        let it = &it;
+        let asked = |path: String, body: serde_json::Value| async move {
+            let (_, detail, ..) = it.asked("POST", &path, body, super::Answer::Skip).await;
+            detail
+        };
+        let run = "/api/fuzzer/attacks".to_string();
+        let sent = "Cookie: session=[hidden]\nX-Role: admin\n\nrole=admin\npassword=[hidden]";
+        assert_eq!(
+            asked(run.clone(), attack(&request, Some("HTTP/2"))).await,
+            format!(
+                "POST https://shop.example.com/orders?id=§1§ HTTP/2\n\n\
+                 Payloads (2): 1, 2\n1 at a time\n\n{sent}"
+            )
+        );
+        let mut long = request.clone();
+        long.body = "id=1\n".repeat(2_000);
+        let detail = asked(run, attack(&long, None)).await;
+        assert!(detail.starts_with("POST https://shop.example.com/orders?id=§1§\n"));
+        assert!(
+            detail.ends_with("\nand 1231 more lines, 6155 characters"),
+            "{detail}"
+        );
+
+        // Each step has its line, whatever the others have.
+        let id = Uuid::new_v4();
+        let sequence = |requests: &[&EditableRequest]| {
+            let steps = requests.iter().map(|request| {
+                serde_json::json!({
+                    "id": Uuid::new_v4(), "label": "", "request": request, "http_version": "HTTP/2",
+                    "extractions": [{
+                        "variable_name": "order", "source": "response_body", "pattern": "x",
+                        "group": 0,
+                    }],
+                })
+            });
+            let steps = steps.collect::<Vec<_>>();
+            serde_json::json!({
+                "session_id": it.session, "id": id, "name": "Order", "steps": steps,
+            })
+        };
+        let run = format!("/api/sequences/{id}/run");
+        request.path = "/orders".to_string();
+        long.path = "/orders".to_string();
+        let own = serde_json::json!({ "session_id": it.session });
+        let save = |requests: &[&EditableRequest]| {
+            let definition = serde_json::from_value(sequence(requests)).unwrap();
+            let state = it.state.clone();
+            async move {
+                state
+                    .session()
+                    .await
+                    .sequence
+                    .upsert_definition(definition)
+                    .await
+            }
+        };
+        let _ = save(&[&request]).await;
+        let line = "POST https://shop.example.com/orders HTTP/2\nTakes: order\n";
+        assert_eq!(
+            asked(run.clone(), own.clone()).await,
+            format!("1. {line}{sent}")
+        );
+        let _ = save(&[&long, &request, &long]).await;
+        let detail = asked(run.clone(), own.clone()).await;
+        assert!(
+            detail.contains(&format!("\n\n2. {line}{sent}\n\n3. {line}")),
+            "{detail}"
+        );
+        assert_eq!(detail.matches(" more lines, ").count(), 2, "{detail}");
+        let _ = save(&[&long; 60]).await;
+        let detail = asked(run, own).await;
+        assert!(
+            detail.starts_with("The headers and bodies are not shown, "),
+            "{detail}"
+        );
+        assert!(detail.contains("\n50. POST https://shop"), "{detail}");
         let _ = std::fs::remove_dir_all(&it.data_dir);
     }
 

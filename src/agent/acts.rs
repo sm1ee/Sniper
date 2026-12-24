@@ -39,6 +39,7 @@ use crate::{
     proxy::{check_agent_ask, goes_to, leads_to_this_machine},
     recheck::Plan,
     recon::StartRecon,
+    report::printable,
     runtime::RuntimeSettingsSnapshot,
     scanner::ScannerFinding,
     sequence::{SequenceDefinition, SequenceStep},
@@ -701,18 +702,58 @@ fn rules(now: &[MatchReplaceRule], next: &[MatchReplaceRule]) -> String {
     difference(&now, &next, "")
 }
 
-/// The parts of a request that hold a position of an attack.
-fn marked(request: &EditableRequest) -> String {
-    let has = |text: &str| text.contains('§') || text.contains("$payload$");
-    let headers = request
-        .headers
-        .iter()
-        .filter(|header| has(&header.name) || has(&header.value))
-        .map(|header| format!("{}: {}\n", header.name, cut(&header.value, VALUE)));
-    let body = request.body.lines().filter(|line| has(line));
-    headers
-        .chain(body.map(|line| format!("{}\n", cut(line, VALUE))))
-        .collect()
+/// Texts for a card, without what signs in, as a card is kept with what was
+/// said. The first bytes of each are its headers, as many as the number says.
+async fn without_values(
+    state: &AppState,
+    session: &SessionContext,
+    mut texts: Vec<(String, usize)>,
+) -> Vec<String> {
+    for (text, _) in &mut texts {
+        // Zeros stand for what is hidden.
+        *text = text.replace('\0', " ");
+    }
+    let all: Vec<_> = texts.iter().map(|(text, _)| &**text).collect();
+    let unseen = state.unseen_in(session, &all.join("\n")).await;
+    let shown = texts.iter().map(|(text, head)| unseen.blank(text, *head));
+    shown.map(|text| printable(&text)).collect()
+}
+
+/// A request as it goes out: its first line, its headers and its body. The
+/// number is how many of its bytes are headers.
+fn as_sent(
+    request: &EditableRequest,
+    target: Option<&RequestTargetOverride>,
+    http_version: Option<&str>,
+    sets_length: bool,
+) -> (String, usize) {
+    let has_position = |text: &str| text.contains('§') || text.contains("$payload$");
+    let version = http_version.map_or(String::new(), |version| format!(" {version}"));
+    // One line, so that the card can tell it from what follows.
+    let line = line(&as_run(request), target) + &version;
+    let mut text = line.replace(['\r', '\n'], " ") + "\n";
+    for HeaderRecord { name, value } in &request.headers {
+        // The line has the one, and Sniper writes the other.
+        let is_length = sets_length && name.eq_ignore_ascii_case("content-length");
+        if is_length && !has_position(value) || name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        text += &format!("{name}: {value}\n");
+    }
+    let head = text.len();
+    let body = match request.body_encoding {
+        // One that holds a position is Base64 around it.
+        BodyEncoding::Base64 if !has_position(&request.body) => {
+            let bytes = request.body_bytes();
+            let count = count_of(bytes.len(), "byte");
+            String::from_utf8(bytes).unwrap_or(format!("(binary, {count})"))
+        }
+        _ => request.body.clone(),
+    };
+    if !body.is_empty() {
+        text += &format!("\n{body}");
+    }
+    (text, head)
 }
 
 /// Where a request goes. Its `Host` can name another place.
@@ -757,7 +798,7 @@ fn as_run(request: &EditableRequest) -> EditableRequest {
     request
 }
 
-fn attack(body: &Value) -> Result<Act, String> {
+async fn attack(state: &AppState, session: &SessionContext, body: &Value) -> Result<Act, String> {
     let mut attack: FuzzerAttackPayload = read(body)?;
     let payloads = attack.take_payloads()?;
     let options = FuzzerAttackOptions {
@@ -775,32 +816,38 @@ fn attack(body: &Value) -> Result<Act, String> {
     if sends.iter().any(Destination::is_filled_in) {
         return Err("A payload would choose the host. Only the person can run that.".to_string());
     }
-    let request = &as_run(request);
-    let (count, origin) = (plan.requests.len(), origin(request, target));
+    let (count, origin) = (plan.requests.len(), origin(&as_run(request), target));
     let requests = if count == 1 { "request" } else { "requests" };
+    let sets_length = state.ui_settings.snapshot().await.auto_content_length;
     // Pitchfork's go together, one for each position.
     let payloads = plan.payloads.iter().map(|payloads| {
-        let each: Vec<_> = payloads.iter().map(|value| cut(value, 60)).collect();
+        let each: Vec<_> = payloads.iter().map(|value| value.as_ref()).collect();
         each.join(" + ")
     });
     let payloads: Vec<_> = payloads.collect();
-    let detail = format!(
-        "{} {}\n{}{}\nPayloads ({}): {}\n{}{} at a time",
-        request.method,
-        cut(&request.path, VALUE),
-        other_host(request, target).map_or(String::new(), |host| format!("{host}\n")),
-        marked(request),
-        payloads.len(),
-        cut(&payloads.join(", "), VALUE),
+    let many = payloads.len();
+    let texts = vec![
+        as_sent(request, target, attack.http_version.as_deref(), sets_length),
+        (payloads.join(", "), 0),
+    ];
+    let texts = without_values(state, session, texts).await;
+    let (line, rest) = texts[0].split_once('\n').unwrap_or_default();
+    let mut detail = format!(
+        "{}\n\nPayloads ({many}): {}\n{}{} at a time\n\n",
+        cut(line, LINE),
+        cut(&texts[1], VALUE),
         plan.shortest.map_or(String::new(), |words| words + "\n"),
         options.concurrency,
     );
+    // Last, so that no line of the body can pass for one of these.
+    let room = DETAIL.saturating_sub(detail.chars().count());
+    detail += &cut(rest.trim(), room);
     Ok(Act::asks(
         format!("Send {count} Fuzzer {requests} to {origin}?"),
         "Run",
         format!("Started the Fuzzer: {count} {requests} to {origin}"),
     )
-    .detail(detail)
+    .detail(detail.trim_end())
     .on("fuzzer")
     .sending(sends))
 }
@@ -846,9 +893,13 @@ fn changed_steps(now: &SequenceDefinition, next: &SequenceDefinition) -> String 
     detail
 }
 
-fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
-    let mut sends = Vec::new();
-    let mut detail = String::new();
+async fn sequence(
+    state: &AppState,
+    session: &SessionContext,
+    definition: &SequenceDefinition,
+) -> Result<Act, String> {
+    let sets_length = state.ui_settings.snapshot().await.auto_content_length;
+    let (mut sends, mut texts) = (Vec::new(), Vec::new());
     for (at, step) in definition.steps.iter().enumerate() {
         let (request, target) = (&step.request, step.target.as_ref());
         let to = Destination::all(request, target);
@@ -859,17 +910,45 @@ fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
             ));
         }
         sends.extend(to);
-        detail += &format!("{}\n", cut(&step_line(at, step), LINE));
-        if !request.body.is_empty() {
-            detail += &format!("{}\n", cut(&request.body, VALUE));
-        }
-        let takes: Vec<_> = step
-            .extractions
-            .iter()
-            .map(|it| &*it.variable_name)
-            .collect();
+        texts.push(as_sent(
+            request,
+            target,
+            step.http_version.as_deref(),
+            sets_length,
+        ));
+    }
+    let texts = without_values(state, session, texts).await;
+    let steps = definition.steps.iter().zip(&texts).enumerate();
+    let steps = steps.map(|(at, (step, text))| {
+        let (line, rest) = text.split_once('\n').unwrap_or_default();
+        let mut head = format!("{}. {}\n", at + 1, cut(line, LINE));
+        let takes = step.extractions.iter().map(|it| &*it.variable_name);
+        let takes: Vec<_> = takes.collect();
         if !takes.is_empty() {
-            detail += &format!("Takes: {}\n", takes.join(", "));
+            head += &format!("Takes: {}\n", cut(&takes.join(", "), VALUE));
+        }
+        (head, rest.trim())
+    });
+    let steps: Vec<_> = steps.collect();
+    // Where each step goes comes first. What is left is for the rest of them.
+    let count = |text: &str| text.chars().count();
+    let heads = steps.iter().map(|(head, _)| count(head) + 2);
+    let mut room = DETAIL.saturating_sub(heads.sum());
+    let rests: usize = steps.iter().map(|(_, rest)| count(rest)).sum();
+    let shows = rests <= room || room / steps.len() >= 60;
+    let mut detail = match shows {
+        true => String::new(),
+        false => {
+            let rests = count_of(rests, "character");
+            format!("The headers and bodies are not shown, {rests}\n")
+        }
+    };
+    for (at, (head, rest)) in steps.iter().enumerate() {
+        detail += head;
+        if shows && !rest.is_empty() {
+            let rest = cut(rest, room / (steps.len() - at));
+            room -= count(&rest).min(room);
+            detail += &format!("{rest}\n\n");
         }
     }
     let name = short(&definition.name, 80);
@@ -881,7 +960,7 @@ fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
         format!("Ran the sequence “{name}”"),
     );
     Ok(act
-        .detail(detail)
+        .detail(detail.trim_end())
         .on("sequence")
         .reading(json!(definition))
         .sending(sends))
@@ -2145,7 +2224,7 @@ pub async fn read_act(
             of_a_held(state, session, true, rest, body).await?
         }
 
-        ("POST", ["fuzzer", "attacks"]) => attack(body)?,
+        ("POST", ["fuzzer", "attacks"]) => attack(state, session, body).await?,
         ("POST", ["fuzzer", "attacks", _, "stop"]) => Act::free("Stopped the Fuzzer").on("fuzzer"),
         ("POST", ["sequences"]) => {
             let name = short(text(body, "name"), 80);
@@ -2177,7 +2256,7 @@ pub async fn read_act(
             let definition = session.sequence.get_definition(id).await;
             let definition = definition.ok_or("There is no such sequence.")?;
             if method == Method::POST {
-                let mut act = sequence(&definition)?;
+                let mut act = sequence(state, session, &definition).await?;
                 act.item_id = Some(id);
                 return Ok(act);
             }
