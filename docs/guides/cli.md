@@ -162,10 +162,11 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 ```
 
 The window and other commands save the workspace too, with its Replay tabs.
-`replay send` tries again when one of them did, and fails with `WORKSPACE_CONFLICT`
-only when its own tab changed; nothing was sent then. When the request went out and
-its tab could not be saved, the code is `PARTIAL_APPLY` and the answer is in
-`error.details.record`. Do not send it again for that.
+`replay send` and `fuzzer run` try again when one of them did, and fail with
+`WORKSPACE_CONFLICT` only when their own tab or draft changed; nothing was sent then.
+When the request or the attack went out and the workspace could not be saved, the code
+is `PARTIAL_APPLY` and the answer is in `error.details.record` (`error.details.attack`
+with `--async`). Do not send it again for that.
 
 ## Findings and the event log
 

@@ -4763,6 +4763,13 @@ impl ApiClient {
                 return Err(SessionMetadataHttpStatusError { status, refusal }.into());
             }
             let message = response.text().await.unwrap_or_else(|_| String::new());
+            // One that was given a revision answers with the whole workspace.
+            let is_workspace = |it: Value| it["revision"].is_u64() && it["replay"].is_object();
+            if status == StatusCode::CONFLICT
+                && serde_json::from_str(&message).is_ok_and(is_workspace)
+            {
+                bail!("{}", workspace_state_conflict_detail(path, status, message));
+            }
             let detail = api_failure_detail(status, message);
             bail!("request to {} failed ({}): {}", path, status, detail);
         }
@@ -4889,6 +4896,39 @@ const WORKSPACE_TRIES: usize = 20;
 async fn pause_after_conflict() {
     let pause = 20 + rand::random::<u64>() % 180;
     tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+}
+
+/// Sends what `read` takes out of the workspace, and gives that workspace too.
+/// The server sends nothing of one that somebody saved since. Often that was
+/// another part of it, so this goes on when `what` is as it was.
+async fn send_out_of_workspace<P: PartialEq, T>(
+    api: &ApiClient,
+    session_id: Option<Uuid>,
+    what: &str,
+    read: impl Fn(&WorkspaceStateSnapshot) -> Result<P>,
+    send: impl AsyncFn(&P) -> Result<T>,
+) -> Result<(WorkspaceStateSnapshot, P, T)> {
+    let mut workspace = load_workspace_state(api, session_id).await?;
+    let mut payload = read(&workspace)?;
+    let mut tries = 1;
+    loop {
+        match send(&payload).await {
+            Err(error) if tries < WORKSPACE_TRIES && is_workspace_conflict(&error) => {
+                tries += 1;
+                pause_after_conflict().await;
+                let mut now = load_workspace_state(api, workspace.session_id).await?;
+                // The revision is in the payload, and is another one now.
+                let revision = std::mem::replace(&mut now.revision, workspace.revision);
+                if read(&now)? != payload {
+                    bail!("the {what} changed while it was read, so nothing was sent: {error}");
+                }
+                now.revision = revision;
+                payload = read(&now)?;
+                workspace = now;
+            }
+            sent => return Ok((workspace, payload, sent?)),
+        }
+    }
 }
 
 /// Saves one change of the workspace. The window saves it too, and so does any
@@ -5064,7 +5104,7 @@ struct ReplaySendErrorBody {
     record: Option<TransactionRecord>,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct FuzzerRunPayload {
     session_id: Option<Uuid>,
     expected_active_session_id: Option<Uuid>,
@@ -15283,7 +15323,6 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             print_json(&sent)
         }
         ReplayCommand::Send(args) => {
-            let mut workspace = load_workspace_state(&api, args.session_id).await?;
             let read = |workspace: &WorkspaceStateSnapshot| {
                 let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
                 ensure_http_replay_tab(tab, &args.tab_id)?;
@@ -15301,27 +15340,9 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     http_version,
                 })
             };
-            let mut payload = read(&workspace)?;
-            let mut tries = 1;
-            let replay_result = loop {
-                match api.send_replay(&payload, None).await {
-                    // The server sends nothing of a workspace that somebody saved
-                    // since. Often that was another tab, or only the layout.
-                    Err(error) if tries < WORKSPACE_TRIES && is_workspace_conflict(&error) => {
-                        tries += 1;
-                        pause_after_conflict().await;
-                        workspace = load_workspace_state(&api, workspace.session_id).await?;
-                        let now = read(&workspace)?;
-                        payload.expected_workspace_revision = now.expected_workspace_revision;
-                        if now != payload {
-                            bail!(
-                                "the tab changed while it was read, so nothing was sent: {error}"
-                            );
-                        }
-                    }
-                    sent => break sent?,
-                }
-            };
+            let send = async |payload: &ReplaySendPayload| api.send_replay(payload, None).await;
+            let (workspace, payload, replay_result) =
+                send_out_of_workspace(&api, args.session_id, "tab", read, send).await?;
             let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
             let (record, replay_error) = match replay_result {
                 ReplaySendApiResult::Success(record) => (record, None),
@@ -15874,60 +15895,62 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             print_json_with_session(&snapshot.fuzzer, workspace.session_id)
         }
         FuzzerCommand::Run(args) => {
-            let workspace = load_workspace_state(&api, args.session_id).await?;
-            if workspace.fuzzer.request_text.trim().is_empty() {
-                bail!("No template is set. Set one first, with `fuzzer set-template`.");
-            }
-            let parsed_template = read_fuzzer_draft(&workspace.fuzzer)?;
-            let target =
-                fuzzer_active_target_for_request(&workspace.fuzzer, &parsed_template.request)?;
-            let template = parsed_template.request;
-            let mut lists = payload_lists(&workspace.fuzzer.payloads_text).map(split_payload_lines);
-            let (mut payloads, mut lists_of_each) = (Vec::new(), Vec::new());
-            let options = workspace.fuzzer.options.as_ref();
-            let mut attack_type = args.attack_type.unwrap_or(match options {
-                Some(options) if options.pitchfork => FuzzerAttackTypeArg::Pitchfork,
-                _ => FuzzerAttackTypeArg::BatteringRam,
-            });
-            if attack_type == FuzzerAttackTypeArg::Pitchfork {
-                lists_of_each = lists.collect();
-                // The server knows it by its lists.
-                attack_type = FuzzerAttackTypeArg::BatteringRam;
-            } else {
-                payloads = lists.next().unwrap_or_default();
-            }
-            if payloads.is_empty() && lists_of_each.iter().all(Vec::is_empty) {
-                bail!("fuzzer payloads are empty");
-            }
-            // The editor keeps the list of a position that was taken away. Where
-            // none is marked, the server says that.
-            lists_of_each.truncate(count_positions(&template));
-            let shortest = shortest_list(&lists_of_each);
-
-            let started: FuzzerAttackRecord = api
-                .post_json_long(
-                    "/api/fuzzer/attacks",
-                    &FuzzerRunPayload {
-                        session_id: workspace.session_id,
-                        expected_active_session_id: expected_active_session_for_implicit_write(
-                            &workspace,
-                            args.session_id,
-                        ),
-                        expected_workspace_revision: Some(workspace.revision),
-                        template,
-                        payloads,
-                        payload_lists: lists_of_each,
-                        source_transaction_id: workspace.fuzzer.source_transaction_id,
-                        http_version: parsed_template.http_version,
-                        target,
-                        attack_type: attack_type.api_name(),
-                        url_encode: !args.raw_payloads,
-                        concurrency: args.concurrency.max(1),
-                        delay: args.delay,
-                        stop_match: args.stop_match(),
-                    },
-                )
-                .await?;
+            let read = |workspace: &WorkspaceStateSnapshot| {
+                if workspace.fuzzer.request_text.trim().is_empty() {
+                    bail!("No template is set. Set one first, with `fuzzer set-template`.");
+                }
+                let parsed_template = read_fuzzer_draft(&workspace.fuzzer)?;
+                let target =
+                    fuzzer_active_target_for_request(&workspace.fuzzer, &parsed_template.request)?;
+                let template = parsed_template.request;
+                let mut lists =
+                    payload_lists(&workspace.fuzzer.payloads_text).map(split_payload_lines);
+                let (mut payloads, mut lists_of_each) = (Vec::new(), Vec::new());
+                let options = workspace.fuzzer.options.as_ref();
+                let mut attack_type = args.attack_type.unwrap_or(match options {
+                    Some(options) if options.pitchfork => FuzzerAttackTypeArg::Pitchfork,
+                    _ => FuzzerAttackTypeArg::BatteringRam,
+                });
+                if attack_type == FuzzerAttackTypeArg::Pitchfork {
+                    lists_of_each = lists.collect();
+                    // The server knows it by its lists.
+                    attack_type = FuzzerAttackTypeArg::BatteringRam;
+                } else {
+                    payloads = lists.next().unwrap_or_default();
+                }
+                if payloads.is_empty() && lists_of_each.iter().all(Vec::is_empty) {
+                    bail!("fuzzer payloads are empty");
+                }
+                // The editor keeps the list of a position that was taken away. Where
+                // none is marked, the server says that.
+                lists_of_each.truncate(count_positions(&template));
+                Ok(FuzzerRunPayload {
+                    session_id: workspace.session_id,
+                    expected_active_session_id: expected_active_session_for_implicit_write(
+                        workspace,
+                        args.session_id,
+                    ),
+                    expected_workspace_revision: Some(workspace.revision),
+                    template,
+                    payloads,
+                    payload_lists: lists_of_each,
+                    source_transaction_id: workspace.fuzzer.source_transaction_id,
+                    http_version: parsed_template.http_version,
+                    target,
+                    attack_type: attack_type.api_name(),
+                    url_encode: !args.raw_payloads,
+                    concurrency: args.concurrency.max(1),
+                    delay: args.delay,
+                    stop_match: args.stop_match(),
+                })
+            };
+            let send = async |payload: &FuzzerRunPayload| {
+                api.post_json_long::<_, FuzzerAttackRecord>("/api/fuzzer/attacks", payload)
+                    .await
+            };
+            let (workspace, payload, started) =
+                send_out_of_workspace(&api, args.session_id, "Fuzzer draft", read, send).await?;
+            let shortest = shortest_list(&payload.payload_lists);
             let workspace_save_error = change_workspace(&api, workspace.session_id, |workspace| {
                 workspace.fuzzer.attack_record_id = Some(started.id);
                 workspace.fuzzer.attack_record = None;
@@ -15951,8 +15974,12 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 if let Some(shortest) = shortest {
                     async_output["shortest_list"] = shortest.into();
                 }
-                if let Some(save_error) = workspace_save_error.as_ref() {
-                    attach_workspace_save_error(&mut async_output, save_error);
+                if let Some(save_error) = workspace_save_error {
+                    attach_workspace_save_error(&mut async_output, &save_error);
+                    return Err(cli_partial_apply_error(
+                        save_error.to_string(),
+                        async_output,
+                    ));
                 }
                 return print_json(&async_output);
             }
@@ -15988,12 +16015,13 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     output,
                 ));
             }
-            let record_output = json_value_with_session_and_workspace_save_error(
-                &fuzzer_attack_shown(record_value),
-                workspace.session_id,
-                workspace_save_error.as_ref(),
-            )?;
-            print_json(&record_output)
+            let shown = fuzzer_attack_shown(record_value);
+            if let Some(save_error) = workspace_save_error {
+                let mut output = json!({ "record": shown, "session_id": workspace.session_id });
+                attach_workspace_save_error(&mut output, &save_error);
+                return Err(cli_partial_apply_error(save_error.to_string(), output));
+            }
+            print_json_with_session(&shown, workspace.session_id)
         }
         FuzzerCommand::Status(args) => {
             let session_id = resolve_session_id_arg(&api, args.session_id).await?;
@@ -21760,18 +21788,6 @@ fn json_value_with_session<T: Serialize>(value: &T, session_id: Option<Uuid>) ->
     Ok(output)
 }
 
-fn json_value_with_session_and_workspace_save_error<T: Serialize>(
-    value: &T,
-    session_id: Option<Uuid>,
-    workspace_save_error: Option<&anyhow::Error>,
-) -> Result<Value> {
-    let mut output = json_value_with_session(value, session_id)?;
-    if let Some(error) = workspace_save_error {
-        attach_workspace_save_error(&mut output, error);
-    }
-    Ok(output)
-}
-
 fn attach_session_id(output: &mut Value, session_id: Option<Uuid>) {
     if let Some(session_id) = session_id {
         if let Value::Object(map) = output {
@@ -22270,28 +22286,27 @@ mod tests {
         discover_api_base_url_from_data_dir, dry_run_command, ensure_http_replay_tab,
         explicit_or_active_session_id, failed_record_output, fuzzer_active_target_for_request,
         fuzzer_target, fuzzer_target_request_authority_for_request, history_list_path,
-        history_search_path, install_skills, json_value_with_session_and_workspace_save_error,
-        manifest_operations, next_replay_tab_sequence, normalize_api_base_url,
-        normalize_replay_port, normalize_target_inputs, oast_fields_for_output, operation_spec,
-        parse_editable_raw_request, parse_editable_raw_request_bytes_with_version,
-        parse_editable_raw_request_with_version, parse_editable_raw_response,
-        parse_editable_raw_response_bytes, parse_editable_raw_response_for_request_method,
-        parse_proxy_chain_input, prepare_cli_workspace_save, proxy_chain_output,
-        push_replay_history_entry, read_limited_to_end, read_payloads_input,
-        read_raw_request_input, read_raw_response_input, read_text_input, replay_send_http_version,
-        replay_send_target_for_tab, replay_tab_target_as_request,
-        replay_update_should_preserve_current_port, sequence_write_session_id,
-        session_id_for_write_payload, session_query_path, session_query_path_with_expected_active,
-        sniper_settings_probe_matches, split_host_port, split_payload_lines, strip_host_port,
-        transaction_detail_path, validate_command_preflight, websocket_detail_path,
-        websocket_list_path, workspace_conflict_message, workspace_state_conflict_detail,
-        BrowserCommand, CaptureCommand, Cli, CliSideEffect, Command, FuzzerCommand, HistoryCommand,
-        HistoryListArgs, HistoryListResponse, HistorySearchArgs, InterceptRuleCommand, OastCommand,
-        OastConfigureArgs, OutputFormat, ReplayCommand, RuntimeUpdatePayload, SequenceCommand,
-        SequenceCreateInput, SessionCommand, SkillsInstallArgs, TargetCommand, WebSocketListArgs,
-        WebSocketListResponse, CLI_REPEATER_HISTORY_LIMIT, CLI_WORKSPACE_CLIENT_ID,
-        MAX_CLI_INPUT_BYTES, MAX_OAST_POLLING_INTERVAL_SECS, SNIPER_API_PROBE_RETRY_DELAYS,
-        SNIPER_DATA_DIR_ENV,
+        history_search_path, install_skills, manifest_operations, next_replay_tab_sequence,
+        normalize_api_base_url, normalize_replay_port, normalize_target_inputs,
+        oast_fields_for_output, operation_spec, parse_editable_raw_request,
+        parse_editable_raw_request_bytes_with_version, parse_editable_raw_request_with_version,
+        parse_editable_raw_response, parse_editable_raw_response_bytes,
+        parse_editable_raw_response_for_request_method, parse_proxy_chain_input,
+        prepare_cli_workspace_save, proxy_chain_output, push_replay_history_entry,
+        read_limited_to_end, read_payloads_input, read_raw_request_input, read_raw_response_input,
+        read_text_input, replay_send_http_version, replay_send_target_for_tab,
+        replay_tab_target_as_request, replay_update_should_preserve_current_port,
+        sequence_write_session_id, session_id_for_write_payload, session_query_path,
+        session_query_path_with_expected_active, sniper_settings_probe_matches, split_host_port,
+        split_payload_lines, strip_host_port, transaction_detail_path, validate_command_preflight,
+        websocket_detail_path, websocket_list_path, workspace_conflict_message,
+        workspace_state_conflict_detail, BrowserCommand, CaptureCommand, Cli, CliSideEffect,
+        Command, FuzzerCommand, HistoryCommand, HistoryListArgs, HistoryListResponse,
+        HistorySearchArgs, InterceptRuleCommand, OastCommand, OastConfigureArgs, OutputFormat,
+        ReplayCommand, RuntimeUpdatePayload, SequenceCommand, SequenceCreateInput, SessionCommand,
+        SkillsInstallArgs, TargetCommand, WebSocketListArgs, WebSocketListResponse,
+        CLI_REPEATER_HISTORY_LIMIT, CLI_WORKSPACE_CLIENT_ID, MAX_CLI_INPUT_BYTES,
+        MAX_OAST_POLLING_INTERVAL_SECS, SNIPER_API_PROBE_RETRY_DELAYS, SNIPER_DATA_DIR_ENV,
     };
     #[cfg(unix)]
     use super::{
@@ -23210,16 +23225,6 @@ mod tests {
 
         attach_workspace_save_error(&mut output, &anyhow::anyhow!("workspace conflict"));
         assert_eq!(output["workspace_save_error"], "workspace conflict");
-
-        let replay_output = json_value_with_session_and_workspace_save_error(
-            &serde_json::json!({ "status": "sent" }),
-            Some(session_id),
-            Some(&anyhow::anyhow!("workspace conflict")),
-        )
-        .unwrap();
-        assert_eq!(replay_output["status"], "sent");
-        assert_eq!(replay_output["session_id"], serde_json::json!(session_id));
-        assert_eq!(replay_output["workspace_save_error"], "workspace conflict");
     }
 
     #[test]

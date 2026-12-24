@@ -518,6 +518,51 @@ async fn a_file_for_each_position_is_sent_line_by_line() {
     assert_eq!(paths(&record), ["one", "two"], "{record}");
 }
 
+// It ended with exit code 0, and whoever looked in Fuzzer started it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attack_that_fuzzer_does_not_show_is_not_to_be_repeated() {
+    let fixture = Fixture::behind(|api| {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        api.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let started = started.clone();
+                async move {
+                    let route = format!("{} {}", request.method(), request.uri().path());
+                    if route == "POST /api/fuzzer/attacks" {
+                        started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if route == "POST /api/workspace-state"
+                        && started.load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let refused = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                        return axum::response::IntoResponse::into_response(refused);
+                    }
+                    next.run(request).await
+                }
+            },
+        ))
+    })
+    .await;
+    fixture.prepare_attack(axum::Router::new(), &["one"]).await;
+    for (more, attack) in [(&[][..], "record"), (&["--async"][..], "attack")] {
+        let run = [&["fuzzer", "run", "--yes"][..], more].concat();
+        let (exit, answer) = fixture.command(&run).await;
+        let error = &answer["error"];
+        assert_eq!(
+            (exit, &error["code"]),
+            (5, &json!("PARTIAL_APPLY")),
+            "{answer}"
+        );
+        let says = error["message"].as_str().unwrap();
+        let started = "the attack was started, but Fuzzer does not show it: ";
+        assert!(says.starts_with(started), "{says}");
+        assert_eq!(error["retryable"], false);
+        let details = &error["details"];
+        assert_eq!(details["workspace_save_error"], says);
+        assert!(details[attack]["id"].is_string(), "{details}");
+    }
+}
+
 // Without a template it told of a request line, and without a mark in one that
 // there are no payloads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

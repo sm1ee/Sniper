@@ -162,6 +162,18 @@ impl Fixture {
         (output.status.code().unwrap(), told.clone())
     }
 
+    /// A template for the upstream with one position, and one payload.
+    async fn draft_an_attack(&self) {
+        let file = self.dir.join("request.txt");
+        let template = format!("GET /$payload$ HTTP/1.1\r\nHost: {}\r\n\r\n", self.upstream);
+        std::fs::write(&file, template).unwrap();
+        let set = ["fuzzer", "set-template", "--scheme", "http", "--yes"];
+        let file = ["--request-file", file.to_str().unwrap()];
+        self.command(&[&set[..], &file].concat()).await;
+        self.command(&["fuzzer", "set-payloads", "--payload", "one", "--yes"])
+            .await;
+    }
+
     async fn requests(&self) -> Vec<Value> {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("{}/api/transactions", self.api);
@@ -404,30 +416,7 @@ async fn a_send_gives_the_number_that_history_has() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attack_reaches_the_fuzzer_though_the_window_saved_meanwhile() {
     let fixture = Fixture::start().await;
-    let request_file = fixture.dir.join("request.txt");
-    std::fs::write(
-        &request_file,
-        format!(
-            "GET /$payload$ HTTP/1.1\r\nHost: {}\r\n\r\n",
-            fixture.upstream
-        ),
-    )
-    .unwrap();
-    let request_file = request_file.to_str().unwrap();
-    fixture
-        .command(&[
-            "fuzzer",
-            "set-template",
-            "--request-file",
-            request_file,
-            "--scheme",
-            "http",
-            "--yes",
-        ])
-        .await;
-    fixture
-        .command(&["fuzzer", "set-payloads", "--payload", "one", "--yes"])
-        .await;
+    fixture.draft_an_attack().await;
     *fixture.meanwhile.lock().unwrap() = Some(|workspace| {
         workspace["replay"]["folded_groups"] = json!(["Later"]);
     });
@@ -436,4 +425,45 @@ async fn an_attack_reaches_the_fuzzer_though_the_window_saved_meanwhile() {
     let workspace = workspace(&fixture.api).await;
     assert_eq!(workspace["fuzzer"]["attack_record_id"], attack["id"]);
     assert_eq!(workspace["replay"]["folded_groups"], json!(["Later"]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attack_is_refused_only_when_its_draft_changed() {
+    let fixture = Fixture::start().await;
+    fixture.draft_an_attack().await;
+    *fixture.after_a_read.lock().unwrap() = Some(|workspace| {
+        workspace["replay"]["folded_groups"] = json!(["Later"]);
+    });
+    let attack = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert!(fixture.after_a_read.lock().unwrap().is_none());
+    let saved = workspace(&fixture.api).await;
+    assert_eq!(saved["fuzzer"]["attack_record_id"], attack["id"]);
+
+    let changes: [fn(&mut Value); 3] = [
+        |workspace| workspace["fuzzer"]["payloads_text"] = json!("two"),
+        |workspace| {
+            let text = workspace["fuzzer"]["request_text"].as_str().unwrap();
+            let text = text.replace("GET /", "GET /other/");
+            workspace["fuzzer"]["request_text"] = json!(text);
+            workspace["fuzzer"]["base_request"] = Value::Null;
+        },
+        |workspace| {
+            let options = json!({
+                "attack_type": "battering_ram", "pitchfork": true, "url_encode": true,
+                "concurrency": 1, "delay": "", "stop_match": "", "stop_regex": false,
+            });
+            workspace["fuzzer"]["options"] = options;
+        },
+    ];
+    for change in changes {
+        *fixture.after_a_read.lock().unwrap() = Some(change);
+        let (code, error) = fixture.outcome(&["fuzzer", "run", "--yes"]).await;
+        assert!(fixture.after_a_read.lock().unwrap().is_none());
+        let told = (code, &error["code"]);
+        assert_eq!(told, (5, &json!("WORKSPACE_CONFLICT")), "{error}");
+        let message = error["message"].as_str().unwrap();
+        let says = "the Fuzzer draft changed while it was read, so nothing was sent";
+        assert!(message.starts_with(says), "{message}");
+    }
+    assert_eq!(fixture.requests().await.len(), 1);
 }
