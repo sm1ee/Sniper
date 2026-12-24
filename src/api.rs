@@ -8528,7 +8528,10 @@ async fn update_transaction_annotations(
         .update_annotations_durable_with_client(
             id,
             payload.color_tag,
-            payload.user_note,
+            // An empty note is none, as in the window.
+            payload
+                .user_note
+                .map(|note| note.filter(|it| !it.is_empty())),
             payload.client_id,
             payload.client_version,
         )
@@ -17484,6 +17487,31 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(active.match_replace.snapshot().await.is_empty());
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The window takes an empty text for no note, and `--note ''` gave the row
+    // the mark of one.
+    #[tokio::test]
+    async fn an_empty_note_is_no_note() {
+        let (state, data_dir) = test_state("empty-note");
+        let session = state.session().await;
+        let record = crate::store::tests::graphql_request("query Me { me }");
+        session.store.insert(record.clone()).await;
+        let note = |text: &str| {
+            let body = serde_json::json!({ "user_note": text });
+            let path = format!("/api/transactions/{}/annotations", record.id);
+            let state = state.clone();
+            async move { api_route_json(state, reqwest::Method::PATCH, &path, body).await }
+        };
+        for (text, has) in [("look here", true), ("", false), ("", false)] {
+            let (status, told) = note(text).await;
+            assert_eq!(status, 200, "{told}");
+            let told: serde_json::Value = serde_json::from_str(&told).unwrap();
+            assert_eq!(told["has_user_note"], has, "{text}: {told}");
+            let kept = session.store.get(record.id).await.unwrap().user_note;
+            assert_eq!(kept.as_deref(), Some(text).filter(|_| has));
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
