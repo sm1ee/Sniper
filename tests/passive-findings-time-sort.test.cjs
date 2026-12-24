@@ -94,7 +94,8 @@ for (const direction of ["asc", "desc"]) {
     const expected = {
       title: direction === "asc" ? ["a", "c", "b"] : ["b", "a", "c"],
       // By how severe: descending puts critical first, as newest-first is.
-      severity: direction === "asc" ? ["b", "a", "c"] : ["a", "c", "b"],
+      // Inside one severity the newest is first both ways.
+      severity: direction === "asc" ? ["b", "c", "a"] : ["c", "a", "b"],
     };
     for (const key of ["title", "severity"]) {
       const c = fixture(rows, direction, { findingsSortKey: key });

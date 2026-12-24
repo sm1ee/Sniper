@@ -532,6 +532,14 @@ impl ScannerStore {
         (entries.len(), self.revision.load(Ordering::Relaxed))
     }
 
+    pub async fn severe_count(&self) -> usize {
+        let entries = self.entries.read().await;
+        entries
+            .iter()
+            .filter(|finding| matches!(finding.severity, Severity::Critical | Severity::High))
+            .count()
+    }
+
     /// The request of each finding that a rescan makes again from that request.
     pub async fn rescannable_requests(&self) -> Vec<Uuid> {
         let entries = self.entries.read().await;

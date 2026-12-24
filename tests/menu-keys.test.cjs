@@ -57,3 +57,17 @@ test("Esc closes an open ⋯ menu alone, before the dialog around it", () => {
   assert.deepEqual(press([]), ["", false, []]);
   assert.deepEqual(press([menu("tcp")], null, "Enter"), ["", false, [true]]);
 });
+
+test("a press on a row of a ⋯ menu closes it and leaves the focus on the ⋯, a tick in it does not", () => {
+  let focused = 0;
+  const row = { closest: (selector) => (selector === "button.context-menu-item" ? row : null) }, tick = { closest: () => null }, outside = { closest: () => null };
+  const menu = { open: true, contains: (target) => target !== outside, querySelector: () => ({ focus() { focused += 1; } }) };
+  const c = loadFunctions(["onMoreMenuClick"], { document: { querySelectorAll: () => (menu.open ? [menu] : []) } });
+  c.onMoreMenuClick({ target: tick });
+  assert.deepEqual([menu.open, focused], [true, 0]);
+  c.onMoreMenuClick({ target: row });
+  assert.deepEqual([menu.open, focused], [false, 1]);
+  menu.open = true;
+  c.onMoreMenuClick({ target: outside });
+  assert.deepEqual([menu.open, focused], [false, 1]);
+});

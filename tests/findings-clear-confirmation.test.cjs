@@ -34,8 +34,8 @@ test("Clear deletes nothing until the question is answered", async () => {
   await f.click();
   assert.deepEqual(f.posts, []);
   assert.equal(f.dialogs.length, 1);
-  assert.equal(f.dialogs[0].message, 'Remove all 7 findings in session "Shop"?\nRescan does not bring back 2 of them.');
-  assert.equal(f.dialogs[0].options.title, "Clear findings");
+  assert.equal(f.dialogs[0].message, "Rescan does not bring back 2 of them.");
+  assert.equal(f.dialogs[0].options.title, "Clear 7 findings?");
   await f.dialogs[0].onConfirm();
   assert.deepEqual(f.posts, [["POST", "/api/findings/clear"]]);
   assert.equal(f.resets(), 1);
@@ -43,15 +43,15 @@ test("Clear deletes nothing until the question is answered", async () => {
 
 // A row of the list stands for many findings, so the question says how many go.
 for (const [name, count, which, line] of [
-  ["all of them", { count: 2803, beyond_rescan: 2803 }, "all 2,803 findings", "Rescan does not bring them back."],
-  ["none of them", { count: 3, beyond_rescan: 0 }, "all 3 findings", "Rescan can find them again."],
-  ["a single one", { count: 1, beyond_rescan: 0 }, "every finding", "Rescan can find them again."],
-  ["a number that could not be read", null, "every finding", "This cannot be undone."],
+  ["all of them", { count: 2803, beyond_rescan: 2803 }, "Clear 2,803 findings?", "Rescan does not bring them back."],
+  ["none of them", { count: 3, beyond_rescan: 0 }, "Clear 3 findings?", "Rescan can find them again."],
+  ["a single one", { count: 1, beyond_rescan: 0 }, "Clear 1 finding?", "Rescan can find them again."],
+  ["a number that could not be read", null, "Clear every finding?", "This cannot be undone."],
 ]) {
   test(`Clear says what is lost for ${name}`, async () => {
     const f = fixture(count);
     await f.click();
-    assert.equal(f.dialogs[0].message, `Remove ${which} in session "Shop"?\n${line}`);
+    assert.deepEqual([f.dialogs[0].options.title, f.dialogs[0].message], [which, line]);
   });
 }
 

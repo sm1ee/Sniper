@@ -24,7 +24,7 @@ Two kinds of template can run passively:
   template had sent that request.
 
 A turned-on template checks a captured response only when the session's
-**Passive Scan** is on and the response's host matches a Scope include
+**Passive scan** is on and the response's host matches a Scope include
 pattern. Templates skip images, fonts, audio and video. With no Scope include
 patterns, templates check nothing.
 

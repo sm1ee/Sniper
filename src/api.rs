@@ -5314,6 +5314,8 @@ struct FindingsQuery {
 #[derive(Debug, Serialize)]
 struct FindingsCountResponse {
     count: usize,
+    /// How many of them are Critical or High.
+    severe: usize,
     revision: u64,
     /// How many of them a rescan does not find again: Clear says so.
     beyond_rescan: usize,
@@ -5417,10 +5419,12 @@ async fn count_findings(
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let (count, revision) = session.scanner.count_and_revision().await;
+    let severe = session.scanner.severe_count().await;
     let requests = session.scanner.rescannable_requests().await;
     let beyond_rescan = count.saturating_sub(session.store.count_held(&requests).await);
     Json(FindingsCountResponse {
         count,
+        severe,
         revision,
         beyond_rescan,
     })
@@ -5605,7 +5609,7 @@ async fn rescan_findings(
         if !config.enabled {
             return (
                 StatusCode::CONFLICT,
-                "Passive Scan is off. Turn it on to rescan findings.",
+                "Passive scan is off. Turn it on to rescan findings.",
             )
                 .into_response();
         }
@@ -25578,6 +25582,17 @@ mod tests {
         assert_eq!(count["count"], 4);
         // The request that was cleared, the agent's and Active Scan's.
         assert_eq!(count["beyond_rescan"], 3);
+        assert_eq!(count["severe"], 0);
+        let mut severe = finding("agent:codex", held);
+        severe.severity = Severity::High;
+        session
+            .scanner
+            .replace_all(vec![finding("", held), severe])
+            .await;
+        let query = Query(super::SessionScopedQuery { session_id: None });
+        let count: serde_json::Value =
+            response_json(super::count_findings(State(state.clone()), query).await).await;
+        assert_eq!(count["severe"], 1);
 
         let _ = std::fs::remove_dir_all(path);
     }
@@ -25824,7 +25839,7 @@ mod tests {
             assert!(cache.evidence.is_empty());
         }
 
-        // One at a time, and never with Passive Scan off, which would empty it.
+        // One at a time, and never with Passive scan off, which would empty it.
         let slot = session.scanner.begin_rescan().unwrap();
         let response = super::rescan_findings(State(state.clone()), query()).await;
         assert_eq!(response.status(), StatusCode::CONFLICT);

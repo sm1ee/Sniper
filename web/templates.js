@@ -582,7 +582,7 @@
           toggle.disabled = busy;
           if (meta.passive_supported) {
             toggle.dataset.templateToggle = meta.id;
-            toggle.title = "Checks captured traffic while Passive Scan is on. Shift-click sets a range.";
+            toggle.title = "Checks captured traffic while Passive scan is on. Shift-click sets a range.";
             toggle.setAttribute("aria-label", `Run ${meta.name || meta.id} on captured traffic`);
           } else {
             toggle.dataset.templateAuto = meta.id;

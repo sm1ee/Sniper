@@ -207,7 +207,7 @@ const WEBSOCKET_SORT_KEYS = new Set(Object.keys(WS_COLUMN_RULES));
 
 const FINDINGS_COL_RULES = {
   severity: { default: 88, min: 60, max: 150 },
-  category: { default: 96, min: 60, max: 180 },
+  category: { default: 118, min: 60, max: 180 },
   title:    { default: 190, min: 100, max: 600 },
   host:     { default: 180, min: 80, max: 500 },
   // Together they fit the centre between two open side panels.
@@ -992,7 +992,7 @@ for (const id of `
   findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
-  findingsClearButton findingsRescanButton findingsSettingsButton findingsFilterSeverity
+  findingsClearButton findingsRescanButton findingsSettingsButton findingsMoreButton findingsFilterSeverity
   findingsFilterCategory findingsFilterSearch scannerSettingsBackdrop scannerSettingsClose
   scannerSettingsCancel scannerSettingsSave scannerEnabledToggle scannerBuiltinRules
   scannerCustomRules scannerAddCustomRule scannerQuickToggle findingsInScopeOnly oastPanel
@@ -2139,10 +2139,6 @@ function bindEvents() {
     const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1
       : clamp(index + (event.key === "ArrowDown" ? 1 : -1), 0, rows.length - 1);
     rows[next].focus();
-  });
-  // The ⋯ menu closes once an item is chosen.
-  els.dashboardSessionsMore.addEventListener("click", (event) => {
-    if (event.target.closest(".context-menu-item")) els.dashboardSessionsMore.open = false;
   });
   // On the table body, which outlives the rows each render replaces.
   els.dashboardSessionsBody.addEventListener("dblclick", (event) => {
@@ -13136,6 +13132,7 @@ function getSortedSessions() {
 
 let findingsData = [];
 let findingsBadgeCount = 0;
+let findingsBadgeSevere = false;
 let findingsLoadPromise = null;
 let findingsLoadSessionId = null;
 let findingsStateGeneration = 0;
@@ -13156,25 +13153,33 @@ let scannerSettingsGeneration = 0;
 let scannerSettingsReturnFocus = null;
 let scannerSettingsSavePending = null;
 let scannerQuickTogglePending = null;
-let findingsSortKey = "found_at";
+let findingsSortKey = "severity";
 let findingsSortDir = "desc";
 const FINDINGS_LIST_LIMIT = 5000;
 
 const BUILTIN_RULE_LABELS = {
-  jwt: "JWT analysis",
-  header: "Security headers",
-  cookie: "Cookie flags",
-  disclosure: "Sensitive data exposure",
-  cors: "CORS misconfiguration",
-  server: "Server disclosure",
+  jwt: "JWT",
+  header: "Headers",
+  cookie: "Cookies",
+  disclosure: "Sensitive data",
+  cors: "CORS",
+  server: "Server version",
   error: "Error messages",
-  misconfig: "Security misconfiguration",
-  info: "Information disclosure",
-  auth: "Authentication issues",
-  known_cve: "Known vulnerabilities",
+  misconfig: "Misconfiguration",
+  info: "Exposed info",
+  auth: "Sign-in",
+  known_cve: "Known CVE",
 };
 
 const BUILTIN_FINDING_CATEGORIES = new Set(Object.keys(BUILTIN_RULE_LABELS));
+
+// The word for a finding's category in the row, the detail and the filter. One
+// from a rule of the person is as it was written.
+const FINDING_CATEGORY_NAMES = new Map(Object.entries({ ...BUILTIN_RULE_LABELS, agent: "Agent", nuclei: "Nuclei" }));
+
+function findingCategoryName(category) {
+  return FINDING_CATEGORY_NAMES.get(category) || category;
+}
 
 let selectedFindingId = null;
 let findingsDetailGeneration = 0;
@@ -13201,7 +13206,7 @@ async function loadFindings() {
       const response = await fetch(sessionQueryPath(`/api/findings?limit=${FINDINGS_LIST_LIMIT}`, sessionId));
       if (!response.ok) return false;
       const findings = jsonArray(await response.json());
-      const fullCount = await countPromise;
+      const counts = await countPromise;
       if (
         sessionId !== currentSessionId()
         || stateGeneration !== findingsStateGeneration
@@ -13212,9 +13217,11 @@ async function loadFindings() {
       findingsData = findings;
       refreshHistoryFindings();
       const badgeAccepted = commitFindingsBadgeCount(
-        fullCount == null ? findings.length : Math.max(fullCount, findings.length),
+        { count: Math.max(counts?.count ?? 0, findings.length), severe: counts ? counts.severe : findings.some(isSevereFinding) },
         countRead,
       );
+      // Nothing to look for, so nothing to look with.
+      els.findingsFilterSearch?.parentElement?.classList.toggle("hidden", !findings.length);
       renderFindings();
       if (badgeAccepted) updateFindingsBadge();
     } catch (error) {
@@ -13263,16 +13270,16 @@ async function updateFindingsBadgeOnly() {
     eventEpoch: findingsEventEpoch,
   };
   try {
-    const count = await fetchFindingsCount(sessionId);
-    if (commitFindingsBadgeCount(count, countRead)) updateFindingsBadge();
+    const counts = await fetchFindingsCount(sessionId);
+    if (commitFindingsBadgeCount(counts, countRead)) updateFindingsBadge();
   } catch (e) { /* silent */ }
 }
 
-function commitFindingsBadgeCount(count, read) {
+function commitFindingsBadgeCount(counts, read) {
   // Pending or failed newer reads must not suppress a usable count. Events
   // invalidate earlier snapshots without blocking authoritative decreases.
   if (
-    count == null
+    counts == null
     || read.sessionId !== currentSessionId()
     || read.stateGeneration !== findingsStateGeneration
     || read.eventEpoch !== findingsEventEpoch
@@ -13281,8 +13288,13 @@ function commitFindingsBadgeCount(count, read) {
     return false;
   }
   findingsCountAcceptedGeneration = read.generation;
-  findingsBadgeCount = count;
+  findingsBadgeCount = counts.count;
+  findingsBadgeSevere = counts.severe;
   return true;
+}
+
+function isSevereFinding(finding) {
+  return finding.severity === "critical" || finding.severity === "high";
 }
 
 async function fetchFindingsCount(sessionId) {
@@ -13290,7 +13302,7 @@ async function fetchFindingsCount(sessionId) {
   if (!response.ok) return null;
   const payload = await response.json();
   const count = Number(payload?.count);
-  return Number.isFinite(count) && count >= 0 ? count : 0;
+  return { count: Number.isFinite(count) && count >= 0 ? count : 0, severe: payload?.severe > 0 };
 }
 
 // Bounded non-HTTP stores evict past their cap. For those stores, "N+"
@@ -13317,6 +13329,7 @@ function updateFindingsBadge() {
     ? `${count} findings retained (oldest are dropped past this limit)`
     : "";
   els.findingsBadge.classList.toggle("hidden", count === 0);
+  els.findingsBadge.classList.toggle("severe", findingsBadgeSevere);
   updateFindingsLimitNote();
 }
 
@@ -13369,6 +13382,7 @@ function handleFindingEvent(event) {
     if (summary?.id) {
       findingsEventEpoch += 1;
       findingsBadgeCount += 1;
+      findingsBadgeSevere ||= isSevereFinding(summary);
       updateFindingsBadge();
     }
   } catch (error) {
@@ -13454,6 +13468,7 @@ function resetFindingsUiState() {
   findingsLoadGeneration += 1;
   findingsData = [];
   findingsBadgeCount = 0;
+  findingsBadgeSevere = false;
   findingsLoadPromise = null;
   findingsLoadSessionId = null;
   lastFindingsBadgePollAt = 0;
@@ -13508,10 +13523,9 @@ function toggleHistoryFindings() {
 }
 
 function refreshHistoryFindings() {
-  for (const id of ["httpFindingsToggle", "findingsHistoryToggle"]) {
-    const pill = document.getElementById(id);
-    if (pill) setToggleButton(pill, Boolean(state.httpShowFindings));
-  }
+  const pill = document.getElementById("httpFindingsToggle");
+  if (pill) setToggleButton(pill, Boolean(state.httpShowFindings));
+  document.getElementById("findingsHistoryToggle")?.setAttribute("aria-checked", String(Boolean(state.httpShowFindings)));
   const color = state.displaySettings?.findingsColor || "severity";
   let marks = null;
   if (state.httpShowFindings && findingsData.length) {
@@ -13646,7 +13660,7 @@ function getFilteredFindings() {
     }
     if (catFilter && f.category !== catFilter) continue;
     if (searchTerm) {
-      const haystack = `${f.title} ${f.host} ${f.path} ${f.category}`.toLowerCase();
+      const haystack = `${f.title} ${f.host} ${f.path} ${f.category} ${findingCategoryName(f.category)}`.toLowerCase();
       if (!haystack.includes(searchTerm)) continue;
     }
     filtered.push(f);
@@ -13668,7 +13682,9 @@ function getFilteredFindings() {
     // By how severe, so descending (↓) puts critical on top, as newest-first
     // is descending elsewhere. SEVERITY_ORDER ranks critical as 0.
     for (let i = 0; i < n; i += 1) {
-      decorated[i] = { item: filtered[i], key: -(SEVERITY_ORDER[filtered[i].severity] ?? 5) };
+      decorated[i] = {
+        item: filtered[i], key: -(SEVERITY_ORDER[filtered[i].severity] ?? 5), time: timestampSortKey(filtered[i].found_at),
+      };
     }
   } else if (findingsSortKey === "found_at") {
     for (let i = 0; i < n; i += 1) {
@@ -13682,6 +13698,8 @@ function getFilteredFindings() {
   decorated.sort((a, b) => {
     if (a.key < b.key) return -1 * dir;
     if (a.key > b.key) return 1 * dir;
+    // Inside one severity the newest is first, either way.
+    if (a.time !== b.time) return a.time < b.time ? 1 : -1;
     return 0;
   });
   for (let i = 0; i < n; i += 1) {
@@ -13810,7 +13828,7 @@ function ensureFindingsCategoryOption(category, options = {}) {
 
   const opt = document.createElement("option");
   opt.value = category;
-  opt.textContent = BUILTIN_RULE_LABELS[category] || category;
+  opt.textContent = findingCategoryName(category);
   if (options.custom) opt.dataset.custom = "1";
   els.findingsFilterCategory.appendChild(opt);
 }
@@ -13824,9 +13842,10 @@ function renderFindings() {
   }
 
   if (!state._findingsEntries.length) {
-    const message = findingsData.length
-      ? "No findings match your filters."
-      : "No findings yet. Browse with the proxy to start scanning.";
+    const message = findingsData.length ? "No findings match your filters."
+      : els.scannerQuickToggle && !els.scannerQuickToggle.classList.contains("active")
+        ? 'Passive scan is off <button class="secondary-action" type="button" data-scan-on>Turn on</button>'
+        : "No findings yet";
     writeRows(els.findingsBody, `<tr class="empty-row"><td colspan="6">${message}</td></tr>`);
     return;
   }
@@ -13909,7 +13928,7 @@ function renderFindingsVirtual() {
       // so updateFindingsSelection() cannot desync writeRows()'s snapshot.
       rows.push(`<tr class="history-row${selected}" data-finding-id="${f.id}" data-record-id="${f.record_id}">
         <td class="findings-col-severity"><span class="severity-badge ${severityClass(f.severity)}">${severityLabel(f.severity)}</span></td>
-        <td class="findings-col-category">${escapeHtml(f.category)}</td>
+        <td class="findings-col-category">${escapeHtml(findingCategoryName(f.category))}</td>
         <td class="findings-col-title${group && group.first !== f ? " findings-under" : ""}">${title}</td>
         <td class="findings-col-host">${escapeHtml(displayHost(f.host, f.scheme || "https"))}</td>
         <td class="findings-col-path">${escapeHtml(f.path)}</td>
@@ -13979,7 +13998,7 @@ async function loadFindingDetail(id) {
 
 function showFindingDetail(finding, record) {
   if (!els.findingsDetailPanel) return;
-  // A finding outlives its request, but Jump, Replay and Fuzzer need it.
+  // A finding outlives its request, but the buttons need it.
   const cleared = state._clearedFindingId === finding.id;
   setFindingDetailActionsEnabled(Boolean(finding.record_id) && !cleared);
   openFindingDetailPane();
@@ -13987,7 +14006,7 @@ function showFindingDetail(finding, record) {
   // Header info
   els.findingsDetailSeverity.className = `severity-badge ${severityClass(finding.severity)}`;
   els.findingsDetailSeverity.textContent = severityLabel(finding.severity);
-  els.findingsDetailCategory.textContent = finding.category;
+  els.findingsDetailCategory.textContent = findingCategoryName(finding.category);
   els.findingsDetailTitle.textContent = finding.title;
 
   // Description + evidence
@@ -14038,7 +14057,7 @@ function showFindingDetail(finding, record) {
     renderFindingDescription(finding, fallbackLocation);
     scrollFindingLocationIntoView(finding.location || fallbackLocation);
   } else {
-    const reqNote = cleared ? "The request was cleared from History." : "Transaction not available.";
+    const reqNote = cleared ? "This request is no longer in HTTP." : "Could not read this request.";
     const resNote = cleared ? "" : reqNote;
     if (els.findingsReqCM) {
       updateCodePaneCM("findingsReq", els.findingsReqCM, reqNote, { mode: "http" });
@@ -14108,7 +14127,7 @@ function formatFindingLocationLabel(location) {
   if (!location) return "";
   const side = location.side === "request" ? "Request" : "Response";
   const section = location.section
-    ? location.section.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase())
+    ? location.section.replace(/_/g, " ")
     : "";
   if (location.line) {
     return section ? `${side} line ${location.line} · ${section}` : `${side} line ${location.line}`;
@@ -14763,7 +14782,7 @@ function closeScannerSettings(returnFocus = true) {
   if (els.scannerSettingsBackdrop) {
     els.scannerSettingsBackdrop.classList.add("hidden");
   }
-  if (restoreFocus) restoreModalFocus(scannerSettingsReturnFocus, els.findingsSettingsButton);
+  if (restoreFocus) restoreModalFocus(scannerSettingsReturnFocus, els.findingsMoreButton);
   scannerSettingsReturnFocus = null;
 }
 
@@ -14867,6 +14886,8 @@ function syncQuickToggle(enabled) {
     els.scannerQuickToggle.title = enabled
       ? "Scanning new traffic. Click to stop; existing findings stay."
       : "Not scanning new traffic. Click to resume.";
+    // An empty list says whether anything is looked for.
+    if (!findingsData.length) renderFindings();
   }
 }
 
@@ -15267,7 +15288,13 @@ function bindFindingsEvents() {
   if (els.findingsBody) {
     els.findingsBody.addEventListener("click", (event) => {
       const row = event.target.closest("tr[data-finding-id]");
-      if (!row) return;
+      if (!row) {
+        if (!event.target.closest("[data-scan-on]")) return;
+        // The button goes with its row, so the switch that says the same has the focus.
+        els.scannerQuickToggle.focus();
+        els.scannerQuickToggle.click();
+        return;
+      }
       const id = row.dataset.findingId;
       if (event.target.closest(".findings-count")) {
         toggleFindingsGroup(id, !state._findingsOpenGroups.has(state._findingsGroups.get(id).key));
@@ -15313,7 +15340,8 @@ function bindFindingsEvents() {
     });
   }
   if (els.findingsRescanButton) {
-    onClickWithProgress(els.findingsRescanButton, rescanFindings);
+    // Its row is gone with the menu, so the ring turns on the ⋯.
+    onClickWithProgress(els.findingsRescanButton, () => withButtonProgress(els.findingsMoreButton, rescanFindings));
   }
   if (els.findingsClearButton) {
     // Not a button that waits: one that is off cannot take the focus back.
@@ -15328,19 +15356,17 @@ function bindFindingsEvents() {
         .then((response) => (response.ok ? response.json() : null)).catch(() => null);
       if (!ownsWorkspace()) return;
       const lost = counts?.beyond_rescan;
-      // A row can stand for many findings.
-      const all = counts?.count > 1 ? `all ${counts.count.toLocaleString()} findings` : "every finding";
       const consequence = lost == null ? "This cannot be undone."
         : !lost ? "Rescan can find them again."
           : `Rescan does not bring ${lost < counts.count ? `back ${lost.toLocaleString()} of them` : "them back"}.`;
       showConfirmDialog(
-        `Remove ${all} in session "${state.activeSession?.name || sessionId}"?\n${consequence}`,
+        consequence,
         () => {
           if (!ownsWorkspace()) {
             showToast("Findings were not cleared because the session changed.", "error");
             return;
           }
-          return withButtonProgress(els.findingsClearButton, async () => {
+          return withButtonProgress(els.findingsMoreButton, async () => {
             try {
               const response = await fetch(sessionWritePath("/api/findings/clear", sessionId), { method: "POST" });
               await requireOkResponse(response, "Failed to clear findings.");
@@ -15352,12 +15378,14 @@ function bindFindingsEvents() {
             }
           });
         },
-        { title: "Clear findings", confirmLabel: "Clear" },
+        // A row can stand for many findings.
+        { title: counts?.count ? `Clear ${counts.count.toLocaleString()} finding${counts.count === 1 ? "" : "s"}?` : "Clear every finding?", confirmLabel: "Clear" },
       );
     });
   }
 
   // Filters
+  Object.keys(BUILTIN_RULE_LABELS).forEach((category) => ensureFindingsCategoryOption(category));
   if (els.findingsFilterSeverity) {
     els.findingsFilterSeverity.addEventListener("change", () => renderFindings());
   }
@@ -29229,7 +29257,6 @@ function bindVulndataControls() {
   document.getElementById("vulndataAutoUpdate")?.addEventListener("click", toggleVulndataAutoUpdate);
   document.getElementById("vulndataUpdateNow")?.addEventListener("click", updateVulndataNow);
   document.getElementById("vulndataImportMenu")?.addEventListener("click", () => {
-    document.getElementById("vulndataMore").open = false;
     document.getElementById("vulndataImportFile")?.click();
   });
   document.getElementById("vulndataImportFile")?.addEventListener("change", (event) => importVulndataFiles(event.target));
@@ -29243,10 +29270,6 @@ function bindVulndataControls() {
 }
 
 function showVulndataLicenses() {
-  const more = document.getElementById("vulndataMore");
-  more.open = false;
-  // Where the focus goes back to.
-  more.querySelector("summary").focus();
   const backdrop = document.createElement("div");
   backdrop.className = "modal-backdrop";
   backdrop.innerHTML = `
@@ -29271,7 +29294,6 @@ function toggleVulndataAutoUpdate() {
 }
 
 function updateVulndataNow() {
-  document.getElementById("vulndataMore").open = false;
   return vulndataRequest("/api/vulndata/update", { method: "POST" });
 }
 
@@ -37451,11 +37473,17 @@ function onMoreMenuEscape(event) {
   menu.querySelector("summary").focus();
 }
 document.addEventListener("keydown", onMoreMenuEscape, true);
-document.addEventListener("click", (event) => {
+function onMoreMenuClick(event) {
   for (const menu of document.querySelectorAll("details.more-menu[open]")) {
     if (!menu.contains(event.target)) menu.open = false;
+    else if (event.target.closest("button.context-menu-item")) {
+      // What the row does runs after this, and gives the focus back to the ⋯.
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    }
   }
-}, true);
+}
+document.addEventListener("click", onMoreMenuClick, true);
 
 // Esc puts a list's details away as their × does, when nothing nearer takes it.
 // Read before the menus are, which close on the same key.

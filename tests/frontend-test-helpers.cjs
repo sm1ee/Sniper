@@ -230,6 +230,17 @@ function loadFunctions(names, globals = {}) {
   }
   // The count on the Findings tab also tells how much of it the list holds.
   if (names.includes("updateFindingsBadge")) names = [...new Set([...names, "updateFindingsLimitNote"])];
+  // Findings name their category one way, and count what is Critical or High.
+  if (names.some(name => ["renderFindingsVirtual", "renderFindings", "getFilteredFindings", "ensureFindingsCategoryOption", "showFindingDetail"].includes(name))) {
+    names = [...new Set([...names, ...["findingCategoryName"].filter(name => !(name in globals))])];
+    context.FINDING_CATEGORY_NAMES ??= new Map(Object.entries({ ...context.BUILTIN_RULE_LABELS, agent: "Agent" }));
+  }
+  if (names.some(name => ["loadFindings", "handleFindingEvent"].includes(name))) names = [...new Set([...names, "isSevereFinding"])];
+  if (names.some(name => ["updateFindingsBadge", "commitFindingsBadgeCount", "resetFindingsUiState"].includes(name))) context.findingsBadgeSevere ??= false;
+  if (names.includes("syncQuickToggle") && !names.includes("renderFindings")) {
+    context.findingsData ??= [];
+    context.renderFindings ??= () => {};
+  }
   // The Findings list puts the same finding on one row.
   if (names.includes("renderFindings") && !("groupFindings" in globals)) {
     names = [...new Set([...names, "groupFindings", ...["displayHost", "extractHostPort", "defaultSummaryPortForScheme"].filter(name => !(name in globals))])];

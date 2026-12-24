@@ -90,8 +90,8 @@ test("records are marked by their worst finding, in the chosen colour, only whil
   const hidden = fixture({ show: false });
   assert.equal(hidden.state._historyFindings, null);
   assert.equal(hidden.pill.checked, false);
-  assert.equal(hidden.pills.findingsHistoryToggle.checked, false);
-  assert.equal(f.pills.findingsHistoryToggle.checked, true);
+  assert.equal(hidden.pills.findingsHistoryToggle.getAttribute("aria-checked"), "false");
+  assert.equal(f.pills.findingsHistoryToggle.getAttribute("aria-checked"), "true");
 });
 
 test("Notes shows the worst finding in an empty cell and only its badge beside the operator's note", () => {

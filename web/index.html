@@ -745,49 +745,39 @@
                 <select id="findingsFilterSeverity" class="findings-filter-select" aria-label="Filter findings by severity">
                   <option value="">All severities</option>
                   <option value="critical">Critical</option>
-                  <option value="high">High+</option>
-                  <option value="medium">Medium+</option>
-                  <option value="low">Low+</option>
-                  <option value="info">Info+</option>
+                  <option value="high">High and up</option>
+                  <option value="medium">Medium and up</option>
+                  <option value="low">Low and up</option>
                 </select>
                 <select id="findingsFilterCategory" class="findings-filter-select" aria-label="Filter findings by category">
                   <option value="">All categories</option>
-                  <option value="jwt">JWT</option>
-                  <option value="header">Headers</option>
-                  <option value="cookie">Cookie</option>
-                  <option value="disclosure">Disclosure</option>
-                  <option value="cors">CORS</option>
-                  <option value="error">Error</option>
-                  <option value="server">Server disclosure</option>
-                  <option value="misconfig">Misconfiguration</option>
-                  <option value="info">Information</option>
-                  <option value="auth">Authentication</option>
-                  <option value="known_cve">Known vulnerabilities</option>
                 </select>
               </div>
               <div class="findings-toolbar-actions">
                 <button class="scope-pill" id="findingsInScopeOnly" type="button" aria-pressed="false" title="Show only in-scope findings">In scope</button>
-                <button class="scope-pill active" id="findingsHistoryToggle" type="button" aria-pressed="true" title="Mark these requests in HTTP history: severity in Notes, a row tint, and the evidence">Mark in HTTP</button>
-                <button class="scope-pill scope-pill-run active" id="scannerQuickToggle" type="button" aria-pressed="true" title="Scanning new traffic. Click to stop; existing findings stay.">Passive Scan</button>
-                <button class="secondary-action" id="findingsSettingsButton" type="button" title="Detection rules" aria-label="Detection rules">
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true" focusable="false">
-                    <path d="M10.29 6.04 L10.61 4.12 L13.39 4.12 L13.71 6.04 L15.01 6.58 L16.59 5.45 L18.55 7.41 L17.42 8.99 L17.96 10.29 L19.88 10.61 L19.88 13.39 L17.96 13.71 L17.42 15.01 L18.55 16.59 L16.59 18.55 L15.01 17.42 L13.71 17.96 L13.39 19.88 L10.61 19.88 L10.29 17.96 L8.99 17.42 L7.41 18.55 L5.45 16.59 L6.58 15.01 L6.04 13.71 L4.12 13.39 L4.12 10.61 L6.04 10.29 L6.58 8.99 L5.45 7.41 L7.41 5.45 L8.99 6.58 Z M14.6 12 a2.6 2.6 0 1 0-5.2 0 a2.6 2.6 0 1 0 5.2 0 Z" />
-                  </svg>
-                </button>
-                <button class="secondary-action" id="findingsRescanButton" type="button" title="Scan the retained history again with the current rules">Rescan</button>
-                <button class="secondary-action" id="findingsClearButton" type="button">Clear</button>
+                <button class="scope-pill scope-pill-run active" id="scannerQuickToggle" type="button" aria-pressed="true" title="Scanning new traffic. Click to stop; existing findings stay.">Passive scan</button>
+                <details class="more-menu" id="findingsMore">
+                  <summary class="secondary-action" id="findingsMoreButton" aria-label="More">⋯</summary>
+                  <div class="context-menu more-menu-list" role="menu">
+                    <button class="context-menu-item" id="findingsHistoryToggle" type="button" role="menuitemcheckbox" aria-checked="true" title="Mark findings in the list">Mark in HTTP</button>
+                    <button class="context-menu-item" id="findingsSettingsButton" type="button" role="menuitem">Detection rules…</button>
+                    <button class="context-menu-item" id="findingsRescanButton" type="button" role="menuitem" title="Scan all captured traffic again">Rescan</button>
+                    <div class="context-menu-divider"></div>
+                    <button class="context-menu-item" id="findingsClearButton" type="button" role="menuitem">Clear findings…</button>
+                  </div>
+                </details>
               </div>
             </div>
             <div class="history-table-shell">
               <table class="history-table findings-table" id="findingsTable">
                 <thead>
                   <tr>
-                    <th class="findings-col findings-col-severity findings-sortable" data-findings-sort="severity">Severity <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="severity"></span></th>
+                    <th class="findings-col findings-col-severity findings-sortable active" data-findings-sort="severity">Severity <span class="findings-sort-indicator">↓</span><span class="findings-col-resize" data-findings-col="severity"></span></th>
                     <th class="findings-col findings-col-category findings-sortable" data-findings-sort="category">Category <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="category"></span></th>
                     <th class="findings-col findings-col-title findings-sortable" data-findings-sort="title">Title <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="title"></span></th>
                     <th class="findings-col findings-col-host findings-sortable" data-findings-sort="host">Host <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="host"></span></th>
                     <th class="findings-col findings-col-path findings-sortable" data-findings-sort="path">Path <span class="findings-sort-indicator">↕</span><span class="findings-col-resize" data-findings-col="path"></span></th>
-                    <th class="findings-col findings-col-time findings-sortable active" data-findings-sort="found_at">Time <span class="findings-sort-indicator">↓</span></th>
+                    <th class="findings-col findings-col-time findings-sortable" data-findings-sort="found_at">Time <span class="findings-sort-indicator">↕</span></th>
                   </tr>
                 </thead>
                 <tbody id="findingsBody"></tbody>
@@ -803,9 +793,9 @@
                     <h4 id="findingsDetailTitle"></h4>
                   </div>
                   <div class="findings-detail-actions">
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="Send to Replay (⌘ + R)">Replay</button>
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" title="Send to Fuzzer">Fuzzer</button>
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Jump</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Show in HTTP</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="⌘R" aria-label="Send to Replay"><span class="findings-send-to">Send to&nbsp;</span>Replay</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" aria-label="Send to Fuzzer"><span class="findings-send-to">Send to&nbsp;</span>Fuzzer</button>
                     <button class="frame-detail-close" id="findingsDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close finding detail">&times;</button>
                   </div>
                 </div>
@@ -858,7 +848,7 @@
                 <div class="scanner-rules-section">
                   <h4>Custom rules</h4>
                   <div id="scannerCustomRules" class="scanner-custom-rules-list"></div>
-                  <button class="secondary-action" id="scannerAddCustomRule" type="button">+ Add custom rule</button>
+                  <button class="secondary-action" id="scannerAddCustomRule" type="button">Add</button>
                 </div>
               </div>
               <footer class="modal-footer">

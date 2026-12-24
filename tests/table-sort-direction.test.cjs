@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
-const { loadFunctions } = require("./frontend-test-helpers.cjs");
+const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const rows = ["info", "critical", "low", "high", "medium"].map((severity) => ({
   id: severity, severity, found_at: "2026-10-07T00:00:00Z", category: "header",
@@ -41,6 +41,12 @@ test("Findings sorts the most severe first under ↓, and the reverse under ↑"
   c.toggleFindingsSort("severity");
   assert.deepEqual(c.getFilteredFindings().map((row) => row.id), ["info", "low", "medium", "high", "critical"]);
   assert.equal(severity.indicator.textContent, "↑");
+});
+
+test("Findings opens with the worst first", () => {
+  assert.match(appSource, /let findingsSortKey = "severity";\nlet findingsSortDir = "desc";/);
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  assert.deepEqual([...html.matchAll(/<th class="findings-col[^"]* active" data-findings-sort="([^"]+)">[^<]*<span class="findings-sort-indicator">↓</g)].map((match) => match[1]), ["severity"]);
 });
 
 test("HTTP and WebSocket history mark the sorted column in the gold the other tables use", () => {

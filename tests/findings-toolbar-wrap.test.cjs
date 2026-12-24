@@ -64,7 +64,7 @@ function widthConstraints(panelWidth, categoryWidth = 148) {
   // Supplied synthetic intrinsic widths, not font/native-control measurements.
   // Model only bounds and line packing, not flex growth or rendered geometry.
   const controls = [[110, categoryWidth, Number.parseFloat(search.flex?.split(/\s+/)[2] || search["min-width"])],
-    [90, 120, 40, 65, 55]];
+    [90, 120, 40]];
   const groups = [filters, actions].map((rule, index) => {
     const gap = Number.parseFloat(rule.gap);
     const bounded = controls[index].map((width, controlIndex) => {
@@ -84,12 +84,6 @@ function widthConstraints(panelWidth, categoryWidth = 148) {
   };
 }
 
-test("synthetic old no-wrap constraints exceed a 480px panel", () => {
-  const filterMinimum = 110 + 148 + 120 + 2 * 6;
-  const unshrinkableActions = 90 + 120 + 40 + 65 + 55 + 4 * 6;
-  assert.ok(filterMinimum + 8 + unshrinkableActions > 480 - 24);
-});
-
 test("synthetic wide/narrow/wide widths fit through group and control wrapping", () => {
   for (const width of [1280, 900, 800, 480, 320, 240, 320, 800, 1280]) {
     const result = widthConstraints(width);
@@ -97,8 +91,8 @@ test("synthetic wide/narrow/wide widths fit through group and control wrapping",
     for (const group of result.groups) {
       assert.ok(group.lines.every(line => line.used <= group.width), `inner width ${width}`);
     }
-    assert.equal(result.lines.length, width >= 900 ? 1 : 2, `group rows at ${width}`);
-    if (width <= 320) assert.ok(result.groups.every(group => group.lines.length > 1));
+    assert.equal(result.lines.length, width >= 800 ? 1 : 2, `group rows at ${width}`);
+    if (width <= 240) assert.ok(result.groups.every(group => group.lines.length > 1));
   }
 });
 
@@ -113,8 +107,8 @@ test("synthetic oversized custom categories are bounded before subsequent filter
 
 const ids = [
   "findingsFilterSearch", "findingsFilterSeverity", "findingsFilterCategory",
-  "findingsInScopeOnly", "findingsHistoryToggle", "scannerQuickToggle", "findingsSettingsButton",
-  "findingsRescanButton", "findingsClearButton",
+  "findingsInScopeOnly", "scannerQuickToggle", "findingsMore", "findingsMoreButton",
+  "findingsHistoryToggle", "findingsSettingsButton", "findingsRescanButton", "findingsClearButton",
 ];
 
 test("the wrapping toolbar retains one ordered copy of every existing control", () => {
@@ -125,36 +119,39 @@ test("the wrapping toolbar retains one ordered copy of every existing control", 
   assert.deepEqual([...markup.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]), ids);
   for (const id of ids) assert.equal(html.split(`id="${id}"`).length - 1, 1, id);
   // The same outlined pill buttons as HTTP's In scope and Capturing.
-  for (const id of ["findingsInScopeOnly", "findingsHistoryToggle", "scannerQuickToggle"]) {
+  for (const id of ["findingsInScopeOnly", "scannerQuickToggle"]) {
     assert.match(markup, new RegExp(`<button class="scope-pill[^"]*" id="${id}" type="button" aria-pressed="(true|false)"`));
   }
   assert.doesNotMatch(markup, /type="checkbox"/);
+  // What a session needs once waits behind the ⋯: the bar has what filters and what runs.
+  const menu = markup.slice(markup.indexOf('<details class="more-menu" id="findingsMore">'));
+  assert.deepEqual([...menu.matchAll(/<button class="context-menu-item" [^>]*>([^<]*)</g)].map(match => match[1]),
+    ["Mark in HTTP", "Detection rules…", "Rescan", "Clear findings…"]);
+  assert.match(menu, /id="findingsHistoryToggle" type="button" role="menuitemcheckbox" aria-checked="true"/);
   for (const [control] of markup.matchAll(/<(?:button|input|select)\b[^>]*>/g)) {
     assert.doesNotMatch(control, /\bhidden\b|\bdisabled\b|\btabindex=/);
   }
 });
 
-test("severity filtering has a stable purpose label without changing its options", () => {
+test("severity filtering has a stable purpose label and no option that shows what another does", () => {
   const control = html.match(/<select\b([^>]*\bid="findingsFilterSeverity"[^>]*)>([\s\S]*?)<\/select>/);
   assert.ok(control);
   assert.match(control[1], /\baria-label="Filter findings by severity"/);
   assert.doesNotMatch(control[1], /\baria-labelledby=/);
   assert.deepEqual([...control[2].matchAll(/<option value="([^"]*)">([^<]+)<\/option>/g)].map(([, value, text]) => [value, text]), [
-    ["", "All severities"], ["critical", "Critical"], ["high", "High+"],
-    ["medium", "Medium+"], ["low", "Low+"], ["info", "Info+"],
+    ["", "All severities"], ["critical", "Critical"], ["high", "High and up"],
+    ["medium", "Medium and up"], ["low", "Low and up"],
   ]);
 });
 
 for (const [tag, id, name] of [
   ["select", "findingsFilterCategory", "Filter findings by category"],
   ["input", "findingsFilterSearch", "Search findings"],
-  ["button", "findingsSettingsButton", "Detection rules"],
-]) test(`${id} has a stable purpose label independent of its value or icon`, () => {
+]) test(`${id} has a stable purpose label independent of its value`, () => {
   const control = html.match(new RegExp(`<${tag}\\b([^>]*\\bid="${id}"[^>]*)>`));
   assert.ok(control);
   assert.match(control[1], new RegExp(`\\baria-label="${name}"`));
   assert.doesNotMatch(control[1], /\baria-labelledby=/);
-  if (id === "findingsSettingsButton") assert.match(control[1], /\btitle="Detection rules"/);
 });
 
 test("existing filter controls keep their selection and debounce through repeated edits", () => {
@@ -170,11 +167,12 @@ test("existing filter controls keep their selection and debounce through repeate
     Object.freeze({ id: "low", severity: "low", category: "cookie", title: "Other saved",
       host: "outside.example.com", path: "/saved" }),
   ]);
-  const renders = [];
+  const renders = [], offered = [];
   const c = loadFunctions(["getFilteredFindings", "setToggleButton"], {
     els, findingsData: saved, findingsSortKey: "title", findingsSortDir: "asc",
     SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 },
     isInScopeHost: host => host === "example.com",
+    BUILTIN_RULE_LABELS: { header: "Headers", cookie: "Cookies" }, ensureFindingsCategoryOption: category => offered.push(category),
     renderFindings() { renders.push(Array.from(c.getFilteredFindings(), row => row.id)); },
     clearTimeout: id => timers.delete(id),
     setTimeout(callback, delay) {
@@ -189,6 +187,7 @@ test("existing filter controls keep their selection and debounce through repeate
   assert.ok(start >= 0 && end > start);
   vm.runInContext(appSource.slice(start, end), c);
   const fire = (id, type = "change") => handlers.get(`${id}:${type}`)();
+  assert.deepEqual(offered, ["header", "cookie"], "the categories come from the one map of names");
   const flush = () => {
     for (const [id, callback] of [...timers]) { timers.delete(id); callback(); }
   };

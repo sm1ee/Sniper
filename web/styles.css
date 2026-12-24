@@ -7586,10 +7586,6 @@ button.utility-button.replay-tab-add {
   border-radius: var(--radius-md);
 }
 
-#findingsSettingsButton svg {
-  display: block;
-}
-
 /* Scanner settings modal */
 .scanner-settings-modal {
   width: min(560px, 100%);
@@ -7925,6 +7921,12 @@ button.utility-button.replay-tab-add {
 
 .findings-badge.hidden { display: none; }
 
+/* A count like any other, until one of them is Critical or High. */
+#findingsBadge:not(.severe) {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text-soft);
+}
+
 .findings-detail-panel {
   border-top: 1px solid var(--line);
   display: flex;
@@ -7979,6 +7981,10 @@ button.utility-button.replay-tab-add {
   min-height: unset !important;
   padding: 4px 10px !important;
   font-size: var(--font-xs) !important;
+}
+
+@container workspace (max-width: 700px) {
+  .findings-send-to { display: none; }
 }
 
 .findings-detail-desc {
@@ -9917,6 +9923,16 @@ button.utility-button.replay-tab-add {
 
 .context-menu-item:focus-visible {
   outline: none;
+}
+
+/* On or off, in a ⋯ menu. The place is there either way, so the row keeps its width. */
+.more-menu .context-menu-item[aria-checked]::after {
+  content: "✓";
+  color: var(--point);
+}
+
+.more-menu .context-menu-item[aria-checked="false"]::after {
+  visibility: hidden;
 }
 
 .context-menu-item:is(:hover, :focus-visible):not(:disabled) {

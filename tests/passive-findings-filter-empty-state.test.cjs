@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { appSource, loadFunctions, toggleButton } = require("./frontend-test-helpers.cjs");
 
-const emptyMessage = "No findings yet. Browse with the proxy to start scanning.";
+const emptyMessage = "No findings yet";
 const filteredMessage = "No findings match your filters.";
 const row = (id, title) => Object.freeze({
   id, record_id: `record-${id}`, severity: "info", category: "header", title,
@@ -26,7 +26,7 @@ function fixture(data = [row("alpha", "Alpha saved entry"), row("beta", "Beta sa
   const els = {
     findingsBody: body,
     findingsFilterSeverity: { value: "" },
-    findingsFilterCategory: { value: "", options: [{ value: "", dataset: {} }, { value: "header", dataset: {} }] },
+    findingsFilterCategory: { value: "", options: [{ value: "", dataset: {} }, { value: "header", dataset: {} }], appendChild() {} },
     findingsFilterSearch: { value: "", addEventListener: (name, handler) => handlers.set(name, handler) },
     findingsInScopeOnly: toggleButton(),
     findingsBadge: { textContent: "", title: "", classList: {
@@ -49,10 +49,10 @@ function fixture(data = [row("alpha", "Alpha saved entry"), row("beta", "Beta sa
     findingsBadgeRefreshTimer: 0, findingsListRefreshTimer: 0,
     findingsSortKey: "severity", findingsSortDir: "asc",
     SEVERITY_ORDER: { critical: 0, high: 1, medium: 2, low: 3, info: 4 },
-    BUILTIN_FINDING_CATEGORIES: new Set(["header"]), BUILTIN_RULE_LABELS: { header: "Headers" },
+    BUILTIN_FINDING_CATEGORIES: new Set(["header", "known_cve"]), BUILTIN_RULE_LABELS: { header: "Headers", known_cve: "Known CVE" },
     FINDINGS_ROW_HEIGHT: 30, FINDINGS_BUFFER_ROWS: 5, measuredFindingsRowHeight: 30,
     isInScopeHost: host => host === "example.com", formatTimestamp: value => value,
-    document: { getElementById: () => null, createElement: forbidden("DOM element creation") },
+    document: { getElementById: () => null, createElement: () => ({ dataset: {} }) },
     getCMView: () => null,
     fetch: forbidden("API call"), loadFindingDetail: forbidden("detail read"),
     window: { clearTimeout }, clearTimeout,
@@ -171,6 +171,27 @@ test("a whitespace-only clear preserves existing local filter controls and saved
   assert.equal(f.els.findingsFilterSeverity.value, "info");
   assert.equal(f.els.findingsInScopeOnly.checked, true);
   assert.equal(JSON.stringify(f.rows), original);
+});
+
+test("an empty list says when nothing is looked for, and offers to start", () => {
+  const f = fixture([]);
+  f.els.scannerQuickToggle = toggleButton(false);
+  f.c.renderFindings();
+  f.assertMessage('Passive scan is off <button class="secondary-action" type="button" data-scan-on>Turn on</button>');
+  f.els.scannerQuickToggle.checked = true;
+  f.c.renderFindings();
+  f.assertMessage(emptyMessage);
+});
+
+test("a category has one name in the row and the filter, and the search takes the name and the id", () => {
+  const named = (id, category) => ({ ...row(id, `${id} entry`), category });
+  const f = fixture([named("a", "known_cve"), named("b", "agent"), named("c", "my rule"), named("d", "header")]);
+  assert.deepEqual([...f.body.innerHTML.matchAll(/<td class="findings-col-category">([^<]*)</g)].map(match => match[1]),
+    ["Known CVE", "Agent", "my rule", "Headers"]);
+  f.input("known cve"); f.flush();
+  assert.deepEqual(f.ids(), ["a"]);
+  f.input("known_cve"); f.flush();
+  assert.deepEqual(f.ids(), ["a"]);
 });
 
 for (const query of ["", "does-not-match"]) {

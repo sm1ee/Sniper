@@ -168,7 +168,7 @@ for (const transaction of ["available", "non-OK", "fetch rejection", "JSON rejec
     assert.equal(f.els.findingsDetailJump.dataset.recordId, "saved-ordinary");
     assert.equal(f.els.findingsDetailJump.disabled, false);
     for (const side of ["Req", "Res"]) assert.match(f.els[`findings${side}View`].innerHTML,
-      transaction === "available" ? /ordinary/ : /Transaction not available\./);
+      transaction === "available" ? /ordinary/ : /Could not read this request\./);
     assert.equal(f.errors.length, 0); assert.equal(f.requests.length, 2);
   });
 }
@@ -188,7 +188,7 @@ test("a finding whose request was cleared says so once and offers nothing that n
   assert.equal(f.els.findingsDetailTitle.textContent, "a", "the finding stays");
   assert.equal(f.els.findingsDetailJump.disabled, true);
   assert.equal(f.els.findingsDetailJump.dataset.recordId, undefined, "the shortcuts and the pane's menu read it");
-  assert.match(f.els.findingsReqView.innerHTML, /The request was cleared from History\./);
+  assert.match(f.els.findingsReqView.innerHTML, /This request is no longer in HTTP\./);
   assert.doesNotMatch(f.els.findingsResView.innerHTML, /\w+\./);
   twice("a"); assert.deepEqual(jumps, []);
   twice("b"); assert.deepEqual(jumps, ["saved-b"]);
