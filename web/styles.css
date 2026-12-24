@@ -5202,10 +5202,13 @@ body.pane-resizing-y {
   border-bottom: 1px solid var(--line);
   padding: 12px 14px;
 }
+/* The name ends where the request under it does: the tools, which come with the
+   pointer, stand in its end. */
 .sequence-step-card .step-header {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) repeat(3, auto);
   align-items: center;
-  gap: 8px;
+  gap: 0 8px;
   margin-bottom: 6px;
 }
 .sequence-step-card .step-header .step-number {
@@ -5214,14 +5217,14 @@ body.pane-resizing-y {
   font-size: 0.85rem;
 }
 .sequence-step-card .step-header input {
-  flex: 1;
+  grid-area: 1 / 2 / auto / -1;
   min-width: 0;
   background: var(--panel-code);
   border: 1px solid var(--line);
   border-radius: 4px;
   color: inherit;
   font-size: var(--font-xs);
-  padding: 4px 6px;
+  padding: 4px 96px 4px 6px;
 }
 .sequence-step-card .step-note button,
 .fuzzer-target-clear,
@@ -5235,6 +5238,11 @@ body.pane-resizing-y {
 /* A step's tools, and the × of a sequence, come with the pointer or the focus.
    A move with nowhere to go shows only while it has the focus, which stays on
    it at the first and the last place. */
+.sequence-step-card .step-header :is(.step-number, button) { grid-row: 1; }
+.sequence-step-card .step-header .step-number { grid-column: 1; }
+.sequence-step-card .step-header button:nth-of-type(1) { grid-column: 3; }
+.sequence-step-card .step-header button:nth-of-type(2) { grid-column: 4; }
+.sequence-step-card .step-header button:nth-of-type(3) { grid-column: 5; }
 @media (hover: hover) {
   .sequence-step-card:not(:hover, :focus-within) .step-header button,
   .sequence-list-card .history-row:not(:hover, :focus-within) .seq-delete {
