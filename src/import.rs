@@ -28,7 +28,7 @@ use crate::{
     api::{begin_session_proxy_operation, resolve_session_for_optional_id},
     event_log::{count_of, EventLevel},
     model::{HeaderRecord, MessageRecord, TransactionRecord, IMPORTED_NOTE},
-    not_called::Named,
+    not_called::{has_more_values, Named},
     proxy::store_record_and_scan_unconditionally,
     state::AppState,
 };
@@ -36,6 +36,9 @@ use crate::{
 /// As the archive of templates.
 const MAX_FILE_BYTES: usize = crate::templates::library::MAX_ARCHIVE_BYTES;
 const MAX_URL_BYTES: usize = 64 * 1024;
+/// Of a definition in JSON, about: as many as one in YAML may have. One of
+/// 64 MB has a million and a half.
+const MAX_VALUES: usize = 2_000_000;
 /// What its rows may take together, with their bodies decompressed: eight times
 /// the largest file, which text in gzip seldom comes to.
 const MAX_ROW_BYTES: usize = if cfg!(test) { 16 << 20 } else { 512 << 20 };
@@ -209,6 +212,8 @@ fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, Str
     let file = file.strip_prefix(b"\xef\xbb\xbf").unwrap_or(file);
     let mut requests = if file.trim_ascii_start().starts_with(b"<") {
         burp::read(file, max_preview).ok_or("This XML is not what Burp saves with Save items.")?
+    } else if let Some(requests) = har::read(file, max_preview).map_err(damaged)? {
+        requests
     } else {
         let value = value_of(file)?;
         if let Some(definition) = definitions::read(&value, base) {
@@ -219,8 +224,7 @@ fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, Str
                 definition => Ok(definition),
             };
         }
-        let why = "This is no HAR file, API definition or Postman collection.";
-        har::read(value, max_preview).ok_or(why)?
+        return Err("This is no HAR file, API definition or Postman collection.".into());
     };
     if requests.size > MAX_ROW_BYTES {
         return Err(format!(
@@ -243,11 +247,17 @@ fn none_of(unread: usize, what: &str) -> String {
     }
 }
 
+fn damaged(error: serde_json::Error) -> String {
+    format!("The JSON of this file is damaged: {error}.")
+}
+
 /// The JSON or the YAML of a file.
 fn value_of(file: &[u8]) -> Result<Value, String> {
-    let json = serde_json::from_slice(file);
-    if json.is_ok() || file.trim_ascii_start().starts_with(b"{") {
-        return json.map_err(|error| format!("The JSON of this file is damaged: {error}."));
+    if let Some(b'{' | b'[') = file.trim_ascii_start().first() {
+        if has_more_values(file, MAX_VALUES) {
+            return Err("This file is too large: it has more than 2 million values.".into());
+        }
+        return serde_json::from_slice(file).map_err(damaged);
     }
     let text = std::str::from_utf8(file).map_err(|_| "This file is not text.")?;
     // A description of a large API has a million of them. How deep they stand
@@ -513,6 +523,14 @@ mod tests {
                 "There are no endpoints in this file.",
             ),
             (
+                "{\"log\":{\"entries\":[]}} and more",
+                "The JSON of this file is damaged: trailing characters",
+            ),
+            (
+                "{\"log\":{\"entries\":[{}",
+                "The JSON of this file is damaged: EOF while parsing",
+            ),
+            (
                 "<html></html>",
                 "This XML is not what Burp saves with Save items.",
             ),
@@ -539,6 +557,34 @@ mod tests {
             bomb += &format!("a{at}: &a{at} [{before}]\n");
         }
         assert!(read(bomb.as_bytes(), 4096, None).is_err());
+    }
+
+    // Seven bytes of JSON can take six hundred in memory. A definition is read
+    // whole, and a HAR has as many values as its person browsed.
+    #[test]
+    fn a_definition_of_too_many_values_is_refused_and_a_har_is_not() {
+        let many = |one: &str| vec![one; 2_100_000].join(",");
+        for file in [
+            format!("{{\"openapi\":\"3.0.0\",\"x\":[{}]}}", many("0")),
+            format!("{{\"info\":{{}},\"item\":[{}]}}", many("0")),
+        ] {
+            let said = read(file.as_bytes(), 4096, None).unwrap_err();
+            assert_eq!(
+                said,
+                "This file is too large: it has more than 2 million values."
+            );
+        }
+        // What stands in a text is no value.
+        let text = many("[");
+        let file = format!("{{\"openapi\":\"3.0.0\",\"x\":\"\\\"{text}\"}}");
+        let said = read(file.as_bytes(), 4096, None).unwrap_err();
+        assert_eq!(said, "There are no endpoints in this file.");
+        let one = r#"{"request":{"method":"GET","url":"https://example.com/"}}"#;
+        let file = format!("{{\"log\":{{\"entries\":[{},{one}]}}}}", many("0"));
+        let Ok(File::Requests(all)) = read(file.as_bytes(), 4096, None) else {
+            panic!("it is a HAR file");
+        };
+        assert_eq!((all.records.len(), all.unread), (1, 2_100_000));
     }
 
     // 10 MB of zeros are 10 KB in gzip, and a file can have thousands of them.

@@ -45,6 +45,9 @@ const MAX_NAMED: usize = if cfg!(test) { 1024 * 1024 } else { MAX_BYTES };
 /// Parts of paths that are compared for one list, about a second of work: a
 /// script can name a million paths with a value in them.
 const MOST_COMPARED: usize = if cfg!(test) { 100_000 } else { 200_000_000 };
+/// Of a captured description, about. One of 10 MB, which is the most that is
+/// kept of an answer, has half as many.
+const MAX_VALUES: usize = 1_000_000;
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -223,6 +226,22 @@ fn named_in(
     named
 }
 
+/// Whether a JSON text has more values than `most`, about. Seven bytes of it,
+/// `{"":0},`, take six hundred in memory once it is read.
+pub(crate) fn has_more_values(json: &[u8], most: usize) -> bool {
+    let (mut count, mut in_text, mut is_escaped) = (0, false, false);
+    for byte in json {
+        match byte {
+            _ if is_escaped => is_escaped = false,
+            b'\\' => is_escaped = in_text,
+            b'"' => in_text = !in_text,
+            b',' | b'[' | b'{' if !in_text => count += 1,
+            _ => {}
+        }
+    }
+    count > most
+}
+
 /// What a captured OpenAPI or Swagger description lists.
 fn described_in(
     page: &Url,
@@ -230,6 +249,10 @@ fn described_in(
     known: impl Fn(&str) -> bool,
     cut: &Cell<bool>,
 ) -> Vec<Named> {
+    if has_more_values(body.as_bytes(), MAX_VALUES) {
+        cut.set(true);
+        return Vec::new();
+    }
     let Ok(document) = serde_json::from_str(body) else {
         return Vec::new();
     };
@@ -1174,6 +1197,19 @@ mod tests {
         assert_eq!((fixed.partial, fixed.endpoints.len()), (false, 1_500));
         let valued = list(|at| format!("`/api/${{id}}/name{at}`")).await;
         assert!(valued.partial && !valued.endpoints.is_empty());
+    }
+
+    // 10 MB of `{"":0}` took a gigabyte each time that the list was opened.
+    #[tokio::test]
+    async fn a_description_of_too_many_values_is_not_read() {
+        for (count, partial, endpoints) in [(1_100_000, true, 0), (400_000, false, 1)] {
+            let zeros = vec!["0"; count].join(",");
+            let text = format!(
+                "{{\"openapi\":\"3.0.0\",\"paths\":{{\"/a\":{{\"get\":{{}}}}}},\"x\":[{zeros}]}}"
+            );
+            let list = list_of(vec![("/openapi.json".into(), "application/json", text)]).await;
+            assert_eq!((list.partial, list.endpoints.len()), (partial, endpoints));
+        }
     }
 
     // Each operation comes with the fragments that it uses, and many can use

@@ -2,7 +2,10 @@
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::DateTime;
-use serde::Deserialize;
+use serde::{
+    de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
+    Deserialize,
+};
 use serde_json::Value;
 use url::form_urlencoded;
 
@@ -53,24 +56,85 @@ struct Pair {
     value: Option<String>,
 }
 
-/// `None` when it is no HAR file.
-pub(super) fn read(mut file: Value, max_preview: usize) -> Option<Requests> {
-    let Value::Array(entries) = file.get_mut("log")?.get_mut("entries")?.take() else {
-        return None;
-    };
+/// `None` when it is no HAR file. The error is of the JSON.
+pub(super) fn read(file: &[u8], max_preview: usize) -> serde_json::Result<Option<Requests>> {
+    // YAML is no HAR, and no damaged JSON.
+    if !file.trim_ascii_start().starts_with(b"{") {
+        return Ok(None);
+    }
     let mut requests = Requests::default();
-    for entry in entries {
+    let mut take = |entry: Value| {
         let url = entry["request"]["url"].as_str().unwrap_or_default();
         // A page's own pictures and downloads: no request went out for them.
         if url.starts_with("data:") || url.starts_with("blob:") {
-            continue;
+            return true;
         }
         let entry = serde_json::from_value(entry).ok();
-        if !requests.add(entry.and_then(|entry| record(entry, max_preview))) {
-            break;
+        requests.add(entry.and_then(|entry| record(entry, max_preview)))
+    };
+    let mut file = serde_json::Deserializer::from_slice(file);
+    let entries = Entries {
+        at: &["log", "entries"],
+        take: &mut take,
+    };
+    let is_one = entries.deserialize(&mut file);
+    match is_one.and_then(|is_one| file.end().map(|()| is_one)) {
+        Ok(is_one) => Ok(is_one.then_some(requests)),
+        // Something else stands in one of the places.
+        Err(error) if error.is_data() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Gives the entries at a place of a file to `take`, one after the other, until
+/// that says false: all of them read take many times the room of the file.
+struct Entries<'a> {
+    at: &'a [&'a str],
+    take: &'a mut dyn FnMut(Value) -> bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Entries<'_> {
+    /// Whether the place is there.
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<bool, D::Error> {
+        match self.at {
+            [] => from.deserialize_seq(self),
+            _ => from.deserialize_map(self),
         }
     }
-    Some(requests)
+}
+
+impl<'de> Visitor<'de> for Entries<'_> {
+    type Value = bool;
+
+    fn expecting(&self, to: &mut std::fmt::Formatter) -> std::fmt::Result {
+        to.write_str("a HAR file")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut is_there = false;
+        while let Some(name) = map.next_key::<String>()? {
+            if name == self.at[0] {
+                is_there = map.next_value_seed(Entries {
+                    at: &self.at[1..],
+                    take: &mut *self.take,
+                })?;
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(is_there)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<bool, A::Error> {
+        while let Some(entry) = all.next_element()? {
+            if !(self.take)(entry) {
+                while all.next_element::<IgnoredAny>()?.is_some() {}
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn record(entry: HarEntry, max_preview: usize) -> Option<TransactionRecord> {
@@ -152,11 +216,9 @@ mod tests {
     use serde_json::json;
 
     fn rows(entries: Value) -> Requests {
-        read(
-            json!({ "log": { "version": "1.2", "entries": entries } }),
-            4096,
-        )
-        .unwrap()
+        let file = json!({ "log": { "version": "1.2", "entries": entries } });
+        let read = read(file.to_string().as_bytes(), 4096);
+        read.unwrap().expect("a HAR file")
     }
 
     fn entry(request: Value, response: Value) -> Value {
