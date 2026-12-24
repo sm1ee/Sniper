@@ -51,7 +51,7 @@ jobs:
           desktop-file-validate packaging/linux/sniper.desktop
       - name: Test and build native binaries
         run: |
-          cargo test --locked --release
+          cargo test --locked --release --no-fail-fast
           cargo build --locked --release --bins
       - name: Verify raw HTTP targets against isolated local origins
         run: python3 -B tests/raw_request_target_smoke.py target/release

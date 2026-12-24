@@ -10827,7 +10827,15 @@ pub(crate) mod tests {
             let full_disks = || FULL_DISKS.lock().unwrap();
             let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
             match fails {
-                "a new file" => mode(0o500),
+                "a new file" => {
+                    mode(0o500);
+                    // It stays writable to root.
+                    if fs::write(dir.join("any"), "").is_ok() {
+                        mode(0o700);
+                        fs::remove_dir_all(&dir).unwrap();
+                        continue;
+                    }
+                }
                 "the new journal" => full_disks().push(journal.clone()),
                 _ => {}
             }

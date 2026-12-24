@@ -582,6 +582,10 @@ async fn a_file_that_cannot_be_read_is_not_written_over() {
         use std::os::unix::fs::PermissionsExt;
         let allow = |mode| std::fs::set_permissions(&file, PermissionsExt::from_mode(mode));
         allow(0o000).unwrap();
+        // It stays readable to root.
+        if std::fs::read(&file).is_ok() {
+            return;
+        }
         app.start_again();
         let session = app.state.writable_session_context(Some(id)).await.unwrap();
         let why = app.save(&session, "user C", with(NEWER_B)).await;

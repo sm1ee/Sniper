@@ -13676,7 +13676,8 @@ mod tests {
                     std::fs::create_dir(&dir).unwrap();
                     for file in std::fs::read_dir(copies_dir.join(at)).unwrap() {
                         let file = file.unwrap();
-                        std::fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+                        let back = dir.join(file.file_name());
+                        crate::platform::copy_with_its_time(&file.path(), &back);
                     }
                     if without_metadata {
                         for path in super::transactions_meta_paths(&dir) {

@@ -23,7 +23,7 @@ jobs:
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo test --locked --release
+      - run: cargo test --locked --release --no-fail-fast
       - run: python tests/runtime_smoke.py
       - run: python tests/proxy_chain_smoke.py
       - name: Verify raw HTTP targets against isolated local origins

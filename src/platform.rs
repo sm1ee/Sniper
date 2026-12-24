@@ -139,6 +139,15 @@ pub(crate) fn open_private_append_file(path: &Path, sync_new_parent: bool) -> io
 pub(crate) static CRASHES_DURING: std::sync::Mutex<Vec<(PathBuf, PathBuf)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// A load goes by which file is newer, and only macOS keeps that in a copy.
+#[cfg(test)]
+pub(crate) fn copy_with_its_time(from: &Path, to: &Path) {
+    fs::write(to, fs::read(from).unwrap()).unwrap();
+    let written = fs::metadata(from).unwrap().modified().unwrap();
+    let copy = fs::File::options().write(true).open(to).unwrap();
+    copy.set_modified(written).unwrap();
+}
+
 #[cfg(test)]
 fn copy_for_a_crash(to: &Path) {
     for (dir, copies) in CRASHES_DURING.lock().unwrap().iter() {
@@ -153,7 +162,7 @@ fn copy_for_a_crash(to: &Path) {
         fs::create_dir_all(&copy).unwrap();
         for file in fs::read_dir(dir).unwrap().map(Result::unwrap) {
             if file.file_type().unwrap().is_file() {
-                fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+                copy_with_its_time(&file.path(), &copy.join(file.file_name()));
             }
         }
     }
