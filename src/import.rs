@@ -36,6 +36,9 @@ use crate::{
 /// As the archive of templates.
 const MAX_FILE_BYTES: usize = crate::templates::library::MAX_ARCHIVE_BYTES;
 const MAX_URL_BYTES: usize = 64 * 1024;
+/// What its rows may take together, with their bodies decompressed: eight times
+/// the largest file, which text in gzip seldom comes to.
+const MAX_ROW_BYTES: usize = if cfg!(test) { 16 << 20 } else { 512 << 20 };
 
 /// What a file holds.
 #[derive(Debug)]
@@ -52,6 +55,26 @@ struct Requests {
     records: Vec<TransactionRecord>,
     /// Entries that are no request that can be read.
     unread: usize,
+    /// About, in bytes.
+    size: usize,
+}
+
+impl Requests {
+    /// Takes one more entry of a file, or counts one that cannot be read. False
+    /// when the file is too large to go on.
+    fn add(&mut self, entry: Option<TransactionRecord>) -> bool {
+        let Some(record) = entry else {
+            self.unread += 1;
+            return true;
+        };
+        let answer = record.response.as_ref();
+        let bodies =
+            record.request.body_preview.len() + answer.map_or(0, |it| it.body_preview.len());
+        // A row without bodies takes some room too.
+        self.size += 2_048 + bodies;
+        self.records.push(record);
+        self.size <= MAX_ROW_BYTES
+    }
 }
 
 /// One entry of a file, before it is a row.
@@ -196,6 +219,12 @@ fn read(file: &[u8], max_preview: usize, base: Option<&Url>) -> Result<File, Str
         let why = "This is no HAR file, API definition or Postman collection.";
         har::read(value, max_preview).ok_or(why)?
     };
+    if requests.size > MAX_ROW_BYTES {
+        return Err(format!(
+            "This file is too large: its requests take more than {} MiB when they are decompressed.",
+            MAX_ROW_BYTES >> 20
+        ));
+    }
     if requests.records.is_empty() {
         return Err(none_of(requests.unread, "request"));
     }
@@ -481,6 +510,51 @@ mod tests {
             bomb += &format!("a{at}: &a{at} [{before}]\n");
         }
         assert!(read(bomb.as_bytes(), 4096, None).is_err());
+    }
+
+    // 10 MB of zeros are 10 KB in gzip, and a file can have thousands of them.
+    #[test]
+    fn a_file_whose_bodies_are_large_when_decompressed_is_refused() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let mut packed = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        std::io::Write::write_all(&mut packed, &vec![0; 1 << 20]).unwrap();
+        let packed = packed.finish().unwrap();
+        let har = |count: usize| {
+            let entry = json!({
+                "request": { "method": "GET", "url": "https://example.com/" },
+                "response": {
+                    "status": 200,
+                    "headers": [{ "name": "Content-Encoding", "value": "gzip" }],
+                    "content": { "text": STANDARD.encode(&packed), "encoding": "base64" },
+                },
+            });
+            json!({ "log": { "entries": vec![entry; count] } }).to_string()
+        };
+        let burp = |count: usize| {
+            let answer = [
+                b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n",
+                &packed[..],
+            ];
+            let item = format!(
+                "<item><time></time><url>https://example.com/</url><request>GET / HTTP/1.1\r\n\r\n\
+                 </request><response base64=\"true\">{}</response><comment></comment></item>",
+                STANDARD.encode(answer.concat())
+            );
+            format!("<items>{}</items>", item.repeat(count))
+        };
+        for file in [har(20), burp(20)] {
+            assert!(file.len() < 60_000);
+            let said = read(file.as_bytes(), 10 << 20, None)
+                .map(|_| "it is read")
+                .unwrap_err();
+            assert!(said.starts_with("This file is too large: "), "{said}");
+        }
+        for file in [har(5), burp(5)] {
+            let Ok(File::Requests(all)) = read(file.as_bytes(), 10 << 20, None) else {
+                panic!("it is not read");
+            };
+            assert_eq!((all.records.len(), all.unread), (5, 0));
+        }
     }
 
     fn config() -> AppConfig {

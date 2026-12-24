@@ -66,9 +66,8 @@ pub(super) fn read(mut file: Value, max_preview: usize) -> Option<Requests> {
             continue;
         }
         let entry = serde_json::from_value(entry).ok();
-        match entry.and_then(|entry| record(entry, max_preview)) {
-            Some(record) => requests.records.push(record),
-            None => requests.unread += 1,
+        if !requests.add(entry.and_then(|entry| record(entry, max_preview))) {
+            break;
         }
     }
     Some(requests)

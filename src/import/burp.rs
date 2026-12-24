@@ -47,9 +47,8 @@ pub(super) fn read(file: &[u8], max_preview: usize) -> Option<Requests> {
             }
             Piece::Close(b"item") => {
                 if let Some(item) = item.take() {
-                    match record(item, max_preview) {
-                        Some(record) => requests.records.push(record),
-                        None => requests.unread += 1,
+                    if !requests.add(record(item, max_preview)) {
+                        break;
                     }
                 }
             }
