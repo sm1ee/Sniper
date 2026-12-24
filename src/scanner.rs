@@ -1205,7 +1205,8 @@ pub fn response_is_snipers_own(record: &TransactionRecord) -> bool {
     {
         return false;
     }
-    let body = response.body_preview.trim();
+    let body = response.body_preview.split(crate::proxy::WHAT_CAME).next();
+    let body = body.unwrap_or_default().trim();
     if body.is_empty() {
         return false;
     }

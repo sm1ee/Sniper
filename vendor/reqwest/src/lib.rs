@@ -367,6 +367,8 @@ if_hyper! {
     pub use self::async_impl::multipart;
 
 
+    // Sniper
+    mod answer;
     mod as_written;
     mod async_impl;
     #[cfg(feature = "blocking")]

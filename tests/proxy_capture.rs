@@ -1279,6 +1279,123 @@ async fn answers_with(answer: &'static [u8]) -> std::net::SocketAddr {
     address
 }
 
+/// A server that sends each request the answer to its path, on one connection.
+async fn answers_by_path(answer: fn(&str) -> String) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                loop {
+                    let request = read_until(&mut socket, "\r\n\r\n").await;
+                    let Some(path) = request.split(' ').nth(1) else {
+                        break;
+                    };
+                    let _ = socket.write_all(answer(path).as_bytes()).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+/// What a client of the proxy gets, and the answer in the row of a Replay.
+async fn both_ways(
+    state: &Arc<AppState>,
+    proxy: std::net::SocketAddr,
+    address: std::net::SocketAddr,
+    path: &str,
+) -> (String, sniper::model::TransactionRecord) {
+    let mut client = send_through(proxy, plain_get(address, path)).await;
+    let mut answer = Vec::new();
+    let read = client.read_to_end(&mut answer);
+    let _ = tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .expect("the connection ends");
+    let request = serde_json::from_value(serde_json::json!({
+        "scheme": "http", "host": address.to_string(), "method": "GET", "path": path,
+        "headers": [{ "name": "Host", "value": address.to_string() }], "body": "",
+    }))
+    .unwrap();
+    let sent = sniper::proxy::send_replay_request(state.clone(), request, None, None, None).await;
+    let replayed = match &sent {
+        Ok(record) => record.clone(),
+        Err(_) => rows(state, 1).await.remove(0),
+    };
+    (String::from_utf8_lossy(&answer).into_owned(), replayed)
+}
+
+// A line break that a parameter puts into a head makes a line that is no
+// header. The client got a 502, and the row had not what the server sent.
+#[tokio::test]
+async fn an_answer_that_cannot_be_read_is_in_its_row_as_it_came() {
+    const INJECTED: &str = "HTTP/1.1 302 Toy\r\nLocation: /x\r\ninjected\r\n\
+        Set-Cookie: sid=toy-value\r\nContent-Length: 4\r\n\r\nbody";
+    let (state, proxy, handle) = start_proxy("unread-answer").await;
+    let address = answers_by_path(|path| match path {
+        "/injected" => INJECTED.to_string(),
+        _ => "HTTP/1.1 200 OK\r\nX-First: one\r\nContent-Length: 5\r\n\r\nfirst".to_string(),
+    })
+    .await;
+    // The next answer on the connection is not shown with this one's.
+    let (first, _) = both_ways(&state, proxy, address, "/first").await;
+    assert!(first.starts_with("HTTP/1.1 200 OK"), "{first}");
+    let (answer, _) = both_ways(&state, proxy, address, "/injected").await;
+    // A page could read a cookie in it that is kept from scripts.
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    assert!(!answer.contains("Location: /x"), "{answer}");
+
+    let rows = rows(&state, 4).await;
+    let unread: Vec<_> = rows.iter().filter(|row| row.path == "/injected").collect();
+    assert_eq!(unread.len(), 2);
+    for row in unread {
+        assert_eq!(row.status, Some(502));
+        let shown = &row.response.as_ref().unwrap().body_preview;
+        assert!(shown.starts_with("Upstream request failed: "), "{shown}");
+        assert!(shown.ends_with(&format!("\n\n{INJECTED}")), "{shown}");
+        assert!(sniper::scanner::response_is_snipers_own(row), "{shown}");
+    }
+    let session = state.session().await;
+    let log = serde_json::to_string(&session.event_log.list(None).await).unwrap();
+    assert!(!log.contains("toy-value"), "{log}");
+    handle.abort();
+}
+
+// What curl and browsers read: a value that goes on in the next line, a space
+// before the colon, and more headers than hyper's 100.
+#[tokio::test]
+async fn an_answer_with_an_untidy_head_is_read() {
+    let (state, proxy, handle) = start_proxy("untidy-answer").await;
+    let address = answers_by_path(|path| {
+        let more = match path {
+            "/folded" => "X-Long: one,\r\n two\r\n".to_string(),
+            "/spaced" => "X-Long : one, two\r\n".to_string(),
+            _ => (0..150).map(|n| format!("X-{n}: {n}\r\n")).collect(),
+        };
+        format!("HTTP/1.1 200 OK\r\n{more}Content-Length: 5\r\n\r\nhello")
+    })
+    .await;
+    for (path, name, value) in [
+        ("/folded", "x-long", "one, two"),
+        ("/spaced", "x-long", "one, two"),
+        ("/many", "x-149", "149"),
+    ] {
+        let (answer, replayed) = both_ways(&state, proxy, address, path).await;
+        assert!(answer.starts_with("HTTP/1.1 200 OK"), "{path}: {answer}");
+        let line = format!("\r\n{name}: {value}\r\n");
+        assert!(answer.to_lowercase().contains(&line), "{path}: {answer}");
+        assert_eq!(replayed.status, Some(200), "{path}: {:?}", replayed.notes);
+        let headers = &replayed.response.as_ref().unwrap().headers;
+        assert!(
+            headers
+                .iter()
+                .any(|it| it.name == name && it.value == value),
+            "{path}: {headers:?}"
+        );
+    }
+    handle.abort();
+}
+
 const CUT_ANSWER: &[u8] =
     b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nX-Shop: toy\r\n\r\nonly this";
 

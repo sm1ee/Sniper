@@ -786,13 +786,13 @@ async fn an_answer_ends_where_it_says_whatever_the_request_was() {
         assert_eq!(row.status, Some(200));
         assert_eq!(row.response.unwrap().body_preview, body);
     }
-    // One that is no HTTP: the row says how it began, and the log does not.
+    // One that is no HTTP: the row has what came, and the log does not.
     for (answer, began) in [
         (
             &b"HTTP/1.1 200 OK\r\nno header\r\n\r\n"[..],
-            "\"HTTP/1.1 200 OK\"",
+            "HTTP/1.1 200 OK",
         ),
-        (b"<b>hi</b>\n", "\"<b>hi</b>\""),
+        (b"<b>hi</b>\n", "<b>hi</b>"),
     ] {
         let text = format!("GET /x HTTP/1.1\r\nHost: {host}\r\n\r\n");
         let (request, _) = read(&text, &host);
@@ -800,11 +800,11 @@ async fn an_answer_ends_where_it_says_whatever_the_request_was() {
         replay(&state, &request, None).await.unwrap_err();
         let session = state.session().await;
         let rows = session.store.snapshot(Some(5)).await;
-        let notes = rows.iter().map(|row| row.notes.join(" "));
-        assert!(
-            notes.into_iter().any(|notes| notes.contains(began)),
-            "{began}"
-        );
+        let came = String::from_utf8_lossy(answer);
+        let shows = |row: &sniper::model::TransactionRecord| {
+            (row.response.iter()).any(|it| it.body_preview.ends_with(&format!("\n\n{came}")))
+        };
+        assert!(rows.iter().any(shows), "{began}");
         let log = session.event_log.list(None).await;
         assert!(log.iter().all(|entry| !entry.message.contains(began)));
     }

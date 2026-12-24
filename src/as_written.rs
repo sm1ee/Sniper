@@ -79,12 +79,10 @@ impl AsWritten {
         }
     }
 
-    /// The first line that came back, whatever it is. For the row alone: it is
-    /// captured traffic, which no log and no error text holds.
-    pub(crate) fn answer_began(&self) -> Option<String> {
+    /// What came back first, whatever it is.
+    pub(crate) fn answer_began(&self) -> Option<Vec<u8>> {
         let answer = self.answer.lock().unwrap_or_else(|e| e.into_inner());
-        let line = answer.split(|byte| matches!(byte, b'\r' | b'\n')).next()?;
-        (!line.is_empty()).then(|| String::from_utf8_lossy(line).into_owned())
+        (!answer.is_empty()).then(|| answer.clone())
     }
 }
 

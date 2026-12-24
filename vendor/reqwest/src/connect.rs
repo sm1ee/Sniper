@@ -2008,8 +2008,11 @@ mod verbose {
                     id: crate::util::fast_random() as u32,
                     inner: conn,
                 })
-            } else {
+            } else if conn.connected().is_negotiated_h2() {
                 Box::new(conn)
+            } else {
+                // Sniper
+                Box::new(crate::answer::AnswerConn::new(conn))
             }
         }
     }

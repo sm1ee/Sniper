@@ -1397,8 +1397,16 @@ fn forward_route(
 /// traffic: it sends the headers a request has and no others. The HTTP
 /// client's default gave each request without an `Accept` one of `*/*`, a
 /// header that neither the client nor the operator had written.
+///
+/// It reads the head of an answer as curl and browsers do, where hyper is
+/// stricter. A line that is no header still fails: hyper could leave it out,
+/// and then nothing would say that it was there.
 fn traffic_client_builder() -> reqwest::ClientBuilder {
-    Client::builder().no_default_headers()
+    Client::builder()
+        .no_default_headers()
+        .http1_allow_obsolete_multiline_headers_in_responses(true)
+        .http1_allow_spaces_after_header_name_in_responses(true)
+        .http1_max_headers(1_000)
 }
 
 fn client_builder(
@@ -7864,22 +7872,14 @@ async fn execute_streaming_http_exchange(
     } = unanswered
         .answered()
         .with_heard(state.config.body_preview_bytes);
-    if let Some(as_written) = &as_written {
-        match &send_result {
-            // The server chose HTTP/2, which has names in lower case only.
-            Ok(response) if response.version() == Version::HTTP_2 => {
-                request_capture.headers = over_http2;
-                notes.extend(left_out);
-            }
-            Ok(_) => {}
-            Err(_) => {
-                let began = as_written.answer_began();
-                notes.extend(began.map(|line| format!("The answer began with {line:?}.")));
-            }
-        }
-    }
+    let came = what_came(&send_result, as_written.as_ref());
     let answered_over_h2 = |response: &reqwest::Response| response.version() == Version::HTTP_2;
     if send_result.as_ref().is_ok_and(answered_over_h2) {
+        if as_written.is_some() {
+            // The server chose HTTP/2, which has names in lower case only.
+            request_capture.headers = over_http2;
+            notes.extend(left_out);
+        }
         notes.extend(authority);
     }
     if sent_again {
@@ -8099,6 +8099,7 @@ async fn execute_streaming_http_exchange(
                 Some(Version::HTTP_11),
             );
             record.id = record_id;
+            add_what_came(&mut record, came);
             store_record_and_scan(
                 &state,
                 &session,
@@ -8951,20 +8952,16 @@ async fn execute_http_exchange_with_rules(
         }
     }
 
-    match &send_result {
+    if send_result
+        .as_ref()
+        .is_ok_and(|response| response.version() == Version::HTTP_2)
+    {
         // The server chose HTTP/2, which has names in lower case only.
-        Ok(response) if response.version() == Version::HTTP_2 => {
-            request_capture.headers = over_http2;
-            note_left_out_over_http2(&mut notes, &request_headers, &outbound_headers);
-        }
-        Ok(_) => {}
-        Err(_) => {
-            if let Some(line) = as_written.as_ref().and_then(AsWritten::answer_began) {
-                notes.push(format!("The answer began with {line:?}."));
-            }
-        }
+        request_capture.headers = over_http2;
+        note_left_out_over_http2(&mut notes, &request_headers, &outbound_headers);
     }
-    let exchange = finish_buffered_http_exchange(
+    let came = what_came(&send_result, as_written.as_ref());
+    let mut exchange = finish_buffered_http_exchange(
         state,
         session,
         request,
@@ -8985,6 +8982,7 @@ async fn execute_http_exchange_with_rules(
         response_rules,
     )
     .await;
+    add_what_came(&mut exchange.record, came);
     // The answer is read, and the caller makes the row of it.
     if let Some(unanswered) = unanswered {
         unanswered.answered();
@@ -9887,6 +9885,32 @@ fn synthetic_error_response_for_method(
         state.config.body_preview_bytes,
     );
     (response, capture)
+}
+
+/// Stands in the row of an answer that could not be read, before what the
+/// server sent. What stands before it is Sniper's own.
+pub(crate) const WHAT_CAME: &str = "\n\nThe server sent:\n\n";
+
+/// What a server sent, where no answer could be made of it.
+fn what_came(
+    sent: &std::result::Result<reqwest::Response, reqwest::Error>,
+    as_written: Option<&AsWritten>,
+) -> Option<Vec<u8>> {
+    let error = sent.as_ref().err()?;
+    match as_written {
+        Some(as_written) => as_written.answer_began(),
+        None => error.answer_began(),
+    }
+}
+
+/// Puts what the server sent under Sniper's own answer, in the row alone. The
+/// client does not get it: a page could read a cookie there that is kept from
+/// scripts.
+fn add_what_came(record: &mut TransactionRecord, came: Option<Vec<u8>>) {
+    if let (Some(response), Some(came)) = (&mut record.response, came) {
+        response.body_preview += &[WHAT_CAME, &String::from_utf8_lossy(&came)].concat();
+        response.body_size = response.body_preview.len();
+    }
 }
 
 struct DroppedExchange {

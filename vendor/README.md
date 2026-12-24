@@ -19,9 +19,10 @@ Changing escaping is not an equivalent fix.
 
 ## Local changes
 
-Four files differ from the published source, `src/as_written.rs` and
-`src/held.rs` are added, and each place is marked with `Sniper`: `src/async_impl/request.rs`,
-`src/async_impl/client.rs`, `src/connect.rs` and `src/lib.rs`.
+Five files differ from the published source, `src/answer.rs`,
+`src/as_written.rs` and `src/held.rs` are added, and each place is marked with
+`Sniper`: `src/async_impl/request.rs`, `src/async_impl/client.rs`,
+`src/connect.rs`, `src/error.rs` and `src/lib.rs`.
 
 ### The target
 
@@ -66,7 +67,7 @@ not valid. So the connector wraps an HTTP/1 connection in `AsWrittenConn`
 (`src/as_written.rs`), which drops the bytes hyper writes and sends `request`
 in their place. Everything before and after stays reqwest's: DNS overrides,
 proxies and their CONNECT, TLS, timeouts, and reading the answer. `answer` gets
-the first 256 bytes that come back, for an answer hyper refuses to read. A
+the first 16 KB that come back, for an answer hyper refuses to read. A
 connection that ALPN made HTTP/2 is not wrapped. A write that fails is no
 error, so that an answer sent before the end of the request is still read.
 
@@ -82,6 +83,17 @@ comes back. Sniper keeps the end of a request back with it, until the others tha
 are to arrive at the same moment are there (`src/at_once.rs`). An error from a
 `Holds` ends the connection. A write that fails does not, so that an answer sent
 before the end of the request is still read. Only Replay's Send at once sets it.
+
+### An answer that cannot be read
+
+hyper refuses an answer whose head is not clean, and drops what it read of it.
+Each HTTP/1 connection is wrapped in `AnswerConn` (`src/answer.rs`), which keeps
+the first 16 KB since the last request, and `Error::answer_began()` gives them
+for an answer whose head could not be read or did not end. Only Sniper's row
+shows them. A connection that ALPN made HTTP/2 is not wrapped.
+
+`ClientBuilder::http1_max_headers(max)` passes hyper's own setting on, which
+reqwest does not: hyper takes 100 headers.
 
 ### The case of header names
 
@@ -114,7 +126,7 @@ passes it on, so that the client knows whether it can send the request again.
    dependency changes. Update this provenance and review the complete upstream
    source diff, including redirect/retry ordering.
 4. Run `cargo test --release --test raw_request_target_transport --test
-   request_as_written --test at_once`, the normal
+   request_as_written --test at_once --test proxy_capture`, the normal
    release suite, and `python tests/raw_request_target_smoke.py target/release`
    against rebuilt binaries. The latter covers running-instance HTTP, HTTPS
    MITM, Replay, capture/wire equality, request bodies/headers, redirects and

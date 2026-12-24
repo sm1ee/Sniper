@@ -227,6 +227,11 @@ static PART: LazyLock<Regex> = LazyLock::new(|| {
     let part = r#"(?i)[ ;]name=\\*"([^"\\\r\n]+)\\*"(?:\r?\n|\\r\\n){2}"#;
     Regex::new(part).expect("a valid pattern")
 });
+/// A cookie that a head sets, where it stands in a text: whatever its name is.
+static SET_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+    let cookie = r#"(?i)set-cookie[ \t]*:[ \t]*[^=;\s]*=([^;\s"\\]{8,})"#;
+    Regex::new(cookie).expect("a valid pattern")
+});
 /// The end of a value in a URL that is in another, by how deep it is encoded.
 static ENCODED_END: LazyLock<Regex> =
     LazyLock::new(|| Regex::new("(?i)%((?:25)*)(?:26|23|3B)").expect("a valid pattern"));
@@ -443,6 +448,12 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             found.push(from..from + end);
         }
     }
+    for cookie in SET_COOKIE.captures_iter(text) {
+        let value = cookie.get(1).expect("a value");
+        if !says_nothing(value.as_str(), false) {
+            found.push(value.range());
+        }
+    }
     // The end of a value whose name was cut off.
     for (at, cut) in text.match_indices(CUT) {
         let from = at + cut.len();
@@ -625,6 +636,8 @@ mod tests {
             "user%5Bpassword%5D=<>&x=1",
             "grant_type=password&client_secret=<>",
             "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\n<>\r\n--b--",
+            // The head of an answer that could not be read.
+            "HTTP/1.1 302 Found\r\nno header\r\nSet-Cookie: c=<>; HttpOnly\r\nX-A: 1\r\n",
         ] {
             let text = text.replace("<>", HEX);
             assert_eq!(told(&text), [HEX], "{text}");
