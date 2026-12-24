@@ -2957,13 +2957,20 @@ async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
 
     // A free one needs nobody, and takes the number the person sees.
     let note = json!({
-        "operation": "capture.http.annotate", "input": { "id": 1, "note": "Look at this" },
+        "operation": "capture.http.annotate", "input": { "id": "1", "note": "Look at this" },
     });
     tools.call("action", note).await.unwrap();
     assert_eq!(
         fixture.get("/api/transactions").await[0]["has_user_note"],
         true
     );
+    let help = json!({ "operation": "capture.http.annotate" });
+    let help = tools.call("action_help", help).await.unwrap();
+    assert!(help.contains("The captured request, by its ID"), "{help}");
+    // The id of a template is a name, and may be digits alone.
+    let template = json!({ "operation": "templates.get", "input": { "id": "77" } });
+    let error = tools.call("action", template).await.unwrap_err();
+    assert!(error.contains("404"), "asked for by its name: {error}");
 
     // Nothing keeps a color that is replaced, as with a note. Look only adds
     // the first one, and replaces none.

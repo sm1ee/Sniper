@@ -2959,6 +2959,7 @@ struct HistorySearchArgs {
 
 #[derive(Args, Debug, Serialize)]
 struct HistoryAnnotateArgs {
+    /// The captured request, by its ID.
     #[arg(long)]
     id: Uuid,
     #[arg(long)]

@@ -1010,7 +1010,10 @@ impl Tools {
         if Value::Object(input.clone()).to_string().contains(HIDDEN) {
             bail!("a hidden value cannot be given here: leave the field out");
         }
-        self.name_ids(&mut input).await?;
+        // The id of a template is a name, which may be digits alone.
+        if !operation.starts_with("templates.") {
+            self.name_ids(&mut input).await?;
+        }
         let properties = &spec.input_schema["properties"];
         if properties.get("session_id").is_some() {
             input.insert("session_id".to_string(), json!(self.session));
@@ -1176,6 +1179,7 @@ impl Tools {
 
     /// The numbers the person sees, as the ids the operations take.
     async fn name_ids(&self, input: &mut serde_json::Map<String, Value>) -> Result<()> {
+        let number = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
         for (name, value) in input {
             match name.as_str() {
                 "id" | "ids" | "transaction_id" => {
@@ -1184,17 +1188,14 @@ impl Tools {
                         value => std::slice::from_mut(value),
                     };
                     for value in values {
-                        if let Some(number) = value.as_u64() {
+                        if let Some(number) = number(value) {
                             *value = json!(self.record(number).await?.id);
                         }
                     }
                 }
                 "tab_id" => {
-                    let number = value
-                        .as_u64()
-                        .or_else(|| value.as_str()?.parse().ok())
-                        .and_then(|number| usize::try_from(number).ok());
-                    if let Some(number) = number {
+                    let number = number(value).map(usize::try_from);
+                    if let Some(Ok(number)) = number {
                         let tab = self.tab(|tab| tab.sequence == number).await?;
                         let (_, tab) =
                             tab.with_context(|| format!("there is no Replay tab {number}"))?;
