@@ -3,6 +3,7 @@
 //! answer needs the step, the count and the reason.
 use std::{path::PathBuf, sync::Arc};
 
+use axum::response::IntoResponse;
 use serde_json::{json, Value};
 use sniper::{config::AppConfig, state::AppState};
 use tokio::task::JoinHandle;
@@ -16,6 +17,11 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::behind(|api| api).await
+    }
+
+    /// The API as `changed` lets it through.
+    async fn behind(changed: fn(axum::Router) -> axum::Router) -> Self {
         let dir = std::env::temp_dir().join(format!("sniper-run-answers-{}", Uuid::new_v4()));
         let state = Arc::new(
             AppState::new(AppConfig {
@@ -30,7 +36,7 @@ impl Fixture {
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
-        let router = sniper::api::router(state);
+        let router = changed(sniper::api::router(state));
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         std::fs::create_dir_all(&dir).unwrap();
         Self { dir, api, server }
@@ -164,6 +170,65 @@ async fn a_failed_attack_tells_what_was_sent_from_what_was_not() {
         assert_eq!(attack["result_count"], 2, "{attack}");
         assert_eq!(attack["failed_count"], 1, "{attack}");
     }
+}
+
+const PARTLY: &str =
+    "This operation may have partially applied; inspect current state before retrying.";
+
+// Each typing error said that it may have partially applied, and whoever reads
+// that each time does not look where it is true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_server_refuses_is_not_said_to_be_applied_in_part() {
+    let fixture = Fixture::start().await;
+    let slow = axum::Router::new().fallback(|| async {
+        tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+    });
+    fixture.prepare_attack(slow, &["a"]).await;
+    let run = ["fuzzer", "run", "--async", "--yes"];
+    let nobody = Uuid::new_v4().to_string();
+    let forward = ["capture", "intercept", "forward", "--yes", "--id"];
+    for (args, status, why) in [
+        (
+            [&run[..], &["--stop-on-regex", "("]].concat(),
+            400,
+            "not a valid regex",
+        ),
+        ([&forward[..], &[&nobody]].concat(), 404, "404"),
+        (run.to_vec(), 0, ""),
+        (run.to_vec(), 409, "already running"),
+    ] {
+        let (exit, answer) = fixture.command(&args).await;
+        if status == 0 {
+            assert_eq!(exit, 0, "{answer}");
+            continue;
+        }
+        let error = &answer["error"];
+        assert_eq!(error["details"]["status"], status, "{answer}");
+        assert!(error["message"].as_str().unwrap().contains(why), "{answer}");
+        assert_eq!(error["hint"], Value::Null, "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attack_whose_end_cannot_be_read_is_said_to_be_started() {
+    let fixture = Fixture::behind(|api| {
+        let gone = |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            let path = request.uri().path();
+            if request.method() == "GET" && path.starts_with("/api/fuzzer/attacks/") {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            }
+            next.run(request).await
+        };
+        api.layer(axum::middleware::from_fn(gone))
+    })
+    .await;
+    fixture.prepare_attack(axum::Router::new(), &["a"]).await;
+    let (exit, answer) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(exit, 5, "{answer}");
+    let error = &answer["error"];
+    assert_eq!(error["hint"], PARTLY, "{answer}");
+    let (_, list) = fixture.command(&["fuzzer", "list"]).await;
+    assert_eq!(error["details"]["attack_id"], list[0]["id"], "{answer}");
 }
 
 // Marking a value in the body of a captured request made its right

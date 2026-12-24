@@ -254,6 +254,19 @@ impl Fixture {
         }
     }
 
+    /// The error that `sniper-cli findings retest` gives.
+    async fn retest_by_cli(&self, id: Uuid) -> Value {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+            .env("SNIPER_DATA_DIR", &self.dir)
+            .args(["--output", "compact", "--api", &self.api])
+            .args(["findings", "retest", "--yes", "--id", &id.to_string()])
+            .output()
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        answer["error"].clone()
+    }
+
     async fn says(&self, id: Uuid) -> String {
         let finding = self.state.session().await.scanner.get(id).await.unwrap();
         let finding = serde_json::to_value(finding).unwrap();
@@ -611,6 +624,11 @@ async fn a_request_that_can_change_something_goes_once_and_only_for_the_person()
         told,
         "DELETE can change something each time it is sent. Confirm that it goes out once more."
     );
+    // For the CLI the confirmation is a flag, and nothing was sent yet.
+    let error = fixture.retest_by_cli(id).await;
+    let message = error["message"].as_str().unwrap();
+    assert!(message.ends_with("once more. Add --once to send it once."));
+    assert_eq!(error["hint"], Value::Null, "{error}");
     assert_eq!(fixture.seen().len(), 0);
 
     let told = fixture.retest(None, id, "&once=true").await.unwrap();
@@ -957,6 +975,13 @@ async fn the_control_tells_a_repair_from_a_server_that_fails() {
             Err(why) => why,
         };
         assert_eq!(told, says, "{cookie} {captured:?} {now:?}");
+        // The same status as a refusal, but the requests went out.
+        if says.starts_with("The server answered") {
+            let error = fixture.retest_by_cli(id).await;
+            assert_eq!(error["details"]["status"], 409, "{error}");
+            let hint = error["hint"].as_str().unwrap();
+            assert!(hint.contains("may have partially applied"), "{hint}");
+        }
     }
 }
 

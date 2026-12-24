@@ -100,6 +100,10 @@ struct FindingRetestArgs {
     once: bool,
 }
 
+/// How `Plan::refuses` in src/recheck.rs ends for a person.
+const RETEST_ASKS: &str = "Confirm that it goes out once more.";
+const RETEST_ONCE: &str = "Add --once to send it once.";
+
 #[derive(Debug, Clone, Args, Serialize)]
 struct HistoryCompareArgs {
     /// The record whose response came first.
@@ -15574,7 +15578,13 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 }
                 return print_json(&async_output);
             }
-            let record = wait_for_fuzzer_attack(&api, started.id, workspace.session_id).await?;
+            let ended = wait_for_fuzzer_attack(&api, started.id, workspace.session_id).await;
+            let record = ended.map_err(|error| {
+                cli_partial_apply_error(
+                    format!("the attack was started, but its end could not be read: {error}"),
+                    json!({ "attack_id": started.id, "session_id": workspace.session_id }),
+                )
+            })?;
 
             let mut record_value =
                 serde_json::to_value(&record).context("failed to inspect JSON status")?;
@@ -17774,7 +17784,15 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
         FindingsCommand::Retest(args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
             let path = finding_retest_path(&args, Some(session_id));
-            let checked: Checked = api.post_json_long(&path, &json!({})).await?;
+            let checked = api.post_json_long(&path, &json!({})).await;
+            // The server asks what the window asks, and here a flag answers it.
+            let checked: Checked = checked.map_err(|error| {
+                if error.to_string().ends_with(RETEST_ASKS) {
+                    anyhow!("{error} {RETEST_ONCE}")
+                } else {
+                    error
+                }
+            })?;
             print_session_read_json(&checked, session_id)
         }
         FindingsCommand::Hide(ref args) | FindingsCommand::Unhide(ref args) => {
@@ -21227,6 +21245,12 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
         }
     };
 
+    // The server says these before it changes or sends anything. A retest says
+    // 409 too when what it sent told it nothing.
+    let refused = matches!(
+        payload.details["status"].as_u64(),
+        Some(400 | 404 | 409 | 422)
+    ) && (operation != "findings.retest" || payload.message.ends_with(RETEST_ONCE));
     let write_may_have_been_sent = payload.code == "HTTP_STATUS_ERROR"
         || (payload.code == "CLI_ERROR"
             && (payload.message.contains("failed to POST")
@@ -21237,9 +21261,11 @@ fn cli_error_payload(operation: &str, error: &anyhow::Error) -> CliErrorPayload 
         && write_may_have_been_sent
     {
         payload.retryable = false;
-        payload.hint = Some(
-            "This operation may have partially applied; inspect current state before retrying.",
-        );
+        if !refused {
+            payload.hint = Some(
+                "This operation may have partially applied; inspect current state before retrying.",
+            );
+        }
         if let Some(details) = payload.details.as_object_mut() {
             details.insert("idempotent".to_string(), json!(false));
         }
