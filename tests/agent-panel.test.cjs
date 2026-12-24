@@ -1746,6 +1746,17 @@ test("a Markdown file is shown as an answer is, and nothing in it becomes markup
   assert.equal(shown.all((node) => node.className === "agent-number")[0].textContent, "#12");
 });
 
+// Nobody can see it there: its host would learn what was read here.
+test("a Markdown file leaves out a picture of another host, and only that", async () => {
+  const source = "One ![The page](https://shop.example.com/logo.png) two\n\n![](//example.com/a)\n\n`![a](https://example.com/b)`\n\n![Shot](#12)";
+  const { shown } = await shownOf("report.md", source);
+  assert.deepEqual(shown.children.map((node) => node.textContent), ["One  two", "![a](https://example.com/b)", "![Shot](#12)"]);
+  // An answer keeps the words: they are what the agent said.
+  const f = fixture();
+  f.say([you(1), { id: 2, kind: "answer", text: "![The page](https://shop.example.com/logo.png)" }], { working: false });
+  assert.match(f.shown()[1], /^!\[The page\]\(https/);
+});
+
 test("a table is shown as one, as far as it can be read", async () => {
   const cells = ({ shown }) => shown.all((node) => node.tag === "tr").map((row) => row.children.map((cell) => cell.textContent));
   const quoted = await shownOf("hosts.csv", 'name,"no, te"\r\n"a ""b""","two\nlines"\r\n\r\n,<b>\n"open, to the end');

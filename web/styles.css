@@ -1763,14 +1763,35 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   white-space: pre-wrap;
 }
 
+.file-backdrop .modal-body:has(> .agent-table) {
+  padding: 0;
+}
+
 .file-backdrop .modal-body > .agent-table {
   overflow: visible;
 }
 
+/* As the tables of the screens, from edge to edge. */
+.file-backdrop .modal-body > .agent-table > table {
+  width: 100%;
+  font-size: var(--font-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.file-backdrop .modal-body > .agent-table :is(th, td) {
+  padding: 6px 12px;
+}
+
+.file-backdrop .modal-body > .agent-table :is(th, td):first-child {
+  padding-left: 18px;
+}
+
 .file-backdrop .modal-body > .agent-table th {
   position: sticky;
-  top: -16px;
-  background: var(--panel);
+  top: 0;
+  background: var(--table-head-top);
+  color: var(--text-soft);
+  font-weight: 500;
 }
 
 .file-says {

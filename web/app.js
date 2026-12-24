@@ -13126,7 +13126,7 @@ function showFile({ name, text, url, shown, says = "" }) {
   const part = (of) => card.querySelector(of);
   let view = shown;
   if (!view) {
-    const { html, draws } = sandboxedResponseDocument(text);
+    const { html, draws } = sandboxedResponseDocument(text, { ownPicturesOnly: true });
     view = document.createElement("iframe");
     view.className = "render-frame";
     view.title = name;
@@ -17906,9 +17906,11 @@ async function downloadResponseBody(response, url) {
 // stylesheets that way; without it every <link> is gone before CSP applies.
 const RESPONSE_RENDER_CSP = "default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline' data:";
 
-function sandboxedResponseDocument(html) {
+function sandboxedResponseDocument(html, { ownPicturesOnly = false } = {}) {
   const doc = new DOMParser().parseFromString(html, "text/html");
   sanitizeRenderDocument(doc);
+  // The frame loads no other, and would show the mark of a broken one.
+  if (ownPicturesOnly) doc.querySelectorAll('img:not([src^="data:" i])').forEach((image) => image.remove());
   return { html: serializeRenderDocument(doc), draws: Boolean(doc.body && renderDocumentDraws(doc.body)) };
 }
 

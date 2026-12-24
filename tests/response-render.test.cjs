@@ -153,13 +153,21 @@ test("text and elements that draw without scripts are found at any depth", () =>
 });
 
 test("the sandboxed document says whether it draws anything", () => {
+  const left = [];
   const c = withDrawnElements(loadFunctions(["sandboxedResponseDocument", "renderDocumentDraws"], {
-    DOMParser: class { parseFromString(html) { return { html, body: html === "shell" ? scriptShell() : element("body", [text("Hi")]) }; } },
+    DOMParser: class { parseFromString(html) {
+      return { html, body: html === "shell" ? scriptShell() : element("body", [text("Hi")]),
+        querySelectorAll: (of) => [{ remove: () => left.push(of) }] };
+    } },
     sanitizeRenderDocument() {},
     serializeRenderDocument: (doc) => `safe:${doc.html}`,
   }));
   assert.deepEqual({ ...c.sandboxedResponseDocument("shell") }, { html: "safe:shell", draws: false });
   assert.deepEqual({ ...c.sandboxedResponseDocument("page") }, { html: "safe:page", draws: true });
+  // Render can load the pictures of a page; a file has no page they are of.
+  assert.deepEqual(left, []);
+  c.sandboxedResponseDocument("page", { ownPicturesOnly: true });
+  assert.deepEqual(left, ['img:not([src^="data:" i])']);
 });
 
 // Render with a fake DOM: only what renderResponsePreview touches.
@@ -211,7 +219,7 @@ function fileView(name, text, { shown = null, says, draws = true } = {}) {
   const { showFile } = loadFunctions(["showFile", "openAgentView"], {
     document: { createElement: (tag) => new Element(tag) },
     openOneUseDialog(backdrop) { calls.push(backdrop); return () => calls.push("close"); },
-    sandboxedResponseDocument: (html) => ({ html: `safe:${html}`, draws }),
+    sandboxedResponseDocument: (html, { ownPicturesOnly }) => ({ html: ownPicturesOnly && `safe:${html}`, draws }),
     copyTextToClipboard: async (words) => { calls.push("copy " + words); },
     showToast: (words) => calls.push(words),
     handleWorkspaceActionError: assert.fail,

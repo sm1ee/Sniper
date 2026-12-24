@@ -126,9 +126,13 @@
 
   // `number`, `picture` and `code` make the nodes of a request's number, of the
   // picture it got, and of a block of code, where these do something. `code`
-  // also gets the word after the fence, and whether the block is whole.
-  function prose(text, make, { number, picture, code = (text) => make("pre", "", text) } = {}) {
-    const words = (text) => inline(text, make, { number, picture });
+  // also gets the word after the fence, and whether the block is whole. A file
+  // is a page of its own: a picture of another host, which is not loaded, is no
+  // part of it.
+  function prose(text, make, { number, picture, code = (text) => make("pre", "", text), isFile } = {}) {
+    const words = (text) => inline(isFile
+      ? text.replace(/`[^`\n]+`|!\[[^[\]\n]*\]\((?!#)[^()\n]*\)/g, (part) => (part[0] === "`" ? part : ""))
+      : text, make, { number, picture });
     const lines = text.split("\n"), blocks = [];
     // A bar that belongs to a cell is written with a backslash.
     const cells = (line) => line.trim().replace(/\\\|/g, "\0").replace(/^\||\|$/g, "").split("|")
@@ -136,7 +140,8 @@
     // The lists the last item was in, the outermost first.
     let lists = [], paragraph = [];
     const endParagraph = () => {
-      if (paragraph.length) blocks.push(make("p", "", words(paragraph.join("\n"))));
+      const parts = words(paragraph.join("\n"));
+      if (parts.length) blocks.push(make("p", "", parts));
       paragraph = [];
     };
     for (let at = 0; at < lines.length; at += 1) {
@@ -615,7 +620,7 @@
       if (["csv", "tsv"].includes(ending)) return table(rowsOf(text, ending === "csv" ? "," : "\t"));
       if (text.length > READ_FOR_LOOKS) return { shown: make("div", "agent-code", [make("pre", "", text)]) };
       if (["md", "markdown"].includes(ending)) {
-        return { shown: make("div", "agent-agent", prose(text, make, answers({ images: new Map(), blocks: [] }))) };
+        return { shown: make("div", "agent-agent", prose(text, make, { ...answers({ images: new Map(), blocks: [] }), isFile: true })) };
       }
       if (ending === "svg") return { shown: drawing(text) };
       const kept = {};
