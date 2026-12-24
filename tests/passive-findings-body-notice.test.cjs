@@ -20,7 +20,7 @@ function savedRecord(side, message) {
 
 function expectedHead(side) {
   return side === "request"
-    ? "POST /saved HTTP/1.1\nhost: example.com\nx-example: saved  "
+    ? "POST /saved HTTP/1.1\nx-example: saved  "
     : "HTTP/2 200\nx-example: saved  ";
 }
 
@@ -56,7 +56,7 @@ for (const side of ["request", "response"]) {
 test("a finding's request keeps the Cookie lines of HTTP/1.1 and joins the cookie fields of HTTP/2", () => {
   const cookies = { headers: [{ name: "Cookie", value: "role=user" }, { name: "Cookie", value: "role=admin" }] };
   assert.equal(c.buildFindingsRawMessage(savedRecord("request", cookies), "request"),
-    "POST /saved HTTP/1.1\nhost: example.com\nCookie: role=user\nCookie: role=admin");
+    "POST /saved HTTP/1.1\nCookie: role=user\nCookie: role=admin");
   assert.equal(c.buildFindingsRawMessage({ ...savedRecord("request", cookies), http_version: "HTTP/2" }, "request"),
     "POST /saved HTTP/2\nhost: example.com\ncookie: role=user; role=admin");
 });

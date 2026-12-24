@@ -29,7 +29,7 @@ function record(side, message) {
 }
 
 function head(side) {
-  return side === "request" ? "POST /saved HTTP/1.1\nhost: example.com" : "HTTP/2 200";
+  return side === "request" ? "POST /saved HTTP/1.1" : "HTTP/2 200";
 }
 
 function dumpBytes(text) {

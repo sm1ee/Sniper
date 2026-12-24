@@ -31850,9 +31850,8 @@ function buildRawRequestHead(record) {
     : `${record.method} ${record.path || "/"} ${httpVer}`;
   const request = record.request || {};
   const merged = mergeHeaders(request.headers, httpVer);
-  // Ensure a host header is present — the proxy stores the host separately
-  // and some tunnelled HTTPS requests omit Host from the captured headers.
-  if (record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
+  // HTTP/2 has it in :authority. An HTTP/1.x request without one went out so.
+  if (/^HTTP\/2/i.test(httpVer) && record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
     merged.unshift({ name: "host", value: record.host });
   }
   const headers = merged
@@ -32112,7 +32111,7 @@ function buildFindingsRawMessage(record, side) {
       : `${record.method} ${record.path || "/"} ${httpVer}`;
     const request = record.request || {};
     const merged = mergeHeaders(request.headers, httpVer);
-    if (record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
+    if (/^HTTP\/2/i.test(httpVer) && record.host && !merged.some((h) => headerNameEquals(h, "host"))) {
       merged.unshift({ name: "host", value: record.host });
     }
     const headers = merged.map((h) => `${h.name}: ${h.value}`).join("\n");
@@ -32513,10 +32512,11 @@ function editableRequestFromRecord(record) {
 function buildEditableRawRequest(request, binarySafe = false, { bytes = false, opened = request } = {}) {
   const source = request || {};
   const headers = normalizedHeaders(source.headers);
-  if (!headers.some((header) => headerNameEquals(header, "host")) && source.host) {
+  const httpVer = source.http_version || "HTTP/1.1";
+  // As `buildRawRequestHead`: what went out without a Host is sent again so.
+  if (/^HTTP\/2/i.test(httpVer) && source.host && !headers.some((header) => headerNameEquals(header, "host"))) {
     headers.unshift({ name: "host", value: source.host });
   }
-  const httpVer = source.http_version || "HTTP/1.1";
   const head = `${source.method || "GET"} ${source.path || "/"} ${httpVer}`;
   // Preserve header order, casing, and duplicate headers (including repeated
   // Cookie headers) verbatim in editable drafts instead of collapsing them.
