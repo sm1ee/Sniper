@@ -162,6 +162,12 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+The window and other commands save the workspace too, with its Replay tabs.
+`replay send` tries again when one of them did, and fails with `WORKSPACE_CONFLICT`
+only when its own tab changed; nothing was sent then. When the request went out and
+its tab could not be saved, the code is `PARTIAL_APPLY` and the answer is in
+`error.details.record`. Do not send it again for that.
+
 ## Findings and the event log
 
 The `findings` and `event-log` commands but `findings retest`, `check-inputs`, `hide`

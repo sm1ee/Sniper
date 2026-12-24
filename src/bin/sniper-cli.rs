@@ -4881,6 +4881,16 @@ async fn load_workspace_state(
         .await
 }
 
+/// How often to try while others save the workspace. Each try that fails is a
+/// save of theirs that got through.
+const WORKSPACE_TRIES: usize = 20;
+
+/// Those that wait for each other would come back at the same moment without it.
+async fn pause_after_conflict() {
+    let pause = 20 + rand::random::<u64>() % 180;
+    tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+}
+
 /// Saves one change of the workspace. The window saves it too, and so does any
 /// other `sniper-cli`, so when one did in between, the change is made again on
 /// what it saved. Giving up does not say to try again: the change can be what
@@ -4890,12 +4900,12 @@ async fn change_workspace<T>(
     session_id: Option<Uuid>,
     change: impl Fn(&mut WorkspaceStateSnapshot) -> Result<T>,
 ) -> Result<T> {
-    for _ in 0..5 {
+    for _ in 0..WORKSPACE_TRIES {
         let mut workspace = load_workspace_state(api, session_id).await?;
         let result = change(&mut workspace)?;
         match post_workspace_state(api, &mut workspace, session_id).await {
             Ok(_) => return Ok(result),
-            Err(error) if is_workspace_conflict(&error) => continue,
+            Err(error) if is_workspace_conflict(&error) => pause_after_conflict().await,
             Err(error) => return Err(error),
         }
     }
@@ -5032,7 +5042,7 @@ struct RuntimeUpdatePayload {
     block_out_of_scope: Option<bool>,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Serialize)]
 struct ReplaySendPayload {
     session_id: Option<Uuid>,
     expected_active_session_id: Option<Uuid>,
@@ -15273,23 +15283,46 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             print_json(&sent)
         }
         ReplayCommand::Send(args) => {
-            let workspace = load_workspace_state(&api, args.session_id).await?;
-            let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
-            ensure_http_replay_tab(tab, &args.tab_id)?;
-            let (request, target, http_version) = replay_tab_request(tab)?;
-            let payload = ReplaySendPayload {
-                session_id: workspace.session_id,
-                expected_active_session_id: expected_active_session_for_implicit_write(
-                    &workspace,
-                    args.session_id,
-                ),
-                expected_workspace_revision: Some(workspace.revision),
-                request: request.clone(),
-                target: target.clone(),
-                source_transaction_id: tab.source_transaction_id,
-                http_version,
+            let mut workspace = load_workspace_state(&api, args.session_id).await?;
+            let read = |workspace: &WorkspaceStateSnapshot| {
+                let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
+                ensure_http_replay_tab(tab, &args.tab_id)?;
+                let (request, target, http_version) = replay_tab_request(tab)?;
+                Ok::<_, anyhow::Error>(ReplaySendPayload {
+                    session_id: workspace.session_id,
+                    expected_active_session_id: expected_active_session_for_implicit_write(
+                        workspace,
+                        args.session_id,
+                    ),
+                    expected_workspace_revision: Some(workspace.revision),
+                    request,
+                    target,
+                    source_transaction_id: tab.source_transaction_id,
+                    http_version,
+                })
             };
-            let replay_result = api.send_replay(&payload, None).await?;
+            let mut payload = read(&workspace)?;
+            let mut tries = 1;
+            let replay_result = loop {
+                match api.send_replay(&payload, None).await {
+                    // The server sends nothing of a workspace that somebody saved
+                    // since. Often that was another tab, or only the layout.
+                    Err(error) if tries < WORKSPACE_TRIES && is_workspace_conflict(&error) => {
+                        tries += 1;
+                        pause_after_conflict().await;
+                        workspace = load_workspace_state(&api, workspace.session_id).await?;
+                        let now = read(&workspace)?;
+                        payload.expected_workspace_revision = now.expected_workspace_revision;
+                        if now != payload {
+                            bail!(
+                                "the tab changed while it was read, so nothing was sent: {error}"
+                            );
+                        }
+                    }
+                    sent => break sent?,
+                }
+            };
+            let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
             let (record, replay_error) = match replay_result {
                 ReplaySendApiResult::Success(record) => (record, None),
                 ReplaySendApiResult::StoredError(body) => {
@@ -15304,8 +15337,8 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                 store_replay_result(
                     find_replay_tab_mut(&mut workspace.replay, &args.tab_id)?,
                     tab,
-                    request.clone(),
-                    target.as_ref(),
+                    payload.request.clone(),
+                    payload.target.as_ref(),
                     record.clone(),
                     replay_error.clone().unwrap_or_default(),
                 );
@@ -15333,14 +15366,15 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
                     format!("replay failed after storing transaction record: {error}"),
                     output,
                 ))
+            } else if let Some(save_error) = workspace_save_error {
+                let mut output = json!({
+                    "record": record,
+                    "session_id": workspace.session_id,
+                });
+                attach_workspace_save_error(&mut output, &save_error);
+                Err(cli_partial_apply_error(save_error.to_string(), output))
             } else {
-                let output = json_value_with_session_and_workspace_save_error(
-                    &record,
-                    workspace.session_id,
-                    workspace_save_error.as_ref(),
-                )?;
-                print_json(&output)?;
-                Ok(())
+                print_json_with_session(&record, workspace.session_id)
             }
         }
     }
