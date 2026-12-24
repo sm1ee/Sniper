@@ -437,3 +437,103 @@ async fn a_file_for_each_position_is_sent_line_by_line() {
     let (_, record) = fixture.command(&ram).await;
     assert_eq!(paths(&record), ["ann", "ben", "zoe"], "{record}");
 }
+
+// `Host` is what is sent, and not where it goes: a draft or a step that has a
+// server keeps it, as a Replay tab does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_changed_host_is_asked_of_the_same_server() {
+    let fixture = Fixture::start().await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hosts = Arc::clone(&seen);
+    let target = axum::Router::new().fallback(move |headers: axum::http::HeaderMap| {
+        let host = headers["host"].to_str().unwrap().to_string();
+        hosts.lock().unwrap().push(host);
+        async { "" }
+    });
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = upstream.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(upstream, target).await });
+    let arrived = || std::mem::take(&mut *seen.lock().unwrap());
+    let set = async |host: &str, more: &[&str]| {
+        let file = fixture.dir.join("template.txt");
+        std::fs::write(&file, format!("GET /§a§ HTTP/1.1\r\nHost: {host}\r\n\r\n")).unwrap();
+        let file = file.to_str().unwrap();
+        let set = ["fuzzer", "set-template", "--yes", "--request-file", file];
+        let (exit, answer) = fixture.command(&[&set[..], more].concat()).await;
+        assert_eq!(exit, 0, "{answer}");
+        answer
+    };
+    let run = async || {
+        let (exit, answer) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+        assert_eq!(exit, 0, "{answer}");
+    };
+
+    // A server that was given before.
+    let port = server.port().to_string();
+    let given = ["--scheme", "http", "--host", "127.0.0.1", "--port", &port];
+    let answer = set("shop.example.com", &given).await;
+    assert_eq!(answer.get("warnings"), None, "it was named");
+    let payloads = ["fuzzer", "set-payloads", "--payload", "one", "--yes"];
+    assert_eq!(fixture.command(&payloads).await.0, 0);
+    run().await;
+    let answer = set("other.example.com", &[]).await;
+    let warning =
+        format!("The draft still goes to http://{server}. Name another server with --host.");
+    assert_eq!(answer["warnings"], json!([warning]));
+    run().await;
+    set("§third§.example.com", &["--scheme", "http"]).await;
+    run().await;
+    assert_eq!(
+        arrived(),
+        ["shop.example.com", "other.example.com", "one.example.com"]
+    );
+
+    // The one of a captured request, which its own Host names.
+    let own = server.to_string();
+    set(&own, &given).await;
+    run().await;
+    let list = ["capture", "http", "list", "--limit", "1"];
+    let (_, rows) = fixture.command(&list).await;
+    let id = rows[0]["id"].as_str().unwrap();
+    let from = ["fuzzer", "set-template", "--transaction-id", id, "--yes"];
+    assert_eq!(fixture.command(&from).await.0, 0);
+    let answer = set(&own, &[]).await;
+    assert_eq!(answer.get("warnings"), None, "its Host says it");
+    set("fourth.example.com", &[]).await;
+    run().await;
+    assert_eq!(arrived(), [&own, "fourth.example.com"]);
+
+    // One written by hand goes where its Host says, with a scheme or without.
+    set("a.example.com", &["--host", "a.example.com"]).await;
+    let whole = fixture.dir.join("whole.txt");
+    let text = format!("GET http://{own}/§a§ HTTP/1.1\r\nHost: {own}\r\n\r\n");
+    std::fs::write(&whole, text).unwrap();
+    let whole = whole.to_str().unwrap();
+    let whole = ["fuzzer", "set-template", "--request-file", whole, "--yes"];
+    let (_, answer) = fixture.command(&whole).await;
+    assert_eq!(answer["target"], Value::Null, "{answer}");
+    let answer = set("b.example.com", &["--scheme", "http"]).await;
+    assert_eq!(answer["target"], Value::Null, "{answer}");
+    let answer = set("c.example.com", &[]).await;
+    assert_eq!(answer["target"], Value::Null, "{answer}");
+    assert_eq!(answer["base_request"]["host"], "c.example.com");
+
+    // A step of a sequence: `host` is the server, and the header the Host.
+    let (id, _) = fixture.create(&[("One", "/one")]).await;
+    let (_, mut saved) = fixture.command(&["sequence", "get", "--id", &id]).await;
+    let request = &mut saved["steps"][0]["request"];
+    request["host"] = json!(own);
+    for host in ["fifth.example.com", "sixth.example.com"] {
+        saved["steps"][0]["request"]["headers"] = json!([{ "name": "Host", "value": host }]);
+        let file = fixture.dir.join("sequence.json");
+        std::fs::write(&file, saved.to_string()).unwrap();
+        let file = file.to_str().unwrap();
+        let create = ["sequence", "create", "--file", file, "--yes"];
+        assert_eq!(fixture.command(&create).await.0, 0);
+        let run = ["sequence", "run", "--id", &id, "--yes"];
+        let (exit, answer) = fixture.command(&run).await;
+        assert_eq!(exit, 0, "{answer}");
+        saved = fixture.command(&["sequence", "get", "--id", &id]).await.1;
+    }
+    assert_eq!(arrived(), ["fifth.example.com", "sixth.example.com"]);
+}

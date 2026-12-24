@@ -3073,6 +3073,23 @@ async fn a_sequence_step_with_a_whole_url_goes_to_it() {
         assert_eq!(step["target"]["host"], "127.0.0.1", "{steps}");
         assert_eq!(step["target"]["port"], port, "{steps}");
     }
+
+    // And so is the next one, of a step that is saved already.
+    let third = json!({ "Host": "third.example.com" });
+    let save = json!({ "id": id, "name": "Orders",
+        "steps": [{ "step": 3, "headers": third }, { "step": 4, "headers": third }] });
+    let (_, saved) = fixture
+        .asked(&tools, "sequence_save", save, Answer::Send)
+        .await;
+    saved.unwrap();
+    let all = fixture.get("/api/sequences").await;
+    let mut all = all.as_array().unwrap().iter();
+    let steps = &all.find(|sequence| sequence["id"] == id).unwrap()["steps"];
+    for step in steps.as_array().unwrap() {
+        assert_eq!(step["target"]["host"], "127.0.0.1", "{steps}");
+        assert_eq!(step["target"]["port"], port, "{steps}");
+        assert_eq!(step["request"]["host"], "third.example.com", "{steps}");
+    }
 }
 
 // The window and `sniper-cli` said it, and the agent read only "Saved".

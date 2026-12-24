@@ -3791,6 +3791,8 @@ struct FuzzerSetTemplateArgs {
     /// http or https; https unless given, or taken from the captured request
     #[arg(long)]
     scheme: Option<String>,
+    /// The server; the one the draft has unless given. `Host` in the request is
+    /// what is sent to it
     #[arg(long)]
     host: Option<String>,
     #[arg(long)]
@@ -15382,7 +15384,7 @@ async fn handle_saved_replay_tab(
 
 async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
     match command {
-        FuzzerCommand::SetTemplate(args) => {
+        FuzzerCommand::SetTemplate(mut args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
             let (mut base_request, source_transaction_id, request_text) =
                 if args.transaction_id.is_none() {
@@ -15393,6 +15395,29 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     let id = args.transaction_id;
                     resolve_request_source(&api, workspace.session_id, id, None, false).await?
                 };
+            // Another `Host` in a new text is asked of the server the draft has, as
+            // in a Replay tab. A whole URL, or --host, names another.
+            let mut warning = None;
+            let named = |it: &Option<String>| it.as_deref().is_some_and(|it| !it.trim().is_empty());
+            let own = base_request.as_ref();
+            let own = own.filter(|own| args.transaction_id.is_none() && !is_at_its_whole_url(own));
+            if let (Some(own), false) = (own, named(&args.host)) {
+                if let Some(kept) = fuzzer_draft_server(&workspace.fuzzer) {
+                    let port_named = named(&args.port);
+                    let to = normalize_target_inputs(args.scheme, None, args.port, Some(&kept))?;
+                    let host = target_authority(&to);
+                    if !port_named && !request_authorities_equivalent(&host, &own.host, &to.scheme)
+                    {
+                        warning = Some(format!(
+                            "The draft still goes to {}://{host}. Name another server with --host.",
+                            to.scheme
+                        ));
+                    }
+                    args.scheme = Some(to.scheme);
+                    args.host = Some(to.host);
+                    args.port = Some(to.port);
+                }
+            }
             // As replay open does: a raw request takes --scheme as its own.
             let normalized =
                 normalize_target_inputs(args.scheme.clone(), None, None, base_request.as_ref())?;
@@ -15401,6 +15426,10 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                 source_transaction_id,
                 &normalized.scheme,
             );
+            // The request has it now: --scheme alone gives a raw one no server.
+            if args.transaction_id.is_none() && !named(&args.host) && !named(&args.port) {
+                args.scheme = None;
+            }
             let target = fuzzer_target(base_request.as_mut(), args.scheme, args.host, args.port)?;
             let target_request_authority = target
                 .as_ref()
@@ -15422,7 +15451,11 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             workspace.fuzzer.notice.clear();
             workspace.fuzzer.clear_attack_record_reference();
             let snapshot = post_workspace_state(&api, &mut workspace, args.session_id).await?;
-            print_json_with_session(&args.sign_in.shown(&snapshot.fuzzer)?, workspace.session_id)
+            let shown = args.sign_in.shown(&snapshot.fuzzer)?;
+            print_json_with_warnings(
+                &json_value_with_session(&shown, workspace.session_id)?,
+                &warning.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
         }
         FuzzerCommand::SetPayloads(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
@@ -16288,7 +16321,10 @@ async fn handle_sequence(api: ApiClient, command: SequenceCommand) -> Result<()>
             };
             let session_id =
                 sequence_write_session_id(session_id, input.session_id, active_session_id)?;
-            let def = input.definition;
+            let mut def = input.definition;
+            for step in &mut def.steps {
+                keep_step_server(step).with_context(|| format!("sequence step {}", step.label))?;
+            }
             let expected_active_session_id = active_session_id;
             api.post_status(
                 "/api/sequences",
@@ -18058,9 +18094,11 @@ fn next_replay_tab_sequence(replay: &ReplayWorkspaceState) -> Result<usize> {
 }
 
 fn replay_tab_target_as_request(tab: &ReplayTabState) -> Option<EditableRequest> {
-    let scheme = tab.target_scheme.trim();
-    let host = tab.target_host.trim();
-    let port = tab.target_port.trim();
+    target_as_request(&tab.target_scheme, &tab.target_host, &tab.target_port)
+}
+
+fn target_as_request(scheme: &str, host: &str, port: &str) -> Option<EditableRequest> {
+    let (scheme, host, port) = (scheme.trim(), host.trim(), port.trim());
     if scheme.is_empty() || host.is_empty() {
         return None;
     }
@@ -18828,6 +18866,29 @@ fn keep_captured_target(request: &mut EditableRequest) -> Result<Option<RequestT
     let went = normalize_target_inputs(None, None, None, Some(request))?;
     request.host = named;
     build_target_override(&went.scheme, &went.host, &went.port)
+}
+
+/// Another `Host` in a step is asked of the server the step has: its target, or
+/// the `host` of its request.
+fn keep_step_server(step: &mut sniper::sequence::SequenceStep) -> Result<()> {
+    if step.request.host.contains("{{") {
+        return Ok(());
+    }
+    let went = keep_captured_target(&mut step.request)?;
+    step.target = step.target.take().or(went);
+    Ok(())
+}
+
+/// The server a draft has: its target, or the one of the captured request it is
+/// of. One that was written by hand goes where its `Host` says.
+fn fuzzer_draft_server(fuzzer: &FuzzerWorkspaceState) -> Option<EditableRequest> {
+    let target = fuzzer.target.as_ref();
+    if let Some(it) = target.filter(|target| !target.host.contains('§')) {
+        return target_as_request(&it.scheme, &it.host, &it.port);
+    }
+    fuzzer
+        .source_transaction_id
+        .and(fuzzer.base_request.clone())
 }
 
 /// The target of a Fuzzer draft: what the options name, or where the captured
