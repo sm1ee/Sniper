@@ -181,6 +181,6 @@ for(const route of ['menu','keyboard']) {
     const returned=value==='missing'?null:{...record,kind:'tunnel'};
     if(stage==='fetch')f.requests[0].resolve({ok:true,json:async()=>returned});else body.resolve(returned);
     await tick();assertCurrent(f,'failure');
-    assert.match(f.errors[0],value==='missing'?/Selected transaction could not be loaded/:/Tunnel records cannot be sent to Replay/);
+    assert.match(f.errors[0],value==='missing'?/The request could not be loaded/:/Tunnel records cannot be sent to Replay/);
   });
 }

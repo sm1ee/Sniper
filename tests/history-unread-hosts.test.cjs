@@ -23,7 +23,7 @@ function fixture(replies) {
     "sessionQueryPath", "isHttpHistoryVisible", "escapeHtml",
   ], {
     state, unreadHostsTimer: 0,
-    els: { historyUnread: button, historyMeta: { focus() { focused = "requests"; } } },
+    els: { historyUnread: button, searchInput: { focus() { focused = "search"; } } },
     window: { setTimeout: (run) => timers.push(run) },
     document: {
       createElement: () => (menu = {
@@ -168,7 +168,7 @@ test("Pass through adds the host to the list as it is now, and its row goes", as
   assert.match(f.menu.innerHTML, /api\.example\.com/);
   assert.deepEqual([f.menu.open, f.focused, f.button.textContent], [true, "list", "1 host not read"]);
   await f.press("api.example.com");
-  assert.deepEqual([f.menu.open, f.focused, f.button.hidden], [false, "requests", true]);
+  assert.deepEqual([f.menu.open, f.focused, f.button.hidden], [false, "search", true]);
 });
 
 test("a refused write says so and keeps the row", async () => {

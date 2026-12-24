@@ -301,6 +301,13 @@ function loadFunctions(names, globals = {}) {
       globals.state.interceptEditSending ??= new Set();
     }
   }
+  // A row's cells: when it was, and what Sniper itself noted on it.
+  // The Map gives a method the colour that HTTP gives it.
+  if (names.includes("initializeTargetWorkspace") && !("methodTone" in globals)) names = [...new Set([...names, "methodTone"])];
+  if (names.some(name => ["getHistoryTimeLabel", "renderWebsocketSessionTable"].includes(name))) names = [...new Set([...names, "formatRowTime", "formatHeldTime"])];
+  if (names.includes("renderHistoryCell")) {
+    vm.runInContext(`${appSource.match(/^const HISTORY_OWN_NOTES = \[[^]*?^\];/m)[0]}\nglobalThis.HISTORY_OWN_NOTES = HISTORY_OWN_NOTES;`, context);
+  }
   for (const name of names) {
     assert.match(name, /^[A-Za-z_$][\w$]*$/);
     const match = appSource.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^\\}`, "m"));

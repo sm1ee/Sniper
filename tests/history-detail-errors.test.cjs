@@ -117,9 +117,9 @@ for (const priorDetail of [false, true]) {
       await tick();
       assert.equal(f.state.loadingDetailId, null);
       assert.equal(f.timers.size, 0, "failure cancels the delayed loading placeholder");
-      assert.match(f.els.requestView.textContent, /Failed to load selected transaction/);
+      assert.match(f.els.requestView.textContent, /The request could not be loaded/);
       assert.match(f.els.responseView.textContent, /Select the row again to retry/);
-      assert.match(f.els.summaryList.innerHTML, /Failed to load selected transaction/);
+      assert.match(f.els.summaryList.innerHTML, /The request could not be loaded/);
       assert.doesNotMatch(f.view(), /x-fixture-(?:request|response)/, "previous row cannot masquerade as failed detail");
       const failedView = f.view(); f.runTimers(); assert.equal(f.view(), failedView);
       f.click("fixture-a"); f.succeed(f.requests.length - 1, record("fixture-a")); await tick();
@@ -185,12 +185,12 @@ test("an older success cannot erase the newest same-row failure or restore its r
   const before = f.view();
   f.succeed(0, record("fixture-a")); f.succeed(1, record("fixture-b")); await tick();
   assert.equal(f.view(), before);
-  assert.match(f.previews.at(-1).note, /Failed to load/);
+  assert.match(f.previews.at(-1).note, /could not be loaded/);
   f.state.messageViews.response = "render"; f.c.renderMessagePanes();
   assert.match(f.previews.at(-1).note, /Select the row again to retry/);
   f.c.clearHttpHistorySelectionPreview();
   assert.equal(f.state.historyDetailError || "", "");
-  assert.doesNotMatch(f.els.requestView.textContent, /Failed to load/);
+  assert.doesNotMatch(f.els.requestView.textContent, /could not be loaded/);
 });
 
 test("a confirmed 404 still removes only the selected missing row and loads its neighbor", async () => {

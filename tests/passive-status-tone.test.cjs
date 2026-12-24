@@ -14,10 +14,11 @@ for (const status of [null, undefined]) {
   });
 }
 
-test("all existing numeric status palettes remain unchanged", () => {
+// 101 is a WebSocket that opened, and it was as red as a 500.
+test("each hundred of status codes has its tone", () => {
   for (let code = 100; code <= 999; code++) {
     const expected = code >= 200 && code < 300 ? "ok"
-      : code >= 300 && code < 400 ? "info"
+      : code < 400 ? "info"
       : code >= 400 && code < 500 ? "warn" : "error";
     assert.equal(c.statusTone(code), expected);
     assert.equal(c.statusTone(String(code)), expected);

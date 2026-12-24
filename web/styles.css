@@ -802,6 +802,22 @@ code {
   scrollbar-width: thin;
 }
 
+/* A scroll bar would make the row higher. Its edge fades instead while there
+   is more to the right. */
+.sub-tabs {
+  scrollbar-width: none;
+}
+
+.sub-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.sub-tabs.has-more {
+  /* The line under the tabs stays whole. */
+  -webkit-mask: linear-gradient(to left, transparent, #000 28px) top / 100% calc(100% - 1px) no-repeat, linear-gradient(#000, #000) bottom / 100% 1px no-repeat;
+  mask: linear-gradient(to left, transparent, #000 28px) top / 100% calc(100% - 1px) no-repeat, linear-gradient(#000, #000) bottom / 100% 1px no-repeat;
+}
+
 .main-tabs {
   flex: 1 1 auto;
 }
@@ -3391,8 +3407,7 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
   display: flex;
   align-items: center;
   gap: 4px;
-  margin-left: auto;
-  padding-right: 4px;
+  padding-inline: 4px;
 }
 
 .color-dot-btn {
@@ -3515,6 +3530,29 @@ details[open]:not(.more-menu, .service-map-api-op) > summary::before {
 
 .empty-row-action .browser-launcher {
   margin: 0;
+}
+
+.empty-row-action .secondary-action {
+  min-height: var(--control-h);
+}
+
+.empty-row-proxy {
+  flex: 0 0 100%;
+}
+
+/* Text to press: it copies. */
+.empty-row-proxy button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-soft);
+  font: inherit;
+  cursor: pointer;
+}
+
+.empty-row-proxy button:is(:hover, :focus-visible) {
+  color: var(--text);
+  text-decoration: underline;
 }
 
 .browser-launch-main:disabled {
@@ -3833,7 +3871,7 @@ input.switch-input:focus-visible {
 }
 
 .history-table td.history-index-cell {
-  padding-inline: 4px;
+  padding-inline: 12px 4px;
 }
 
 .history-table th:last-child,
@@ -3905,7 +3943,7 @@ input.switch-input:focus-visible {
 
 .history-table .col-index {
   /* Room for five digits at any text size. */
-  width: max(var(--history-col-index, 48px), calc(5ch + 12px));
+  width: max(var(--history-col-index, 48px), calc(5ch + 20px));
 }
 
 .history-table .col-host {
@@ -4159,22 +4197,14 @@ input.switch-input:focus-visible {
   color: var(--danger);
 }
 
-.tls-cell {
-  text-align: center;
-}
-
 .col-center {
   text-align: center;
 }
 
-/* TLS is text with a tone like Method beside it, not a pill on every row. */
+/* What went out in clear, as text with a tone like Method beside it. */
 .tls-badge {
   font-weight: 600;
   color: var(--text-soft);
-}
-
-.tls-badge.empty {
-  color: var(--text-dim);
 }
 
 /* Nothing to show reads the same in every list: one quiet line where the
@@ -10356,8 +10386,13 @@ button.utility-button.replay-tab-add {
 
 .note-icon {
   display: inline-block;
-  opacity: 0.5;
-  font-size: var(--font-xs);
+  width: 12px;
+  height: 12px;
+  margin-right: 6px;
+  vertical-align: -2px;
+  background: var(--accent);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 1.5h8v6L7 10.5H2zM7 10.5v-3h3M4 4h4M4 6.5h1.5' fill='none' stroke='black' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2 1.5h8v6L7 10.5H2zM7 10.5v-3h3M4 4h4M4 6.5h1.5' fill='none' stroke='black' stroke-width='1.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
 .notes-cell-actionable {
@@ -10366,6 +10401,11 @@ button.utility-button.replay-tab-add {
 
 .note-preview {
   color: var(--text);
+}
+
+/* What Sniper noted by itself. */
+.note-preview.is-own {
+  color: var(--text-dim);
 }
 
 .note-more {

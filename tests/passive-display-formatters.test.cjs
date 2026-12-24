@@ -34,17 +34,34 @@ class In2026 extends Date {
 }
 
 test("the hour after midnight is 00, as the search reads it", () => {
-  assert.equal(fixture([], { Date: In2026 }).formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 00:05:10");
+  assert.equal(fixture([], { Date: In2026 }).formatTimestamp(new Date(2026, 11, 23, 0, 5, 10).toISOString()), "Dec 23 00:05:10");
 });
 
 // A saved run of a year ago read as one of last week.
 test("a time of another year says which", () => {
   const c = fixture([], { Date: In2026 });
-  assert.equal(c.formatTimestamp(new Date(2025, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 2025, 00:05:10");
-  assert.equal(c.formatTimestamp(new Date(2027, 0, 1, 9, 5, 10).toISOString()), "Jan 01, 2027, 09:05:10");
-  // As WebKit writes it, which the app runs in.
-  const webkit = loadFunctions(["formatTimestamp"], { Date: In2026, HISTORY_TIME_FORMATTER: { format: () => "Dec 23 at 00:05:10" } });
-  assert.equal(webkit.formatTimestamp("2025-06-23T00:05:10Z"), "Dec 23, 2025 at 00:05:10");
+  assert.equal(c.formatTimestamp(new Date(2025, 11, 23, 0, 5, 10).toISOString()), "Dec 23, 2025 00:05:10");
+  assert.equal(c.formatTimestamp(new Date(2027, 0, 1, 9, 5, 10).toISOString()), "Jan 01, 2027 09:05:10");
+  // WebKit, which the app runs in, writes "at" between the day and the time.
+  const parts = Object.entries({ month: "Dec", literal: " at ", day: "23", hour: "00", minute: "05", second: "10" }).map(([type, value]) => ({ type, value }));
+  const webkit = loadFunctions(["formatTimestamp"], { Date: In2026, HISTORY_TIME_FORMATTER: { formatToParts: () => parts } });
+  assert.equal(webkit.formatTimestamp("2025-06-23T00:05:10Z"), "Dec 23, 2025 00:05:10");
+});
+
+test("a row says the time alone for today and its day from midnight on", () => {
+  let now = [2026, 11, 24, 23, 59, 0];
+  class Clock extends Date {
+    constructor(...args) { super(...(args.length ? args : now)); }
+  }
+  const c = fixture(["prepareHistoryItem", "getHistoryTimeLabel"], { Date: Clock, observeAnnotationRevision() {}, inferMimeType: () => "" });
+  const today = { started_at: new Date(2026, 11, 24, 0, 5, 10).toISOString() };
+  const before = { started_at: new Date(2026, 11, 23, 23, 5, 10).toISOString() };
+  c.prepareHistoryItem(today);
+  c.prepareHistoryItem(before);
+  assert.deepEqual([c.getHistoryTimeLabel(today), c.getHistoryTimeLabel(before)], ["00:05:10", "Dec 23 23:05:10"]);
+  now = [2026, 11, 25, 0, 0, 1];
+  assert.equal(c.getHistoryTimeLabel(today), "Dec 24 00:05:10");
+  assert.equal(c.formatRowTime(undefined), "-");
 });
 
 // "expires Dec 20" of a root that lasts ten years read as four days ago.
@@ -89,14 +106,33 @@ test("history cells use the shared labels and refresh their derived time and siz
   c.prepareHistoryItem(item);
   assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">512 B</td>');
   assert.equal(c.renderHistoryCell("status", item, {}), '<td><span class="status-pill-row none">n/a</span></td>');
-  assert.equal(c.renderHistoryCell("started_at", item, {}), `<td>${c.escapeHtml(c.formatTimestamp(item.started_at))}</td>`);
+  const time = () => `<td title="${c.escapeHtml(c.formatTimestamp(item.started_at))}">${c.escapeHtml(c.formatRowTime(item.started_at))}</td>`;
+  assert.equal(c.renderHistoryCell("started_at", item, {}), time());
   item.started_at = "2026-10-19T13:34:56Z";
   item.response_bytes = 1024;
   item.status = 204;
   c.prepareHistoryItem(item);
   assert.equal(c.renderHistoryCell("length", item, {}), '<td class="col-center">1.0 KB</td>');
   assert.equal(c.renderHistoryCell("status", item, {}), '<td><span class="status-pill-row ok">204</span></td>');
-  assert.equal(c.renderHistoryCell("started_at", item, {}), `<td>${c.escapeHtml(c.formatTimestamp(item.started_at))}</td>`);
+  assert.equal(c.renderHistoryCell("started_at", item, {}), time());
+});
+
+test("Notes says in a word what Sniper noted, and the person's own note as it is", () => {
+  const c = fixture(["renderHistoryCell"], { state: {} });
+  const cell = (note_preview, has_user_note = false) => c.renderHistoryCell("notes", { note_preview, has_user_note, note_count: 1 }, {});
+  for (const [note, word] of [["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"],
+    ["WebSocket upgrade proxied and mirrored into WebSockets history.", "WebSocket"]]) {
+    assert.match(cell(note), new RegExp(`<span class="note-preview is-own">${word}</span>`));
+    assert.ok(cell(note).includes(`title="${note}"`), "the sentence is in the tooltip");
+  }
+  const mine = cell("Sent from Replay. Try again as admin", true);
+  assert.match(mine, /<span class="note-icon" role="img" aria-label="Note"><\/span><span class="note-preview">Sent from Replay\. Try again as admin</);
+});
+
+test("the TLS column names only what went out in clear", () => {
+  const c = fixture(["renderHistoryCell", "isTlsRecord"]);
+  assert.equal(c.renderHistoryCell("tls", { scheme: "https" }, {}), '<td title="Sent over TLS"></td>');
+  assert.match(c.renderHistoryCell("tls", { scheme: "http" }, {}), />http</);
 });
 
 test("optional decoded body size falls back to wire size while an explicit zero stays zero", () => {

@@ -27,6 +27,7 @@ function fixture(rows = [http, tunnel], query = "") {
     currentSessionId: () => "fixture-session",
     // The proxy listener records into the session these tests show.
     sessionFeed: () => ({ kind: "main", port: "8080" }),
+    sessionProxyAddress: () => "127.0.0.1:8080",
     getVisibleEntries: () => state.items.filter(row => c.summaryMatchesActiveHistoryFilters(row)).map(item => ({ item })),
     renderSortHeaders() {},
     renderHistoryVirtual() { visibleRows = state._historyEntries.map(entry => entry.item.id); },
@@ -154,7 +155,7 @@ test("a loaded CONNECT fallback is not exact evidence about the whole session", 
 test("zero retained traffic keeps the capture onboarding message", () => {
   const f = fixture([]);
   const html = f.render();
-  assert.match(html, /Nothing captured yet/);
+  assert.match(html, /No traffic yet/);
   assert.match(html, /data-browser-launcher/);
   assert.doesNotMatch(html, /Only CONNECT|Root CA/);
 });
@@ -165,7 +166,7 @@ test("filter errors take precedence over complete and loading tunnel-only states
     f.state.historyListError = "Synthetic filter error";
     f.state.historyPaging.loading = loading;
     f.state.historyPaging.fullyLoaded = !loading;
-    assert.equal(f.message(), "HTTP History filter error: Synthetic filter error");
+    assert.equal(f.message(), "HTTP filter error: Synthetic filter error");
   }
 });
 

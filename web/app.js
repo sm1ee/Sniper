@@ -87,9 +87,9 @@ const HISTORY_COLUMN_RULES = {
   length: { default: 104, min: 82, max: 180 },
   mime: { default: 128, min: 100, max: 260 },
   notes: { default: 220, min: 74, max: 640 },
-  tls: { default: 92, min: 72, max: 140 },
+  tls: { default: 92, min: 48, max: 140 },
   edited: { default: 96, min: 72, max: 160 },
-  started_at: { default: 176, min: 132, max: 260 },
+  started_at: { default: 176, min: 92, max: 260 },
 };
 const HISTORY_COLUMN_DEFS = {
   index: { label: "#", cssClass: "col-index", sortKey: "index" },
@@ -111,7 +111,12 @@ const HTTP_METHOD_FILTER_OPTIONS = new Set(["", "GET", "POST", "PUT", "PATCH", "
 const HTTP_COLOR_TAG_OPTIONS = new Set(["red", "orange", "yellow", "green", "blue", "purple"]);
 // Index order behind the Cmd+1~6 (tag) and Ctrl+Cmd+1~6 (filter) shortcuts.
 const HTTP_COLOR_TAG_ORDER = ["red", "orange", "yellow", "green", "blue", "purple"];
-const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "edited", "status", "length", "mime", "notes", "tls", "started_at"];
+const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "status", "edited", "length", "mime", "notes", "tls", "started_at"];
+// What Sniper notes on a row by itself, as the Notes column says it.
+const HISTORY_OWN_NOTES = [
+  ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent by the agent.", "Agent"], ["Sent by Active Scan.", "Active scan"],
+  ["WebSocket upgrade proxied", "WebSocket"],
+];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",
   day: "2-digit",
@@ -156,7 +161,7 @@ const EVENT_LOG_PLACES = {
 };
 // The screens an event can lead to, by their names in AGENT_SCREENS.
 const EVENT_LOG_LEADS = {
-  "capture-settings": "Settings", fuzzer: "Fuzzer", history: "History", intercept: "Intercept", oast: "OAST", replace: "Replace",
+  "capture-settings": "Settings", fuzzer: "Fuzzer", history: "HTTP", intercept: "Intercept", oast: "OAST", replace: "Replace",
   scan: "Scan", scope: "Scope", sequence: "Sequence", websockets: "WebSocket",
 };
 const WS_REPLAY_MAX_LOADED_FRAMES = 10000;
@@ -1377,6 +1382,7 @@ function bindEvents() {
     copy: text => copyTextToClipboard(text),
     arrowStep: tableArrowStep,
     formatTime: formatTimestamp,
+    formatRowTime,
     formatSize,
     receiving: () => sessionFeed(currentSessionId()).kind !== "none",
     // A listener that starts in a session nothing reaches opens that
@@ -1944,7 +1950,6 @@ function bindEvents() {
   });
 
   els.openFilterSettingsButton.addEventListener("click", openFilterModal);
-  els.historyMeta.addEventListener("click", openFilterModal);
   els.historySinceClear.addEventListener("click", () => {
     if (document.activeElement === els.historySinceClear) els.trafficRegion.focus({ preventScroll: true });
     setHistorySince("");
@@ -2106,6 +2111,8 @@ function bindEvents() {
     const bodies = event.target.closest?.("[data-search-bodies]");
     if (bodies) withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
     if (event.target.closest?.("[data-resume-capture]")) document.getElementById("httpCaptureToggle").click();
+    const proxy = event.target.closest?.("[data-copy-proxy]");
+    if (proxy) copyTextToClipboard(proxy.dataset.copyProxy).then(() => showToast("Proxy address copied"), () => showToast("Failed to copy", "error"));
     const button = event.target.closest?.("[data-feed-action]");
     if (!button) return;
     withButtonProgress(button, () => runSessionFeedAction(button.dataset.feedAction, currentSessionId()))
@@ -2487,7 +2494,7 @@ function bindEvents() {
         loadMenuTargetRecord(target)
           .then((record) => {
             if (!isCurrent()) return;
-            if (!record) throw new Error("Selected transaction could not be loaded.");
+            if (!record) throw new Error("The request could not be loaded.");
             if (record.kind === "tunnel") throw new Error("Tunnel records cannot be sent to Replay.");
             openTransactionRecordInReplay(record);
           })
@@ -2503,7 +2510,7 @@ function bindEvents() {
         loadMenuTargetRecord(target)
           .then((record) => {
             if (!isCurrent()) return;
-            if (!record) throw new Error("Selected transaction could not be loaded.");
+            if (!record) throw new Error("The request could not be loaded.");
             return sendRecordToSequence(record, isCurrent);
           })
           .catch((error) => {
@@ -7067,7 +7074,7 @@ async function fetchTransactionPage(offsetOrOptions = 0) {
     if (!isCurrent() || retentionEpoch !== (state._historyRetentionEpoch || 0) || !isCurrentHistoryQuerySignature(querySignature)) {
       return null;
     }
-    if (els.historyMeta) els.historyMeta.textContent = `HTTP History filter error: ${message}`;
+    if (els.historyMeta) els.historyMeta.textContent = `HTTP filter error: ${message}`;
     if (els.liveStatus) {
       els.liveStatus.textContent = "Filter error";
       els.liveStatus.classList.remove("online");
@@ -7213,7 +7220,7 @@ async function loadTransactions(preserveSelection = true, options = {}) {
         state.historyPaging.loading = false;
         state.historyPaging.hasMore = false;
         state.historyPaging.fullyLoaded = true;
-        state.historyListError = error?.message || "Failed to load HTTP History.";
+        state.historyListError = error?.message || "Failed to load the requests.";
         if (typeof document !== "undefined" && document.querySelectorAll?.("input.note-inline-input").length) {
           renderHistory({ preserveNoteEditor: true });
         } else {
@@ -7311,7 +7318,7 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
             await selectHistoryTransaction(nextSelectedId, { scroll: true });
           }
         } else if (state.selectedId === id) {
-          renderEmptyDetail("Failed to load selected transaction. Select the row again to retry.");
+          renderEmptyDetail("The request could not be loaded. Select the row again to retry.");
         }
         return null;
       }
@@ -7321,7 +7328,7 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
         return null;
       }
       if (record?.id !== id) {
-        throw new Error("Selected transaction detail did not match the requested record.");
+        throw new Error("The loaded request was not the selected one.");
       }
       // A successful save can finish after this read captured its annotations. The
       // pending overlay is gone by then, and a summary only has a truncated note.
@@ -7343,7 +7350,7 @@ async function loadTransactionDetail(id, { isCurrent = () => true } = {}) {
     // A failed read owns the placeholder only while its selection and session
     // are current; a late rejection must not erase a newer row or retry.
     if (isCurrent() && generation === _historyDetailGeneration && state.selectedId === id && sessionId === currentSessionId()) {
-      renderEmptyDetail("Failed to load selected transaction. Select the row again to retry.");
+      renderEmptyDetail("The request could not be loaded. Select the row again to retry.");
     }
     return null;
   }
@@ -7408,7 +7415,7 @@ async function selectHistoryTransaction(id, options = {}) {
     renderEmptyDetail();
     return null;
   }
-  scheduleHistoryDetailLoading(state.selectedId, "Loading selected transaction…", {
+  scheduleHistoryDetailLoading(state.selectedId, "Loading the request…", {
     immediate: !hadRenderedDetail,
   });
   if (options.scroll) {
@@ -7520,7 +7527,7 @@ async function copyMenuTargetRecord(target, action) {
   try {
     const record = await loadMenuTargetRecord(target);
     if (!isCurrent()) return;
-    if (!record) throw new Error("Selected transaction could not be loaded.");
+    if (!record) throw new Error("The request could not be loaded.");
     if (/^copy-(request|response)-/.test(action)) {
       await copyMessageContentForRecord(record, action.replace("copy-", ""), { isCurrent });
       return;
@@ -7545,7 +7552,7 @@ function copyMenuTargetUrl(target) {
   const source = target.record || getHistoryItem(target.id);
   const url = transactionUrlFromSource(source);
   if (!url) {
-    showToast("Selected transaction could not be loaded.", "error");
+    showToast("The request could not be loaded.", "error");
     return;
   }
   copyTextToClipboard(url, { isCurrent })
@@ -9655,6 +9662,8 @@ async function pollAuxiliaryData() {
   }
 
   if (state.activeTool === "proxy" && state.activeProxyTab === "http-history") {
+    // Past midnight, what was today's says its day.
+    if (state._historyDay && state._historyDay !== new Date().toDateString()) renderHistory({ preserveNoteEditor: true });
     if (now - _lastHttpHistoryFallbackPoll >= HTTP_HISTORY_POLL_FALLBACK_MS) {
       _lastHttpHistoryFallbackPoll = now;
       scheduleIncrementalRefresh();
@@ -9842,8 +9851,8 @@ function applyConfirmedHistoryRemoval(ids, sessionId = currentSessionId(), cause
     state._selectionPastEndId = null;
     clearHttpHistorySelectionPreview();
     showToast(cause === "automatic_cleanup"
-      ? "The selected HTTP History entry was permanently removed by automatic cleanup."
-      : "The selected HTTP History entry is no longer available.", "info", 6000);
+      ? "The selected request was permanently removed by automatic cleanup."
+      : "The selected request is no longer available.", "info", 6000);
   } else if (deleted.has(state.selectedRecord?.id)) {
     // A newer selection can coexist with an older preview. Remove that preview
     // without discarding the surviving selection; the refetch loads its detail.
@@ -10877,12 +10886,12 @@ function scheduleIncrementalRefresh() {
         if (!isCurrentHistoryQuerySignature(refreshQuerySignature)) {
           return;
         }
-        if (els.historyMeta) els.historyMeta.textContent = `HTTP History refresh error: ${message || resp.status}`;
+        if (els.historyMeta) els.historyMeta.textContent = `HTTP refresh error: ${message || resp.status}`;
         if (els.liveStatus) {
           els.liveStatus.textContent = "Refresh error";
           els.liveStatus.classList.remove("online");
         }
-        throw new Error(message || `HTTP History refresh failed: ${resp.status}`);
+        throw new Error(message || `HTTP refresh failed: ${resp.status}`);
       }
       const page = await resp.json();
       if (
@@ -14367,7 +14376,7 @@ function jumpToTransaction(recordId) {
   // Called from other tools too (Templates' scan results), so the main panel
   // switches as well, not only Capture's tabs.
   renderToolPanels();
-  scheduleHistoryDetailLoading(recordId, "Loading selected transaction…", {
+  scheduleHistoryDetailLoading(recordId, "Loading the request…", {
     immediate: !hadRenderedDetail,
   });
   loadTransactionDetail(recordId, { isCurrent }).then(async (record) => {
@@ -14406,12 +14415,12 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
     return true;
   }
   if (!canUseSequenceCursorForHistoryPaging()) {
-    showToast("Use index sort to reveal this older transaction in HTTP History.", "info", 4000);
+    showToast("Sort by # to show this older request.", "info", 4000);
     return false;
   }
   const beforeSequence = sequenceCursorAfter(record.sequence);
   if (!beforeSequence) {
-    showToast("This transaction is outside the loaded HTTP History window.", "info", 4000);
+    showToast("This request is older than the loaded list.", "info", 4000);
     return false;
   }
 
@@ -14434,7 +14443,7 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
 
     const pageItems = jsonArray(page.items);
     if (!pageItems.some((item) => item?.id === record.id)) {
-      showToast("Current HTTP History filters hide this transaction.", "info", 4000);
+      showToast("A filter hides this request.", "info", 4000);
       return false;
     }
 
@@ -14449,7 +14458,7 @@ async function ensureHistoryWindowContainsRecord(record, { isCurrent = () => tru
   } catch (error) {
     if (!ownsReveal()) return null;
     console.error("Failed to reveal history transaction:", error);
-    showToast(error?.message || "Failed to reveal transaction in HTTP History.", "error", 5000);
+    showToast(error?.message || "Failed to show the request in HTTP.", "error", 5000);
     return false;
   } finally {
     // Release our slot after selection changes without repainting the newer UI.
@@ -14508,7 +14517,7 @@ async function sendFindingToReplay(recordId) {
   return runFindingAction("replay", recordId, async (sessionId, isCurrent) => {
     const response = await fetch(transactionPath(recordId, sessionId));
     if (!isCurrent()) return false;
-    await requireOkResponse(response, "Failed to load finding transaction.");
+    await requireOkResponse(response, "Failed to load the finding's request.");
     if (!isCurrent()) return false;
     const record = await response.json();
     if (!isCurrent()) return false;
@@ -14568,7 +14577,7 @@ async function sendFindingToFuzzer(recordId) {
     openFuzzerFromRecordLoader(async () => {
       const response = await fetch(transactionPath(recordId, sessionId));
       if (!isCurrent()) return null;
-      await requireOkResponse(response, "Failed to load finding transaction.");
+      await requireOkResponse(response, "Failed to load the finding's request.");
       if (!isCurrent()) return null;
       return response.json();
     }, isCurrent));
@@ -15617,7 +15626,6 @@ function renderProxyPanels() {
   const showProxySettings = state.activeProxyTab === "proxy-settings";
 
   els.proxyShell?.classList.toggle("findings-active", showFindings);
-  els.colorTagFilter.classList.toggle("hidden", !showHistory);
   els.filterBar.classList.toggle("hidden", !showHistory);
   els.trafficRegion.classList.toggle("hidden", !showHistory);
   els.historyWorkbenchResizer.classList.toggle("hidden", !showHistory);
@@ -15847,8 +15855,10 @@ function renderSessionFeed() {
 function emptySessionActions() {
   const browser = "<span data-browser-launcher></span>";
   if (sessionFeed(currentSessionId()).kind !== "none") {
+    const address = sessionProxyAddress(currentSessionId());
     return state.runtime?.http_capture_enabled === false
-      ? '<button class="secondary-action" type="button" data-resume-capture>Resume</button>' : browser;
+      ? '<button class="secondary-action" type="button" data-resume-capture>Resume</button>'
+      : `${browser}${address ? `<div class="empty-row-proxy">or use the proxy <button type="button" data-copy-proxy="${escapeHtml(address)}" title="Copy">${escapeHtml(address)}</button></div>` : ""}`;
   }
   return `<button class="secondary-action" type="button" data-feed-action="record">${escapeHtml(recordHereLabel())}</button>`
     + `<button class="secondary-action" type="button" data-feed-action="open-port">Open a port</button>${browser}`;
@@ -15937,7 +15947,7 @@ function showUnreadHosts(anchor) {
         list.focus();
       } else {
         closeSessionContextMenu();
-        els.historyMeta.focus();
+        els.searchInput.focus();
       }
     } catch (error) {
       console.error(error);
@@ -15997,6 +16007,16 @@ function renderHistory(options = {}) {
     els.historySinceLabel.title = formatTimestamp(since);
   }
   renderSortHeaders();
+
+  // A row of another day says the day too, and its column is as wide as that.
+  const now = new Date();
+  state._historyDay = now.toDateString();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+  const olderDay = visibleEntries.some(({ item }) => item.started_at < today);
+  if (olderDay !== Boolean(state._historyOlderDay)) {
+    state._historyOlderDay = olderDay;
+    applyHistoryColumnWidths();
+  }
 
   // Store entries for virtual scroll
   state._historyEntries = visibleEntries;
@@ -16132,12 +16152,12 @@ function emptySessionMessage() {
     return `No traffic reaches this session. The proxy on ${state.settings?.proxy_addr || "its port"} records into ${mainListenerSession()?.name || "another session"}.`;
   }
   if (state.runtime?.http_capture_enabled === false) return "Capture is paused.";
-  return `Nothing captured yet. Open a browser that already sends its traffic through Sniper, or point any client at ${address || "the proxy"}.`;
+  return "No traffic yet";
 }
 
 function historyEmptyMessage(hiddenConnectCount, paging) {
   if (state.historyListError) {
-    return `HTTP History filter error: ${state.historyListError}`;
+    return `HTTP filter error: ${state.historyListError}`;
   }
   if (!paging.fullyLoaded || paging.loading || paging.hasMore) {
     return paging.loading
@@ -16763,7 +16783,7 @@ function cancelHistoryDetailLoading() {
   }
 }
 
-function scheduleHistoryDetailLoading(id, message = "Loading selected transaction…", options = {}) {
+function scheduleHistoryDetailLoading(id, message = "Loading the request…", options = {}) {
   cancelHistoryDetailLoading();
   if (!id) return;
   const renderIfCurrent = () => {
@@ -21579,8 +21599,8 @@ async function readFuzzerSavedRun(action) {
       workflow.notice = "Reuse requires confirmation.";
       showConfirmDialog(
         "Replace the current request and payload draft with this retained run?\n\nThe request is reconstructed from its saved template"
-        + (target ? " and target; original raw formatting and source transaction are unavailable."
-          : "; original raw formatting, source transaction and target override are unavailable. Any current source and target override will be cleared.")
+        + (target ? " and target; original raw formatting and source request are unavailable."
+          : "; original raw formatting, source request and target override are unavailable. Any current source and target override will be cleared.")
         + " A saved template HTTP version is kept when present; otherwise the draft uses HTTP/1.1. The original separate HTTP-version override cannot be recovered. Review the destination and HTTP version before starting. Reuse does not send requests." + partialNotice,
         () => {
           if (!ownsSelection()) return;
@@ -21776,7 +21796,7 @@ function selectFuzzerResultIndex(rowIndex, options = {}) {
     if (els.fuzzerDetailPanel) els.fuzzerDetailPanel.classList.remove("hidden");
     const detailResizer = document.getElementById("fuzzerDetailResizer");
     if (detailResizer) detailResizer.classList.remove("hidden");
-    if (els.fuzzerDetailReqCM) updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, result?.note || "No transaction was captured for this payload.", { mode: "http" });
+    if (els.fuzzerDetailReqCM) updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, result?.note || "No request was captured for this payload.", { mode: "http" });
     clearFuzzerResponsePane();
     if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
   }
@@ -21974,14 +21994,14 @@ async function showFuzzerResultDetail(transactionId, selectionKey = `tx:${transa
   if (detailResizer) detailResizer.classList.remove("hidden");
   state._fuzzerDetailRecord = null;
   if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
-  updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, "Loading transaction…", { mode: "http" });
+  updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, "Loading the request…", { mode: "http" });
   clearFuzzerResponsePane();
 
   try {
     const resp = await fetch(transactionPath(transactionId, sessionId));
     if (!ownsSelection()) return;
     if (!resp.ok) {
-      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, `Failed to load transaction: ${resp.status}`, { mode: "http" });
+      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, `Failed to load the request: ${resp.status}`, { mode: "http" });
       clearFuzzerResponsePane();
       if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
       return;
@@ -23345,7 +23365,7 @@ async function openFuzzerFromRecordLoader(loadRecord, sourceIsCurrent = () => tr
     throw error;
   }
   if (!ownsImport()) return false;
-  if (!record) throw new Error("Selected transaction could not be loaded.");
+  if (!record) throw new Error("The request could not be loaded.");
   applySource(record);
   return true;
 }
@@ -26005,7 +26025,7 @@ async function openReplayFromSelection() {
     if (!isCurrent()) return;
 
     if (!record) {
-      throw new Error("Selected transaction could not be loaded.");
+      throw new Error("The request could not be loaded.");
     }
     if (record.kind === "tunnel") {
       throw new Error("Tunnel records cannot be sent to Replay.");
@@ -29195,8 +29215,11 @@ function wireTabIndicator(strip) {
   indicator.setAttribute("aria-hidden", "true");
   strip.appendChild(indicator);
 
+  // The edge fades while more tabs lie past it: these strips show no scroll bar.
+  const fade = () => strip.classList.toggle("has-more", strip.scrollWidth - strip.clientWidth - strip.scrollLeft > 1);
   let placed = false, shown = null;
   const place = () => {
+    fade();
     // A strip may name its own active class; Tools' decoder library uses "on".
     const active = strip.querySelector(strip.dataset.tabActive || ".active");
     if (!active || !strip.offsetWidth) {
@@ -29241,6 +29264,7 @@ function wireTabIndicator(strip) {
     place();
   });
   for (const element of [strip, ...strip.children]) if (element !== indicator) resizes.observe(element);
+  strip.addEventListener("scroll", fade, { passive: true });
   place();
 }
 
@@ -29983,10 +30007,13 @@ function fittedHistoryColumnWidths() {
   const total = () => Object.values(shown).reduce((sum, width) => sum + width, 0);
   const isSet = (key) => state.historyColumnWidths[key] !== HISTORY_COLUMN_RULES[key].default;
   // As the style sheet has it: five digits and the padding.
-  if (shown.index) shown.index = Math.max(shown.index, Math.ceil(5 * 0.6 * sizePx + 12));
+  if (shown.index) shown.index = Math.max(shown.index, Math.ceil(5 * 0.6 * sizePx + 20));
+  // What these two are left with, which is more than a person may set them to:
+  // enough of a note to read, and the day before the time where a row has one.
+  const least = { notes: 138, ...(state._historyOlderDay ? { started_at: 132 } : {}) };
   const give = (key) => {
     const { default: width, min } = HISTORY_COLUMN_RULES[key];
-    return key === "index" || isSet(key) ? 0 : Math.max(0, width - Math.round(min * Math.max(1, sizePx / 15)));
+    return key === "index" || isSet(key) ? 0 : Math.max(0, width - Math.round((least[key] || min) * Math.max(1, sizePx / 15)));
   };
   const wide = ["host", "path"];
   for (const keys of [Object.keys(shown).filter((key) => !wide.includes(key)), wide]) {
@@ -30160,14 +30187,15 @@ function renderHistoryCell(colKey, item, entry) {
       return `<td class="col-center">${escapeHtml(item._mime || inferMimeType(item))}</td>`;
     case "notes": {
       // No colour dot here: the tag already tints the whole row.
-      const noteIndicator = item.has_user_note ? `<span class="note-icon" title="Has note">\ud83d\udcdd</span>` : "";
+      const noteIndicator = item.has_user_note ? '<span class="note-icon" role="img" aria-label="Note"></span>' : "";
       const hasNotes = !!(item.note_count || item.has_user_note);
       // Show what the note says rather than how many there are; the cell
       // ellipsises and reveals more as the column is widened.
       const preview = typeof item.note_preview === "string" ? item.note_preview : "";
       const extra = item.note_count > 1 ? `<span class="note-more">+${item.note_count - 1}</span>` : "";
+      const own = item.has_user_note ? null : HISTORY_OWN_NOTES.find(([note]) => preview.startsWith(note));
       const body = preview
-        ? `<span class="note-preview">${escapeHtml(preview)}</span>${extra}`
+        ? `<span class="note-preview${item.has_user_note ? "" : " is-own"}">${escapeHtml(own ? own[1] : preview)}</span>${extra}`
         : (item.note_count ? ` ${item.note_count}` : "");
       // Passive scan findings fill a cell the operator left empty; beside a note
       // they wrote, only the severity badge shows and the titles move to the tooltip.
@@ -30187,10 +30215,9 @@ function renderHistoryCell(colKey, item, entry) {
       const cellAttrs = ` data-col="notes"${hasNotes ? ' class="notes-cell-actionable"' : ""}${title ? ` title="${escapeHtml(title)}"` : ""}`;
       return `<td${cellAttrs}>${findingsHtml}${noteIndicator}${body}</td>`;
     }
-    case "tls": {
-      const tls = isTlsRecord(item) ? '<span class="tls-badge">TLS</span>' : '<span class="tls-badge empty">-</span>';
-      return `<td class="tls-cell">${tls}</td>`;
-    }
+    case "tls":
+      // Nearly every row has it, so the one in clear is what gets a word.
+      return isTlsRecord(item) ? '<td title="Sent over TLS"></td>' : '<td title="Sent without TLS"><span class="tls-badge">http</span></td>';
     case "edited": {
       // Only the modified rows carry a mark. A placeholder on every other row is
       // noise in a column that exists to make the few stand out.
@@ -30200,7 +30227,7 @@ function renderHistoryCell(colKey, item, entry) {
       return `<td class="edited-cell">${mark}</td>`;
     }
     case "started_at":
-      return `<td>${escapeHtml(getHistoryTimeLabel(item))}</td>`;
+      return `<td title="${escapeHtml(formatTimestamp(item.started_at))}">${escapeHtml(getHistoryTimeLabel(item))}</td>`;
     default:
       return "<td></td>";
   }
@@ -34405,13 +34432,16 @@ function prepareHistoryItem(item) {
   // Length is the response's: with the request in it, equal answers looked different.
   item._sizeLabel = formatSize(item.response_bytes ?? 0);
   item._mime = inferMimeType(item);
-  item._timeLabel = "";
+  item._timeDay = "";
   return item;
 }
 
+// Kept with the row for the day it was made on: tomorrow it says its day too.
 function getHistoryTimeLabel(item) {
-  if (!item._timeLabel) {
-    item._timeLabel = formatTimestamp(item.started_at);
+  const today = new Date().toDateString();
+  if (item._timeDay !== today) {
+    item._timeDay = today;
+    item._timeLabel = formatRowTime(item.started_at);
   }
   return item._timeLabel;
 }
@@ -34479,7 +34509,8 @@ function statusTone(status) {
   const code = Number(status);
   if (!Number.isFinite(code)) return "none";
   if (code >= 200 && code < 300) return "ok";
-  if (code >= 300 && code < 400) return "info";
+  // 101 is a WebSocket that opened.
+  if (code >= 100 && code < 400) return "info";
   if (code >= 400 && code < 500) return "warn";
   return "error";
 }
@@ -34516,11 +34547,17 @@ function formatTimestamp(value) {
   if (!Number.isFinite(date.getTime())) {
     return "-";
   }
-  // The year where it is not this one, after the day: what comes next is a
-  // comma or "at", by the browser.
-  const text = HISTORY_TIME_FORMATTER.format(date);
+  // From its parts: between day and time the browser writes a comma or "at".
+  const { month, day, hour, minute, second } = Object.fromEntries(HISTORY_TIME_FORMATTER.formatToParts(date).map((part) => [part.type, part.value]));
   const year = date.getFullYear();
-  return year === new Date().getFullYear() ? text : text.replace(/^\w+ \d+/, `$&, ${year}`);
+  return `${month} ${day}${year === new Date().getFullYear() ? "" : `, ${year}`} ${hour}:${minute}:${second}`;
+}
+
+// The time of a row in a list: what happened today says the time alone, and
+// the cell's tooltip has the day. What is copied keeps formatTimestamp.
+function formatRowTime(value) {
+  const date = new Date(value ?? NaN);
+  return date.toDateString() === new Date().toDateString() ? formatHeldTime(date) : formatTimestamp(value);
 }
 
 // When Intercept took hold of a message, as its queue says it: the time of
@@ -37587,7 +37624,7 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       loadTargetRecord()
         .then((record) => {
           if (!isReplayOwnerCurrent()) return;
-          if (!record) throw new Error("Selected transaction could not be loaded.");
+          if (!record) throw new Error("The request could not be loaded.");
           if (record.kind === "tunnel") throw new Error("Tunnel records cannot be sent to Replay.");
           openTransactionRecordInReplay(record);
         })
@@ -37603,7 +37640,7 @@ els.contextMenu.querySelectorAll(".context-menu-item").forEach((item) => {
       loadTargetRecord()
         .then((record) => {
           if (!isSequenceOwnerCurrent()) return;
-          if (!record) throw new Error("Selected transaction could not be loaded.");
+          if (!record) throw new Error("The request could not be loaded.");
           return sendRecordToSequence(record, isSequenceOwnerCurrent);
         })
         .catch((error) => {

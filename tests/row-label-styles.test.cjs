@@ -15,7 +15,6 @@ test("History's TLS reads as toned text like Method, not a pill", () => {
   const tls = rule(".tls-badge");
   assert.match(tls, /font-weight: 600;/);
   assert.doesNotMatch(tls, /border|background|border-radius|padding/);
-  assert.match(rule(".tls-badge.empty"), /color: var\(--text-dim\);/);
 });
 
 // In scope is gold in the Map inspector; the Scope site map now matches it.

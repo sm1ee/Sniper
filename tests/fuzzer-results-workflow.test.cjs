@@ -397,7 +397,7 @@ test('boundary arrows preserve the pending read of a single filtered result and 
   f.key('ArrowUp'); f.key('ArrowDown');
   assert.equal(f.requests.length, 1);
   pending.resolve(response(null, 404)); await tick();
-  assert.equal(f.panes.get('fuzzerDetailReq'), 'Failed to load transaction: 404');
+  assert.equal(f.panes.get('fuzzerDetailReq'), 'Failed to load the request: 404');
   f.select(0).resolve(response({ id: 'tx-1' })); await tick();
   assert.equal(f.requests.length, 2);
   assert.equal(f.state._fuzzerDetailRecord.id, 'tx-1');
@@ -545,7 +545,7 @@ for (const scheme of ['http', 'https']) test(`Reuse waits for confirmation, clea
   saved.results = [{ payload: 'a' }, { payload: '' }]; f.pick('run-b'); const read = f.reuse();
   f.requests.at(-1).resolve(response(saved)); await read;
   assert.equal(draft(f.state), before); assert.equal(f.confirmations.length, 1);
-  assert.match(f.confirmations[0].message, /original raw formatting, source transaction and target override are unavailable/i);
+  assert.match(f.confirmations[0].message, /original raw formatting, source request and target override are unavailable/i);
   f.confirmations[0].confirm();
   assert.equal(f.state.fuzzerSourceTransactionId, null); assert.equal(f.state.fuzzerTarget, null);
   assert.equal(f.state.fuzzerTargetRequestText, null); assert.equal(f.state.fuzzerBaseRequest.http_version, 'HTTP/2');

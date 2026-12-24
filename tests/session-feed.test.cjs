@@ -139,10 +139,15 @@ test("Capture says a session that records but receives nothing is not receiving"
 });
 
 test("an empty history says where the proxy records and where to point a client", () => {
-  const message = shown => fixture(["emptySessionMessage"], { shown }).context.emptySessionMessage();
-  assert.match(message("main"), /point any client at 127\.0\.0\.1:8080/);
-  assert.match(message("agent"), /point any client at 127\.0\.0\.1:18081/);
-  assert.equal(message("idle"), "No traffic reaches this session. The proxy on 127.0.0.1:8080 records into Session main.");
+  const shown = id => {
+    const { context } = fixture(["emptySessionMessage", "emptySessionActions"], { shown: id });
+    return [context.emptySessionMessage(), context.emptySessionActions()];
+  };
+  assert.equal(shown("main")[0], "No traffic yet");
+  assert.match(shown("main")[1], /or use the proxy <button type="button" data-copy-proxy="127\.0\.0\.1:8080"/);
+  assert.match(shown("agent")[1], /data-copy-proxy="127\.0\.0\.1:18081"/);
+  assert.equal(shown("idle")[0], "No traffic reaches this session. The proxy on 127.0.0.1:8080 records into Session main.");
+  assert.doesNotMatch(shown("idle")[1], /data-copy-proxy/, "no address leads here");
 });
 
 // It told the person to send traffic, which they had done, and kept none of it.
@@ -159,8 +164,8 @@ test("an empty history says that capture is paused and offers to go on", () => {
   f.context.syncHttpCapturePill();
   assert.deepEqual(drawn, ["history"], "the row follows the state");
   f.state.runtime.http_capture_enabled = true;
-  assert.match(row()[0], /^Nothing captured yet\./);
-  assert.equal(row()[1], "<span data-browser-launcher></span>");
+  assert.equal(row()[0], "No traffic yet");
+  assert.match(row()[1], /^<span data-browser-launcher><\/span>/);
   // Nothing reaches a session without a feed, paused or not.
   const idle = fixture(["emptySessionMessage"], { shown: "idle" });
   idle.state.runtime.http_capture_enabled = false;

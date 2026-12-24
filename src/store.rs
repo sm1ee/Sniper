@@ -1138,12 +1138,15 @@ impl CachedSummary {
         let port = effective_summary_port(&summary);
         let mime = infer_summary_mime(&summary);
         let is_tls = is_tls_summary(&summary);
+        // The host as its column shows it, with the path after it: the Site map
+        // finds a path's requests by both. A port that is left out is found too.
+        let shown_host = host_without_default_port(&summary.host, &summary.scheme);
         let quick_haystack = format!(
-            "{} {} {} {} {} {} {} {} {} {} {} {}",
+            "{} {} {} {} {} {} {} {} {} {} {} {} {}",
             summary.id,
             summary.sequence,
             summary.method,
-            summary.host,
+            shown_host,
             summary.path,
             summary
                 .status
@@ -1154,12 +1157,17 @@ impl CachedSummary {
             summary.response_bytes,
             format_size(summary.response_bytes),
             summary.started_at.to_rfc3339(),
-            // As the Time column shows it: in this machine's time, and with a
-            // comma in Chromium but "at" in the desktop app's WebKit.
+            // As the Time column shows it: in this machine's time, and with
+            // its year where that is not this one.
             summary
                 .started_at
                 .with_timezone(&chrono::Local)
-                .format("%b %d, %H:%M:%S %b %d at %H:%M:%S"),
+                .format("%b %d, %Y %H:%M:%S %b %d %H:%M:%S"),
+            if shown_host == summary.host {
+                ""
+            } else {
+                &summary.host
+            },
         )
         .to_ascii_lowercase();
         let advanced_haystack = format!(
@@ -5968,8 +5976,8 @@ pub(crate) mod tests {
         let shown = record.started_at.with_timezone(&chrono::Local);
         for query in [
             shown.format("%H:%M").to_string(),
-            shown.format("%b %d, %H:%M:%S").to_string(),
-            shown.format("%b %d at %H:%M:%S").to_string(),
+            shown.format("%b %d %H:%M:%S").to_string(),
+            shown.format("%b %d, %Y %H:%M:%S").to_string(),
             "2026-12-23T05:05:10".to_string(),
         ] {
             let filters = ListFilters {
@@ -5978,6 +5986,27 @@ pub(crate) mod tests {
             };
             assert_eq!(store.list(&filters).await.len(), 1, "{query}");
         }
+    }
+
+    // The Site map opens HTTP on a path with the text its two rows show. HTTPS
+    // that came through a tunnel is stored with its port.
+    #[tokio::test]
+    async fn the_quick_search_finds_a_request_by_the_host_and_path_its_row_shows() {
+        let store = TransactionStore::from_records_with_max_entries(Vec::new(), None);
+        for host in ["Example.com:443", "example.com", "example.com:8443"] {
+            store.insert(record_with_bodies(host, "", "")).await;
+        }
+        let found = |query: &str| {
+            let filters = ListFilters {
+                query: Some(query.into()),
+                ..Default::default()
+            };
+            let store = &store;
+            async move { store.list(&filters).await.len() }
+        };
+        assert_eq!(found("example.com /api/orders").await, 2);
+        assert_eq!(found("example.com:443").await, 1);
+        assert_eq!(found("example.com:8443 /api/orders").await, 1);
     }
 
     #[test]

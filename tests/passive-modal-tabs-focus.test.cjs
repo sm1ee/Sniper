@@ -293,6 +293,8 @@ function indicatorFixture() {
     active: { offsetLeft: 35, offsetTop: 1, offsetWidth: 82, offsetHeight: 28 },
     querySelector: selector => { assert.equal(selector, strip.dataset.tabActive || ".active"); return strip.active; },
     appendChild: node => appended.push(node),
+    scrollWidth: 400, clientWidth: 400, scrollLeft: 0, listeners: {},
+    addEventListener(type, callback) { this.listeners[type] = callback; },
   };
   function observer(list) {
     return class {

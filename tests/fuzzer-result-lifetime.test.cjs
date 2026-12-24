@@ -151,7 +151,7 @@ for (const stage of ['fetch', 'json']) test(`new session rejects an old ${stage}
   f.state.activeSession = { id: 'session-b' };
   (stage === 'json' ? body : old).reject(new Error('Old session failure'));
   await tick();
-  assert.equal(f.panes.get('fuzzerDetailReq'), 'Loading transaction…');
+  assert.equal(f.panes.get('fuzzerDetailReq'), 'Loading the request…');
   assert.equal(f.state._fuzzerDetailRecord, null);
 });
 for (const boundary of ['reset', 'no-transaction', 'empty-results', 'hide-detail']) test(`${boundary} drops late detail work`, async () => {
@@ -179,7 +179,7 @@ test('switching tools keeps a selected saved result without revealing the hidden
 });
 test('current read errors stay visible and a later selection clears their pending state', async () => {
   const f = fixture(); f.click(0).resolve(response(null, 404)); await tick();
-  assert.equal(f.panes.get('fuzzerDetailReq'), 'Failed to load transaction: 404');
+  assert.equal(f.panes.get('fuzzerDetailReq'), 'Failed to load the request: 404');
   assert.equal(f.panes.get('fuzzerDetailRes'), '');
   f.click(0).resolve(response(record())); await tick(); assertCurrent(f);
 });

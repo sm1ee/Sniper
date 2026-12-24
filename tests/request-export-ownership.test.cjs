@@ -169,7 +169,7 @@ for (const surface of ["history", "pane"]) {
       else if (outcome === "HTTP error") f.requests[0].resolve({ ok: false });
       else f.requests[0].resolve(response(outcome === "missing record" ? null : record("b")));
       await tick(); assert.deepEqual(f.writes, []);
-      assert.deepEqual(f.toasts, [["Selected transaction could not be loaded.", "error"]]);
+      assert.deepEqual(f.toasts, [["The request could not be loaded.", "error"]]);
     });
   }
   test(`${surface}: dismissing the menu without choosing an action never copies`, async () => {

@@ -75,7 +75,22 @@ test("the table scrolls when even the least widths do not fit", () => {
 test("large text gives way less, and the number keeps five digits", () => {
   const { shown, rules } = fixture({ room: 700, sizePx: 20 });
   assert.ok(shown.started_at > rules.started_at.min);
-  assert.ok(shown.index >= 5 * 0.6 * 20 + 12);
+  assert.ok(shown.index >= 5 * 0.6 * 20 + 20);
+});
+
+test("a note keeps room to be read, and a row of another day room to say it", () => {
+  const { c, state, shown, styles, rules } = fixture({ room: 1200 });
+  assert.equal(shown.started_at, rules.started_at.min);
+  assert.ok(shown.notes >= 138, `Notes is ${shown.notes}`);
+  state._historyOlderDay = true;
+  c.applyHistoryColumnWidths();
+  assert.equal(styles["--history-col-started_at"], "132px");
+});
+
+test("Status stands before Modified, so the narrowest window still has it", () => {
+  const { c } = fixture({ room: 700 });
+  const order = c.DEFAULT_HISTORY_COLUMN_ORDER;
+  assert.equal(order.indexOf("edited"), order.indexOf("status") + 1);
 });
 
 test("a hidden table keeps the widths as they are set", () => {

@@ -189,18 +189,10 @@
             <button class="sub-tab" data-proxy-tab="findings">Findings <span class="findings-badge hidden" id="findingsBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="oast">OAST <span class="findings-badge hidden" id="oastBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="proxy-settings">Settings</button>
-            <div class="color-tag-filter" id="colorTagFilter">
-              <button class="color-dot-btn" data-color="red" type="button" title="Red" aria-label="Filter red"><span class="color-dot color-dot-red"></span></button>
-              <button class="color-dot-btn" data-color="orange" type="button" title="Orange" aria-label="Filter orange"><span class="color-dot color-dot-orange"></span></button>
-              <button class="color-dot-btn" data-color="yellow" type="button" title="Yellow" aria-label="Filter yellow"><span class="color-dot color-dot-yellow"></span></button>
-              <button class="color-dot-btn" data-color="green" type="button" title="Green" aria-label="Filter green"><span class="color-dot color-dot-green"></span></button>
-              <button class="color-dot-btn" data-color="blue" type="button" title="Blue" aria-label="Filter blue"><span class="color-dot color-dot-blue"></span></button>
-              <button class="color-dot-btn" data-color="purple" type="button" title="Purple" aria-label="Filter purple"><span class="color-dot color-dot-purple"></span></button>
-            </div>
           </nav>
 
           <section class="filter-bar" id="filterBar">
-            <button class="filter-summary" id="historyMeta" type="button">Loading requests…</button>
+            <div class="filter-summary" id="historyMeta">Loading requests…</div>
             <button class="tcp-listener-link hidden" id="historyUnread" type="button" aria-haspopup="dialog"></button>
             <span class="agent-chip hidden" id="historySince">
               <span id="historySinceLabel"></span>
@@ -225,6 +217,14 @@
             </label>
 
             <div class="filter-actions">
+              <div class="color-tag-filter" id="colorTagFilter">
+                <button class="color-dot-btn" data-color="red" type="button" title="Red" aria-label="Filter red"><span class="color-dot color-dot-red"></span></button>
+                <button class="color-dot-btn" data-color="orange" type="button" title="Orange" aria-label="Filter orange"><span class="color-dot color-dot-orange"></span></button>
+                <button class="color-dot-btn" data-color="yellow" type="button" title="Yellow" aria-label="Filter yellow"><span class="color-dot color-dot-yellow"></span></button>
+                <button class="color-dot-btn" data-color="green" type="button" title="Green" aria-label="Filter green"><span class="color-dot color-dot-green"></span></button>
+                <button class="color-dot-btn" data-color="blue" type="button" title="Blue" aria-label="Filter blue"><span class="color-dot color-dot-blue"></span></button>
+                <button class="color-dot-btn" data-color="purple" type="button" title="Purple" aria-label="Filter purple"><span class="color-dot color-dot-purple"></span></button>
+              </div>
               <button class="scope-pill" id="httpInScopeToggle" type="button" title="Show only in-scope hosts">In scope</button>
               <button class="scope-pill active" id="httpFindingsToggle" type="button" aria-pressed="true" title="Mark requests with passive scan findings: severity in Notes, a row tint, and the evidence in the request and response">Findings</button>
               <button class="scope-pill scope-pill-run" id="httpCaptureToggle" type="button" title="Pause recording proxied traffic">Capturing</button>

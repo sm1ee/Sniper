@@ -228,7 +228,7 @@ for (const failure of ['HTTP 503', 'read rejection']) {
     if (failure === 'HTTP 503') f.requests[0].resolve({ ok: false, status: 503 });
     else f.requests[0].reject(new Error('Synthetic temporary read failure'));
     await tick();
-    assert.match(f.panes.get('fuzzerDetailReq'), /Failed to load transaction: 503|Synthetic temporary read failure/);
+    assert.match(f.panes.get('fuzzerDetailReq'), /Failed to load the request: 503|Synthetic temporary read failure/);
     for (const key of ['ArrowUp', 'ArrowDown', ' ']) f.key(key);
     assert.equal(f.requests.length, 1);
     assert.equal(f.key('Enter').defaultPrevented, true);
