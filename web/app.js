@@ -9763,11 +9763,17 @@ async function pollAuxiliaryData() {
 
   // sniper-cli and agents change runtime settings too. Read them again where
   // they are shown, but not while this client is sending an intercept toggle.
-  const runtimeShown = state.activeTool === "templates"
+  const historyShown = state.activeTool === "proxy" && state.activeProxyTab === "http-history";
+  const runtimeShown = state.activeTool === "templates" || historyShown
     || (state.activeTool === "proxy" && state.activeProxyTab === "intercept");
   if (runtimeShown && !_interceptToggleInFlight && now - _lastRuntimePoll >= RUNTIME_POLL_MS) {
     _lastRuntimePoll = now;
-    tasks.push(loadRuntimeSettings());
+    const scope = () => JSON.stringify([state.runtime?.scope_patterns, state.runtime?.excluded_scope_patterns]);
+    const before = scope();
+    // Which rows HTTP has depends on Scope.
+    tasks.push(loadRuntimeSettings().then(() => {
+      if (historyShown && scope() !== before) scheduleRefresh();
+    }));
   }
 
   if (state.activeTool === "proxy" && state.activeProxyTab === "findings") {
@@ -32393,7 +32399,8 @@ function serviceMapFilterSummary() {
   const filters = sanitizeHttpFilterSettings(state.serviceMapFilterSettings);
   const parts = describeHttpFilters({ ...filters, hideBrowserRequests: false });
   const extensions = filters.hiddenExtensions.split(",").map((value) => value.trim()).filter(Boolean);
-  const text = parts.length ? parts.join(" · ") : "showing every row";
+  // The browser's own requests are never in the map.
+  const text = parts.length ? parts.join(" · ") : "hiding browser requests";
   return { text, detail: `Service map filter: ${text}${extensions.length > 3 ? ` (extensions ${extensions.join(", ")})` : ""}` };
 }
 
