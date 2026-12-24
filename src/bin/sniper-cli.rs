@@ -10969,8 +10969,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }),
         },
         "capture.oast.configure" => {
-            let enable = call_bool(operation, input, "enable")?;
-            let disable = call_bool(operation, input, "disable")?;
+            let asked = call_optional::<bool>(operation, input, "enable")?;
+            let enable = asked == Some(true);
+            // A dry run prints both as false, and that changes nothing.
+            let disable =
+                call_optional(operation, input, "disable")?.unwrap_or(asked == Some(false));
             if enable && disable {
                 bail!("enable and disable conflicts for `{operation}`");
             }
@@ -27095,6 +27098,36 @@ mod tests {
                 .expect_err("call should preserve conflicting groups");
             let payload = cli_error_payload(operation, &error);
             assert_eq!(payload.code, "INVALID_INPUT", "{operation}: {error}");
+        }
+    }
+
+    // `false` was read as a field left out: the answer was ok, and it went on
+    // asking the server.
+    #[test]
+    fn oast_configure_with_enable_false_turns_it_off() {
+        for (input, expected) in [
+            (json!({"enable": true}), json!(true)),
+            (json!({"enable": false}), json!(false)),
+            (json!({"disable": true}), json!(false)),
+            (json!({"disable": false}), Value::Null),
+            (json!({"enable": false, "disable": true}), json!(false)),
+            (json!({"enable": true, "disable": false}), json!(true)),
+            // What a dry run prints of a change of something else.
+            (json!({"enable": false, "disable": false}), Value::Null),
+            (json!({}), Value::Null),
+        ] {
+            let command = command_from_operation_input("capture.oast.configure", &input).unwrap();
+            let Command::Capture {
+                command:
+                    CaptureCommand::Oast {
+                        command: OastCommand::Configure(args),
+                    },
+            } = command
+            else {
+                panic!("{input}");
+            };
+            let update = Value::Object(super::build_oast_configure_update(&args, None, None, None));
+            assert_eq!(update["oast_enabled"], expected, "{input}");
         }
     }
 
