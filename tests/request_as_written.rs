@@ -401,6 +401,37 @@ async fn a_header_goes_out_without_the_space_that_was_not_typed() {
     }
 }
 
+// HTTP/2 has no colon. Where nobody chose a version, a server that offers it got
+// such a header over that, and the row said that no space went out.
+#[tokio::test]
+async fn a_header_without_its_space_goes_over_http1_when_nobody_chose() {
+    let origin = Origin::over_tls(&["h2", "http/1.1"]).await;
+    let state = state("written-space-version");
+    let session = state.session().await;
+    let trusts = RuntimeSettingsUpdate {
+        upstream_insecure: Some(true),
+        ..Default::default()
+    };
+    session.runtime.update(trusts).await.unwrap();
+    let (client, api) = replay_api(&state).await;
+    let host = format!("localhost:{}", origin.addr.port());
+    let typed = format!("GET /x HTTP/1.1\r\nHost: {host}\r\nX-A:1\r\n\r\n");
+    let (mut request, _) = read(&typed, &host);
+    request.scheme = "https".into();
+    origin.expect(&typed, OK);
+    let one = serde_json::json!({ "request": request, "unspaced": [1] });
+    let mut send = one.clone();
+    send["session_id"] = serde_json::json!(session.id());
+    let sent = client.post(format!("{api}/send")).json(&send);
+    let sent = sent.send().await.unwrap().text().await.unwrap();
+    assert_eq!(origin.came(), [typed.clone()], "{sent}");
+
+    let sends = serde_json::json!({ "session_id": session.id(), "requests": [one], "copies": 2 });
+    let sent = client.post(format!("{api}/at-once")).json(&sends);
+    let sent = sent.send().await.unwrap().text().await.unwrap();
+    assert_eq!(origin.came(), [typed.clone(), typed], "{sent}");
+}
+
 // A WebSocket tab sent another handshake than the one in it: the last `Host`
 // alone, names in lower case, two cookies as one, a key and a version of its
 // own. It said nothing of that.

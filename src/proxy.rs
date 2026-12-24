@@ -938,7 +938,7 @@ pub(crate) async fn send_replay_at_once(
         .map_err(|refusal| ReplaySendError::without_record(refusal.into()))?;
     let requested_http_version = parse_replay_http_version(http_version.as_deref())
         .map_err(ReplaySendError::without_record)?
-        .or_else(|| as_written::is_for_http1(&request).then_some(Version::HTTP_11));
+        .or_else(|| as_written::is_for_http1(&request, &unspaced).then_some(Version::HTTP_11));
     if requested_http_version == Some(Version::HTTP_2) {
         as_written::fits_http2(&request).map_err(|why| {
             ReplaySendError::without_record(anyhow!(
@@ -1387,7 +1387,7 @@ fn forward_route(
     changed: bool,
 ) -> Result<ForwardRoute> {
     let over = match as_written {
-        Some(_) if as_written::is_for_http1(request) => RelayedOver::Http1,
+        Some(_) if as_written::is_for_http1(request, &[]) => RelayedOver::Http1,
         _ => RelayedOver::for_client(client_version, request, proxy),
     };
     // A server takes so many calls at once on an HTTP/2 connection, and the next

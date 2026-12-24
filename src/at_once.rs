@@ -643,7 +643,7 @@ fn shares_connection(one: &AtOnceRequest, other: &AtOnceRequest) -> bool {
             (request.scheme.clone(), request.host.clone()),
             target.map(|it| (it.scheme.clone(), it.host.clone(), it.port.clone())),
             sent.http_version.clone(),
-            crate::as_written::is_for_http1(request),
+            crate::as_written::is_for_http1(request, &sent.unspaced),
         )
     };
     to(one) == to(other)

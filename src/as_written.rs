@@ -256,7 +256,10 @@ pub(crate) fn fits_http2(request: &EditableRequest) -> Result<(), String> {
 }
 
 /// What a server is offered when nobody chose a version: HTTP/2 too, unless
-/// the request is about what only HTTP/1.1 has.
-pub(crate) fn is_for_http1(request: &EditableRequest) -> bool {
-    named(&request.headers, "transfer-encoding").is_some() || fits_http2(request).is_err()
+/// the request is about what only HTTP/1.1 has, as the places that `head` takes
+/// are.
+pub(crate) fn is_for_http1(request: &EditableRequest, unspaced: &[usize]) -> bool {
+    !unspaced.is_empty()
+        || named(&request.headers, "transfer-encoding").is_some()
+        || fits_http2(request).is_err()
 }
