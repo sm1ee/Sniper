@@ -13265,6 +13265,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_card_of_a_check_of_access_names_every_host() {
+        let _work = crate::proxy::GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let it = AgentActs::new("sniper-route-agent-access-hosts").await;
+        let session = it.state.session().await;
+        let mut requests = Vec::new();
+        for at in 0..150 {
+            let mut record = test_replay_response_record("/orders", 200);
+            record.id = Uuid::new_v4();
+            record.host = format!("api-{at:03}.shops.example.com");
+            record.request.headers = vec![HeaderRecord {
+                name: "Cookie".to_string(),
+                value: "sid=3f9a8b7c6d5e4f3a2b1c".to_string(),
+            }];
+            requests.push(record.id.to_string());
+            session.store.insert(record).await;
+        }
+        let path = "/api/access/checks";
+        let check = |requests: &[String]| {
+            serde_json::json!({
+                "session_id": it.session, "requests": requests, "signed_out": true,
+            })
+        };
+        let card = it.asked("POST", path, check(&requests[..25]), super::Answer::Skip);
+        let (title, detail, _, _) = card.await;
+        assert_eq!(title, "Check access at 25 hosts?");
+        let hosts = detail.lines().filter(|line| line.contains("://api-0"));
+        assert_eq!(hosts.count(), 25, "{detail}");
+        assert!(detail.starts_with("75 requests in all"), "{detail}");
+        // More than a card has room for.
+        let (status, why) = it.at_once("POST", path, check(&requests)).await;
+        assert_eq!(
+            (status, why.contains("Choose fewer hosts")),
+            (403, true),
+            "{why}"
+        );
+        assert!(session.access.list().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_sequence_is_saved_at_once_and_runs_when_the_person_lets_it() {
         let it = AgentActs::new("sniper-route-agent-sequence").await;
         let id = Uuid::new_v4();

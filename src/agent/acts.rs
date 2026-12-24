@@ -818,20 +818,33 @@ async fn access(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let places = plan.places();
     let sends = places.iter().map(|place| Destination::url(place));
     let sends = sends.collect::<Result<Vec<_>, _>>()?;
-    let hosts = cut(&places.join(", "), VALUE);
+    let hosts = match &*places {
+        [place] => place.clone(),
+        many => count_of(many.len(), "host"),
+    };
     let mut whom = plan.accounts();
     whom.extend(check.signed_out.then(|| "signed out".to_string()));
+    let mut detail = format!(
+        "{} in all, GET and HEAD only: {} as captured, and as {}",
+        count_of(plan.sends(check.signed_out), "request"),
+        count_of(plan.endpoints.len(), "endpoint"),
+        whom.join(", "),
+    );
+    if places.len() > 1 {
+        detail += &format!("\n{}", places.join("\n"));
+    }
+    // A filter picks them, so the person may know none of those that are cut.
+    if detail.chars().count() > DETAIL {
+        return Err(format!(
+            "These are {hosts}, more than a card can name. Choose fewer hosts."
+        ));
+    }
     let mut act = Act::asks(
         format!("Check access at {hosts}?"),
         "Check",
         format!("Started a check of access at {hosts}"),
     )
-    .detail(format!(
-        "{} in all, GET and HEAD only: {} as captured, and as {}",
-        count_of(plan.sends(check.signed_out), "request"),
-        count_of(plan.endpoints.len(), "endpoint"),
-        whom.join(", "),
-    ))
+    .detail(detail)
     .on("access")
     .sending(sends);
     act.always_asks = true;
