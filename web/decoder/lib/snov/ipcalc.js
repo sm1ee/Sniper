@@ -88,13 +88,14 @@ function ipCalc(str) {
   
   // May also use bitsToInt()
   var validNetMasks = [
-    // 0 and 255.255.255.255 are invalid
+    0,
     2147483648, 3221225472, 3758096384, 4026531840, 4160749568,
     4227858432, 4261412864, 4278190080, 4286578688, 4290772992,
     4292870144, 4293918720, 4294443008, 4294705152, 4294836224,
     4294901760, 4294934528, 4294950912, 4294959104, 4294963200,
     4294965248, 4294966272, 4294966784, 4294967040, 4294967168,
-    4294967232, 4294967264, 4294967280, 4294967288, 4294967292
+    4294967232, 4294967264, 4294967280, 4294967288, 4294967292,
+    4294967294, 4294967295
   ]
   
   /**
@@ -108,7 +109,7 @@ function ipCalc(str) {
   var ipValid = true;
 
   /**
-   *  Validates netmask. It should one of possible 30 netmasks
+   *  Validates netmask. It should be one of the 33 netmasks
    */
   var validateNetmask = function() {
     var valid = false;
@@ -173,9 +174,9 @@ function ipCalc(str) {
         ip = octetsToInt(matches[1], matches[2], matches[3], matches[4]);
         validateIp();
       }
-    } else if (/^(\s*)(\d+)/.test(str)) {
-      // Decimal ip
-      ip = parseInt(str, 10);
+    } else if (/^\s*(0x[\da-f]+|\d+)\s*$/i.test(str)) {
+      // Decimal or hexadecimal ip
+      ip = Number(str.trim());
       validateIp();
     }
 
@@ -183,8 +184,10 @@ function ipCalc(str) {
     if (ip != null && netmask != null) {
       network = getAnd(ip, netmask);
       broadcast = getBroadcast(ip, netmask);
-      hostMin = network + 1;
-      hostMax = broadcast - 1;
+      // /31 and /32 have no address to spare for the network and the broadcast
+      var spare = broadcast - network > 1 ? 1 : 0;
+      hostMin = network + spare;
+      hostMax = broadcast - spare;
     }
   }
 
@@ -228,7 +231,7 @@ function ipCalc(str) {
   }
   
   this.gethHostCount = function() {
-    return (broadcast - network - 1);
+    return (hostMax - hostMin + 1);
   }
   
   this.isNetmaskValid = function() {
