@@ -3832,6 +3832,9 @@ impl TransactionStore {
                     crate::service_map_auth::mask(&header.name, &header.value, &keep);
                 }
             }
+            for value in crate::service_map_auth::unnamed(&record.path, &record.request.headers) {
+                keep(&value);
+            }
         }
         drop(inner);
         let mut values = values.into_inner();

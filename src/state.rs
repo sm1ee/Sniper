@@ -802,6 +802,14 @@ impl AppState {
         let either = |value: &str| wanted(value) || wanted(&encoded(value));
         let mut values = session.store.sign_in_values(either).await;
         values.extend(self.sign_ins.values(either));
+        // One that is held has no record yet.
+        for held in session.intercepts.list().await {
+            if let Some(held) = session.intercepts.get(held.id).await {
+                let request = &held.request;
+                let unnamed = crate::service_map_auth::unnamed(&request.path, &request.headers);
+                values.extend(unnamed.into_iter().filter(|value| either(value)));
+            }
+        }
         let written: Vec<_> = values.iter().map(|value| encoded(value)).collect();
         values.extend(written);
         Unseen(values)

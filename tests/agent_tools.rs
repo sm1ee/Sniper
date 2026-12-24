@@ -2796,6 +2796,64 @@ async fn a_short_value_is_judged_by_its_name_wherever_that_stands() {
     );
 }
 
+/// A page can send no header with the request for a WebSocket, so what signs
+/// it in stands in the address, and an app's own header can have any name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_random_value_whose_name_says_nothing_is_hidden() {
+    const IN_ADDRESS: &str = "9fK2mQ7xLp4Rt8Zb3Vn6Tq";
+    const IN_HEADER: &str = "Hs83kLq0Zx7Pw52Yd9Rb4Mc";
+    const ID: &str = "3f9a8b7c6d5e4f3a2b1c0d9e";
+    let fixture = Fixture::start().await;
+    let session = fixture.state.session().await;
+    let request = json!({
+        "scheme": "https", "host": "example.com", "method": "GET",
+        "path": format!("/live?s={IN_ADDRESS}&roomId={ID}"),
+        "headers": [
+            { "name": "Connection", "value": "Upgrade" },
+            { "name": "Upgrade", "value": "websocket" },
+            { "name": "user-shop", "value": IN_HEADER },
+            { "name": "x-request-id", "value": ID },
+        ],
+        "body": "", "body_encoding": "utf8", "preview_truncated": false,
+    });
+    let held = json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+        "is_websocket": true, "request": request.clone(),
+    });
+    let held: sniper::intercept::InterceptRecord = serde_json::from_value(held).unwrap();
+    let id = held.id;
+    let queue = session.clone();
+    let _held = tokio::spawn(async move { queue.intercepts.enqueue(held).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (tools, _messages) = fixture.agent();
+    let read = json!({ "operation": "capture.intercept.get", "input": { "id": id } });
+    let held = tools.call("action", read).await.unwrap();
+    session.intercepts.drop_all().await;
+
+    let id = fixture.answer(101, &[], "").await;
+    let mut record = session.store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    record.path = request["path"].as_str().unwrap().to_string();
+    record.request.headers = serde_json::from_value(request["headers"].clone()).unwrap();
+    session.store.insert(record).await;
+    let read = tools.call("request_read", json!({ "request": 2 })).await;
+    let rows = tools.call("history_search", json!({})).await.unwrap();
+    for answer in [&held, &read.unwrap(), &rows] {
+        assert!(answer.contains(&format!("live?s={HIDDEN}")), "{answer}");
+        assert!(answer.contains(&format!("roomId={ID}")), "{answer}");
+        assert!(!answer.contains(IN_ADDRESS), "{answer}");
+        assert!(!answer.contains(IN_HEADER), "{answer}");
+    }
+    // A guess finds nothing.
+    for value in [IN_ADDRESS, IN_HEADER, &IN_HEADER[..6]] {
+        let search = json!({ "contains": value });
+        let found = tools.call("history_search", search).await.unwrap();
+        assert_eq!(found, "No request has it.\n", "{value}");
+    }
+}
+
 /// The title of a finding names what its evidence is the value of.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_came_back_in_a_page_is_judged_by_the_name_in_the_title() {
