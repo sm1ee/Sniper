@@ -12,11 +12,11 @@ assert.ok(served.equals(fs.readFileSync(path.join(__dirname, '../web/app.js'))),
 const helpers = require('./frontend-test-helpers.cjs');
 const fixturePath = path.join(__dirname, 'fuzzer-results-workflow.test.cjs');
 const fixtureSource = fs.readFileSync(fixturePath, 'utf8');
-const boundary = fixtureSource.indexOf("\ntest('status, byte and time filters");
+const boundary = fixtureSource.indexOf("\nconst retainedNoticeRuns");
 assert.ok(boundary > 0, 'Fixture declaration boundary must remain explicit');
-const context = { TextEncoder, setImmediate, console, module: { exports: {} }, require(name) {
+const context = { TextEncoder, URL, setImmediate, console, module: { exports: {} }, require(name) {
   if (name === './frontend-test-helpers.cjs') return helpers;
-  assert.ok(['node:assert/strict', 'node:test', 'node:vm'].includes(name), `Unexpected fixture dependency: ${name}`);
+  assert.ok(['node:assert/strict', 'node:test', 'node:vm', '../web/fuzzer-workflow.js'].includes(name), `Unexpected fixture dependency: ${name}`);
   return require(name);
 } };
 vm.runInNewContext(fixtureSource.slice(0, boundary) + '\nmodule.exports = { fixture, response, draft };', context, { filename: fixturePath });
