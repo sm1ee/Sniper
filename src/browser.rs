@@ -1491,6 +1491,11 @@ fn build_args(
         format!("--ignore-certificate-errors-spki-list={spki}"),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
+        // What a browser asks for by itself says nothing about a site, and all of it
+        // would land in the history. Updates of its components stay on: a site with
+        // DRM needs the Widevine part that comes that way.
+        "--disable-background-networking".to_string(),
+        "--disable-features=AutofillServerCommunication,OptimizationHints".to_string(),
     ];
     args.extend(driver_args.iter().cloned());
     args.push(url.to_string());
@@ -3179,6 +3184,31 @@ mod tests {
         assert!(aside.contains(
             &"--proxy-bypass-list=<-loopback>;127.0.0.1:21420;localhost:21420".to_string()
         ));
+    }
+
+    // Of two --disable-features Chromium reads the last alone, so one that a driver
+    // gives has to be joined with this one.
+    #[test]
+    fn every_browser_starts_without_its_background_requests() {
+        for driver in BrowserKind::ALL.map(BrowserKind::driver) {
+            for agent in [false, true] {
+                let own = driver.launch_args(agent, Some("sniper-8080"), Some(5000), true);
+                let args = build_args(Path::new("/p"), "h:1", "H=", None, &own, "about:blank");
+                assert!(args.contains(&"--disable-background-networking".to_string()));
+                let features: Vec<_> = args
+                    .iter()
+                    .filter(|arg| arg.starts_with("--disable-features="))
+                    .collect();
+                assert_eq!(
+                    features,
+                    ["--disable-features=AutofillServerCommunication,OptimizationHints"]
+                );
+                assert!(
+                    !args.contains(&"--disable-component-update".to_string()),
+                    "a site with DRM needs the Widevine part that comes that way"
+                );
+            }
+        }
     }
 
     // Everything that differs between ways of driving a browser is in Driver, so
