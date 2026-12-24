@@ -324,7 +324,33 @@ impl Act {
     }
 }
 
+/// A text in `longest` characters, which say how much of it is not there: the
+/// person lets all of it through.
 fn cut(text: &str, longest: usize) -> String {
+    if text.chars().nth(longest).is_none() {
+        return text.to_string();
+    }
+    let says = |end: usize| {
+        let (shown, rest) = text.split_at(end);
+        let count = rest.chars().count();
+        let begins_a_line = usize::from(shown.ends_with('\n'));
+        match rest.trim_end().matches('\n').count() + begins_a_line {
+            0 => format!("… and {}", count_of(count, "more character")),
+            lines => format!(
+                "…\nand {}, {}",
+                count_of(lines, "more line"),
+                count_of(count, "character")
+            ),
+        }
+    };
+    // It is never longer than where all of the text is left out.
+    let room = longest.saturating_sub(says(0).chars().count());
+    let end = text.char_indices().nth(room).map_or(0, |(end, _)| end);
+    format!("{}{}", &text[..end], says(end))
+}
+
+/// A name, or what the panel says about something: nothing is sent of it.
+fn short(text: &str, longest: usize) -> String {
     match text.char_indices().nth(longest) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text.to_string(),
@@ -444,7 +470,7 @@ fn listener_lines(listener: &Value) -> Vec<String> {
 
 /// The card of a switch, in the name the screen has for it.
 fn switch(what: &str, body: &Value) -> Act {
-    let on = cut(&shown(&body["enabled"]), 80);
+    let on = short(&shown(&body["enabled"]), 80);
     Act::asks(
         format!("Turn {what} {on}?"),
         "Apply",
@@ -846,7 +872,7 @@ fn sequence(definition: &SequenceDefinition) -> Result<Act, String> {
             detail += &format!("Takes: {}\n", takes.join(", "));
         }
     }
-    let name = cut(&definition.name, 80);
+    let name = short(&definition.name, 80);
     let count = definition.steps.len();
     let requests = if count == 1 { "request" } else { "requests" };
     let act = Act::asks(
@@ -880,7 +906,7 @@ fn recheck(plan: &Plan) -> Result<Act, String> {
         }
         sends.extend(Destination::all(request, None));
     }
-    let (title, count) = (cut(&plan.finding.title, 80), plan.times + 1);
+    let (title, count) = (short(&plan.finding.title, 80), plan.times + 1);
     let mut act = Act::asks(
         format!("Send {count} requests to check “{title}”?"),
         "Send",
@@ -907,23 +933,31 @@ fn scan(state: &AppState, body: &Value) -> Result<Act, String> {
         .map(|target| Destination::url(target))
         .collect::<Result<Vec<_>, _>>()?;
     let targets = scan.targets.join(", ");
+    let fits = targets.chars().count() <= VALUE;
     let templates = match scan.ids.is_empty() {
         true => format!("Templates: {}", templates(body)),
-        false => format!("Templates ({}): {}", scan.ids.len(), scan.ids.join(", ")),
+        false => {
+            let ids = scan.ids.join(", ");
+            format!("Templates ({}): {}", scan.ids.len(), cut(&ids, VALUE))
+        }
     };
     let mut detail = format!(
-        "{}\nAt most {} requests, {} a second",
-        cut(&templates, VALUE),
-        scan.max_requests,
-        scan.rate
+        "{templates}\nAt most {} requests, {} a second",
+        scan.max_requests, scan.rate
     );
     if !scan.allow_risks.is_empty() {
         detail += &format!("\nAllowed risks: {}", scan.allow_risks.join(", "));
     }
+    if !fits {
+        detail += &format!("\n{}", scan.targets.join("\n"));
+    }
     let mut act = Act::asks(
-        format!("Scan {}?", cut(&targets, VALUE)),
+        match fits {
+            true => format!("Scan {targets}?"),
+            false => format!("Scan {}?", count_of(scan.targets.len(), "target")),
+        },
         "Scan",
-        format!("Started a scan of {}", cut(&targets, 200)),
+        format!("Started a scan of {}", short(&targets, 200)),
     )
     .detail(detail)
     .on("scan")
@@ -1076,7 +1110,7 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let mut act = Act::asks(
         format!("Change data at {to}{whom}?"),
         "Send",
-        format!("Checked whether {} changes data{whom}", cut(&write, 200)),
+        format!("Checked whether {} changes data{whom}", short(&write, 200)),
     )
     .detail(detail)
     .on("replay")
@@ -1101,7 +1135,7 @@ async fn around(state: &AppState, session: &SessionContext, body: &Value) -> Res
         format!(
             "Tried ways around the {} of {}",
             plan.status,
-            cut(&refused, 200)
+            short(&refused, 200)
         ),
     )
     .detail(format!(
@@ -1135,7 +1169,7 @@ async fn check_inputs(
     let mut act = Act::asks(
         format!("Check inputs at {}?", plan.place),
         "Send",
-        format!("Checked the inputs of {}", cut(&request, 200)),
+        format!("Checked the inputs of {}", short(&request, 200)),
     )
     .detail(format!(
         "{request}\n{}\nAt most {}, one after the other",
@@ -1235,7 +1269,7 @@ fn recon(body: &Value) -> Result<Act, String> {
     let mut act = Act::asks(
         format!("Look for endpoints of {}?", cut(&recon.target_url, VALUE)),
         "Start",
-        format!("Started Recon of {}", cut(&recon.target_url, 200)),
+        format!("Started Recon of {}", short(&recon.target_url, 200)),
     )
     .detail(format!(
         "Sources: {}{}{}{}{}",
@@ -1272,7 +1306,7 @@ async fn session_name(state: &AppState, id: Uuid) -> Result<String, String> {
     let sessions = state.list_session_listings().await;
     let session = sessions.iter().find(|session| session.summary.id == id);
     let session = session.ok_or("There is no such session.")?;
-    Ok(cut(&session.summary.name, 80))
+    Ok(short(&session.summary.name, 80))
 }
 
 async fn of_a_session(
@@ -1285,7 +1319,7 @@ async fn of_a_session(
     let name = session_name(state, id).await?;
     let act = match (method.as_str(), what) {
         ("PATCH", "") => {
-            let to = cut(text(body, "name"), 80);
+            let to = short(text(body, "name"), 80);
             Act::asks(
                 format!("Rename the session “{name}” to “{to}”?"),
                 "Rename",
@@ -1311,7 +1345,7 @@ async fn of_a_session(
         })
         .risky(),
         ("POST", "group") => {
-            let group = cut(text(body, "group"), 80);
+            let group = short(text(body, "group"), 80);
             let (title, done) = match group.as_str() {
                 "" => (
                     format!("Take the session “{name}” out of its group?"),
@@ -1458,7 +1492,7 @@ fn round(
         }
         let what = marked.as_ref().map(|marked| match marked.name.as_str() {
             name if name.is_empty() || secret(name) => format!("the {}", marked.role),
-            name => format!("“{}”", cut(name, 80)),
+            name => format!("“{}”", short(name, 80)),
         });
         let what = what.unwrap_or_default();
         let password = marked.as_ref().is_some_and(|marked| marked.password);
@@ -1502,7 +1536,7 @@ fn round(
     }
     let (title, button) = match (opens, steps.len()) {
         (Some(_), _) => ("Open the browser?".to_string(), "Open"),
-        (None, 1) => (format!("{}{on_it}?", cut(&last.0, 200)), "Do it"),
+        (None, 1) => (format!("{}{on_it}?", short(&last.0, 200)), "Do it"),
         (None, _) => (format!("Do this{on}?"), "Do it"),
     };
     // One step that the title says in full needs no line of its own.
@@ -1545,7 +1579,7 @@ fn step_words(step: &drive::Step, what: &str, password: bool, longest: usize) ->
     };
     let both = |now: String, past: String| (now, past);
     match step {
-        Step::Goto { url } => both(format!("Open {url}"), format!("Opened {}", cut(url, 200))),
+        Step::Goto { url } => both(format!("Open {url}"), format!("Opened {}", short(url, 200))),
         Step::Back => both("Go back".to_string(), "Went back".to_string()),
         Step::Reload => both(
             "Reload the page".to_string(),
@@ -1565,7 +1599,7 @@ fn step_words(step: &drive::Step, what: &str, password: bool, longest: usize) ->
         ),
         Step::Select { text, .. } => both(
             format!("Choose “{}” in {what}", typed(text)),
-            format!("Chose “{}” in {what}", cut(&typed(text), 80)),
+            format!("Chose “{}” in {what}", short(&typed(text), 80)),
         ),
         Step::Press {
             key,
@@ -1641,7 +1675,7 @@ async fn held(session: &SessionContext, response: bool, id: &str) -> Result<Stri
     // The panel says it to the next program too, and a query can hold what
     // the agent is not shown.
     let path = path.split('?').next().unwrap_or_default();
-    Ok(cut(&format!("{method} {host}{path}"), VALUE))
+    Ok(short(&format!("{method} {host}{path}"), VALUE))
 }
 
 async fn of_a_held(
@@ -2114,7 +2148,7 @@ pub async fn read_act(
         ("POST", ["fuzzer", "attacks"]) => attack(body)?,
         ("POST", ["fuzzer", "attacks", _, "stop"]) => Act::free("Stopped the Fuzzer").on("fuzzer"),
         ("POST", ["sequences"]) => {
-            let name = cut(text(body, "name"), 80);
+            let name = short(text(body, "name"), 80);
             let id = Uuid::parse_str(text(body, "id")).unwrap_or_default();
             let act = match session.sequence.get_definition(id).await {
                 Some(had) => {
@@ -2123,7 +2157,7 @@ pub async fn read_act(
                         detail = format!("New name: {name}\n{detail}");
                     }
                     Act::asks(
-                        format!("Change the sequence “{}”?", cut(&had.name, 80)),
+                        format!("Change the sequence “{}”?", short(&had.name, 80)),
                         "Apply",
                         format!("Changed the sequence “{name}”"),
                     )
@@ -2147,7 +2181,7 @@ pub async fn read_act(
                 act.item_id = Some(id);
                 return Ok(act);
             }
-            let name = cut(&definition.name, 80);
+            let name = short(&definition.name, 80);
             Act::asks(
                 format!("Delete the sequence “{name}”?"),
                 "Delete",
@@ -2164,10 +2198,10 @@ pub async fn read_act(
             let place = |it: &ScannerFinding| format!("{}{}", it.host, it.path);
             let (what, detail) = match &found[..] {
                 [] => return Err("There is no such finding.".to_string()),
-                [one] => (format!("“{}”", cut(&one.title, 120)), place(one)),
+                [one] => (format!("“{}”", short(&one.title, 120)), place(one)),
                 all => {
                     let line =
-                        |it: &ScannerFinding| format!("{}, {}", cut(&it.title, 120), place(it));
+                        |it: &ScannerFinding| format!("{}, {}", short(&it.title, 120), place(it));
                     let lines: Vec<_> = all.iter().map(line).collect();
                     (format!("{} findings", all.len()), lines.join("\n"))
                 }
@@ -2222,7 +2256,7 @@ pub async fn read_act(
             .risky()
         }
         ("POST", ["templates", "auto", "templates"]) => {
-            let on = cut(&shown(&body["enabled"]), 80);
+            let on = short(&shown(&body["enabled"]), 80);
             let title = format!("Turn templates {on} for Auto scan?");
             Act::asks(
                 title,
@@ -2277,7 +2311,7 @@ pub async fn read_act(
             let tab = tab.ok_or("There is no such Replay tab.")?;
             let name = match tab.custom_label.trim() {
                 "" => tab.sequence.to_string(),
-                label => format!("“{}”", cut(label, 80)),
+                label => format!("“{}”", short(label, 80)),
             };
             Act::asks(
                 format!("Close the Replay tab {name}?"),
@@ -2325,7 +2359,7 @@ pub async fn read_act(
         ("POST", ["browser", "share-sign-ins"]) => switch("Share sign-ins", body),
 
         ("POST", ["sessions"]) => {
-            let name = cut(text(body, "name"), 80);
+            let name = short(text(body, "name"), 80);
             let act = Act::asks(
                 match name.as_str() {
                     "" => "Create a session?".to_string(),
@@ -2476,6 +2510,43 @@ button "Near" @26 https://pay.example.com/b"#,
         json!({ "session_id": Uuid::nil(), "requests": tabs })
     }
 
+    // It said "…" for one letter and for a megabyte alike.
+    #[test]
+    fn a_card_says_how_much_of_a_text_it_leaves_out() {
+        let lines = "id=1\n".repeat(100);
+        for (text, longest, shown) in [
+            ("a".repeat(60), 60, "a".repeat(60)),
+            (
+                "a".repeat(61),
+                60,
+                "a".repeat(36) + "… and 25 more characters",
+            ),
+            (
+                "가".repeat(5_000),
+                60,
+                "가".repeat(34) + "… and 4966 more characters",
+            ),
+            (
+                lines.clone(),
+                60,
+                "id=1\n".repeat(5) + "…\nand 95 more lines, 475 characters",
+            ),
+            // All that there is room for is the number.
+            ("a".repeat(30), 8, "… and 30 more characters".to_string()),
+        ] {
+            assert_eq!(cut(&text, longest), shown);
+        }
+
+        let detail = |text: &str| Act::asks("Send it?", "Send", "").detail(text).detail;
+        assert_eq!(detail(&lines), lines);
+        let long = detail(&lines.repeat(20));
+        assert!(
+            long.ends_with("…\nand 1207 more lines, 6039 characters"),
+            "{long}"
+        );
+        assert!((DETAIL - 5..=DETAIL).contains(&long.chars().count()));
+    }
+
     #[test]
     fn a_card_for_a_group_shows_what_each_of_its_requests_has() {
         let host = |more: Value| {
@@ -2496,8 +2567,9 @@ button "Near" @26 https://pay.example.com/b"#,
         assert_eq!(
             act.detail,
             format!(
-                "POST {line}\namount=1\nPOST {line}\namount=9&to=eve\nPURGE {line}\nX-Role: …\n{}…",
-                "a".repeat(VALUE)
+                "POST {line}\namount=1\nPOST {line}\namount=9&to=eve\nPURGE {line}\nX-Role: …\n{}… \
+                 and 4726 more characters",
+                "a".repeat(274)
             )
         );
 
@@ -2506,7 +2578,7 @@ button "Near" @26 https://pay.example.com/b"#,
         let mut tabs = vec![("POST", "/transfer", none.clone(), &*long); 30];
         tabs.push(("DELETE", "/a/1", none.clone(), ""));
         let act = at_once(&a_group(&tabs)).unwrap();
-        assert_eq!(act.detail.matches("a…").count(), 30);
+        assert_eq!(act.detail.matches("a… and 49").count(), 30);
         assert!(act.detail.ends_with("DELETE https://shop.example.com/a/1"));
         tabs[0].1 = &long;
         assert!(at_once(&a_group(&tabs)).is_err());
@@ -2590,7 +2662,8 @@ button "Near" @26 https://pay.example.com/b"#,
         assert!(act.detail.chars().count() <= DETAIL);
         assert!(act.detail.ends_with("\nClick “Sign in”"));
         assert!(act.detail.starts_with(&"Type “aaa"));
-        assert!(act.detail.contains("…” into “Name”\n"));
+        let says = " more characters” into “Name”\n";
+        assert_eq!(act.detail.matches(says).count(), 19);
     }
 
     #[test]
