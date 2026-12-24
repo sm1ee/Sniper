@@ -537,13 +537,13 @@ async fn relayed_headers_keep_the_case_and_the_order_the_client_wrote() {
     assert_eq!(
         names.collect::<Vec<_>>(),
         [
-            "user-agent",
-            "host",
-            "x-twice",
-            "x-twice",
-            "connection",
+            "User-Agent",
+            "hOst",
+            "X-Twice",
+            "X-TWICE",
+            "Connection",
             "x-low",
-            "accept"
+            "ACCEPT"
         ]
     );
 }

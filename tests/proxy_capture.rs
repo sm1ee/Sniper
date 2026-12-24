@@ -66,7 +66,7 @@ async fn proxy_captures_basic_http_exchange() {
         .request
         .headers
         .iter()
-        .any(|header| header.name == "host"));
+        .any(|header| header.name == "Host"));
     assert_eq!(detail.response.unwrap().body_preview, "world");
 
     proxy_handle.abort();
@@ -2195,6 +2195,80 @@ async fn rows(state: &Arc<AppState>, count: usize) -> Vec<sniper::model::Transac
         records.push(session.store.get(row.id).await.unwrap());
     }
     records
+}
+
+// The row had each name in lower case, and Replay sent them so.
+#[tokio::test]
+async fn a_row_has_the_names_of_headers_as_the_client_wrote_them() {
+    let (state, proxy, handle) = start_proxy("names-as-written").await;
+    let address = answers_by_path(|_| "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into()).await;
+    let session = state.session().await;
+    let names = |message: &sniper::model::MessageRecord| -> Vec<String> {
+        message.headers.iter().map(|it| it.name.clone()).collect()
+    };
+    let request = |path: &str, more: &str| {
+        format!(
+            "GET http://{address}{path} HTTP/1.1\r\nHost: {address}\r\nUser-Agent: a\r\n\
+             X-toKEN: b\r\nx-small: c\r\nx-Twice: 1\r\nX-Twice: 2\r\n{more}\r\n"
+        )
+    };
+    let written = [
+        "Host",
+        "User-Agent",
+        "X-toKEN",
+        "x-small",
+        "x-Twice",
+        "X-Twice",
+    ];
+    const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+
+    let mut client = send_through(proxy, request("/plain", "")).await;
+    read_until(&mut client, "\r\n\r\n").await;
+    let mut client = send_through(proxy, request("/socket", UPGRADE)).await;
+    read_until(&mut client, "\r\n\r\n").await;
+    // With what a rule changed, and what the client had sent.
+    let rule = replace_rule("request", "header_value", "b", "changed");
+    session
+        .match_replace
+        .replace_all(vec![serde_json::from_value(rule).unwrap()])
+        .await;
+    let mut client = send_through(proxy, request("/ruled", "")).await;
+    read_until(&mut client, "\r\n\r\n").await;
+    session.match_replace.replace_all(Vec::new()).await;
+    // One that Intercept drops, and one whose client goes while it is held.
+    let on = serde_json::json!({ "intercept_enabled": true, "intercept_scope_only": false });
+    session
+        .runtime
+        .update(serde_json::from_value(on).unwrap())
+        .await
+        .unwrap();
+    let held = || async {
+        while session.intercepts.held().await == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let mut client = send_through(proxy, request("/dropped", "")).await;
+    held().await;
+    session.intercepts.drop_all().await;
+    read_until(&mut client, "\r\n\r\n").await;
+    let client = send_through(proxy, request("/gone", "")).await;
+    held().await;
+    drop(client);
+
+    let rows = rows(&state, 5).await;
+    assert_eq!(rows.len(), 5);
+    for row in &rows {
+        assert_eq!(names(&row.request)[..6], written, "{}", row.path);
+    }
+    let row = |path: &str| rows.iter().find(|row| row.path == path).unwrap();
+    assert_eq!(names(&row("/socket").request)[8], "Sec-WebSocket-Key");
+    let ruled = row("/ruled");
+    assert_eq!(ruled.request.header_value("x-token"), Some("changed"));
+    let original = ruled.original_request.as_ref().unwrap();
+    assert_eq!(names(original), written);
+    assert_eq!(original.header_value("x-token"), Some("b"));
+    handle.abort();
 }
 
 #[tokio::test]

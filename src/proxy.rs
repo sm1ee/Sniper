@@ -5840,7 +5840,7 @@ async fn forward_http_request(
             by_agent,
         }) => (request, edited, by_agent),
         Ok(InterceptResolution::Drop) => {
-            let dropped = build_dropped_transaction(
+            let mut dropped = build_dropped_transaction(
                 state.as_ref(),
                 client_request,
                 started_at,
@@ -5848,16 +5848,14 @@ async fn forward_http_request(
                 "Request dropped in intercept.",
                 Some(request_http_version),
             );
+            name_headers_as_the_client(&mut dropped.record.request.headers, &parts).await;
             insert_and_persist_quiet(&state, &session, dropped.record, "dropped request").await;
             return dropped.response;
         }
     };
     let agent_asked = by_agent.then(|| destination(&intercepted_request));
-    let mut intercept_original = intercept_edited
+    let intercept_original = intercept_edited
         .then(|| intercept_request_original(&client_request, state.config.body_preview_bytes));
-    if let Some(original) = &mut intercept_original {
-        name_headers_as_the_client(&mut original.message.headers, &parts).await;
-    }
     let (mut forwarded_request, mut notes, match_replace_original, request_color) = match &live {
         // A rule replaces in a whole one.
         Some(live) if live.over_limit => {
@@ -5878,7 +5876,10 @@ async fn forward_http_request(
     };
     // What the client actually sent wins: match/replace only ever saw the edited
     // request, so its capture is not the true original once intercept changed it.
-    let original_request_capture = intercept_original.or(match_replace_original);
+    let mut original_request_capture = intercept_original.or(match_replace_original);
+    if let Some(original) = &mut original_request_capture {
+        name_headers_as_the_client(&mut original.message.headers, &parts).await;
+    }
     // When neither Intercept nor Request Match & Replace mutated the request,
     // forward the original raw `HeaderMap` bytes so non-UTF-8 `obs-text` header
     // values pass through intact instead of undergoing lossy UTF-8 round-tripping.
@@ -6178,7 +6179,7 @@ async fn forward_websocket_request(
             (request, edited, agent_asked)
         }
         Ok(InterceptResolution::Drop) => {
-            let dropped = build_dropped_transaction(
+            let mut dropped = build_dropped_transaction(
                 state.as_ref(),
                 client_request,
                 started_at,
@@ -6186,6 +6187,7 @@ async fn forward_websocket_request(
                 "WebSocket upgrade dropped in intercept.",
                 Some(request_http_version),
             );
+            name_headers_as_the_client(&mut dropped.record.request.headers, &parts).await;
             insert_and_persist_quiet(
                 &state,
                 &session,
@@ -6205,7 +6207,10 @@ async fn forward_websocket_request(
             state.config.body_preview_bytes,
         )
         .await;
-    let original_request_capture = ws_intercept_original.or(match_replace_original);
+    let mut original_request_capture = ws_intercept_original.or(match_replace_original);
+    if let Some(original) = &mut original_request_capture {
+        name_headers_as_the_client(&mut original.message.headers, &parts).await;
+    }
     // Where the agent's edit went was checked while it was held.
     if agent_asked.is_some_and(|asked| asked != destination(&forwarded_request)) {
         return record_http_rejection(
@@ -6313,11 +6318,12 @@ async fn forward_websocket_request(
 
     let request_headers = header_map_from_records(&forwarded_request.headers);
     let request_headers = with_the_clients_host(request_headers, &forwarded_request, None);
-    let request_capture = MessageRecord::from_headers_and_body(
+    let mut request_capture = MessageRecord::from_headers_and_body(
         &request_headers,
         &forwarded_request.body_bytes(),
         state.config.body_preview_bytes,
     );
+    name_headers_as_the_client(&mut request_capture.headers, &parts).await;
     let request_path = normalize_request_path(&forwarded_request.path);
     if let Some(message) =
         websocket_upgrade_validation_error_for_editable(&forwarded_request, &request_headers)
@@ -6753,6 +6759,9 @@ async fn maybe_intercept_request(
     let mut shown = with_decoded_body(&request).unwrap_or_else(|| request.clone());
     if let Some(client) = client {
         name_headers_as_the_client(&mut shown.headers, client).await;
+        if let Some(unanswered) = &mut kept.request {
+            name_headers_as_the_client(&mut unanswered.request.headers, client).await;
+        }
     }
     if !is_websocket {
         take_out_h2c_offer(&mut shown.headers);
@@ -7636,10 +7645,13 @@ async fn execute_streaming_http_exchange(
         state.config.body_preview_bytes,
     );
     let mut path = normalize_request_path(&request.path);
+    let over_h2 = request_http_version == Some(Version::HTTP_2);
     let mut over_http2 = Vec::new();
     if as_written.is_some() {
         over_http2 = std::mem::replace(&mut request_capture.headers, request.headers.clone());
         path.clone_from(&request.path);
+    } else if let Some(came_with) = came_with.as_ref().filter(|_| !over_h2) {
+        name_headers_as_written(&mut request_capture.headers, &request_headers, came_with).await;
     }
     let method = match Method::from_bytes(request.method.as_bytes()) {
         Ok(method) => method,
@@ -7721,7 +7733,6 @@ async fn execute_streaming_http_exchange(
     if live.is_none() && as_written.is_none() {
         note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
     }
-    let over_h2 = request_http_version == Some(Version::HTTP_2);
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host)
             .filter(|host| !(over_h2 && names_host_of(host, &absolute_uri)));
@@ -9398,7 +9409,20 @@ async fn name_headers_as_the_client(headers: &mut Vec<HeaderRecord>, client: &Pa
         }
         return;
     }
-    let head = head_of_the_client(client).await.unwrap_or_default();
+    name_headers_as_written(headers, &client.headers, &client.extensions).await;
+}
+
+/// Gives headers the names that they have in `came_with`, what came with the
+/// client's request. This takes about 5 µs for 30 headers.
+async fn name_headers_as_written(
+    headers: &mut [HeaderRecord],
+    sent: &HeaderMap,
+    came_with: &http::Extensions,
+) {
+    // Boxed, or each future on the way of a request has a whole connection in
+    // it, and the stack does not hold them.
+    let head = Box::pin(head_as_written(sent, came_with)).await;
+    let head = head.unwrap_or_default();
     let head = String::from_utf8_lossy(&head);
     let lines = head.lines().skip(1);
     let mut names: Vec<&str> = lines
@@ -9415,10 +9439,10 @@ async fn name_headers_as_the_client(headers: &mut Vec<HeaderRecord>, client: &Pa
 /// The head of a client's request in the case that it had. hyper keeps the case
 /// to itself, for the place where it writes the request: so it writes it here,
 /// to nobody.
-async fn head_of_the_client(client: &Parts) -> Option<Vec<u8>> {
+async fn head_as_written(sent: &HeaderMap, came_with: &http::Extensions) -> Option<Vec<u8>> {
     let mut request = Request::new(http_body_util::Empty::<Bytes>::new());
-    request.headers_mut().clone_from(&client.headers);
-    request.extensions_mut().clone_from(&client.extensions);
+    request.headers_mut().clone_from(sent);
+    request.extensions_mut().clone_from(came_with);
     let (near, mut far) = tokio::io::duplex(64 * 1024);
     let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
         .preserve_header_case(true)
