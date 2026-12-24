@@ -86,6 +86,16 @@ A value that comes back harmless is no finding, nor is text that an earlier page
 of the endpoint had without the parameter. A field that is meant to take HTML, as
 a page editor's is, gives one too. Pages over 1 MiB are not read.
 
+## Sign-in links sent to another site
+
+An analytics script sends the address of the page it is on. On the way back from
+a sign-in, or on the page of a reset mail, that address has a code or a token in
+it. The `auth` rule reads the query, the `Referer`, and the form or JSON of each
+request to another site, and `Sign-in link sent to another site` is a **Medium**
+finding for the site that gets such an address of a host in Scope. The evidence
+names the parameter and the page, without the value. The identity provider, hosts
+in a Scope that you set, and requests you send from Sniper do not count.
+
 ## `call` operations
 
 The operations are `scanner.config.get`, `scanner.config.set_enabled`,

@@ -7071,6 +7071,11 @@ fn scan_record_for_session(
         if config.is_rule_enabled("jwt") {
             findings.extend(known_jwt_secret_findings(&scanner, &record).await);
         }
+        if config.is_rule_enabled("auth") {
+            let (include, exclude) = scan_session.runtime.scope_lists().await;
+            let sent = crate::scanner::sent_links::finding(&record, &include, &exclude);
+            findings.extend(sent);
+        }
         if config.is_rule_enabled(crate::scanner::returned_input::CATEGORY) {
             findings.extend(returned_input_findings(&scan_session, &record).await);
         }

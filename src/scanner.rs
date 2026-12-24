@@ -22,6 +22,7 @@ use crate::{
 
 pub(crate) mod jwt_secrets;
 pub(crate) mod returned_input;
+pub(crate) mod sent_links;
 
 const MAX_SCANNER_BROADCAST_CAPACITY: usize = 4096;
 /// Rule ids and category of the findings the agent of the Agent panel wrote.
@@ -749,7 +750,7 @@ fn finding_scope(finding: &ScannerFinding) -> String {
         // policy may trust more than one origin, and a site may leave more
         // than one comment.
         ("server", title) if title.ends_with("version disclosure") => finding.evidence.clone(),
-        ("cors", _) => finding.evidence.clone(),
+        ("cors", _) | ("auth", sent_links::TITLE) => finding.evidence.clone(),
         ("info", title) if title.starts_with("HTML comment") || is_comment_finding(title) => {
             finding.evidence.clone()
         }
@@ -821,6 +822,7 @@ pub struct Rescan {
     known: Option<std::sync::Arc<crate::vulndata::index::VulnIndex>>,
     jwt_secrets: jwt_secrets::Tried,
     history: Option<std::sync::Arc<crate::store::TransactionStore>>,
+    scope: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// The passive Nuclei templates a rescan runs, with the scope they apply to,
@@ -842,6 +844,7 @@ impl Rescan {
             known: None,
             jwt_secrets: Default::default(),
             history: None,
+            scope: None,
         }
     }
 
@@ -872,6 +875,12 @@ impl Rescan {
         history: Option<std::sync::Arc<crate::store::TransactionStore>>,
     ) -> Self {
         self.history = history;
+        self
+    }
+
+    /// What is in Scope and what is excluded from it.
+    pub fn with_scope(mut self, scope: (Vec<String>, Vec<String>)) -> Self {
+        self.scope = Some(scope);
         self
     }
 
@@ -917,6 +926,17 @@ impl Rescan {
             let listed = |finding: &ScannerFinding| self.seen.contains(&finding_dedup_key(finding));
             if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 returned_input::findings(history, record, listed)
+            })) {
+                found.extend(more);
+            }
+        }
+        if let Some((include, exclude)) = self
+            .scope
+            .as_ref()
+            .filter(|_| self.config.is_rule_enabled("auth"))
+        {
+            if let Ok(more) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sent_links::finding(record, include, exclude)
             })) {
                 found.extend(more);
             }

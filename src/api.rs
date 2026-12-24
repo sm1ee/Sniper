@@ -5727,7 +5727,8 @@ async fn rescan_findings(
             crate::scanner::Rescan::new(config)
                 .with_templates(rescan_templates)
                 .with_known_vulnerabilities(state.vulndata.index())
-                .with_history(Some(Arc::clone(&session.store))),
+                .with_history(Some(Arc::clone(&session.store)))
+                .with_scope(session.runtime.scope_lists().await),
             |rescan, record| rescan.scan(record),
         )
         .await

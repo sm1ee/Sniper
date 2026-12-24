@@ -14,7 +14,10 @@ use super::{
     evidence_window, is_binary_body, is_html_page_response, make_finding, non_utf8_text_response,
     truncate_evidence, ScannerFinding, Severity,
 };
-use crate::{model::TransactionRecord, store::TransactionStore};
+use crate::{
+    model::{MessageRecord, TransactionRecord},
+    store::TransactionStore,
+};
 
 pub(crate) const CATEGORY: &str = "input";
 /// More of a page than this is not read, nor a longer value looked for.
@@ -30,9 +33,9 @@ static MARKUP: LazyLock<Regex> = LazyLock::new(|| Regex::new("<[A-Za-z/]").expec
 /// A tag and nothing else, as any page has some.
 static ONE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new("^</?[A-Za-z0-9]+ */?>$").unwrap());
 
-/// The names and values that a request sent, decoded, of those with a sign
-/// that a page has to escape.
-fn sent(record: &TransactionRecord) -> Vec<(String, String)> {
+/// The names and values that a request sends, decoded: of its query, a form or
+/// JSON.
+pub(super) fn values(path: &str, request: &MessageRecord) -> Vec<(String, String)> {
     fn strings(name: &str, value: Value, found: &mut Vec<(String, String)>) {
         match value {
             Value::String(text) => found.push((name.to_string(), text)),
@@ -46,22 +49,27 @@ fn sent(record: &TransactionRecord) -> Vec<(String, String)> {
             .into_owned()
             .collect()
     };
-    let query = record.path.split_once('?').map_or("", |it| it.1);
+    let query = path.split_once('?').map_or("", |it| it.1);
     let mut found: Vec<_> = decoded(query.split('#').next().unwrap_or(""));
-    let request = &record.request;
     let kind = request.header_value("content-type");
     let kind = kind.or(request.content_type.as_deref()).unwrap_or("");
     let body = &request.body_preview;
     if is_binary_body(request) || body.len() > MAX_BODY_BYTES {
-    } else if kind.contains("json") {
-        strings(
-            "",
-            serde_json::from_str(body).unwrap_or_default(),
-            &mut found,
-        );
+    } else if kind.contains("json") || body.starts_with(['{', '[']) {
+        // A beacon can have an object in each line, and says it is plain text.
+        for value in serde_json::Deserializer::from_str(body).into_iter() {
+            let Ok(value) = value else { break };
+            strings("", value, &mut found);
+        }
     } else if kind.contains("urlencoded") {
         found.extend(decoded(body));
     }
+    found
+}
+
+/// Those with a sign that a page has to escape.
+fn sent(record: &TransactionRecord) -> Vec<(String, String)> {
+    let mut found = values(&record.path, &record.request);
     for (_, value) in &mut found {
         *value = value.trim().to_string();
     }
