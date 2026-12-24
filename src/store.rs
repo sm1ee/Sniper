@@ -1165,7 +1165,6 @@ struct CachedSummary {
     advanced_haystack: String,
     advanced_haystack_lower: String,
     header_haystack: String,
-    header_haystack_lower: String,
 }
 
 impl CachedSummary {
@@ -1223,7 +1222,6 @@ impl CachedSummary {
         );
         let advanced_haystack_lower = advanced_haystack.to_ascii_lowercase();
         let header_haystack = std::mem::take(&mut summary.header_search_text);
-        let header_haystack_lower = header_haystack.to_ascii_lowercase();
 
         Self {
             summary,
@@ -1239,8 +1237,21 @@ impl CachedSummary {
             advanced_haystack,
             advanced_haystack_lower,
             header_haystack,
-            header_haystack_lower,
         }
+    }
+
+    /// The headers of a browser's request are kilobytes, so they are not kept in
+    /// lower case too. A search puts them in one buffer, row after row.
+    fn lowercase_headers_contain(&self, needle: &str) -> bool {
+        thread_local! {
+            static LOWERCASE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+        }
+        LOWERCASE.with_borrow_mut(|lowercase| {
+            lowercase.clear();
+            lowercase.push_str(&self.header_haystack);
+            lowercase.make_ascii_lowercase();
+            lowercase.contains(needle)
+        })
     }
 
     fn list_summary(&self, search_headers: bool) -> TransactionSummary {
@@ -5697,7 +5708,7 @@ fn matches_filters_with_scope<'a>(
     let quick = &cached.quick_haystack;
     let is_seen = |unseen: &Unseen| unseen.row(quick, &summary.path).contains(value);
     (quick.contains(value) && filters.unseen.as_ref().is_none_or(is_seen))
-        || (filters.search_headers && cached.header_haystack_lower.contains(value))
+        || (filters.search_headers && cached.lowercase_headers_contain(value))
         || filters.body_hits.contains(&summary.sequence)
 }
 
@@ -6037,7 +6048,7 @@ impl AdvancedSearchMatcher {
                         || (search_headers && cached.header_haystack.contains(needle))
                 } else {
                     cached.advanced_haystack_lower.contains(needle)
-                        || (search_headers && cached.header_haystack_lower.contains(needle))
+                        || (search_headers && cached.lowercase_headers_contain(needle))
                 };
                 if *negative {
                     !matched
@@ -6109,6 +6120,47 @@ pub(crate) mod tests {
             None,
             None,
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "local measurement; no timing threshold"]
+    async fn header_search_measurement() {
+        let store = TransactionStore::default();
+        for index in 0..50_000 {
+            let mut row = test_record("example.com");
+            let header = |name: &str| HeaderRecord {
+                name: format!("X-{name}-{index}"),
+                value: "Mixed Case Value ".repeat(12),
+            };
+            row.request.headers = ["A", "B", "C", "D", "E", "F"].map(header).into();
+            row.response.as_mut().unwrap().headers =
+                ["G", "H", "I", "J", "K", "L"].map(header).into();
+            store.insert(row).await;
+        }
+        let text = store.inner.read().await.summaries[0].header_haystack.len();
+        for advanced in [false, true] {
+            let needle = Some("no such header".to_string());
+            let mut filters = ListFilters {
+                search_headers: true,
+                ..Default::default()
+            };
+            if advanced {
+                filters.advanced_search = needle;
+            } else {
+                filters.query = needle;
+            }
+            let mut took: Vec<_> = Vec::new();
+            for _ in 0..15 {
+                let start = Instant::now();
+                assert!(store.list(&filters).await.is_empty());
+                took.push(start.elapsed());
+            }
+            took.sort();
+            println!(
+                "{text} bytes a row, advanced {advanced}: median {:?}, longest {:?}",
+                took[7], took[14]
+            );
+        }
     }
 
     #[test]
