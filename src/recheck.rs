@@ -203,16 +203,13 @@ fn is_cut(record: &TransactionRecord) -> bool {
     record.cut_off().is_some() || response.is_some_and(|it| it.preview_truncated)
 }
 
-/// Why an answer without the bug in it does not mean that the bug is gone.
-fn says_nothing(record: &TransactionRecord, shows: &[Shows]) -> Option<String> {
-    if let Some(status @ (429 | 502 | 503 | 504)) = record.status {
-        return Some(format!(
-            "The server answered {status}, which says nothing of the finding."
-        ));
-    }
-    let reads_body = shows.iter().any(|it| matches!(it, Shows::Text(_)));
-    (reads_body && is_cut(record))
-        .then(|| "The response did not come whole, which says nothing of the finding.".into())
+/// Whether a page has a field for a password. A page to sign in on can come with
+/// status 200.
+fn asks_password(record: &TransactionRecord) -> bool {
+    let body = record.response.as_ref().map(|it| it.text_or_bytes());
+    let body = body.unwrap_or_default().to_ascii_lowercase();
+    let fields = ["type=\"password\"", "type='password'", "type=password"];
+    fields.iter().any(|field| body.contains(field))
 }
 
 /// A captured request as it goes out again.
@@ -220,6 +217,8 @@ pub(crate) struct Going {
     pub(crate) request: EditableRequest,
     source: Uuid,
     http_version: Option<String>,
+    /// Whether its captured response asks for a password.
+    asks_password: bool,
     /// The saved sign-in whose newest values it has.
     pub(crate) sign_in: Option<String>,
 }
@@ -247,6 +246,7 @@ impl Going {
         Ok(Self {
             request,
             source: id,
+            asks_password: asks_password(&record),
             http_version: record.http_version,
             sign_in: now.map(|(name, _)| name),
         })
@@ -261,6 +261,8 @@ pub(crate) struct Plan {
     /// None where a request can change something each time it is sent. The
     /// attack goes out once then, and only when the person has confirmed it.
     pub(crate) control: Option<Going>,
+    /// What the control was answered when it was captured.
+    control_status: Option<u16>,
 }
 
 impl Plan {
@@ -283,10 +285,12 @@ impl Plan {
             }
             false => (1, None),
         };
+        let captured = session.store.get(check.control_id).await;
         Ok(Self {
             attack,
             times,
             control,
+            control_status: captured.and_then(|it| it.status),
             finding,
         })
     }
@@ -301,6 +305,22 @@ impl Plan {
         };
         let changes = self.control.is_none();
         changes.then(|| format!("{method} can change something each time it is sent{rest}"))
+    }
+
+    /// Why an answer to the attack without the bug in it does not mean that the
+    /// bug is gone.
+    fn says_nothing(&self, answer: &TransactionRecord) -> Option<String> {
+        let status = answer.status?;
+        let is_of_the_server = match status {
+            // To get past a limit is a bug too, and 429 its control.
+            429 => self.control_status != Some(429),
+            502..=504 => true,
+            // Beside a control, that one tells whether all of the server fails.
+            408 | 500..=599 => self.control.is_none(),
+            _ => false,
+        };
+        is_of_the_server
+            .then(|| format!("The server answered {status}, which says nothing of the finding."))
     }
 }
 
@@ -365,18 +385,24 @@ async fn check(
             );
             let record = sent.await.map_err(|error| error.to_string())?;
             let shows = holds(&state, &session, &known.shows, &record).await;
-            match says_nothing(&record, &known.shows).filter(|_| !shows) {
-                Some(why) => Err(why),
-                None => Ok((record, shows)),
+            let reads_body = known.shows.iter().any(|it| matches!(it, Shows::Text(_)));
+            if !shows && reads_body && is_cut(&record) {
+                let why = "The response did not come whole, which says nothing of the finding.";
+                return Err(why.to_string());
             }
+            Ok((record, shows))
         }
     };
     let (mut reproduced, mut signed_out, mut status) = (0, false, None);
     let mut attack_id = plan.attack.source;
     for _ in 0..plan.times {
         let (record, shows) = send(&plan.attack).await?;
+        if let Some(why) = plan.says_nothing(&record).filter(|_| !shows) {
+            return Err(why);
+        }
         reproduced += usize::from(shows);
-        signed_out |= sign_ins::looks_signed_out(&record);
+        signed_out |= sign_ins::looks_signed_out(&record)
+            || asks_password(&record) && !plan.attack.asks_password;
         status = record.status;
         // The one to look at is one that shows the bug.
         if shows || reproduced == 0 {
@@ -387,13 +413,22 @@ async fn check(
         Some(going) => Some(send(going).await?),
         None => None,
     };
-    let is_signed_in = !sign_ins::of(&plan.attack.request.headers).is_empty();
+    // Nobody has to sign in again for a request that was signed in as nobody.
+    let signed_out = signed_out && sign_ins::says_who(&plan.attack.request.headers);
+    // It fails with the attack where the server is down, or where the session has
+    // ended and the app has another answer for that than 401.
+    let answers_as_it_did =
+        |(answer, _): &(TransactionRecord, bool)| answer.status == plan.control_status;
+    if reproduced == 0 && !signed_out && !control.iter().all(answers_as_it_did) {
+        let why = "The control no longer answers as it did, which says nothing of the finding.";
+        return Err(why.to_string());
+    }
     let (result, says) = outcome(
         agent.is_some() && known.last.is_none(),
         (reproduced, plan.times),
         status,
         control.as_ref().is_some_and(|(_, shows)| *shows),
-        signed_out && is_signed_in,
+        signed_out,
     );
     Ok(Checked {
         at: Utc::now(),

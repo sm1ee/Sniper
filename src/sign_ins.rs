@@ -562,6 +562,12 @@ pub fn renew(headers: &mut [HeaderRecord], sign_in: &[HeaderRecord]) {
     }
 }
 
+/// Whether a request says who sent it. Nearly every one of a browser has a
+/// cookie, and one that counts visitors or keeps a theme says nobody.
+pub(crate) fn says_who(headers: &[HeaderRecord]) -> bool {
+    pairs(headers).iter().any(|(_, who)| *who)
+}
+
 /// Whether a header goes when a request is signed in with others: it signs in,
 /// or it has the name of one that does. `X-Session-Id: null` is what an app
 /// sends there for nobody.

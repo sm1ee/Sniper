@@ -131,6 +131,10 @@ responses with what differs marked, and again for the request. **Retest** sends 
 request that was signed in with a sign-in you saved goes out with its newest values,
 and the line says as whom.
 
+An answer that is about the server and not about the finding changes nothing: the
+server is busy or down, or the control no longer answers with the status it had when
+it was captured. **Retest** says so, and the finding keeps its last result.
+
 Only a request whose method changes nothing, such as GET, is sent like this. The
 agent cannot send any other again. **Retest** can, once, without the control, after
 it has asked you.

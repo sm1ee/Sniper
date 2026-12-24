@@ -35,6 +35,10 @@ enum Shop {
     /// Everybody reads it, signed in or not: it is public.
     Public,
     Busy,
+    /// The status for an order of Alice, and the one for an order of Bob.
+    Answers(u16, u16),
+    /// Everybody is asked to sign in, by a page with status 200.
+    LoginPage,
 }
 
 struct Toy {
@@ -65,11 +69,22 @@ async fn order(
     if now == Shop::Busy {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
+    if now == Shop::LoginPage {
+        return r#"<form method="post"><input name="p" type="password"></form>"#.into_response();
+    }
+    let owner = if id == 1001 { "alice" } else { "bob" };
+    if let Shop::Answers(mine, bobs) = now {
+        let status = if id == 1001 { mine } else { bobs };
+        let body = match status {
+            200 => format!(r#"{{"id":{id},"owner":"{owner}"}}"#),
+            _ => String::new(),
+        };
+        return (StatusCode::from_u16(status).unwrap(), body).into_response();
+    }
     let alice = *toy.alice.lock().unwrap();
     if now != Shop::Public && !cookie.contains(alice) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let owner = if id == 1001 { "alice" } else { "bob" };
     let reads = match now {
         Shop::Open | Shop::Public => true,
         Shop::Sometimes => so_far % 2 == 0,
@@ -814,5 +829,96 @@ async fn a_caller_that_hangs_up_leaves_what_was_sent() {
         }
         assert_eq!(fixture.says(id).await, says);
         assert_eq!(fixture.seen().len(), 1);
+    }
+}
+
+// An answer without the bug says something only while the control answers as it
+// did when it was captured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_control_tells_a_repair_from_a_server_that_fails() {
+    const FAILS: &str =
+        "The control no longer answers as it did, which says nothing of the finding.";
+    const VISITOR: &str = "_ga=GA1.1.123456.789; theme=dark";
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    let was = |mine| Shop::Answers(mine, 200);
+    for (cookie, captured, now, says) in [
+        // All of it fails, or the session has ended and the app says 403.
+        (ALICE, was(200), Shop::Answers(500, 500), FAILS),
+        (ALICE, was(200), Shop::Answers(403, 403), FAILS),
+        (ALICE, was(200), Shop::Answers(408, 408), FAILS),
+        (ALICE, was(200), Shop::Answers(404, 404), FAILS),
+        // A cookie that no rule knows as a session.
+        ("u=17", was(200), Shop::Answers(401, 401), FAILS),
+        (ALICE, was(200), Shop::Answers(401, 401), "Signed out"),
+        (ALICE, was(200), Shop::LoginPage, "Signed out"),
+        // The repair itself fails, for the attack alone.
+        (ALICE, was(200), Shop::Answers(200, 500), "Gone (500)"),
+        // Nobody was signed in, so 401 is the repair.
+        (VISITOR, was(401), Shop::Answers(401, 401), "Gone (401)"),
+        // A limit that was got past, and a target that cannot be reached.
+        (ALICE, was(429), was(429), "Still there"),
+        (ALICE, was(429), Shop::Answers(429, 429), "Gone (429)"),
+        (ALICE, was(503), was(503), "Still there"),
+        (ALICE, was(503), Shop::Answers(503, 403), "Gone (403)"),
+        (
+            ALICE,
+            was(503),
+            Shop::Answers(503, 503),
+            "The server answered 503, which says nothing of the finding.",
+        ),
+    ] {
+        fixture.shop_is(captured);
+        let attack = fixture.capture("GET", 1002, cookie).await;
+        let control = fixture.capture("GET", 1001, cookie).await;
+        let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+        let id = fixture.add(&token, fixture.finding(attack, control, shows));
+        let id = id.await.unwrap();
+        fixture.shop_is(now);
+        let told = match fixture.retest(None, id, "").await {
+            Ok(told) => told["says"].as_str().unwrap().to_string(),
+            Err(why) => why,
+        };
+        assert_eq!(told, says, "{cookie} {captured:?} {now:?}");
+    }
+}
+
+// What can change something goes out alone: only its own answer is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_fails_says_nothing_of_a_request_sent_once() {
+    let fixture = Fixture::start().await;
+    let token = fixture.agent();
+    for (mine, now, says) in [
+        (
+            200,
+            500,
+            "The server answered 500, which says nothing of the finding.",
+        ),
+        (
+            200,
+            408,
+            "The server answered 408, which says nothing of the finding.",
+        ),
+        (
+            200,
+            429,
+            "The server answered 429, which says nothing of the finding.",
+        ),
+        (200, 403, "Gone (403)"),
+        // Getting past a limit is the bug.
+        (429, 429, "Gone (429)"),
+    ] {
+        fixture.shop_is(Shop::Answers(mine, 200));
+        let attack = fixture.capture("DELETE", 1002, ALICE).await;
+        let control = fixture.capture("DELETE", 1001, ALICE).await;
+        let shows = json!([{ "text": "\"owner\":\"bob\"" }]);
+        let id = fixture.add(&token, fixture.finding(attack, control, shows));
+        let id = id.await.unwrap();
+        fixture.shop_is(Shop::Answers(mine, now));
+        let told = match fixture.retest(None, id, "&once=true").await {
+            Ok(told) => told["says"].as_str().unwrap().to_string(),
+            Err(why) => why,
+        };
+        assert_eq!(told, says, "{mine} {now}");
     }
 }
