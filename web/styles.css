@@ -8965,6 +8965,11 @@ button.utility-button.replay-tab-add {
 .danger-action:active,
 .accent-action:active,
 .utility-button:active,
+/* The marks stay in sight when the text is cut. */
+.match-replace-find { display: flex; gap: 8px; }
+.match-replace-find > :first-child { overflow: hidden; text-overflow: ellipsis; }
+.match-replace-mark { flex: none; color: var(--text-soft); }
+
 .modal-close:active,
 .sub-tab:active,
 .view-tab:active,
@@ -8980,8 +8985,6 @@ button.utility-button.replay-tab-add {
   color: inherit;
   font: inherit;
   cursor: pointer;
-  text-decoration: underline;
-  text-underline-offset: 2px;
 }
 
 #matchReplaceTableBody .match-replace-edit-rule:focus-visible {
@@ -11953,12 +11956,10 @@ button.service-map-auth-method:hover > :last-child { color: var(--point); }
 /* Keep single-line rule controls compact without fixing their height. */
 /* Reserve categorical text and its padding; only long content shares the remainder. */
 #matchReplacePanel .match-replace-rules-table {
-  min-width: calc(200px + 42ch);
+  min-width: calc(128px + 42ch);
 }
 #matchReplacePanel .match-replace-col-on { width: 56px; }
-#matchReplacePanel .match-replace-col-scope { width: calc(10ch + 24px); }
-#matchReplacePanel .match-replace-col-target { width: calc(13ch + 24px); }
-#matchReplacePanel .match-replace-col-flag { width: calc(2.5ch + 24px); }
+#matchReplacePanel .match-replace-col-place { width: calc(21ch + 24px); }
 
 /* Fields is an inspection overlay; hiding the editor preserves its draft/history. */
 .replay-fields-tab { background: transparent; border: 0; color: var(--text-soft); padding: 6px 10px; cursor: pointer; }

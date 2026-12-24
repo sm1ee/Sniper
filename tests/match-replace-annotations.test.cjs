@@ -24,10 +24,9 @@ function fixture(rules = [rule()], pending = false) {
     if (selector === '[data-rule-toggle]') return state.matchReplaceRules.map(r => toggle(r.id));
     return [];
   } }, matchReplaceEditorHeader: { classList: classes() }, matchReplaceForm: { classList: classes() },
-  matchReplaceEmpty: { classList: classes() }, matchReplaceEditorPath: {}, matchReplaceEditorTitle: {},
-  deleteMatchReplaceRuleButton: {}, saveMatchReplaceRuleButton: {} });
+  matchReplaceEditorPath: {}, matchReplaceEditorTitle: {}, saveMatchReplaceRuleButton: {} });
   const requests = [], toasts = [];
-  const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor',
+  const c = loadFunctions(['renderMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'matchReplaceRulePlace', 'syncMatchReplaceEditor',
     'createNewMatchReplaceRule', 'updateMatchReplaceSaveState', 'matchReplaceRuleUnsaved', 'untouchedNewMatchReplaceRule',
     'saveMatchReplaceSwitch', 'saveMatchReplaceRules', 'loadMatchReplaceRules', 'jsonArray',
     'followMatchReplaceChange',

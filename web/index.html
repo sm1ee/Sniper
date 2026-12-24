@@ -634,29 +634,22 @@
                   <h2>Replace rules</h2>
                   <div class="toolbar-actions">
                     <button class="accent-action" id="addMatchReplaceRuleButton" type="button">Add</button>
-                    <button class="danger-action" id="deleteMatchReplaceRuleButton" type="button" disabled>Delete</button>
                   </div>
                 </header>
                 <div class="history-table-shell">
                   <table class="mini-table match-replace-rules-table">
                     <colgroup>
                       <col class="match-replace-col-on" />
-                      <col class="match-replace-col-scope" />
-                      <col class="match-replace-col-target" />
+                      <col class="match-replace-col-place" />
                       <col />
                       <col />
-                      <col class="match-replace-col-flag" />
-                      <col class="match-replace-col-flag" />
                     </colgroup>
                     <thead>
                       <tr>
                         <th>On</th>
-                        <th>Scope</th>
-                        <th>Target</th>
-                        <th>Search</th>
-                        <th>Actions</th>
-                        <th title="Regex">Re</th>
-                        <th title="Case sensitive">Cs</th>
+                        <th>Applies to</th>
+                        <th>Find</th>
+                        <th>Replace with</th>
                       </tr>
                     </thead>
                     <tbody id="matchReplaceTableBody"></tbody>
@@ -668,13 +661,13 @@
                 <header class="panel-toolbar hidden" id="matchReplaceEditorHeader">
                   <h2 id="matchReplaceEditorTitle">New rule</h2>
                   <div class="toolbar-actions">
-                    <button class="primary-action" id="saveMatchReplaceRuleButton" type="button" disabled>Save</button>
+                    <button class="primary-action keeps-place" id="saveMatchReplaceRuleButton" type="button" disabled hidden>Save</button>
+                    <button class="secondary-action" id="deleteMatchReplaceRuleButton" type="button">Delete</button>
                   </div>
                 </header>
-                <p class="panel-empty" id="matchReplaceEmpty">Select a rule.</p>
                 <div class="settings-form hidden" id="matchReplaceForm">
                   <label class="settings-field">
-                    <span>Scope</span>
+                    <span>Message</span>
                     <select id="matchReplaceScope">
                       <option value="request">Request</option>
                       <option value="response">Response</option>
@@ -693,7 +686,7 @@
                   </label>
                   <div class="match-replace-search-group">
                     <label class="settings-field">
-                      <span>Search</span>
+                      <span>Find</span>
                       <input id="matchReplaceSearch" type="text" placeholder="foo.example.com" />
                     </label>
                     <div class="match-replace-search-options">

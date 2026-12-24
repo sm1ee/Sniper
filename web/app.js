@@ -1047,7 +1047,7 @@ for (const id of `
   curlImportModal compareModal replayResponseSearchMeta sendReplayButton
   replayBackButton replayForwardButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
-  matchReplaceForm matchReplaceEmpty matchReplaceDescription matchReplaceScope matchReplaceTarget
+  matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
   matchReplaceAnnotationColor matchReplaceAnnotation matchReplaceRegex matchReplaceCaseSensitive
   saveMatchReplaceRuleButton addMatchReplaceRuleButton deleteMatchReplaceRuleButton
@@ -20732,24 +20732,23 @@ function renderMatchReplaceRules() {
     ? state.matchReplaceRules
         .map((rule, index) => {
           const active = rule.id === state.selectedMatchReplaceRuleId ? "selected" : "";
-          const target = matchReplaceRuleAddsHeader(rule) ? "new_header" : rule.target;
-          const controlContext = escapeHtml(`rule ${index + 1}: ${rule.scope} / ${target}`);
+          const place = matchReplaceRulePlace(rule);
+          const controlContext = escapeHtml(`rule ${index + 1}: ${place}`);
+          const marks = (rule.search ? [rule.regex && ["Regex", ".*"], rule.case_sensitive && ["Case sensitive", "Aa"]] : []).filter(Boolean)
+            .map(([name, mark]) => ` <span class="match-replace-mark" title="${name}" aria-label="${name}" role="img">${mark}</span>`).join("");
           return `
             <tr class="history-row ${active}" data-id="${rule.id}">
               <td><input class="switch-input" type="checkbox" role="switch" aria-label="Enable ${controlContext}" data-rule-toggle="${rule.id}" ${matchReplaceRuleActivity(rule) ? "checked" : ""} /></td>
-              <td>${escapeHtml(rule.scope)}</td>
-              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(target)}</button><small class="match-replace-unsaved">Unsaved</small></td>
-              <td class="text-truncate" title="${escapeHtml(rule.search || "")}">${escapeHtml(rule.search || "—")}</td>
+              <td><button type="button" class="match-replace-edit-rule" aria-label="Edit ${controlContext}">${escapeHtml(place)}</button><small class="match-replace-unsaved">Unsaved</small></td>
+              <td class="text-truncate" title="${escapeHtml(rule.search || "")}"><span class="match-replace-find"><span>${escapeHtml(rule.search || "—")}</span>${marks}</span></td>
               <td class="text-truncate" title="${escapeHtml(matchReplaceRuleActions(rule))}">${escapeHtml(matchReplaceRuleActions(rule))}</td>
-              <td>${rule.regex ? "✓" : ""}</td>
-              <td>${rule.case_sensitive ? "✓" : ""}</td>
             </tr>
           `;
         })
         .join("")
     : `
         <tr class="empty-row">
-          <td colspan="7">No rules yet.</td>
+          <td colspan="4">No rules yet.</td>
         </tr>
       `;
 
@@ -20792,12 +20791,9 @@ function renderMatchReplaceRules() {
     });
   });
 
-  // With no rule there is nothing to edit: the editor says how to start rather
-  // than offering fields whose input would go nowhere.
+  // With no rule there is nothing to edit, and no field whose input goes nowhere.
   els.matchReplaceEditorHeader.classList.toggle("hidden", !selected);
   els.matchReplaceForm.classList.toggle("hidden", !selected);
-  els.matchReplaceEmpty.classList.toggle("hidden", !!selected);
-  els.deleteMatchReplaceRuleButton.disabled = !selected;
   updateMatchReplaceSaveState();
   if (!selected) return;
 
@@ -22402,6 +22398,13 @@ function matchReplaceRuleAddsHeader(rule) {
   return rule.target === "header_name" && !rule.search && rule.annotation_only_enabled == null;
 }
 
+// Which part of which message, in the form's words.
+function matchReplaceRulePlace(rule) {
+  if (matchReplaceRuleAddsHeader(rule)) return `New ${rule.scope} header`;
+  const message = rule.scope === "response" ? "Response" : "Request";
+  return rule.target === "any" ? message : `${message} ${rule.target.replace("_", " ")}`;
+}
+
 function matchReplaceRuleTitle(rule) {
   if (!state.matchReplaceSavedRules.some((saved) => saved.id === rule.id)) return "New rule";
   if (matchReplaceRuleAddsHeader(rule) && rule.replace) return rule.replace;
@@ -22449,14 +22452,15 @@ function matchReplaceRuleUnsaved(rule, savedRules) {
     .some((field) => (previous[field] ?? null) !== (current[field] ?? null));
 }
 
-// Save is on when something is unsaved and the rule on screen has a search
-// term; a rule without one matches nothing. Unsaved rows are marked.
+// Save is there while something is unsaved, and on once the rule on screen has
+// a search term; a rule without one matches nothing. Unsaved rows are marked.
 function updateMatchReplaceSaveState() {
   const selected = getSelectedMatchReplaceRule();
   const ready = selected?.search
     || (selected && matchReplaceRuleAddsHeader(selected) && /^\s*[!#$%&'*+.^_`|~\w-]+\s*:/.test(selected.replace));
-  els.saveMatchReplaceRuleButton.disabled = !ready
-    || !state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  const dirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  els.saveMatchReplaceRuleButton.hidden = !dirty;
+  els.saveMatchReplaceRuleButton.disabled = !ready || !dirty;
   els.matchReplaceTableBody.querySelectorAll("tr[data-id]").forEach((row) => {
     const rule = state.matchReplaceRules.find((item) => item.id === row.dataset.id);
     row.classList.toggle("unsaved", !!rule && matchReplaceRuleUnsaved(rule));
