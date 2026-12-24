@@ -115,8 +115,8 @@ const HTTP_COLOR_TAG_ORDER = ["red", "orange", "yellow", "green", "blue", "purpl
 const DEFAULT_HISTORY_COLUMN_ORDER = ["index", "host", "method", "path", "status", "edited", "length", "mime", "notes", "tls", "started_at"];
 // What Sniper notes on a row by itself, as the Notes column says it.
 const HISTORY_OWN_NOTES = [
-  ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent by the agent.", "Agent"], ["Sent by Active Scan.", "Active scan"],
-  ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
+  ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by the agent.", "Agent"],
+  ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
 ];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",

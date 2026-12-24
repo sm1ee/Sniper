@@ -636,6 +636,10 @@ pub const LEGACY_TEMPLATE_SCAN_NOTE: &str = "Sent by Template Scan.";
 /// The note a row a Fuzzer attack sent carries.
 pub const FUZZER_NOTE: &str = "Sent from Fuzzer.";
 
+/// The note a row that a step of a sequence sent carries. Older ones have
+/// that of Replay.
+pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
+
 /// The note a row that Check access sent carries.
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
 
@@ -706,6 +710,7 @@ impl TransactionRecord {
                 TEMPLATE_SCAN_NOTE,
                 LEGACY_TEMPLATE_SCAN_NOTE,
                 FUZZER_NOTE,
+                SEQUENCE_NOTE,
                 ACCESS_NOTE,
                 AGENT_NOTE,
             ]

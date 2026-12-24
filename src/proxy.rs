@@ -979,10 +979,9 @@ pub(crate) async fn send_replay_at_once(
     notes.push(
         match sent_from {
             SentFrom::AtOnce { by_agent: true } => crate::model::AGENT_NOTE,
-            SentFrom::Replay | SentFrom::Sequence { .. } | SentFrom::AtOnce { .. } => {
-                crate::model::REPLAY_NOTE
-            }
+            SentFrom::Replay | SentFrom::AtOnce { .. } => crate::model::REPLAY_NOTE,
             SentFrom::Fuzzer { .. } => crate::model::FUZZER_NOTE,
+            SentFrom::Sequence { .. } => crate::model::SEQUENCE_NOTE,
             SentFrom::Access { .. } => crate::model::ACCESS_NOTE,
             SentFrom::Agent(_) => crate::model::AGENT_NOTE,
         }
@@ -1053,7 +1052,8 @@ pub(crate) async fn send_replay_at_once(
 
     let sent = request_for_the_log(&record.method, &record.host, &record.path);
     let line = match sent_from {
-        SentFrom::Replay | SentFrom::Sequence { .. } => Some(("replay", sent)),
+        SentFrom::Replay => Some(("replay", sent)),
+        SentFrom::Sequence { .. } => Some(("sequence", sent)),
         SentFrom::Agent(name) => Some(("agent", format!("{name}: {sent}"))),
         SentFrom::Fuzzer { .. } | SentFrom::Access { .. } | SentFrom::AtOnce { .. } => None,
     };

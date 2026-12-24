@@ -2077,12 +2077,19 @@ mod tests {
         }))
         .unwrap();
 
-        let run = run_sequence(state, session, definition, None, None)
+        let run = run_sequence(state, session.clone(), definition, None, None)
             .await
             .unwrap();
 
         assert_eq!(run.status, SequenceRunStatus::Completed, "{run:?}");
         assert_eq!(run.step_results[0].extracted["order"], "가-1002");
+        // Its row and its line in the Logger said Replay.
+        let sent = run.step_results[0].transaction_id.unwrap();
+        let row = session.store.get(sent).await.unwrap();
+        assert_eq!(row.notes.last().unwrap(), "Sent from Sequence.");
+        assert!(row.is_sent_by_sniper() && !row.is_a_guess());
+        let events = session.event_log.snapshot(None).await;
+        assert!(events.iter().all(|event| event.source == "sequence"));
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
