@@ -295,9 +295,9 @@ menu (`"channel": "main"`, `--main`). Sniper asks the branch API for main's
 newest commit and fetches that commit's `.tar.gz`. Main publishes no checksum,
 so the library records the commit and refuses an archive that names another.
 
-Once templates are installed, **Download** is hidden. **Check for updates**
-asks GitHub for the newest release, or main's newest commit while main is
-installed, and **Update** appears when there is a newer one.
+Once templates are installed, **Download** is hidden. **Check for updates** in
+the ⋯ menu asks GitHub for the newest release, or main's newest commit while
+main is installed, and **Update** appears when there is a newer one.
 
 ### Daily update
 

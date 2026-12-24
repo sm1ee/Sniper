@@ -1384,11 +1384,14 @@
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: !status?.auto_update }),
       }), "Could not save the daily update");
     }));
-    on(els.Check, "click", () => act(async () => {
-      const result = await json(await fetcher("/api/templates/library/check", { method: "POST" }), "Could not reach GitHub");
-      lastCheck = { ...result, sha256: status?.library?.sha256 };
-      notice(checkLine(result));
-    }));
+    on(els.Check, "click", () => {
+      els.More.open = false;
+      return act(async () => {
+        const result = await json(await fetcher("/api/templates/library/check", { method: "POST" }), "Could not reach GitHub");
+        lastCheck = { ...result, sha256: status?.library?.sha256 };
+        notice(checkLine(result));
+      });
+    });
     on(els.Import, "click", () => els.ImportFile.click());
     on(els.ImportMenu, "click", () => {
       els.More.open = false;

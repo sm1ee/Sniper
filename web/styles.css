@@ -11319,10 +11319,7 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .recon-source-group .recon-check { grid-column: 2; }
 .recon-start { justify-self: stretch; }
 :is(.recon-setup, .templates-side) .panel-toolbar :is(h2, .secondary-action) { white-space: nowrap; }
-.templates-side .panel-toolbar { flex-wrap: wrap; }
-.templates-side .panel-toolbar .toolbar-actions { flex-wrap: nowrap; margin-left: auto; }
-/* Narrow enough to stay beside the title while the session list is open. */
-.templates-library .toolbar-actions { gap: 0; margin-right: -6px; }
+.templates-library .toolbar-actions { margin-right: -6px; }
 .templates-library .toolbar-actions .secondary-action { padding-inline: 6px; }
 
 .recon-scan-options { display: grid; gap: 10px; padding: 10px; border: 1px solid var(--point-border); background: var(--point-soft); border-radius: 5px; }
