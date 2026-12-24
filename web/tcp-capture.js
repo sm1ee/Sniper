@@ -283,8 +283,7 @@
         : full ? "History full (" + count + "/" + status.history_limit + ")"
         : atLimit ? status.active_count + " of " + status.active_limit + " connections; new ones wait" : "";
       text("tcpListenerStatus", !status ? "Unavailable"
-        : blocked || (running.length ? running.length + " listening"
-          : !receiving() && all.some(listener => listener.enabled) ? "Not receiving" : all.length ? "Off" : "No listeners"));
+        : blocked || (!running.length && !receiving() && all.some(listener => listener.enabled) ? "Not receiving" : ""));
       el("tcpAddListener").disabled = unavailable || all.length >= MAX_LISTENERS;
       text("tcpOpenSettings", running.length === 1 ? listenerRoute(running[0])
         : running.length ? running.length + " listeners" : "Listener off");
@@ -330,6 +329,7 @@
       const drawn = JSON.stringify([shownListeners, unavailable, editing, receiving()]);
       if (drawn === listenersDrawn) return;
       listenersDrawn = drawn;
+      el("tcpListenerShell").hidden = !shownListeners.length;
       body.replaceChildren();
       for (const listener of shownListeners) {
         const row = document.createElement("tr"), selected = listener.id === editing;
@@ -353,11 +353,6 @@
           row.append(cell);
         }
         body.append(row);
-      }
-      if (!shownListeners.length) {
-        const row = document.createElement("tr"), cell = document.createElement("td");
-        cell.colSpan = 4; cell.className = "tcp-empty"; cell.textContent = "No listeners";
-        row.append(cell); body.append(row);
       }
     }
     function nextPort() {
