@@ -2320,6 +2320,17 @@ async fn a_client_that_leaves_right_after_its_request_leaves_one_row() {
         let mut nothing = Vec::new();
         client.read_to_end(&mut nothing).await.unwrap();
     }
+    // Sniper refuses these itself, and a poller has no row for each.
+    let blocks = serde_json::json!({ "scope_patterns": ["127.0.0.1"], "block_out_of_scope": true });
+    let blocks = serde_json::from_value(blocks).unwrap();
+    session.runtime.update(blocks).await.unwrap();
+    for path in ["/one", "/two"] {
+        let poll = format!("GET {path} HTTP/1.1\r\nHost: out.example.com\r\n\r\n");
+        let mut client = send_through(proxy, poll).await;
+        client.shutdown().await.unwrap();
+        let mut nothing = Vec::new();
+        client.read_to_end(&mut nothing).await.unwrap();
+    }
     let mut tunnel = open_tunnel(proxy, address).await;
     let inside = request("GET /tunnel", "\r\n");
     tunnel.write_all(inside.as_bytes()).await.unwrap();

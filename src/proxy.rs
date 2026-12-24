@@ -4294,6 +4294,27 @@ fn check_scope(
         .try_for_each(|name| proxy.check_asked_name(name))
 }
 
+/// Whether Sniper itself refuses a request that nothing was done to yet.
+async fn is_refused(
+    state: &Arc<AppState>,
+    session: &Arc<SessionContext>,
+    request: &EditableRequest,
+    uri: &Uri,
+    asked: Option<&AskedName>,
+) -> bool {
+    if let Some(client) = current_client_address() {
+        if remote_client_reaches_guarded(state, client, uri).await
+            || remote_client_reaches_relay(state, session, client, uri).await
+        {
+            return true;
+        }
+    }
+    let proxy = session.runtime.upstream_proxy().await;
+    let asked = asked.map(|AskedName(name)| &**name);
+    own_proxy_listener_for(state, session, uri).await.is_some()
+        || check_scope(&proxy, &request.host, asked, request).is_err()
+}
+
 /// Refuses a request whose target is outside a Scope that blocks. Asked after
 /// Intercept and Match & Replace, which may name another target. Listed once
 /// for a host, whatever the path: one page asks such a host for many files.
@@ -7301,6 +7322,10 @@ impl Drop for ReadRequest {
             let uri = resolve_absolute_uri(uri, headers, scheme, tunnel.as_deref(), asked)
                 .unwrap_or_else(|_| uri.clone());
             let request = editable_request_from_parts(&client, &cut.body, &uri);
+            // The row of a refusal is the one that says why (`ListedRefusals`).
+            if is_refused(&state, &session, &request, &uri, asked).await {
+                return;
+            }
             // It makes the row as it goes.
             KeepsUnansweredRequest::of(&state, &session, &request, started, Some(&client), note)
                 .await;
@@ -12851,6 +12876,65 @@ mod tests {
         let rows = session.store.snapshot(None).await;
         let notes: Vec<_> = rows.iter().map(|row| row.notes.clone()).collect();
         assert_eq!(notes, [Vec::<String>::new()]);
+        drain_proxy_connections(Duration::from_secs(1)).await;
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A program that polls the proxy's own port and does not read the answer
+    // got a row each time, past the list that gives each refusal one.
+    #[tokio::test]
+    async fn a_refused_request_whose_client_leaves_at_once_has_no_row() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-left-refused");
+        let session = state.session().await;
+        let blocks = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["127.0.0.1".to_string(), "*.example.com".to_string()]),
+            excluded_scope_patterns: Some(vec!["out.example.com".to_string()]),
+            block_out_of_scope: Some(true),
+            ..Default::default()
+        };
+        session.runtime.update(blocks).await.unwrap();
+        let own = state.own_listeners();
+        own.set_main("127.0.0.1:18943".parse().unwrap());
+        own.set_ui("127.0.0.1:18944".parse().unwrap());
+        let _relay = own.guard_capture_listener("127.0.0.1:18945".parse().unwrap());
+        let (here, elsewhere) = ("127.0.0.1", "192.0.2.10");
+        for (client, url, host) in [
+            (here, "http://127.0.0.1:18943/poll", ""),
+            (here, "http://out.example.com/poll", ""),
+            (here, "http://shop.example.com/poll", "out.example.com"),
+            (elsewhere, "http://127.0.0.1:18944/poll", ""),
+            (elsewhere, "http://127.0.0.1:18945/poll", ""),
+            // The last ones are no refusals.
+            (here, "http://127.0.0.1:18945/relay", ""),
+            (elsewhere, "http://shop.example.com/shop", ""),
+        ] {
+            let mut request = Request::get(url);
+            if !host.is_empty() {
+                request = request.header(HOST, host);
+            }
+            let client = Arc::new(ClientConnection {
+                address: client.parse().unwrap(),
+                clients: Mutex::default(),
+            });
+            let read = read_request(&state, &session, request, "http", None);
+            CLIENT_CONNECTION.scope(client, async { drop(read) }).await;
+        }
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while session.store.snapshot(None).await.len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // One of the others would come now.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let rows = session.store.snapshot(None).await;
+        let mut paths: Vec<_> = rows.iter().map(|row| &*row.path).collect();
+        paths.sort();
+        assert_eq!(paths, ["/relay", "/shop"]);
+        // The row that says why is still to come.
+        assert!(lists_refusal(&session, "GET", "127.0.0.1:18943", "/poll").await);
         drain_proxy_connections(Duration::from_secs(1)).await;
         let _ = std::fs::remove_dir_all(data_dir);
     }
