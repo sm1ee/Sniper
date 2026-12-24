@@ -26,6 +26,7 @@ use sniper::{
     runtime::RuntimeSettingsUpdate,
     state::AppState,
     store::ListFilters,
+    upstream_proxy::UpstreamProxy,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -786,6 +787,155 @@ async fn a_call_goes_where_its_tunnel_does_whatever_name_it_has() {
                     state.session().await.store.delete_all().await.unwrap();
                 }
             }
+        }
+    }
+}
+
+/// An upstream proxy that leads every tunnel to `origin`, answers any other
+/// request itself, and tells what it was asked for.
+async fn chain_to(origin: SocketAddr) -> (SocketAddr, mpsc::UnboundedReceiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (told, asked) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let told = told.clone();
+            tokio::spawn(async move {
+                let mut head = vec![socket.read_u8().await.unwrap()];
+                let is_socks = head[0] == 5;
+                if is_socks {
+                    let mut methods = vec![0; socket.read_u8().await.unwrap().into()];
+                    socket.read_exact(&mut methods).await.unwrap();
+                    socket.write_all(&[5, 0]).await.unwrap();
+                    let mut ask = [0; 5];
+                    socket.read_exact(&mut ask).await.unwrap();
+                    let mut name = vec![0; ask[4].into()];
+                    socket.read_exact(&mut name).await.unwrap();
+                    let port = socket.read_u16().await.unwrap();
+                    let name = String::from_utf8(name).unwrap();
+                    told.send(format!("SOCKS {name}:{port}")).unwrap();
+                    let done = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+                    socket.write_all(&done).await.unwrap();
+                } else {
+                    while !head.ends_with(b"\r\n\r\n") {
+                        head.push(socket.read_u8().await.unwrap());
+                    }
+                    let nothing = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+                    let is_tunnel = head.starts_with(b"CONNECT ");
+                    let done: &[u8] = match is_tunnel {
+                        true => b"HTTP/1.1 200 OK\r\n\r\n",
+                        false => nothing,
+                    };
+                    told.send(String::from_utf8(head).unwrap()).unwrap();
+                    socket.write_all(done).await.unwrap();
+                    if !is_tunnel {
+                        return;
+                    }
+                }
+                let mut origin = TcpStream::connect(origin).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut origin).await;
+            });
+        }
+    });
+    (address, asked)
+}
+
+// grpc-go and grpc-java write out the port that the scheme has by itself. No
+// test can listen on it, so an upstream proxy leads the call to the origin.
+#[tokio::test]
+async fn a_port_that_the_scheme_has_anyway_goes_out_as_it_was_written() {
+    for (kind, tls, held) in [
+        ("http", true, false),
+        ("http", true, true),
+        ("socks5h", false, false),
+        ("socks5h", false, true),
+        ("http", false, false),
+    ] {
+        let what = format!("{kind}, tls {tls}, held {held}");
+        let origin = origin(tls, Arc::default()).await;
+        let (chain, mut asked) = chain_to(origin).await;
+        let (state, proxy) = start_proxy("grpc-port").await;
+        let session = state.session().await;
+        let settings = RuntimeSettingsUpdate {
+            intercept_enabled: Some(held),
+            intercept_scope_only: Some(false),
+            upstream_proxy: Some(UpstreamProxy {
+                enabled: true,
+                url: format!("{kind}://{chain}"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        session.runtime.update(settings).await.unwrap();
+        let requests = serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "enabled": true, "scope": "request",
+        });
+        let requests = serde_json::from_value(requests).unwrap();
+        session.intercept_rules.upsert(requests).await;
+
+        let (scheme, name) = match tls {
+            true => ("https", "localhost:443"),
+            false => ("http", "localhost:80"),
+        };
+        for name in [name, "localhost"] {
+            let what = format!("{what}, {name}");
+            let to = if tls { "localhost:443" } else { "localhost:80" };
+            let stream = tunnel_to(proxy, to).await;
+            let mut channel = match tls {
+                true => channel_in(&state, stream, "localhost").await,
+                false => speak_http2(stream).await,
+            };
+            let mut ask = unary(origin, "Unary");
+            let uri = format!("{scheme}://{name}/echo.Echo/Unary");
+            *ask.uri_mut() = uri.parse().unwrap();
+            let answer = tokio::spawn(channel.send_request(ask));
+            if held {
+                let lets_go = async {
+                    while session.intercepts.held().await == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let id = session.intercepts.list().await[0].id;
+                    let request = session.intercepts.get(id).await.unwrap().request;
+                    let sent = session.intercepts.forward(id, request, false).await;
+                    sent.unwrap();
+                };
+                soon(&what, lets_go).await;
+            }
+            let answer = soon(&what, answer).await.unwrap().unwrap();
+            assert_eq!(answer.status(), 200, "{what}");
+            let mut heads = Vec::new();
+            while let Ok(head) = asked.try_recv() {
+                heads.push(head);
+            }
+            let is = |start: &str| heads.iter().any(|head| head.starts_with(start));
+            if kind == "http" && !tls {
+                // Such a proxy is asked in HTTP/1.1, where nothing changes.
+                assert!(
+                    is("POST http://localhost/echo.Echo/Unary HTTP/1.1\r\n"),
+                    "{heads:?}"
+                );
+                assert!(heads[0].contains("\r\nhost: localhost\r\n"), "{heads:?}");
+                continue;
+            }
+            assert_eq!(answer.headers()["x-authority"], name, "{what}");
+            assert_eq!(answer.headers().get("x-host"), None, "{what}");
+            let dialed = match tls {
+                true => "CONNECT localhost:443 ",
+                false => "SOCKS localhost:80",
+            };
+            assert!(
+                heads.iter().all(|head| head.starts_with(dialed)),
+                "{what}: {heads:?}"
+            );
+            assert!(is(dialed), "{what}");
+            soon(&what, answer.into_body().collect()).await.unwrap();
+            let record = record_for(&state, "/echo.Echo/Unary").await;
+            let mut headers = record.request.headers.iter();
+            let host = headers.find(|it| it.name == "host").unwrap();
+            assert_eq!(host.value, name, "{what}");
+            let said = record.notes.join(" ");
+            assert!(!said.contains(":authority"), "{what}: {said}");
+            session.store.delete_all().await.unwrap();
         }
     }
 }

@@ -7585,10 +7585,14 @@ async fn execute_streaming_http_exchange(
             .filter(|host| !(over_h2 && names_host_of(host, &absolute_uri)));
     let mut outbound_headers =
         outbound_request_headers(&request_headers, &request_body, host_override, false);
+    let with_port = match over_h2 {
+        true => authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await,
+        false => None,
+    };
     // A Host of its own goes out as it is.
     let authority = request_headers
         .get(HOST)
-        .filter(|_| over_h2 && !outbound_headers.contains_key(HOST))
+        .filter(|_| over_h2 && with_port.is_none() && !outbound_headers.contains_key(HOST))
         .and_then(|host| authority_note(host, &absolute_uri));
     let mut left_out = Vec::new();
     if as_written.is_some() {
@@ -7612,6 +7616,9 @@ async fn execute_streaming_http_exchange(
             )
             .headers(outbound_headers.clone())
             .body(request_body.clone());
+        if let Some(authority) = with_port.clone() {
+            request_builder = request_builder.raw_authority(authority);
+        }
         if let Some(version) = requested_http_version {
             request_builder = request_builder.version(version);
         }
@@ -8707,6 +8714,10 @@ async fn execute_http_exchange_with_rules(
         host_override,
         !is_proxied && requested_http_version != Some(Version::HTTP_2),
     );
+    let with_port = match came_over_h2 {
+        true => authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await,
+        false => None,
+    };
     let build_outbound = |client: &ProxyClient| {
         let mut request_builder = client
             .request(method.clone(), absolute_uri.to_string())
@@ -8718,6 +8729,9 @@ async fn execute_http_exchange_with_rules(
             )
             .headers(outbound_headers.clone())
             .body(request_body.clone());
+        if let Some(authority) = with_port.clone() {
+            request_builder = request_builder.raw_authority(authority);
+        }
         if let Some(version) = requested_http_version {
             request_builder = request_builder.version(version);
         }
@@ -9637,6 +9651,31 @@ fn names_host_of(host: &HeaderValue, uri: &Uri) -> bool {
     both.is_some_and(|(host, url): (&Authority, _)| {
         authority_hosts_equivalent(host.host(), url.host())
     })
+}
+
+/// The `:authority` that an HTTP/2 client wrote, where it is that of `uri` with
+/// the scheme's own port: grpc-go writes that, and a URL leaves it out. Not for
+/// a request that an HTTP proxy is asked for in HTTP/1.1.
+async fn authority_with_its_port(
+    session: &SessionContext,
+    request: &EditableRequest,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Option<Authority> {
+    let written = headers
+        .get(HOST)?
+        .to_str()
+        .ok()?
+        .parse::<Authority>()
+        .ok()?;
+    let url = reqwest::Url::parse(&uri.to_string()).ok()?;
+    let with_port = format!("{}:{}", url.host_str()?, url.port_or_known_default()?);
+    if url.port().is_some() || written.as_str() != with_port {
+        return None;
+    }
+    let proxy = session.runtime.upstream_proxy().await;
+    let over = RelayedOver::for_client(Version::HTTP_2, request, &proxy);
+    (over != RelayedOver::Http1).then_some(written)
 }
 
 /// Says which `:authority` went out where it is not `host`, which the client

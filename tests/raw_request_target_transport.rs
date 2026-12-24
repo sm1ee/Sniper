@@ -186,3 +186,31 @@ async fn raw_override_rejects_non_origin_forms_and_stale_url() {
         .unwrap_err();
     assert!(error.is_builder());
 }
+
+#[tokio::test]
+async fn raw_authority_is_the_urls_own_with_its_port() {
+    let (address, targets, task) = origin().await;
+    let client = client().http2_prior_knowledge().build().unwrap();
+    let port = address.port();
+    let ask = |url: &str, authority: &str| {
+        let request = client.get(url).raw_authority(authority.parse().unwrap());
+        request.send()
+    };
+    let url = format!("http://{address}/");
+    ask(&url, &address.to_string()).await.unwrap();
+    // Another server, or none that is named, is refused before it is asked.
+    for (url, authority) in [
+        (&*url, "127.0.0.1"),
+        (&url, "127.0.0.1:80"),
+        (&url, &format!("localhost:{port}")),
+        (&url, &format!("user@127.0.0.1:{port}")),
+        ("http://127.0.0.1/", &address.to_string()),
+        ("http://127.0.0.1/", "127.0.0.1:443"),
+        ("https://127.0.0.1/", "127.0.0.1:80"),
+    ] {
+        let error = ask(url, authority).await.unwrap_err();
+        assert!(error.is_builder(), "{url} {authority}: {error}");
+    }
+    assert_eq!(targets.lock().unwrap().len(), 1);
+    task.abort();
+}

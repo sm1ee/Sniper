@@ -2644,6 +2644,24 @@ impl Client {
         } else {
             uri
         };
+        // Sniper: the same server, so it is dialed and named in TLS as before.
+        let uri = if let Some(raw) = extensions.get::<super::request::RawAuthority>() {
+            let server = url.host_str().zip(url.port_or_known_default());
+            if server.map(|(host, port)| format!("{host}:{port}")).as_deref() != Some(raw.0.as_str())
+            {
+                return Pending::new_err(error::builder(
+                    "raw authority is not the URL's host and port",
+                ));
+            }
+            let mut parts = uri.into_parts();
+            parts.authority = Some(raw.0.clone());
+            match http::Uri::from_parts(parts) {
+                Ok(uri) => uri,
+                Err(err) => return Pending::new_err(error::builder(err)),
+            }
+        } else {
+            uri
+        };
 
         let body = body.unwrap_or_else(Body::empty);
 

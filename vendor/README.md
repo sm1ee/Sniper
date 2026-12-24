@@ -41,6 +41,19 @@ Existing path validation still rejects controls, whitespace and fragments
 before constructing the URI. `//` is a valid origin path and cannot change the
 URI authority here. CONNECT handling is separate.
 
+`RequestBuilder::raw_authority` takes the URL's host with its port written out,
+where that is the scheme's own: a URL leaves `:443` out, and grpc-go sends it.
+Anything else, userinfo too, fails before dialing. Over HTTP/2 it goes out as
+`:authority`. The server that is dialed, its name in TLS and the `Host` that
+hyper writes over HTTP/1.1 stay as they were. Three things do change:
+
+- A DNS override with a port of its own loses it, because hyper-util takes a
+  port in the URI first. Replay leads a request to another target that way, so
+  only the relay sets the authority.
+- An HTTP proxy that is asked for an `http` request itself would get the port
+  in the request line. The relay leaves the authority alone there.
+- The pool keeps `host` and `host:443` apart, each with its own connections.
+
 Sniper opts in only in the two shared streaming/buffered HTTP send paths.
 Unrelated reqwest clients keep upstream behavior.
 
