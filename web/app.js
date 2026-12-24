@@ -30553,7 +30553,10 @@ function wireTopStripFit(strip) {
 // the text size changes the height of the header row.
 function wireHistoryColumnFit() {
   const resizes = new ResizeObserver(() => applyHistoryColumnWidths());
-  resizes.observe(els.historyTable.parentElement);
+  // As wide as the list, with no height: the fit takes the sideways scroll bar
+  // away, and a height that changes in the callback makes the browser report a
+  // loop.
+  resizes.observe(document.getElementById("historyColumnResizeHelp"));
   resizes.observe(els.historyTable.tHead);
 }
 

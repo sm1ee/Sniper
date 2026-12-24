@@ -4130,6 +4130,14 @@ input.switch-input:focus-visible {
   border: 0;
 }
 
+/* The columns are fitted to its width (wireHistoryColumnFit). */
+#historyColumnResizeHelp {
+  position: static;
+  width: auto;
+  height: 0;
+  margin: 0;
+}
+
 .column-resize-handle::after {
   content: "";
   position: absolute;

@@ -1,6 +1,8 @@
 // The HTTP table's columns share the width there is, so that none is out of
 // sight on a window of an ordinary size. A width the person set is kept.
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const vm = require("node:vm");
 const test = require("node:test");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
@@ -128,4 +130,17 @@ test("Status stands before Modified, so the narrowest window still has it", () =
 test("a hidden table keeps the widths as they are set", () => {
   const { shown, state } = fixture({ room: 0 });
   assert.deepEqual(shown, { ...state.historyColumnWidths });
+});
+
+test("the fit watches the width of the list and not its height, which it changes itself", () => {
+  const watched = [];
+  const context = loadFunctions(["wireHistoryColumnFit"], {
+    ResizeObserver: class { observe(element) { watched.push(element); } },
+    document: { getElementById: (id) => id },
+    els: { historyTable: { parentElement: "shell", tHead: "head" } },
+  });
+  context.wireHistoryColumnFit();
+  assert.deepEqual(watched, ["historyColumnResizeHelp", "head"]);
+  const css = fs.readFileSync(path.join(__dirname, "..", "web", "styles.css"), "utf8");
+  assert.match(css, /\n#historyColumnResizeHelp \{[^}]*position: static;[^}]*width: auto;[^}]*height: 0;/);
 });
