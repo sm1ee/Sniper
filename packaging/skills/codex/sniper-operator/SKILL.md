@@ -1,6 +1,6 @@
 ---
 name: sniper-operator
-description: Inspect captured HTTP/HTTPS traffic and debug APIs through a local Sniper proxy with sniper-cli. Covers captured requests and responses, replay with changes, holding and editing live traffic, TCP and UDP relay connections, scope, authorized Recon endpoint discovery, fuzzer runs, WebSocket frames, match-replace rules, tags and notes, session switching, and opening a browser wired to Sniper (ego lite, Aside, BrowserOS neo, Chrome): open it here first, then drive it with ego-browser. Not for routing LLM API calls or hosting a reverse proxy.
+description: Inspect captured HTTP/HTTPS traffic and debug APIs through a local Sniper proxy with sniper-cli. Covers captured requests and responses, replay with changes, holding and editing live traffic, TCP and UDP relay connections, scope, saved sign-ins, checking which other accounts get an endpoint's data, authorized Recon endpoint discovery, fuzzer runs, WebSocket frames, match-replace rules, tags and notes, session switching, and opening a browser wired to Sniper (ego lite, Aside, BrowserOS neo, Chrome): open it here first, then drive it with ego-browser. Not for routing LLM API calls or hosting a reverse proxy.
 ---
 
 # Sniper Operator
@@ -14,10 +14,11 @@ Drive Sniper with `sniper-cli`, not the desktop UI. Prefer `--output compact` JS
 3. For automation, use `sniper-cli call <operation> --input <json|@file|->` with names from `sniper-cli manifest`; check `schema input <operation>` and `examples <operation>` first. A successful `call` returns its result in the envelope's `data` field; legacy subcommands print raw JSON. On failure, read `error.code`, `error.retryable` and `error.hint`.
 4. For an operation with `side_effect: "write"`, run it with `--dry-run` first, review the plan, then run the same command with `--yes`. `--dry-run` does not contact Sniper, so it cannot show which records match.
 5. Do not retry a write automatically. After a failure or lost response, read the current state before another write.
-6. Send large raw requests with `--stdin` or `--request-file`. Replay target override fields set only the connection target; the raw `Host:` header stays in the request text.
+6. Send large raw requests with `--stdin` or `--request-file`. Replay target override fields set only the connection target; the raw `Host:` header stays in the request text. A request goes out as its text says, with the order and case of its headers. Sniper adds no `Host`: write it, or most servers answer 400.
 7. Captures keep cookies, authorization headers and other secrets. Summarize large or sensitive JSON responses instead of pasting them.
 8. To find where a value appears (a token, an ID, a field name), use `capture http search --value <text>`, not record-by-record reads; `capture http list --query` matches metadata only. Its `--hide-browser-requests` leaves out what a browser sent by itself (updates, its own sign-in state) to a host that the Scope does not name. `--context 400` shows more around each place, which is enough to read client code by (`--mime javascript --value innerHTML`). An empty search means absence only when `complete` is `true`; otherwise `stopped_by` names the limit to raise, or `unsearchable` and `partly_searched` count the records whose bodies could not be read or are kept only in part.
 9. To see what a changed request changed in the response, use `capture http compare <before-uuid> <after-uuid>` instead of reading both. `real` counts the changes; entries with `noise` change by themselves. `stopped` means there may be more.
+10. Before you say that an app sends nothing to a host, read `capture http unread`: the hosts whose HTTPS Sniper could not read, and why, such as an app that refuses its certificate.
 
 ## Opening a browser
 
@@ -37,6 +38,17 @@ For a browser that sends its traffic through Sniper, run `sniper-cli capture bro
 - Act on the page as a person does (snapshot, click an `@ref`, wait for the URL). Do not jump to URLs.
 - A browser already open on the profile with the same settings gives you another window (`"reused": true`). Different settings are refused with the reason. A DevTools port cannot be added to a running browser: quit it first, or add `--fresh` for a throwaway profile (up to eight).
 - Read every `warnings` entry and any `hint` before you rely on the browser. A browser that could not start still returns 200, and `control` is absent once it has ended.
+
+## Sign-ins, and who else gets the data
+
+- A saved sign-in is a name for the cookies and sign-in headers of a captured request (`sign-in save`), for the hosts it was saved for. `--sign-in <name>` puts it on a request and `--signed-out` takes any sign-in off: with `replay open` and `update`, `fuzzer set-template`, and `capture http replay` and `fuzzer`. What they print does not have the values. When answers look signed out, `sign-in update <name>` takes newer values from captured traffic; it sends nothing.
+- `access check` sends captured requests again as other accounts (`--as <name>`, repeated for several) and signed out (`--signed-out`): only GET and HEAD, one for each endpoint. `--dry-run` asks Sniper what would go out. Run it with `--yes` on an authorized target only, then read `access show`. A `verdict` is `same`, `different`, `refused` or `unclear`. `same` for another account where signed out is `refused` is a lead and no proof: the data may be meant for every user.
+- `findings retest` sends the requests of a finding again and says whether it is still there, for a finding of the panel's agent that has a control request. One that can change something, such as a POST, needs `--once` and goes out once: ask the user first.
+
+## Fuzzer runs
+
+- `fuzzer run` returns when the attack has ended. With `--async`, read `fuzzer results` until `status` is no longer `running`. `--sort odd` puts first the results that answered unlike the others.
+- Payloads are percent-encoded in a URL and in a form body; `--raw-payloads` sends them as they are. Everywhere else they always go in as they are.
 
 ## TCP and UDP relay
 
@@ -253,6 +265,7 @@ sniper-cli --output compact capture http list --limit 20
 sniper-cli --output compact capture http get --id <uuid>
 sniper-cli --output compact capture http compare <before-uuid> <after-uuid>
 sniper-cli --output compact capture http search --value <text> --side response-body
+sniper-cli --output compact capture http unread
 sniper-cli --output compact capture browser list
 sniper-cli capture browser open --dry-run
 sniper-cli --output compact capture browser open --agent --dry-run
@@ -278,6 +291,7 @@ sniper-cli access check --host <host> --as "user B" --signed-out --yes
 sniper-cli --output compact access show --id <check-id>
 sniper-cli access stop --id <check-id> --yes
 sniper-cli --output compact findings list --limit 20
+sniper-cli findings retest --id <uuid> --dry-run
 sniper-cli findings hide --id <uuid> --dry-run
 sniper-cli --output compact findings list --hidden
 sniper-cli fuzzer set-template --transaction-id <uuid> --dry-run

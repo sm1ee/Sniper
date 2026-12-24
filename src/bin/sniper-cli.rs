@@ -1222,7 +1222,8 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
     print_json(&answer)
 }
 
-/// Whom a request that a command makes or changes signs in as.
+// Whom a request that a command makes or changes signs in as. No doc comment:
+// clap would show it as what each command does.
 #[derive(Args, Debug, Default, Clone, Serialize)]
 struct SignInArgs {
     /// Sign the request in as a saved name (`sign-in list`). The tab or draft
