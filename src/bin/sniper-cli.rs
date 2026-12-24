@@ -892,8 +892,7 @@ struct TemplatesScanArgs {
     /// The most requests the scan sends, redirects included.
     #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=50_000))]
     max_requests: u64,
-    /// Apply this session's Replace rules to the requests; one a rule
-    /// would send elsewhere is not sent.
+    /// Apply this session's Replace rules to the requests.
     #[arg(long)]
     apply_match_replace: bool,
     /// What HTTP history keeps: every exchange (all) or only the matched ones.
@@ -7445,7 +7444,7 @@ fn templates_input_schema(operation: &str) -> Option<Value> {
             properties["delay"] = json!({"type":["integer","string","null"],"description":"Wait between requests in milliseconds, up to 60000: 500, or a random time in a range such as \"200-800\". The rate still holds. Null waits only for the rate."});
             properties["concurrency"] = json!({"type":["integer","null"],"minimum":1,"maximum":8,"default":4,"description":"Templates in flight at once. Null uses 4."});
             properties["max_requests"] = json!({"type":["integer","null"],"minimum":1,"maximum":50000,"default":10000,"description":"The most requests the scan sends, redirects included. Null uses 10000."});
-            properties["apply_match_replace"] = json!({"type":["boolean","null"],"default":false,"description":"Apply the session's Replace rules; a request a rule would send elsewhere is not sent."});
+            properties["apply_match_replace"] = json!({"type":["boolean","null"],"default":false,"description":"Apply the session's Replace rules."});
             properties["on"] = json!({"type":["boolean","null"],"default":false,"description":"Send the templates turned on (the On box in the list) instead of ids or a filter."});
             properties["history"] = json!({"type":["string","null"],"enum":["all","matched",null],"default":"all","description":"What HTTP history keeps: every exchange (all) or only the matched ones."});
             json!({"type":"object","additionalProperties":false,"required":["targets"],"properties":properties})

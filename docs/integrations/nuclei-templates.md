@@ -146,8 +146,8 @@ session's Interactsh server, set up in **Capture ▸ OAST**.
   client, as in Nuclei. `Authorization` and `Cookie` headers stay with their
   host.
 - With **Apply Replace rules** on (off by default), the session's
-  request rules apply. A request that a rule would send to another scheme or
-  host is not sent and counts as `blocked`.
+  request rules apply. A rule that changes `Host` does not move a request: it
+  goes to its target with the new `Host`.
 
 ### What it leaves out
 

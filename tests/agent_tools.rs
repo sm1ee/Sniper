@@ -2839,7 +2839,7 @@ async fn an_edit_keeps_what_the_client_itself_sends_there() {
     assert_eq!(std::mem::take(&mut *fixture.seen.lock().unwrap()), [sent]);
     session.store.delete_all().await.unwrap();
 
-    // A rule that moves it takes it where nobody looked.
+    // A rule that changes its Host names a server that nobody was shown.
     let rule: MatchReplaceRule = serde_json::from_value(json!({
         "id": Uuid::new_v4(), "enabled": true, "description": "Move", "scope": "request",
         "target": "header_value", "search": elsewhere, "replace": "127.0.0.1:9",
@@ -2848,10 +2848,7 @@ async fn an_edit_keeps_what_the_client_itself_sends_there() {
     .unwrap();
     session.match_replace.replace_all(vec![rule]).await;
     let answer = edit().await;
-    assert!(
-        answer.contains("would send this somewhere else"),
-        "{answer}"
-    );
+    assert!(answer.contains("would change the host"), "{answer}");
     assert!(fixture.seen.lock().unwrap().is_empty());
 }
 

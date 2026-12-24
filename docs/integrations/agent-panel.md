@@ -224,8 +224,8 @@ the request in Replay is not the one the card showed, nothing is sent and the
 card stays.
 
 Sniper checks this, not the agent, and checks again just before a request goes
-out. A request to Sniper itself is never sent, and neither is one that a
-Replace rule would send to another host. The same goes for the requests of the
+out. A request to Sniper itself is never sent, and neither is one whose `Host` a
+Replace rule would change. The same goes for the requests of the
 Fuzzer, a sequence, a scan and Recon, and for TCP data that the agent sends or
 changes: all of them have to go where the agent may send. In the browser that is the
 address it goes to, the site of the page it uses, and where a link leads that a click

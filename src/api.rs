@@ -2049,18 +2049,12 @@ pub(crate) fn canonicalize_intercept_forward_request(
     Ok(request)
 }
 
-/// The editors read where a request goes from its `Host`. One that came through
-/// a tunnel may name another site there than the host the tunnel goes to, and
-/// an edit that leaves `Host` alone does not send it elsewhere.
+/// An edit changes what a held request says, and never where it goes. The
+/// editors read that from its `Host`, and whoever changes `Host` tests what the
+/// server does with it.
 pub(crate) fn keep_held_destination(held: &EditableRequest, edited: &mut EditableRequest) {
-    fn host(request: &EditableRequest) -> Option<&str> {
-        let mut headers = request.headers.iter();
-        let header = headers.find(|header| header.name.eq_ignore_ascii_case("host"))?;
-        Some(header.value.trim())
-    }
-    if host(held) == host(edited) && host(edited) == Some(edited.host.as_str()) {
-        edited.host.clone_from(&held.host);
-    }
+    edited.scheme.clone_from(&held.scheme);
+    edited.host.clone_from(&held.host);
 }
 
 fn canonicalize_intercept_forward_response(
@@ -13726,9 +13720,12 @@ mod tests {
             .await;
         let ended = attack_of(&it, &text).await;
         let note = ended.results[0].note.clone().unwrap_or_default();
-        assert!(note.contains("somewhere else"), "{note}");
+        assert!(note.contains("would change the host"), "{note}");
         assert!(session.store.list(&Default::default()).await.is_empty());
         attack["payloads"] = serde_json::json!(["2"]);
+        attack["target"] = serde_json::json!({
+            "scheme": "http", "host": upstream.ip(), "port": upstream.port().to_string(),
+        });
         let (status, text) =
             api_route_json(it.state.clone(), reqwest::Method::POST, path, attack).await;
         assert_eq!(status, 200);
@@ -13746,7 +13743,7 @@ mod tests {
         let run = format!("/api/sequences/{id}/run");
         let own = serde_json::json!({ "session_id": it.session });
         let (_, _, _, text) = it.asked("POST", &run, own, super::Answer::Send).await;
-        assert!(text.contains("somewhere else"), "{text}");
+        assert!(text.contains("would change the host"), "{text}");
     }
 
     #[tokio::test]
@@ -13863,6 +13860,19 @@ mod tests {
         let (_, detail, ..) = it.asked("POST", &path, forward, super::Answer::Skip).await;
         assert!(
             detail.contains("− Cookie: sid=1\n+ Cookie: sid=2\n"),
+            "{detail}"
+        );
+        // A new Host is what it says. It goes where it went.
+        let place = format!("{}://shop.example.com/orders", request.scheme);
+        request.host = "admin.example.com".to_string();
+        request.headers.push(crate::model::HeaderRecord {
+            name: "Host".to_string(),
+            value: request.host.clone(),
+        });
+        let forward = serde_json::json!({ "session_id": it.session, "request": request });
+        let (_, detail, ..) = it.asked("POST", &path, forward, super::Answer::Skip).await;
+        assert!(
+            detail.contains(&format!("{place} (Host: admin.example.com)\n")),
             "{detail}"
         );
 
@@ -17536,27 +17546,26 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_that_leaves_host_alone_goes_where_the_held_request_went() {
-        let request = |host: &str, header: &str, body: &str| -> EditableRequest {
+    fn an_edit_goes_where_the_held_request_went() {
+        let request = |scheme: &str, host: &str, header: &str| -> EditableRequest {
             serde_json::from_value(serde_json::json!({
-                "scheme": "http", "host": host, "method": "POST", "path": "/",
+                "scheme": scheme, "host": host, "method": "POST", "path": "/",
                 "headers": [{"name": "host", "value": header}],
-                "body": body, "body_encoding": "utf8", "preview_truncated": false,
+                "body": "", "body_encoding": "utf8", "preview_truncated": false,
             }))
             .unwrap()
         };
-        let sent_to = |held: &EditableRequest, mut edited: EditableRequest| {
-            super::keep_held_destination(held, &mut edited);
-            edited.host
-        };
-        let held = request("192.0.2.10:80", "shop.example.com", "a");
-        let same = request("shop.example.com", "shop.example.com", "b");
-        assert_eq!(sent_to(&held, same), "192.0.2.10:80");
-        // Another `Host`, or a destination of its own, is what the person asks for.
-        let other = request("admin.example.com", "admin.example.com", "a");
-        assert_eq!(sent_to(&held, other), "admin.example.com");
-        let chosen = request("192.0.2.11:80", "shop.example.com", "a");
-        assert_eq!(sent_to(&held, chosen), "192.0.2.11:80");
+        let held = request("http", "192.0.2.10:80", "shop.example.com");
+        for (scheme, host, header) in [
+            ("http", "shop.example.com", "shop.example.com"),
+            ("http", "admin.example.com", "admin.example.com"),
+            ("https", "192.0.2.11:80", "shop.example.com"),
+        ] {
+            let mut edited = request(scheme, host, header);
+            super::keep_held_destination(&held, &mut edited);
+            assert_eq!((&*edited.scheme, &*edited.host), ("http", "192.0.2.10:80"));
+            assert_eq!(edited.headers[0].value, header);
+        }
     }
 
     #[test]

@@ -436,9 +436,10 @@ async fn the_row_has_the_host_that_went_out_in_place_of_a_renamed_one() {
     }
 }
 
-// The agent's edit of an upgrade goes where it was checked, or nowhere.
+// The agent's edit of an upgrade names the hosts that were checked, or is not
+// sent.
 #[tokio::test]
-async fn a_rule_does_not_move_an_upgrade_that_the_agent_edited() {
+async fn a_rule_changes_no_host_of_an_upgrade_that_the_agent_edited() {
     let origin = Origin::start().await;
     let state = state("written-rule-upgrade");
     let proxy = proxy_that_holds(&state).await;
@@ -451,7 +452,7 @@ async fn a_rule_does_not_move_an_upgrade_that_the_agent_edited() {
         origin.expect("", OK);
         let (request, _) = read(&text, &host);
         let answer = send_held_with(&state, proxy, UPGRADE, &request, true).await;
-        assert!(answer.contains("somewhere else"), "{kept}: {answer}");
+        assert!(answer.contains("would change the host"), "{kept}: {answer}");
         assert_eq!(origin.came(), [""; 0], "{kept}");
         let row = session.store.snapshot(None).await.pop().unwrap();
         assert_eq!(row.status, Some(400), "{kept}");

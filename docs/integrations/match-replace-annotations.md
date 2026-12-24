@@ -35,6 +35,10 @@ header as `replace`, for example `X-Test: 1`. In the editor this is the target
 **New header**. A message that already has that header with that value stays as
 it is.
 
+A rule that changes the value of `Host` does not move the request. It goes to the
+server it was for, with that server's name in TLS, and only the header says the new
+host.
+
 ## One host or path
 
 **Host and path** in the editor limits a rule to the requests that go there, and

@@ -171,6 +171,7 @@ struct Config {
     connection_verbose: bool,
     as_written: Option<crate::as_written::AsWritten>,
     holds: Option<crate::HoldsEach>,
+    connects_to: Option<Uri>,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
     tcp_keepalive: Option<Duration>,
@@ -303,6 +304,7 @@ impl ClientBuilder {
                 connection_verbose: false,
                 as_written: None,
                 holds: None,
+                connects_to: None,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
                 tcp_keepalive: Some(Duration::from_secs(15)),
@@ -924,6 +926,8 @@ impl ClientBuilder {
         connector_builder.set_verbose(config.connection_verbose);
         connector_builder.set_as_written(config.as_written);
         connector_builder.set_holds(config.holds);
+        let connects_to_one = config.connects_to.is_some();
+        connector_builder.set_connects_to(config.connects_to);
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -1060,6 +1064,7 @@ impl ClientBuilder {
 
         Ok(Client {
             inner: Arc::new(ClientRef {
+                connects_to_one,
                 accepts: config.accepts,
                 #[cfg(feature = "cookies")]
                 cookie_store: config.cookie_store.clone(),
@@ -1519,6 +1524,13 @@ impl ClientBuilder {
     /// is written on it goes out.
     pub fn hold_writes(mut self, holds: crate::HoldsEach) -> ClientBuilder {
         self.config.holds = Some(holds);
+        self
+    }
+
+    /// Sniper: every connection goes to `server` and asks for its name in TLS,
+    /// whatever a request names: it may then have any `raw_authority`.
+    pub fn connects_to(mut self, server: Uri) -> ClientBuilder {
+        self.config.connects_to = Some(server);
         self
     }
 
@@ -2519,6 +2531,11 @@ impl Default for Client {
 }
 
 impl Client {
+    /// Sniper: whether it has the server of `ClientBuilder::connects_to`.
+    pub fn connects_to_one(&self) -> bool {
+        self.inner.connects_to_one
+    }
+
     /// Constructs a new `Client`.
     ///
     /// # Panics
@@ -2666,11 +2683,16 @@ impl Client {
         } else {
             uri
         };
+
+        self.proxy_auth(&uri, &mut headers);
+        self.proxy_custom_headers(&uri, &mut headers);
+
         // Sniper: the same server, so it is dialed and named in TLS as before.
+        // The two above read the server from the URI, and stand first for that.
         let uri = if let Some(raw) = extensions.get::<super::request::RawAuthority>() {
             let server = url.host_str().zip(url.port_or_known_default());
-            if server.map(|(host, port)| format!("{host}:{port}")).as_deref() != Some(raw.0.as_str())
-            {
+            let server = server.map(|(host, port)| format!("{host}:{port}"));
+            if !self.inner.connects_to_one && server.as_deref() != Some(raw.0.as_str()) {
                 return Pending::new_err(error::builder(
                     "raw authority is not the URL's host and port",
                 ));
@@ -2686,9 +2708,6 @@ impl Client {
         };
 
         let body = body.unwrap_or_else(Body::empty);
-
-        self.proxy_auth(&uri, &mut headers);
-        self.proxy_custom_headers(&uri, &mut headers);
 
         let builder = hyper::Request::builder()
             .method(method.clone())
@@ -2999,6 +3018,7 @@ type LayeredFuture<T> = <LayeredService<T> as Service<http::Request<Body>>>::Fut
 
 struct ClientRef {
     accepts: Accepts,
+    connects_to_one: bool,
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     headers: HeaderMap,

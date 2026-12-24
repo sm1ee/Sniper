@@ -204,7 +204,8 @@ impl RequestBuilder {
 
     /// Sniper: sends the URL's host with its port written out, also where that
     /// is the scheme's own, which a URL leaves out. Any other authority is
-    /// rejected at execution, before dialing.
+    /// rejected at execution, before dialing, unless the client has one server
+    /// that it `connects_to`.
     pub fn raw_authority(mut self, authority: http::uri::Authority) -> RequestBuilder {
         if let Ok(ref mut request) = self.request {
             request.extensions.insert(RawAuthority(authority));

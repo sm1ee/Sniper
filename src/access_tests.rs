@@ -674,7 +674,10 @@ async fn a_rule_that_changes_the_sign_in_says_nothing_of_the_account() {
 async fn a_rule_that_changes_the_host_sends_no_sign_in_there() {
     let app = App::new().await;
     app.save("bob", BOB).await;
-    let id = app.walk("/invoices/7", &[("cookie", ADA)]).await;
+    let shop = app.shop.to_string();
+    let id = app
+        .walk("/invoices/7", &[("host", &shop), ("cookie", ADA)])
+        .await;
     let rule = json!({
         "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
         "target": "header_value", "search": "127.0.0.1", "replace": "localhost", "regex": false,
@@ -685,7 +688,7 @@ async fn a_rule_that_changes_the_host_sends_no_sign_in_there() {
     let check = app.check(json!({ "requests": [id], "as": ["bob"], "signed_out": true }));
     let check = check.await;
     let why = check.rows[0].not_judged.as_deref().unwrap_or_default();
-    assert!(why.contains("somewhere else"), "{why:?}");
+    assert!(why.contains("would change the host"), "{why:?}");
     assert_eq!(check.summary.sent, 0);
     assert!(app.sent().await.is_empty());
 }

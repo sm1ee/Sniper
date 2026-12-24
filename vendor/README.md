@@ -44,9 +44,10 @@ URI authority here. CONNECT handling is separate.
 
 `RequestBuilder::raw_authority` takes the URL's host with its port written out,
 where that is the scheme's own: a URL leaves `:443` out, and grpc-go sends it.
-Anything else, userinfo too, fails before dialing. Over HTTP/2 it goes out as
-`:authority`. The server that is dialed, its name in TLS and the `Host` that
-hyper writes over HTTP/1.1 stay as they were. Three things do change:
+Anything else, userinfo too, fails before dialing, unless the client has a server
+that it `connects_to` (below). Over HTTP/2 it goes out as `:authority`. The server
+that is dialed, its name in TLS and the `Host` that hyper writes over HTTP/1.1
+stay as they were. Three things do change:
 
 - A DNS override with a port of its own loses it, because hyper-util takes a
   port in the URI first. Replay leads a request to another target that way, so
@@ -57,6 +58,14 @@ hyper writes over HTTP/1.1 stay as they were. Three things do change:
 
 Sniper opts in only in the two shared streaming/buffered HTTP send paths.
 Unrelated reqwest clients keep upstream behavior.
+
+`ClientBuilder::connects_to(server)` leads every connection of a client to
+`server`: the connector puts it in place of what hyper-util asks for, before a
+proxy, a lookup or TLS reads the name. hyper-util makes `:authority` and the
+connection of the same URI, so this is how an HTTP/2 request names another site
+to the server it goes to. The authority is set after the proxy's sign-in was
+added by the URL, which still has the server. The pool keeps the names apart.
+Only the relay sets it, where `Host` was changed on the way.
 
 ### The whole request
 

@@ -428,6 +428,11 @@ where {
         self.verbose.2 = holds;
     }
 
+    // Sniper
+    pub(crate) fn set_connects_to(&mut self, server: Option<Uri>) {
+        self.verbose.3 = server;
+    }
+
     pub(crate) fn set_keepalive(&mut self, dur: Option<Duration>) {
         match &mut self.inner {
             #[cfg(feature = "default-tls")]
@@ -948,6 +953,8 @@ impl Service<Uri> for ConnectorService {
     }
 
     fn call(&mut self, dst: Uri) -> Self::Future {
+        // Sniper: before a proxy, a lookup or TLS reads the name.
+        let dst = self.verbose.3.clone().unwrap_or(dst);
         log::debug!("starting new connection: {dst:?}");
         let timeout = self.simple_timeout;
 
@@ -1973,16 +1980,17 @@ mod verbose {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    pub(super) const OFF: Wrapper = Wrapper(false, None, None);
+    pub(super) const OFF: Wrapper = Wrapper(false, None, None, None);
 
     // Sniper: the second is what an HTTP/1 connection carries, and the third
     // keeps back a part of it, whichever way it was made: every one passes
-    // here.
+    // here. The fourth is the server that every connection goes to.
     #[derive(Clone)]
     pub(super) struct Wrapper(
         pub(super) bool,
         pub(super) Option<crate::as_written::AsWritten>,
         pub(super) Option<crate::HoldsEach>,
+        pub(super) Option<http::Uri>,
     );
 
     impl Wrapper {

@@ -1448,7 +1448,7 @@ async fn of_a_held(
                 );
                 return Ok(act.detail(detail).on("intercept"));
             } else {
-                // It can go elsewhere now, so it is a send like any other.
+                // It can name another host now, so it is a send like any other.
                 let mut request: EditableRequest = read(&body["request"])?;
                 let now = session.intercepts.get(held_id(id)?).await;
                 if let Some(held) = &now {

@@ -885,9 +885,9 @@ pub(crate) async fn send_replay_at_once(
     if let Some(asked) = asked {
         // Scope and the person let through what the agent asked for, and Check
         // access sends sign-ins that are saved for one place: a rule may change
-        // what is sent, never where it goes.
+        // what is sent, but no host that it names.
         if destination(&request) != asked {
-            return Err(ReplaySendError::without_record(anyhow!(MOVED_BY_A_RULE)));
+            return Err(ReplaySendError::without_record(anyhow!(NAMED_BY_A_RULE)));
         }
         if sent_from.is_bound() {
             let going = (&request, target.as_ref());
@@ -1117,6 +1117,8 @@ struct ProxyClientCacheKey {
     session: Uuid,
     /// The host every connection goes to, whatever the URL names.
     dialed: Option<String>,
+    /// The server every connection is for, whatever a request names.
+    connects_to: Option<String>,
     over: RelayedOver,
     upstream_insecure: bool,
     proxy_enabled: bool,
@@ -1136,6 +1138,7 @@ impl ProxyClientCacheKey {
             return Self {
                 session,
                 dialed: None,
+                connects_to: None,
                 over: RelayedOver::Http1,
                 upstream_insecure,
                 proxy_enabled: false,
@@ -1148,6 +1151,7 @@ impl ProxyClientCacheKey {
         Self {
             session,
             dialed: None,
+            connects_to: None,
             over: RelayedOver::Http1,
             upstream_insecure,
             proxy_enabled: true,
@@ -1172,6 +1176,7 @@ fn build_client(
         upstream_insecure,
         proxy,
         None,
+        None,
         RelayedOver::Http1,
         false,
         None,
@@ -1179,14 +1184,15 @@ fn build_client(
 }
 
 /// `build_client`, with every connection made to `dialed` where one is given,
-/// in another version of HTTP, and shared with no other client connection where
-/// it is to be its `own`. One that carries a request `as_written` is for that
-/// request alone.
+/// for the server that it `connects_to` whatever a request names, in another
+/// version of HTTP, and shared with no other client connection where it is to be
+/// its `own`. One that carries a request `as_written` is for that request alone.
 fn build_client_to(
     session: Uuid,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     dialed: Option<&str>,
+    connects_to: Option<String>,
     over: RelayedOver,
     own: bool,
     as_written: Option<&AsWritten>,
@@ -1201,6 +1207,7 @@ fn build_client_to(
     proxy.check_ready()?;
     let mut key = ProxyClientCacheKey::from_config(session, upstream_insecure, proxy);
     key.dialed = dialed.map(str::to_string);
+    key.connects_to = connects_to;
     key.over = over;
     let kept = clients
         .lock()
@@ -1223,6 +1230,9 @@ fn build_client_to(
         builder = builder
             .no_proxy()
             .dns_resolver(Arc::new(LeadsTo(dialed.clone())));
+    }
+    if let Some(server) = &key.connects_to {
+        builder = builder.connects_to(server.parse().context("invalid upstream server")?);
     }
     if let Some(as_written) = as_written {
         builder = as_written.on(builder);
@@ -1338,7 +1348,10 @@ struct ForwardRoute {
 /// The server picks its certificate and its site by the name in TLS, so a
 /// request that goes where its tunnel does gets the name the client asked for.
 /// Through a chain it does not: the chain looks a name up itself, and could
-/// lead the request to another server than the client chose.
+/// lead the request to another server than the client chose. One whose `Host`
+/// was `changed` on the way names that in HTTP/2, on a connection that is as it
+/// was.
+#[allow(clippy::too_many_arguments)]
 fn forward_route(
     session: Uuid,
     upstream_insecure: bool,
@@ -1347,6 +1360,7 @@ fn forward_route(
     asked: Option<&AskedName>,
     client_version: Version,
     as_written: Option<&AsWritten>,
+    changed: bool,
 ) -> Result<ForwardRoute> {
     let over = match as_written {
         Some(_) if as_written::is_for_http1(request) => RelayedOver::Http1,
@@ -1357,40 +1371,46 @@ fn forward_route(
     let own = over != RelayedOver::Http1 || needs_its_own_connection(session, request);
     // Plain HTTP/1.1 says the name in `Host`, which is sent as it is.
     let in_url = request.scheme == "https" || over == RelayedOver::Http2;
+    let (mut dialed, mut named, mut peer) = (None, None, proxy.route_snapshot());
     if let Some(AskedName(name)) = asked.filter(|_| in_url) {
         let target = parse_request_authority(&request.host, &request.scheme)?;
         if !proxy.enabled || proxy.bypasses(&target.host) {
             let port = target
                 .port
                 .unwrap_or(default_port_for_scheme(&request.scheme)?);
-            return Ok(ForwardRoute {
-                client: build_client_to(
-                    session,
-                    upstream_insecure,
-                    proxy,
-                    Some(&target.host),
-                    over,
-                    own,
-                    as_written,
-                )?,
-                named: Some(format!("{name}:{port}")),
-                peer: crate::upstream_proxy::UpstreamProxy::default().route_snapshot(),
-            });
+            dialed = Some(target.host);
+            named = Some(format!("{name}:{port}"));
+            peer = crate::upstream_proxy::UpstreamProxy::default().route_snapshot();
         }
     }
+    let server = named.as_deref().unwrap_or(&request.host);
+    let connects_to =
+        (changed && over != RelayedOver::Http1).then(|| format!("{}://{server}", request.scheme));
+    let client = build_client_to(
+        session,
+        upstream_insecure,
+        proxy,
+        dialed.as_deref(),
+        connects_to,
+        over,
+        own,
+        as_written,
+    )?;
     Ok(ForwardRoute {
-        client: build_client_to(
-            session,
-            upstream_insecure,
-            proxy,
-            None,
-            over,
-            own,
-            as_written,
-        )?,
-        named: None,
-        peer: proxy.route_snapshot(),
+        client,
+        named,
+        peer,
     })
+}
+
+/// Whether Intercept or a rule gave a request another `Host` than its client.
+fn host_changed(client: &EditableRequest, sent: &EditableRequest) -> bool {
+    let host = |request: &EditableRequest| -> Option<String> {
+        let mut headers = request.headers.iter();
+        let host = headers.find(|header| header.name.eq_ignore_ascii_case("host"))?;
+        Some(host.value.clone())
+    };
+    host(client) != host(sent)
 }
 
 /// The start of every client that carries a client's or the operator's own
@@ -1470,8 +1490,8 @@ pub(crate) fn build_template_scan_client(
 /// Why a Template Scan request has no answer to judge.
 #[derive(Debug)]
 pub(crate) enum TemplateScanSendError {
-    /// A Match & Replace rule would have sent it somewhere else.
-    Blocked,
+    /// A Replace rule gave it a `Host` in Out of scope, and why it stays here.
+    Blocked(String),
     /// No response: the reason, and the row that says it, for a scan that keeps
     /// every exchange. Its 502 is Sniper's own, which no matcher may read.
     Failed {
@@ -1493,24 +1513,13 @@ pub(crate) async fn send_template_scan_request(
     let started_at = Utc::now();
     let started = Instant::now();
     let (request, mut notes, original_request_capture, request_color) = if apply_match_replace {
-        let (scheme, host) = (request.scheme.clone(), request.host.clone());
         let applied =
             apply_request_match_replace(session.as_ref(), request, state.config.body_preview_bytes)
                 .await;
-        // The operator chose the target: a rule may change what is sent,
-        // never where it goes.
-        let request = &applied.0;
-        let host_header = request
-            .headers
-            .iter()
-            .find(|header| header.name.eq_ignore_ascii_case("host"))
-            .map(|header| header.value.as_str());
-        if !request.scheme.eq_ignore_ascii_case(&scheme)
-            || !request.host.eq_ignore_ascii_case(&host)
-            || host_header.is_some_and(|value| !value.eq_ignore_ascii_case(&host))
-        {
-            return Err(TemplateScanSendError::Blocked);
-        }
+        // The scan asked Scope about its target, before the rules.
+        let proxy = session.runtime.upstream_proxy().await;
+        check_scope(&proxy, &applied.0.host, None, &applied.0)
+            .map_err(|refusal| TemplateScanSendError::Blocked(refusal.to_string()))?;
         applied
     } else {
         (request, Vec::new(), None, None)
@@ -1582,7 +1591,8 @@ pub(crate) async fn send_template_scan_request(
     }
 }
 
-const MOVED_BY_A_RULE: &str = "A Replace rule would send this somewhere else, so nothing is sent.";
+const NAMED_BY_A_RULE: &str =
+    "A Replace rule would change the host that this names, so nothing is sent.";
 
 /// Where a request goes: the scheme, the host, and each host it names.
 pub(crate) fn destination(request: &EditableRequest) -> Vec<String> {
@@ -1780,7 +1790,7 @@ async fn edit_as_written(
     let by_agent = agent_asked.is_some();
     if let Some(asked) = agent_asked {
         if destination(request) != asked {
-            bail!(MOVED_BY_A_RULE);
+            bail!(NAMED_BY_A_RULE);
         }
         // What it says was checked while it was held. A sign-in that the client
         // itself sends there is in no row before this request has one.
@@ -3693,10 +3703,6 @@ fn authority_has_invalid_explicit_port(authority: &Authority) -> bool {
         return true;
     }
     false
-}
-
-fn same_target(left: &EditableRequest, right: &EditableRequest) -> bool {
-    left.scheme == right.scheme && left.host == right.host
 }
 
 fn authority_hosts_equivalent(left: &str, right: &str) -> bool {
@@ -5915,8 +5921,6 @@ async fn forward_http_request(
             return refusal;
         }
     }
-    // Intercept or a rule may have sent the request elsewhere.
-    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     if let Some(refusal) = refuse_outside_scope(
         &state,
         &session,
@@ -5973,6 +5977,7 @@ async fn forward_http_request(
         asked.as_ref(),
         request_http_version,
         as_written.as_ref(),
+        host_changed(&client_request, &forwarded_request),
     );
     let ForwardRoute {
         client,
@@ -6225,7 +6230,7 @@ async fn forward_websocket_request(
             started_at,
             started,
             StatusCode::BAD_REQUEST,
-            MOVED_BY_A_RULE.to_string(),
+            NAMED_BY_A_RULE.to_string(),
             "edited websocket upgrade",
         )
         .await;
@@ -6247,8 +6252,6 @@ async fn forward_websocket_request(
             return refusal;
         }
     }
-    // Intercept or a rule may have sent the request elsewhere.
-    let asked = asked.filter(|_| same_target(&client_request, &forwarded_request));
     if let Some(refusal) = refuse_outside_scope(
         &state,
         &session,
@@ -6273,6 +6276,7 @@ async fn forward_websocket_request(
             asked.as_ref(),
             request_http_version,
             None,
+            host_changed(&client_request, &forwarded_request),
         );
         let ForwardRoute { client, named, .. } = match route {
             Ok(route) => route,
@@ -7735,19 +7739,21 @@ async fn execute_streaming_http_exchange(
     if live.is_none() && as_written.is_none() {
         note_transfer_encoding_as_sent(&mut notes, &request_headers, true, false, true);
     }
+    let authority = match host_as_authority(client, &request_headers) {
+        None if over_h2 => {
+            authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await
+        }
+        named => named,
+    };
     let host_override =
         replay_host_override(&request_headers, outbound_uri_authority, &request.host)
-            .filter(|host| !(over_h2 && names_host_of(host, &absolute_uri)));
+            .filter(|host| authority.is_none() && !(over_h2 && names_host_of(host, &absolute_uri)));
     let mut outbound_headers =
         outbound_request_headers(&request_headers, &request_body, host_override, false);
-    let with_port = match over_h2 {
-        true => authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await,
-        false => None,
-    };
     // A Host of its own goes out as it is.
-    let authority = request_headers
+    let sent_as = request_headers
         .get(HOST)
-        .filter(|_| over_h2 && with_port.is_none() && !outbound_headers.contains_key(HOST))
+        .filter(|_| over_h2 && authority.is_none() && !outbound_headers.contains_key(HOST))
         .and_then(|host| authority_note(host, &absolute_uri));
     let mut left_out = Vec::new();
     if as_written.is_some() {
@@ -7771,7 +7777,7 @@ async fn execute_streaming_http_exchange(
             )
             .headers(outbound_headers.clone())
             .body(request_body.clone());
-        if let Some(authority) = with_port.clone() {
+        if let Some(authority) = authority.clone() {
             request_builder = request_builder.raw_authority(authority);
         }
         if let Some(version) = requested_http_version {
@@ -7839,6 +7845,7 @@ async fn execute_streaming_http_exchange(
     if let Err(error) = &send_result {
         // Not under another name: that client would look it up.
         if outbound_uri_authority.is_none()
+            && !client.connects_to_one()
             && heard.is_none()
             && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
         {
@@ -7893,7 +7900,7 @@ async fn execute_streaming_http_exchange(
             request_capture.headers = over_http2;
             notes.extend(left_out);
         }
-        notes.extend(authority);
+        notes.extend(sent_as);
     }
     if sent_again {
         notes.push(SENT_AGAIN_NOTE.to_string());
@@ -8852,9 +8859,18 @@ async fn execute_http_exchange_with_rules(
         || (!is_proxied
             && requested_http_version.is_none()
             && absolute_uri.scheme_str() == Some("https"));
+    let authority = match host_as_authority(client, &request_headers) {
+        None if came_over_h2 => {
+            authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await
+        }
+        named => named,
+    };
     let host_override =
-        replay_host_override(&request_headers, outbound_uri_authority, &request.host)
-            .filter(|host| !(may_use_h2 && host_is_authority_of(host, &absolute_uri)));
+        replay_host_override(&request_headers, outbound_uri_authority, &request.host).filter(
+            |host| {
+                authority.is_none() && !(may_use_h2 && host_is_authority_of(host, &absolute_uri))
+            },
+        );
     // Strip hop-by-hop headers when forwarding proxied client traffic or when
     // HTTP/2 is explicitly requested (RFC 9113 §8.2.2 forbids connection-specific
     // headers). Originated HTTP/1.x requests (Replay/Fuzzer/Sequence/Templates)
@@ -8866,10 +8882,6 @@ async fn execute_http_exchange_with_rules(
         host_override,
         !is_proxied && requested_http_version != Some(Version::HTTP_2),
     );
-    let with_port = match came_over_h2 {
-        true => authority_with_its_port(&session, &request, &request_headers, &absolute_uri).await,
-        false => None,
-    };
     let build_outbound = |client: &ProxyClient| {
         let mut request_builder = client
             .request(method.clone(), absolute_uri.to_string())
@@ -8881,7 +8893,7 @@ async fn execute_http_exchange_with_rules(
             )
             .headers(outbound_headers.clone())
             .body(request_body.clone());
-        if let Some(authority) = with_port.clone() {
+        if let Some(authority) = authority.clone() {
             request_builder = request_builder.raw_authority(authority);
         }
         if let Some(version) = requested_http_version {
@@ -8940,6 +8952,7 @@ async fn execute_http_exchange_with_rules(
         // override bypass and would leak the request to the real host) or when
         // HTTP/2 was explicitly requested (legacy client is http1_only).
         if outbound_uri_authority.is_none()
+            && !client.connects_to_one()
             && requested_http_version != Some(Version::HTTP_2)
             && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
         {
@@ -9803,6 +9816,14 @@ fn replay_host_override(
             .then(|| HeaderValue::from_str(request_host).ok())
             .flatten()
     })
+}
+
+/// The `:authority` of a request whose client connects to one server, whatever
+/// is named: its `Host`, as it is written. One that is no authority goes beside
+/// that of the URL.
+fn host_as_authority(client: &ProxyClient, headers: &HeaderMap) -> Option<Authority> {
+    let host = headers.get(HOST).filter(|_| client.connects_to_one())?;
+    host.to_str().ok()?.parse().ok()
 }
 
 /// Whether `host` has the name in the URL, whatever its port. One that
@@ -18050,6 +18071,7 @@ mod tests {
                 Some(&asked),
                 version,
                 None,
+                false,
             )
             .unwrap()
             .named
@@ -18238,10 +18260,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
-    // An upgrade goes out on its own path. A rule that changes the host must
-    // not lead another machine to the UI there either.
+    // An upgrade goes out on its own path. A rule that names the UI in `Host`
+    // must not lead another machine there either: its server can be a proxy.
     #[tokio::test]
-    async fn an_upgrade_that_a_rule_sends_elsewhere_is_checked_again() {
+    async fn an_upgrade_whose_host_a_rule_changed_is_checked_again() {
         let ui = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let ui_addr = ui.local_addr().unwrap();
         let data_dir =

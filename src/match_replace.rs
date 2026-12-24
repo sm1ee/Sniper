@@ -648,11 +648,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::HeaderValue
         ) {
-            if let Some(value) = replace_text_compiled(&request.host, &rule, compiled.as_ref()) {
-                request.host = value;
-                matched = true;
-            }
-
+            // `Host` too, which is what is sent: the request goes where it went.
             for header in &mut request.headers {
                 if let Some(value) = replace_text_compiled(&header.value, &rule, compiled.as_ref())
                 {
@@ -661,9 +657,6 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
                             body_annotation_eligible = false;
                         }
                         header.value = value;
-                        if header.name.eq_ignore_ascii_case("host") {
-                            request.host = header.value.clone();
-                        }
                         length_changed |= is_content_length(&header.name);
                         matched = true;
                     }
@@ -2187,7 +2180,8 @@ mod tests {
             })
             .await;
 
-        assert_eq!(applied.request.host, "internal.local");
+        assert_eq!(applied.request.host, "example.com");
+        assert_eq!(applied.request.headers[0].value, "internal.local");
         assert_eq!(applied.request.path, "/api/internal.local");
         assert!(applied.request.body.contains("internal.local"));
         assert_eq!(applied.notes.len(), 1);

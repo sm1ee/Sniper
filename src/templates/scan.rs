@@ -164,8 +164,8 @@ pub struct ScanJob {
     pub sent: usize,
     /// Requests that got no response.
     pub failed: usize,
-    /// Requests not sent: a Match & Replace rule would have changed where
-    /// they went, or an auto scan's host left Scope.
+    /// Requests not sent: a Replace rule gave them a `Host` in Out of scope, or
+    /// their target left Scope.
     pub blocked: usize,
     /// Redirects not followed because they led to a host the scan may not
     /// send to, or to Sniper.
@@ -2041,11 +2041,11 @@ impl Run {
                 ..ScanLogEntry::default()
             };
             let record = match outcome {
-                Err(TemplateScanSendError::Blocked) => {
+                Err(TemplateScanSendError::Blocked(why)) => {
                     self.update(|job| {
                         job.blocked += 1;
                         job.log(ScanLogEntry {
-                            error: Some("not sent: a Replace rule changed its destination".into()),
+                            error: Some(why),
                             ..entry
                         });
                     });

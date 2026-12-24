@@ -59,8 +59,9 @@ path covers the whole host.
 - A blocked request is answered with 403 and the reason. The first one to a
   host is listed in HTTP.
 - A blocked tunnel, which has no request to list, is in the Logger.
-- Intercept and Replace rules come first, so a rule that sends a request
-  to a host in Scope still works.
+- What counts is the server a request goes to. A `Host` that Intercept, Replay
+  or a Replace rule changed does not move it, and is refused only for a host under
+  **Out of scope**.
 - Connections that were open when the switch turned on stay open.
 - An OAST server, Recon's public archives and template downloads are not
   targets, and the switch does not stop them.
