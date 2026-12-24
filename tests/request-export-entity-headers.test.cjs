@@ -6,7 +6,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const toasts = [];
 const c = loadFunctions([
-  "recordToFormat", "selectedRecordToFormat", "historyRequestToFormat", "historyRequestExportBlockedReason",
+  "recordToFormat", "historyRequestExportBlockedReason",
   "buildRawRequest", "buildRawRequestHead", "renderBody", "safeDecodeBase64", "mergeHeaders", "normalizedHeaders", "headerNameEquals",
   "parseRequestForExport", "parseHeaderLineForExport", "normalizeReplayHttpVersion",
   "exportHeaderValue", "exportableHeaderCandidates", "buildUrlFromTarget", "normalizeRepeaterTargetInput",
@@ -18,8 +18,6 @@ const c = loadFunctions([
   "replayRequestToFormat", "replayExportBlockedReason", "getReplayExportTarget",
 ], {
   URL, TextEncoder,
-  currentSessionId: () => "fixture-session",
-  transactionPath: id => `/fixture/${id}`,
   showToast: (...args) => toasts.push(args),
   deriveRepeaterRequest: tab => ({ body: tab.body || "", body_encoding: "utf8" }),
   getRepeaterTargetConfig: () => ({ scheme: "https", host: "example.com", port: "" }),
@@ -50,13 +48,6 @@ function decodedRecord(body, contentType = "application/json") {
   });
   return result;
 }
-async function assertControllers(result, format, expected) {
-  c.getCurrentSelectedRecord = () => result;
-  c.fetch = async () => ({ ok: true, json: async () => result });
-  assert.equal(c.recordToFormat(result, format), expected);
-  assert.equal(c.selectedRecordToFormat(format), expected);
-  assert.equal(await c.historyRequestToFormat(result.id, format), expected);
-}
 function inspectFetch(source) {
   let args;
   vm.runInNewContext(source, {
@@ -74,7 +65,7 @@ for (const [label, body, contentType] of [
   ["empty decoded gzip", "", "text/plain"],
 ]) {
   for (const format of formats) {
-    test(`${format} exports ${label} with decoded entity headers through both controllers`, async () => {
+    test(`${format} exports ${label} with decoded entity headers`, async () => {
       const result = decodedRecord(body, contentType);
       const snapshot = JSON.stringify(result);
       const displayed = c.buildRawRequest(result);
@@ -83,7 +74,6 @@ for (const [label, body, contentType] of [
       assert.ok(exported);
       assert.doesNotMatch(exported, /content-(encoding|length)/i);
       assert.match(exported, /x-fixture/);
-      await assertControllers(result, format, exported);
       assert.equal(JSON.stringify(result), snapshot);
       assert.equal(c.buildRawRequest(result), displayed);
       if (format === "fetch") {
@@ -96,7 +86,7 @@ for (const [label, body, contentType] of [
 }
 
 for (const format of formats) {
-  test(`${format} preserves Content-Encoding when content_decoded is false or omitted`, async () => {
+  test(`${format} preserves Content-Encoding when content_decoded is false or omitted`, () => {
     // Unknown encodings are retained by the capture model and may still contain UTF-8 text.
     for (const decoded of [false, undefined]) {
       const result = record("fixture\r\n", [{ name: "Content-Encoding", value: "x-fixture-encoding" }]);
@@ -104,10 +94,9 @@ for (const format of formats) {
       const exported = c.recordToFormat(result, format);
       assert.match(exported, /Content-Encoding/);
       assert.match(exported, /x-fixture-encoding/);
-      await assertControllers(result, format, exported);
     }
   });
-  test(`${format} still blocks retained binary, missing preview bytes, and truncated decoded text`, async () => {
+  test(`${format} still blocks retained binary, missing preview bytes, and truncated decoded text`, () => {
     const gzip = zlib.gzipSync(Buffer.from("fixture"));
     const cases = [
       { body_preview: gzip.toString("base64"), body_encoding: "base64", body_size: gzip.length },
@@ -119,7 +108,7 @@ for (const format of formats) {
     for (const input of cases) {
       const result = record();
       Object.assign(result.request, input);
-      await assertControllers(result, format, "");
+      assert.equal(c.recordToFormat(result, format), "");
       assert.match(toasts.at(-1)[0], /Binary|Truncated/);
     }
   });
@@ -127,13 +116,13 @@ for (const format of formats) {
 
 for (const format of objectFormats) {
   for (const secondName of ["x-fixture", "X-FiXtUrE"]) {
-    test(`${format} refuses repeated ${secondName} rather than losing values`, async () => {
+    test(`${format} refuses repeated ${secondName} rather than losing values`, () => {
       const result = record("fixture", [
         { name: "x-fixture", value: "first" }, { name: "x-between", value: "middle" },
         { name: secondName, value: "second" },
       ]);
       const snapshot = JSON.stringify(result);
-      await assertControllers(result, format, "");
+      assert.equal(c.recordToFormat(result, format), "");
       assert.match(toasts.at(-1)[0], /repeated headers/i);
       assert.match(toasts.at(-1)[0], /cURL/);
       const parsed = c.parseRequestForExport(c.buildRawRequest(result), "https", "example.com", "");
@@ -143,7 +132,7 @@ for (const format of objectFormats) {
       assert.equal(JSON.stringify(result), snapshot);
     });
   }
-  test(`${format} permits unique fields, the cookie fields of an HTTP/2 request, and filtered length fields`, async () => {
+  test(`${format} permits unique fields, the cookie fields of an HTTP/2 request, and filtered length fields`, () => {
     const result = record("fixture", [
       { name: "Cookie", value: "first=1" }, { name: "cookie", value: "second=2" },
       { name: "x-fixture", value: "first" }, { name: "x-other", value: "second" },
@@ -154,11 +143,10 @@ for (const format of objectFormats) {
     assert.ok(exported);
     assert.match(exported, /first=1; second=2/);
     assert.doesNotMatch(exported, /content-length/i);
-    await assertControllers(result, format, exported);
   });
-  test(`${format} refuses the two Cookie lines of an HTTP/1.1 request rather than joining them`, async () => {
+  test(`${format} refuses the two Cookie lines of an HTTP/1.1 request rather than joining them`, () => {
     const result = record("fixture", [{ name: "Cookie", value: "role=user" }, { name: "cookie", value: "role=admin" }]);
-    await assertControllers(result, format, "");
+    assert.equal(c.recordToFormat(result, format), "");
     assert.match(toasts.at(-1)[0], /repeated headers/i);
   });
 }
@@ -171,14 +159,13 @@ function cookieRecord(httpVersion) {
   return result;
 }
 
-test("History shows and exports the Cookie lines of an HTTP/1.1 request as they were sent", async () => {
+test("History shows and exports the Cookie lines of an HTTP/1.1 request as they were sent", () => {
   const result = cookieRecord("HTTP/1.1");
   assert.equal(c.buildRawRequest(result),
     "POST /export?key=one&key=two HTTP/1.1\nhost: example.com\nCookie: role=user\nX-Between: 1\nCookie: role=admin");
   const exported = c.recordToFormat(result, "curl");
   const at = ["-H 'Cookie: role=user'", "-H 'X-Between: 1'", "-H 'Cookie: role=admin'"].map(word => exported.indexOf(word));
   assert.ok(at[0] >= 0 && at[0] < at[1] && at[1] < at[2], exported);
-  await assertControllers(result, "curl", exported);
 });
 
 // RFC 9113 8.2.3: an HTTP/2 request may carry its cookies as several fields,
@@ -188,7 +175,7 @@ test("History shows the cookie fields of an HTTP/2 request as one header", () =>
     "POST /export?key=one&key=two HTTP/2\nhost: example.com\nX-Between: 1\ncookie: role=user; role=admin");
 });
 
-test("cURL keeps repeated exported header fields and their order", async () => {
+test("cURL keeps repeated exported header fields and their order", () => {
   const result = record("fixture", [
     { name: "x-fixture", value: "first" }, { name: "x-between", value: "middle" },
     { name: "X-Fixture", value: "second" },
@@ -196,15 +183,6 @@ test("cURL keeps repeated exported header fields and their order", async () => {
   const exported = c.recordToFormat(result, "curl");
   assert.ok(exported.indexOf("x-fixture: first") < exported.indexOf("x-between: middle"));
   assert.ok(exported.indexOf("x-between: middle") < exported.indexOf("X-Fixture: second"));
-  await assertControllers(result, "curl", exported);
-});
-
-test("history export keeps its session checks and does not export stale fetched records", async () => {
-  let session = "before";
-  c.currentSessionId = () => session;
-  c.fetch = async () => ({ ok: true, json: async () => { session = "after"; return decodedRecord("fixture"); } });
-  assert.equal(await c.historyRequestToFormat("fixture", "fetch"), "");
-  c.currentSessionId = () => "fixture-session";
 });
 
 test("Fetch retains its existing body and custom Host warnings", () => {

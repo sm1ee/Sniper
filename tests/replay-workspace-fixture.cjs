@@ -27,7 +27,7 @@ const functions = [
   "canLeaveSessionAfterDraftPreflight", "hasPendingWorkspaceStateSave",
   "validateManualRepeaterTargetInput", "isLikelyIpv6Literal",
   "persistReplayTabMetadataEdit",
-  "snapshotReplayTabsState", "cloneReplayTabState", "cloneRepeaterHistoryEntry", "restoreReplayTabsState",
+  "cloneReplayTabState", "cloneRepeaterHistoryEntry",
   "scheduleWorkspaceStateSave", "flushQueuedWorkspaceStateSave", "runQueuedWorkspaceStateSaves", "saveWorkspaceState",
   "flushWorkspaceState", "clearBypassableWorkspaceConflict", "isActiveSessionChangedConflict", "isTooManyReplayTabsError",
   "showWorkspaceConflictError", "reconcileWorkspaceConflict", "handleReplayWorkspaceRevisionConflict",

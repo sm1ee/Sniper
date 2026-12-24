@@ -1217,7 +1217,7 @@
 
     function setPassive(body) {
       return act(async () => {
-        const result = await json(await fetcher("/api/templates/passive", {
+        await json(await fetcher("/api/templates/passive", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
         }), "Could not save the passive templates");
         // The count is in the library summary; what it does not say is that

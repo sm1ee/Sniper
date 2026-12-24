@@ -4119,7 +4119,6 @@
         : state.error || state.stale ? "Wait for a current metadata snapshot, or use Reload, before showing temporary references."
         : scanned && !hasNeighbors ? result.references.length ? "Only the source origin was referenced; self-links are not drawn." : "There are no referenced origins to show on the map."
         : "";
-      const buttonLabel = state.bodyReferencesLoading ? "Inspecting retained body references…" : state.bodyReferencesError || result?.status === "unavailable" ? "Retry retained body references" : result ? "Inspect retained body references again" : "Inspect retained body references";
       let summary = "";
       if (result) {
         const scanned = result.status === "scanned" || result.status === "partial";
@@ -4156,9 +4155,6 @@
     function htmlGeneratorsMarkup() {
       const result = state.htmlGenerators, scanned = result?.status === "scanned";
       const disabled = activeInspectionsBlocked() || state.htmlGeneratorsLoading || !getEventStreamReady() || !!state.error || state.stale;
-      const buttonLabel = state.htmlGeneratorsLoading ? "Inspecting retained HTML generators…"
-        : state.htmlGeneratorsError || result?.status === "unavailable" ? "Retry retained HTML generators"
-          : result ? "Inspect retained HTML generators again" : "Inspect retained HTML generators";
       let summary = "";
       if (result) {
         const message = result.status === "unsupported" ? "Retained preview is unsupported. Generator declarations were not inspected."

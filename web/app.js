@@ -127,7 +127,6 @@ const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   // Not hour12: false, which older browsers take to write midnight as 24.
   hourCycle: "h23",
 });
-const HISTORY_SORT_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const HTTP_HISTORY_PAGE_SIZE = 5000;
 // 5,000 numbers of up to seven digits fit in the address of one request.
 const HISTORY_BODY_HITS_MAX = 5000;
@@ -613,18 +612,6 @@ function editableResponseBodyLength(bodyText, bodyEncoding) {
     return decodedBase64Length(bodyText || "");
   }
   return new TextEncoder().encode(bodyText || "").length;
-}
-
-function isBase64Text(value) {
-  const normalized = String(value || "").replace(/\s+/g, "");
-  if (!normalized || normalized.length % 4 !== 0) return false;
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(normalized)) return false;
-  try {
-    atob(normalized);
-    return true;
-  } catch (_error) {
-    return false;
-  }
 }
 
 function wsReplayBodyForSend(body, kind, bodyIsEncoded = false) {
@@ -1754,8 +1741,7 @@ function bindEvents() {
   });
   document.getElementById("httpFindingsToggle")?.addEventListener("click", toggleHistoryFindings);
   document.getElementById("findingsHistoryToggle")?.addEventListener("click", toggleHistoryFindings);
-  onClickWithProgress(document.getElementById("httpCaptureToggle"), async (e) => {
-    const toggle = e.currentTarget;
+  onClickWithProgress(document.getElementById("httpCaptureToggle"), async () => {
     const sessionId = currentSessionId();
     const next = !state.runtime?.http_capture_enabled;
     let receivedCaptureResponse = false;
@@ -29767,33 +29753,6 @@ function restoreReplayTabState(tab, snapshot) {
   }
 }
 
-function snapshotReplayTabsState() {
-  return {
-    tabs: state.replayTabs.map(cloneReplayTabState).filter(Boolean),
-    activeReplayTabId: state.activeReplayTabId,
-    replayTabSequence: state.replayTabSequence,
-    replayRenamingTabId: state.replayRenamingTabId,
-    replayFoldedGroups: state.replayFoldedGroups,
-  };
-}
-
-function restoreReplayTabsState(snapshot) {
-  if (!snapshot || !Array.isArray(snapshot.tabs)) {
-    return;
-  }
-  state.replayTabs = snapshot.tabs.map(cloneReplayTabState).filter(Boolean);
-  state.replayFoldedGroups = snapshot.replayFoldedGroups || [];
-  state.activeReplayTabId = state.replayTabs.some((tab) => tab.id === snapshot.activeReplayTabId)
-    ? snapshot.activeReplayTabId
-    : state.replayTabs[0]?.id ?? null;
-  state.replayTabSequence = Number.isFinite(snapshot.replayTabSequence)
-    ? snapshot.replayTabSequence
-    : Math.max(...state.replayTabs.map((tab) => Number(tab.sequence) || 0), 0);
-  state.replayRenamingTabId = state.replayTabs.some((tab) => tab.id === snapshot.replayRenamingTabId)
-    ? snapshot.replayRenamingTabId
-    : null;
-}
-
 function restoreReplayTabConflictState(tab, snapshot) {
   restoreReplayTabState(tab, snapshot);
   if (state.activeReplayTabId === tab?.id) {
@@ -35121,10 +35080,6 @@ function updateWsHandshakeLineNumbers() {
   els.wsHandshakeLines.textContent = buildLineNumbers(lineCount);
 }
 
-function getCurrentSelectedRecord() {
-  return state.selectedRecord?.id === state.selectedId ? state.selectedRecord : null;
-}
-
 function updateWsHandshakeSearch() {
   const query = els.wsHandshakeSearchInput?.value || "";
   // CM path
@@ -39032,23 +38987,6 @@ function requestTextWithMethod(text, method) {
   return renamed();
 }
 
-function replayRequestToCurl(tab = getActiveReplayTab()) {
-  if (!tab) return "";
-  const blocked = replayExportBlockedReason(tab);
-  if (blocked) {
-    showToast(blocked, "error");
-    return "";
-  }
-  const target = getReplayExportTarget(tab);
-  const parsed = parseRequestForExport(
-    tab.requestText ?? "",
-    target.scheme || "https",
-    target.host || "",
-    target.port || "",
-  );
-  return requestToCurl(parsed);
-}
-
 function replayExportBlockedReason(tab) {
   if (!tab || tab.type === "websocket") return "";
   const request = deriveRepeaterRequest(tab);
@@ -39435,12 +39373,6 @@ function copyMessageContentForRecord(record, format, { isCurrent = () => true } 
     .catch(() => { if (isCurrent()) showToast("Failed to copy", "error"); });
 }
 
-// Synchronous version using already-loaded selectedRecord (preserves user gesture for clipboard)
-function selectedRecordToFormat(format) {
-  const record = getCurrentSelectedRecord();
-  return recordToFormat(record, format);
-}
-
 function recordToFormat(record, format) {
   if (!record) return "";
   const blocked = historyRequestExportBlockedReason(record);
@@ -39476,16 +39408,6 @@ function recordToFormat(record, format) {
   if (format === "fetch") return requestToFetch(parsed);
   if (format === "powershell") return requestToPowerShell(parsed);
   return "";
-}
-
-async function historyRequestToFormat(transactionId, format) {
-  const sessionId = currentSessionId();
-  const response = await fetch(transactionPath(transactionId, sessionId));
-  if (currentSessionId() !== sessionId) return "";
-  if (!response.ok) return "";
-  const record = await response.json();
-  if (currentSessionId() !== sessionId) return "";
-  return recordToFormat(record, format);
 }
 
 function copyReplayUrl(tab = getActiveReplayTab()) {
