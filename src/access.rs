@@ -654,9 +654,9 @@ impl Run {
         // A long body takes a while to compare.
         let judging = tokio::task::spawn_blocking(move || {
             if let (true, Some(owner), Some(again)) = (is_judged, &owner.record, &again.record) {
-                for (_, Sent { answer, record }) in &mut others {
+                for (who, Sent { answer, record }) in &mut others {
                     let (verdict, why) = match record {
-                        Some(record) => judge(owner, again, record),
+                        Some(record) => judge(owner, again, record, who.is_none()),
                         None => (Verdict::Unclear, None),
                     };
                     answer.verdict = Some(verdict);

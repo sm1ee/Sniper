@@ -33,6 +33,15 @@ async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
     match (uri.path(), who) {
         ("/slow", _) => std::future::pending().await,
         ("/news", _) => given(json!({ "news": "We are open" })),
+        // Public, and its head says who is signed in.
+        ("/stories/7", who) => page(who, ""),
+        // The same head and as long a text, and a little of somebody's data.
+        ("/receipts/7", None) => page(None, "Please log in."),
+        ("/receipts/7", who) => {
+            let sold = "Sold to Ada Lovelace, 1 Main Street, Springfield. Two tents, one lamp, \
+                        five ropes, paid by card on the fourth of May.";
+            page(who, sold)
+        }
         // Lets everybody in.
         ("/export/7", _) => given(order),
         (_, None) if headers.contains_key("x-old") => {
@@ -64,6 +73,17 @@ async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
         ("/notes/7", _) => given(json!({ "error": "This is not yours" })),
         _ => refused(StatusCode::NOT_FOUND),
     }
+}
+
+fn page(who: Option<&str>, text: &str) -> axum::response::Response {
+    let links = match who {
+        Some(_) => "<a href=/my>My page</a> | <a href=/bye>Log out</a>",
+        None => "<a href=/login>Log in</a> | <a href=/join>Join</a>",
+    };
+    let story = "The shop has moved to a larger house by the river. ".repeat(20);
+    let page =
+        format!("<html><body><nav>{links}</nav>\n<p>{story}</p>\n<p>{text}</p></body></html>");
+    axum::response::Html(page).into_response()
 }
 
 struct App {
@@ -208,6 +228,8 @@ async fn the_answers_that_others_get_too_stand_out() {
         "/stats",
         "/notes/7",
         "/soft/7",
+        "/stories/7",
+        "/receipts/7",
         "/bills/7",
         "/busy/7",
     ];
@@ -224,18 +246,20 @@ async fn the_answers_that_others_get_too_stand_out() {
         ("/invoices/7", Some(Same), Some(Refused), true),
         ("/stats", Some(Same), Some(Refused), true),
         ("/soft/7", Some(Same), Some(Different), true),
+        ("/receipts/7", Some(Same), Some(Different), true),
         ("/bills/7", Some(Same), Some(Unclear), true),
         ("/orders/1001", Some(Refused), Some(Refused), false),
         ("/export/7", Some(Same), Some(Same), false),
         ("/me", Some(Different), Some(Refused), false),
         ("/news", Some(Same), Some(Same), false),
         ("/notes/7", Some(Different), Some(Refused), false),
+        ("/stories/7", Some(Same), Some(Unclear), false),
         ("/busy/7", Some(Same), Some(Unclear), false),
     ];
     assert_eq!(verdicts(&check), expected);
     let summary = &check.summary;
-    assert_eq!((summary.endpoints, summary.stand_out), (10, 4));
-    assert_eq!((summary.planned, summary.sent), (40, 40));
+    assert_eq!((summary.endpoints, summary.stand_out), (12, 5));
+    assert_eq!((summary.planned, summary.sent), (48, 48));
     assert!(!summary.stopped && summary.ended.is_empty());
     assert!(check
         .rows
@@ -253,7 +277,7 @@ async fn the_answers_that_others_get_too_stand_out() {
     };
     assert_eq!(
         (count(Some(ADA)), count(Some(BOB)), count(None)),
-        (20, 10, 10)
+        (24, 12, 12)
     );
     assert!(sent
         .iter()
@@ -442,6 +466,7 @@ async fn an_account_that_is_signed_out_is_named() {
         // Whoever asks is given this one.
         app.walk("/news", &[("cookie", ADA)]).await,
         app.walk("/soft/7", &[("cookie", ADA)]).await,
+        app.walk("/stories/7", &[("cookie", ADA)]).await,
     ];
     for signed_out in [false, true] {
         let asked = match signed_out {

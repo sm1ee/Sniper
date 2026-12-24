@@ -568,8 +568,9 @@ shows a column for each account:
 
 A row stands out when an account gets **Same** and signed out is not given the data:
 **Refused**, **Different**, or any redirect or 4xx other than 429. It is a lead: the
-data may be meant for every user. Where signed out gets **Same** too, the page is
-public. Press a cell to see both responses with the changes marked.
+data may be meant for every user. Where signed out gets **Same** too, or **Unclear**
+as nearly the same, the page is public: the links in its head change when somebody
+signs in. Press a cell to see both responses with the changes marked.
 
 Only GET and HEAD go out, one request for each endpoint, the newest that was answered
 with a 2xx. Where saved accounts asked for it too, the newest of each goes out. Left

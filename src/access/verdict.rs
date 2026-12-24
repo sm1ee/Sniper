@@ -3,7 +3,7 @@
 
 use std::{ops::Range, sync::LazyLock};
 
-use regex::Regex;
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -30,11 +30,13 @@ pub(super) const CUT_OFF: &str = "The answer did not come whole";
 
 /// What `other` was given, by what the owner was given before it and after it:
 /// what differs between those two changes by itself. The owner's answers are
-/// 2xx, whole, and signed in.
+/// 2xx, whole, and signed in. `nobody` when it is the answer to a request that is
+/// signed out.
 pub(super) fn judge(
     owner: &TransactionRecord,
     again: &TransactionRecord,
     other: &TransactionRecord,
+    nobody: bool,
 ) -> (Verdict, Option<&'static str>) {
     use Verdict::*;
     if looks_signed_out(other) {
@@ -62,7 +64,7 @@ pub(super) fn judge(
     };
     let body = text(owner.response.as_ref());
     let units: Vec<u16> = body.iter().flat_map(|body| body.encode_utf16()).collect();
-    let mut in_doubt = false;
+    let (mut left, mut differs) = (Vec::new(), false);
     for change in in_body(&this) {
         let Some(range) = &change.range else {
             return (Different, None);
@@ -73,12 +75,17 @@ pub(super) fn judge(
             continue;
         }
         let touches = |own: &Range<usize>| own.start < range.end && range.start < own.end;
-        if !change.noise && !by_itself.iter().any(touches) {
-            return (Different, None);
-        }
-        in_doubt = true;
+        differs |= !change.noise && !by_itself.iter().any(touches);
+        left.push(range.clone());
     }
-    if in_doubt {
+    if differs {
+        let body = body.as_deref().unwrap_or_default();
+        return match nobody && this.stopped.is_none() && is_little(body, &left) {
+            true => (Unclear, Some("Nearly the same")),
+            false => (Different, None),
+        };
+    }
+    if !left.is_empty() {
         return (Unclear, Some("Only values that look random differ"));
     }
     if other.status != owner.status {
@@ -135,6 +142,35 @@ fn is_of_a_form(body: &[u16], value: &Range<usize>) -> bool {
     .any(|name| beside.contains(name))
 }
 
+/// Whether what the owner has at `ranges` can be no more than the links in the
+/// head of a public page. Both limits are needed: a few letters are much of a
+/// short answer, and somebody's order is a small share of a long page.
+fn is_little(body: &str, ranges: &[Range<usize>]) -> bool {
+    let letters = |text: &str| text.chars().filter(|it| it.is_alphanumeric()).count();
+    // Many pages have their data in a script, so there it counts as lost.
+    let (seen, untagged) = (
+        blanked(body, &HIDDEN),
+        blanked(body, &HIDDEN[HIDDEN.len() - 1..]),
+    );
+    let untagged: Vec<u16> = untagged.encode_utf16().collect();
+    let lost = ranges.iter();
+    let lost = lost.map(|range| letters(&String::from_utf16_lossy(&untagged[range.clone()])));
+    let lost: usize = lost.sum();
+    lost < 64 && lost * 20 < letters(&seen)
+}
+
+/// The text with what `shapes` find in it blanked out, and the rest in its place.
+fn blanked(body: &str, shapes: &[Regex]) -> String {
+    let mut rest = body.to_string();
+    if body.trim_start().starts_with('<') {
+        for shape in shapes {
+            let blank = |found: &Captures| " ".repeat(found[0].encode_utf16().count());
+            rest = shape.replace_all(&rest, blank).into_owned();
+        }
+    }
+    rest
+}
+
 /// Whether anything is told once what changes by itself is taken away. Everybody
 /// gets `{"items":[]}`, a clock, and the empty page an app starts in.
 fn says_something(body: &str, units: &[u16], by_itself: &[Range<usize>]) -> bool {
@@ -154,13 +190,7 @@ fn says_something(body: &str, units: &[u16], by_itself: &[Range<usize>]) -> bool
             return has_value(&value);
         }
     }
-    let mut rest = without(" ");
-    if body.trim_start().starts_with('<') {
-        for hidden in HIDDEN.iter() {
-            rest = hidden.replace_all(&rest, " ").into_owned();
-        }
-    }
-    rest.contains(char::is_alphanumeric)
+    blanked(&without(" "), &HIDDEN).contains(char::is_alphanumeric)
 }
 
 fn has_value(value: &Value) -> bool {
@@ -480,11 +510,62 @@ mod tests {
         let wrong = table
             .iter()
             .filter_map(|(what, [owner, again, other], verdict)| {
-                let (got, why) = judge(owner, again, other);
+                let (got, why) = judge(owner, again, other, false);
                 (got != *verdict).then_some((what, got, why))
             });
         let wrong: Vec<_> = wrong.collect();
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn a_page_that_nobody_lacks_more_than_its_head_of_is_nearly_the_same() {
+        use Verdict::*;
+        let story = "The shop has moved to a larger house by the river. ".repeat(20);
+        let with = |links: &str, text: &str, script: &str| {
+            page(&format!(
+                "<html><body><nav>{links}</nav>\n<p>{story}</p>\n<p>{text}</p>\n\
+                 <script>{script}</script></body></html>"
+            ))
+        };
+        let (mine, join) = (
+            "<a href=/my>My page</a> | <a href=/bye>Log out</a>",
+            "<a href=/login>Log in</a> | <a href=/join>Join</a>",
+        );
+        let long = "Sold to Ada Lovelace, 1 Main Street, Springfield. Two tents, one lamp, \
+                    five ropes, paid by card on the fourth of May.";
+        let data = r#"{"owner":"ada","street":"1 Main Street","items":["Tent","Lamp","Rope"],"card":"4 of May","total":42}"#;
+        let short = |signed_in: bool| {
+            let news = r#""news":"We are open""#;
+            json(200, &format!(r#"{{{news},"signed_in":{signed_in}}}"#))
+        };
+        let table = [
+            ("links", with(mine, "", ""), with(join, "", ""), Unclear),
+            (
+                "links, and more of an advertisement than the owner sees",
+                with(mine, "", ""),
+                with(join, &story, ""),
+                Unclear,
+            ),
+            (
+                "a receipt in a long page",
+                with(mine, long, ""),
+                with(join, "Please log in.", ""),
+                Different,
+            ),
+            (
+                "data that a script draws",
+                with(mine, "", data),
+                with(join, "", "null"),
+                Different,
+            ),
+            // Both are few letters, and here they are much of the answer.
+            ("a short answer", short(true), short(false), Different),
+        ];
+        for (what, owner, nobody, verdict) in table {
+            assert_eq!(judge(&owner, &owner, &nobody, true).0, verdict, "{what}");
+            // Of an account it says that it has a page of its own.
+            assert_eq!(judge(&owner, &owner, &nobody, false).0, Different, "{what}");
+        }
     }
 
     #[test]
@@ -493,7 +574,7 @@ mod tests {
         let mut part = order.clone();
         part.notes = vec![format!("{CUT_OFF_NOTE} timed out")];
         assert_eq!(
-            judge(&order, &order, &part),
+            judge(&order, &order, &part, false),
             (Verdict::Unclear, Some(CUT_OFF))
         );
 
@@ -505,7 +586,7 @@ mod tests {
             [&order, &long, &order],
             [&order, &order, &long],
         ] {
-            let (verdict, why) = judge(of[0], of[1], of[2]);
+            let (verdict, why) = judge(of[0], of[1], of[2], false);
             assert_eq!(verdict, Verdict::Unclear);
             assert!(why.unwrap().contains("beginning of a body"));
         }
