@@ -464,8 +464,9 @@ findings** forgets them.
 **Copy report**, in the menu of a row, writes the finding up in Markdown for a bug
 bounty program: what is wrong, the request to send, the part of the response that
 shows it, and what the last retest said. On a closed row it takes all of them, up to
-100. Values that sign in are replaced with `[hidden]`; read the rest before you send
-it to somebody.
+100. Values that sign in are replaced with `[hidden]`, and so is a token or a password
+that the site gave away: `ghp_[hidden]` says which kind it was. Read the rest before
+you send it to somebody.
 
 **Add finding…**, in the menu of a request in HTTP or in Replay, writes down one of
 your own.

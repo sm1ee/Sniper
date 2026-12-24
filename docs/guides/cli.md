@@ -173,7 +173,7 @@ before you give it to an agent or save it.
 
 `findings report` prints findings in Markdown, as **Copy report** in
 [Findings](http-debugging.md#findings-in-the-history) copies them. The values that
-sign in are replaced with `[hidden]`.
+sign in are replaced with `[hidden]`, and so are the secrets that were found.
 
 `findings retest` sends the requests of a finding again and prints what came of it:
 `result` is `still_there`, `not_reproduced`, `gone`, `control_same` or `signed_out`,

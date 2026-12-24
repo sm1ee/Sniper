@@ -2457,29 +2457,16 @@ fn list_secret(
     findings.len() - listed < MAX_SECRETS_OF_A_KIND
 }
 
-fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
-    let response = match &record.response {
-        Some(r) => r,
-        None => return,
-    };
+/// The secrets that a pattern tells: it, what it finds, and how bad that is.
+/// Where the pattern has a group, that is the secret.
+type SecretPattern = (&'static str, &'static str, Severity);
 
-    // Skip binary bodies — regex hits on base64-encoded images/fonts are false positives
-    if is_binary_body(response) {
-        return;
-    }
-
-    let body = &response.body_preview;
-    if body.is_empty() {
-        return;
-    }
-    let script = javascript_or_css_response(record, response);
-    let essence = response_mime_essence(response);
-    let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
-
-    static PATTERNS: &[(&str, &str, Severity)] = &[
+/// These, and each of them as it is looked for.
+fn secret_patterns() -> (&'static [SecretPattern], &'static [Option<Regex>]) {
+    static PATTERNS: &[SecretPattern] = &[
         // ── Cloud provider secrets ──
         (
-            r#"(?i)\b(aws_secret_access_key|aws_secret|secretAccessKey)\b["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}"#,
+            r#"(?i)\b(?:aws_secret_access_key|aws_secret|secretAccessKey)\b["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})"#,
             "AWS Secret Access Key",
             Severity::High,
         ),
@@ -2671,7 +2658,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         // Only with key material after the header, as the map reads it: a PEM
         // parser in a script carries the bare header as a constant.
         (
-            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----(?:\\[rn]|\s)*[A-Za-z0-9+/]{40}",
+            r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----(?:\\[rn]|\s)*([A-Za-z0-9+/]{40})",
             "Private Key",
             Severity::High,
         ),
@@ -2793,12 +2780,12 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         (r"pypi-[A-Za-z0-9_-]{50,}", "PyPI API Token", Severity::High),
         // ── Cloud / Infrastructure ──
         (
-            r"(?i)heroku[a-z0-9_ .\-,]{0,25}[=:]\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            r"(?i)heroku[a-z0-9_ .\-,]{0,25}[=:]\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
             "Heroku API Key",
             Severity::High,
         ),
         (
-            r"(?i)(?:AccountKey|SharedAccessKey)\s*=\s*[A-Za-z0-9+/=]{40,}",
+            r"(?i)(?:AccountKey|SharedAccessKey)\s*=\s*([A-Za-z0-9+/=]{40,})",
             "Azure Storage/SAS Key",
             Severity::High,
         ),
@@ -2821,17 +2808,95 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         ),
     ];
 
-    // Sound multi-literal Teddy-SIMD prefilter over all 64 secret patterns +
-    // connection-string password + internal IP. Patterns whose required literal
-    // is not at depth 0 (Discord Bot Token, Visa, Mastercard, Password/API-Key/
-    // Connection-String/Internal-IP alternations) use exact fast byte/literal
-    // prechecks so clean 120KB bodies skip 66 full DFA scans in ~25 µs.
     static COMPILED: LazyLock<Vec<Option<Regex>>> = LazyLock::new(|| {
         PATTERNS
             .iter()
             .map(|&(pattern, _, _)| Regex::new(pattern).ok())
             .collect()
     });
+    (PATTERNS, &COMPILED)
+}
+
+/// Where a text has a secret, by its form, but for the first four letters, which
+/// tell its kind: for a report, whose reader has to know that it is there. One
+/// that only its name tells is among them where the finding with this `title` is
+/// about that kind. Whether a match can be a secret at all is not asked here.
+pub(crate) fn secrets_in(text: &str, title: &str) -> Vec<std::ops::Range<usize>> {
+    static JWT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"eyJ[A-Za-z0-9_-]{10,}(?:\.|%2[eE])[A-Za-z0-9_-]+(?:\.|%2[eE])[A-Za-z0-9_-]*")
+            .expect("valid JWT pattern")
+    });
+    static RESIDENT_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\b([0-9]{6})-([0-9]{7})\b").expect("valid resident number pattern")
+    });
+    let (mut found, mut whole) = (Vec::new(), Vec::new());
+    let (patterns, compiled) = secret_patterns();
+    for (&(_, label, _), pattern) in patterns.iter().zip(compiled) {
+        let by_name =
+            label == "Password" || is_generic_secret_label(label) || is_card_number_label(label);
+        if label == "Sensitive file path" || by_name && !title.starts_with(label) {
+            continue;
+        }
+        for captures in pattern.iter().flat_map(|it| it.captures_iter(text)) {
+            let mut groups = captures.iter().skip(1).flatten();
+            let secret = groups.next().or(captures.get(0)).expect("whole match");
+            let (start, rest) = (secret.start(), &text[secret.end()..]);
+            if label == "Private Key" {
+                let end = rest.find("-----END").unwrap_or(rest.len());
+                let key = text[start..secret.end() + end].trim_end();
+                let key = key.trim_end_matches("\\n").trim_end_matches("\\r");
+                whole.push(start..start + key.len());
+                continue;
+            }
+            let goes_on = |letter: char| letter.is_ascii_alphanumeric() || "_-+/=".contains(letter);
+            let more = rest.find(|letter| !goes_on(letter)).unwrap_or(rest.len());
+            found.push(start..secret.end() + more);
+        }
+    }
+    let passwords = CONNECTION_STRING_PASSWORD.captures_iter(text);
+    found.extend(passwords.map(|it| it.name("value").expect("a password").range()));
+    found.extend(JWT.find_iter(text).map(|it| it.range()));
+    found.extend(leaks::aws_key(text).map(|(_, secret)| secret));
+    if title == leaks::RESIDENT_NUMBER {
+        let numbers = RESIDENT_NUMBER.captures_iter(text);
+        whole.extend(numbers.flat_map(|it| [1, 2].map(|half| it.get(half).expect("half").range())));
+    }
+    for secret in &mut found {
+        // The beginning of a short one is too much of it.
+        if secret.len() >= 16 {
+            let mut letters = text[secret.clone()].char_indices();
+            secret.start += letters.nth(4).map_or(0, |(at, _)| at);
+        }
+    }
+    found.extend(whole);
+    found
+}
+
+fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFinding>) {
+    let response = match &record.response {
+        Some(r) => r,
+        None => return,
+    };
+
+    // Skip binary bodies — regex hits on base64-encoded images/fonts are false positives
+    if is_binary_body(response) {
+        return;
+    }
+
+    let body = &response.body_preview;
+    if body.is_empty() {
+        return;
+    }
+    let script = javascript_or_css_response(record, response);
+    let essence = response_mime_essence(response);
+    let page = matches!(essence.as_str(), "text/html" | "application/xhtml+xml");
+
+    let (patterns, compiled) = secret_patterns();
+    // Sound multi-literal Teddy-SIMD prefilter over all 64 secret patterns +
+    // connection-string password + internal IP. Patterns whose required literal
+    // is not at depth 0 (Discord Bot Token, Visa, Mastercard, Password/API-Key/
+    // Connection-String/Internal-IP alternations) use exact fast byte/literal
+    // prechecks so clean 120KB bodies skip 66 full DFA scans in ~25 µs.
     struct SensitivePrefilter {
         exact: (AhoCorasick, Vec<usize>),
         folded: (AhoCorasick, Vec<usize>),
@@ -2843,9 +2908,10 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         total: usize,
     }
     static SENSITIVE_PREFILTER: LazyLock<SensitivePrefilter> = LazyLock::new(|| {
-        let conn_idx = PATTERNS.len();
-        let ip_idx = PATTERNS.len() + 1;
-        let total = PATTERNS.len() + 2;
+        let (patterns, _) = secret_patterns();
+        let conn_idx = patterns.len();
+        let ip_idx = patterns.len() + 1;
+        let total = patterns.len() + 2;
         let mut exact_lits: Vec<String> = Vec::new();
         let mut exact_owners: Vec<usize> = Vec::new();
         let mut folded_lits: Vec<String> = Vec::new();
@@ -2856,7 +2922,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
         let mut visa_idx = None;
         let mut mastercard_idx = None;
 
-        for (idx, &(pattern, label, _)) in PATTERNS.iter().enumerate() {
+        for (idx, &(pattern, label, _)) in patterns.iter().enumerate() {
             match label {
                 "Discord Bot Token" => {
                     discord_idx = Some(idx);
@@ -3013,8 +3079,8 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     });
 
     let pf = &*SENSITIVE_PREFILTER;
-    let conn_idx = PATTERNS.len();
-    let ip_idx = PATTERNS.len() + 1;
+    let conn_idx = patterns.len();
+    let ip_idx = patterns.len() + 1;
     let mut candidate = vec![false; pf.total];
     if pf.exact.0.is_match(body) {
         for m in pf.exact.0.find_overlapping_iter(body) {
@@ -3098,15 +3164,15 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     } else {
         Vec::new()
     };
-    for (idx, &is_cand) in candidate[..PATTERNS.len()].iter().enumerate() {
+    for (idx, &is_cand) in candidate[..patterns.len()].iter().enumerate() {
         if !is_cand {
             continue;
         }
-        let &(_, label, ref severity) = &PATTERNS[idx];
+        let &(_, label, ref severity) = &patterns[idx];
         if script && is_card_number_label(label) {
             continue;
         }
-        if let Some(re) = &COMPILED[idx] {
+        if let Some(re) = &compiled[idx] {
             let listed = findings.len();
             let of_an_account = label == "Private Key"
                 && re

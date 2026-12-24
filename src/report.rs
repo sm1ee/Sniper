@@ -1,6 +1,6 @@
 //! Findings as a report in Markdown, ready to paste where a bug is told to the
 //! people who can fix it. It has only what the finding and its request say, and
-//! no value that signs in.
+//! no value that signs in, nor the secret that a finding is about.
 
 use std::sync::{Arc, LazyLock};
 
@@ -80,7 +80,12 @@ async fn markdown(
     // headers.
     let hide = |text: String, head: usize| async move {
         let text = text.replace('\0', " ");
-        state.unseen_in(session, &text).await.blank(&text, head)
+        let shown = state.unseen_in(session, &text).await.blank(&text, head);
+        let mut shown = shown.into_bytes();
+        for secret in scanner::secrets_in(&text, &finding.title) {
+            shown[secret].fill(0);
+        }
+        String::from_utf8(shown).expect("whole letters")
     };
     let title: Vec<_> = finding.title.split_whitespace().collect();
     let title = without_tags(&hide(title.join(" "), 0).await);
@@ -592,6 +597,105 @@ Check the owner.
 
     fn picture_request() -> MessageRecord {
         message(&[("content-type", "image/png")], b"\xff\0\xfe")
+    }
+
+    /// Who can repair it has to know that a secret is there, and not the secret.
+    #[tokio::test]
+    async fn a_report_says_where_a_secret_is_and_not_the_secret() {
+        let (state, session) = fixture().await;
+        // Split so secret scanning does not take a test sample for a leaked key.
+        let github = concat!("ghp", "_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let slack = concat!("xoxb", "-112233445566-a1B2c3D4e5F6");
+        let line = "Qm9vCg7xYz3Kq8Lw".repeat(4);
+        let [begin, end] = ["BEGIN", "END"].map(|at| format!("-----{at} EC PRIVATE KEY-----"));
+        let jwt = concat!(
+            "eyJhbGciOiJIUzI1NiJ9",
+            ".eyJzdWIiOiI3In0",
+            ".c2lnbmF0dXJlLXRlc3Q"
+        );
+        for (title, evidence, page, shown) in [
+            (
+                "GitHub Personal Access Token detected in response",
+                github,
+                format!("const a=1,t=\"{github}\";\nconst u='{slack}';"),
+                "const a=1,t=\"ghp_[hidden]\";\nconst u='xoxb[hidden]';".to_string(),
+            ),
+            // The agent writes one of its own, and can quote it.
+            (
+                "The script has a token",
+                "const a",
+                format!("const a=1,t=\"{github}\";"),
+                "const a=1,t=\"ghp_[hidden]\";".to_string(),
+            ),
+            (
+                "Private Key detected in response",
+                &begin,
+                format!("one\n{begin}\n{line}\n{line}\n{end}\ntwo"),
+                format!("one\n{begin}\n[hidden]\n{end}\ntwo"),
+            ),
+            (
+                "Google Cloud service account key detected in response",
+                &begin,
+                format!("k(\"{begin}\\n{line}\\n{end}\")"),
+                format!("k(\"{begin}\\n[hidden]\\n{end}\")"),
+            ),
+            (
+                "Resident registration number in response",
+                "******-1******",
+                "<td>900101-1234568</td>\n<td>020202-3456789</td>".to_string(),
+                "<td>[hidden]-[hidden]</td>\n<td>[hidden]-[hidden]</td>".to_string(),
+            ),
+            (
+                "Connection string with password detected in response",
+                "Server=db",
+                "Server=db.example.com;User ID=sa;Password=Sunshine;Encrypt=True".to_string(),
+                "Server=db.example.com;User ID=sa;Password=[hidden];Encrypt=True".to_string(),
+            ),
+            (
+                "MongoDB connection string detected in response",
+                "mongodb://",
+                "uri: 'mongodb://app:pw@db.example.com/shop', pool: 5".to_string(),
+                "uri: 'mong[hidden]', pool: 5".to_string(),
+            ),
+            (
+                "Password detected in response",
+                "password",
+                "{\"password\":\"correct horse 9 battery\",\"id\":1}".to_string(),
+                "{\"password\":\"corr[hidden]\",\"id\":1}".to_string(),
+            ),
+            (
+                "Azure Storage/SAS Key detected in response",
+                "AccountKey",
+                format!("AccountName=shop;AccountKey={line};x"),
+                "AccountName=shop;AccountKey=Qm9v[hidden];x".to_string(),
+            ),
+            (
+                "JWT without expiration",
+                jwt,
+                format!("{{\"access\":\"{jwt}\"}}"),
+                "{\"access\":\"eyJh[hidden]\"}".to_string(),
+            ),
+            // It signs nobody in.
+            (
+                "Internal IP address detected in response",
+                "10.1.2.3",
+                "{\"host\":\"10.1.2.3\"}".to_string(),
+                "{\"host\":\"10.1.2.3\"}".to_string(),
+            ),
+        ] {
+            let answer = message(&[("content-type", "text/plain")], page.as_bytes());
+            let id = found(&session, (message(&[], b""), Some(answer)), |finding| {
+                finding.title = title.into();
+                finding.evidence = evidence.into();
+                finding.detail = format!("It has `{github}`.");
+            })
+            .await;
+            let (_, report) = report_of(&state, &[id]).await;
+            let answer = format!("\ncontent-type: text/plain\n\n{shown}\n```\n");
+            assert!(report.contains(&answer), "{title}: {report}");
+            assert!(report.contains("It has `ghp_[hidden]`."), "{report}");
+            assert!(report.contains("are replaced with `[hidden]`"), "{report}");
+        }
     }
 
     /// A long body is cut before it is looked through, and the cut can part a
