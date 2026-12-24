@@ -610,6 +610,19 @@ test("a value picked in Pretty is the one of the response as it came", () => {
     assert.equal(pick(html, `${rows}ann</i>${long("")}`, "ann")(`${rows}ben</i>${long("")}`), "ben");
     assert.ok(performance.now() - began < 30_000, "no way to match is tried twice");
   }
+
+  // The server takes the first header that the rule fits.
+  const cookies = "\nset-cookie: lang=en; Path=/x\nset-cookie: user=ann; Path=/y";
+  for (const value of ["user=ann; Path=/y", "/y"]) {
+    assert.equal(pick(html, "", value, { head: cookies })(""), "The column would show an earlier set-cookie.");
+  }
+  const lists = `\nx-list: ${"a; ".repeat(40)}b\nx-list: ${"a; ".repeat(42)}ann`, began = performance.now();
+  pick(html, "", "ann", { head: lists });
+  assert.equal(new RegExp(rule.pattern.slice("x-list: ".length)).exec(`${"a; ".repeat(42)}ben`)[1], "ben");
+  assert.ok(performance.now() - began < 30_000, "nor in an earlier header that has too few");
+  assert.equal(pick(html, "", "ann", { head: cookies })(""), undefined);
+  assert.equal(rule.pattern.split(":")[0], "set-cookie");
+  assert.equal(pick(html, "", "/x", { head: cookies }) && rule.variable_name, "Path");
 });
 
 test("Pitchfork sends line N of every position's list, and says which list ends first", () => {

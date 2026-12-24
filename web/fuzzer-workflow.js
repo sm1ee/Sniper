@@ -659,9 +659,17 @@
     const [head, header] = /^([^:\s]+):\s*/.exec(line) || [];
     if (!start || !head || from < start + head.length) throw new Error("Select a value in a header or in the body.");
     const rule = { variable_name: header, source: "response_header", pattern: header, group: 1 };
-    if (from === start + head.length && to === start + line.length) return rule;
-    const { name, pattern } = valuePattern(line.slice(head.length), from - start - head.length, to - start - head.length);
-    return { ...rule, variable_name: name || header, pattern: `${header}: ${pattern}` };
+    const isWhole = from === start + head.length && to === start + line.length;
+    const { name, pattern, takes } = isWhole ? { takes: value => value } : valuePattern(line.slice(head.length), from - start - head.length, to - start - head.length);
+    // The server takes the first header of this name that the rule fits.
+    for (const other of text.slice(0, headEnd).split("\n").slice(1)) {
+      const [its, itsName] = /^([^:\s]+):\s*/.exec(other) || [];
+      if (itsName?.toLowerCase() !== header.toLowerCase()) continue;
+      const taken = takes(other.slice(its.length));
+      if (taken?.startsWith(selected)) break;
+      if (taken !== undefined) throw new Error(other === line ? NOT_FOUND : `The column would show an earlier ${header}.`);
+    }
+    return isWhole ? rule : { ...rule, variable_name: name || header, pattern: `${header}: ${pattern}` };
   }
 
   const api = Object.freeze({ MARKER, BYTE_A7, BYTE_24, limits, presets, NEXT_LIST, payloadLines, payloadText, payloadLists, withPayloadList, validatePayloads, numericRange, candidates, replaceSelection, clearPositions, clearRequestPositions, removeRequestSelection, markRequestSelection, encodeUrlPayload, planRequests, showBinaryBody, storeBinaryBody, binaryBodyOriginals, expandTemplate, preflight, valueRule });
