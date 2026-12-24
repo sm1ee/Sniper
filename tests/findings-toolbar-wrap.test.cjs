@@ -33,7 +33,6 @@ test("Findings toolbar and both groups wrap without automatic content-width floo
   for (const rule of [filters, actions]) assert.equal(rule["max-width"], "100%");
   assert.equal(filters.flex, "1 1 auto");
   assert.equal(actions.flex, "0 1 auto");
-  assert.equal(actions["margin-left"], "auto");
   assert.equal(toolbar["flex-shrink"], "0", "wrapped rows keep their control height");
 });
 

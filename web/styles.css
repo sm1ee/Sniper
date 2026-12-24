@@ -3989,7 +3989,7 @@ input.switch-input:focus-visible {
   background: color-mix(in srgb, var(--text) 4%, transparent);
 }
 
-/* The selected row of every list. Findings has its own. */
+/* The selected row of every list. */
 .history-row.selected > td,
 .session-table .history-row.selected > td,
 .fuzzer-result-selected > td,
@@ -7445,7 +7445,6 @@ button.utility-button.replay-tab-add {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
-  margin-left: auto;
 }
 
 .findings-toolbar .secondary-action,
@@ -7630,10 +7629,6 @@ button.utility-button.replay-tab-add {
   --fc-host: 180px;
   --fc-path: 120px;
   --fc-time: 140px;
-  --findings-selected-bg: color-mix(in srgb, var(--point) 18%, transparent);
-  --findings-selected-bg-hover: color-mix(in srgb, var(--point) 24%, transparent);
-  --findings-selected-border: var(--point);
-  --findings-selected-ring: var(--point-border);
   table-layout: fixed;
   min-width: 0;
   width: max(100%, var(--findings-table-width, 800px));
@@ -7646,7 +7641,6 @@ button.utility-button.replay-tab-add {
 .findings-col { position: relative; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .findings-col-severity { width: var(--fc-severity); }
 .findings-col-category { width: var(--fc-category); }
-.findings-table .findings-col-severity { text-align: center; }
 .findings-table td.findings-col-category { color: var(--text-soft); }
 .findings-col-title { width: var(--fc-title); }
 .findings-col-host { width: var(--fc-host); }
@@ -7700,33 +7694,6 @@ button.utility-button.replay-tab-add {
 .findings-table td.findings-under { padding-left: 24px; color: var(--text-soft); }
 .findings-table .history-row { cursor: pointer; }
 .findings-table .history-row:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
-.findings-table .history-row.selected {
-  outline: 1px solid var(--findings-selected-border);
-  outline-offset: -1px;
-}
-.findings-table .history-row.selected td {
-  background: var(--findings-selected-bg);
-  border-bottom-color: var(--findings-selected-ring);
-  color: var(--text);
-  box-shadow:
-    inset 0 1px 0 var(--findings-selected-ring),
-    inset 0 -1px 0 var(--findings-selected-ring);
-}
-.findings-table .history-row.selected:hover td {
-  background: var(--findings-selected-bg-hover);
-}
-.findings-table .history-row.selected td:first-child {
-  box-shadow:
-    inset 3px 0 0 var(--findings-selected-border),
-    inset 0 1px 0 var(--findings-selected-ring),
-    inset 0 -1px 0 var(--findings-selected-ring);
-}
-.findings-table .history-row.selected td:last-child {
-  box-shadow:
-    inset -1px 0 0 var(--findings-selected-ring),
-    inset 0 1px 0 var(--findings-selected-ring),
-    inset 0 -1px 0 var(--findings-selected-ring);
-}
 
 .severity-badge {
   display: inline-block;
@@ -7739,6 +7706,8 @@ button.utility-button.replay-tab-add {
   font-size: var(--font-2xs);
   font-weight: 600;
   line-height: calc(var(--font-2xs) + 3px);
+  /* A template says "high" where a finding says "High". */
+  text-transform: capitalize;
 }
 
 .severity-critical {
@@ -7828,6 +7797,11 @@ button.utility-button.replay-tab-add {
   gap: 8px;
   min-width: 0;
   overflow: hidden;
+}
+
+.findings-detail-info > .detail-chip {
+  flex: none;
+  white-space: nowrap;
 }
 
 .findings-detail-info h4 {
