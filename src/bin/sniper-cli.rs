@@ -1853,62 +1853,25 @@ fn tcp_manifest_operations() -> Vec<CliOperationSpec> {
     ]
 }
 
-fn tcp_call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
-    Some(match operation {
-        "tcp.status" | "tcp.listeners.list" | "tcp.clear" | "tcp.intercept.get"
-        | "tcp.forward_all" | "tcp.drop_all" => &["session_id"],
-        "tcp.listeners.add" => &[
-            "local_port",
-            "target_host",
-            "target_port",
-            "tls",
-            "protocol",
-            "remote",
-            "allowed_clients",
-            "enabled",
-            "session_id",
-        ],
-        "tcp.listeners.set" => &[
-            "id",
-            "enabled",
-            "local_port",
-            "target_host",
-            "target_port",
-            "tls",
-            "protocol",
-            "remote",
-            "allowed_clients",
-            "session_id",
-        ],
-        "tcp.listeners.remove" | "tcp.get" | "tcp.pending" | "tcp.close" => &["id", "session_id"],
-        "tcp.list" => &["contains", "kind", "session_id"],
-        "tcp.raw" => &["id", "direction", "session_id"],
-        "tcp.intercept.set" => &[
-            "enabled",
-            "direction",
-            "filter",
-            "filter_kind",
-            "session_id",
-        ],
-        "tcp.decide" => &[
-            "id",
-            "pending_id",
-            "action",
-            "replacement_base64",
-            "session_id",
-        ],
-        "tcp.replay" => &[
-            "target_host",
-            "target_port",
-            "tls",
-            "messages",
-            "base64",
-            "wait_ms",
-            "from",
-            "session_id",
-        ],
+fn tcp_call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
+    let fields = match operation {
+        "tcp.status"
+        | "tcp.listeners.list"
+        | "tcp.clear"
+        | "tcp.intercept.get"
+        | "tcp.forward_all"
+        | "tcp.drop_all" => "session_id",
+        "tcp.listeners.add" => "local_port target_host target_port tls protocol remote allowed_clients enabled session_id",
+        "tcp.listeners.set" => "id enabled local_port target_host target_port tls protocol remote allowed_clients session_id",
+        "tcp.listeners.remove" | "tcp.get" | "tcp.pending" | "tcp.close" => "id session_id",
+        "tcp.list" => "contains kind session_id",
+        "tcp.raw" => "id direction session_id",
+        "tcp.intercept.set" => "enabled direction filter filter_kind session_id",
+        "tcp.decide" => "id pending_id action replacement_base64 session_id",
+        "tcp.replay" => "target_host target_port tls messages base64 wait_ms from session_id",
         _ => return None,
-    })
+    };
+    Some(fields.split_whitespace().collect())
 }
 
 fn tcp_input_schema(operation: &str, required: &[&str]) -> Option<Value> {
@@ -1918,7 +1881,7 @@ fn tcp_input_schema(operation: &str, required: &[&str]) -> Option<Value> {
     let port = json!({"type":"integer","minimum":1,"maximum":65535});
     let mut properties = serde_json::Map::new();
     for field in fields {
-        let schema = match *field {
+        let schema = match field {
             "session_id" => {
                 json!({"type":["string","null"],"format":"uuid","description":"Explicit session; omission uses the active session, pinned once."})
             }
@@ -1959,7 +1922,7 @@ fn tcp_input_schema(operation: &str, required: &[&str]) -> Option<Value> {
             "wait_ms" => json!({"type":"integer","minimum":50,"maximum":30000,"default":1000}),
             _ => json!({}),
         };
-        properties.insert((*field).to_string(), schema);
+        properties.insert(field.to_string(), schema);
     }
     Some(json!({
         "type": "object",
@@ -7727,10 +7690,10 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
         return schema;
     }
     let mut properties = serde_json::Map::new();
-    let fields = call_allowed_fields(operation).unwrap_or(required_fields);
+    let fields = call_allowed_fields(operation).unwrap_or_else(|| required_fields.to_vec());
     for field in fields {
         properties.insert(
-            (*field).to_string(),
+            field.to_string(),
             json!({
                 "description": format!("CLI argument `{field}`"),
             }),
@@ -8006,310 +7969,69 @@ fn operation_spec(operation: &str) -> Option<CliOperationSpec> {
         .find(|spec| spec.operation == operation)
 }
 
-fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
+fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
     if let Some(fields) = tcp_call_allowed_fields(operation) {
         return Some(fields);
     }
     if let Some(fields) = agent::call_allowed_fields(operation) {
-        return Some(fields);
+        return Some(fields.to_vec());
     }
-    Some(match operation {
-        "manifest" | "session.list" | "session.port.list" | "session.group.list" => &[],
-        "schema" => &["kind", "operation"],
-        "examples" => &["operation"],
-        "skills.install" | "skills.status" => {
-            &["codex", "claude", "all", "codex_dir", "claude_dir"]
-        }
-        "session.create" => &["name", "activate", "group"],
-        "session.group.set" => &["id", "name"],
-        "session.group.rename" => &["from", "to"],
-        "session.rename" => &["id", "name"],
-        "findings.list" => &["session_id", "limit", "hidden"],
-        "event_log.list" => &["session_id", "limit"],
-        "findings.get" | "findings.hide" | "findings.unhide" => &["id", "session_id"],
-        "findings.count" => &["session_id"],
-        "findings.retest" => &["id", "session_id", "once"],
-        "recon.list" => &["session_id"],
-        "recon.stop" => &["session_id", "id"],
-        "recon.start" => &[
-            "session_id",
-            "target_url",
-            "include_subdomains",
-            "sources",
-            "max_requests",
-            "max_depth",
-            "max_endpoints",
-            "max_pages",
-            "history_acknowledged",
-            "scan_acknowledged",
-            "scan_visibility",
-        ],
-        "scanner.config.get" | "scanner.custom.list" => &["session_id"],
-        "scanner.config.set_enabled" => &["session_id", "enabled"],
-        "scanner.builtin.set_enabled" => &["session_id", "id", "enabled"],
-        "scanner.custom.get" | "scanner.custom.delete" => &["session_id", "id"],
-        "scanner.custom.create" => &["session_id", "rule", "file", "stdin"],
-        "scanner.custom.update" => &["session_id", "id", "patch", "file", "stdin"],
-        "capture.http.upstream_peer.get" => &["session_id"],
-        "capture.http.upstream_peer.set" => &["session_id", "enabled"],
-        "capture.http.retention.get" => &["session_id"],
-        "capture.http.retention.set" => &["session_id", "off", "max_entries"],
-        "capture.http.clear" | "capture.http.unread" => &["session_id"],
-        "capture.http.select" | "capture.http.delete" => &[
-            "session_id",
-            "ids",
-            "query",
-            "method",
-            "host",
-            "status",
-            "status_range",
-            "since",
-            "mime",
-            "selection_token",
-        ],
-        "session.switch" => &["id", "force"],
+    let fields = match operation {
+        "manifest" | "session.list" | "session.port.list" | "session.group.list" => "",
+        "schema" => "kind operation",
+        "examples" => "operation",
+        "session.create" => "name activate group",
+        "session.group.set" => "id name",
+        "session.group.rename" => "from to",
+        "session.rename" => "id name",
+        "findings.list" => "session_id limit hidden",
+        "event_log.list" => "session_id limit",
+        "findings.get" | "findings.hide" | "findings.unhide" => "id session_id",
+        "findings.count" => "session_id",
+        "findings.retest" => "id session_id once",
+        "scanner.config.get" | "scanner.custom.list" => "session_id",
+        "scanner.config.set_enabled" => "session_id enabled",
+        "scanner.builtin.set_enabled" => "session_id id enabled",
+        "scanner.custom.get" | "scanner.custom.delete" => "session_id id",
+        "scanner.custom.create" => "session_id rule file stdin",
+        "scanner.custom.update" => "session_id id patch file stdin",
+        "capture.http.clear" | "capture.http.unread" => "session_id",
+        "capture.http.select" | "capture.http.delete" => "session_id ids query method host status status_range since mime selection_token",
+        "session.switch" => "id force",
         "session.delete"
         | "session.reveal"
         | "session.port.open"
         | "session.port.close"
-        | "session.group.clear" => &["id"],
-        "capture.http.list" => &[
-            "session_id",
-            "query",
-            "method",
-            "limit",
-            "offset",
-            "before_sequence",
-            "page",
-            "host",
-            "status",
-            "status_range",
-            "since",
-            "mime",
-            "hide_browser_requests",
-            "sort_key",
-            "sort_direction",
-        ],
-        "templates.library.status" | "templates.library.check" => &[],
-        "templates.library.download" => &["main"],
-        "templates.library.import" => &["file"],
-        "templates.library.set_auto_update" => &["enabled"],
-        "sign_in.list" => &[],
-        "sign_in.save" => &["request", "name", "session_id"],
-        "sign_in.update" | "sign_in.remove" => &["name"],
-        "access.check" => &[
-            "session_id",
-            "requests",
-            "query",
-            "method",
-            "host",
-            "status",
-            "status_range",
-            "since",
-            "mime",
-            "as",
-            "signed_out",
-            "delay",
-            "dry_run",
-        ],
-        "access.list" => &["session_id"],
-        "access.show" | "access.stop" => &["id", "session_id"],
-        "vulndata.status" | "vulndata.update" => &[],
-        "vulndata.import" => &["file"],
-        "vulndata.set_auto_update" => &["enabled"],
-        "vulndata.lookup" => &["product", "version"],
-        "templates.list" => &[
-            "search",
-            "severity",
-            "tag",
-            "protocol",
-            "support",
-            "enabled",
-            "sort",
-            "direction",
-            "limit",
-            "offset",
-        ],
-        "templates.get" => &["id"],
-        "templates.passive.set_enabled" => &["enabled", "ids", "search", "severity", "tag", "all"],
-        "templates.scan.preview" | "templates.scan.start" => &[
-            "session_id",
-            "targets",
-            "ids",
-            "search",
-            "severity",
-            "tag",
-            "allow_risks",
-            "rate",
-            "delay",
-            "concurrency",
-            "max_requests",
-            "apply_match_replace",
-            "on",
-            "history",
-        ],
-        "templates.scan.list" => &["session_id"],
-        "templates.auto.get" => &["session_id"],
-        "templates.auto.set" => &[
-            "session_id",
-            "enabled",
-            "hosts",
-            "clear_hosts",
-            "rate",
-            "concurrency",
-        ],
-        "templates.auto.set_templates" => &["enabled", "ids", "search", "severity", "tag"],
-        "templates.scan.get" | "templates.scan.stop" => &["session_id", "id"],
-        "capture.browser.list" => &[],
-        "capture.browser.open" => &["browser", "url", "fresh", "agent", "session_id"],
-        "capture.browser.prefer" => &["browser"],
-        "capture.browser.set_share_sign_ins" => &["enabled"],
-        "capture.http.get" => &["id", "session_id"],
-        "capture.http.compare" => &["before", "after", "session_id"],
-        "capture.http.search" => &[
-            "value",
-            "session_id",
-            "side",
-            "case_sensitive",
-            "max_matches",
-            "byte_budget",
-            "context",
-            "query",
-            "method",
-            "host",
-            "status",
-            "status_range",
-            "since",
-            "mime",
-            "before_sequence",
-        ],
-        "capture.http.replay" | "capture.http.fuzzer" => &[
-            "id",
-            "session_id",
-            "scheme",
-            "host",
-            "port",
-            "sign_in",
-            "signed_out",
-        ],
-        "capture.http.annotate" => &[
-            "id",
-            "session_id",
-            "color",
-            "clear_color",
-            "note",
-            "clear_note",
-        ],
-        "target.service_map.get" => &[
-            "session_id",
-            "origin",
-            "in_scope_only",
-            "max_records",
-            "all_rows",
-            "technology_catalog_version",
-            "mime_types",
-            "status_classes",
-            "hidden_extensions",
-            "hide_without_responses",
-            "only_parameterized",
-        ],
-        "target.service_map.evidence.get" => &[
-            "session_id",
-            "evidence_id",
-            "include_socket_peer",
-            "technology_catalog_version",
-        ],
-        "target.service_map.packet.get" => &["session_id", "evidence_id", "variant"],
-        "target.service_map.body_references.get"
-        | "target.service_map.html_generators.get"
-        | "target.service_map.link_declarations.get" => &["session_id", "evidence_id"],
-        "target.service_map.parameters.get" => &["session_id", "origin", "method", "path"],
-        "target.service_map.openapi.get" => &["session_id", "origin"],
-        "target.service_map.flow.get" => &["session_id", "origin", "in_scope_only", "max_records"],
-        "target.service_map.unnamed.get" => &["session_id", "kind", "limit"],
-        "target.service_map.not_called.get" => &["session_id"],
-        "target.service_map.socket_peer_matches.get" => {
-            &["session_id", "evidence_id", "in_scope_only", "max_records"]
-        }
-        "scope.get" => &["session_id"],
-        "scope.set" => &[
-            "session_id",
-            "clear",
-            "patterns",
-            "pattern",
-            "file",
-            "stdin",
-            "excludes",
-            "exclude",
-            "clear_excludes",
-            "block_out_of_scope",
-        ],
-        "replay.list" => &["session_id"],
-        "replay.close" | "replay.duplicate" => &["tab_id", "session_id"],
-        "replay.set_pinned" => &["tab_id", "session_id", "pinned"],
-        "replay.open" => &[
-            "session_id",
-            "transaction_id",
-            "request_file",
-            "stdin",
-            "scheme",
-            "host",
-            "port",
-            "label",
-            "group",
-            "sign_in",
-            "signed_out",
-        ],
-        "fuzzer.set_template" => &[
-            "session_id",
-            "transaction_id",
-            "request_file",
-            "stdin",
-            "scheme",
-            "host",
-            "port",
-            "body_positions",
-            "body_position",
-            "sign_in",
-            "signed_out",
-        ],
-        "replay.update" => &[
-            "tab_id",
-            "session_id",
-            "request_file",
-            "stdin",
-            "scheme",
-            "host",
-            "port",
-            "label",
-            "group",
-            "sign_in",
-            "signed_out",
-        ],
-        "replay.send" => &["tab_id", "session_id"],
-        "replay.at_once" => &["tab_id", "group", "count", "session_id"],
-        "fuzzer.set_payloads" => &[
-            "session_id",
-            "payloads",
-            "payload",
-            "files",
-            "file",
-            "stdin",
-        ],
-        "fuzzer.run" => &[
-            "session_id",
-            "async",
-            "r#async",
-            "attack_type",
-            "raw_payloads",
-            "concurrency",
-            "delay",
-            "stop_on_match",
-            "stop_on_regex",
-        ],
-        "fuzzer.status" | "fuzzer.stop" => &["id", "session_id"],
-        "fuzzer.results" => &["id", "session_id", "sort"],
-        "fuzzer.list" => &["session_id", "limit"],
+        | "session.group.clear" => "id",
+        "capture.http.list" => "session_id query method limit offset before_sequence page host status status_range since mime hide_browser_requests sort_key sort_direction",
+        "sign_in.list" => "",
+        "sign_in.save" => "request name session_id",
+        "sign_in.update" | "sign_in.remove" => "name",
+        "access.check" => "session_id requests query method host status status_range since mime as signed_out delay dry_run",
+        "access.list" => "session_id",
+        "access.show" | "access.stop" => "id session_id",
+        "capture.browser.list" => "",
+        "capture.browser.open" => "browser url fresh agent session_id",
+        "capture.browser.prefer" => "browser",
+        "capture.browser.set_share_sign_ins" => "enabled",
+        "capture.http.get" => "id session_id",
+        "capture.http.compare" => "before after session_id",
+        "capture.http.search" => "value session_id side case_sensitive max_matches byte_budget context query method host status status_range since mime before_sequence",
+        "capture.http.replay" | "capture.http.fuzzer" => "id session_id scheme host port sign_in signed_out",
+        "capture.http.annotate" => "id session_id color clear_color note clear_note",
+        "scope.get" => "session_id",
+        "scope.set" => "session_id clear patterns pattern file stdin excludes exclude clear_excludes block_out_of_scope",
+        "replay.list" => "session_id",
+        "replay.open" => "session_id transaction_id request_file stdin scheme host port label group sign_in signed_out",
+        "fuzzer.set_template" => "session_id transaction_id request_file stdin scheme host port body_positions body_position sign_in signed_out",
+        "replay.update" => "tab_id session_id request_file stdin scheme host port label group sign_in signed_out",
+        "replay.send" => "tab_id session_id",
+        "replay.at_once" => "tab_id group count session_id",
+        "fuzzer.set_payloads" => "session_id payloads payload files file stdin",
+        "fuzzer.run" => "session_id async r#async attack_type raw_payloads concurrency delay stop_on_match stop_on_regex",
+        "fuzzer.status" | "fuzzer.stop" => "id session_id",
+        "fuzzer.results" => "id session_id sort",
+        "fuzzer.list" => "session_id limit",
         "capture.intercept.on"
         | "capture.intercept.off"
         | "capture.intercept.list"
@@ -8321,12 +8043,8 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         | "sequence.list"
         | "capture.oast.status"
         | "capture.oast.generate"
-        | "capture.oast.clear" => &["session_id"],
-        "capture.intercept.get" => &["id", "session_id"],
-        "capture.intercept.wait" | "capture.response_intercept.wait" => {
-            &["session_id", "timeout", "poll_interval"]
-        }
-        "capture.intercept.forward" => &["id", "session_id", "request_file", "stdin"],
+        | "capture.oast.clear" => "session_id",
+        "capture.intercept.forward" => "id session_id request_file stdin",
         "capture.intercept.drop"
         | "capture.response_intercept.get"
         | "capture.response_intercept.drop"
@@ -8335,57 +8053,19 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
         | "sequence.run"
         | "sequence.run_get"
         | "sequence.delete"
-        | "capture.oast.get" => &["id", "session_id"],
-        "capture.websocket.list" => &[
-            "session_id",
-            "query",
-            "limit",
-            "offset",
-            "sort_key",
-            "sort_direction",
-            "in_scope_only",
-            "live_only",
-            "page",
-        ],
-        "capture.websocket.get" => &["id", "session_id", "frame_limit", "before_index"],
-        "capture.auto_replace.set" => &["session_id", "file", "stdin"],
-        "capture.response_intercept.forward" => &["id", "session_id", "response_file", "stdin"],
-        "capture.intercept_rule.set_enabled" => &["id", "session_id", "enabled"],
-        "capture.intercept_rule.update" => &[
-            "id",
-            "session_id",
-            "scope",
-            "host_pattern",
-            "path_pattern",
-            "method_filter",
-            "clear_methods",
-            "enabled",
-        ],
-        "capture.intercept_rule.create" => &[
-            "session_id",
-            "scope",
-            "all",
-            "host_pattern",
-            "path_pattern",
-            "method_filter",
-            "method",
-            "enabled",
-        ],
-        "sequence.create" => &["file", "stdin", "session_id"],
-        "sequence.runs" | "capture.oast.list" => &["session_id", "limit"],
-        "capture.proxy.get" | "capture.proxy.configure" => &["session_id"],
-        "capture.oast.configure" => &[
-            "session_id",
-            "provider",
-            "url",
-            "token",
-            "token_stdin",
-            "interval",
-            "enable",
-            "disable",
-        ],
+        | "capture.oast.get" => "id session_id",
+        "capture.websocket.list" => "session_id query limit offset sort_key sort_direction in_scope_only live_only page",
+        "capture.websocket.get" => "id session_id frame_limit before_index",
+        "capture.auto_replace.set" => "session_id file stdin",
+        "capture.response_intercept.forward" => "id session_id response_file stdin",
+        "capture.intercept_rule.create" => "session_id scope all host_pattern path_pattern method_filter method enabled",
+        "sequence.create" => "file stdin session_id",
+        "sequence.runs" | "capture.oast.list" => "session_id limit",
+        "capture.proxy.get" | "capture.proxy.configure" => "session_id",
+        "capture.oast.configure" => "session_id provider url token token_stdin interval enable disable",
         _ => return None,
-    })
+    };
+    Some(fields.split_whitespace().collect())
 }
 
 fn dry_run_command(command: &Command) -> Result<Value> {
@@ -9720,10 +9400,10 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             input: Some(input.to_string()),
         }));
     }
-    let Some(_) = operation_spec(operation) else {
+    let Some(spec) = operation_spec(operation) else {
         bail!("unknown operation `{operation}`");
     };
-    validate_call_known_fields(operation, input)?;
+    validate_call_known_fields(operation, &spec.input_schema, input)?;
     if let Some(command) = tcp_command_from_input(operation, input)? {
         return Ok(command);
     }
@@ -11086,13 +10766,12 @@ fn call_schema_kind(operation: &str, input: &Value) -> Result<SchemaKind> {
     }
 }
 
-fn validate_call_known_fields(operation: &str, input: &Value) -> Result<()> {
-    let allowed = call_allowed_fields(operation).unwrap_or(&[]);
+fn validate_call_known_fields(operation: &str, schema: &Value, input: &Value) -> Result<()> {
     let Value::Object(map) = input else {
         bail!("call input for `{operation}` must be a JSON object");
     };
     for field in map.keys() {
-        if !allowed.contains(&field.as_str()) {
+        if schema["properties"].get(field).is_none() {
             bail!("invalid field `{field}` for `{operation}`");
         }
     }
@@ -17298,7 +16977,7 @@ fn scanner_input_schema(operation: &str, required: &[&str]) -> Option<Value> {
     }
     let mut properties = serde_json::Map::new();
     for field in call_allowed_fields(operation)? {
-        let schema = match *field {
+        let schema = match field {
             "session_id" => {
                 json!({"type":["string","null"],"format":"uuid","description":"Explicit session, including inactive sessions; omission pins the active session once."})
             }
@@ -17319,7 +16998,7 @@ fn scanner_input_schema(operation: &str, required: &[&str]) -> Option<Value> {
             }
             _ => return None,
         };
-        properties.insert((*field).into(), schema);
+        properties.insert(field.into(), schema);
     }
     let mut schema = json!({"type":"object","additionalProperties":false,"required":required,"properties":properties});
     if matches!(operation, "scanner.custom.create" | "scanner.custom.update") {
