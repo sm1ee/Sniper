@@ -3022,8 +3022,10 @@ async fn handle_forwardable_request(
         }
     };
 
+    // Each step on the way of a request is boxed: held in one another, they need
+    // more than the 2 MB of stack that a thread has in a debug build.
     if let Some(on_upgrade) = on_upgrade {
-        return forward_websocket_request(
+        return Box::pin(forward_websocket_request(
             parts,
             request_bytes,
             absolute_uri,
@@ -3034,11 +3036,11 @@ async fn handle_forwardable_request(
             started_at,
             started,
             secure_special_host,
-        )
+        ))
         .await;
     }
 
-    forward_http_request(
+    Box::pin(forward_http_request(
         parts,
         request_bytes,
         live,
@@ -3049,7 +3051,7 @@ async fn handle_forwardable_request(
         started_at,
         started,
         secure_special_host,
-    )
+    ))
     .await
 }
 
@@ -5992,7 +5994,7 @@ async fn forward_http_request(
         .applying_to(&forwarded_request.host, &forwarded_request.path)
         .await;
     if !special_host::is_special_host(&forwarded_request.host) {
-        return execute_streaming_http_exchange(
+        return Box::pin(execute_streaming_http_exchange(
             state.clone(),
             session.clone(),
             &client,
@@ -6012,7 +6014,7 @@ async fn forward_http_request(
             Some(parts.extensions),
             live,
             as_written,
-        )
+        ))
         .await;
     }
 
