@@ -104,3 +104,19 @@ test("a missing button preserves the work return value", async () => {
   assert.equal(await f.c.withButtonProgress(null, () => 42), 42);
   assert.equal(f.timers.size, 0);
 });
+
+// WebKit takes the focus from a button that is disabled.
+test("the button that was pressed by key has the focus again, and no other", async () => {
+  for (const [focused, during, after] of [["button", "body", "button"], ["button", "field", "field"], ["body", "body", "body"]]) {
+    const f = fixture(), work = deferred(), body = {}, field = {};
+    const places = { button: f.button, body, field };
+    const document = { body, activeElement: places[focused] };
+    f.c.document = document;
+    f.button.focus = (options) => { assert.deepEqual({ ...options }, { preventScroll: true }); document.activeElement = f.button; };
+    const pending = f.c.withButtonProgress(f.button, () => work.promise);
+    document.activeElement = places[during];
+    work.resolve();
+    await pending;
+    assert.equal(document.activeElement, places[after], `${focused} ${during}`);
+  }
+});

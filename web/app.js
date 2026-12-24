@@ -295,6 +295,7 @@ async function withButtonProgress(button, work) {
   // guard — the caller is a click handler, so there is no value to lose.
   if (button.disabled) return undefined;
   button._buttonProgress?.finish();
+  const hadFocus = globalThis.document?.activeElement === button;
   const progress = {
     finish() {
       clearTimeout(progress.reveal);
@@ -302,6 +303,8 @@ async function withButtonProgress(button, work) {
       delete button._buttonProgress;
       button.disabled = false;
       button.classList.remove("is-working", "is-working-shown");
+      // WebKit took it when the button went off. One that was clicked has none.
+      if (hadFocus && document.activeElement === document.body) button.focus({ preventScroll: true });
     },
   };
   button._buttonProgress = progress;
