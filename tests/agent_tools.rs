@@ -3969,6 +3969,62 @@ async fn a_finding_with_a_control_is_checked_as_it_is_written() {
     assert_eq!(fixture.last_step().screen.as_deref(), Some("findings"));
 }
 
+/// findings_read gives eight letters of an id, and the operations asked for all
+/// of it, which no tool gave for most findings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_id_of_a_finding_that_the_agent_reads_is_one_that_it_can_use() {
+    let fixture = Fixture::start().await;
+    for order in ["1002", "1001"] {
+        fixture.capture(&format!("/orders/{order}")).await;
+    }
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let (tools, _messages) = fixture.agent();
+    let finding = json!({
+        "request": 1, "title": "The order of another user", "severity": "high",
+        "detail": "No owner check.", "control": 2, "shows": [{ "text": "order 1002" }],
+    });
+    tools.call("finding_add", finding).await.unwrap();
+    let list = tools.call("findings_read", json!({})).await.unwrap();
+    let line = list.lines().find(|line| line.contains("of another user"));
+    let id = line.unwrap().split_whitespace().next().unwrap();
+    assert_eq!(id.len(), 8, "{list}");
+    let act = |operation: &str, input: Value| {
+        tools.call("action", json!({ "operation": operation, "input": input }))
+    };
+    let report = act("findings.report", json!({ "ids": [id] }))
+        .await
+        .unwrap();
+    assert!(
+        report.starts_with("# The order of another user"),
+        "{report}"
+    );
+    let told = act("findings.retest", json!({ "id": id })).await.unwrap();
+    assert!(told.contains("Still there"), "{told}");
+    let is_listed = || async {
+        let list = tools.call("findings_read", json!({})).await.unwrap();
+        list.contains("of another user")
+    };
+    fixture.state.agents.set_mode(fixture.session, Mode::Ask);
+    for (operation, listed) in [("findings.hide", false), ("findings.unhide", true)] {
+        let call = json!({ "operation": operation, "input": { "id": id } });
+        let (_, told) = fixture.asked(&tools, "action", call, Answer::Send).await;
+        told.unwrap();
+        assert_eq!(is_listed().await, listed, "{operation}");
+    }
+    // Eight digits are no number of a request here.
+    for unknown in [json!("12345678"), json!("be11"), json!(12)] {
+        let told = act("findings.hide", json!({ "id": unknown })).await;
+        let told = told.unwrap_err();
+        assert!(told.contains("there is no finding"), "{told}");
+    }
+    for operation in ["findings.check_inputs", "findings.unhide"] {
+        let help = json!({ "operation": operation });
+        let help = tools.call("action_help", help).await.unwrap();
+        let not_offered = ["findings.get", "findings.list"];
+        assert!(!not_offered.iter().any(|it| help.contains(it)), "{help}");
+    }
+}
+
 // One card for all that go at the same moment, and the next ones ask again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_at_once_ask_with_their_number_each_time() {

@@ -1431,11 +1431,7 @@ impl Tools {
             }
             return Ok(text);
         };
-        let id = id.trim().to_ascii_lowercase();
-        let finding = findings
-            .iter()
-            .find(|finding| id.len() >= 8 && finding.id.to_string().starts_with(&id))
-            .with_context(|| format!("there is no finding {id}"))?;
+        let finding = finding_of(&findings, &id)?;
         let path = format!("/api/findings/{}", finding.id);
         let finding: ScannerFinding = self
             .get(&session_query_path(&path, Some(self.session)))
@@ -2220,6 +2216,17 @@ fn matches_text(found: &Value, limit: usize, around: usize) -> String {
         Some(first) => text + &format!("First: #{}\n", first["sequence"]),
         None => text,
     }
+}
+
+/// The one that an id means, or as much of it as `finding_text` shows.
+fn finding_of<'a>(findings: &'a [FindingSummary], id: &str) -> Result<&'a FindingSummary> {
+    let id = id.trim().to_ascii_lowercase();
+    let is_it =
+        |finding: &&FindingSummary| id.len() >= 8 && finding.id.to_string().starts_with(&id);
+    findings
+        .iter()
+        .find(is_it)
+        .with_context(|| format!("there is no finding {id}: findings_read lists them"))
 }
 
 fn finding_text(finding: &FindingSummary) -> String {

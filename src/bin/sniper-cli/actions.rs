@@ -148,6 +148,8 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     ("--clear-color", "`clear_color`"),
     ("`scope service-map --all-rows`", "the service_map tool"),
     ("`capture http annotate`", "capture.http.annotate"),
+    ("findings.get", "findings_read"),
+    (" findings.list with hidden names them.", ""),
     (
         "its captured bytes as base64 chunks in the order they were read, each with its \
          direction and offset, and the reads intercept held",
@@ -1133,7 +1135,7 @@ impl Tools {
         let going_on = |name: &str| places.get(name).copied();
         // The id of a template is a name, which may be digits alone.
         if !operation.starts_with("templates.") {
-            self.name_ids(&mut input).await?;
+            self.name_ids(operation, &mut input).await?;
         }
         let properties = &spec.input_schema["properties"];
         if properties.get("session_id").is_some() {
@@ -1426,8 +1428,13 @@ impl Tools {
         }
     }
 
-    /// The numbers the person sees, as the ids the operations take.
-    async fn name_ids(&self, input: &mut serde_json::Map<String, Value>) -> Result<()> {
+    /// The numbers the person sees, as the ids the operations take, and a
+    /// finding by what findings_read says of its id.
+    async fn name_ids(
+        &self,
+        operation: &str,
+        input: &mut serde_json::Map<String, Value>,
+    ) -> Result<()> {
         let number = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
         for (name, value) in input {
             match name.as_str() {
@@ -1437,7 +1444,9 @@ impl Tools {
                         value => std::slice::from_mut(value),
                     };
                     for value in values {
-                        if let Some(number) = number(value) {
+                        if operation.starts_with("findings.") {
+                            *value = json!(self.finding_id(operation, value).await?);
+                        } else if let Some(number) = number(value) {
                             *value = json!(self.record(number).await?.id);
                         }
                     }
@@ -1455,6 +1464,18 @@ impl Tools {
             }
         }
         Ok(())
+    }
+
+    async fn finding_id(&self, operation: &str, given: &Value) -> Result<Uuid> {
+        let given = given.as_str().map_or(given.to_string(), str::to_string);
+        if let Ok(id) = Uuid::parse_str(given.trim()) {
+            return Ok(id);
+        }
+        let hidden = operation == "findings.unhide";
+        let path = format!("/api/findings?hidden={hidden}");
+        let path = session_query_path(&path, Some(self.session));
+        let findings: Vec<FindingSummary> = self.get(&path).await?;
+        Ok(finding_of(&findings, &given)?.id)
     }
 
     /// `content` with the values that were not shown: only ones that what it
