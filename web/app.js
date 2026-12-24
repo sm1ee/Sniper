@@ -39055,6 +39055,12 @@ function parseCurlCommand(text) {
   }
   const hasHost = normalizedHeaders(headers).some((h) => headerNameEquals(h, "host"));
   if (!hasHost) headers.unshift({ name: "Host", value: host });
+  // curl puts the body into chunks for this header, and Replay sends it as it is.
+  const chunked = headers.findIndex((h) => headerNameEquals(h, "transfer-encoding") && h.value.trim().toLowerCase() === "chunked");
+  if (bodyProvided && chunked >= 0) {
+    const length = { name: "Content-Length", value: String(new TextEncoder().encode(body).length) };
+    headers.splice(chunked, 1, ...(headers.some((h) => headerNameEquals(h, "content-length")) ? [] : [length]));
+  }
   const headerText = headers.map((h) => `${h.name}: ${h.value}`).join("\n");
   const requestHttpVersion = httpVersion || "HTTP/1.1";
   const requestText = bodyProvided ? `${method} ${path} ${requestHttpVersion}\n${headerText}\n\n${body}` : `${method} ${path} ${requestHttpVersion}\n${headerText}`;
