@@ -302,7 +302,10 @@ pub async fn import(
     body: Bytes,
 ) -> Response {
     let refuse = |why: String| (StatusCode::BAD_REQUEST, why).into_response();
-    if body.is_empty() || body.len() > MAX_FILE_BYTES {
+    if body.is_empty() {
+        return refuse("This file is empty.".into());
+    }
+    if body.len() > MAX_FILE_BYTES {
         return refuse("Send one file of at most 64 MiB.".into());
     }
     // Named before the wait for the file, during which another can become active.
@@ -461,6 +464,26 @@ mod tests {
         ] {
             assert_eq!(target(url), None, "{url}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_told_as_one() {
+        let state = Arc::new(AppState::new(config()).unwrap());
+        let query = || ImportQuery {
+            session_id: None,
+            expected_active_session_id: None,
+            name: String::new(),
+            base: String::new(),
+            dry_run: true,
+        };
+        let send = |body| import(State(state.clone()), Query(query()), body);
+        let said = |why: &str| (StatusCode::BAD_REQUEST, Value::from(why));
+        let told = answer_of(send(Bytes::new()).await).await;
+        assert_eq!(told, said("This file is empty."));
+        let large = Bytes::from(vec![b' '; MAX_FILE_BYTES + 1]);
+        let told = answer_of(send(large).await).await;
+        assert_eq!(told, said("Send one file of at most 64 MiB."));
+        let _ = std::fs::remove_dir_all(&state.config.data_dir);
     }
 
     #[test]
