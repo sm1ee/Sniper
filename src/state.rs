@@ -5936,6 +5936,7 @@ mod tests {
             .fuzzer
             .insert(FuzzerAttackRecord {
                 shown_value: None,
+                pitchfork: false,
                 attack_type: Default::default(),
                 url_encode: false,
                 planned: 0,

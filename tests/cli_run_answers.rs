@@ -366,3 +366,74 @@ async fn a_wrong_file_is_told_what_is_wrong_and_the_schema_shows_a_right_one() {
         assert_eq!(exit, 0, "{saved}");
     }
 }
+
+// Two files are a list for each position. A run without a type then sends them
+// as they were given, not the first list into both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_for_each_position_is_sent_line_by_line() {
+    let fixture = Fixture::start().await;
+    fixture.prepare_attack(axum::Router::new(), &["one"]).await;
+    let (_, draft) = fixture
+        .command(&["fuzzer", "set-payloads", "--payload", "one", "--yes"])
+        .await;
+    let request = draft["request_text"].as_str().unwrap();
+    let template = fixture.dir.join("two.txt");
+    std::fs::write(&template, request.replace("/$payload$", "/§a§/§b§")).unwrap();
+    let set = [
+        "fuzzer",
+        "set-template",
+        "--scheme",
+        "http",
+        "--yes",
+        "--request-file",
+    ];
+    let set = [&set[..], &[template.to_str().unwrap()]].concat();
+    assert_eq!(fixture.command(&set).await.0, 0);
+
+    let paths = |attack: &serde_json::Value| -> Vec<String> {
+        let results = attack["results"].as_array().unwrap().iter();
+        results
+            .map(|it| it["payload"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // The draft of one list goes on as it was.
+    let (_, record) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(paths(&record), ["one"], "{record}");
+    assert_eq!(record.get("pitchfork"), None);
+
+    let mut set = vec!["fuzzer", "set-payloads", "--yes"];
+    let files = [("users", "ann\nben\nzoe\n"), ("passwords", "pw1\npw2")];
+    let files = files.map(|(name, text)| {
+        let file = fixture.dir.join(name);
+        std::fs::write(&file, text).unwrap();
+        file.to_str().unwrap().to_string()
+    });
+    files.iter().for_each(|file| set.extend(["--file", file]));
+    let (exit, draft) = fixture.command(&set).await;
+    assert_eq!((exit, &draft["options"]["pitchfork"]), (0, &json!(true)));
+    assert_eq!(draft["options"]["attack_type"], "battering_ram");
+
+    let (exit, record) = fixture.command(&["fuzzer", "run", "--yes"]).await;
+    assert_eq!(exit, 0, "{record}");
+    assert_eq!(paths(&record), ["ann\npw1", "ben\npw2"], "{record}");
+    assert_eq!(
+        (&record["pitchfork"], &record["planned"]),
+        (&json!(true), &json!(2))
+    );
+    assert_eq!(
+        record["shortest_list"],
+        "The list of position 2 ends first, after 2 payloads."
+    );
+    let (_, rows) = fixture
+        .command(&["capture", "http", "list", "--limit", "2"])
+        .await;
+    let sent = rows.to_string();
+    assert!(
+        sent.contains("/ann/pw1") && sent.contains("/ben/pw2"),
+        "{sent}"
+    );
+    // Another way to attack has the first list.
+    let ram = ["fuzzer", "run", "--attack-type", "battering-ram", "--yes"];
+    let (_, record) = fixture.command(&ram).await;
+    assert_eq!(paths(&record), ["ann", "ben", "zoe"], "{record}");
+}

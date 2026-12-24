@@ -566,3 +566,37 @@ test("the rule for a selected value finds the same place in the other responses,
   assert.throws(() => workflow.valueRule(head, -1, -1), /one value on one line/);
   assert.throws(() => rule(`${'"a":1,'.repeat(600)}"a":77`, "77"), /Too many/);
 });
+
+test("Pitchfork sends line N of every position's list, and says which list ends first", () => {
+  const template = { scheme: "https", host: "example.com", method: "POST", path: "/login?next=§/§", headers: [
+    { name: "Host", value: "example.com" }, { name: "Content-Type", value: "application/x-www-form-urlencoded" },
+    { name: "Content-Length", value: "1" }], body: "user=§a§&password=$payload$", body_encoding: "utf8", preview_truncated: false };
+  const lists = [["/x y", "/2", "/3"], ["ann", "ben"], ["p&w", "100%", "z"], ["of a position that was taken away"]];
+  const sent = workflow.preflight(template, lists, { attackType: "pitchfork", urlEncode: true });
+  assert.deepEqual([sent.valid, sent.requestCount, sent.shortest, sent.payloadLists.length], [true, 2, 1, 3]);
+  assert.deepEqual(sent.samples.map(({ request }) => [request.path, request.body]), [
+    ["/login?next=/x%20y", "user=ann&password=p%26w"], ["/login?next=/2", "user=ben&password=100%25"]]);
+  assert.equal(sent.samples[0].request.headers[2].value, String("user=ann&password=p%26w".length));
+  assert.equal(workflow.preflight(template, lists.map(list => list.slice(0, 1)), { attackType: "pitchfork" }).shortest, null);
+
+  const lacks = workflow.preflight(template, [["x"], []], { attackType: "pitchfork" });
+  assert.deepEqual([lacks.requestCount, lacks.errors], [0, ["Position 2 has no payloads."]]);
+  assert.deepEqual(workflow.preflight(template, [], { attackType: "pitchfork" }).errors, ["Fuzzer needs at least one payload."]);
+  // Each payload counts once, in its own position.
+  const large = "x".repeat(workflow.limits.payloadBytes);
+  const many = { ...template, headers: template.headers.slice(0, 1), path: "/", body: "$payload$".repeat(65) };
+  assert.equal(workflow.preflight(many, [[large], ...Array(64).fill(["x"])], { attackType: "pitchfork" }).valid, true);
+  assert.equal(workflow.preflight(many, Array(65).fill([large]), { attackType: "pitchfork" }).valid, false);
+});
+
+test("the draft's text keeps the list of each position", () => {
+  const rust = fs.readFileSync(path.join(__dirname, "../src/fuzzer.rs"), "utf8");
+  assert.ok(rust.includes(`pub const NEXT_LIST: &str = "${workflow.NEXT_LIST}";`));
+  assert.deepEqual(workflow.payloadLists("a\nb\n"), ["a\nb\n"], "one list is the text as it was");
+  let text = "a\n\n";
+  for (const [at, list] of [[2, "x"], [1, "\n"], [2, ""], [0, "b"]]) {
+    text = workflow.withPayloadList(text, at, list);
+    assert.equal(workflow.payloadLists(text)[at], list);
+  }
+  assert.deepEqual(workflow.payloadLists(text), ["b", "\n", ""]);
+});

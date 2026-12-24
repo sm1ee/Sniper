@@ -79,10 +79,11 @@ test('Transport is a labeled native HTTP/HTTPS selector beside the destination w
   assert.ok(fuzzer.indexOf('id="fuzzerTransportSelect"') < fuzzer.indexOf('id="fuzzerTargetSummary"'));
 });
 
-test('preflight names the two ways payloads fill positions, and a running attack can be stopped', () => {
+test('preflight names the ways payloads fill positions, one of them only with two positions, and a running attack can be stopped', () => {
   assert.match(fuzzer, /Sniper · one at a time/);
   assert.match(fuzzer, /Battering ram · all positions/);
-  assert.deepEqual(values('fuzzerAttackType'), ['sniper', 'battering_ram']);
+  assert.deepEqual(values('fuzzerAttackType'), ['sniper', 'battering_ram', 'pitchfork']);
+  assert.match(fuzzer, /<option value="pitchfork" hidden>Pitchfork · one list per position</);
   assert.match(fuzzer, /<button class="secondary-action hidden" id="stopFuzzerButton" type="button" aria-describedby="fuzzerStopStatus">Stop<\/button>/);
   for (const id of ['fuzzerPreflightSummary', 'fuzzerPreflightNotice']) assert.equal(byId(id).attrs.role, 'status');
   assert.equal(byId('fuzzerPreviewSamples').tag, 'div');

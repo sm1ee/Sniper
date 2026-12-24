@@ -1416,6 +1416,7 @@
                     <button class="secondary-action" id="fuzzerImportPayloadButton" type="button" aria-controls="fuzzerPayloadFile" aria-describedby="fuzzerPayloadImportStatus">Import file</button>
                   </div>
                 </header>
+                <div class="view-tabs fuzzer-payload-lists hidden" id="fuzzerPayloadLists" role="group" aria-label="Payloads of position"></div>
                 <p id="fuzzerPayloadImportStatus" class="fuzzer-import-status hidden" role="status" aria-live="polite"></p>
                 <details class="fuzzer-disclosure fuzzer-control-disclosure fuzzer-payload-tools" id="fuzzerPayloadTools">
                   <summary>Generate payloads</summary>
@@ -1450,6 +1451,7 @@
                   <select id="fuzzerAttackType" aria-label="Attack">
                     <option value="sniper" selected>Sniper · one at a time</option>
                     <option value="battering_ram">Battering ram · all positions</option>
+                    <option value="pitchfork" hidden>Pitchfork · one list per position</option>
                   </select>
                 </span>
                 <div id="fuzzerPreflightSummary" class="fuzzer-preflight-summary" role="status" aria-live="polite">No request selected.</div>

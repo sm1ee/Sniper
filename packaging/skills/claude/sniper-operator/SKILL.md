@@ -282,6 +282,9 @@ sniper-cli fuzzer set-template --transaction-id <uuid> --dry-run
 sniper-cli fuzzer set-template --transaction-id <uuid> --body-position 120:128 --dry-run
 sniper-cli fuzzer set-payloads --file payloads.txt --dry-run
 sniper-cli fuzzer run --attack-type sniper --dry-run
+# Pairs: one file for each position; request N takes line N of each, until the shortest file ends
+sniper-cli fuzzer set-payloads --file users.txt --file passwords.txt --dry-run
+sniper-cli fuzzer run --attack-type pitchfork --dry-run
 sniper-cli fuzzer run --delay 200-800 --stop-on-match 'Welcome' --dry-run
 sniper-cli --output compact fuzzer results --id <uuid> --sort odd
 sniper-cli fuzzer stop --id <uuid> --dry-run

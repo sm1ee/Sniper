@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const vm = require('node:vm');
 const { appSource, loadFunctions } = require('./frontend-test-helpers.cjs');
+const { payloadLists } = require('../web/fuzzer-workflow.js');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
   let resolve, reject;
@@ -1067,6 +1068,24 @@ test('stopped Battering ram Reuse discloses the retained subset before replaceme
   f.confirmations[0].confirm();
   assert.deepEqual(reusedPayloads(f), ['synthetic-0', 'synthetic-2']);
   assert.equal(f.requests.length, 1);
+});
+
+test('Pitchfork shows the payloads of a request together, and Reuse gives each position its list back', async () => {
+  const f = fixture(), saved = run('fork', [{ ...result(0), payload: 'ann\n' }, { ...result(2), payload: 'ben\npw 2' }]);
+  Object.assign(saved, { attack_type: 'battering_ram', pitchfork: true, marker_count: 2, payload_count: 3 });
+  f.c.setFuzzerAttackRecord(saved); f.c.renderFuzzer();
+  assert.match(f.els.fuzzerResultsBody.innerHTML, /<td class="cell-url">ben · pw 2<\/td>/);
+  await prepareReuse(f, saved);
+  assert.match(f.confirmations[0].message, /Only 2 of its 3 payloads were saved/);
+  f.confirmations[0].confirm();
+  assert.equal(f.state.fuzzerAttackType, 'pitchfork');
+  assert.deepEqual([...payloadLists(f.state.fuzzerPayloadsText)], ['ann\nben', '\npw 2']);
+  // A payload with a line break of its own makes the lines of a result more than its positions.
+  const other = fixture();
+  saved.results[0].payload = 'a\nb\nc';
+  await prepareReuse(other, saved);
+  assert.equal(other.confirmations.length, 0);
+  assert.match(other.state.fuzzerResultsWorkflow.notice, /cannot be read back/);
 });
 
 test('complete Battering ram Reuse does not claim payloads are missing', async () => {

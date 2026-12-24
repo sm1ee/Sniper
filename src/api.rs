@@ -10177,7 +10177,7 @@ async fn set_fuzzer_shown_value(
 async fn run_fuzzer_attack(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(payload): Json<FuzzerAttackPayload>,
+    Json(mut payload): Json<FuzzerAttackPayload>,
 ) -> Response {
     let session = ok_or_return!(resolve_session_for_required_id(&state, payload.session_id).await);
     ok_or_return!(check_expected_active_session(
@@ -10200,6 +10200,10 @@ async fn run_fuzzer_attack(
             return (StatusCode::BAD_REQUEST, error).into_response();
         }
     }
+    let payloads = match payload.take_payloads() {
+        Ok(payloads) => payloads,
+        Err(error) => return (StatusCode::BAD_REQUEST, error).into_response(),
+    };
     let session_owner = ok_or_return!(
         begin_session_proxy_operation(
             &state,
@@ -10213,7 +10217,7 @@ async fn run_fuzzer_attack(
         state,
         session,
         payload.template,
-        payload.payloads,
+        payloads,
         payload.source_transaction_id,
         http_version,
         payload.target,
@@ -27660,6 +27664,7 @@ mod tests {
         let session = state.session().await;
         let attack = FuzzerAttackRecord {
             shown_value: None,
+            pitchfork: false,
             attack_type: Default::default(),
             url_encode: false,
             planned: 0,
@@ -28852,6 +28857,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -28905,6 +28911,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -29087,6 +29094,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: true,
                 concurrency: 1,
@@ -29155,6 +29163,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -29223,6 +29232,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -29294,6 +29304,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -29356,6 +29367,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -29420,6 +29432,7 @@ mod tests {
             State(state),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -29472,6 +29485,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -29543,6 +29557,7 @@ mod tests {
         });
         let attack = |body: &str| {
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -29620,6 +29635,7 @@ mod tests {
             State(state.clone()),
             HeaderMap::new(),
             Json(crate::fuzzer::FuzzerAttackPayload {
+                payload_lists: Vec::new(),
                 attack_type: Default::default(),
                 url_encode: false,
                 concurrency: 1,
@@ -30804,6 +30820,7 @@ mod tests {
         };
         let attack = FuzzerAttackRecord {
             shown_value: None,
+            pitchfork: false,
             attack_type: Default::default(),
             url_encode: false,
             planned: 0,

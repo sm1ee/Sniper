@@ -34,7 +34,7 @@ function fixture() {
     scheduleWorkspaceStateSave(){saves++;},clearFuzzerAttackRecord(){f.state.fuzzerAttackRecord=null;f.state.fuzzerAttackRecordId=null;},
     hideFuzzerDetailPanel(){}, showToast(message){assert.fail(message);},
   });
-  for(const name of ['renderFuzzer','renderFuzzerPayloadsEditor','renderFuzzerSetup','renderFuzzerPayloadImportStatus',
+  for(const name of ['shownFuzzerPayloadList', 'fuzzerPayloadListText', 'fuzzerPayloadsTextWith', 'renderFuzzerPayloadLists', 'fuzzerPayloadsOf', 'renderFuzzer','renderFuzzerPayloadsEditor','renderFuzzerSetup','renderFuzzerPayloadImportStatus',
     'escapeHtml','fuzzerRequestTextForAction','parseFuzzerRequestTemplate','fuzzerSetupNode','fuzzerSetupPreflight','fuzzerRunControls','fuzzerPayloadCount',
     'splitFuzzerPayloadLines','fuzzerTransportState','renderFuzzerTransport','setFuzzerTransport',
     'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget', 'updateFuzzerPayloadsText','markFuzzerDraftChanged','scheduleFuzzerSetupRender',

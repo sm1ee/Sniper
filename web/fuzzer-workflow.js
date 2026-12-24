@@ -44,6 +44,20 @@
     return payloads.join("\n") + (payloads[payloads.length - 1] === "" ? "\n" : "");
   }
 
+  // Pitchfork's lists are parted by this line in the draft's text, as in
+  // src/fuzzer.rs. The other ways to attack have the first list.
+  const NEXT_LIST = "§ next position §";
+  const DIVIDER = `\n${NEXT_LIST}\n`;
+  const payloadLists = text => String(text ?? "").split(DIVIDER);
+
+  /** The draft's text with another list in place `at`. */
+  function withPayloadList(text, at, list) {
+    const lists = payloadLists(text);
+    while (lists.length < at) lists.push("");
+    lists[at] = list;
+    return lists.join(DIVIDER);
+  }
+
   function validatePayloads(input) {
     if (!Array.isArray(input) || input.some(value => typeof value !== "string")) {
       return { valid: false, errors: ["Payloads must be a list of strings."], count: 0, totalBytes: 0, maxPayloadBytes: 0, payloads: [] };
@@ -399,25 +413,27 @@
   }
 
   // The payload goes into `position`, or into every position when it is null
-  // (Battering ram); the others keep their originals. Positions count in the
+  // (Battering ram); the others keep their originals. An array is Pitchfork's,
+  // one payload for each position. Positions count in the
   // order build_request uses: method, path, the authority when no Host header
   // names it, headers, body.
   // `setsLength` is the setting that sets Content-Length again, and
   // `namesAServer` whether a request can go to a host.
   function expandTemplate(template, payload, { position = null, urlEncode = false, setsLength = true, namesAServer = () => true } = {}) {
     templateShape(template);
-    if (typeof payload !== "string") throw new Error("Payload must be a string.");
+    if ([payload].flat().some(value => typeof value !== "string")) throw new Error("Payload must be a string.");
+    const at = here => Array.isArray(payload) ? payload[here] : payload;
     const request = { ...template, headers: template.headers.map(header => ({ ...header })) };
     const hasHost = request.headers.some(header => isHeader(header, "host"));
-    const inBody = urlEncode && hasFormBody(template) ? encodeFormPayload(payload) : payload;
+    const inBody = value => urlEncode && hasFormBody(template) ? encodeFormPayload(value) : value;
     let next = 0;
-    const fill = (value, filled = payload) => value.replace(POSITION, (_match, original) => {
+    const fill = (value, encode = payload => payload) => value.replace(POSITION, (_match, original) => {
       const here = next++;
-      if (position === null || position === here) return filled;
+      if (position === null || position === here) return encode(at(here));
       return original ?? "";
     });
     request.method = fill(request.method);
-    request.path = fill(request.path, urlEncode ? encodeUrlPayload(payload) : payload);
+    request.path = fill(request.path, urlEncode ? encodeUrlPayload : undefined);
     if (!hasHost) request.host = fill(request.host);
     for (const header of request.headers) {
       header.name = fill(header.name);
@@ -432,7 +448,7 @@
           continue;
         }
         const here = next++;
-        filled += position === null || position === here ? latin1(encoder.encode(inBody)) : part.original;
+        filled += position === null || position === here ? latin1(encoder.encode(inBody(at(here)))) : part.original;
       }
       request.body = btoa(filled);
     } else {
@@ -472,8 +488,9 @@
         markers.push({ original, multiplier });
       }
     }
+    // `payloadBytes` is an array for Pitchfork, one size for each position.
     const size = (payloadBytes, position = null) => position === null
-      ? markers.reduce((total, marker) => total + payloadBytes * marker.multiplier, base)
+      ? markers.reduce((total, marker, here) => total + (payloadBytes[here] ?? payloadBytes) * marker.multiplier, base)
       : base + originals - markers[position].original + payloadBytes * markers[position].multiplier;
     const maxSize = (payloadBytes, attackType) => attackType === "sniper" && markers.length
       ? markers.reduce((largest, _marker, position) => Math.max(largest, size(payloadBytes, position)), 0)
@@ -496,15 +513,23 @@
     return `${scheme}://${destination.host}:${port}`;
   }
 
+  /** `payloads` is a list, or for Pitchfork a list of lists: one for each
+   * position from the first on, those that lack are empty. */
   function preflight(template, payloads, { target = null, httpVersion = null, attackType = "battering_ram", urlEncode = false, setsLength = true, namesAServer = undefined, replaceRules = false } = {}) {
     templateShape(template);
-    const validation = validatePayloads(payloads);
     const budget = requestBudget(template, urlEncode);
+    const lists = attackType === "pitchfork" ? Array.from({ length: budget.markers }, (_, at) => payloads[at] || []) : null;
+    const validation = validatePayloads(lists ? lists.flat() : payloads);
     const errors = validation.errors.slice();
+    // Request N takes payload N of each list, until the shortest ends.
+    const lengths = (lists || []).map(list => list.length);
+    const rows = lists ? Array.from({ length: Math.min(...lengths, validation.count) }, (_, row) => lists.map(list => list[row])) : validation.payloads;
+    if (validation.count && lengths.includes(0)) errors.push(`Position ${lengths.indexOf(0) + 1} has no payloads.`);
+    const shortest = new Set(lengths).size > 1 ? lengths.indexOf(Math.min(...lengths)) : null;
     const warnings = replaceRules ? ["Replace rules apply to these requests."] : [];
     if (!budget.markers) errors.push("Mark at least one position: choose a value and mark it, or write §value§ or $payload$ in the request.");
     if (budget.markers > limits.markers) errors.push(`Fuzzer request templates cannot contain more than ${limits.markers} positions`);
-    const plan = planRequests(attackType, budget.markers, validation.count);
+    const plan = planRequests(attackType, budget.markers, rows.length);
     if (plan.length > limits.requests) {
       errors.push(`This attack would send ${plan.length} requests; an attack sends at most ${limits.requests}. Use fewer payloads or positions.`);
     }
@@ -516,7 +541,8 @@
         errors.push(error.message);
       }
     }
-    const maxExpandedRequestBytes = budget.maxSize(validation.maxPayloadBytes, attackType);
+    const maxExpandedRequestBytes = lists ? rows.reduce((largest, row) => Math.max(largest, budget.size(row.map(bytes))), 0)
+      : budget.maxSize(validation.maxPayloadBytes, attackType);
     if (validation.count && maxExpandedRequestBytes > limits.expandedRequestBytes) {
       errors.push(`An expanded request exceeds the ${limits.expandedRequestBytes} byte limit.`);
     }
@@ -532,11 +558,11 @@
     if (!errors.length) {
       for (let index = 0; index < Math.min(limits.samples, plan.length); index += 1) {
         const [position, payloadIndex] = plan[index];
-        const payload = validation.payloads[payloadIndex];
-        const estimatedBytes = budget.size(bytes(payload), position);
+        const payload = rows[payloadIndex];
+        const estimatedBytes = budget.size(lists ? payload.map(bytes) : bytes(payload), position);
         // Host occurs both in the request model and headers after expansion.
         // Leave room for that copy and a normalized Content-Length record.
-        const previewBytes = 2 * estimatedBytes + bytes(payload) + 256 + 32 * template.headers.length;
+        const previewBytes = 2 * estimatedBytes + bytes([payload].flat().join("")) + 256 + 32 * template.headers.length;
         if (sampleBytes + previewBytes > limits.sampleBytes) { samplesOmitted += 1; continue; }
         const request = expandTemplate(template, payload, { position, urlEncode, setsLength, namesAServer });
         samples.push({ index, payload, position, request, estimatedBytes, effectiveTarget: effectiveTarget(request, target) });
@@ -546,7 +572,7 @@
     if (samplesOmitted) warnings.push(`${samplesOmitted} request${samplesOmitted === 1 ? " is" : "s are"} too large to preview.`);
     return {
       valid: !errors.length, errors, warnings,
-      markerCount: budget.markers, payloadCount: validation.count, requestCount: plan.length, attackType,
+      markerCount: budget.markers, payloadCount: validation.count, requestCount: plan.length, attackType, payloadLists: lists, shortest,
       totalPayloadBytes: validation.totalBytes, maxPayloadBytes: validation.maxPayloadBytes,
       maxExpandedRequestBytes, effectiveTarget: effectiveTarget(template, target),
       httpVersion: httpVersion || template.http_version || null, limits, samples, samplesOmitted,
@@ -620,7 +646,7 @@
     return { ...rule, variable_name: name || header, pattern: `${header}: ${pattern}` };
   }
 
-  const api = Object.freeze({ MARKER, BYTE_A7, BYTE_24, limits, presets, payloadLines, payloadText, validatePayloads, numericRange, candidates, replaceSelection, clearPositions, clearRequestPositions, removeRequestSelection, markRequestSelection, encodeUrlPayload, planRequests, showBinaryBody, storeBinaryBody, binaryBodyOriginals, expandTemplate, preflight, valueRule });
+  const api = Object.freeze({ MARKER, BYTE_A7, BYTE_24, limits, presets, NEXT_LIST, payloadLines, payloadText, payloadLists, withPayloadList, validatePayloads, numericRange, candidates, replaceSelection, clearPositions, clearRequestPositions, removeRequestSelection, markRequestSelection, encodeUrlPayload, planRequests, showBinaryBody, storeBinaryBody, binaryBodyOriginals, expandTemplate, preflight, valueRule });
   if (typeof module === "object" && module.exports) module.exports = api;
   if (root) root.SniperFuzzerWorkflow = api;
 })(typeof window !== "undefined" ? window : null);

@@ -37,6 +37,16 @@ function fixture() {
   return { c, state, els, target, pending, requests, get saves() { return saves; }, get renders() { return renders; }, setEditor(value) { editor = value; } };
 }
 
+const fakeTab = () => ({
+  classList: { toggle() {} }, setAttribute() {}, remove() { this.gone = true; },
+  addEventListener(_, listener) { this.click = listener; },
+});
+const fakeStrip = () => ({
+  all: [], hidden: true, get tabs() { return this.all.filter(tab => !tab.gone); },
+  classList: { toggle(_, hidden) { this.strip.hidden = hidden; } },
+  querySelector: () => null, querySelectorAll() { return this.tabs; }, insertBefore(tab) { this.all.push(tab); },
+});
+
 test('Fuzzer normalizes derived Content-Length without changing raw source, duplicates, encoding, or HTTP version', () => {
   const f = fixture();
   const text = raw.replace('a=1', 'a=$payload$');
@@ -334,6 +344,46 @@ test('ready setup keeps target, count and protocol visible with details off the 
   f.state.fuzzerAttackType = 'battering_ram';
   f.c.renderFuzzerSetup();
   assert.match(nodes.fuzzerPreflightSummary.textContent, /^1 request$/);
+});
+test('Pitchfork is offered with two positions, and the editor then has a list for each', async () => {
+  const f = fixture(), nodes = setupNodes(f), body = nodes.fuzzerPayloadLists = fakeStrip();
+  body.classList.strip = body;
+  const pitchfork = { value: 'pitchfork', hidden: true };
+  nodes.fuzzerAttackType = { options: [{ value: 'sniper' }, pitchfork] };
+  f.c.document.createElement = () => fakeTab(); f.c.workspaceStateGeneration = 1;
+  const editor = () => ({ value: 'x', addEventListener() {}, cloneNode: editor, replaceWith() {} });
+  f.els.fuzzerPayloadsEditor = editor();
+  Object.assign(f.state, { fuzzerRequestText: raw.replace('one', '§one§'), fuzzerPayloadsText: 'ann\nben\nzoe' });
+  f.c.renderFuzzerSetup(); assert.equal(pitchfork.hidden, true);
+  f.state.fuzzerRequestText = raw.replace('one', '§one§').replace('two%2Fthree', '$payload$');
+  f.c.renderFuzzerSetup(); assert.equal(pitchfork.hidden, false);
+  assert.equal(body.hidden, true, 'one list for every position has no tabs');
+
+  f.state.fuzzerAttackType = 'pitchfork'; f.c.renderFuzzerSetup();
+  assert.deepEqual([body.hidden, ...body.tabs.map(tab => tab.textContent)], [false, '§1 one', '§2']);
+  assert.equal(nodes.fuzzerPreflightNotice.textContent, 'Position 2 has no payloads.');
+  body.tabs[1].click(); f.c.renderFuzzerPayloadsEditor(); f.c.renderFuzzerSetup();
+  assert.equal(f.els.fuzzerPayloadsEditor.value, '');
+  f.c.applyFuzzerPayloadList(['pw1', 'pw2']); f.c.renderFuzzerPayloadsEditor(); f.c.renderFuzzerSetup();
+  assert.equal(f.els.fuzzerPayloadsEditor.value, 'pw1\npw2');
+  assert.deepEqual(plain(workflow.payloadLists(f.state.fuzzerPayloadsText)), ['ann\nben\nzoe', 'pw1\npw2']);
+  assert.equal(nodes.fuzzerPreflightSummary.textContent, '2 requests · the list of §2 ends first');
+  assert.equal(nodes.fuzzerPayloadCount.textContent, '2', 'of the list on screen');
+
+  // Another way to attack has the first list, and the second is kept.
+  f.state.fuzzerAttackType = 'battering_ram'; f.c.renderFuzzerPayloadsEditor(); f.c.renderFuzzerSetup();
+  assert.equal(f.els.fuzzerPayloadsEditor.value, 'ann\nben\nzoe');
+  assert.equal(nodes.fuzzerPreflightSummary.textContent, '3 requests');
+  f.state.fuzzerAttackType = 'pitchfork';
+  // The list on screen is that of a position that is gone.
+  f.state.fuzzerRequestText = raw.replace('one', '§one§'); f.c.renderFuzzerSetup();
+  assert.equal(f.els.fuzzerPayloadsEditor.value, 'ann\nben\nzoe');
+  assert.equal(pitchfork.hidden, false, 'what is chosen is shown');
+  f.state.fuzzerRequestText = raw.replace('one', '§one§').replace('two%2Fthree', '$payload$');
+
+  const started = f.c.runFuzzerAttack(); f.pending.resolve(1); await started;
+  const { payloads, payload_lists, attack_type } = f.requests[0].body;
+  assert.deepEqual([payloads, payload_lists, attack_type], [[], [['ann', 'ben', 'zoe'], ['pw1', 'pw2']], 'battering_ram']);
 });
 test('empty setup gives one actionable next step; running state remains honest', () => {
   const f = fixture(), nodes = setupNodes(f);

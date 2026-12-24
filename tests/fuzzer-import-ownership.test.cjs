@@ -29,7 +29,7 @@ function fixture() {
   scheduleWorkspaceStateSave(){effects.push('save');},renderToolPanels(){els.fuzzerPayloadsEditor.value=state.fuzzerPayloadsText;effects.push('render-panels');},renderFuzzer(){els.fuzzerPayloadsEditor.value=state.fuzzerPayloadsText;},
   renderEmptyDetail(){effects.push('empty-history-detail');},renderDetail(r){effects.push('render-history:'+r.id);},
   fuzzerRequestTextForAction:()=>state.fuzzerRequestText,parseFuzzerRequestTemplate:()=>({...state.fuzzerBaseRequest}),
-  fuzzerPayloadTextWithinLimits:value=>value.split('\n'),SniperFuzzerWorkflow:{preflight:()=>({valid:true})},
+  fuzzerPayloadTextWithinLimits:value=>value.split('\n'),SniperFuzzerWorkflow:{...require('../web/fuzzer-workflow.js'),preflight:()=>({valid:true})},
   fuzzerTargetAuthorityFromRequestText:()=> 'https://example.com',activeFuzzerTargetForRequest:()=>state.fuzzerTarget,replayHttpVersionFromText:()=> 'HTTP/1.1',
   flushWorkspaceStateForReplayAction:async()=>1,expectedActiveSessionIdForWrite:v=>v,
   scheduleRefresh(){effects.push('refresh');},WorkspaceStateConflictError:class extends Error{},console,

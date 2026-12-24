@@ -16,7 +16,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sniper::{
     event_log::EventLogEntry,
-    fuzzer::{FuzzerAttackRecord, FuzzerAttackView, FuzzerDelay, FuzzerStopMatch},
+    fuzzer::{
+        count_positions, join_payload_lists, payload_lists, shortest_list, FuzzerAttackRecord,
+        FuzzerAttackType, FuzzerAttackView, FuzzerDelay, FuzzerStopMatch,
+    },
     history_retention::{history_retention_config_token, HistoryRetentionPolicy},
     history_selection::HistorySelection,
     intercept::{
@@ -51,8 +54,8 @@ use sniper::{
     skills,
     unread::UnreadHosts,
     workspace::{
-        FuzzerWorkspaceState, ReplayHistoryEntryState, ReplayTabState, ReplayWorkspaceState,
-        WorkspaceStateSnapshot, CLI_WORKSPACE_CLIENT_ID,
+        FuzzerDraftOptions, FuzzerWorkspaceState, ReplayHistoryEntryState, ReplayTabState,
+        ReplayWorkspaceState, WorkspaceStateSnapshot, CLI_WORKSPACE_CLIENT_ID,
     },
 };
 use url::Url;
@@ -3595,9 +3598,10 @@ struct FuzzerRunArgs {
     /// Return once the attack starts instead of when it ends
     #[arg(long, alias = "async")]
     r#async: bool,
-    /// How payloads fill the marked positions
-    #[arg(long, value_enum, default_value_t)]
-    attack_type: FuzzerAttackTypeArg,
+    /// How payloads fill the marked positions: pitchfork after `set-payloads`
+    /// with several files, else battering-ram
+    #[arg(long, value_enum)]
+    attack_type: Option<FuzzerAttackTypeArg>,
     /// Put payloads into the URL and a form body as they are instead of percent-encoding them
     #[arg(long)]
     raw_payloads: bool,
@@ -3642,13 +3646,15 @@ fn parse_fuzzer_delay(value: &str) -> std::result::Result<FuzzerDelay, String> {
 }
 
 /// How payloads fill the marked positions, as Burp Intruder names it.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum FuzzerAttackTypeArg {
     /// Each position in turn takes every payload; the others keep their value
     Sniper,
     /// Every position takes the same payload at once
-    #[default]
     BatteringRam,
+    /// Each position has a list of its own, and request N takes line N of each,
+    /// until the shortest list ends
+    Pitchfork,
 }
 
 impl FuzzerAttackTypeArg {
@@ -3656,6 +3662,7 @@ impl FuzzerAttackTypeArg {
         match self {
             Self::Sniper => "sniper",
             Self::BatteringRam => "battering_ram",
+            Self::Pitchfork => "pitchfork",
         }
     }
 }
@@ -3704,8 +3711,10 @@ struct FuzzerSetPayloadsArgs {
     session_id: Option<Uuid>,
     #[arg(long = "payload", action = ArgAction::Append)]
     payloads: Vec<String>,
-    #[arg(long)]
-    file: Option<PathBuf>,
+    /// A file with a payload on each line; repeat for Pitchfork, one file for
+    /// each position in the order of the request
+    #[arg(long, action = ArgAction::Append)]
+    file: Vec<PathBuf>,
     #[arg(long)]
     stdin: bool,
 }
@@ -4800,6 +4809,10 @@ struct FuzzerRunPayload {
     expected_workspace_revision: Option<u64>,
     template: EditableRequest,
     payloads: Vec<String>,
+    /// Pitchfork's, in place of `payloads`. A server that predates it finds no
+    /// payloads and refuses.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    payload_lists: Vec<Vec<String>>,
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
     target: Option<RequestTargetOverride>,
@@ -5209,8 +5222,8 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("replay.set_pinned", "replay set-pinned --tab-id <exact-id> --pinned <true|false> [--session-id <uuid>]", "Set one saved HTTP tab's pin state using one revision-checked write. Focus and saved array order are preserved; no traffic is sent.", Write, true, &["tab_id", "pinned"], vec![json!({"tab_id":"tab-1","pinned":true})]);
         ("replay.send", "replay send --tab-id <id>", "Send a Replay tab request to the network.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1"})]);
         ("fuzzer.set_template", "fuzzer set-template", "Set the Fuzzer request template.", Write, false, &[], vec![json!({"transaction_id":"00000000-0000-0000-0000-000000000000"})]);
-        ("fuzzer.set_payloads", "fuzzer set-payloads", "Set Fuzzer payloads.", Write, false, &[], vec![json!({"payloads":["admin","test"]})]);
-        ("fuzzer.run", "fuzzer run", "Run the Fuzzer, sending the HTTP requests its positions and payloads make, and wait for the attack to end unless `async` is set.", Write, true, &[], vec![ json!({}), json!({"attack_type":"sniper","concurrency":4}), json!({"attack_type":"sniper","delay":"200-800","stop_on_match":"Welcome"}), ]);
+        ("fuzzer.set_payloads", "fuzzer set-payloads", "Set Fuzzer payloads. With several `files`, one list for each position, for attack_type pitchfork.", Write, false, &[], vec![json!({"payloads":["admin","test"]}), json!({"files":["users.txt","passwords.txt"]})]);
+        ("fuzzer.run", "fuzzer run", "Run the Fuzzer, sending the HTTP requests its positions and payloads make, and wait for the attack to end unless `async` is set.", Write, true, &[], vec![ json!({}), json!({"attack_type":"sniper","concurrency":4}), json!({"attack_type":"pitchfork"}), json!({"attack_type":"sniper","delay":"200-800","stop_on_match":"Welcome"}), ]);
         ("fuzzer.status", "fuzzer status --id <uuid>", "Read Fuzzer attack status.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("fuzzer.stop", "fuzzer stop --id <uuid>", "Stop the session's running Fuzzer attack. Requests in flight are dropped; results already received stay.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("fuzzer.results", "fuzzer results --id <uuid>", "Read Fuzzer attack results.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
@@ -8223,7 +8236,14 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "signed_out",
         ],
         "replay.send" => &["tab_id", "session_id"],
-        "fuzzer.set_payloads" => &["session_id", "payloads", "payload", "file", "stdin"],
+        "fuzzer.set_payloads" => &[
+            "session_id",
+            "payloads",
+            "payload",
+            "files",
+            "file",
+            "stdin",
+        ],
         "fuzzer.run" => &[
             "session_id",
             "async",
@@ -8530,7 +8550,7 @@ fn fuzzer_input_preview(command: &FuzzerCommand) -> Value {
         FuzzerCommand::Run(args) => json!({
             "session_id": args.session_id,
             "async": args.r#async,
-            "attack_type": args.attack_type.api_name(),
+            "attack_type": args.attack_type.map(FuzzerAttackTypeArg::api_name),
             "raw_payloads": args.raw_payloads,
             "concurrency": args.concurrency,
             "delay": args.delay,
@@ -10597,14 +10617,15 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
         }
         "fuzzer.set_payloads" => {
             let payloads = call_string_list(operation, input, "payloads", "payload")?;
-            let file = call_optional_path(operation, input, "file")?;
+            let file = call_string_list(operation, input, "files", "file")?;
+            let file: Vec<PathBuf> = file.into_iter().map(PathBuf::from).collect();
             let stdin = call_bool(operation, input, "stdin")?;
             validate_call_exactly_one(
                 operation,
                 "payload_source",
                 &[
                     ("payloads", !payloads.is_empty()),
-                    ("file", file.is_some()),
+                    ("file", !file.is_empty()),
                     ("stdin", stdin),
                 ],
             )?;
@@ -10622,7 +10643,7 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 operation,
                 input,
                 "attack_type",
-                &["sniper", "battering-ram", "battering_ram"],
+                &["sniper", "battering-ram", "battering_ram", "pitchfork"],
             )?;
             let concurrency = call_optional::<u8>(operation, input, "concurrency")?.unwrap_or(1);
             if !(1..=16).contains(&concurrency) {
@@ -10640,11 +10661,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 command: FuzzerCommand::Run(FuzzerRunArgs {
                     session_id: call_optional(operation, input, "session_id")?,
                     r#async: call_bool_any(operation, input, &["async", "r#async"])?,
-                    attack_type: if attack_type.as_deref() == Some("sniper") {
-                        FuzzerAttackTypeArg::Sniper
-                    } else {
-                        FuzzerAttackTypeArg::BatteringRam
-                    },
+                    attack_type: attack_type.map(|name| match name.as_str() {
+                        "sniper" => FuzzerAttackTypeArg::Sniper,
+                        "pitchfork" => FuzzerAttackTypeArg::Pitchfork,
+                        _ => FuzzerAttackTypeArg::BatteringRam,
+                    }),
                     raw_payloads: call_bool_any(operation, input, &["raw_payloads"])?,
                     concurrency,
                     delay,
@@ -15380,6 +15401,21 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
         }
         FuzzerCommand::SetPayloads(args) => {
             let mut workspace = load_workspace_state(&api, args.session_id).await?;
+            // One list goes with any way to attack, so it leaves that alone.
+            if args.file.len() > 1 {
+                let options = &mut workspace.fuzzer.options;
+                let options = options.get_or_insert_with(|| FuzzerDraftOptions {
+                    attack_type: FuzzerAttackType::BatteringRam,
+                    pitchfork: true,
+                    url_encode: true,
+                    concurrency: 4,
+                    delay: String::new(),
+                    stop_match: String::new(),
+                    stop_regex: false,
+                });
+                options.attack_type = FuzzerAttackType::BatteringRam;
+                options.pitchfork = true;
+            }
             workspace.fuzzer.payloads_text =
                 read_payloads_input(args.payloads, args.file, args.stdin)?;
             workspace.fuzzer.notice.clear();
@@ -15396,10 +15432,26 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             let target =
                 fuzzer_active_target_for_request(&workspace.fuzzer, &parsed_template.request);
             let template = parsed_template.request;
-            let payloads = split_payload_lines(&workspace.fuzzer.payloads_text);
-            if payloads.is_empty() {
+            let mut lists = payload_lists(&workspace.fuzzer.payloads_text).map(split_payload_lines);
+            let (mut payloads, mut lists_of_each) = (Vec::new(), Vec::new());
+            let options = workspace.fuzzer.options.as_ref();
+            let mut attack_type = args.attack_type.unwrap_or(match options {
+                Some(options) if options.pitchfork => FuzzerAttackTypeArg::Pitchfork,
+                _ => FuzzerAttackTypeArg::BatteringRam,
+            });
+            if attack_type == FuzzerAttackTypeArg::Pitchfork {
+                lists_of_each = lists.collect();
+                // The editor keeps the list of a position that was taken away.
+                lists_of_each.truncate(count_positions(&template));
+                // The server knows it by its lists.
+                attack_type = FuzzerAttackTypeArg::BatteringRam;
+            } else {
+                payloads = lists.next().unwrap_or_default();
+            }
+            if payloads.is_empty() && lists_of_each.iter().all(Vec::is_empty) {
                 bail!("fuzzer payloads are empty");
             }
+            let shortest = shortest_list(&lists_of_each);
 
             let started: FuzzerAttackRecord = api
                 .post_json_long(
@@ -15413,10 +15465,11 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                         expected_workspace_revision: Some(workspace.revision),
                         template,
                         payloads,
+                        payload_lists: lists_of_each,
                         source_transaction_id: workspace.fuzzer.source_transaction_id,
                         http_version: parsed_template.http_version,
                         target,
-                        attack_type: args.attack_type.api_name(),
+                        attack_type: attack_type.api_name(),
                         url_encode: !args.raw_payloads,
                         concurrency: args.concurrency.max(1),
                         delay: args.delay,
@@ -15444,6 +15497,9 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
                     ),
                     "attack": fuzzer_attack_shown(serde_json::to_value(&started)?),
                 });
+                if let Some(shortest) = shortest {
+                    async_output["shortest_list"] = shortest.into();
+                }
                 if let Some(save_error) = workspace_save_error.as_ref() {
                     attach_workspace_save_error(&mut async_output, save_error);
                 }
@@ -15451,8 +15507,11 @@ async fn handle_fuzzer(api: ApiClient, command: FuzzerCommand) -> Result<()> {
             }
             let record = wait_for_fuzzer_attack(&api, started.id, workspace.session_id).await?;
 
-            let record_value =
+            let mut record_value =
                 serde_json::to_value(&record).context("failed to inspect JSON status")?;
+            if let Some(shortest) = shortest {
+                record_value["shortest_list"] = shortest.into();
+            }
             if let Some(mut output) = failed_record_output("fuzzer attack", &record_value) {
                 attach_session_id(&mut output, workspace.session_id);
                 if let Some(save_error) = &workspace_save_error {
@@ -18765,11 +18824,7 @@ fn split_payload_lines(payloads_text: &str) -> Vec<String> {
         .collect()
 }
 
-fn read_payloads_input(
-    payloads: Vec<String>,
-    file: Option<PathBuf>,
-    stdin: bool,
-) -> Result<String> {
+fn read_payloads_input(payloads: Vec<String>, files: Vec<PathBuf>, stdin: bool) -> Result<String> {
     if !payloads.is_empty() {
         let mut text = payloads.join("\n");
         if payloads.last().is_some_and(|payload| payload.is_empty()) {
@@ -18778,8 +18833,14 @@ fn read_payloads_input(
         return Ok(text);
     }
 
-    if file.is_some() || stdin {
-        return read_text_input(file, stdin);
+    if stdin {
+        return read_text_input(None, stdin);
+    }
+    if !files.is_empty() {
+        let read = files
+            .into_iter()
+            .map(|file| read_text_input(Some(file), false));
+        return Ok(join_payload_lists(&read.collect::<Result<Vec<_>>>()?));
     }
 
     bail!("provide payloads with --payload, --file, or --stdin")
@@ -24149,7 +24210,7 @@ mod tests {
         else {
             panic!("expected fuzzer run");
         };
-        assert_eq!(args.attack_type, super::FuzzerAttackTypeArg::Sniper);
+        assert_eq!(args.attack_type, Some(super::FuzzerAttackTypeArg::Sniper));
         assert!(args.raw_payloads);
         assert_eq!(args.concurrency, 4);
         assert!(
@@ -24164,13 +24225,11 @@ mod tests {
         };
         assert_eq!(
             (args.attack_type, args.raw_payloads, args.concurrency),
-            (super::FuzzerAttackTypeArg::BatteringRam, false, 1),
-            "a call without options keeps the attack the API ran before Sniper"
+            (None, false, 1)
         );
         assert!(command_from_operation_input("fuzzer.run", &json!({"concurrency":0})).is_err());
         assert!(
-            command_from_operation_input("fuzzer.run", &json!({"attack_type":"pitchfork"}))
-                .is_err()
+            command_from_operation_input("fuzzer.run", &json!({"attack_type":"cluster"})).is_err()
         );
 
         // A delay, fixed or a range (`--sleep` reads the same), and a stop
@@ -27816,7 +27875,8 @@ mod tests {
     #[test]
     fn read_payloads_input_encodes_trailing_empty_cli_payloads() {
         let text =
-            read_payloads_input(vec!["value".to_string(), "".to_string()], None, false).unwrap();
+            read_payloads_input(vec!["value".to_string(), "".to_string()], Vec::new(), false)
+                .unwrap();
         assert_eq!(
             split_payload_lines(&text),
             vec!["value".to_string(), "".to_string()]

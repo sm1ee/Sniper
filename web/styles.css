@@ -4996,6 +4996,22 @@ body.pane-resizing-y {
   flex: var(--fuzzer-request-share, 0.65) 1 0px;
   min-width: 240px;
 }
+.fuzzer-payload-lists {
+  flex-shrink: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.fuzzer-payload-lists > .view-tab {
+  flex-shrink: 0;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .fuzzer-payloads-card {
   flex: calc(1 - var(--fuzzer-request-share, 0.65)) 1 0px;
   min-width: 160px;

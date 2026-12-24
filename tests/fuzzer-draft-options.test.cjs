@@ -21,6 +21,14 @@ test("a saved draft brings its options back", () => {
   assert.deepEqual(pick(context.readFuzzerWorkspace(saved)), chosen);
 });
 
+// An unknown attack type would make an older Sniper set the whole session aside.
+test("Pitchfork is saved beside an attack type that an older Sniper knows", () => {
+  const saved = plain(context.snapshotFuzzerWorkspace({ ...chosen, fuzzerAttackType: "pitchfork" }));
+  assert.deepEqual([saved.options.attack_type, saved.options.pitchfork], ["battering_ram", true]);
+  assert.equal(context.readFuzzerWorkspace(saved).fuzzerAttackType, "pitchfork");
+  assert.equal("pitchfork" in plain(context.snapshotFuzzerWorkspace(chosen)).options, false);
+});
+
 test("a session without saved options starts with the defaults, not with another session's", () => {
   assert.deepEqual(pick(context.readFuzzerWorkspace({})), {
     fuzzerAttackType: "sniper", fuzzerUrlEncode: true, fuzzerConcurrency: 4,

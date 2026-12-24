@@ -889,6 +889,8 @@ const state = {
   fuzzerNotice: "",
   fuzzerRequestText: "",
   fuzzerPayloadsText: "",
+  // Pitchfork's list on screen, by its position.
+  fuzzerPayloadList: 0,
   fuzzerAttackRecordId: null,
   fuzzerAttackRecord: null,
   fuzzerRunning: false,
@@ -4231,7 +4233,7 @@ function applyWorkspaceState(snapshot) {
 // starts with, not what the session shown before it had.
 function fuzzerDraftOptions(saved) {
   return {
-    fuzzerAttackType: saved?.attack_type || "sniper",
+    fuzzerAttackType: saved?.pitchfork ? "pitchfork" : saved?.attack_type || "sniper",
     fuzzerUrlEncode: saved?.url_encode !== false,
     fuzzerConcurrency: saved?.concurrency || 4,
     fuzzerDelayText: saved?.delay || "",
@@ -5016,6 +5018,9 @@ function snapshotWorkspaceState(options = {}) {
 
 // The Fuzzer half as it is saved, from `state` or from readFuzzerWorkspace's fields.
 function snapshotFuzzerWorkspace(source) {
+  // In a field of its own: an older Sniper would set aside a session with an
+  // attack type it does not know.
+  const pitchfork = source.fuzzerAttackType === "pitchfork";
   return {
     base_request: source.fuzzerBaseRequest ? cloneEditableRequest(source.fuzzerBaseRequest) : null,
     source_transaction_id: source.fuzzerSourceTransactionId || null,
@@ -5025,7 +5030,8 @@ function snapshotFuzzerWorkspace(source) {
     request_text: source.fuzzerRequestText || "",
     payloads_text: source.fuzzerPayloadsText || "",
     options: {
-      attack_type: source.fuzzerAttackType || "sniper",
+      attack_type: pitchfork ? "battering_ram" : source.fuzzerAttackType || "sniper",
+      ...(pitchfork ? { pitchfork } : {}),
       url_encode: source.fuzzerUrlEncode !== false,
       concurrency: source.fuzzerConcurrency || 4,
       delay: source.fuzzerDelayText || "",
@@ -21480,10 +21486,57 @@ function searchHistoryFor(text) {
   els.searchInput.dispatchEvent(new Event("search"));
 }
 
+function shownFuzzerPayloadList() {
+  return state.fuzzerAttackType === "pitchfork" ? state.fuzzerPayloadList || 0 : 0;
+}
+
+// The list on screen, as text. The draft keeps those of the other positions.
+function fuzzerPayloadListText() {
+  return SniperFuzzerWorkflow.payloadLists(state.fuzzerPayloadsText)[shownFuzzerPayloadList()] || "";
+}
+
+function fuzzerPayloadsTextWith(list) {
+  return SniperFuzzerWorkflow.withPayloadList(state.fuzzerPayloadsText, shownFuzzerPayloadList(), list);
+}
+
+// One tab for each position, while each has a list of its own.
+function renderFuzzerPayloadLists(raw, positions) {
+  const strip = fuzzerSetupNode("fuzzerPayloadLists");
+  if (!strip) return;
+  const count = state.fuzzerAttackType === "pitchfork" && positions > 1 ? positions : 0;
+  strip.classList.toggle("hidden", !count);
+  // A position was taken away. A request that does not parse has no count.
+  if (positions && shownFuzzerPayloadList() >= positions) {
+    state.fuzzerPayloadList = positions - 1;
+    renderFuzzerPayloadsEditor();
+  }
+  const tabs = [...strip.querySelectorAll("button")];
+  for (const tab of tabs.splice(count)) tab.remove();
+  while (tabs.length < count) {
+    const tab = document.createElement("button"), at = tabs.length;
+    tab.type = "button";
+    tab.className = "view-tab";
+    tab.addEventListener("click", () => {
+      state.fuzzerPayloadList = at;
+      renderFuzzer();
+    });
+    strip.insertBefore(tab, strip.querySelector(".tab-indicator"));
+    tabs.push(tab);
+  }
+  const values = count ? [...raw.matchAll(/§([^§]*)§|\$payload\$/g)] : [];
+  tabs.forEach((tab, at) => {
+    const name = `§${at + 1} ${values[at]?.[1] || ""}`.trim();
+    if (tab.textContent !== name) tab.textContent = tab.title = name;
+    tab.classList.toggle("active", at === shownFuzzerPayloadList());
+    tab.setAttribute("aria-pressed", String(at === shownFuzzerPayloadList()));
+  });
+}
+
 function renderFuzzerPayloadsEditor() {
   const sessionId = currentSessionId();
   const generation = workspaceStateGeneration;
-  const owner = JSON.stringify([sessionId, generation]);
+  const owner = JSON.stringify([sessionId, generation, shownFuzzerPayloadList()]);
+  const text = fuzzerPayloadListText();
   let editor = els.fuzzerPayloadsEditor;
   if (editor._fuzzerOwner !== owner) {
     const previous = editor;
@@ -21492,7 +21545,7 @@ function renderFuzzerPayloadsEditor() {
       // Equal-value assignments can retain native Undo history. A fresh control
       // retires the old workspace's edits even when both drafts are empty.
       editor = previous.cloneNode(false);
-      editor.value = state.fuzzerPayloadsText;
+      editor.value = text;
       previous.replaceWith(editor);
       els.fuzzerPayloadsEditor = editor;
     }
@@ -21500,13 +21553,13 @@ function renderFuzzerPayloadsEditor() {
     editor.addEventListener("input", () => {
       if (!workspaceLoaded || els.fuzzerPayloadsEditor !== editor || sessionId !== currentSessionId()
         || generation !== workspaceStateGeneration) return;
-      updateFuzzerPayloadsText(editor.value, { userEdit: true });
+      updateFuzzerPayloadsText(fuzzerPayloadsTextWith(editor.value), { userEdit: true });
       scheduleWorkspaceStateSave();
     });
     if (hadFocus && editor !== previous) editor.focus({ preventScroll: true });
   }
   editor.disabled = !workspaceLoaded;
-  if (editor.value !== state.fuzzerPayloadsText) editor.value = state.fuzzerPayloadsText;
+  if (editor.value !== text) editor.value = text;
 }
 
 async function retryFuzzerWorkspaceLoad() {
@@ -22254,7 +22307,12 @@ async function readFuzzerSavedRun(action) {
       // Validate raw Sniper counts before the display normalizer's legacy
       // defaults/coercions can turn absent metadata into plausible values.
       const recovered = record.attack_type === "sniper" ? reusableSniperPayloads(savedRecord) : null;
-      if (record.results.some((result) => /[\r\n]/.test(String(result.payload ?? "")))) {
+      // Pitchfork's payloads are the lines of each result, one for each position.
+      const rows = record.pitchfork ? record.results.map((result) => String(result.payload ?? "").split("\n")) : null;
+      if (rows && (!rows.length || rows.some((row) => row.length !== record.marker_count || /\r/.test(row.join(""))))) {
+        throw new Error("The payloads of this saved run cannot be read back. Its results still show.");
+      }
+      if (!rows && record.results.some((result) => /[\r\n]/.test(String(result.payload ?? "")))) {
         throw new Error("A saved payload contains a line break and cannot be restored into the one-payload-per-line editor.");
       }
       const requestText = buildEditableRawRequest(record.template);
@@ -22267,7 +22325,9 @@ async function readFuzzerSavedRun(action) {
       const partialNotice = originalCount != null && payloads.length < originalCount
         ? `\n\nOnly ${payloads.length} of its ${originalCount} payloads were saved.`
         : "";
-      const payloadsText = payloads.join("\n") + (payloads.at(-1) === "" ? "\n" : "");
+      const textOf = (list) => list.join("\n") + (list.at(-1) === "" ? "\n" : "");
+      const payloadsText = !rows ? textOf(payloads)
+        : rows[0].reduce((text, _, at) => SniperFuzzerWorkflow.withPayloadList(text, at, textOf(rows.map((row) => row[at]))), "");
       if (new TextEncoder().encode(requestText).length > 2 * 1024 * 1024
         || new TextEncoder().encode(payloadsText).length > 4 * 1024 * 1024 || payloads.length > 5000) {
         throw new Error("This saved run is too large for the editors. Your draft was not replaced.");
@@ -22283,7 +22343,7 @@ async function readFuzzerSavedRun(action) {
           state.fuzzerBaseRequest = baseRequest;
           state.fuzzerRequestText = requestText;
           state.fuzzerPayloadsText = payloadsText;
-          if (record.attack_type) state.fuzzerAttackType = record.attack_type;
+          if (record.attack_type) state.fuzzerAttackType = record.pitchfork ? "pitchfork" : record.attack_type;
           if (typeof record.url_encode === "boolean") state.fuzzerUrlEncode = record.url_encode;
           if (record.concurrency) state.fuzzerConcurrency = record.concurrency;
           const { min_ms: min, max_ms: max } = record.delay || {};
@@ -22415,7 +22475,7 @@ function renderFuzzerResultsVirtual() {
     rows.push(`
       <tr class="fuzzer-result-row${selectedClass}${matchedClass}" data-transaction-id="${escapeHtml(result.transaction_id || "")}" data-result-index="${resultIndex}" data-row-index="${rowIndex}" data-source-index="${sourceIndex}">
         <td>${resultIndex + 1}</td>
-        <td class="cell-url">${result.position != null && (state.fuzzerAttackRecord?.marker_count || 0) > 1 ? `<span class="fuzzer-position">§${Number(result.position) + 1}</span> ` : ""}${escapeHtml(result.payload)}</td>
+        <td class="cell-url">${result.position != null && (state.fuzzerAttackRecord?.marker_count || 0) > 1 ? `<span class="fuzzer-position">§${Number(result.position) + 1}</span> ` : ""}${escapeHtml(state.fuzzerAttackRecord?.pitchfork ? result.payload.replaceAll("\n", " · ") : result.payload)}</td>
         <td>${result.note ? "Error" : escapeHtml(formatStatus(result.status))}</td>
         <td>${result.duration_ms == null ? "-" : `${result.duration_ms} ms`}</td>
         <td>${escapeHtml(formatSize(result.response_bytes))}</td>
@@ -23502,6 +23562,12 @@ function fuzzerPayloadTextWithinLimits(text, payloads) {
   return payloads;
 }
 
+// What the draft's text gives an attack: a list, or Pitchfork's list of them.
+function fuzzerPayloadsOf(text) {
+  const lists = SniperFuzzerWorkflow.payloadLists(text).map(splitFuzzerPayloadLines);
+  return state.fuzzerAttackType === "pitchfork" ? lists : lists[0];
+}
+
 function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   if (!raw.trim()) throw new Error("Paste a request first.");
   if (new TextEncoder().encode(raw).length > 2 * 1024 * 1024) throw new Error("Request editor text cannot exceed 2 MiB.");
@@ -23509,7 +23575,7 @@ function fuzzerSetupPreflight(raw = fuzzerRequestTextForAction()) {
   const payloadText = state.fuzzerPayloadsText || "";
   if (new TextEncoder().encode(payloadText).length > 4 * 1024 * 1024) throw new Error("Payload editor text, including line separators, cannot exceed 4 MiB.");
   if (fuzzerPayloadCount(payloadText) > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
-  const payloads = splitFuzzerPayloadLines(payloadText);
+  const payloads = fuzzerPayloadsOf(payloadText);
   const target = activeFuzzerTargetForRequest(raw);
   const httpVersion = replayHttpVersionFromText(raw) || template.http_version || undefined;
   const replaceRules = jsonArray(state.matchReplaceSavedRules).some((rule) => rule.enabled && rule.scope !== "response"
@@ -23674,7 +23740,12 @@ function renderFuzzerSetup() {
   const attackType = fuzzerSetupNode("fuzzerAttackType");
   const urlEncode = fuzzerSetupNode("fuzzerUrlEncode");
   const concurrency = fuzzerSetupNode("fuzzerConcurrency");
-  if (attackType) { attackType.value = state.fuzzerAttackType || "sniper"; attackType.disabled = busy; }
+  if (attackType) {
+    const pitchfork = [...attackType.options || []].find((option) => option.value === "pitchfork");
+    if (pitchfork) pitchfork.hidden = state.fuzzerAttackType !== "pitchfork" && !(model?.markerCount > 1);
+    attackType.value = state.fuzzerAttackType || "sniper";
+    attackType.disabled = busy;
+  }
   if (urlEncode) { urlEncode.checked = state.fuzzerUrlEncode !== false; urlEncode.disabled = busy; }
   if (concurrency) { concurrency.value = String(state.fuzzerConcurrency || 4); concurrency.disabled = busy; }
   for (const [id, field] of [["fuzzerDelay", "fuzzerDelayText"], ["fuzzerStopMatch", "fuzzerStopMatchText"]]) {
@@ -23694,7 +23765,8 @@ function renderFuzzerSetup() {
   renderFuzzerMarkerControl();
   const positions = fuzzerSetupNode("fuzzerPositionCount");
   if (positions) positions.textContent = model ? `${model.markerCount} position${model.markerCount === 1 ? "" : "s"}` : raw.trim() ? "— positions" : "0 positions";
-  const payloadCount = fuzzerPayloadCount(state.fuzzerPayloadsText || "");
+  renderFuzzerPayloadLists(raw, model?.markerCount);
+  const payloadCount = fuzzerPayloadCount(fuzzerPayloadListText());
   const payloadLabel = fuzzerSetupNode("fuzzerPayloadCount");
   if (payloadLabel) payloadLabel.textContent = payloadCount.toLocaleString();
   const clearButton = fuzzerSetupNode("fuzzerClearMarkersButton");
@@ -23726,7 +23798,8 @@ function renderFuzzerSetup() {
   }
   const destination = typeof model.effectiveTarget === "string" ? model.effectiveTarget : JSON.stringify(model.effectiveTarget);
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
-  summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}`;
+  summary.textContent = `${model.requestCount.toLocaleString()} request${model.requestCount === 1 ? "" : "s"}${
+    model.shortest == null || !model.requestCount ? "" : ` · the list of §${model.shortest + 1} ends first`}`;
   if (targetSummary) {
     // The scheme is in the menu beside it. A connection to another host than
     // the Host header names shows its whole address.
@@ -23923,11 +23996,12 @@ function applyFuzzerPayloadList(payloads, mode = "append") {
   if (state.fuzzerRunning) throw new Error("Wait for the current run to finish before loading payloads.");
   const incoming = SniperFuzzerWorkflow.validatePayloads(payloads);
   if (!incoming.valid) throw new Error(incoming.errors.join(" "));
-  const existing = mode === "replace" || !state.fuzzerPayloadsText ? [] : fuzzerPayloadTextWithinLimits(state.fuzzerPayloadsText);
+  const shown = fuzzerPayloadListText();
+  const existing = mode === "replace" || !shown ? [] : fuzzerPayloadTextWithinLimits(shown);
   if (existing.length + payloads.length > 5000) throw new Error("Fuzzer payload count cannot exceed 5000.");
   const next = [...existing, ...payloads];
-  const text = SniperFuzzerWorkflow.payloadText(next);
-  fuzzerPayloadTextWithinLimits(text, next);
+  const text = fuzzerPayloadsTextWith(SniperFuzzerWorkflow.payloadText(next));
+  fuzzerPayloadTextWithinLimits(text);
   // An explicit list action supersedes a pending file even when its text is unchanged.
   state._fuzzerFileGeneration = (state._fuzzerFileGeneration || 0) + 1;
   updateFuzzerPayloadsText(text, { userEdit: true });
@@ -23938,7 +24012,7 @@ function applyFuzzerPayloadList(payloads, mode = "append") {
 // An empty list takes what was chosen; with payloads in it the person says what
 // becomes of them.
 function askFuzzerPayloadMode(incoming, load) {
-  const had = fuzzerPayloadCount(state.fuzzerPayloadsText || "");
+  const had = fuzzerPayloadCount(fuzzerPayloadListText());
   if (!had) return load("append");
   const sessionId = currentSessionId();
   const choose = (mode) => {
@@ -24048,10 +24122,11 @@ function initFuzzerSetupControls() {
   });
   fuzzerSetupNode("fuzzerAttackType")?.addEventListener("change", (event) => {
     if (!workspaceLoaded) return;
-    const value = event.target.value === "battering_ram" ? "battering_ram" : "sniper";
+    const value = ["battering_ram", "pitchfork"].includes(event.target.value) ? event.target.value : "sniper";
     // Setup edits retire pending replacements without hiding historical results.
     const changed = value !== (state.fuzzerAttackType || "sniper");
     state.fuzzerAttackType = value;
+    renderFuzzerPayloadsEditor();
     finishFuzzerOptionChange(changed);
   });
   fuzzerSetupNode("fuzzerUrlEncode")?.addEventListener("change", (event) => {
@@ -24637,8 +24712,9 @@ async function runFuzzerAttack() {
       return;
     }
 
-    const payloadsText = els.fuzzerPayloadsEditor.value;
-    const payloads = fuzzerPayloadTextWithinLimits(payloadsText);
+    const payloadsText = fuzzerPayloadsTextWith(els.fuzzerPayloadsEditor.value);
+    fuzzerPayloadTextWithinLimits(payloadsText);
+    const payloads = fuzzerPayloadsOf(payloadsText);
     if (new TextEncoder().encode(fuzzerReqText).length > 2 * 1024 * 1024) throw new Error("Request editor text cannot exceed 2 MiB.");
     const attackType = state.fuzzerAttackType || "sniper";
     const urlEncode = state.fuzzerUrlEncode !== false;
@@ -24663,7 +24739,7 @@ async function runFuzzerAttack() {
     if (!isCurrentFuzzerRun(runToken, sessionId)) return;
     if ((state.fuzzerDraftVersion || 0) !== draftVersion
       || fuzzerRequestTextForAction() !== fuzzerReqText
-      || els.fuzzerPayloadsEditor.value !== payloadsText
+      || fuzzerPayloadsTextWith(els.fuzzerPayloadsEditor.value) !== payloadsText
       || state.fuzzerSourceTransactionId !== sourceTransactionId
       || JSON.stringify(activeFuzzerTargetForRequest(fuzzerReqText)) !== JSON.stringify(target)) {
       state.fuzzerNotice = "The draft changed while preparing the run. Review it and click Start again; no requests were sent.";
@@ -24680,11 +24756,12 @@ async function runFuzzerAttack() {
         expected_active_session_id: expectedActiveSessionIdForWrite(sessionId),
         expected_workspace_revision: expectedWorkspaceRevision,
         template,
-        payloads,
+        payloads: setupCheck.payloadLists ? [] : payloads,
+        payload_lists: setupCheck.payloadLists || undefined,
         source_transaction_id: sourceTransactionId,
         http_version: httpVersion,
         target,
-        attack_type: attackType,
+        attack_type: setupCheck.payloadLists ? "battering_ram" : attackType,
         url_encode: urlEncode,
         concurrency,
         delay: controls.delay,

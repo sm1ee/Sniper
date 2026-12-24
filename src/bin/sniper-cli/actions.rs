@@ -60,6 +60,7 @@ const NOT_OFFERED: &[&str] = &[
 const NOT_TAKEN: &[&str] = &[
     "session_id",
     "file",
+    "files",
     "request_file",
     "response_file",
     "stdin",
@@ -251,6 +252,8 @@ pub(super) struct FuzzerRun {
     #[serde(default)]
     payloads: Vec<String>,
     #[serde(default)]
+    payload_lists: Vec<Vec<String>>,
+    #[serde(default)]
     one_at_a_time: bool,
     url_encode: Option<bool>,
     concurrency: Option<u8>,
@@ -354,6 +357,7 @@ pub(super) fn tool_list() -> Vec<Value> {
                 "tab": number("Use the request in this Replay tab."),
                 "positions": texts("Text of the request with § around the value to replace, such as GET /orders/§1002§. Each must be in the request exactly once."),
                 "payloads": texts("The values to put in."),
+                "payload_lists": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "In place of payloads: a list for each position, in their order. The first request takes the first value of each list, and so on until the shortest list ends. For pairs, such as a user and the password that goes with it." },
                 "one_at_a_time": { "type": "boolean", "description": "With several positions, change one and leave the others as they are. Otherwise all take the same value." },
                 "url_encode": { "type": "boolean", "description": "Whether to percent-encode values that go into the URL or a form body. Elsewhere, JSON and headers too, they go in as they are. On unless false." },
                 "concurrency": number("Requests at the same time. 1 unless given."),
@@ -786,14 +790,17 @@ impl Tools {
         Ok(made)
     }
 
-    pub(super) async fn fuzzer_run(&self, run: FuzzerRun) -> Result<String> {
+    pub(super) async fn fuzzer_run(&self, mut run: FuzzerRun) -> Result<String> {
         if let Some(id) = run.attack {
             let record = self.attack(id).await?;
             self.step_at("Read the Fuzzer", Some("fuzzer")).await;
             return self.attack_text(&record, run.from.unwrap_or(0)).await;
         }
-        if run.positions.is_empty() || run.payloads.is_empty() {
-            bail!("give `positions` and `payloads`");
+        if run.positions.is_empty() || run.payloads.is_empty() == run.payload_lists.is_empty() {
+            bail!("give `positions`, and `payloads` or `payload_lists`");
+        }
+        if !run.payload_lists.is_empty() && run.payload_lists.len() != run.positions.len() {
+            bail!("give `payload_lists` one list for each of `positions`");
         }
         if run.positions.iter().any(|text| text.contains(HIDDEN)) {
             bail!("a hidden value cannot be a position");
@@ -806,6 +813,10 @@ impl Tools {
         unseen.0.extend(self.secrets.lock().unwrap().known());
         let head = text.find("\n\n").unwrap_or(text.len());
         let text = mark(&text, &unseen.blank(&text, head), &run.positions)?;
+        // The server counts positions from the start of the request.
+        let mut lists: Vec<_> = run.positions.iter().zip(run.payload_lists).collect();
+        lists.sort_by_key(|(position, _)| text.find(position.as_str()));
+        run.payload_lists = lists.into_iter().map(|(_, list)| list).collect();
         let template = parse_fuzzer_template(&text, Some(&going.request))?;
         let payload = FuzzerRunPayload {
             session_id: Some(self.session),
@@ -813,6 +824,7 @@ impl Tools {
             expected_workspace_revision: None,
             template: template.request.clone(),
             payloads: run.payloads.clone(),
+            payload_lists: run.payload_lists.clone(),
             source_transaction_id: source,
             http_version: template.http_version,
             target: going.target.clone(),
@@ -835,6 +847,7 @@ impl Tools {
                 true => sniper::fuzzer::FuzzerAttackType::Sniper,
                 false => sniper::fuzzer::FuzzerAttackType::BatteringRam,
             },
+            pitchfork: !run.payload_lists.is_empty(),
             url_encode: payload.url_encode,
             concurrency: payload.concurrency.into(),
             delay: run.delay_ms.map_or(String::new(), |ms| ms.to_string()),
@@ -868,7 +881,11 @@ impl Tools {
                     .as_ref()
                     .map(|_| fuzzer_target_request_authority_for_request(&going.request));
                 fuzzer.request_text = text.clone();
-                fuzzer.payloads_text = run.payloads.join("\n");
+                let lists: Vec<_> = run.payload_lists.iter().map(|it| it.join("\n")).collect();
+                fuzzer.payloads_text = match lists.is_empty() {
+                    true => run.payloads.join("\n"),
+                    false => sniper::fuzzer::join_payload_lists(&lists),
+                };
                 fuzzer.options = Some(options.clone());
                 fuzzer.notice.clear();
                 fuzzer.attack_record_id = Some(record.id);
@@ -938,6 +955,7 @@ impl Tools {
                 request.as_deref().unwrap_or("-"),
                 match result.position {
                     Some(at) => format!("position {}: {}", at + 1, cut(&result.payload, 200)),
+                    None if record.pitchfork => cut(&result.payload.replace('\n', " + "), 200),
                     None => cut(&result.payload, 200),
                 },
                 status.as_deref().unwrap_or("no response"),

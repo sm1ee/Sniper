@@ -143,6 +143,14 @@ const SHOWN: [fn(&str) -> String; 5] = [
     },
 ];
 
+/// A payload, and each of Pitchfork's, which are its lines.
+fn parts(payload: &str) -> impl Iterator<Item = &str> {
+    let lines = payload
+        .split('\n')
+        .filter(|line| line.len() < payload.len());
+    std::iter::once(payload).chain(lines)
+}
+
 /// Where each redirect goes, with `§` in the payload's place.
 fn redirects(
     results: &[FuzzerAttackResult],
@@ -151,7 +159,7 @@ fn redirects(
     let shown = |at: usize| {
         SHOWN[..3]
             .iter()
-            .map(move |show| show(&results[at].payload))
+            .flat_map(move |show| parts(&results[at].payload).map(show))
     };
     let found: Vec<(usize, &str)> = heads
         .iter()
@@ -210,7 +218,13 @@ fn alike_sizes(
             .step_by(group.len() / 1_000 + 1)
             .collect();
         let size = |at: usize| results[at].response_bytes as i64;
-        let shown = |show: fn(&str) -> String, at: usize| show(&results[at].payload).len() as i64;
+        let shown = |show: fn(&str) -> String, part: usize, at: usize| {
+            parts(&results[at].payload)
+                .nth(part)
+                .map_or(0, |payload| show(payload).len() as i64)
+        };
+        let most_parts = group.iter().map(|at| parts(&results[*at].payload).count());
+        let most_parts = most_parts.max().unwrap_or_default();
         let most_alike = |sizes: &mut dyn Iterator<Item = i64>| {
             alike(sizes.enumerate())
                 .iter()
@@ -220,21 +234,22 @@ fn alike_sizes(
         // Among sizes that all differ, fewer than a tenth agree by chance.
         let by_chance = Some(sample.len() / 10);
         let mut most = most_alike(&mut sample.iter().map(|at| size(*at))).max(by_chance);
-        let mut way = (SHOWN[0], 0);
-        for show in SHOWN {
-            let lengths: Vec<i64> = sample.iter().map(|at| shown(show, *at)).collect();
+        let mut way = (SHOWN[0], 0, 0);
+        let ways = (0..most_parts).flat_map(|part| SHOWN.map(|show| (show, part)));
+        for (show, part) in ways {
+            let lengths: Vec<i64> = sample.iter().map(|at| shown(show, part, *at)).collect();
             for times in 1..=MOST_TIMES_SHOWN {
                 let without = sample.iter().zip(&lengths);
                 let count = most_alike(&mut without.map(|(at, length)| size(*at) - times * length));
                 if count > most {
-                    (way, most) = ((show, times), count);
+                    (way, most) = ((show, part, times), count);
                 }
             }
         }
-        let (show, times) = way;
+        let (show, part, times) = way;
         let own: Vec<i64> = group
             .iter()
-            .map(|at| size(*at) - times * shown(show, *at))
+            .map(|at| size(*at) - times * shown(show, part, *at))
             .collect();
         // Three times how far the nearest quarter is from the middle: none
         // when the sizes repeat, so that one more byte is seen there.
@@ -389,6 +404,14 @@ mod tests {
             if at % 3 == 1 {
                 result.response_bytes += result.payload.len();
             }
+        }
+        results[10].response_bytes += 7;
+        assert_eq!(odd_ones(&oddness(&results, &[])), [10]);
+
+        // Of Pitchfork's payloads the page shows the first.
+        let mut results = attack(&payloads(300), |payload| 1_000 + payload.len());
+        for (at, result) in results.iter_mut().enumerate() {
+            result.payload += &format!("\n{}", "p".repeat(at * 7 % 12));
         }
         results[10].response_bytes += 7;
         assert_eq!(odd_ones(&oddness(&results, &[])), [10]);

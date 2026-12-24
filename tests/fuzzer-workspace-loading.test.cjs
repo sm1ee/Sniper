@@ -51,7 +51,8 @@ function fixture() {
     _websocketSummaryMutationById: new Map(), _websocketSummaryEventTimer: null,
     _websocketSummaryEventBuffer: new Map(), _lastWebsocketFallbackPoll: 0, _lastWebsocketPageRefreshAt: 0,
   });
-  for (const name of ['renderFuzzer', 'renderFuzzerPayloadsEditor', 'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget',
+  f.context.SniperFuzzerWorkflow = require('../web/fuzzer-workflow.js');
+  for (const name of ['shownFuzzerPayloadList', 'fuzzerPayloadListText', 'fuzzerPayloadsTextWith', 'renderFuzzer', 'renderFuzzerPayloadsEditor', 'updateFuzzerRequestText', 'followFuzzerRequestEdit', 'urlTargetOfEdit', 'requestUrlTarget',
     'updateFuzzerPayloadsText', 'markFuzzerDraftChanged', 'loadWorkspaceState',
     'applyWorkspaceState', 'reloadSessionWorkspace', 'resetSessionScopedUiState', 'fuzzerBodyIsBinary', 'fuzzerShownText', 'fuzzerStoredText', 'fuzzerDraftShowsBytes']) {
     vm.runInContext(source(name), f.context);
@@ -209,10 +210,10 @@ test('loading setup disables marker, file, preset, range, options and Start cont
     parseFuzzerRequestTemplate: () => ({}),
     fuzzerSetupPreflight: () => ({ valid: true, markerCount: 1, payloadCount: 1, requestCount: 1, warnings: [], errors: [] }),
     fuzzerPayloadCount: () => 1, escapeHtml: value => value,
-    SniperFuzzerWorkflow: { candidates: () => [{ label: 'value' }], clearRequestPositions: () => 'clear' },
+    SniperFuzzerWorkflow: { ...require('../web/fuzzer-workflow.js'), candidates: () => [{ label: 'value' }], clearRequestPositions: () => 'clear' },
     fuzzerPositionSelected: () => true,
   });
-  for (const name of ['renderFuzzerSetup', 'renderFuzzerMarkerControl']) vm.runInContext(source(name), f.context);
+  for (const name of ['renderFuzzerSetup', 'renderFuzzerPayloadLists', 'renderFuzzerMarkerControl']) vm.runInContext(source(name), f.context);
   f.context.workspaceLoaded = false; f.context.renderFuzzerSetup();
   for (const id of controls) assert.equal(nodes[id].disabled, true, id);
   assert.match(nodes.fuzzerPreflightNotice.textContent + nodes.fuzzerPreflightSummary.textContent, /Loading session/);

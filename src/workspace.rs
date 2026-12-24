@@ -180,6 +180,8 @@ pub struct ReplayTabState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FuzzerDraftOptions {
     pub attack_type: FuzzerAttackType,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pitchfork: bool,
     pub url_encode: bool,
     pub concurrency: usize,
     pub delay: String,

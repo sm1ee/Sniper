@@ -634,7 +634,8 @@ fn as_run(request: &EditableRequest) -> EditableRequest {
 }
 
 fn attack(body: &Value) -> Result<Act, String> {
-    let attack: FuzzerAttackPayload = read(body)?;
+    let mut attack: FuzzerAttackPayload = read(body)?;
+    let payloads = attack.take_payloads()?;
     let options = FuzzerAttackOptions {
         attack_type: attack.attack_type,
         url_encode: attack.url_encode,
@@ -643,8 +644,8 @@ fn attack(body: &Value) -> Result<Act, String> {
         stop_match: attack.stop_match,
         by_agent: true,
     };
-    let plan = plan_attack(&attack.template, attack.payloads, &options)
-        .map_err(|error| error.to_string())?;
+    let plan =
+        plan_attack(&attack.template, payloads, &options).map_err(|error| error.to_string())?;
     let (request, target) = (&attack.template, attack.target.as_ref());
     let sends = Destination::all(request, target);
     if sends.iter().any(Destination::is_filled_in) {
@@ -653,15 +654,21 @@ fn attack(body: &Value) -> Result<Act, String> {
     let request = &as_run(request);
     let (count, origin) = (plan.requests.len(), origin(request, target));
     let requests = if count == 1 { "request" } else { "requests" };
-    let payloads: Vec<_> = plan.payloads.iter().map(|value| cut(value, 60)).collect();
+    // Pitchfork's go together, one for each position.
+    let payloads = plan.payloads.iter().map(|payloads| {
+        let each: Vec<_> = payloads.iter().map(|value| cut(value, 60)).collect();
+        each.join(" + ")
+    });
+    let payloads: Vec<_> = payloads.collect();
     let detail = format!(
-        "{} {}\n{}{}\nPayloads ({}): {}\n{} at a time",
+        "{} {}\n{}{}\nPayloads ({}): {}\n{}{} at a time",
         request.method,
         cut(&request.path, VALUE),
         other_host(request, target).map_or(String::new(), |host| format!("{host}\n")),
         marked(request),
         payloads.len(),
         cut(&payloads.join(", "), VALUE),
+        plan.shortest.map_or(String::new(), |words| words + "\n"),
         options.concurrency,
     );
     Ok(Act::asks(

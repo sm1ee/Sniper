@@ -201,6 +201,13 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["showSessionViewMenu", "toggleSessionRowDetail"].includes(name))) {
     names = [...new Set([...names, "sessionRowDetailChoices"])];
   }
+  // The draft's text holds a list for each position, and the editor shows one.
+  const listCallers = ["renderFuzzerPayloadsEditor", "renderFuzzerSetup", "fuzzerSetupPreflight", "applyFuzzerPayloadList", "askFuzzerPayloadMode", "runFuzzerAttack"];
+  if (names.some(name => listCallers.includes(name))) {
+    names = [...new Set([...names, ...["shownFuzzerPayloadList", "fuzzerPayloadListText", "fuzzerPayloadsTextWith", "fuzzerPayloadsOf",
+      "splitFuzzerPayloadLines", "renderFuzzerPayloadLists", "renderFuzzerPayloadsEditor"].filter(name => !(name in globals))])];
+  }
+  if (names.some(name => [...listCallers, "readFuzzerSavedRun"].includes(name))) context.SniperFuzzerWorkflow ??= require("../web/fuzzer-workflow.js");
   // Parts of the Fuzzer and of Sequence that other parts of them call.
   for (const [callers, called] of [
     [["visibleFuzzerResults", "renderFuzzerResultsVirtual"], ["fuzzerResultOdd", "fuzzerResultMetric"]],

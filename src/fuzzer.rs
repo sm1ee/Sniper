@@ -104,6 +104,8 @@ fn has_base64_body_positions(request: &EditableRequest) -> bool {
 }
 
 /// How payloads fill the positions, as Burp Intruder and Caido Automate name it.
+/// Pitchfork is no variant: a build that predates it would set aside a file
+/// with one. It is `BatteringRam` with `pitchfork` beside it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FuzzerAttackType {
@@ -112,6 +114,51 @@ pub enum FuzzerAttackType {
     /// Every position takes the same payload at once.
     #[default]
     BatteringRam,
+}
+
+/// The payloads of an attack: one list for every position, or Pitchfork's, a
+/// list for each position. Request 1 takes the first of each, and the attack
+/// ends with the shortest list.
+pub enum FuzzerPayloads {
+    One(Vec<String>),
+    PerPosition(Vec<Vec<String>>),
+}
+
+impl From<Vec<String>> for FuzzerPayloads {
+    fn from(payloads: Vec<String>) -> Self {
+        Self::One(payloads)
+    }
+}
+
+/// The line between two lists in the draft's text of payloads. The other ways to
+/// attack take the first list. A build that predates Pitchfork shows this line
+/// among the payloads, and keeps it.
+pub const NEXT_LIST: &str = "§ next position §";
+
+/// The lists in the draft's text of payloads, each a text of lines.
+pub fn payload_lists(text: &str) -> impl Iterator<Item = &str> {
+    static DIVIDER: LazyLock<String> = LazyLock::new(|| format!("\n{NEXT_LIST}\n"));
+    text.split(DIVIDER.as_str())
+}
+
+pub fn join_payload_lists<T: AsRef<str>>(lists: &[T]) -> String {
+    let lists: Vec<&str> = lists.iter().map(AsRef::as_ref).collect();
+    lists.join(&format!("\n{NEXT_LIST}\n"))
+}
+
+/// Which list ends a Pitchfork attack before the others do, in words.
+pub fn shortest_list(lists: &[Vec<String>]) -> Option<String> {
+    let (at, shortest) = (lists.iter().enumerate()).min_by_key(|(_, list)| list.len())?;
+    lists
+        .iter()
+        .any(|list| list.len() > shortest.len())
+        .then(|| {
+            let payloads = count_of(shortest.len(), "payload");
+            format!(
+                "The list of position {} ends first, after {payloads}.",
+                at + 1
+            )
+        })
 }
 
 /// The requests of an attack in sending order: for Sniper the position and
@@ -144,6 +191,7 @@ pub enum FuzzerAttackStatus {
 pub struct FuzzerAttackResult {
     #[serde(default)]
     pub index: usize,
+    /// Pitchfork's, one for each position, are lines of it.
     #[serde(default)]
     pub payload: String,
     pub transaction_id: Option<Uuid>,
@@ -284,6 +332,8 @@ pub struct FuzzerAttackRecord {
     pub notes: Vec<String>,
     #[serde(default)]
     pub attack_type: FuzzerAttackType,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pitchfork: bool,
     #[serde(default)]
     pub url_encode: bool,
     /// Requests the attack sends; records from before it was kept say 0.
@@ -360,7 +410,11 @@ pub struct FuzzerAttackPayload {
     #[serde(default)]
     pub expected_workspace_revision: Option<u64>,
     pub template: EditableRequest,
+    #[serde(default)]
     pub payloads: Vec<String>,
+    /// Pitchfork: a list for each position, in place of `payloads`.
+    #[serde(default)]
+    pub payload_lists: Vec<Vec<String>>,
     pub source_transaction_id: Option<Uuid>,
     pub http_version: Option<String>,
     pub target: Option<RequestTargetOverride>,
@@ -375,6 +429,21 @@ pub struct FuzzerAttackPayload {
     pub delay: Option<FuzzerDelay>,
     #[serde(default)]
     pub stop_match: Option<FuzzerStopMatch>,
+}
+
+impl FuzzerAttackPayload {
+    /// Its payloads, taken out of it.
+    pub fn take_payloads(&mut self) -> std::result::Result<FuzzerPayloads, String> {
+        let lists = std::mem::take(&mut self.payload_lists);
+        let payloads = std::mem::take(&mut self.payloads);
+        if lists.is_empty() {
+            return Ok(FuzzerPayloads::One(payloads));
+        }
+        if !payloads.is_empty() || self.attack_type == FuzzerAttackType::Sniper {
+            return Err("payload_lists is Pitchfork: it goes without payloads and without attack_type sniper.".to_string());
+        }
+        Ok(FuzzerPayloads::PerPosition(lists))
+    }
 }
 
 fn one() -> usize {
@@ -797,16 +866,19 @@ impl FuzzerAttackRecord {
 /// position, the payload limits, and at most `MAX_FUZZER_REQUESTS` requests.
 pub(crate) struct AttackPlan {
     pub positions: usize,
-    pub payloads: Vec<String>,
+    /// What goes into a request: one payload, or one for each position.
+    pub payloads: Vec<Vec<String>>,
     pub requests: Vec<(Option<usize>, usize)>,
+    /// Which list of Pitchfork's ends the attack before the others do.
+    pub shortest: Option<String>,
 }
 
 pub(crate) fn plan_attack(
     template: &EditableRequest,
-    payloads: Vec<String>,
+    payloads: impl Into<FuzzerPayloads>,
     options: &FuzzerAttackOptions,
 ) -> Result<AttackPlan> {
-    let positions = count_request_markers(template);
+    let positions = count_positions(template);
     if positions == 0 {
         return Err(anyhow!(
             "Mark at least one position: choose a value and mark it, or write §value§ or $payload$ in the request."
@@ -817,11 +889,35 @@ pub(crate) fn plan_attack(
     if has_base64_body_positions(template) {
         base64_body_parts(&template.body)?;
     }
-    let payloads = normalize_payloads(payloads);
+    let mut shortest = None;
+    let payloads: Vec<Vec<String>> = match payloads.into() {
+        FuzzerPayloads::One(payloads) => {
+            let payloads = normalize_payloads(payloads);
+            validate_fuzzer_payloads(&payloads)?;
+            payloads.into_iter().map(|payload| vec![payload]).collect()
+        }
+        FuzzerPayloads::PerPosition(lists) => {
+            if lists.len() != positions {
+                return Err(anyhow!(
+                    "Pitchfork takes one list for each position: {}, {}.",
+                    count_of(positions, "position"),
+                    count_of(lists.len(), "list")
+                ));
+            }
+            let lists: Vec<_> = lists.into_iter().map(normalize_payloads).collect();
+            if let Some(at) = lists.iter().position(Vec::is_empty) {
+                return Err(anyhow!("Position {} has no payloads", at + 1));
+            }
+            validate_fuzzer_payloads(&lists.concat())?;
+            shortest = shortest_list(&lists);
+            let rows = lists.iter().map(Vec::len).min().unwrap_or_default();
+            let row = |at: usize| lists.iter().map(|list| list[at].clone()).collect();
+            (0..rows).map(row).collect()
+        }
+    };
     if payloads.is_empty() {
         return Err(anyhow!("Fuzzer needs at least one payload"));
     }
-    validate_fuzzer_payloads(&payloads)?;
     validate_fuzzer_expanded_request_budget(
         template,
         &payloads,
@@ -839,6 +935,7 @@ pub(crate) fn plan_attack(
         positions,
         payloads,
         requests,
+        shortest,
     })
 }
 
@@ -863,12 +960,14 @@ pub async fn start_attack(
     state: Arc<AppState>,
     session: Arc<crate::session::SessionContext>,
     template: EditableRequest,
-    payloads: Vec<String>,
+    payloads: impl Into<FuzzerPayloads>,
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
     target: Option<RequestTargetOverride>,
     options: FuzzerAttackOptions,
 ) -> std::result::Result<FuzzerAttackRecord, FuzzerStartError> {
+    let payloads = payloads.into();
+    let pitchfork = matches!(payloads, FuzzerPayloads::PerPosition(_));
     if !(1..=MAX_FUZZER_CONCURRENCY).contains(&options.concurrency) {
         return Err(FuzzerStartError::Invalid(format!(
             "Concurrency is 1–{MAX_FUZZER_CONCURRENCY} requests at once."
@@ -938,6 +1037,7 @@ pub async fn start_attack(
         results: Vec::new(),
         notes: Vec::new(),
         attack_type: options.attack_type,
+        pitchfork,
         url_encode: options.url_encode,
         planned: plan.requests.len(),
         concurrency: options.concurrency,
@@ -1025,7 +1125,7 @@ struct AttackRun {
     session: Arc<crate::session::SessionContext>,
     id: Uuid,
     template: EditableRequest,
-    payloads: Vec<String>,
+    payloads: Vec<Vec<String>>,
     source_transaction_id: Option<Uuid>,
     http_version: Option<String>,
     target: Option<RequestTargetOverride>,
@@ -1174,10 +1274,10 @@ impl AttackRun {
         payload: usize,
         cancel: &mut watch::Receiver<bool>,
     ) -> Option<FuzzerAttackResult> {
-        let payload_text = &self.payloads[payload];
+        let payloads: Vec<&str> = self.payloads[payload].iter().map(String::as_str).collect();
         let mut result = FuzzerAttackResult {
             index,
-            payload: payload_text.clone(),
+            payload: payloads.join("\n"),
             transaction_id: None,
             status: None,
             duration_ms: None,
@@ -1189,7 +1289,7 @@ impl AttackRun {
         };
         let request = match build_request_with(
             &self.template,
-            payload_text,
+            &payloads,
             position,
             self.url_encode,
             self.sets_length,
@@ -1292,7 +1392,7 @@ fn end_record(record: &mut FuzzerAttackRecord, stopped: bool) {
     };
 }
 
-fn count_request_markers(request: &EditableRequest) -> usize {
+pub fn count_positions(request: &EditableRequest) -> usize {
     let mut count = count_markers(&request.method)
         + count_markers(&request.path)
         + count_markers(&request.body);
@@ -1349,13 +1449,16 @@ fn validate_fuzzer_payloads(payloads: &[String]) -> Result<()> {
 
 fn validate_fuzzer_expanded_request_budget(
     template: &EditableRequest,
-    payloads: &[String],
+    payloads: &[Vec<String>],
     attack_type: FuzzerAttackType,
     url_encode: bool,
 ) -> Result<()> {
     let budget = RequestExpansionBudget::new(template, url_encode);
-    for (index, payload) in payloads.iter().enumerate() {
-        let request_bytes = budget.max_size(payload.len(), attack_type);
+    for (index, payloads) in payloads.iter().enumerate() {
+        let request_bytes = match payloads.as_slice() {
+            [payload] => budget.max_size(payload.len(), attack_type),
+            payloads => budget.size_of_each(payloads),
+        };
         if request_bytes > MAX_FUZZER_EXPANDED_REQUEST_BYTES {
             return Err(anyhow!(
                 "Fuzzer payload {index} expands the request to an estimated {request_bytes} bytes, above the {MAX_FUZZER_EXPANDED_REQUEST_BYTES} byte limit"
@@ -1436,6 +1539,14 @@ impl RequestExpansionBudget {
         }
     }
 
+    /// With a payload of its own in each position.
+    fn size_of_each(&self, payloads: &[String]) -> usize {
+        let each = self.positions.iter().zip(payloads);
+        each.fold(self.unmarked, |bytes, ((_, multiplier), payload)| {
+            bytes.saturating_add(payload.len().saturating_mul(*multiplier))
+        })
+    }
+
     fn max_size(&self, payload_len: usize, attack_type: FuzzerAttackType) -> usize {
         match attack_type {
             FuzzerAttackType::BatteringRam => self.size(payload_len, None),
@@ -1481,32 +1592,40 @@ pub(crate) fn build_request(
     position: Option<usize>,
     url_encode: bool,
 ) -> Result<EditableRequest> {
-    build_request_with(template, payload, position, url_encode, true)
+    build_request_with(template, &[payload], position, url_encode, true)
 }
 
+/// `payloads` is one payload, or Pitchfork's, one for each position.
 /// `sets_length`: whether Content-Length follows the body, as in the editors.
 fn build_request_with(
     template: &EditableRequest,
-    payload: &str,
+    payloads: &[&str],
     position: Option<usize>,
     url_encode: bool,
     sets_length: bool,
 ) -> Result<EditableRequest> {
-    let (mut in_url, mut in_body) = (Cow::from(payload), Cow::from(payload));
-    if url_encode {
-        in_url = encode_url_payload(payload).into();
-        if template.has_form_body() {
-            in_body = encode_form_payload(payload).into();
-        }
+    let encoded = |encode: fn(&str) -> String, encodes: bool| -> Vec<Cow<'_, str>> {
+        let payloads = payloads.iter().copied();
+        let payloads = payloads.map(|payload| match encodes {
+            true => encode(payload).into(),
+            false => payload.into(),
+        });
+        payloads.collect()
+    };
+    let as_it_is = encoded(str::to_string, false);
+    let in_url = encoded(encode_url_payload, url_encode);
+    let in_body = encoded(encode_form_payload, url_encode && template.has_form_body());
+    fn at<'a>(payloads: &'a [Cow<'_, str>], position: usize) -> &'a str {
+        payloads.get(position).unwrap_or(&payloads[0])
     }
     let mut next = 0usize;
-    let mut fill = |value: &str, payload: &str| -> String {
+    let mut fill = |value: &str, payloads: &[Cow<'_, str>]| -> String {
         MARKER_REGEX
             .replace_all(value, |captures: &regex::Captures<'_>| {
                 let here = next;
                 next += 1;
                 if position.is_none_or(|position| position == here) {
-                    payload.to_string()
+                    at(payloads, here).to_string()
                 } else {
                     captures
                         .get(1)
@@ -1516,14 +1635,14 @@ fn build_request_with(
             .into_owned()
     };
     let mut request = template.clone();
-    request.method = fill(&request.method, payload);
+    request.method = fill(&request.method, &as_it_is);
     request.path = fill(&request.path, &in_url);
     if !has_literal_host_header(&request) {
-        request.host = fill(&request.host, payload);
+        request.host = fill(&request.host, &as_it_is);
     }
     for header in &mut request.headers {
-        header.name = fill(&header.name, payload);
-        header.value = fill(&header.value, payload);
+        header.name = fill(&header.name, &as_it_is);
+        header.value = fill(&header.value, &as_it_is);
     }
     request.body = if has_base64_body_positions(template) {
         // The payload goes into the bytes, and the whole body back to Base64.
@@ -1535,7 +1654,7 @@ fn build_request_with(
                     let here = next;
                     next += 1;
                     if position.is_none_or(|position| position == here) {
-                        bytes.extend_from_slice(in_body.as_bytes());
+                        bytes.extend_from_slice(at(&in_body, here).as_bytes());
                     } else {
                         bytes.extend(original);
                     }
@@ -1643,7 +1762,7 @@ mod tests {
             preview_truncated: false,
         };
 
-        assert_eq!(count_request_markers(&request), 4);
+        assert_eq!(count_positions(&request), 4);
         let applied = apply_payload_to_request(&request, "abc").unwrap();
         assert_eq!(applied.method, "abc");
         assert_eq!(applied.path, "/items/abc");
@@ -1702,7 +1821,7 @@ mod tests {
         };
         let payload = "$1-${jndi:ldap://x}-$ne";
 
-        assert_eq!(count_request_markers(&request), 4);
+        assert_eq!(count_positions(&request), 4);
         let applied = apply_payload_to_request(&request, payload).unwrap();
 
         assert_eq!(applied.host, format!("{payload}.example.com"));
@@ -1730,7 +1849,7 @@ mod tests {
     #[test]
     fn sniper_fills_one_position_and_keeps_every_other_original() {
         let template = query_template("/search?q=§test§&page=§1§");
-        assert_eq!(count_request_markers(&template), 2);
+        assert_eq!(count_positions(&template), 2);
         let first = build_request(&template, "x", Some(0), false).unwrap();
         assert_eq!(first.path, "/search?q=x&page=1");
         let second = build_request(&template, "x", Some(1), false).unwrap();
@@ -1848,7 +1967,7 @@ mod tests {
             STANDARD.encode(original),
             STANDARD.encode(after),
         ));
-        assert_eq!(count_request_markers(&template), 2);
+        assert_eq!(count_positions(&template), 2);
 
         let first = build_request(&template, "é", Some(0), false).unwrap();
         assert_eq!(
@@ -1969,7 +2088,7 @@ mod tests {
             body_encoding: BodyEncoding::Utf8,
             preview_truncated: false,
         };
-        assert!(validate_marker_count(count_request_markers(&request))
+        assert!(validate_marker_count(count_positions(&request))
             .unwrap_err()
             .to_string()
             .contains("positions"));
@@ -1977,7 +2096,7 @@ mod tests {
         let marker_count = (MAX_FUZZER_EXPANDED_REQUEST_BYTES / MAX_FUZZER_PAYLOAD_BYTES) + 1;
         assert!(marker_count <= MAX_FUZZER_MARKERS_PER_REQUEST);
         request.body = "$payload$".repeat(marker_count);
-        let payloads = vec!["x".repeat(MAX_FUZZER_PAYLOAD_BYTES)];
+        let payloads = vec![vec!["x".repeat(MAX_FUZZER_PAYLOAD_BYTES)]];
         assert!(validate_fuzzer_expanded_request_budget(
             &request,
             &payloads,
@@ -2012,7 +2131,7 @@ mod tests {
             preview_truncated: false,
         };
 
-        assert_eq!(count_request_markers(&request), 1);
+        assert_eq!(count_positions(&request), 1);
         let applied = apply_payload_to_request(&request, "demo").unwrap();
 
         assert_eq!(applied.headers[0].value, "header-demo.example.com");
@@ -2035,7 +2154,7 @@ mod tests {
             preview_truncated: false,
         };
 
-        assert_eq!(count_request_markers(&request), 0);
+        assert_eq!(count_positions(&request), 0);
         let options = FuzzerAttackOptions {
             attack_type: FuzzerAttackType::BatteringRam,
             url_encode: true,
@@ -2070,7 +2189,7 @@ mod tests {
         let payload = "d".repeat(MAX_FUZZER_PAYLOAD_BYTES);
         validate_fuzzer_expanded_request_budget(
             &request,
-            std::slice::from_ref(&payload),
+            &[vec![payload.clone()]],
             FuzzerAttackType::BatteringRam,
             false,
         )
@@ -2190,6 +2309,7 @@ mod tests {
         let transaction_id = Uuid::new_v4();
         let record = FuzzerAttackRecord {
             shown_value: None,
+            pitchfork: false,
             id,
             started_at,
             completed_at: started_at,
@@ -2423,7 +2543,7 @@ mod tests {
             Arc::clone(&state),
             Arc::clone(&session),
             local_template(addr, "/$payload$"),
-            (0..40).map(|index| index.to_string()).collect(),
+            (0..40).map(|index| index.to_string()).collect::<Vec<_>>(),
             None,
             None,
             None,
@@ -2468,6 +2588,98 @@ mod tests {
             40
         );
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    /// Pitchfork: request N has payload N of each list, each in its own place
+    /// and encoded for it, and the shortest list ends the attack.
+    #[tokio::test]
+    async fn pitchfork_sends_a_payload_of_each_list_until_the_shortest_ends() {
+        let addr = upstream(Duration::ZERO).await;
+        let (state, session, data_dir) = scratch_state("pitchfork").await;
+        let list = |words: &[&str]| {
+            words
+                .iter()
+                .map(|word| word.to_string())
+                .collect::<Vec<_>>()
+        };
+        let options = FuzzerAttackOptions {
+            attack_type: FuzzerAttackType::BatteringRam,
+            url_encode: true,
+            concurrency: 1,
+            delay: None,
+            stop_match: None,
+            by_agent: false,
+        };
+        let template = local_template(addr, "/login?user=§a§&password=$payload$&again=1");
+        let lists = vec![list(&["ann", "ben", "zoe"]), list(&["p&w", ""])];
+        let started = start_attack(
+            Arc::clone(&state),
+            Arc::clone(&session),
+            template.clone(),
+            FuzzerPayloads::PerPosition(lists),
+            None,
+            None,
+            None,
+            options.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((started.planned, started.payload_count), (2, 2));
+        let record = wait_for_end(&session, started.id).await;
+        let mut sent = Vec::new();
+        for result in &record.results {
+            let row = session.store.get(result.transaction_id.unwrap()).await;
+            sent.push((result.payload.clone(), row.unwrap().path.clone()));
+        }
+        sent.sort();
+        let row = |payload: &str, path: &str| (payload.to_string(), path.to_string());
+        assert_eq!(
+            sent,
+            [
+                row("ann\np&w", "/login?user=ann&password=p%26w&again=1"),
+                row("ben\n", "/login?user=ben&password=&again=1"),
+            ]
+        );
+        // An older Sniper reads the session: it knows the type, not the flag.
+        let kept = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            (&kept["attack_type"], &kept["pitchfork"]),
+            (
+                &serde_json::json!("battering_ram"),
+                &serde_json::json!(true)
+            )
+        );
+
+        let refused = |lists: Vec<Vec<String>>| {
+            let lists = FuzzerPayloads::PerPosition(lists);
+            plan_attack(&template, lists, &options)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            refused(vec![list(&["ann"])]),
+            "Pitchfork takes one list for each position: 2 positions, 1 list."
+        );
+        assert_eq!(
+            refused(vec![list(&["ann"]), Vec::new()]),
+            "Position 2 has no payloads"
+        );
+        let even = FuzzerPayloads::PerPosition(vec![list(&["ann"]), list(&["pw"])]);
+        assert_eq!(
+            plan_attack(&template, even, &options).unwrap().shortest,
+            None
+        );
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn a_draft_keeps_its_lists_in_one_text() {
+        let lists = ["ann\nben\n", "", "pw"];
+        let text = join_payload_lists(&lists);
+        assert_eq!(payload_lists(&text).collect::<Vec<_>>(), lists);
+        assert_eq!(payload_lists("ann\nben").collect::<Vec<_>>(), ["ann\nben"]);
+        assert_eq!(join_payload_lists(&["ann\nben"]), "ann\nben");
     }
 
     // Who follows an attack has the results before this one already.
@@ -2897,7 +3109,7 @@ mod tests {
             state,
             Arc::clone(&session),
             local_template(addr, "/$payload$"),
-            (0..4).map(|index| format!("p{index}")).collect(),
+            (0..4).map(|index| format!("p{index}")).collect::<Vec<_>>(),
             None,
             None,
             None,
@@ -3342,6 +3554,7 @@ mod tests {
         fn attack(id: &str) -> FuzzerAttackRecord {
             FuzzerAttackRecord {
                 shown_value: None,
+                pitchfork: false,
                 attack_type: Default::default(),
                 url_encode: false,
                 planned: 0,
@@ -3463,7 +3676,7 @@ mod tests {
         });
         for encoded in [false, true] {
             let payload = "é😀";
-            let actual_max = (0..count_request_markers(&template))
+            let actual_max = (0..count_positions(&template))
                 .map(|position| {
                     sizing_fields(
                         &build_request(&template, payload, Some(position), encoded).unwrap(),
@@ -3488,7 +3701,7 @@ mod tests {
         template.scheme = "http§literal§".into();
         let rendered = build_request(&template, "x", Some(0), false).unwrap();
         assert_eq!(rendered.scheme, template.scheme);
-        assert_eq!(count_request_markers(&template), 1);
+        assert_eq!(count_positions(&template), 1);
         assert!(
             RequestExpansionBudget::new(&template, false).max_size(1, FuzzerAttackType::Sniper)
                 >= sizing_fields(&rendered)
@@ -3697,7 +3910,7 @@ mod tests {
             session: Arc::clone(&session),
             id: Uuid::new_v4(),
             template,
-            payloads: vec![payload],
+            payloads: vec![vec![payload]],
             source_transaction_id: None,
             http_version: None,
             target: None,

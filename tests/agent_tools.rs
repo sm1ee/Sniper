@@ -3323,6 +3323,35 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
         .unwrap()
         .contains("/mine"));
 
+    // A list for each place, whatever order the places are named in.
+    let pairs = json!({
+        "request": 1, "positions": ["/§1002§", "/§orders§"],
+        "payload_lists": [["7", "8", "9"], ["carts", "bills"]],
+    });
+    let (card, told) = fixture
+        .asked(&tools, "fuzzer_run", pairs, Answer::Send)
+        .await;
+    let What::Allow { title, detail, .. } = card else {
+        panic!("{card:?}");
+    };
+    assert_eq!(
+        title,
+        format!("Send 2 Fuzzer requests to http://{}?", fixture.shop)
+    );
+    let detail = format!("{detail:?}");
+    assert!(detail.contains("carts + 7, bills + 8"), "{detail}");
+    assert!(
+        detail.contains("The list of position 1 ends first, after 2 payloads."),
+        "{detail}"
+    );
+    let told = told.unwrap();
+    assert!(told.contains("carts + 7 → 404"), "{told}");
+    let rows = fixture.get("/api/transactions").await.to_string();
+    assert!(
+        rows.contains("\"/carts/7\"") && rows.contains("\"/bills/8\""),
+        "{rows}"
+    );
+
     let hidden = format!("session=§{HIDDEN} 1]§");
     for (position, why) in [("§1003§", "has no"), (&*hidden, "hidden value")] {
         let error = tools

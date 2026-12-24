@@ -396,7 +396,7 @@ async fn an_attack_sends_its_payload_as_written() {
         TARGETS
             .iter()
             .map(|target| target[1..].to_string())
-            .collect(),
+            .collect::<Vec<_>>(),
         None,
         None,
         None,
