@@ -8733,14 +8733,14 @@ async fn drop_intercept_queue_item(
     // Info: what the person chose to do is no problem.
     let (title, about, action_label) = match kind {
         InterceptQueueKind::Request => {
-            if let Err(error) = session.intercepts.drop_request(id).await {
-                return Ok(intercept_action_error_status(&error).into_response());
+            if session.intercepts.drop_request(id).await.is_err() {
+                return Ok(there_is_no(kind.name(), id));
             }
             ("Request dropped", None, "request intercept drop")
         }
         InterceptQueueKind::Response => {
-            if let Err(error) = session.response_intercepts.drop_response(id).await {
-                return Ok(intercept_action_error_status(&error).into_response());
+            if session.response_intercepts.drop_response(id).await.is_err() {
+                return Ok(there_is_no(kind.name(), id));
             }
             (
                 "Response dropped",
@@ -8873,12 +8873,14 @@ async fn forward_intercept(
         .event_log
         .snapshot(Some(state.config.max_entries))
         .await;
-    if let Err(error) = session
+    // Its client can be gone by now: this has waited for a save of the session.
+    if session
         .intercepts
         .forward_from(id, request, payload_edited, by_agent)
         .await
+        .is_err()
     {
-        return intercept_action_error_status(&error).into_response();
+        return there_is_no("held request", id);
     }
     session
         .event_log
@@ -9319,12 +9321,13 @@ async fn forward_response_intercept(
         .event_log
         .snapshot(Some(state.config.max_entries))
         .await;
-    if let Err(error) = session
+    if session
         .response_intercepts
         .forward(id, intercept_record.response, payload_edited)
         .await
+        .is_err()
     {
-        return intercept_action_error_status(&error).into_response();
+        return there_is_no("held response", id);
     }
     session
         .event_log
@@ -10328,14 +10331,6 @@ async fn agent_step(
     state.agents.step(token, step);
     let session = ok_or_return!(resolve_read_session_for_optional_id(&state, of).await);
     Json(of.is_some() && session.workspace.is_shown()).into_response()
-}
-
-fn intercept_action_error_status(error: &anyhow::Error) -> StatusCode {
-    if error.to_string().contains("was not found") {
-        StatusCode::NOT_FOUND
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
-    }
 }
 
 fn sequence_run_error_status(error: &anyhow::Error) -> StatusCode {
@@ -22047,6 +22042,61 @@ mod tests {
             }
             other => panic!("expected forward resolution, got {other:?}"),
         }
+    }
+
+    // The call waits while the session is saved. A client that gave up by then
+    // made it an empty 500, and one that gave up before it a 404 with words.
+    #[tokio::test]
+    async fn a_client_that_leaves_before_its_request_is_let_go_makes_no_empty_error() {
+        let (state, data_dir) = test_state("sniper-held-client-left");
+        let session = state.session().await;
+        for forwards in [true, false] {
+            let record = InterceptRecord {
+                id: Uuid::new_v4(),
+                started_at: Utc::now(),
+                peer_addr: "127.0.0.1:12345".to_string(),
+                request: test_editable_request("/held"),
+                is_websocket: false,
+            };
+            let id = record.id;
+            let mut client = Box::pin(session.intercepts.enqueue(record));
+            assert!(futures_util::poll!(&mut client).is_pending());
+            let query = Query(super::SessionWriteQuery {
+                session_id: None,
+                expected_active_session_id: None,
+            });
+            let payload = serde_json::json!({ "request": test_editable_request("/held") });
+            let payload = serde_json::from_value(payload).unwrap();
+            let (state, path) = (State(state.clone()), Path(id.to_string()));
+            let mut action: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>> =
+                match forwards {
+                    true => Box::pin(super::forward_intercept(
+                        state,
+                        path,
+                        query,
+                        HeaderMap::new(),
+                        Json(payload),
+                    )),
+                    false => Box::pin(super::drop_intercept(state, path, query, None)),
+                };
+            let saving = session.mutation_guard().await;
+            for _ in 0..20 {
+                assert!(futures_util::poll!(&mut action).is_pending());
+                tokio::task::yield_now().await;
+            }
+            drop(client);
+            drop(saving);
+            let response = action.await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body).into_owned();
+            let wanted = format!("There is no held request {id}.");
+            assert_eq!((status, body), (StatusCode::NOT_FOUND, wanted));
+        }
+        drop(session);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]
