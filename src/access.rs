@@ -220,8 +220,13 @@ impl AccessStore {
     pub fn snapshot(&self) -> Vec<AccessCheck> {
         let mut checks = self.checks.lock().unwrap().clone();
         for AccessCheck { summary, .. } in &mut checks {
-            if let Some(count) = summary.left_out.remove(&LeftOut::NoText) {
-                *summary.left_out.entry(LeftOut::Method).or_default() += count;
+            for (new, known) in [
+                (LeftOut::NoText, LeftOut::Method),
+                (LeftOut::Guess, LeftOut::Duplicate),
+            ] {
+                if let Some(count) = summary.left_out.remove(&new) {
+                    *summary.left_out.entry(known).or_default() += count;
+                }
             }
         }
         checks

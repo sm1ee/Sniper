@@ -44,6 +44,8 @@ pub enum LeftOut {
     /// The URL has a key, or a code that works once.
     KeyInUrl,
     OutOfScope,
+    /// The Fuzzer, a scan or a check made it up, and it got nothing.
+    Guess,
     /// None of the chosen accounts can be asked there but its own.
     NoOtherAccount,
     /// It is no longer in History.
@@ -63,6 +65,7 @@ impl LeftOut {
             Self::NoSignIn => "without a sign-in",
             Self::KeyInUrl => "with a key in the URL",
             Self::OutOfScope => "outside Scope",
+            Self::Guess => "guessed by Sniper",
             Self::NoOtherAccount => "without another account",
             Self::Gone => "no longer in HTTP",
         }
@@ -323,6 +326,9 @@ impl Candidate {
         names.dedup();
         let group = path_group(path).unwrap_or_else(|| path.to_string());
         let good = matches!(record.status, Some(200..=299 | 304));
+        if record.is_a_guess() && !good {
+            return Err(LeftOut::Guess);
+        }
         Ok(Self {
             key: (place.clone(), group, names),
             rank: (
@@ -515,6 +521,26 @@ mod tests {
         let mut tunnel = row("CONNECT", "", &[], &[]);
         tunnel.kind = TrafficKind::Tunnel;
         assert_eq!(why(&tunnel), Some(LeftOut::WebSocket));
+    }
+
+    // A run of Try ways around left 23 of them, and the next check sent each
+    // again as everybody.
+    #[test]
+    fn a_guess_goes_out_again_only_where_it_got_something() {
+        let words = |note: &str, status: Option<u16>| {
+            let mut record = row("GET", "/x/..;/admin/users", &[SESSION], &[]);
+            (record.status, record.notes) = (status, vec![note.to_string()]);
+            why(&record).map(LeftOut::words)
+        };
+        for note in [crate::model::ACCESS_NOTE, crate::model::FUZZER_NOTE] {
+            for status in [Some(403), Some(404), Some(302), Some(500), None] {
+                assert_eq!(words(note, status), Some("guessed by Sniper"), "{status:?}");
+            }
+            assert_eq!(words(note, Some(200)), None);
+        }
+        // Somebody chose what Replay sent, and what a browser asked for is no guess.
+        assert_eq!(words(REPLAY_NOTE, Some(403)), None);
+        assert_eq!(words("", Some(403)), None);
     }
 
     #[test]

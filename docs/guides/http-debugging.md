@@ -690,8 +690,8 @@ value such as that of `route=` or `action=` chooses a page, so each one is an
 endpoint. Left out are static files, WebSockets, paths that sign out, GraphQL
 mutations and subscriptions, a POST of GraphQL without its text (a persisted query that
 sends only a hash), URLs with a key or a one-time code, hosts outside Scope, requests
-without a sign-in and, with **Signed out** off, hosts that none of the accounts is saved
-for.
+without a sign-in, what the Fuzzer, a template scan or a check of Sniper tried and got no
+2xx for, and, with **Signed out** off, hosts that none of the accounts is saved for.
 When the owner looks signed out, gets no 2xx or gets a GraphQL error, the row says so
 and nobody else is asked. Each session keeps its last 20 checks, or fewer when they have more than 5,000
 endpoints in all. The requests are in HTTP history.
