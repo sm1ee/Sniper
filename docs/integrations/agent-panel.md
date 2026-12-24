@@ -109,8 +109,8 @@ another session. For those it tells you that you can, in the app.
 
 With a finding the agent can name a control, the same request to the same host
 where the bug must not show, and what shows the bug in a response: a status, a text
-of the body or a header, up to three of them. Sniper compares the two captured responses with that
-at once, and refuses the finding when it does not tell them apart.
+of the body or a header, up to three of them. Sniper compares the two captured
+responses with that at once, and refuses the finding when it does not tell them apart.
 
 Then Sniper itself sends the attack three times and the control once, after one
 card, and judges the answers. The agent has no say in it. The finding shows what
@@ -128,9 +128,12 @@ came of it:
 | Not checked | The card was skipped, or the server was busy or could not be reached |
 
 Point at the line to see which request the control is. Press it to see the two
-responses with what differs marked, and again for the request. **Retest** sends the requests once more, a day or a release later. A
-request that was signed in with a sign-in you saved goes out with its newest values,
-and the line says as whom.
+responses with what differs marked, and again for the request.
+
+**Retest** sends the requests once more, a day or a release later. A request that was
+signed in with a sign-in you saved goes out with its newest values, and the line says
+as whom. So check a finding by hand that says an old session still
+works, once you have updated its sign-in.
 
 An answer that is about the server and not about the finding changes nothing: the
 server is busy or down, or the control no longer answers with the status it had when
