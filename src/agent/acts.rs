@@ -1709,16 +1709,16 @@ async fn of_the_relay(
     body: &Value,
 ) -> Result<Act, String> {
     // What the listener is now, a line for each setting.
-    let listener = |id: &str| -> Vec<String> {
+    let listener = |id: &str| -> Result<Vec<String>, String> {
+        let id = Uuid::parse_str(id).ok();
         let listeners = session.tcp_capture.listener_configs();
-        let found = listeners
-            .iter()
-            .find(|listener| listener.id.to_string() == id);
-        let mut now = serde_json::to_value(found).unwrap_or_default();
+        let found = listeners.iter().find(|listener| Some(listener.id) == id);
+        let found = found.ok_or("There is no such TCP listener.")?;
+        let mut now = json!(found);
         if let Some(now) = now.as_object_mut() {
             now.remove("id");
         }
-        listener_lines(&now)
+        Ok(listener_lines(&now))
     };
     let plain = |title: &str, button, done: &str| {
         Act::asks(title, button, done)
@@ -1774,7 +1774,7 @@ async fn of_the_relay(
             let next: TcpListenerInput = read(body)?;
             let to = Destination::port(&next.settings.target_host, next.settings.target_port);
             let next = json!({ "enabled": next.enabled, "settings": next.settings });
-            let (now, next) = (listener(id), listener_lines(&next));
+            let (now, next) = (listener(id)?, listener_lines(&next));
             // The port says which one it is, also when it stays.
             let port = now.iter().find(|line| line.starts_with("Local port"));
             let port = port.map(|line| format!("{line}\n")).unwrap_or_default();
@@ -1794,7 +1794,7 @@ async fn of_the_relay(
         }
         ("DELETE", ["listeners", id]) => {
             plain("Remove a TCP listener?", "Remove", "Removed a TCP listener")
-                .detail(listener(id).join("\n"))
+                .detail(listener(id)?.join("\n"))
         }
         ("DELETE", ["connections"]) => plain(
             "Clear the TCP connections of this session?",
@@ -2040,7 +2040,10 @@ pub async fn read_act(
 
         ("POST" | "PATCH" | "DELETE", ["intercept-rules", rest @ ..]) => {
             let now = session.intercept_rules.list().await;
-            let of = |id: &str| now.iter().find(|rule| rule.id.to_string() == id);
+            let of = |id: &str| {
+                let id = Uuid::parse_str(id).ok()?;
+                now.iter().find(|rule| rule.id == id)
+            };
             let next: Option<InterceptRule> = match rest {
                 [] => Some(read(body)?),
                 // It names the fields that change.
@@ -2055,7 +2058,7 @@ pub async fn read_act(
             };
             let now = match &next {
                 Some(rule) => of(&rule.id.to_string()),
-                None => of(&rest.join("/")),
+                None => Some(of(&rest.join("/")).ok_or("There is no such Intercept rule.")?),
             };
             let (title, button, done) = match (now, &next) {
                 (_, None) => (

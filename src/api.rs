@@ -13416,13 +13416,6 @@ mod tests {
             assert!(why.contains("only the session it works in"), "{why}");
         }
 
-        let in_body = serde_json::json!({ "session_id": it.session });
-        let path = format!("/api/intercept-rules/{}", rule["id"].as_str().unwrap());
-        let (status, why) = it.at_once("DELETE", &path, in_body).await;
-        assert_eq!(status, 404, "{why}");
-        assert!(active.runtime.scope_lists().await.0.is_empty());
-        assert_eq!(active.intercept_rules.list().await.len(), 1);
-
         // Named where the route reads it, each goes to the agent's session.
         let mut scope = scope;
         scope["session_id"] = serde_json::json!(it.session);
@@ -13430,11 +13423,20 @@ mod tests {
         assert_eq!(status, 200, "{why}");
         let own = it.state.session_context_for_id(it.session).await.unwrap();
         assert_eq!(own.runtime.scope_lists().await.0, ["example.com"]);
-        let path = format!("/api/intercept-rules{in_query}");
-        let (status, why) = it.at_once("POST", &path, rule).await;
-        assert!(matches!(status, 200..=299), "{status}: {why}");
-        assert_eq!(own.intercept_rules.list().await.len(), 1);
         assert!(active.runtime.scope_lists().await.0.is_empty());
+        let path = format!("/api/intercept-rules{in_query}");
+        let (status, why) = it.at_once("POST", &path, rule.clone()).await;
+        assert!(matches!(status, 200..=299), "{status}: {why}");
+        let rules = || async {
+            let (own, active) = (&own.intercept_rules, &active.intercept_rules);
+            (own.list().await.len(), active.list().await.len())
+        };
+        assert_eq!(rules().await, (1, 1));
+        let in_body = serde_json::json!({ "session_id": it.session });
+        let path = format!("/api/intercept-rules/{}", rule["id"].as_str().unwrap());
+        let (status, why) = it.at_once("DELETE", &path, in_body).await;
+        assert!(matches!(status, 200..=299), "{status}: {why}");
+        assert_eq!(rules().await, (0, 1));
     }
 
     #[tokio::test]
@@ -14364,6 +14366,53 @@ mod tests {
         let allowed = look(path.clone(), body.clone()).await;
         let (status, why) = it.let_through(&allowed, &path, &body).await;
         assert_eq!(status, 200, "{why}");
+    }
+
+    // An id can be written in more than one way, and the route reads them all.
+    #[tokio::test]
+    async fn a_card_names_what_the_agent_deletes_however_its_id_is_written() {
+        let it = AgentActs::new("sniper-route-agent-id-as-written").await;
+        let session = it.state.session().await;
+        let rule = Uuid::from_u128(0xabcdef);
+        let rules = serde_json::from_value(serde_json::json!([{
+            "id": rule, "enabled": true, "scope": "request", "host_pattern": "shop.example.com",
+        }]));
+        session.intercept_rules.replace_all(rules.unwrap()).await;
+        let in_query = format!("?session_id={}", it.session);
+        let of_rule = |id: String| format!("/api/intercept-rules/{id}{in_query}");
+        let of_listener = |id: String| format!("/api/tcp/listeners/{id}{in_query}");
+        let nothing = || serde_json::Value::Null;
+
+        let path = of_rule(rule.to_string().to_uppercase());
+        let (title, detail, _, _) = it
+            .asked("DELETE", &path, nothing(), super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Delete an Intercept rule?");
+        assert_eq!(detail, "− Requests, any method, shop.example.com\n");
+
+        let post = reqwest::Method::POST;
+        let settings = serde_json::json!({
+            "local_port": 18893, "target_host": "db.example.com", "target_port": 5432,
+        });
+        let added = serde_json::json!({ "enabled": false, "settings": settings });
+        let path = format!("/api/tcp/listeners{in_query}");
+        let (status, why) = api_route_json(it.state.clone(), post, &path, added).await;
+        assert!(status.is_success(), "{why}");
+        let listener = session.tcp_capture.listener_configs()[0].id;
+        let path = of_listener(listener.to_string().to_uppercase());
+        let (title, detail, _, _) = it
+            .asked("DELETE", &path, nothing(), super::Answer::Skip)
+            .await;
+        assert_eq!(title, "Remove a TCP listener?");
+        assert!(detail.contains("db.example.com"), "{detail}");
+
+        // Nobody is asked about what is not there.
+        let other = Uuid::new_v4().to_string();
+        for path in [of_rule(other.clone()), of_listener(other)] {
+            let (status, why) = it.at_once("DELETE", &path, nothing()).await;
+            assert_eq!(status, 403, "{path}: {why}");
+            assert!(why.contains("There is no such"), "{path}: {why}");
+        }
     }
 
     /// Waits for the end of the attack that `started` answered with.
