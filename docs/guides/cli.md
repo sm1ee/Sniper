@@ -92,8 +92,7 @@ sniper-cli session port close --id <session-uuid> --yes
   number. At most 16 are open at once.
 - The active session has the proxy listener and gets no port. A session with an
   open port is not switched to or deleted: close its port first. `session
-  switch` and `session delete` then answer 409, and the CLI reports only that
-  status, so check `session port list`.
+  switch` and `session delete` then answer 409 with that reason.
 - `capture browser open --session-id` opens a browser for the session: through
   its port, which it opens if it is closed, and on a browser profile no other
   session shares. Aside is not opened that way, because its command cannot be
