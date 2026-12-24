@@ -20937,7 +20937,7 @@ mod tests {
         assert_eq!(logged["message"], "GET example.test/queued");
         // What the person chose to do is no problem.
         assert_eq!(logged["level"], "info");
-        assert!(matches!(task.await.unwrap(), InterceptResolution::Drop(_)));
+        assert!(matches!(task.await.unwrap(), InterceptResolution::Drop));
     }
 
     #[tokio::test]

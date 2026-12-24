@@ -7644,7 +7644,7 @@ mod tests {
                 original.response_intercepts.drop_all().await;
                 assert!(matches!(
                     request_task.await.unwrap(),
-                    crate::intercept::InterceptResolution::Drop(_)
+                    crate::intercept::InterceptResolution::Drop
                 ));
                 assert!(matches!(
                     response_task.await.unwrap(),

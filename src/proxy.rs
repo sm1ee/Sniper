@@ -5798,10 +5798,10 @@ async fn forward_http_request(
             edited,
             by_agent,
         }) => (request, edited, by_agent),
-        Ok(InterceptResolution::Drop(request)) => {
+        Ok(InterceptResolution::Drop) => {
             let dropped = build_dropped_transaction(
                 state.as_ref(),
-                request,
+                client_request,
                 started_at,
                 started,
                 "Request dropped in intercept.",
@@ -6136,10 +6136,10 @@ async fn forward_websocket_request(
             let agent_asked = by_agent.then(|| destination(&request));
             (request, edited, agent_asked)
         }
-        Ok(InterceptResolution::Drop(request)) => {
+        Ok(InterceptResolution::Drop) => {
             let dropped = build_dropped_transaction(
                 state.as_ref(),
-                request,
+                client_request,
                 started_at,
                 started,
                 "WebSocket upgrade dropped in intercept.",
@@ -6730,8 +6730,7 @@ async fn maybe_intercept_request(
             edited: false,
             by_agent: false,
         },
-        InterceptResolution::Drop(_) => InterceptResolution::Drop(request),
-        edited => edited,
+        other => other,
     });
     // The wait came back, so its caller decides what is recorded.
     kept.request = None;

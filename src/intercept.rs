@@ -198,7 +198,7 @@ pub enum InterceptResolution {
         /// Whether the edit is the agent's: what one may hide in it is refused.
         by_agent: bool,
     },
-    Drop(EditableRequest),
+    Drop,
 }
 
 /// The held items a full queue let go, for the event log to say it once for
@@ -256,16 +256,14 @@ impl InterceptQueue {
             queue.retain(|entry| !entry.responder.is_closed());
             let had_room = queue.len() < MAX_INTERCEPT_QUEUE_ENTRIES;
             queue.push_back(PendingIntercept {
-                record: record.clone(),
+                record,
                 responder: sender,
             });
             let evicted = trim_pending_request_intercepts(&mut queue, MAX_INTERCEPT_QUEUE_ENTRIES);
             self.let_go.add(evicted, had_room);
         }
 
-        receiver
-            .await
-            .unwrap_or(InterceptResolution::Drop(record.request))
+        receiver.await.unwrap_or(InterceptResolution::Drop)
     }
 
     /// Remove only entries whose consumer has already been cancelled. Unlike
@@ -355,9 +353,7 @@ impl InterceptQueue {
         queue.retain(|entry| !entry.responder.is_closed());
         let count = queue.len();
         while let Some(pending) = queue.pop_front() {
-            let _ = pending
-                .responder
-                .send(InterceptResolution::Drop(pending.record.request));
+            let _ = pending.responder.send(InterceptResolution::Drop);
         }
         count
     }
@@ -373,7 +369,7 @@ impl InterceptQueue {
             .ok_or_else(|| anyhow!("failed to remove intercept item {id}"))?;
         pending
             .responder
-            .send(InterceptResolution::Drop(pending.record.request))
+            .send(InterceptResolution::Drop)
             .map_err(|_| anyhow!("intercept consumer dropped before drop"))?;
         Ok(())
     }
@@ -684,7 +680,7 @@ mod tests {
             Err(oneshot::error::TryRecvError::Empty)
         ));
         queue.drop_all().await;
-        assert!(matches!(live.await.unwrap(), InterceptResolution::Drop(_)));
+        assert!(matches!(live.await.unwrap(), InterceptResolution::Drop));
     }
 
     #[tokio::test]
@@ -890,7 +886,7 @@ mod tests {
         assert_eq!(queue.front().map(|pending| pending.record.id), Some(new_id));
         match old_receiver.await.unwrap() {
             InterceptResolution::Forward { request, .. } => assert_eq!(request.host, old.host),
-            InterceptResolution::Drop(_) => panic!("old request should be forwarded"),
+            InterceptResolution::Drop => panic!("old request should be forwarded"),
         }
     }
 
@@ -947,12 +943,11 @@ mod tests {
     #[tokio::test]
     async fn drop_all_releases_pending_request_intercepts() {
         let queue = Arc::new(InterceptQueue::new());
-        let original = request();
         let record = InterceptRecord {
             id: Uuid::new_v4(),
             started_at: Utc::now(),
             peer_addr: "127.0.0.1:12345".to_string(),
-            request: original.clone(),
+            request: request(),
             is_websocket: false,
         };
         let pending = tokio::spawn({
@@ -969,12 +964,7 @@ mod tests {
         assert_eq!(queue.list().await.len(), 1);
         assert_eq!(queue.drop_all().await, 1);
 
-        match pending.await.unwrap() {
-            InterceptResolution::Drop(request) => assert_eq!(request.host, original.host),
-            InterceptResolution::Forward { .. } => {
-                panic!("expected pending intercept to be dropped")
-            }
-        }
+        assert!(matches!(pending.await.unwrap(), InterceptResolution::Drop));
     }
 
     #[tokio::test]
