@@ -218,3 +218,21 @@ test('a setting refused to a session that does not receive is read again once it
   kind = 'port'; await context.pollAuxiliaryData();
   assert.equal(loads, 1); assert.equal(state.upstreamPeerSettings, null);
 });
+
+// It is no fault, and there is nothing the person can check.
+test('a session that does not receive has no line for the setting, and no error about it', async () => {
+  const f = fixture(), hidden = () => f.els.upstreamPeerSection.classList.contains('hidden');
+  const load = f.context.loadUpstreamPeerSettings();
+  assert.equal(hidden(), true, 'nor for a moment while it is asked');
+  f.requests.at(-1).resolve(response({}, 409)); await load;
+  assert.equal(hidden(), true);
+  f.move('session-b');
+  const failed = f.context.loadUpstreamPeerSettings();
+  f.requests.at(-1).resolve(response({}, 500)); await failed;
+  assert.equal(hidden(), false, 'a real error is said');
+  f.move('session-a'); await f.load();
+  assert.equal(hidden(), false);
+  const again = f.context.loadUpstreamPeerSettings();
+  assert.equal(hidden(), false, 'what was read stays while it is read again');
+  f.requests.at(-1).resolve(response(snapshot())); await again;
+});

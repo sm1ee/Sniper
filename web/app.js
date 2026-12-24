@@ -19373,6 +19373,8 @@ function renderUpstreamPeerSettings() {
   const saved = settings.saved;
   const blocked = saved?.status.blocked_reason;
   const retryDurability = blocked === "persistence_uncertain" && !settings.dirty;
+  // A session that does not receive has no answer for it, which is no fault.
+  els.upstreamPeerSection.classList.toggle("hidden", !saved && Boolean(settings.refused || (settings.loading && !settings.error)));
   els.upstreamPeerEnabled.checked = settings.draft;
   els.upstreamPeerEnabled.disabled = !saved || blocked === "invalid_configuration";
   els.upstreamPeerError.textContent = settings.error;
