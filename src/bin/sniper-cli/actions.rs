@@ -418,25 +418,56 @@ pub(super) fn tool_list() -> Vec<Value> {
         tool(
             "action_help",
             true,
-            "How to use one operation of `action`: what it does, its fields and examples.",
-            json!({ "operation": text("Such as capture.auto_replace.set.") }),
+            "How to use an operation of `action`: what it does, its fields and examples. Of a \
+             group, the fields of each.",
+            json!({ "operation": text("Such as capture.auto_replace.set, or a group, such as tcp.") }),
             &["operation"],
         ),
     ]
 }
 
+/// Claude Code cuts what a tool says of itself after 2,048 characters, and what
+/// stood behind the cut was not there for the agent. So the names stand here
+/// alone, by the word they begin with, and `action_help` has the rest.
 fn action_text() -> String {
-    let mut text = "Uses the rest of Sniper as the person could. Sniper asks the person before a \
-         change, so do not ask in the chat first: call it when they want it done. It always works \
-         on this session. Where an id of a captured request goes, its number in HTTP can stand, \
-         and a Replay tab goes by its number too. The operations, with their fields:\n"
-        .to_string();
-    for spec in manifest_operations() {
-        if is_offered(spec.operation) {
-            text += &format!("{}({})\n", spec.operation, fields(&spec).join(", "));
+    let mut text =
+        "Uses the rest of Sniper as the person could. Sniper asks them before a change, \
+         so do not ask in the chat first. It works on this session. A captured request goes by \
+         its number in HTTP as its id, and a Replay tab by its number. Ask action_help for the \
+         fields first: of one operation, or of a group, such as tcp. The operations, where \
+         “tcp: list” is tcp.list:"
+            .to_string();
+    let mut before = "";
+    for operation in all_offered() {
+        let (group, name) = grouped(operation);
+        if group != before {
+            text += &format!("\n{group}:");
+            before = group;
         }
+        text += &format!(" {name}");
     }
     text
+}
+
+/// The names of the operations, those of a group beside each other.
+fn all_offered() -> Vec<&'static str> {
+    let names = manifest_operations().into_iter().map(|spec| spec.operation);
+    let mut names: Vec<_> = names.filter(|name| is_offered(name)).collect();
+    names.sort_by_key(|name| grouped(name).0);
+    names
+}
+
+/// The group of an operation, and its name in it. `capture` and `target` have
+/// groups of their own.
+fn grouped(operation: &str) -> (&str, &str) {
+    let dots = match operation.starts_with("capture.") || operation.starts_with("target.") {
+        true => 1,
+        false => 0,
+    };
+    let at = operation.match_indices('.').nth(dots);
+    at.map_or(("", operation), |(at, _)| {
+        (&operation[..at], &operation[at + 1..])
+    })
 }
 
 fn is_offered(operation: &str) -> bool {
@@ -446,7 +477,30 @@ fn is_offered(operation: &str) -> bool {
 fn offered(operation: &str) -> Result<CliOperationSpec> {
     operation_spec(operation.trim())
         .filter(|spec| is_offered(spec.operation))
-        .with_context(|| format!("there is no operation {operation}"))
+        .with_context(|| {
+            format!(
+                "there is no operation {operation}. The nearest: {}",
+                nearest(operation).join(", ")
+            )
+        })
+}
+
+/// The three operations whose names have the most in common with this one, by
+/// the letters that stand beside each other.
+fn nearest(asked: &str) -> Vec<&'static str> {
+    let pairs = |name: &str| -> HashSet<(char, char)> {
+        let name = name.trim().to_lowercase().replace(['_', '-', ' '], ".");
+        name.chars().zip(name.chars().skip(1)).collect()
+    };
+    let asked = pairs(asked);
+    let likeness = |name: &str| {
+        let own = pairs(name);
+        2_000 * own.intersection(&asked).count() / (own.len() + asked.len())
+    };
+    let mut names = all_offered();
+    names.sort_by_cached_key(|name| Reverse(likeness(name)));
+    names.truncate(3);
+    names
 }
 
 /// The fields of an operation that the agent may give.
@@ -564,10 +618,32 @@ fn help_text(spec: &CliOperationSpec) -> String {
     for example in examples {
         text += &format!("Example `input`: {example}\n");
     }
+    in_its_words(text)
+}
+
+fn in_its_words(mut text: String) -> String {
     for (words, instead) in COMMAND_LINE_WORDS {
         text = text.replace(words, instead);
     }
     text
+}
+
+/// Every operation whose name begins with these words, with its fields and the
+/// first thing it says of itself.
+fn group_help(start: &str) -> Option<String> {
+    let within = |name: &&str| {
+        let rest = name.strip_prefix(start);
+        rest.is_some_and(|rest| rest.starts_with('.'))
+    };
+    let line = |name: &str| {
+        let spec = operation_spec(name)?;
+        let about = in_its_words(spec.description.to_string());
+        let about = about.split(". ").next()?.trim_end_matches('.');
+        Some(format!("{name}({}): {about}.\n", fields(&spec).join(", ")))
+    };
+    let names = all_offered().into_iter().filter(within);
+    let text: String = names.filter_map(line).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Writes `<id>` for an id in an example. It is nobody's, and one that a
@@ -1034,7 +1110,11 @@ impl Tools {
     }
 
     pub(super) fn action_help(&self, help: ActionHelp) -> Result<String> {
-        Ok(help_text(&offered(&help.operation)?))
+        let name = help.operation.trim().trim_end_matches(['.', ':', '*']);
+        match group_help(name) {
+            Some(group) if operation_spec(name).is_none() => Ok(group),
+            _ => Ok(help_text(&offered(name)?)),
+        }
     }
 
     pub(super) async fn action(&self, action: Action) -> Result<String> {
@@ -1812,17 +1892,57 @@ mod tests {
         assert!(evidence.contains(r#"{"evidence_id":"<evidence_id>","variant":"current"}"#));
     }
 
+    // It was cut in the middle: what stood after `capture.` was not there.
+    #[test]
+    fn the_list_of_operations_is_whole_and_leads_on() {
+        for tool in super::super::tool_list() {
+            let length = tool["description"].as_str().unwrap().chars().count();
+            assert!(length <= 2_048, "{}: {length}", tool["name"]);
+        }
+        let text = action_text();
+        let listed: Vec<String> = (text.lines().skip(1))
+            .flat_map(|line| {
+                let (group, names) = line.split_once(": ").unwrap();
+                names.split(' ').map(move |name| format!("{group}.{name}"))
+            })
+            .collect();
+        assert_eq!(listed, all_offered(), "{text}");
+        assert!(listed.len() > 100);
+
+        let group = group_help("tcp").unwrap();
+        assert!(group.contains("tcp.list(contains, kind, from): List recorded connections"));
+        assert!(group.contains("tcp.intercept.get("), "{group}");
+        assert_eq!(group_help("tcp.intercept").unwrap().lines().count(), 2);
+        // `capture.intercept_rule` is another one.
+        let group = group_help("capture.intercept").unwrap();
+        assert!(!group.contains("intercept_rule"), "{group}");
+        assert!(group_help("tc").is_none() && group_help("tcp.list").is_none());
+
+        for (asked, first) in [
+            ("tcp.connections.list", "tcp.list"),
+            ("tcp_get", "tcp.get"),
+            ("websocket.get", "capture.websocket.get"),
+            ("capture.auto-replace.set", "capture.auto_replace.set"),
+            ("proxy.configure", "capture.proxy.configure"),
+        ] {
+            let error = offered(asked).map(|_| ()).unwrap_err().to_string();
+            let near = error.split("The nearest: ").nth(1).unwrap();
+            let near: Vec<_> = near.split(", ").collect();
+            assert!(near.contains(&first) && near.len() == 3, "{error}");
+        }
+    }
+
     #[test]
     fn what_is_offered_leads_to_no_file_and_no_other_session() {
-        let text = action_text();
         for operation in [
-            "scope.set(",
-            "capture.intercept.on(",
-            "capture.http.unread(",
-            "sequence.run(",
-            "session.create(",
+            "scope.set",
+            "capture.intercept.on",
+            "capture.http.unread",
+            "sequence.run",
+            "session.create",
+            "tcp.list",
         ] {
-            assert!(text.contains(operation), "{operation}");
+            assert!(offered(operation).is_ok(), "{operation}");
         }
         for operation in [
             "replay.send",

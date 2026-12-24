@@ -2114,6 +2114,19 @@ async fn a_page_in_another_charset_reads_as_the_window_shows_it() {
     assert!(found.contains("#1 GET"), "{found}");
 }
 
+/// The operations that the list of tools names, each in full.
+fn operations(described: &Value) -> Vec<String> {
+    let list = described["result"]["tools"].as_array().unwrap();
+    let action = list.iter().find(|tool| tool["name"] == "action").unwrap();
+    let lines = action["description"].as_str().unwrap().lines().skip(1);
+    lines
+        .flat_map(|line| {
+            let (group, names) = line.split_once(": ").unwrap();
+            names.split(' ').map(move |name| format!("{group}.{name}"))
+        })
+        .collect()
+}
+
 /// A browser asks for updates and for its own services all day, and a search
 /// showed the agent those instead of what the person did.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4554,13 +4567,11 @@ async fn every_operation_the_agent_is_offered_is_one_it_may_ask_for() {
         .unwrap();
     let manifest: Value = serde_json::from_slice(&manifest.stdout).unwrap();
     let described = tools.request("tools/list", json!({})).await;
-    let list = described["result"]["tools"].as_array().unwrap();
-    let action = list.iter().find(|tool| tool["name"] == "action").unwrap();
-    let offered = action["description"].as_str().unwrap();
+    let offered = operations(&described);
     let (mut tried, mut refused) = (0, Vec::new());
     for spec in manifest["operations"].as_array().unwrap() {
         let operation = spec["operation"].as_str().unwrap();
-        if !offered.contains(&format!("\n{operation}(")) || spec["side_effect"] == "read" {
+        if !offered.iter().any(|it| it == operation) || spec["side_effect"] == "read" {
             continue;
         }
         for example in spec["examples"].as_array().unwrap() {
@@ -4692,12 +4703,8 @@ async fn nothing_in_the_help_of_an_operation_is_hidden() {
     fixture.capture_with("/orders", headers).await;
     let (tools, _messages) = fixture.agent();
     let described = tools.request("tools/list", json!({})).await;
-    let list = described["result"]["tools"].as_array().unwrap();
-    let action = list.iter().find(|tool| tool["name"] == "action").unwrap();
-    let lines = action["description"].as_str().unwrap().lines().skip(1);
     let mut read = 0;
-    for line in lines {
-        let operation = line.split('(').next().unwrap();
+    for operation in operations(&described) {
         let help = json!({ "operation": operation });
         let help = tools.call("action_help", help).await.unwrap();
         assert!(!help.contains(HIDDEN), "{operation}: {help}");
@@ -4787,11 +4794,7 @@ async fn no_operation_shows_what_signs_in() {
 
     let mut read = Vec::new();
     let described = tools.request("tools/list", json!({})).await;
-    let list = described["result"]["tools"].as_array().unwrap();
-    let action = list.iter().find(|tool| tool["name"] == "action").unwrap();
-    let operations = action["description"].as_str().unwrap().lines();
-    let operations = operations.filter_map(|line| Some(line.split_once('(')?.0.to_string()));
-    for operation in operations.filter(|name| !name.contains(' ')) {
+    for operation in operations(&described) {
         let reads = [".list", ".get", ".status", ".runs", ".pending"];
         if !reads.iter().any(|end| operation.ends_with(end)) || operation.contains("library") {
             continue;
