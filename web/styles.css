@@ -8533,6 +8533,11 @@ button.utility-button.replay-tab-add {
   padding: 8px 12px;
 }
 
+.settings-field :is(input, select, textarea):disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .settings-inline-control {
   display: flex;
   align-items: center;
