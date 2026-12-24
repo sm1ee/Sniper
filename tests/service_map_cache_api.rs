@@ -114,11 +114,11 @@ async fn service_map_cache_annotation_rollback_refresh() {
         let evidence = before["origins"][0]["endpoints"][0]["evidence"][0]
             .as_str()
             .unwrap();
-        assert!(session
+        session
             .store
-            .restore_annotations_if_current(id, color, note, None, None)
+            .update_annotations(id, Some(None), Some(None))
             .await
-            .unwrap());
+            .unwrap();
         assert_eq!(
             map(&client, &url).await["snapshot"]["included_rows"],
             0,

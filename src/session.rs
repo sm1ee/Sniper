@@ -13545,10 +13545,8 @@ mod tests {
                     noted.await.unwrap();
                 }
                 "take a note back" => {
-                    let back = session
-                        .store
-                        .restore_annotations_if_current(ids[2], None, note, None, None);
-                    assert!(back.await.unwrap());
+                    let back = session.store.update_annotations(ids[2], None, Some(None));
+                    back.await.unwrap();
                 }
                 "delete" => {
                     session.store.delete_ids(&ids[2..3]).await.unwrap();

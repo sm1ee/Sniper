@@ -6,7 +6,6 @@
 //! applies those checks as well as the structural schema. Call it before serde
 //! deserialization: an absent optional member is accepted, explicit null is not.
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{collections::HashSet, sync::LazyLock};
 use uuid::Uuid;
@@ -56,63 +55,6 @@ static PATTERNS: LazyLock<Vec<(&str, regex::Regex)>> = LazyLock::new(|| {
         .collect()
 });
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HttpListInput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub continuation: Option<HttpContinuation>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HttpContinuation {
-    pub session_id: Uuid,
-    pub store_generation: Uuid,
-    pub before_sequence: u64,
-    pub limit: usize,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionListInput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub limit: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub after_id: Option<Uuid>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionContinuation {
-    pub limit: usize,
-    pub after_id: Uuid,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClearInput {
-    pub session_id: Uuid,
-    pub operation_id: Uuid,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RenameInput {
-    pub session_id: Uuid,
-    pub operation_id: Uuid,
-    pub name: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OperationGetInput {
-    pub operation_id: Uuid,
-}
-
 pub fn is_write(name: &str) -> bool {
     matches!(
         name,
@@ -129,21 +71,6 @@ pub fn input_session_id(input: &Value) -> Option<Uuid> {
         .or_else(|| input.get("continuation")?.get("session_id"))
         .and_then(Value::as_str)
         .and_then(|text| Uuid::parse_str(text).ok())
-}
-
-/// Validate first, so serde's acceptance of null `Option`s cannot widen a contract.
-pub fn parse_input<T: DeserializeOwned>(name: &str, value: &Value) -> Result<T, String> {
-    validate_input(name, value)?;
-    serde_json::from_value(value.clone()).map_err(|error| error.to_string())
-}
-
-/// The operation ID belongs to the receipt, not to the legacy selection type.
-pub fn parse_selection(name: &str, value: &Value) -> Result<HistorySelection, String> {
-    if !matches!(name, "saved.v1.http.select" | "saved.v1.http.delete") {
-        return Err("operation does not accept a history selection".into());
-    }
-    validate_input(name, value)?;
-    deserialize_selection(value)
 }
 
 fn deserialize_selection(value: &Value) -> Result<HistorySelection, String> {
@@ -401,34 +328,6 @@ pub fn validate_output(name: &str, value: &Value) -> Result<(), String> {
 
 fn validated_uuid(value: &Value) -> Uuid {
     Uuid::parse_str(value.as_str().expect("validated UUID string")).expect("validated UUID")
-}
-
-/// Error envelopes are distinct from each operation's successful data schema.
-pub fn error_schema() -> Value {
-    document_schema(
-        "saved.v1",
-        "error",
-        object(
-            json!({
-                "ok":{"type":"boolean","const":false},
-                "contract_version":version_schema(),
-                "error":object(
-                    json!({
-                        "code":{"type":"string","enum":[
-                            "INVALID_INPUT","UNKNOWN_OPERATION","SESSION_NOT_FOUND",
-                            "SESSION_UNAVAILABLE","SELECTION_MISMATCH","OPERATION_CONFLICT",
-                            "STORAGE_UNAVAILABLE","OUTCOME_UNKNOWN","STALE_CONTINUATION"
-                        ]},
-                        "message":{"type":"string"},"outcome":outcome_schema(),
-                        "operation_id":nullable(uuid_schema()),"session_id":nullable(uuid_schema()),
-                        "retryable":{"type":"boolean","const":false}
-                    }),
-                    &["code", "message", "outcome", "operation_id", "session_id", "retryable"]
-                )
-            }),
-            &["ok", "contract_version", "error"],
-        ),
-    )
 }
 
 fn selection_schema(deleting: bool) -> Value {
@@ -824,7 +723,6 @@ mod tests {
     use super::*;
     use crate::{
         model::{TrafficKind, TransactionSummary},
-        saved_data::{SavedApiError, SavedErrorCode},
         saved_operations::{
             SavedOperationCode, SavedOperationKind, SavedOperationOutcome, SavedOperationReceipt,
             SavedOperationResult,
@@ -895,7 +793,6 @@ mod tests {
                 validate_input("saved.v1.http.list", &value).is_ok(),
                 "{value}"
             );
-            let _: HttpListInput = parse_input("saved.v1.http.list", &value).unwrap();
         }
         for value in [
             json!(null),
@@ -952,7 +849,6 @@ mod tests {
                 validate_input("saved.v1.http.select", &value).is_ok(),
                 "{value}"
             );
-            assert!(parse_selection("saved.v1.http.select", &value).is_ok());
         }
         for filter in [
             json!({}),
@@ -986,8 +882,8 @@ mod tests {
         let mut value = json!({"session_id":id(),"operation_id":id(),"host":"example.com"});
         assert!(validate_input("saved.v1.http.delete", &value).is_err());
         value["selection_token"] = json!("a".repeat(64));
-        assert!(parse_selection("saved.v1.http.delete", &value).is_ok());
-        assert!(parse_selection(
+        assert!(validate_input("saved.v1.http.delete", &value).is_ok());
+        assert!(validate_input(
             "saved.v1.http.delete",
             &json!({"session_id":id(),"operation_id":id(),"ids":[id()]})
         )
@@ -1341,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn real_receipts_and_errors_match_schemas_in_every_outcome() {
+    fn real_receipts_match_their_schema_in_every_outcome() {
         let mut receipt = SavedOperationReceipt {
             contract_version: CONTRACT_VERSION.into(),
             operation_id: id(),
@@ -1370,20 +1266,5 @@ mod tests {
         assert!(
             validate_schema(&schema, &serde_json::to_value(&receipt).unwrap(), "receipt").is_err()
         );
-
-        for operation_id in [None, Some(id())] {
-            let error = SavedApiError {
-                code: SavedErrorCode::InvalidInput,
-                message: "Invalid saved-data input".into(),
-                outcome: SavedOperationOutcome::NotApplied,
-                operation_id,
-                session_id: None,
-                retryable: false,
-            };
-            let mut value = json!({"ok":false,"contract_version":CONTRACT_VERSION,"error":error});
-            validate_schema(&error_schema(), &value, "error envelope").unwrap();
-            value["error"]["retryable"] = json!(true);
-            assert!(validate_schema(&error_schema(), &value, "error envelope").is_err());
-        }
     }
 }
