@@ -19,7 +19,7 @@ function fixture(rows = [http, tunnel], query = "") {
     "foldHeaderSearchText", "isKnownCount", "countHiddenConnectItems", "renderHistory",
     "describeHttpFilters", "isSessionEmpty", "emptySessionMessage", "historyEmptyMessage", "escapeHtml",
     "createHistoryQueryState", "historyQuerySignature", "isCurrentHistoryQuerySignature",
-    "buildTransactionsPageUrl", "searchHistoryBodies",
+    "buildTransactionsPageUrl", "searchHistoryBodies", "hiddenExtensionOfSearch", "showHiddenExtension",
   ], {
     state, els, formatTimestamp: () => "", isInScopeHost: () => true,
     SERVICE_MAP_FILTER_MIME_LABELS: { html: "HTML", script: "script", json: "JSON", css: "CSS", image: "images", websocket: "WebSocket", other: "other types" },
@@ -186,6 +186,26 @@ test("a text that is not found says where it was looked for and offers the bodie
   filter.state.items = [];
   assert.equal(filter.message(), "Not found in hosts, paths and headers.");
   assert.doesNotMatch(filter.render(), /data-search-bodies/);
+});
+
+test("a path whose extension the filter hides says so, and one press shows it", () => {
+  // As a press on it in the Site map searches for it.
+  const picture = { ...http, id: "picture", path: "/logo.PNG" };
+  const f = fixture([http, picture], "http.example.com /logo.PNG");
+  let saves = 0;
+  const refreshes = [];
+  Object.assign(f.c, { scheduleUiSettingsSave() { saves++; }, scheduleRefresh: options => refreshes.push(options) });
+  assert.match(f.render(), /The filter hides png\.[^]*<button[^>]*data-show-extension[^>]*>Show png<\/button>/);
+  assert.doesNotMatch(f.render(), /data-search-bodies/);
+
+  f.c.showHiddenExtension();
+  assert.equal(f.state.filterSettings.hiddenExtensions, "ico,css,woff,woff2,ttf,svg,jpg,jpeg,gif");
+  assert.deepEqual([saves, refreshes.length], [1, 1]);
+  assert.ok(f.c.summaryMatchesActiveHistoryFilters(picture));
+
+  // It is not there once the filter shows it: then the text was not found.
+  f.state.items = [];
+  assert.match(f.render(), /Not found in hosts, paths and headers\./);
 });
 
 function bodySearchFixture(outcome) {

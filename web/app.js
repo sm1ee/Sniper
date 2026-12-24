@@ -2078,6 +2078,7 @@ function bindEvents() {
   els.historyTableBody.addEventListener("click", (event) => {
     const bodies = event.target.closest?.("[data-search-bodies]");
     if (bodies) withButtonProgress(bodies, searchHistoryBodies).catch(handleWorkspaceActionError);
+    if (event.target.closest?.("[data-show-extension]")) showHiddenExtension();
     if (event.target.closest?.("[data-resume-capture]")) document.getElementById("httpCaptureToggle").click();
     const proxy = event.target.closest?.("[data-copy-proxy]");
     if (proxy) copyTextToClipboard(proxy.dataset.copyProxy).then(() => showToast("Proxy address copied"), () => showToast("Failed to copy", "error"));
@@ -16114,8 +16115,10 @@ function renderHistory(options = {}) {
     // the toolbar. Any other empty list is a filter problem and keeps its message.
     const nothingCaptured = isSessionEmpty(hiddenConnectCount, paging);
     const message = nothingCaptured ? emptySessionMessage() : historyEmptyMessage(hiddenConnectCount, paging);
+    const hidden = hiddenExtensionOfSearch();
     const actions = nothingCaptured ? emptySessionActions()
-      : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>' : "";
+      : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>'
+        : hidden && message === `The filter hides ${hidden}.` ? `<button class="secondary-action" type="button" data-show-extension>Show ${escapeHtml(hidden)}</button>` : "";
     const emptyMarkup = `
       <tr class="empty-row">
         <td colspan="${shownHistoryColumns().length}">
@@ -16257,6 +16260,8 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
     }
     return "No HTTP traffic matches the current filter settings. CONNECT tunnels are hidden from HTTP history.";
   }
+  const hidden = hiddenExtensionOfSearch();
+  if (hidden) return `The filter hides ${hidden}.`;
   const searched = state.query && historyBodySearch();
   if (searched) {
     return searched.complete ? "Not found in hosts, paths, headers and bodies."
@@ -16264,6 +16269,20 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
   }
   if (state.query || (state.filterSettings.searchTerm && !state.filterSettings.negativeSearch)) return HISTORY_TEXT_NOT_FOUND;
   return "No traffic matches the current filter settings.";
+}
+
+// The extension of the path that is searched for, as from the Site map, where
+// the filter hides that one.
+function hiddenExtensionOfSearch() {
+  return summaryMatchesHiddenExtensions({ path: state.query }, state.filterSettings) ? "" : extractSummaryPathExtension(state.query);
+}
+
+function showHiddenExtension() {
+  const shown = hiddenExtensionOfSearch();
+  const hiddenExtensions = state.filterSettings.hiddenExtensions.split(",").filter((it) => it.trim().toLowerCase() !== shown).join(",");
+  state.filterSettings = { ...state.filterSettings, hiddenExtensions };
+  scheduleUiSettingsSave();
+  scheduleRefresh({ resetScroll: true });
 }
 
 function updateHistorySelection(newId) {
