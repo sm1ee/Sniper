@@ -1917,6 +1917,7 @@ function bindEvents() {
   wireTabIndicator(document.querySelector(".main-tabs"));
   wireTopStripFit(document.querySelector(".top-strip"));
   wireHistoryColumnFit();
+  wireReplayTabRows(els.replayTabStrip);
   document.fonts?.addEventListener?.("loadingdone", remeasureEditors);
   document.querySelectorAll(".sub-tabs, .target-tabs, .compare-tabs, .view-tabs").forEach(wireTabIndicator);
   wireTabIndicator(els.displaySettingsModal.querySelector(".settings-tabs"));
@@ -29054,6 +29055,23 @@ function toggleReplayTabPin(id) {
   renderReplayTabs();
 }
 
+
+// A row of tabs shows no scroll bar, as the tabs above it: its room was an empty
+// band. The edge fades while more tabs lie past it.
+function wireReplayTabRows(strip) {
+  const fade = () => strip.querySelectorAll(".replay-tab-list").forEach((row) =>
+    row.classList.toggle("has-more", row.scrollWidth - row.clientWidth - row.scrollLeft > 1));
+  strip.addEventListener("scroll", fade, { passive: true, capture: true });
+  new MutationObserver(fade).observe(strip, { childList: true, subtree: true });
+  new ResizeObserver(fade).observe(strip.parentElement);
+  // The wheel of a mouse turns one way only.
+  strip.addEventListener("wheel", (event) => {
+    const row = event.target.closest(".replay-tab-list");
+    if (!row || row.scrollWidth <= row.clientWidth || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+    event.preventDefault();
+    row.scrollLeft += event.deltaY * (event.deltaMode ? 16 : 1);
+  }, { passive: false });
+}
 
 function scrollActiveReplayTabIntoView() {
   revealReplayTab(els.replayTabStrip.querySelector(".replay-tab.active"));

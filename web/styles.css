@@ -6503,7 +6503,6 @@ button.target-path-item:focus-visible {
 .replay-tab-strip {
   display: flex;
   flex-wrap: wrap;
-  /* + and the gear stay level with the tabs when a scrollbar opens under them. */
   align-items: flex-start;
   gap: 6px;
   min-height: 34px;
@@ -6522,29 +6521,19 @@ button.target-path-item:focus-visible {
   width: 0;
   overflow-x: auto;
   overflow-y: hidden;
-  /* The horizontal scrollbar is laid over the content, so without room of its
-     own it sits on top of the tab labels. Reserve the strip's own gutter for it
-     and keep it thin. */
-  padding-bottom: 6px;
-  scrollbar-width: thin;
-  scrollbar-color: var(--line) transparent;
 }
 
-.replay-tab-list::-webkit-scrollbar {
-  height: 6px;
+.replay-tab-rows:not(.wrap) > .replay-tab-list {
+  scrollbar-width: none;
 }
 
-.replay-tab-list::-webkit-scrollbar-track {
-  background: transparent;
+.replay-tab-rows:not(.wrap) > .replay-tab-list::-webkit-scrollbar {
+  display: none;
 }
 
-.replay-tab-list::-webkit-scrollbar-thumb {
-  background: var(--line);
-  border-radius: 3px;
-}
-
-.replay-tab-list::-webkit-scrollbar-thumb:hover {
-  background: var(--rule-strong, var(--line));
+.replay-tab-list.has-more {
+  -webkit-mask: linear-gradient(to left, transparent, #000 28px);
+  mask: linear-gradient(to left, transparent, #000 28px);
 }
 
 /* The rows are laid out as items of the strip itself, beside + and the gear. */
@@ -6602,7 +6591,6 @@ button.target-path-item:focus-visible {
   flex: 0 0 auto;
   width: auto;
   min-width: 96px;
-  padding-bottom: 0;
 }
 
 .replay-tab-rows.tab-dragging > .replay-tab-list-pinned:empty::before {
@@ -6622,7 +6610,6 @@ button.target-path-item:focus-visible {
   max-height: max(78px, calc(100vh - 516px));
   overflow-x: hidden;
   overflow-y: auto;
-  padding-bottom: 0;
 }
 
 /* Two panes one below the other need more height. */

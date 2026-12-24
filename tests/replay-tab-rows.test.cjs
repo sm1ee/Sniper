@@ -188,3 +188,30 @@ test("a re-render keeps each row where it was scrolled and reveals the active ta
   assert.equal(revealedFrom.length, 1, "a reorder does not reveal the active tab");
   assert.deepEqual(rows, [scrolled(40, 0), scrolled(900, 30)], "the wrapped view's vertical scroll too");
 });
+
+test("a row fades while tabs lie past its edge, and a wheel that turns one way moves it", () => {
+  const listeners = {};
+  let watch;
+  const row = { scrollWidth: 900, clientWidth: 500, scrollLeft: 0, faded: null, classList: { toggle(name, on) { if (name === "has-more") row.faded = on; } } };
+  const strip = { parentElement: {}, querySelectorAll: () => [row], addEventListener: (type, run) => { listeners[type] = run; } };
+  const { wireReplayTabRows } = loadFunctions(["wireReplayTabRows"], {
+    MutationObserver: class { constructor(run) { watch = run; } observe() {} },
+    ResizeObserver: class { observe() {} },
+  });
+  wireReplayTabRows(strip);
+  watch();
+  assert.equal(row.faded, true);
+  const turn = (deltaX, deltaY, deltaMode = 0) => {
+    let taken = false;
+    listeners.wheel({ deltaX, deltaY, deltaMode, target: { closest: () => row }, preventDefault: () => { taken = true; } });
+    return [taken, row.scrollLeft];
+  };
+  assert.deepEqual(turn(0, 120), [true, 120]);
+  assert.deepEqual(turn(0, 3, 1), [true, 168], "a wheel that counts lines");
+  assert.deepEqual(turn(60, 4), [false, 168], "a trackpad scrolls by itself");
+  row.scrollLeft = 400;
+  listeners.scroll();
+  assert.equal(row.faded, false);
+  row.scrollWidth = 500;
+  assert.equal(turn(0, 120)[0], false, "the page has the wheel where the row has no more");
+});
