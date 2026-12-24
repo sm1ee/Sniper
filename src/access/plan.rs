@@ -36,7 +36,7 @@ pub enum LeftOut {
     SignsOut,
     /// GraphQL that has a mutation in it.
     Mutation,
-    /// GraphQL with a hash for its text: nothing tells what it does.
+    /// GraphQL by POST with a hash for its text: nothing tells what it does.
     NoText,
     /// Nothing in it signs in, so it goes out as it did for anybody.
     NoSignIn,
@@ -265,9 +265,11 @@ impl Candidate {
         let graphql = record.graphql.clone().or_else(in_url);
         match graphql.as_ref().map(|it| it.does) {
             Some(Kind::Mutation) => return Err(LeftOut::Mutation),
+            // GraphQL allows no mutation by GET, and some apps send all their
+            // queries as a hash there.
+            None | Some(Kind::Unknown) if is_read => {}
             Some(Kind::Unknown) => return Err(LeftOut::NoText),
             Some(Kind::Query) if is_read || record.method == "POST" => {}
-            None if is_read => {}
             // A subscription stays open.
             _ => return Err(LeftOut::Method),
         }
@@ -608,6 +610,34 @@ mod tests {
             why(&get("{a}&query=mutation{pay}")),
             Some(LeftOut::Mutation)
         );
+        assert_eq!(why(&get("subscription{news}")), Some(LeftOut::Method));
+    }
+
+    #[test]
+    fn a_get_with_a_hash_for_its_text_goes_out_again() {
+        let hash = r#"extensions={"persistedQuery":{"sha256Hash":"9f"}}"#;
+        let get = |method: &str, name: &str, body: &str| {
+            let path = format!("/graphql?operationName={name}&{hash}");
+            let mut record = row(method, &path, &[SESSION], &[]);
+            record.request.body_preview = body.to_string();
+            record.graphql = graphql::of_record(&record);
+            assert!(record.graphql.is_some(), "{path} {body}");
+            record
+        };
+        assert_eq!(why(&get("GET", "GetOrder", "")), None);
+        assert_eq!(why(&get("HEAD", "GetOrder", "")), None);
+        let mut old = get("GET", "GetOrder", "");
+        old.graphql = None;
+        assert_eq!(why(&old), None, "of an older version");
+        assert_eq!(why(&get("GET", "Logout", "")), Some(LeftOut::SignsOut));
+        assert_eq!(why(&get("POST", "GetOrder", "")), Some(LeftOut::NoText));
+        for (text, expected) in [
+            ("mutation { pay }", LeftOut::Mutation),
+            ("subscription { news }", LeftOut::Method),
+        ] {
+            let body = serde_json::json!({ "query": text }).to_string();
+            assert_eq!(why(&get("GET", "", &body)), Some(expected), "{text}");
+        }
     }
 
     #[test]

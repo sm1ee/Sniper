@@ -26,9 +26,9 @@ const MOST_NAMES: usize = 50;
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Query,
-    Subscription,
     /// A hash stands for its text.
     Unknown,
+    Subscription,
     Mutation,
 }
 
