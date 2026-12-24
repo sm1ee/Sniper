@@ -31433,11 +31433,14 @@ function fittedHistoryColumnWidths() {
     if (over <= 0 || !most) continue;
     keys.forEach((key) => { shown[key] -= Math.ceil(give(key) * Math.min(1, over / most)); });
   }
-  // Host and URL give 40 more each before another column goes.
+  // Host and URL give 40 more each before another column goes. None goes where
+  // the table scrolls without them too.
   const giving = wide.filter((key) => shown[key] && !isSet(key));
-  for (const key of HISTORY_COLUMNS_THAT_GO) {
+  const going = HISTORY_COLUMNS_THAT_GO.filter((key) => shown[key] && !isSet(key) && key !== state.sortKey);
+  const fits = total() - 40 * giving.length - going.reduce((sum, key) => sum + shown[key], 0) <= room;
+  for (const key of fits ? going : []) {
     if (total() - 40 * giving.length <= room) break;
-    if (!isSet(key) && key !== state.sortKey) delete shown[key];
+    delete shown[key];
   }
   const over = Math.max(0, total() - room);
   giving.forEach((key) => { shown[key] -= Math.min(40, Math.ceil(over / giving.length)); });

@@ -98,6 +98,19 @@ test("a table with widths that the person set scrolls when they do not fit", () 
   assert.ok(sum(shown) > 507);
 });
 
+test("no column goes where the table scrolls without it too", () => {
+  for (const [room, set] of [[1080, { path: 900 }], [1080, { host: 500, path: 400 }], [507, { host: 500, path: 400 }]]) {
+    const { c, state, shown } = fixture({ room, set });
+    assert.ok(sum(shown) > room);
+    assert.deepEqual([...state._historyColumnsGone], []);
+    assert.equal(c.shownHistoryColumns().length, c.DEFAULT_HISTORY_COLUMN_ORDER.length);
+  }
+  // With a little more room it fits, and they go as before.
+  const { state, shown } = fixture({ room: 1280, set: { path: 900 } });
+  assert.equal(state._historyColumnsGone.length, 6);
+  assert.equal(sum(shown), 1280);
+});
+
 test("a table that is out of view keeps the columns it has", () => {
   const { c, state, drawn } = fixture({ room: 507 });
   c.els.historyTable.parentElement.clientWidth = 0;
