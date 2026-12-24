@@ -8717,6 +8717,12 @@ button.utility-button.replay-tab-add {
   border-top: 1px solid var(--line);
 }
 
+/* Level with the field before it, whose name stands above it. */
+#filterModal .settings-field + .settings-toggle {
+  align-self: end;
+  min-height: var(--control-h);
+}
+
 #filterModal .filter-group:first-child {
   padding-top: 0;
 }

@@ -41,7 +41,7 @@ function fixture() {
     "filterSearchTerm", "filterRegex", "filterCaseSensitive", "filterNegativeSearch",
     "filterMimeHtml", "filterMimeScript", "filterMimeJson", "filterMimeCss", "filterMimeImage", "filterMimeWebsocket", "filterMimeOther",
     "filterStatus2xx", "filterStatus3xx", "filterStatus4xx", "filterStatus5xx", "filterStatusOther",
-    "filterHiddenExtensions", "filterPort",
+    "filterHiddenExtensions", "filterHideBrowserRequests", "filterPort",
   ]) {
     els[key] = element();
     const input = indexSource.match(new RegExp(`<input id="${key}" type="([^"]+)"`));
@@ -279,7 +279,7 @@ const savedInitialFilters = {
   search_term: "saved search", regex: true, case_sensitive: true, negative_search: true,
   mime: { html: false, script: true, json: false, css: false, image: false, websocket: false, other: true },
   status: { success: false, redirect: true, client_error: false, server_error: false, other: true },
-  hidden_extensions: "png,css", port: "8443", color_tags: ["blue"],
+  hidden_extensions: "png,css", hide_browser_requests: false, port: "8443", color_tags: ["blue"],
 };
 
 function startInitialSettingsLoad(f, filters = savedInitialFilters) {
@@ -346,6 +346,7 @@ const filterControlPaths = [
   ["filterOnlyParameterized", "only_parameterized"], ["filterOnlyNotes", "only_notes"],
   ["filterSearchTerm", "search_term"], ["filterRegex", "regex"], ["filterCaseSensitive", "case_sensitive"],
   ["filterNegativeSearch", "negative_search"], ["filterHiddenExtensions", "hidden_extensions"], ["filterPort", "port"],
+  ["filterHideBrowserRequests", "hide_browser_requests"],
   ["filterMimeHtml", "mime", "html"], ["filterMimeScript", "mime", "script"], ["filterMimeJson", "mime", "json"],
   ["filterMimeCss", "mime", "css"], ["filterMimeImage", "mime", "image"],
   ["filterMimeWebsocket", "mime", "websocket"], ["filterMimeOther", "mime", "other"],
@@ -522,6 +523,29 @@ test("the Service Map Filter edits only the map's own settings and saves both fi
   assert.equal(f.state.serviceMapFilterSettings.mime.image, true, "Reset restores the map defaults");
   assert.equal(f.mapFilterChanges.length, 2);
   assert.equal(f.state.filterSettings.searchTerm, "saved");
+});
+
+test("browser requests are hidden until the switch is off, also for a filter saved before there was one", async () => {
+  const f = fixture();
+  const { hide_browser_requests, ...older } = savedInitialFilters;
+  assert.equal(f.context.sanitizeHttpFilterSettings(older).hideBrowserRequests, true);
+  f.context.openFilterModal();
+  assert.equal(f.els.filterHideBrowserRequests.checked, true);
+  f.els.filterHideBrowserRequests.checked = false;
+  f.els.applyFilterSettingsButton.dispatch("click");
+  assert.equal(f.state.filterSettings.hideBrowserRequests, false);
+  assert.equal(f.refreshes.length, 1);
+  await f.save();
+  assert.equal(f.writes.at(-1).http_filter_settings.hide_browser_requests, false);
+  // The map never has them: its dialog has no switch, and its line does not name them.
+  const label = { ...f.els.filterModal, classList: { hidden: null, toggle(_, on) { this.hidden = on; } } };
+  f.els.filterHideBrowserRequests.closest = () => label;
+  f.context.openFilterModal("serviceMap");
+  assert.equal(label.classList.hidden, true);
+  f.context.closeFilterModal();
+  assert.equal(f.context.serviceMapFilterSummary().text, "hiding png, ico, css +7");
+  f.context.openFilterModal();
+  assert.equal(label.classList.hidden, false);
 });
 
 test("New from now starts at Apply, stays through a later Apply, and ends unticked or with Reset", async () => {

@@ -135,6 +135,16 @@ test("live completion keeps saved user annotations and stale-session events do n
   assert.equal(f.state.items[0].response_bytes, 1226);
 });
 
+test("a live request of the browser itself stays out of the list and is counted", () => {
+  const f = fixture();
+  Object.assign(f.c, { els: {} });
+  f.state.filterSettings = { hideBrowserRequests: true };
+  f.deliver(row(2, { browser_request: true }), row(3));
+  assert.deepEqual(Array.from(f.state.items, (item) => item.sequence), [3, 1]);
+  assert.equal(f.state.historyPaging.total, 3);
+  assert.equal(f.state.historyPaging.filteredTotal, 2);
+});
+
 test("an existing-row removal is reconciled, and a fresh row counted, while older rows are on screen", () => {
   const f = fixture();
   f.state.historyPaging.trimmedHeadCount = 3;

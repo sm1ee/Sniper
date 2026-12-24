@@ -53,6 +53,7 @@ pub struct ListFilters {
     pub status_classes: Option<Vec<String>>,
     pub mime_types: Option<Vec<String>>,
     pub hidden_extensions: Vec<String>,
+    pub hide_browser_requests: bool,
     pub host: Option<String>,
     pub status: Option<u16>,
     pub status_range: Option<String>,
@@ -93,6 +94,7 @@ pub fn validate_delete_filters(filters: &ListFilters) -> Result<(), String> {
         || filters.status_classes.is_some()
         || filters.mime_types.is_some()
         || !filters.hidden_extensions.is_empty()
+        || filters.hide_browser_requests
         || filters.port.is_some()
         || !filters.color_tags.is_empty()
         || filters.advanced_search.is_some()
@@ -5814,6 +5816,10 @@ fn matches_filters_with_scope<'a>(
     if cached.mime != "websocket"
         && !matches_hidden_extensions(cached.path_extension.as_deref(), &filters.hidden_extensions)
     {
+        return false;
+    }
+
+    if filters.hide_browser_requests && summary.browser_request {
         return false;
     }
 
@@ -14493,6 +14499,56 @@ pub(crate) mod tests {
             .await;
 
         assert_eq!(websocket.len(), 1);
+    }
+
+    /// A row as a file of an older version has it, sent by a browser by itself.
+    pub(crate) fn browser_request(path: &str) -> TransactionRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "started_at": "2026-01-01T00:00:00Z",
+            "method": "POST", "scheme": "https", "host": "accounts.example.com",
+            "path": path, "status": 200,
+            "request": {"headers": [
+                {"name": "sec-fetch-site", "value": "none"},
+                {"name": "sec-fetch-mode", "value": "no-cors"},
+                {"name": "sec-fetch-dest", "value": "empty"},
+            ]},
+            "response": {"headers": []},
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn browser_requests_are_hidden_only_when_asked_in_an_older_session_too() {
+        let store = TransactionStore::new();
+        // Read from a file, then captured.
+        store
+            .replace_all(vec![test_record("example.com"), browser_request("/old")])
+            .await;
+        let mut live = store.subscribe();
+        store.insert(browser_request("/new")).await;
+        assert!(live.recv().await.unwrap().summary.browser_request);
+
+        for sort_key in ["index", "host"] {
+            let mut filters = ListFilters {
+                sort_key: Some(sort_key.into()),
+                ..Default::default()
+            };
+            let all = store.list_page(&filters).await;
+            assert_eq!(all.filtered_total, Some(3));
+            let own = all.items.iter().filter(|row| row.browser_request);
+            assert_eq!(own.count(), 2);
+
+            filters.hide_browser_requests = true;
+            let shown = store.list_page(&filters).await;
+            assert_eq!((shown.total, shown.filtered_total), (3, Some(1)));
+            assert_eq!(shown.items[0].host, "example.com");
+        }
+        assert!(validate_delete_filters(&ListFilters {
+            method: Some("POST".into()),
+            hide_browser_requests: true,
+            ..Default::default()
+        })
+        .is_err());
     }
 
     #[tokio::test]

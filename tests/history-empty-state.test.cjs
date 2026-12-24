@@ -77,6 +77,9 @@ test("the same mixed session without a filter still displays its captured HTTP r
 test("the filter summary is the match count and what the filter dialog hides", () => {
   const f = fixture();
   f.render();
+  assert.equal(f.els.historyMeta.textContent, "1 request · hiding browser requests, png, ico +8");
+  f.state.filterSettings.hideBrowserRequests = false;
+  f.render();
   assert.equal(f.els.historyMeta.textContent, "1 request · hiding png, ico, css +7");
   f.state.filterSettings.hideWithoutResponses = true;
   f.state.filterSettings.hiddenExtensions = "";
@@ -88,6 +91,23 @@ test("the filter summary is the match count and what the filter dialog hides", (
   f.state.items = [];
   f.render();
   assert.equal(f.els.historyMeta.textContent, "Loading requests… · responses only");
+});
+
+test("what the browser sent by itself is listed only when the filter shows it", () => {
+  const own = { ...http, id: "own", browser_request: true };
+  const f = fixture([http, own]);
+  const shown = () => { f.render(); return Array.from(f.visibleRows); };
+  const asked = () => new URLSearchParams(f.c.buildTransactionsPageUrl({ limit: 100 }).split("?")[1]).get("hide_browser_requests");
+  Object.assign(f.c, { URLSearchParams });
+  // Its rows come from the server and, live, from the feed: both go by the filter.
+  f.state.items = [http, own];
+  assert.deepEqual(shown(), ["http"]);
+  assert.equal(asked(), "true");
+  const signature = f.c.historyQuerySignature();
+  f.state.filterSettings.hideBrowserRequests = false;
+  assert.notEqual(f.c.historyQuerySignature(), signature);
+  assert.deepEqual(shown(), ["http", "own"]);
+  assert.equal(asked(), null);
 });
 
 test("exact complete counts allow a conditional CA hint for an entirely tunnel-only session", () => {

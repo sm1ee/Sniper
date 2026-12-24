@@ -2837,6 +2837,9 @@ struct HistoryListArgs {
     /// Filter by response MIME type (substring match), e.g. "json" or "text/html"
     #[arg(long)]
     mime: Option<String>,
+    /// Leave out what a browser sent by itself: updates, its own sign-in state
+    #[arg(long)]
+    hide_browser_requests: bool,
     /// Sort key for paged history output, e.g. index, host, method, path, status, length, mime, notes, tls, edited, started_at.
     #[arg(long, value_parser = HISTORY_SORT_KEYS)]
     sort_key: Option<String>,
@@ -7384,6 +7387,8 @@ fn history_list_output_schema(operation: &str) -> Option<Value> {
     }
     let mut item = sniper::saved_contract::transaction_summary_schema();
     item["properties"]["label"] = json!({"type":"string"});
+    // Not in the schema that saved.v1 has too: that one is closed.
+    item["properties"]["browser_request"] = json!({"type":"boolean","description":"True where a browser sent the request by itself; omitted otherwise."});
     item["required"].as_array_mut()?.push(json!("label"));
     let items = json!({"type":"array","items":item});
     let count = json!({"type":["integer","null"],"minimum":0});
@@ -7736,6 +7741,10 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             "type":["string","null"],"enum":sort_keys,
             "description":"Sort key for paged history output. Omission or null uses the server's default order."
         }));
+        properties.insert("hide_browser_requests".into(), json!({
+            "type":["boolean","null"],"default":false,
+            "description":"Leave out what a browser sent by itself, for an update or its own sign-in state. Null uses false."
+        }));
     }
     let held = match operation {
         "capture.auto_replace.set" => Some(AUTO_REPLACE_FILE),
@@ -8075,6 +8084,7 @@ fn call_allowed_fields(operation: &str) -> Option<&'static [&'static str]> {
             "status_range",
             "since",
             "mime",
+            "hide_browser_requests",
             "sort_key",
             "sort_direction",
         ],
@@ -9871,6 +9881,11 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                         status_range: call_optional(operation, input, "status_range")?,
                         since: call_optional(operation, input, "since")?,
                         mime: call_optional(operation, input, "mime")?,
+                        hide_browser_requests: call_bool(
+                            operation,
+                            input,
+                            "hide_browser_requests",
+                        )?,
                         sort_key: call_optional_enum_string(
                             operation,
                             input,
@@ -18376,6 +18391,9 @@ fn history_list_path(session_id: Option<Uuid>, args: &HistoryListArgs) -> Result
     {
         params.push(("mime".to_string(), mime.to_string()));
     }
+    if args.hide_browser_requests {
+        params.push(("hide_browser_requests".to_string(), "true".to_string()));
+    }
     let sort_key = args
         .sort_key
         .as_deref()
@@ -21993,6 +22011,38 @@ mod tests {
             history_list_path(Some(session_id), &cursor_args).unwrap(),
             "/api/transactions-page?session_id=22222222-2222-2222-2222-222222222222&limit=50&before_sequence=1234&sort_key=index&sort_direction=desc"
         );
+    }
+
+    #[test]
+    fn a_list_leaves_out_browser_requests_only_when_asked() {
+        let by_flag = |flags: &[&str]| {
+            let command = ["sniper-cli", "capture", "http", "list"];
+            Cli::try_parse_from(command.iter().chain(flags))
+        };
+        let by_call = |input: Value| command_from_operation_input("capture.http.list", &input);
+        for (command, path) in [
+            (by_flag(&[]).unwrap().command, "/api/transactions"),
+            (by_call(json!({})).unwrap(), "/api/transactions"),
+            (
+                by_flag(&["--hide-browser-requests"]).unwrap().command,
+                "/api/transactions?hide_browser_requests=true",
+            ),
+            (
+                by_call(json!({"hide_browser_requests": true})).unwrap(),
+                "/api/transactions?hide_browser_requests=true",
+            ),
+        ] {
+            let Command::Capture {
+                command:
+                    CaptureCommand::Http {
+                        command: HistoryCommand::List(args),
+                    },
+            } = command
+            else {
+                panic!("expected capture http list");
+            };
+            assert_eq!(history_list_path(None, &args).unwrap(), path);
+        }
     }
 
     #[test]

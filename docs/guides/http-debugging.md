@@ -281,9 +281,11 @@ server has updated it. Use the persistent profile, which keeps the newer server.
 - A browser that fails to start or exits at once is reported in `warnings` (a
   toast in the UI) with the end of its output. A persistent profile keeps the
   full output in `sniper-launch.log`.
-- A new browser also talks to its vendor (updates, variations, crash reporting),
-  mostly on a new profile's first launch. Filter the history to your target's
-  host to hide that traffic.
+- A new browser also talks to its vendor (updates, its own sign-in state),
+  mostly on a new profile's first launch. Sniper starts it without most of that,
+  and the HTTP list hides the rest: untick **Hide browser requests** under
+  **Filter** to see it. Such a request says in its headers that no page made it.
+  Over plain HTTP a browser leaves those headers out, so a few still show.
 
 ## Sending traffic through another proxy
 
@@ -326,8 +328,8 @@ The result is a JSON array. In short, the two requests above are:
 ```
 
 `capture http list` also takes `--host`, `--method`, `--status`,
-`--status-range`, `--mime`, `--since` and `--query`, plus `--page` for
-pagination metadata. `--query` matches request metadata only: method, host,
+`--status-range`, `--mime`, `--since`, `--hide-browser-requests` and `--query`,
+plus `--page` for pagination metadata. `--query` matches request metadata only: method, host,
 path, status and MIME type. To find a value in headers or bodies, search:
 
 ```bash

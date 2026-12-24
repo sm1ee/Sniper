@@ -197,7 +197,7 @@ async fn list_http(state: &Arc<AppState>, input: Value) -> Response {
     let before_sequence = cursor
         .and_then(|c| c.get("before_sequence"))
         .and_then(Value::as_u64);
-    let page = session
+    let mut page = session
         .store
         .list_page(&ListFilters {
             limit: Some(limit),
@@ -207,6 +207,10 @@ async fn list_http(state: &Arc<AppState>, input: Value) -> Response {
             ..Default::default()
         })
         .await;
+    // The schema of this answer is closed, and an older sniper-cli checks it.
+    for item in &mut page.items {
+        item.browser_request = false;
+    }
     let continuation = if page.has_more {
         page.items.last().map(|item| json!({"session_id":session.id(),"before_sequence":item.sequence,"limit":limit,"store_generation":store_generation}))
     } else {
@@ -515,6 +519,30 @@ mod tests {
         assert_eq!(repeated["replayed"], true);
         assert_eq!(restarted.active_session_summary().await.name, "Later");
         drop(restarted);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    // An older sniper-cli refuses an answer with a field that its schema lacks.
+    #[tokio::test]
+    async fn a_saved_list_keeps_its_closed_schema_for_a_request_of_the_browser_itself() {
+        let data_dir = std::env::temp_dir().join(format!("sniper-saved-list-{}", Uuid::new_v4()));
+        let config = crate::config::AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        };
+        let state = Arc::new(AppState::new(config).unwrap());
+        let row = crate::store::tests::browser_request("/ListAccounts");
+        state.session().await.store.insert(row).await;
+        let response = list_http(&state, json!({})).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX);
+        let answer: Value = serde_json::from_slice(&bytes.await.unwrap()).unwrap();
+        assert_eq!(answer["data"]["items"].as_array().unwrap().len(), 1);
+        saved_contract::validate_output("saved.v1.http.list", &answer["data"]).unwrap();
+        drop(state);
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 

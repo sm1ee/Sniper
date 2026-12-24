@@ -666,6 +666,23 @@ impl TransactionRecord {
         })
     }
 
+    /// Whether a browser sent it by itself: for an update, its own sign-in
+    /// state or autofill. A page cannot send these three together, nor set one
+    /// of them: its requests name a site, and an address that a person typed is
+    /// a navigation. A browser leaves them out over plain HTTP, so there it is
+    /// not told. A copy that is sent from Sniper is somebody's.
+    pub(crate) fn is_the_browsers_own(&self) -> bool {
+        let sent = self.original_request.as_ref().unwrap_or(&self.request);
+        [
+            ("sec-fetch-dest", "empty"),
+            ("sec-fetch-site", "none"),
+            ("sec-fetch-mode", "no-cors"),
+        ]
+        .iter()
+        .all(|(name, value)| sent.header_value(name) == Some(value))
+            && !self.is_sent_by_sniper()
+    }
+
     /// Why the response did not come whole, if it did not.
     pub fn cut_off(&self) -> Option<&str> {
         let mut notes = self.notes.iter().map(String::as_str);
@@ -847,6 +864,7 @@ impl TransactionRecord {
             has_user_note: self.user_note.is_some(),
             note_preview: note_preview(self.user_note.as_ref(), &self.notes),
             annotation_revision: self.annotation_revision,
+            browser_request: self.is_the_browsers_own(),
             header_search_text: self.header_search_text(),
         }
     }
@@ -933,6 +951,9 @@ pub struct TransactionSummary {
     pub note_preview: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub annotation_revision: u64,
+    /// See `TransactionRecord::is_the_browsers_own`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub browser_request: bool,
     /// Complete current request/response header lines for history filtering.
     /// This is derived from the record, never persisted as a second header copy.
     /// A preview cap would silently hide matches in long or later headers.
@@ -1360,6 +1381,71 @@ fn utf8_preview_len(sample: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_is_the_browsers_own_by_three_headers_together() {
+        let row = |headers: &[(&str, &str)]| -> TransactionRecord {
+            let headers: Vec<_> = headers
+                .iter()
+                .map(|(name, value)| serde_json::json!({"name": name, "value": value}))
+                .collect();
+            serde_json::from_value(serde_json::json!({
+                "id": Uuid::from_u128(1), "started_at": "2026-01-01T00:00:00Z",
+                "method": "POST", "scheme": "https", "host": "example.com", "path": "/",
+                "request": {"headers": headers},
+            }))
+            .unwrap()
+        };
+        let of = |site, mode, dest| {
+            row(&[
+                ("sec-fetch-site", site),
+                ("sec-fetch-mode", mode),
+                ("sec-fetch-dest", dest),
+            ])
+        };
+        let own = of("none", "no-cors", "empty");
+        assert!(own.is_the_browsers_own() && own.summary().browser_request);
+        assert!(row(&[
+            ("Sec-Fetch-Site", "none"),
+            ("SEC-FETCH-MODE", "no-cors"),
+            ("Sec-Fetch-Dest", "empty"),
+        ])
+        .is_the_browsers_own());
+        for (what, other) in [
+            ("a fetch of a page", of("same-origin", "cors", "empty")),
+            (
+                "a beacon to another site",
+                of("cross-site", "no-cors", "empty"),
+            ),
+            ("a typed address", of("none", "navigate", "document")),
+            ("an extension's fetch", of("none", "cors", "empty")),
+            ("the icon of a tab", of("none", "no-cors", "image")),
+            (
+                "two of the three",
+                row(&[("sec-fetch-site", "none"), ("sec-fetch-mode", "no-cors")]),
+            ),
+            ("plain HTTP, and any other client", row(&[])),
+        ] {
+            assert!(!other.is_the_browsers_own(), "{what}");
+            assert!(serde_json::to_value(other.summary())
+                .unwrap()
+                .get("browser_request")
+                .is_none());
+        }
+
+        // What the browser sent, not what a rule or Intercept made of it.
+        let mut changed = row(&[]);
+        changed.original_request = Some(own.request.clone());
+        assert!(changed.is_the_browsers_own());
+        // Somebody sent this copy, and looks for it in the list.
+        let mut again = own.clone();
+        again.notes = vec![REPLAY_NOTE.into()];
+        assert!(!again.is_the_browsers_own());
+        // An answer cannot hide its own row.
+        let mut answered = row(&[]);
+        answered.response = Some(own.request);
+        assert!(!answered.is_the_browsers_own());
+    }
 
     #[test]
     fn a_text_is_read_in_the_charset_that_its_type_or_the_page_names() {
