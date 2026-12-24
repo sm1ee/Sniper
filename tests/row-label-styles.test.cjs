@@ -19,7 +19,7 @@ test("History's TLS reads as toned text like Method, not a pill", () => {
 
 // In scope is gold in the Map inspector; the Scope site map now matches it.
 test("Scope's site map marks in-scope hosts in the Map inspector's gold", () => {
-  const gold = css.match(/((?:^[^{}\n]+,\n)*^[^{}\n]+) \{ color: var\(--point\); background: var\(--point-soft\); border-color: var\(--point-border\); \}/m)?.[1] ?? "";
+  const gold = css.match(/((?:^[^{}\n]+,\n)*^[^{}\n]+) \{ color: var\(--point-text, var\(--point\)\); background: var\(--point-soft\); border-color: var\(--point-border\); \}/m)?.[1] ?? "";
   assert.match(gold, /\.service-map-detail \.detail-chip\.ok/);
   assert.match(gold, /\.target-host-actions \.detail-chip\.ok/);
 });
