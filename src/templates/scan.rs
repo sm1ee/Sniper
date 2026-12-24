@@ -3272,12 +3272,17 @@ mod tests {
     /// The auto jobs once nothing waits or runs.
     async fn auto_settled(session: &SessionContext) -> Vec<ScanJob> {
         for _ in 0..3_000 {
+            // A pump takes a host off the queue some time before its job is
+            // listed. With its lock here, none is between the two.
+            let pump = session.template_scans.pump.try_lock();
             let snapshot = session.template_scans.snapshot();
-            if snapshot.auto.queued.is_empty()
+            if pump.is_ok()
+                && snapshot.auto.queued.is_empty()
                 && snapshot.jobs.iter().all(|job| job.status != "running")
             {
                 return auto_jobs(session);
             }
+            drop(pump);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the auto scan did not settle");

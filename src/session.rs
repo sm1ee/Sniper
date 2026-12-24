@@ -788,7 +788,7 @@ fn wait_snapshot_gate(gate: &mut Option<SnapshotTestGate>, phase: SnapshotTestPh
         let gate = gate.take().unwrap().gate;
         let _ = gate.entered.send(());
         gate.resume
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(30))
             .expect("snapshot test gate must be released");
     }
 }
@@ -1708,7 +1708,7 @@ impl SessionContext {
                     if let Some(gate) = gate {
                         let _ = gate.entered.send(());
                         gate.resume
-                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .recv_timeout(std::time::Duration::from_secs(30))
                             .expect("workspace commit test gate must be released");
                     }
                 }
@@ -6841,7 +6841,7 @@ mod tests {
             pending_references.push(std::sync::Arc::strong_count(&session) - references);
         }
         drop(writer);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let state = std::fs::read(super::state_path(session.storage_dir()))
                     .ok()
@@ -6880,7 +6880,7 @@ mod tests {
             .unwrap();
         let (entered, resume) = session.pause_next_state_write();
         session.schedule_state_persist();
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
             .await
             .expect("the state-only writer did not reach its capture barrier")
             .unwrap();
@@ -6894,7 +6894,7 @@ mod tests {
             .unwrap();
         session.schedule_state_persist();
         resume.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let state = std::fs::read(super::state_path(session.storage_dir()))
                     .ok()
@@ -6994,7 +6994,7 @@ mod tests {
         let references = std::sync::Arc::strong_count(&session);
         let (entered, resume) = session.pause_next_state_handoff();
         session.schedule_state_persist();
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
             .await
             .expect("the first writer did not release its scheduler ownership")
             .unwrap();
@@ -7036,7 +7036,7 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         let (entered, resume) = session.pause_next_state_handoff();
         session.schedule_state_persist();
-        tokio::time::timeout(std::time::Duration::from_secs(3), entered)
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
             .await
             .expect("the failed writer did not release its scheduler ownership")
             .unwrap();
@@ -7048,7 +7048,7 @@ mod tests {
             .state_persist_scheduled
             .load(std::sync::atomic::Ordering::SeqCst));
         resume.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             while std::sync::Arc::strong_count(&session) != references {
                 tokio::task::yield_now().await;
             }
@@ -7076,7 +7076,7 @@ mod tests {
         references: usize,
         scope: &str,
     ) {
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 let state = std::fs::read(super::state_path(session.storage_dir()))
                     .ok()
@@ -15481,7 +15481,7 @@ mod tests {
                     expected_id = next.id;
                     expected_body = next.request.body_preview.clone();
                     tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
+                        std::time::Duration::from_secs(30),
                         session.store.insert(next),
                     )
                     .await

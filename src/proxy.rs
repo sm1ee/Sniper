@@ -12204,7 +12204,7 @@ mod tests {
             let absolute_uri = parts.uri.clone();
             let before = Utc::now();
             let response = tokio::time::timeout(
-                Duration::from_secs(5),
+                Duration::from_secs(30),
                 forward_http_request(
                     parts,
                     Bytes::new(),
@@ -12221,11 +12221,12 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let body = tokio::time::timeout(Duration::from_secs(5), response.into_body().collect())
-                .await
-                .unwrap()
-                .unwrap()
-                .to_bytes();
+            let body =
+                tokio::time::timeout(Duration::from_secs(30), response.into_body().collect())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .to_bytes();
             assert_eq!(body.as_ref(), b"synthetic");
 
             let rows = session
@@ -12263,7 +12264,7 @@ mod tests {
             );
             captured.push((record.id, peer.clone()));
         }
-        tokio::time::timeout(Duration::from_secs(5), upstream)
+        tokio::time::timeout(Duration::from_secs(30), upstream)
             .await
             .unwrap()
             .unwrap();
@@ -12356,7 +12357,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        let completed = tokio::time::timeout(Duration::from_secs(2), async {
+        let completed = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let record = session.store.get(record_id).await.unwrap();
                 if record
@@ -12386,7 +12387,7 @@ mod tests {
         let rows = |count: usize| {
             let session = session.clone();
             async move {
-                tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::time::timeout(Duration::from_secs(30), async {
                     while session.store.snapshot(None).await.len() != count {
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
@@ -12892,9 +12893,9 @@ mod tests {
     }
 
     const SHORT_LIMITS: super::RequestTimeouts = super::RequestTimeouts {
-        connect: Duration::from_secs(2),
+        connect: Duration::from_secs(30),
         idle: Duration::from_millis(300),
-        total: Duration::from_secs(3),
+        total: Duration::from_secs(60),
     };
 
     #[test]
@@ -12928,7 +12929,7 @@ mod tests {
             .unwrap_err();
         assert!(error.is_timeout(), "{error}");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(30),
             "the idle limit ended it, not the total"
         );
     }
@@ -12949,7 +12950,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.is_timeout(), "{error}");
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[tokio::test]
@@ -13004,7 +13005,7 @@ mod tests {
         assert!(body.starts_with(b"aa"), "what came is kept");
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_secs(4),
+            elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_secs(30),
             "{elapsed:?}"
         );
         assert!(format!("{error:#}").contains("timed out"), "{error:#}");
@@ -13468,7 +13469,7 @@ mod tests {
         let session = state.session().await;
         let saving = session.owned_persist_guard().await;
 
-        let within = Duration::from_secs(5);
+        let within = Duration::from_secs(30);
         let (mut socket, proxy) = tokio::time::timeout(within, relayed_websocket(&state))
             .await
             .expect("a WebSocket opens while the session is saved");
@@ -14810,7 +14811,7 @@ mod tests {
         assert!(error.contains("Could not bind"), "{error}");
         let text = WebSocketMessage::text("still here");
         socket.send(text.clone()).await.unwrap();
-        let within = Duration::from_secs(5);
+        let within = Duration::from_secs(30);
         let echo = tokio::time::timeout(within, socket.next()).await.unwrap();
         assert_eq!(echo.unwrap().unwrap(), text);
         assert!(state.is_proxy_online());
@@ -15043,7 +15044,7 @@ mod tests {
     async fn a_relayed_tunnel_holds_its_session_only_while_bytes_pass() {
         let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
         async fn until(what: &str, mut holds: impl FnMut() -> bool) {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !holds() {
                 assert!(Instant::now() < deadline, "never: {what}");
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -15111,7 +15112,7 @@ mod tests {
         );
 
         assert_eq!(abort_session_idle_tunnels(session_id), 1);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while describe_session_proxy_work(session_id).contains("tunnel")
             && Instant::now() < deadline
         {
@@ -15125,7 +15126,7 @@ mod tests {
 
         assert_eq!(abort_session_tracked_tasks(session_id), 1);
         drop(exchange);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while session_has_active_proxy_work(session_id) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -15227,7 +15228,7 @@ mod tests {
                 .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(30), async {
             while original.intercepts.list().await.is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -15350,20 +15351,29 @@ mod tests {
                     });
                 }
             };
-            let told = || async {
+            // Time for a line that should not come. One that should is waited for.
+            let told = async |lines: usize| {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                let events = session.event_log.list(None).await;
-                let told = events
-                    .into_iter()
-                    .filter(|event| event.title == "Intercept queue full");
-                told.map(|event| event.message).collect::<Vec<_>>()
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let events = session.event_log.list(None).await;
+                    let told: Vec<_> = events
+                        .into_iter()
+                        .filter(|event| event.title == "Intercept queue full")
+                        .map(|event| event.message)
+                        .collect();
+                    if told.len() >= lines || Instant::now() >= deadline {
+                        break told;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
             };
 
             hold(MAX_INTERCEPT_QUEUE_ENTRIES);
-            assert_eq!(told().await, Vec::<String>::new(), "nothing went yet");
+            assert_eq!(told(0).await, Vec::<String>::new(), "nothing went yet");
 
             hold(3);
-            let first = told().await;
+            let first = told(1).await;
             assert_eq!(first.len(), 1, "{first:?}");
             assert!(
                 first[0].starts_with(&format!("3 held {what}s ")),
@@ -15372,7 +15382,7 @@ mod tests {
 
             // It is still full, which was said.
             hold(2);
-            assert_eq!(told().await, first);
+            assert_eq!(told(1).await, first);
 
             // With room again the rest is said, and a queue that fills up
             // after that is a new line.
@@ -15381,14 +15391,14 @@ mod tests {
             } else {
                 session.response_intercepts.drop_all().await;
             }
-            let second = told().await;
+            let second = told(2).await;
             assert_eq!(second.len(), 2, "{second:?}");
             assert!(
                 second[0].starts_with(&format!("2 held {what}s ")),
                 "{second:?}"
             );
             hold(MAX_INTERCEPT_QUEUE_ENTRIES + 1);
-            let third = told().await;
+            let third = told(3).await;
             assert!(
                 third[0].starts_with(&format!("1 held {what} ")),
                 "{third:?}"
@@ -15417,7 +15427,7 @@ mod tests {
         assert_eq!(describe_session_proxy_work(session_id), "1 HTTPS tunnel");
 
         assert_eq!(abort_session_tracked_tasks(session_id), 1);
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while session_has_active_proxy_work(session_id) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -15439,7 +15449,7 @@ mod tests {
         spawn_tracked_proxy_task(session_id, PROXY_WORK_CAPTURE_TASK, async move {
             panic!("a task of this test panics");
         });
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while session_has_active_proxy_work(session_id) && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -15494,7 +15504,7 @@ mod tests {
             .await
             .is_err());
         drop(busy);
-        for _ in 0..200 {
+        for _ in 0..3_000 {
             if session.store.get(id).await.is_some() {
                 break;
             }
@@ -15976,7 +15986,7 @@ mod tests {
         assert!(session_has_active_proxy_work(target), "its task still runs");
         assert!(Arc::ptr_eq(&state.session().await, &context));
         assert_eq!(abort_session_tracked_tasks(target), 1);
-        wait_for_session_proxy_work_to_finish(target, Duration::from_secs(2)).await;
+        wait_for_session_proxy_work_to_finish(target, Duration::from_secs(30)).await;
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

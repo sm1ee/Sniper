@@ -11,13 +11,31 @@ use sniper::{
     proxy::{send_replay_request, serve_proxy},
     runtime::RuntimeSettingsUpdate,
     state::AppState,
-    store::ListFilters,
+    store::{ListFilters, TransactionStore},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
 use uuid::Uuid;
+
+/// The one row of a store, once it is finished. A client has its response
+/// before that, and until then the row has a note that says so.
+async fn finished_row(store: &TransactionStore) -> TransactionRecord {
+    let unfinished = |note: &String| note.contains("still in progress");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let rows = store.snapshot(None).await;
+            assert!(rows.len() <= 1);
+            match rows.into_iter().next() {
+                Some(row) if !row.notes.iter().any(unfinished) => break row,
+                _ => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the row should be finished")
+}
 
 #[tokio::test]
 async fn proxy_applies_request_match_replace_only_once() {
@@ -84,11 +102,7 @@ async fn proxy_applies_request_match_replace_only_once() {
     assert!(response.contains("/aa"));
     assert!(!response.contains("/aaaa"));
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-
-    let list = session.store.list(&ListFilters::default()).await;
-    assert_eq!(list.len(), 1);
-    let detail = session.store.get(list[0].id).await.unwrap();
+    let detail = finished_row(&session.store).await;
     assert_eq!(detail.path, "/aa");
     assert_eq!(detail.notes.len(), 1);
 
@@ -144,10 +158,7 @@ async fn proxy_records_request_and_response_http_versions_separately() {
     assert!(String::from_utf8_lossy(&buffer).contains("200 OK"));
     assert_eq!(request_line_rx.await.unwrap(), "GET /version HTTP/1.1");
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let list = session.store.list(&ListFilters::default()).await;
-    assert_eq!(list.len(), 1);
-    let detail = session.store.get(list[0].id).await.unwrap();
+    let detail = finished_row(&session.store).await;
     assert_eq!(detail.http_version.as_deref(), Some("HTTP/1.1"));
     assert_eq!(detail.response_http_version.as_deref(), Some("HTTP/1.0"));
 

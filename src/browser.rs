@@ -2096,12 +2096,10 @@ fn watch_browser(
                 success,
                 output: read_log_tail(&profile),
             });
-            // A handover is a clean exit after a while. A browser that failed, or
-            // that never got going, has no successor to wait for.
             if fresh {
                 // A throwaway profile is deleted below, and that must not happen
                 // under a browser that is still using it.
-                if cfg!(unix) && success && started.elapsed() >= HANDOVER_MIN_LIFETIME {
+                if may_have_handed_over(success, started.elapsed()) {
                     wait_out_successor(&profile, &exe, HANDOVER_WAIT);
                 }
                 {
@@ -2132,12 +2130,11 @@ fn watch_browser(
                     }
                 };
                 if let Some(mut owner) = removed {
-                    let successor =
-                        if cfg!(unix) && success && started.elapsed() >= HANDOVER_MIN_LIFETIME {
-                            wait_for_successor_pid(&profile, &exe, HANDOVER_WAIT)
-                        } else {
-                            None
-                        };
+                    let successor = if may_have_handed_over(success, started.elapsed()) {
+                        wait_for_successor_pid(&profile, &exe, HANDOVER_WAIT)
+                    } else {
+                        None
+                    };
                     let live = live_profiles()
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2155,6 +2152,12 @@ fn watch_browser(
             }
         })
         .map(|_| ())
+}
+
+/// A handover is a clean exit after a while. A browser that failed, or that
+/// never got going, has no successor to wait for.
+fn may_have_handed_over(success: bool, lived: Duration) -> bool {
+    cfg!(unix) && success && lived >= HANDOVER_MIN_LIFETIME
 }
 
 fn read_log_tail(profile: &Path) -> String {
@@ -4142,7 +4145,7 @@ mod tests {
             let alone = scratch("alone");
             let began = std::time::Instant::now();
             wait_out_successor(&alone, shell, Duration::from_millis(200));
-            assert!(began.elapsed() < Duration::from_secs(2));
+            assert!(began.elapsed() < HANDOVER_SLOW_START);
             let _ = fs::remove_dir_all(&profile);
             let _ = fs::remove_dir_all(&alone);
         }
@@ -4270,29 +4273,26 @@ mod tests {
 
         #[test]
         fn a_throwaway_profile_outlives_the_process_that_handed_it_over() {
-            // Lived past the gate, then exited; the successor runs 5 s in all.
-            let (root, profile, successor) = watch_a_throwaway("2.2", "true", "5");
+            // Lived past the gate, then exited; the successor runs on.
+            let (root, profile, successor) = watch_a_throwaway("2.2", "true", "60");
             std::thread::sleep(Duration::from_millis(3000));
             assert!(profile.exists(), "deleted under the browser still using it");
+            stop(successor);
             assert!(
                 wait_until_gone(&profile, Duration::from_secs(30)),
                 "left behind after the browser ended"
             );
-            stop(successor);
             let _ = fs::remove_dir_all(&root);
         }
 
+        // Not with a browser that ends early: on a busy machine a sleep of 0.3 s
+        // outlasted the gate.
         #[test]
-        fn a_throwaway_browser_that_died_at_once_is_cleaned_up_without_waiting() {
-            // Ended before the gate: it did not hand anything over, whoever else
-            // holds the lock, so there is nothing to wait for.
-            let (root, profile, successor) = watch_a_throwaway("0.3", "true", "60");
-            assert!(
-                wait_until_gone(&profile, Duration::from_secs(30)),
-                "waited for a successor that a browser which never started cannot have"
-            );
-            stop(successor);
-            let _ = fs::remove_dir_all(&root);
+        fn only_a_clean_exit_after_a_while_is_taken_for_a_handover() {
+            let moment = Duration::from_millis(1);
+            assert!(!may_have_handed_over(true, HANDOVER_MIN_LIFETIME - moment));
+            assert!(may_have_handed_over(true, HANDOVER_MIN_LIFETIME));
+            assert!(!may_have_handed_over(false, HANDOVER_MIN_LIFETIME * 5));
         }
 
         #[test]
