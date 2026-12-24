@@ -1101,13 +1101,16 @@ fn chain_asked_for(
 }
 
 /// Whether plain HTTP to `host` is asked of an HTTP proxy, which wants the
-/// server's name in the request line.
+/// server's name in the request line. What is led elsewhere is in a tunnel.
 fn asks_http_proxy_for(proxy: &crate::upstream_proxy::UpstreamProxy, host: &str) -> bool {
     url::Url::parse(&format!("http://{host}")).is_ok_and(|url| {
+        let port = url.port().unwrap_or(80);
         matches!(
             proxy.route_snapshot().route_for(&url),
             ObservedSocketPeerRoute::HttpProxy
-        )
+        ) && proxy
+            .elsewhere(url.host_str().unwrap_or_default(), port)
+            .is_none()
     })
 }
 
@@ -1130,7 +1133,7 @@ struct ProxyClientCacheKey {
     /// connection and not the request, as with NTLM, and the next request on
     /// it, from another session's browser, was then answered as that user.
     session: Uuid,
-    /// The host every connection goes to, whatever the URL names.
+    /// The server every connection goes to, whatever the URL names.
     dialed: Option<String>,
     /// The server every connection is for, whatever a request names.
     connects_to: Option<String>,
@@ -1141,6 +1144,7 @@ struct ProxyClientCacheKey {
     proxy_username: String,
     proxy_password: String,
     bypass_hosts: Vec<String>,
+    connect_elsewhere: Vec<crate::upstream_proxy::ConnectElsewhere>,
 }
 
 impl ProxyClientCacheKey {
@@ -1161,6 +1165,7 @@ impl ProxyClientCacheKey {
                 proxy_username: String::new(),
                 proxy_password: String::new(),
                 bypass_hosts: Vec::new(),
+                connect_elsewhere: proxy.connect_elsewhere.clone(),
             };
         }
         Self {
@@ -1174,6 +1179,7 @@ impl ProxyClientCacheKey {
             proxy_username: proxy.username.clone(),
             proxy_password: proxy.password.clone(),
             bypass_hosts: proxy.bypass_hosts.clone(),
+            connect_elsewhere: proxy.connect_elsewhere.clone(),
         }
     }
 }
@@ -1241,10 +1247,7 @@ fn build_client_to(
         RelayedOver::Http2 => builder.http2_prior_knowledge(),
     };
     if let Some(dialed) = &key.dialed {
-        // The chain would look the name up itself: this one goes around it.
-        builder = builder
-            .no_proxy()
-            .dns_resolver(Arc::new(LeadsTo(dialed.clone())));
+        builder = crate::upstream_proxy::dial_only(builder.no_proxy(), dialed)?;
     }
     if let Some(server) = &key.connects_to {
         builder = builder.connects_to(server.parse().context("invalid upstream server")?);
@@ -1304,19 +1307,6 @@ fn needs_its_own_connection(session: Uuid, request: &EditableRequest) -> bool {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .contains(&(session, request.host.to_ascii_lowercase()))
-}
-
-/// Leads every name to one host.
-struct LeadsTo(String);
-
-impl reqwest::dns::Resolve for LeadsTo {
-    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = self.0.clone();
-        Box::pin(async move {
-            let found: Vec<_> = tokio::net::lookup_host((host, 0)).await?.collect();
-            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
 }
 
 /// The name a tunnel's client asks for, in TLS or in the `Host` of plain HTTP,
@@ -1388,12 +1378,10 @@ fn forward_route(
     let in_url = request.scheme == "https" || over == RelayedOver::Http2;
     let (mut dialed, mut named, mut peer) = (None, None, proxy.route_snapshot());
     if let Some(AskedName(name)) = asked.filter(|_| in_url) {
-        let target = parse_request_authority(&request.host, &request.scheme)?;
-        if !proxy.enabled || proxy.bypasses(&target.host) {
-            let port = target
-                .port
-                .unwrap_or(default_port_for_scheme(&request.scheme)?);
-            dialed = Some(target.host);
+        let (host, port) = host_and_port(&request.host, &request.scheme)?;
+        if !proxy.is_way_to(&host, port) {
+            let (server, its_port) = proxy.elsewhere(&host, port).unwrap_or((host, port));
+            dialed = Some(crate::upstream_proxy::authority_of(&server, its_port));
             named = Some(format!("{name}:{port}"));
             peer = crate::upstream_proxy::UpstreamProxy::default().route_snapshot();
         }
@@ -1757,6 +1745,7 @@ pub(crate) async fn leads_to_this_machine(
     looks_up: bool,
 ) -> Result<bool> {
     let (_, host, port) = connects_to(request, target)?;
+    let (host, port) = proxy.elsewhere(&host, port).unwrap_or((host, port));
     let host = build_authority_without_port(&host);
     let anywhere_here = SocketAddr::from(([0, 0, 0, 0], port));
     Ok(host_belongs_to_this_machine(&host, anywhere_here.ip())
@@ -2166,6 +2155,40 @@ pub(crate) fn target_for_the_log(target: &str) -> String {
     kept
 }
 
+/// The note of a row whose connection went to another server than it says:
+/// Connect elsewhere has one for its host.
+fn connected_note(server: &Uri) -> Option<String> {
+    let port = target_port(server)?;
+    let server = server_authority(server.scheme_str()?, server.host()?, port);
+    Some(format!("Connected to {server}"))
+}
+
+/// The same for what `client` sent to `uri`, in the row of `host`. It knows the
+/// server itself, whatever the settings say by now.
+fn led_note(
+    client: &ProxyClient,
+    uri: &Uri,
+    host: &str,
+    sent: &std::result::Result<reqwest::Response, reqwest::Error>,
+) -> Option<String> {
+    if sent.as_ref().is_err_and(reqwest::Error::is_connect) {
+        return None;
+    }
+    let server = client.dials(uri)?;
+    let (host, port) = host_and_port(host, uri.scheme_str()?).ok()?;
+    let is_its_own = server.host()?.trim_matches(['[', ']']) == host;
+    (!is_its_own || server.port_u16() != Some(port))
+        .then(|| connected_note(&server))
+        .flatten()
+}
+
+/// The same for a tunnel or a WebSocket to `host`, which has no client.
+async fn led_tunnel_note(session: &SessionContext, scheme: &str, host: &str) -> Option<String> {
+    let uri = Uri::builder().scheme(scheme).authority(host);
+    let uri = uri.path_and_query("/").build().ok()?;
+    connected_note(&session.runtime.led_elsewhere(&uri).await?)
+}
+
 /// Logs that a request got no answer, and gives the text for its row and for
 /// whoever sent it. The log leaves out what the query holds.
 async fn log_unanswered(
@@ -2192,14 +2215,24 @@ async fn log_unanswered(
         "" if error.is_connect() => first_hint,
         hint => hint,
     };
-    // Without its name, a chain that is down reads as a site that refuses.
+    // Without its name, a chain that is down reads as a site that refuses, and
+    // so does a server that the site is led to.
     let chain = session.runtime.upstream_proxy().await;
-    let through = match chain.url.rsplit("://").next() {
-        Some(address) if error.is_connect() && chain.enabled && !chain.bypasses(dialed) => {
-            format!("through the upstream proxy {address}: ")
+    let scheme = sent_to.scheme_str().unwrap_or("http");
+    let mut through = String::new();
+    if let Some((host, port)) = host_and_port(dialed, scheme)
+        .ok()
+        .filter(|_| error.is_connect())
+    {
+        if chain.is_way_to(&host, port) {
+            let address = chain.url.rsplit("://").next().unwrap_or_default();
+            through = format!("through the upstream proxy {address}: ");
         }
-        _ => String::new(),
-    };
+        if let Some((server, port)) = chain.elsewhere(&host, port) {
+            let server = server_authority(scheme, &server, port);
+            through.push_str(&format!("at {server}: "));
+        }
+    }
     let message = format!(
         "Upstream request failed: {through}{}{hint}",
         describe_upstream_error(error, &url)
@@ -2273,17 +2306,11 @@ fn build_replay_client(
 
     let server = build_replay_outbound_uri_authority(request, target)?;
     if let Some(address) = address_under_host_name(request, target)? {
-        // The chain looks names up itself. An address on the bypass list is
-        // dialled directly, and the list is checked here: the client sees the
-        // name alone.
-        if proxy.enabled {
-            if !proxy.bypasses(&address.ip().to_string()) {
-                bail!("An upstream proxy cannot reach an IP address as the target under the name in Host. Use the server's name as the target.");
-            }
-            builder = builder.no_proxy();
-        }
-        let named = parse_request_authority(&request.host, &request.scheme)?;
-        builder = builder.resolve_to_addrs(&named.host, &[address]);
+        let address = (address.ip().to_string(), address.port());
+        let led = proxy.elsewhere(&address.0, address.1);
+        let (server, port) = led.unwrap_or(address);
+        let server = crate::upstream_proxy::authority_of(&server, port);
+        builder = crate::upstream_proxy::dial_only(builder, &server)?;
     }
     // HTTP/2 says `Host` where a URL says the server. An HTTP proxy that reads
     // the request would go by it.
@@ -2419,6 +2446,15 @@ fn build_replay_outbound_uri_authority(
         &dial_host,
         target_port,
     )))
+}
+
+/// The host of an authority and its port, the scheme's own where it says none.
+fn host_and_port(authority: &str, scheme: &str) -> Result<(String, u16)> {
+    let parsed = parse_request_authority(authority, scheme)?;
+    let port = parsed
+        .port
+        .map_or_else(|| default_port_for_scheme(scheme), Ok)?;
+    Ok((parsed.host, port))
 }
 
 fn parse_request_authority(authority: &str, scheme: &str) -> Result<ParsedAuthority> {
@@ -2612,9 +2648,7 @@ async fn handle_connect(
         .path_and_query("/")
         .build();
     if let Ok(uri) = &tunnel {
-        if remote_client_reaches_guarded(&state, peer_addr.ip(), uri).await
-            || remote_client_reaches_relay(&state, &session, peer_addr.ip(), uri).await
-        {
+        if remote_client_is_refused(&state, &session, peer_addr.ip(), uri).await {
             return refuse_connect_once(
                 &state,
                 &session,
@@ -2794,7 +2828,7 @@ async fn handle_connect(
                     failure_started_at,
                     failure_started,
                     failure_request_http_version,
-                    format!("{error}; {AFTER_CONNECT_OK}"),
+                    vec![format!("{error}; {AFTER_CONNECT_OK}")],
                     error.downcast_ref().cloned(),
                 )
                 .await;
@@ -2926,9 +2960,7 @@ async fn handle_forwardable_request(
             .await
         }
     };
-    if remote_client_reaches_guarded(&state, peer_addr.ip(), &absolute_uri).await
-        || remote_client_reaches_relay(&state, &session, peer_addr.ip(), &absolute_uri).await
-    {
+    if remote_client_is_refused(&state, &session, peer_addr.ip(), &absolute_uri).await {
         return refuse_http_once(
             &state,
             &session,
@@ -3445,6 +3477,25 @@ async fn remote_client_reaches_guarded(state: &AppState, client: IpAddr, uri: &U
     remote_client_targets(client, uri, &ports)
 }
 
+/// Whether a client on another machine asks for one of the ports below, by the
+/// server that it names or by the one that Connect elsewhere leads it to.
+async fn remote_client_is_refused(
+    state: &AppState,
+    session: &SessionContext,
+    client: IpAddr,
+    uri: &Uri,
+) -> bool {
+    let led = session.runtime.led_elsewhere(uri).await;
+    for uri in [Some(uri), led.as_ref()].into_iter().flatten() {
+        if remote_client_reaches_guarded(state, client, uri).await
+            || remote_client_reaches_relay(state, session, client, uri).await
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// What a client on another machine is refused as well: the port of a TCP or
 /// UDP relay listener, where the target is this machine. The proxy's
 /// connection would arrive at the relay from this machine, which a relay that
@@ -3472,7 +3523,7 @@ async fn remote_client_reaches_relay(
         let named = uri.authority().is_some_and(|authority| {
             matches!(url::Host::parse(authority.host()), Ok(url::Host::Domain(_)))
         });
-        if !named || name_resolves_to_own_listener(session, uri, relay).await {
+        if !named || resolves_to_own_listener(session, uri, relay).await {
             return true;
         }
     }
@@ -3496,10 +3547,28 @@ pub(crate) fn request_targets_own_listener(uri: &Uri, proxy_addr: SocketAddr) ->
 /// where this machine makes the connection: directly, or through a chain that
 /// runs on this machine and so connects from it. A chain elsewhere resolves the
 /// name itself and comes here, if at all, as the other machine it is.
+///
+/// The server that Connect elsewhere leads the request to is looked at as well,
+/// an address too: the caller has seen the one that `uri` names alone.
+async fn name_resolves_to_own_listener(
+    session: &SessionContext,
+    uri: &Uri,
+    proxy_addr: SocketAddr,
+) -> bool {
+    if let Some(led) = session.runtime.led_elsewhere(uri).await {
+        if request_targets_own_listener(&led, proxy_addr)
+            || resolves_to_own_listener(session, &led, proxy_addr).await
+        {
+            return true;
+        }
+    }
+    resolves_to_own_listener(session, uri, proxy_addr).await
+}
+
 // ponytail: checks the name once, so DNS that answers differently on the
 // connect (rebinding) still loops; a reqwest resolver that refuses the
 // listener's address would close that.
-async fn name_resolves_to_own_listener(
+async fn resolves_to_own_listener(
     session: &SessionContext,
     uri: &Uri,
     proxy_addr: SocketAddr,
@@ -4487,7 +4556,7 @@ async fn record_connect_post_ok_tunnel_failure(
         started_at,
         started,
         request_http_version,
-        format!("{note}; {AFTER_CONNECT_OK}"),
+        vec![format!("{note}; {AFTER_CONNECT_OK}")],
         None,
     )
     .await;
@@ -4506,7 +4575,7 @@ async fn record_connect_tunnel(
     started_at: chrono::DateTime<Utc>,
     started: Instant,
     request_http_version: Version,
-    note: String,
+    notes: Vec<String>,
     unread: Option<UnreadTls>,
 ) -> Uuid {
     let mut record = with_record_http_versions(
@@ -4516,7 +4585,7 @@ async fn record_connect_tunnel(
             Some(StatusCode::OK.as_u16()),
             started.elapsed().as_millis() as u64,
             request_capture,
-            vec![note],
+            notes,
         ),
         Some(request_http_version),
         Some(Version::HTTP_11),
@@ -4669,11 +4738,9 @@ async fn dial_tunnel_target(
         log_blocked_tunnel(session, &refusal).await;
         return Err(refusal.into());
     }
-    let via_proxy = proxy.enabled && !proxy.bypasses(host);
-    let stream = proxy
-        .connect(host, authority.port_u16().unwrap_or(443))
-        .await?;
-    Ok((stream, via_proxy))
+    let port = authority.port_u16().unwrap_or(443);
+    let stream = proxy.connect(host, port).await?;
+    Ok((stream, proxy.is_way_to(host, port)))
 }
 
 /// Returns true once the server sends at least one byte, or false if the
@@ -5012,8 +5079,10 @@ async fn serve_connect_tunnel(
                 started_at,
                 started,
                 request_http_version,
-                "Plain HTTP through the tunnel; its requests are recorded as they pass."
-                    .to_string(),
+                vec![
+                    "Plain HTTP through the tunnel; its requests are recorded as they pass."
+                        .to_string(),
+                ],
                 None,
             )
             .await;
@@ -5029,6 +5098,9 @@ async fn serve_connect_tunnel(
                         anyhow!("CONNECT tunnel could not reach the target: {error}")
                     })?,
             };
+            let neither = "Neither TLS nor HTTP: relayed and recorded in TCP history.";
+            let mut notes = vec![neither.to_string()];
+            notes.extend(led_tunnel_note(&session, "https", &target).await);
             record_connect_tunnel(
                 &state,
                 &session,
@@ -5037,7 +5109,7 @@ async fn serve_connect_tunnel(
                 started_at,
                 started,
                 request_http_version,
-                "Neither TLS nor HTTP: relayed and recorded in TCP history.".to_string(),
+                notes,
                 None,
             )
             .await;
@@ -5320,6 +5392,8 @@ async fn relay_passthrough_tunnel(
     request_http_version: Version,
     peer_addr: SocketAddr,
 ) -> Result<()> {
+    let led = led_tunnel_note(&session, "https", &target).await;
+    let with_led = |note| [Some(note), led.clone()].into_iter().flatten().collect();
     let record = with_record_http_versions(
         TransactionRecord::tunnel(
             started_at,
@@ -5327,7 +5401,7 @@ async fn relay_passthrough_tunnel(
             Some(StatusCode::OK.as_u16()),
             0,
             request_capture,
-            vec!["SSL passthrough tunnel established.".to_string()],
+            with_led("SSL passthrough tunnel established.".to_string()),
         ),
         Some(request_http_version),
         Some(Version::HTTP_11),
@@ -5363,18 +5437,16 @@ async fn relay_passthrough_tunnel(
     )
     .await;
 
-    let notes = match &result {
+    let notes: Vec<String> = with_led(match &result {
         Ok((client_to_server, server_to_client)) => {
-            vec![format!(
+            format!(
                 "SSL passthrough: {client_to_server} bytes sent, {server_to_client} bytes received"
-            )]
+            )
         }
         Err(error) => {
-            vec![format!(
-                "SSL passthrough tunnel error after CONNECT 200 was sent: {error}"
-            )]
+            format!("SSL passthrough tunnel error after CONNECT 200 was sent: {error}")
         }
-    };
+    });
 
     let _ = update_transaction_record_quiet(
         &state,
@@ -5498,6 +5570,8 @@ async fn serve_https_mitm(
             }
         };
         let target = authority.as_str().to_string();
+        let mut notes = vec![crate::model::DECRYPTED_TCP_NOTE.to_string()];
+        notes.extend(led_tunnel_note(&session, "https", &target).await);
         record_connect_tunnel(
             &state,
             &session,
@@ -5506,7 +5580,7 @@ async fn serve_https_mitm(
             started_at,
             started,
             request_http_version,
-            crate::model::DECRYPTED_TCP_NOTE.to_string(),
+            notes,
             None,
         )
         .await;
@@ -5521,10 +5595,10 @@ async fn serve_https_mitm(
         started_at,
         started,
         request_http_version,
-        format!(
+        vec![format!(
             "HTTPS MITM terminated locally and is forwarding upstream traffic for {}.",
             authority.host()
-        ),
+        )],
         None,
     )
     .await;
@@ -6420,6 +6494,11 @@ async fn forward_websocket_request(
         asked.as_ref().map(|AskedName(name)| &**name),
     )
     .await;
+    let mut request_notes = request_notes;
+    if let Ok(_) | Err(UpstreamWebSocketConnectError::Http { .. }) = &connected {
+        let (scheme, host) = (&forwarded_request.scheme, &forwarded_request.host);
+        request_notes.extend(led_tunnel_note(&session, scheme, host).await);
+    }
     if_cut(|cut| cut.note = None);
     let response = match connected {
         Ok(response) => response,
@@ -6518,7 +6597,6 @@ async fn forward_websocket_request(
         .color
         .clone()
         .or(request_color.clone());
-    let mut request_notes = request_notes;
     request_notes.extend(applied_response.annotations.notes.clone());
     let original_response_capture = applied_response
         .traffic_changed
@@ -8020,6 +8098,7 @@ async fn execute_streaming_http_exchange(
     } = unanswered
         .answered()
         .with_heard(state.config.body_preview_bytes);
+    notes.extend(led_note(client, &absolute_uri, &request.host, &send_result));
     let came = what_came(&send_result, as_written.as_ref());
     let answered_over_h2 = |response: &reqwest::Response| response.version() == Version::HTTP_2;
     if send_result.as_ref().is_ok_and(answered_over_h2) {
@@ -9078,10 +9157,9 @@ async fn execute_http_exchange_with_rules(
     let mut first_hint = "";
     if let Err(error) = &send_result {
         // Never retry on the generic legacy TLS client when a Replay target
-        // override dials an address under another name (that client has neither
-        // resolve_to_addrs nor override bypass and would leak the request to the
-        // real host) or when HTTP/2 was explicitly requested (legacy client is
-        // http1_only).
+        // override dials an address under another name (that client does not have
+        // the address and would leak the request to the real host) or when HTTP/2
+        // was explicitly requested (legacy client is http1_only).
         if (outbound_uri_authority.is_none() || outbound_uri_authority == sent_to)
             && requested_http_version != Some(Version::HTTP_2)
             && should_retry_over_legacy_tls(error, absolute_uri.scheme_str())
@@ -9117,6 +9195,8 @@ async fn execute_http_exchange_with_rules(
         request_capture.headers = over_http2;
         note_left_out_over_http2(&mut notes, &request_headers, &outbound_headers);
     }
+    let row_host = sent_to.unwrap_or(&request.host);
+    notes.extend(led_note(client, &absolute_uri, row_host, &send_result));
     let came = what_came(&send_result, as_written.as_ref());
     let mut exchange = finish_buffered_http_exchange(
         state,
@@ -9846,9 +9926,7 @@ async fn check_post_mutation_guards(
             return Some((StatusCode::BAD_REQUEST, error.to_string()));
         }
     };
-    if remote_client_reaches_guarded(state, peer_ip, &dialed_uri).await
-        || remote_client_reaches_relay(state, session, peer_ip, &dialed_uri).await
-    {
+    if remote_client_is_refused(state, session, peer_ip, &dialed_uri).await {
         return Some((StatusCode::FORBIDDEN, REMOTE_GUARDED_MESSAGE.to_string()));
     }
     if let Some(proxy_addr) = own_proxy_listener_for(state, session, &dialed_uri).await {
@@ -9874,9 +9952,7 @@ async fn check_post_mutation_guards(
             .path_and_query("/")
             .build()
         {
-            if remote_client_reaches_guarded(state, peer_ip, &host_uri).await
-                || remote_client_reaches_relay(state, session, peer_ip, &host_uri).await
-            {
+            if remote_client_is_refused(state, session, peer_ip, &host_uri).await {
                 return Some((StatusCode::FORBIDDEN, REMOTE_GUARDED_MESSAGE.to_string()));
             }
             if let Some(proxy_addr) = own_proxy_listener_for(state, session, &host_uri).await {
@@ -16598,6 +16674,56 @@ mod tests {
             &"http://127.1:8081/".parse().unwrap(),
             loopback
         ));
+    }
+
+    // The guards look at the server that a host is led to as they do at one that
+    // a client names: by the address, and by a name that is this machine.
+    #[tokio::test]
+    async fn connect_elsewhere_leads_nobody_to_sniper_itself() {
+        let (state, data_dir) = test_proxy_state("sniper-led-to-itself");
+        state
+            .set_active_proxy_addr("127.0.0.1:18080".parse().unwrap())
+            .await;
+        state
+            .set_active_ui_addr("127.0.0.1:18081".parse().unwrap())
+            .await;
+        state.set_proxy_online(true);
+        let _relay = state
+            .own_listeners()
+            .guard_capture_listener("0.0.0.0:443".parse().unwrap());
+        let session = state.session().await;
+        let remote: IpAddr = "192.0.2.10".parse().unwrap();
+        let uri: Uri = "https://shop.example.com:8443/".parse().unwrap();
+        for (server, loops, refused) in [
+            ("127.0.0.1:18080", true, true),
+            ("localhost:18080", true, true),
+            ("127.0.0.1:18081", false, true),
+            ("localhost:18081", false, true),
+            ("127.0.0.1:443", false, true),
+            ("localhost:443", false, true),
+            ("127.0.0.1", false, false),
+            ("192.0.2.20:18080", false, false),
+        ] {
+            let entry = crate::upstream_proxy::ConnectElsewhere {
+                host: "*.example.com".into(),
+                server: server.into(),
+            };
+            let update = crate::runtime::RuntimeSettingsUpdate {
+                connect_elsewhere: Some(vec![entry]),
+                ..Default::default()
+            };
+            session.runtime.update(update).await.unwrap();
+            let own = own_proxy_listener_for(&state, &session, &uri).await;
+            assert_eq!(own.is_some(), loops, "{server}");
+            let is_refused = remote_client_is_refused(&state, &session, remote, &uri).await;
+            assert_eq!(is_refused, refused, "{server}");
+            // The agent is kept from all of it.
+            let request = editable_request("shop.example.com:8443");
+            let checked =
+                check_agent_target(&state, &session, true, (&request, None), &request).await;
+            assert_eq!(checked.is_err(), refused, "{server}");
+        }
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

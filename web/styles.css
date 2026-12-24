@@ -5236,6 +5236,7 @@ body.pane-resizing-y {
 }
 .sequence-step-card .step-note button,
 .fuzzer-target-clear,
+.connect-elsewhere-row button,
 .sequence-step-card .step-header button {
   background: none;
   border: none;
@@ -5253,12 +5254,14 @@ body.pane-resizing-y {
 .sequence-step-card .step-header button:nth-of-type(3) { grid-column: 5; }
 @media (hover: hover) {
   .sequence-step-card:not(:hover, :focus-within) .step-header button,
+  .connect-elsewhere-row:not(:hover, :focus-within) button,
   .sequence-list-card .history-row:not(:hover, :focus-within) .seq-delete {
     opacity: 0;
   }
 }
 .sequence-step-card .step-note button:hover,
 .fuzzer-target-clear:hover,
+.connect-elsewhere-row [data-elsewhere-remove]:hover,
 .sequence-step-card .step-header .step-remove:hover {
   color: var(--danger);
 }
@@ -10859,6 +10862,14 @@ button.utility-button.replay-tab-add {
 .capture-settings-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .capture-settings-address, .capture-settings-unit { display: inline-flex; align-items: center; gap: 6px; color: var(--text-dim); }
 .capture-settings-address input:first-child { width: 150px; }
+/* A host and the server it is connected to. The first row for a host counts,
+   so a row can go up; the first one has nowhere to go. */
+.connect-elsewhere-rows { display: grid; gap: 8px; }
+.connect-elsewhere-rows:empty { display: none; }
+.connect-elsewhere-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) 24px 24px; align-items: center; gap: 8px; color: var(--text-dim); }
+.connect-elsewhere-row button { padding: 0; line-height: 24px; }
+.connect-elsewhere-row [data-elsewhere-up]:hover { color: var(--accent); }
+.connect-elsewhere-row:first-child [data-elsewhere-up] { visibility: hidden; }
 .capture-settings-address input[type="number"], .capture-settings-unit input { width: 80px; }
 #proxySettingsPanel :is(input:not([type="checkbox"]), select, textarea) {
   min-height: var(--control-h);

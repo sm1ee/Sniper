@@ -316,6 +316,10 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderProxySettings", "renderOastSettingsControls"].includes(name))) {
     names = [...new Set([...names, "fillProxySetting"])];
   }
+  if (names.includes("renderProxySettings")) {
+    names = [...new Set([...names, "connectElsewhereRow", "connectElsewhereRowsValue", "renderConnectElsewhere", "readConnectElsewhere",
+      "changeConnectElsewhereRow"])];
+  }
   // Both places that show the root certificate say until when it is valid.
   if (names.some(name => ["renderProxySettings", "_applySettings"].includes(name))) {
     names = [...new Set([...names, "certificateDay"])];

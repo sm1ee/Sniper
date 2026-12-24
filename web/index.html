@@ -931,6 +931,7 @@
             <nav class="capture-settings-nav" aria-label="Capture settings sections">
               <button type="button" data-settings-jump="captureSettingsProxy">Proxy</button>
               <button type="button" data-settings-jump="captureSettingsChain">Proxy chain</button>
+              <button type="button" data-settings-jump="captureSettingsElsewhere">Connect elsewhere</button>
               <button type="button" data-settings-jump="captureSettingsOast">OAST</button>
               <button type="button" data-settings-jump="tcpSettingsSection">TCP</button>
               <button type="button" data-settings-jump="captureSettingsHistory">History</button>
@@ -985,6 +986,15 @@
                     <textarea id="proxyChainBypassHosts" rows="2" placeholder="None"></textarea>
                   </label>
                 </div>
+              </section>
+
+              <section class="capture-settings-section" id="captureSettingsElsewhere" aria-labelledby="captureSettingsElsewhereTitle">
+                <div class="capture-settings-head">
+                  <h2 id="captureSettingsElsewhereTitle">Connect elsewhere</h2>
+                  <button class="secondary-action" id="connectElsewhereAdd" type="button">Add</button>
+                </div>
+                <div class="connect-elsewhere-rows" id="connectElsewhereRows"></div>
+                <input id="connectElsewhere" type="hidden" />
               </section>
 
               <section class="capture-settings-section" id="captureSettingsOast" aria-labelledby="captureSettingsOastTitle">

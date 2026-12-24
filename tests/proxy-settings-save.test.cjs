@@ -189,6 +189,40 @@ test("a field typed in Settings is sent even when the form was redrawn under it"
   assert.deepEqual(sent.upstream_proxy, { enabled: true, url: "http://proxy.example.com:3128", username: "", password: "" });
 });
 
+// The rows of Connect elsewhere are one field of the form: they come from the
+// saved list, stay as they were typed, and go out whole and in their order.
+test("the list of Connect elsewhere is drawn, kept while it is typed and saved as it stands", async () => {
+  const f = fixture();
+  f.c.escapeHtml = String;
+  const rows = f.element("connectElsewhereRows");
+  // As the page parses what it is given.
+  let html = "";
+  Object.defineProperty(rows, "innerHTML", { get: () => html, set(next) {
+    html = next;
+    rows.children = next.split("<div ").slice(1).map((row) => {
+      const inputs = [...row.matchAll(/<input value="([^"]*)"/g)].map(([, value]) => ({ value }));
+      return { querySelectorAll: () => inputs };
+    });
+  } });
+  const saved = [{ host: "app.example.com", server: "192.0.2.10" }, { host: "*.example.com", server: "staging.example.com:8443" }];
+  f.state.runtime.connect_elsewhere = saved;
+  f.c.renderProxySettings();
+  assert.equal(rows.children.length, 2);
+  assert.equal(f.c.proxySettingsDirty(), false, "a list as it is saved is no change");
+
+  const [server] = rows.children[0].querySelectorAll().slice(1);
+  server.value = " 192.0.2.20 ";
+  rows.children.push({ querySelectorAll: () => [{ value: "" }, { value: " " }] });
+  vm.runInContext("readConnectElsewhere()", f.c);
+  f.c.renderProxySettings();
+  assert.equal(server.value, " 192.0.2.20 ", "a redraw leaves what is typed");
+  assert.equal(rows.children.length, 3, "and a row that is still blank");
+  await f.c.saveProxySettings();
+  const sent = f.posts[0].body;
+  assert.deepEqual(sent.connect_elsewhere, [{ host: "app.example.com", server: "192.0.2.20" }, saved[1]]);
+  assert.equal(Object.hasOwn(sent, "upstream_proxy"), false);
+});
+
 // Both have a screen of their own, and a second editor here could put back
 // what was changed there.
 test("Scope and the Intercept switch are not in this form, and a save does not send them", async () => {

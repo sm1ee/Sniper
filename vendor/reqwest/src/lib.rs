@@ -376,6 +376,7 @@ if_hyper! {
     mod connect;
     // Sniper
     mod held;
+    pub use connect::Dials;
     pub use held::{Holds, HoldsEach};
     #[cfg(feature = "cookies")]
     pub mod cookie;

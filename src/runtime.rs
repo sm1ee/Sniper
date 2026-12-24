@@ -5,6 +5,8 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::RwLock;
 
+use crate::upstream_proxy::{authority_of, ConnectElsewhere};
+
 pub const OAST_TOKEN_REDACTION: &str = "********";
 pub const MIN_OAST_POLLING_INTERVAL_SECS: u64 = 1;
 pub const MAX_OAST_POLLING_INTERVAL_SECS: u64 = 300;
@@ -20,6 +22,10 @@ pub struct RuntimeSettingsSnapshot {
     /// rather than inside it; see `UpstreamProxy::bypass_hosts`.
     #[serde(default)]
     pub upstream_bypass_hosts: Vec<String>,
+    /// Hosts whose connections go to another server; the first entry for one
+    /// decides. See `UpstreamProxy::connect_elsewhere`.
+    #[serde(default)]
+    pub connect_elsewhere: Vec<ConnectElsewhere>,
     #[serde(default)]
     pub intercept_enabled: bool,
     #[serde(default = "default_true")]
@@ -174,6 +180,7 @@ impl Default for RuntimeSettingsSnapshot {
         Self {
             upstream_proxy: Default::default(),
             upstream_bypass_hosts: Vec::new(),
+            connect_elsewhere: Vec::new(),
             intercept_enabled: false,
             websocket_capture_enabled: true,
             http_capture_enabled: true,
@@ -226,7 +233,7 @@ impl RuntimeSettingsSnapshot {
     /// title. Only a switch's side, the hosts of the scope and another list's
     /// length: the values can hold a password. None where nothing differs.
     pub fn change_event(&self, previous: &Self) -> Option<(&'static str, String, String)> {
-        const SAID: [(&str, &str); 16] = [
+        const SAID: [(&str, &str); 17] = [
             ("intercept_enabled", "Intercept requests"),
             ("intercept_scope_only", "Intercept in scope only"),
             ("http_capture_enabled", "Capture HTTP"),
@@ -241,6 +248,7 @@ impl RuntimeSettingsSnapshot {
             ),
             ("upstream_proxy", "Proxy chain"),
             ("upstream_bypass_hosts", "Proxy chain bypass"),
+            ("connect_elsewhere", "Connect elsewhere"),
             ("oast_enabled", "OAST"),
             ("oast_provider", "OAST provider"),
             ("oast_server_url", "OAST server"),
@@ -324,6 +332,8 @@ impl RuntimeSettingsSnapshot {
         self.passthrough_hosts = load_scope_patterns("passthrough host", self.passthrough_hosts);
         self.upstream_bypass_hosts =
             load_scope_patterns("upstream bypass host", self.upstream_bypass_hosts);
+        self.connect_elsewhere
+            .retain(|entry| entry.server().is_some());
         if validate_runtime_text_field("OAST server URL", &self.oast_server_url).is_err()
             || crate::oast::validate_oast_server_url(&self.oast_server_url).is_err()
         {
@@ -366,6 +376,8 @@ pub struct RuntimeSettingsUpdate {
     pub upstream_proxy: Option<crate::upstream_proxy::UpstreamProxy>,
     #[serde(default)]
     pub upstream_bypass_hosts: Option<Vec<String>>,
+    #[serde(default)]
+    pub connect_elsewhere: Option<Vec<ConnectElsewhere>>,
     pub session_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub expected_active_session_id: Option<uuid::Uuid>,
@@ -499,6 +511,10 @@ impl RuntimeSettings {
                 bounded_scope_patterns("upstream bypass host", scope_hosts(&bypass_hosts)?)?;
         }
 
+        if let Some(entries) = update.connect_elsewhere {
+            candidate.connect_elsewhere = elsewhere_entries(entries)?;
+        }
+
         if let Some(upstream_insecure) = update.upstream_insecure {
             candidate.upstream_insecure = upstream_insecure;
         }
@@ -607,6 +623,7 @@ impl RuntimeSettings {
         let current = self.inner.read().await;
         crate::upstream_proxy::UpstreamProxy {
             bypass_hosts: current.upstream_bypass_hosts.clone(),
+            connect_elsewhere: current.connect_elsewhere.clone(),
             own_listeners: self.own_listeners(),
             blocks_outside: current.block_out_of_scope.then(|| {
                 (
@@ -616,6 +633,12 @@ impl RuntimeSettings {
             }),
             ..current.upstream_proxy.clone()
         }
+    }
+
+    /// `uri` with the server that Connect elsewhere leads it to, if it does.
+    pub(crate) async fn led_elsewhere(&self, uri: &http::Uri) -> Option<http::Uri> {
+        let current = self.inner.read().await;
+        crate::upstream_proxy::led_elsewhere(&current.connect_elsewhere, uri)
     }
 
     pub async fn intercept_scope_only(&self) -> bool {
@@ -689,6 +712,27 @@ pub fn scope_hosts(entries: &[String]) -> Result<Vec<String>> {
         );
     }
     Ok(hosts)
+}
+
+/// The entries of Connect elsewhere as an update stores them. One for several
+/// hosts is an entry for each, as in the lists of hosts.
+fn elsewhere_entries(entries: Vec<ConnectElsewhere>) -> Result<Vec<ConnectElsewhere>> {
+    let mut kept = Vec::new();
+    for entry in entries {
+        for host in scope_hosts(std::slice::from_ref(&entry.host))? {
+            // Not the text itself, which can have a password in it.
+            let Some((server, port)) = entry.server() else {
+                bail!("The server for {host} is not one. Give a name or an address, with a port if it has its own, such as staging.example.com or 192.0.2.10:8443.");
+            };
+            let server = port.map_or(server.clone(), |port| authority_of(&server, port));
+            kept.push(ConnectElsewhere { host, server });
+        }
+    }
+    bounded_scope_patterns(
+        "connect elsewhere",
+        kept.iter().map(|e| e.host.clone()).collect(),
+    )?;
+    Ok(kept)
 }
 
 fn usable_scope_host(part: &str) -> Option<String> {
@@ -794,7 +838,8 @@ fn host_without_port(host: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::{
-        RuntimeSettings, RuntimeSettingsSnapshot, RuntimeSettingsUpdate, OAST_TOKEN_REDACTION,
+        ConnectElsewhere, RuntimeSettings, RuntimeSettingsSnapshot, RuntimeSettingsUpdate,
+        OAST_TOKEN_REDACTION,
     };
 
     #[test]
@@ -1546,6 +1591,71 @@ mod tests {
             serde_json::json!(["direct.test", "*.lan.test"])
         );
         assert!(json["upstream_proxy"].get("bypass_hosts").is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_elsewhere_is_kept_beside_the_proxy_and_checked() {
+        let settings = RuntimeSettings::new();
+        let set = |entries: &[(&str, &str)]| {
+            let entry = |(host, server): &(&str, &str)| ConnectElsewhere {
+                host: host.to_string(),
+                server: server.to_string(),
+            };
+            settings.update(RuntimeSettingsUpdate {
+                connect_elsewhere: Some(entries.iter().map(entry).collect()),
+                ..RuntimeSettingsUpdate::default()
+            })
+        };
+        let entries = [
+            ("https://App.example.com:8443/path", " 192.0.2.10 "),
+            ("*.example.com", "Staging.example.com:08443"),
+            ("six.example.com", "[2001:DB8::1]:443"),
+        ];
+        set(&entries).await.unwrap();
+        // The UI and the CLI replace the whole proxy object; the list must stay.
+        let update = RuntimeSettingsUpdate {
+            upstream_proxy: Some(crate::upstream_proxy::UpstreamProxy::default()),
+            ..RuntimeSettingsUpdate::default()
+        };
+        settings.update(update).await.unwrap();
+        for refused in [
+            ("app.example.com", ""),
+            ("app.example.com", "https://staging.example.com"),
+            ("app.example.com", "user:secret@staging.example.com"),
+            ("app.example.com", "*.example.com"),
+            ("app.example.com", "192.0.2.10:0"),
+            ("app.example.com", "192.0.2.10:99999"),
+            ("", "192.0.2.10"),
+        ] {
+            let error = set(&[refused]).await.unwrap_err().to_string();
+            assert!(!error.contains("secret"), "{error}");
+        }
+
+        // Kept out of the proxy's own JSON, which an older Sniper reads with
+        // deny_unknown_fields.
+        let snapshot = settings.snapshot().await;
+        let json = serde_json::to_value(&snapshot).unwrap();
+        let kept = serde_json::json!([
+            { "host": "app.example.com", "server": "192.0.2.10" },
+            { "host": "*.example.com", "server": "staging.example.com:8443" },
+            { "host": "six.example.com", "server": "[2001:db8::1]:443" },
+        ]);
+        assert_eq!(json["connect_elsewhere"], kept);
+        assert!(json["upstream_proxy"].get("connect_elsewhere").is_none());
+        let proxy = settings.upstream_proxy().await;
+        assert_eq!(proxy.connect_elsewhere, snapshot.connect_elsewhere);
+
+        // A file without the list has none, and an entry that a later Sniper
+        // wrote in its own way does not lead anywhere here.
+        let mut saved = json;
+        saved["connect_elsewhere"][0]["server"] = "tls://192.0.2.10".into();
+        let load = |saved: serde_json::Value| {
+            let read: RuntimeSettingsSnapshot = serde_json::from_value(saved).unwrap();
+            read.sanitized_for_load().connect_elsewhere.len()
+        };
+        assert_eq!(load(saved.clone()), 2);
+        saved.as_object_mut().unwrap().remove("connect_elsewhere");
+        assert_eq!(load(saved), 0);
     }
 
     #[tokio::test]

@@ -252,24 +252,40 @@ impl Bench {
 
     /// The same in a tunnel that goes to `tunnel`.
     async fn browse_in(&self, over: Over, tunnel: &str, place: &str) -> u16 {
+        self.ask_in(over, tunnel, place, &[("Connection", "close")])
+            .await
+    }
+
+    /// The same with `headers`, which HTTP/2 does not have.
+    async fn ask_in(
+        &self,
+        over: Over,
+        tunnel: &str,
+        place: &str,
+        headers: &[(&'static str, &'static str)],
+    ) -> u16 {
+        async fn head_of(stream: &mut TcpStream) -> String {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            String::from_utf8(head).unwrap()
+        }
         let mut stream = TcpStream::connect(self.proxy).await.unwrap();
         let ask = Request::get(format!("{}://{place}/a", over.scheme()));
         let ask = ask.body(Empty::<bytes::Bytes>::new()).unwrap();
         if over == Over::Http {
-            let ask = format!(
-                "GET http://{place}/a HTTP/1.1\r\nHost: {place}\r\nConnection: close\r\n\r\n"
-            );
+            let lines = headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"));
+            let lines: String = lines.collect();
+            let ask = format!("GET http://{place}/a HTTP/1.1\r\nHost: {place}\r\n{lines}\r\n");
             stream.write_all(ask.as_bytes()).await.unwrap();
-            let mut answer = String::new();
-            stream.read_to_string(&mut answer).await.unwrap();
-            return answer[9..12].parse().unwrap();
+            return head_of(&mut stream).await[9..12].parse().unwrap();
         }
         let connect = format!("CONNECT {tunnel} HTTP/1.1\r\nHost: {tunnel}\r\n\r\n");
         stream.write_all(connect.as_bytes()).await.unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(stream.read_u8().await.unwrap());
-        }
+        head_of(&mut stream).await;
         let mut roots = RootCertStore::empty();
         let root = self.state.certificates.root_der_bytes().to_vec();
         roots.add(CertificateDer::from(root)).unwrap();
@@ -300,6 +316,9 @@ impl Bench {
             let (mut parts, body) = ask.into_parts();
             parts.uri = "/a".parse().unwrap();
             parts.headers.insert(HOST, place.parse().unwrap());
+            for (name, value) in headers {
+                parts.headers.insert(*name, value.parse().unwrap());
+            }
             let ask = Request::from_parts(parts, body);
             sender.send_request(ask).await.unwrap()
         };
@@ -637,19 +656,22 @@ async fn an_upstream_proxy_is_asked_for_the_server_and_not_for_the_new_host() {
             assert_eq!(site.came(), [came], "{what}");
             assert_eq!(bench.row().await.host, place, "{what}");
         }
-        // A tunnel cannot be asked for an address and a name in TLS at once.
+        // An address as the target: the tunnel is to it, and TLS in it asks for
+        // the site in `Host`.
         let target = Some(site.as_target(over, "127.0.0.1"));
-        let sent = send_replay_request(bench.state.clone(), get(over, host), target, None, None);
-        let sent = sent.await;
-        if over == Over::Http {
-            let line = format!("GET http://{}/a HTTP/1.1 | {host}", site.addr);
-            assert_eq!(*asked.lock().unwrap(), [line]);
-            assert_eq!(sent.unwrap().host, site.addr.to_string());
-        } else {
-            let why = sent.unwrap_err().to_string();
-            assert!(why.contains("Use the server's name"), "{why}");
-            assert_eq!(site.came(), [""; 0]);
-        }
+        let version = Some(over.version().to_string());
+        let sent = send_replay_request(bench.state.clone(), get(over, host), target, None, version);
+        assert_eq!(sent.await.unwrap().host, site.addr.to_string());
+        let (line, tls) = match over {
+            Over::Http => (
+                format!("GET http://{}/a HTTP/1.1 | {host}", site.addr),
+                "no TLS",
+            ),
+            _ => (format!("CONNECT {} HTTP/1.1", site.addr), host),
+        };
+        assert_eq!(*asked.lock().unwrap(), [line], "{over:?}");
+        let came = format!("{} | {tls} | {host}", over.on_the_wire());
+        assert_eq!(site.came(), [came], "{over:?}");
     }
 }
 
@@ -748,5 +770,145 @@ async fn a_changed_host_is_refused_only_when_it_is_out_of_scope() {
             if status == 200 { 2 } else { 0 },
             "{host}"
         );
+    }
+}
+
+/// A SOCKS proxy as upstream, which leads every connection to `site` and tells
+/// the server it was asked for.
+async fn socks_to(site: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let asked = Arc::<Mutex<Vec<String>>>::default();
+    let kept = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let kept = kept.clone();
+            tokio::spawn(async move {
+                let mut hello = [0; 2];
+                socket.read_exact(&mut hello).await.unwrap();
+                let mut methods = vec![0; hello[1] as usize];
+                socket.read_exact(&mut methods).await.unwrap();
+                socket.write_all(&[5, 0]).await.unwrap();
+                let mut head = [0; 4];
+                socket.read_exact(&mut head).await.unwrap();
+                let host = if head[3] == 1 {
+                    let mut address = [0; 4];
+                    socket.read_exact(&mut address).await.unwrap();
+                    std::net::Ipv4Addr::from(address).to_string()
+                } else {
+                    let mut name = vec![0; socket.read_u8().await.unwrap() as usize];
+                    socket.read_exact(&mut name).await.unwrap();
+                    String::from_utf8(name).unwrap()
+                };
+                let port = socket.read_u16().await.unwrap();
+                kept.lock().unwrap().push(format!("{host}:{port}"));
+                let ok = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+                socket.write_all(&ok).await.unwrap();
+                let mut site = TcpStream::connect(site).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut socket, &mut site).await;
+            });
+        }
+    });
+    (address, asked)
+}
+
+const AN_UPGRADE: &[(&str, &str)] = &[
+    ("Connection", "Upgrade"),
+    ("Upgrade", "websocket"),
+    ("Sec-WebSocket-Version", "13"),
+    ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="),
+];
+
+// Connect elsewhere changes the connection alone. The name in TLS, `Host` and
+// the row stay those of the host that was asked for, and a note says the server.
+#[tokio::test]
+async fn a_host_that_is_led_elsewhere_is_asked_there_by_its_own_name() {
+    let bench = Bench::start("led-elsewhere").await;
+    let name = "shop.example.com";
+    for over in [Over::Http, Over::Https, Over::Http2] {
+        let (site, decoy) = (Site::start(over).await, Site::start(over).await);
+        let same_port = format!("{name}:{}", site.addr.port());
+        let other_port = format!("{name}:8443");
+        for through in ["no proxy", "http", "socks5"] {
+            let (proxy, asked) = match through {
+                "http" => chain_to(site.addr).await,
+                _ => socks_to(site.addr).await,
+            };
+            let chain = json!({ "upstream_proxy": {
+                "enabled": through != "no proxy", "url": format!("{through}://{proxy}"),
+                "username": "", "password": "",
+            }});
+            if through != "no proxy" {
+                bench.post("/api/runtime", chain).await;
+            }
+            for (place, server, reached) in [
+                (&same_port, "localhost".to_string(), site.place()),
+                (&same_port, "127.0.0.1".to_string(), site.addr.to_string()),
+                (&other_port, site.place(), site.place()),
+                (&other_port, site.addr.to_string(), site.addr.to_string()),
+            ] {
+                // The first that fits is taken.
+                let elsewhere = json!({ "connect_elsewhere": [
+                    { "host": name, "server": server },
+                    { "host": "*.example.com", "server": decoy.addr.to_string() },
+                ]});
+                bench.post("/api/runtime", elsewhere).await;
+                for by in ["browser", "WebSocket", "Replay", "Replay with a target"] {
+                    if (by, over) == ("WebSocket", Over::Http2) {
+                        continue;
+                    }
+                    let what = format!("{by} over {over:?} through {through}, {place} -> {server}");
+                    let status = match by {
+                        "browser" => bench.browse(over, place).await,
+                        "WebSocket" => bench.ask_in(over, place, place, AN_UPGRADE).await,
+                        _ => {
+                            let (host, port) = place.split_once(':').unwrap();
+                            let target = (by != "Replay").then(|| RequestTargetOverride {
+                                scheme: over.scheme().to_string(),
+                                host: host.to_string(),
+                                port: port.to_string(),
+                            });
+                            let version = Some(over.version().to_string());
+                            let (state, request) = (bench.state.clone(), get(over, place));
+                            let sent = send_replay_request(state, request, target, None, version);
+                            let sent = sent.await;
+                            let row = sent.unwrap_or_else(|error| panic!("{what}: {error:#}"));
+                            row.status.unwrap()
+                        }
+                    };
+                    let row = bench.row().await;
+                    let notes = row.notes.join(" | ");
+                    assert_eq!(status, 200, "{what}: {notes}");
+                    assert_eq!(decoy.came(), [""; 0], "{what}");
+                    let tls = if over == Over::Http { "no TLS" } else { name };
+                    let came = format!("{} | {tls} | {place}", over.on_the_wire());
+                    assert_eq!(site.came(), [came], "{what}");
+                    assert_eq!((&row.host, host_of(&row)), (place, &**place), "{what}");
+                    let note = format!("Connected to {reached}");
+                    assert!(row.notes.contains(&note), "{what}: {notes}");
+                }
+                // The proxy is asked for the new server, and for nothing else.
+                let wanted = match through {
+                    "no proxy" => vec![],
+                    "http" => vec![format!("CONNECT {reached} HTTP/1.1")],
+                    _ => vec![reached],
+                };
+                let mut asked = std::mem::take(&mut *asked.lock().unwrap());
+                asked.dedup();
+                assert_eq!(asked, wanted, "{over:?} through {through}, {place}");
+            }
+        }
+        // A restart keeps it.
+        let session = bench.state.session().await;
+        session.persist().await.unwrap();
+        let loaded = bench.state.sessions.load_context(session.id()).unwrap();
+        let [now, loaded] = [&session, &loaded].map(|it| it.runtime.snapshot());
+        let (now, loaded) = (now.await.connect_elsewhere, loaded.await.connect_elsewhere);
+        assert_eq!((now.len(), now), (2, loaded));
+        let direct = json!({
+            "connect_elsewhere": [],
+            "upstream_proxy": { "enabled": false, "url": "", "username": "", "password": "" },
+        });
+        bench.post("/api/runtime", direct).await;
     }
 }

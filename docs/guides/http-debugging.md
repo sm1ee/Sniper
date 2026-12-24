@@ -302,6 +302,29 @@ disk. `sniper-cli capture proxy` reads the settings, and
 `sniper-cli capture proxy --stdin --yes` replaces them from JSON with `enabled`,
 `url`, `username`, `password` and an optional `bypass_hosts` array.
 
+## Connecting a host to another server
+
+To test a staging server or the origin behind a CDN under the name of the site,
+add the host under **Connect elsewhere** in **Capture → Settings**: a host as in
+Scope, such as `app.example.com` or `*.example.com`, and the server to connect to,
+such as `192.0.2.10` or `staging.example.com:8443`. Without a port, the one that
+was asked for stays. The first entry for a host counts, and the server it names
+is not looked for in the list again.
+
+Only the connection changes, for all that the session sends. `Host`, the name in
+TLS and the certificate check stay those of the host, and so does the row in HTTP,
+which has a note such as `Connected to 192.0.2.10:443`. Scope is about the host
+too. A proxy chain is asked for a tunnel to the new server, for plain HTTP as well,
+and **Connect directly to** is compared with it. TCP listeners keep the target they
+have.
+
+```bash
+sniper-cli capture connect-elsewhere set --entry app.example.com=192.0.2.10 --yes
+sniper-cli capture connect-elsewhere get
+```
+
+`set` replaces the list, `--entry` can be repeated, and `--clear` empties it.
+
 ## Watching requests arrive
 
 In the UI, the **Capture** tab's **HTTP** sub-tab shows recorded traffic that
@@ -580,9 +603,7 @@ and only `Host` is new. HTTP/2 calls it `:authority`. HTTP lists the request und
 the server, and its details show the `Host` that went out.
 
 An IP address as the target is different over HTTPS: TLS then asks for the name in
-`Host`, which is how to ask the server behind a CDN for a site. An upstream proxy
-cannot carry that: use the server's name as the target, or put the address under
-**Connect directly to**.
+`Host`, which is how to ask the server behind a CDN for a site.
 
 ### Requests at the same moment
 

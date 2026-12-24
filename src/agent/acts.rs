@@ -45,6 +45,7 @@ use crate::{
     state::AppState,
     tcp_capture::{Direction, Protocol, TcpListenerInput},
     templates::scan::StartScan,
+    upstream_proxy::ConnectElsewhere,
 };
 
 /// Characters of the detail on a card.
@@ -371,6 +372,22 @@ fn difference(now: &[String], next: &Value, about: &str) -> String {
         .collect()
 }
 
+/// What Connect elsewhere loses, and all that it is then: the first entry for a
+/// host counts, so their order does too.
+fn elsewhere_lines(now: &[ConnectElsewhere], next: &[ConnectElsewhere]) -> String {
+    let line = |mark, ConnectElsewhere { host, server }: &ConnectElsewhere| {
+        let (host, server) = (cut(host, LINE), cut(server, LINE));
+        format!("{mark} Connect elsewhere: {host} → {server}\n")
+    };
+    let gone = now.iter().filter(|entry| !next.contains(entry));
+    let gone = gone.map(|entry| line("−", entry));
+    let next = next.iter().map(|entry| match now.contains(entry) {
+        true => line(" ", entry),
+        false => line("+", entry),
+    });
+    gone.chain(next).collect()
+}
+
 fn listener_lines(listener: &Value) -> Vec<String> {
     let mut flat = listener["settings"].clone();
     if let Some(flat) = flat.as_object_mut() {
@@ -442,10 +459,17 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot, holds: bool) -> Act {
         }
         fields.remove("intercept_enabled");
     }
-    let others = fields(&rest);
+    let entries = Vec::<ConnectElsewhere>::deserialize(&body["connect_elsewhere"]);
+    let mut others = String::new();
+    if let Ok(entries) = &entries {
+        others = elsewhere_lines(&now.connect_elsewhere, entries);
+        rest["connect_elsewhere"].take();
+    }
+    others += &fields(&rest);
     let mut set = body.as_object().into_iter().flatten();
     let elsewhere = set.any(|(name, value)| {
-        !value.is_null() && (name.starts_with("upstream_") || name.starts_with("oast_"))
+        let names = ["upstream_", "oast_", "connect_elsewhere"];
+        !value.is_null() && names.iter().any(|start| name.starts_with(start))
     });
     let risky = !scope.is_empty() || elsewhere;
     let mut act = match (names_scope, intercept, others.is_empty()) {
@@ -491,6 +515,13 @@ fn settings(body: &Value, now: &RuntimeSettingsSnapshot, holds: bool) -> Act {
         .filter_map(|url| Some((url.host_str()?, url.port_or_known_default()?)))
         .map(|(host, port)| Destination::port(host, port))
         .collect();
+    // One without a port gets that of the request, and is looked at with it.
+    let servers = entries
+        .iter()
+        .flatten()
+        .filter_map(ConnectElsewhere::server);
+    act.through
+        .extend(servers.filter_map(|(host, port)| Some(Destination::port(&host, port?))));
     act
 }
 

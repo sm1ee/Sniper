@@ -372,6 +372,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             username: String::new(),
             password: String::new(),
             bypass_hosts: Vec::new(),
+            connect_elsewhere: Vec::new(),
             own_listeners: Default::default(),
             blocks_outside: None,
         };
@@ -392,6 +393,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             username: user,
             password: pass,
             bypass_hosts: vec!["*.internal.example.com".into(), "[::1]".into()],
+            connect_elsewhere: Vec::new(),
             own_listeners: Default::default(),
             blocks_outside: None,
         };
@@ -454,6 +456,7 @@ fn prop_upstream_proxy_validation_credentials_and_bypass_parity() {
             username: String::new(),
             password: String::new(),
             bypass_hosts: Vec::new(),
+            connect_elsewhere: Vec::new(),
             own_listeners: own.clone(),
             blocks_outside: None,
         };

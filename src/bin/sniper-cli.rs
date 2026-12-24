@@ -53,6 +53,7 @@ use sniper::{
     session::{validate_session_creation_name, SessionSummary},
     skills,
     unread::UnreadHosts,
+    upstream_proxy::ConnectElsewhere,
     workspace::{
         FuzzerDraftOptions, FuzzerWorkspaceState, ReplayHistoryEntryState, ReplayTabState,
         ReplayWorkspaceState, WorkspaceStateSnapshot, CLI_WORKSPACE_CLIENT_ID,
@@ -451,6 +452,11 @@ struct CallArgs {
 enum CaptureCommand {
     /// Read proxy chain settings, or replace them with JSON from stdin.
     Proxy(ProxyChainArgs),
+    /// The hosts whose connections go to another server than their name says.
+    ConnectElsewhere {
+        #[command(subcommand)]
+        command: ConnectElsewhereCommand,
+    },
     #[command(name = "http", visible_alias = "history")]
     Http {
         #[command(subcommand)]
@@ -2579,6 +2585,43 @@ impl BrowserCommand {
             BrowserCommand::ShareSignIns(_) => "capture.browser.set_share_sign_ins",
         }
     }
+}
+
+#[derive(Subcommand, Debug)]
+enum ConnectElsewhereCommand {
+    Get(SessionIdArgs),
+    /// Replace or empty the list. Host, the name in TLS and the certificate
+    /// check stay those of the host that was asked for.
+    Set(ConnectElsewhereSetArgs),
+}
+
+#[derive(Args, Debug, Default, Serialize)]
+#[command(group(
+    ArgGroup::new("elsewhere_source")
+        .args(["entries", "clear"])
+        .multiple(false)
+        .required(true)
+))]
+struct ConnectElsewhereSetArgs {
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// A host as Scope has it and the server to connect to, such as
+    /// app.example.com=192.0.2.10:8443; repeat for more. Replaces the list, in
+    /// which the first entry for a host counts. Without a port, the one that
+    /// was asked for stays.
+    #[arg(long = "entry", value_name = "HOST=SERVER", action = ArgAction::Append, value_parser = connect_elsewhere_entry)]
+    entries: Vec<ConnectElsewhere>,
+    /// Empty the list.
+    #[arg(long)]
+    clear: bool,
+}
+
+fn connect_elsewhere_entry(text: &str) -> std::result::Result<ConnectElsewhere, String> {
+    let (host, server) = text
+        .split_once('=')
+        .ok_or("name the host and the server, as in app.example.com=192.0.2.10")?;
+    let (host, server) = (host.trim().to_string(), server.trim().to_string());
+    Ok(ConnectElsewhere { host, server })
 }
 
 #[derive(Args, Debug)]
@@ -5190,6 +5233,10 @@ impl CaptureCommand {
                     "capture.proxy.get"
                 }
             }
+            CaptureCommand::ConnectElsewhere { command } => match command {
+                ConnectElsewhereCommand::Get(_) => "capture.connect_elsewhere.get",
+                ConnectElsewhereCommand::Set(_) => "capture.connect_elsewhere.set",
+            },
             CaptureCommand::Oast { command } => command.operation_name(),
             CaptureCommand::Browser { command } => command.operation_name(),
         }
@@ -5448,6 +5495,8 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("sequence.runs", "sequence runs", "List sequence runs.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.proxy.get", "capture proxy", "Read proxy chain settings, with a masked password and the hosts that bypass the chain.", Read, false, &[], vec![json!({})]);
         ("capture.proxy.configure", "capture proxy --stdin", "Replace proxy chain settings, and optionally its bypass hosts, from stdin JSON.", Write, true, &[], vec![json!({})]);
+        ("capture.connect_elsewhere.get", "capture connect-elsewhere get", "Read the hosts whose connections go to another server, in the order they are looked at.", Read, false, &[], vec![json!({})]);
+        ("capture.connect_elsewhere.set", "capture connect-elsewhere set", "Replace or empty the hosts whose connections go to another server: HOST=SERVER, a host as Scope has it and a name or an address, with a port if it has its own. The first entry for a host counts. Only the connection changes, for whatever the session sends: Host, the name in TLS and the certificate check stay those of the host, and the request's row says the server in a note.", Write, true, &[], vec![json!({"entries":["app.example.com=192.0.2.10:8443"]}), json!({"clear":true})]);
         ("capture.oast.status", "capture oast status", "Read OAST provider status.", Read, false, &[], vec![json!({})]);
         ("capture.oast.list", "capture oast list", "List OAST callbacks.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.oast.get", "capture oast get --id <uuid>", "Get one OAST callback.", Read, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
@@ -8342,7 +8391,10 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "capture.intercept_rule.create" => "session_id scope all host_pattern path_pattern method_filter method enabled",
         "sequence.create" => "file stdin session_id",
         "sequence.runs" | "capture.oast.list" => "session_id limit",
-        "capture.proxy.get" | "capture.proxy.configure" => "session_id",
+        "capture.proxy.get" | "capture.proxy.configure" | "capture.connect_elsewhere.get" => {
+            "session_id"
+        }
+        "capture.connect_elsewhere.set" => "session_id entries entry clear",
         "capture.oast.configure" => "session_id provider url token token_stdin interval enable disable",
         _ => return None,
     };
@@ -8400,6 +8452,10 @@ fn command_input_preview(command: &Command) -> Value {
             CaptureCommand::WebSocket { command } => websocket_input_preview(command),
             CaptureCommand::AutoReplace { command } => auto_replace_input_preview(command),
             CaptureCommand::Proxy(args) => json!({"session_id": args.session_id}),
+            CaptureCommand::ConnectElsewhere { command } => match command {
+                ConnectElsewhereCommand::Get(args) => json_preview(args),
+                ConnectElsewhereCommand::Set(args) => json_preview(args),
+            },
             CaptureCommand::Oast { command } => oast_input_preview(command),
             CaptureCommand::Browser { command } => match command {
                 BrowserCommand::List => json!({}),
@@ -8876,6 +8932,18 @@ fn capture_api_preview(command: &CaptureCommand) -> Result<Value> {
                 session_query_path("/api/runtime", args.session_id),
                 None,
             )
+        }),
+        CaptureCommand::ConnectElsewhere { command } => Ok(match command {
+            ConnectElsewhereCommand::Get(args) => api_preview(
+                "GET",
+                session_query_path("/api/runtime", args.session_id),
+                None,
+            ),
+            ConnectElsewhereCommand::Set(args) => api_preview(
+                "POST",
+                "/api/runtime",
+                Some(json!({"session_id": args.session_id, "connect_elsewhere": args.entries})),
+            ),
         }),
         CaptureCommand::Oast { command } => Ok(oast_api_preview(command)),
     }
@@ -11080,6 +11148,32 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                 stdin: operation == "capture.proxy.configure",
             }),
         },
+        "capture.connect_elsewhere.get" => Command::Capture {
+            command: CaptureCommand::ConnectElsewhere {
+                command: ConnectElsewhereCommand::Get(call_session_id(operation, input)?),
+            },
+        },
+        "capture.connect_elsewhere.set" => {
+            let entries = call_string_list(operation, input, "entries", "entry")?
+                .iter()
+                .map(|entry| {
+                    connect_elsewhere_entry(entry).map_err(|why| anyhow!("{entry}: {why}"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let clear = call_bool(operation, input, "clear")?;
+            let given = [("entries", !entries.is_empty()), ("clear", clear)];
+            validate_call_at_most_one(operation, "elsewhere_source", &given)?;
+            validate_call_at_least_one(operation, "elsewhere_source", &given)?;
+            Command::Capture {
+                command: CaptureCommand::ConnectElsewhere {
+                    command: ConnectElsewhereCommand::Set(ConnectElsewhereSetArgs {
+                        session_id: call_optional(operation, input, "session_id")?,
+                        entries,
+                        clear,
+                    }),
+                },
+            }
+        }
         "capture.oast.configure" => {
             let asked = call_optional::<bool>(operation, input, "enable")?;
             let enable = asked == Some(true);
@@ -11707,6 +11801,9 @@ async fn run(cli: Cli) -> Result<()> {
                         handle_intercept_rule(api, command).await
                     }
                     CaptureCommand::Proxy(args) => handle_proxy_chain(api, args).await,
+                    CaptureCommand::ConnectElsewhere { command } => {
+                        handle_connect_elsewhere(api, command).await
+                    }
                     CaptureCommand::Oast { command } => handle_oast(api, command).await,
                     CaptureCommand::Browser { command } => handle_browser(api, command).await,
                 },
@@ -12499,6 +12596,31 @@ async fn handle_proxy_chain(api: ApiClient, args: ProxyChainArgs) -> Result<()> 
         (runtime, session_id)
     };
     print_json_with_session(&proxy_chain_output(&runtime), resolved_session_id)
+}
+
+async fn handle_connect_elsewhere(api: ApiClient, command: ConnectElsewhereCommand) -> Result<()> {
+    let (runtime, session_id): (Value, _) = match command {
+        ConnectElsewhereCommand::Get(args) => {
+            let session_id = resolve_session_id_arg(&api, args.session_id).await?;
+            let path = session_query_path("/api/runtime", session_id);
+            (api.get_json(&path).await?, session_id)
+        }
+        ConnectElsewhereCommand::Set(args) => {
+            let (session_id, expected_active_session_id) =
+                runtime_write_session_ids(&api, args.session_id).await?;
+            let body = json!({
+                "session_id": session_id,
+                "expected_active_session_id": expected_active_session_id,
+                "connect_elsewhere": args.entries,
+            });
+            (api.post_json("/api/runtime", &body).await?, session_id)
+        }
+    };
+    // An older app takes the write, and leaves out what it does not know.
+    let entries = runtime.get("connect_elsewhere");
+    let entries =
+        entries.context("the Sniper that runs has no Connect elsewhere yet; update it")?;
+    print_json_with_session(&json!({ "connect_elsewhere": entries }), session_id)
 }
 
 /// The API keeps the bypass list beside the proxy (`upstream_bypass_hosts`) so that
@@ -29557,6 +29679,42 @@ mod tests {
         assert_eq!(output["bypass_hosts"], json!(["localhost"]));
         let older_server = proxy_chain_output(&json!({"upstream_proxy": {"enabled": false}}));
         assert_eq!(older_server["bypass_hosts"], json!([]));
+    }
+
+    #[test]
+    fn connect_elsewhere_is_replaced_whole_and_emptied_only_by_clear() {
+        let set = "capture.connect_elsewhere.set";
+        let sent = |input: Value| {
+            let command = command_from_operation_input(set, &input)?;
+            anyhow::Ok(super::command_api_preview(&command)?["body"].clone())
+        };
+        let entries = [
+            "app.example.com=192.0.2.10:8443",
+            "*.example.com = [2001:db8::1]",
+        ];
+        let list = json!([
+            { "host": "app.example.com", "server": "192.0.2.10:8443" },
+            { "host": "*.example.com", "server": "[2001:db8::1]" },
+        ]);
+        let body = sent(json!({ "entries": entries })).unwrap();
+        assert_eq!(body["connect_elsewhere"], list);
+        let body = sent(json!({ "clear": true })).unwrap();
+        assert_eq!(body["connect_elsewhere"], json!([]));
+        for refused in [
+            json!({}),
+            json!({ "entries": [] }),
+            json!({ "entries": ["app.example.com"] }),
+            json!({ "entries": entries, "clear": true }),
+        ] {
+            assert!(sent(refused.clone()).is_err(), "{refused}");
+        }
+
+        let line = ["sniper-cli", "capture", "connect-elsewhere", "set"];
+        let words = ["--entry", entries[0], "--entry", entries[1]];
+        let typed = Cli::try_parse_from(line.iter().chain(&words)).unwrap();
+        let typed = super::command_api_preview(&typed.command).unwrap();
+        assert_eq!(typed["body"]["connect_elsewhere"], list);
+        assert!(Cli::try_parse_from(line).is_err());
     }
 
     // `capture proxy` prints the session its answer is for, and what it prints

@@ -193,6 +193,11 @@ const AREAS: &[(&str, &str, Option<&str>)] = &[
         "the upstream proxy",
         Some("capture-settings"),
     ),
+    (
+        "capture.connect_elsewhere.",
+        "Connect elsewhere",
+        Some("capture-settings"),
+    ),
     ("capture.oast.", "OAST", Some("oast")),
     ("target.service_map.", "the Map", Some("map")),
     ("recon.", "Recon", Some("recon")),

@@ -4713,6 +4713,66 @@ async fn a_rule_that_replaces_is_not_set_without_the_person() {
     assert!(told.contains("In Never ask no rule may replace"), "{told}");
 }
 
+// Every connection to the host goes to another server from then on, so it has a
+// card of its own each time, in each mode that has one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_elsewhere_is_shown_to_the_person_each_time() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let runtime = fixture.state.session().await.runtime.clone();
+    let set = |entries: &[&str]| {
+        json!({
+            "operation": "capture.connect_elsewhere.set", "input": { "entries": entries },
+        })
+    };
+    let (shop, api) = (
+        "shop.example.com=192.0.2.10:8443",
+        "*.example.com=192.0.2.20",
+    );
+    for mode in [Mode::Ask, Mode::Scope, Mode::Any] {
+        fixture.state.agents.set_mode(fixture.session, mode);
+        let answer = Answer::SendAndStopAsking;
+        let (card, told) = fixture.asked(&tools, "action", set(&[shop]), answer).await;
+        told.unwrap();
+        let What::Allow { detail, .. } = card else {
+            panic!("{card:?}");
+        };
+        assert_eq!(
+            detail.trim_end(),
+            "+ Connect elsewhere: shop.example.com → 192.0.2.10:8443",
+            "{mode:?}"
+        );
+        // One above another takes its hosts, so the card has all of them.
+        let above = set(&[api, shop]);
+        let (card, told) = fixture.asked(&tools, "action", above, Answer::Skip).await;
+        told.unwrap_err();
+        let What::Allow { detail, .. } = card else {
+            panic!("{card:?}");
+        };
+        let lines: Vec<_> = detail.lines().collect();
+        assert_eq!(lines.len(), 2, "{detail}");
+        assert!(lines[0].starts_with("+ Connect elsewhere: *.example.com → 192.0.2.20"));
+        assert!(lines[1].trim_start().starts_with("Connect elsewhere: shop"));
+        assert_eq!(runtime.snapshot().await.connect_elsewhere.len(), 1);
+
+        let read = json!({ "operation": "capture.connect_elsewhere.get" });
+        let read = tools.call("action", read).await.unwrap();
+        assert!(read.contains("192.0.2.10:8443"), "{read}");
+        let clear =
+            json!({ "operation": "capture.connect_elsewhere.set", "input": { "clear": true } });
+        let (card, told) = fixture.asked(&tools, "action", clear, Answer::Send).await;
+        told.unwrap();
+        let card = format!("{card:?}");
+        assert!(card.contains("− Connect elsewhere: shop.example.com"));
+        assert!(runtime.snapshot().await.connect_elsewhere.is_empty());
+    }
+    // Sniper itself is no server for it.
+    let api = fixture.api.strip_prefix("http://").unwrap();
+    let to_sniper = set(&[&format!("shop.example.com={api}")]);
+    let refused = tools.call("action", to_sniper).await.unwrap_err();
+    assert!(refused.contains("Sniper itself"), "{refused}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_long_page_comes_in_parts() {
     let fixture = Fixture::start().await;

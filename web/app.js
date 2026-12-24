@@ -1033,7 +1033,7 @@ for (const id of `
   refreshWebsocketsButton websocketWorkbench websocketHandshakeColumn websocketFramesColumn
   websocketSplitResizer websocketStackResizer proxySettingWebsocketCapture
   proxySettingUpstreamInsecure proxySettingPassthroughHosts
-  proxyChainBypassHosts proxySettingOastClearToken proxySettingOastTokenHint proxySettingBindHost
+  proxyChainBypassHosts connectElsewhere connectElsewhereRows connectElsewhereAdd proxySettingOastClearToken proxySettingOastTokenHint proxySettingBindHost
   proxySettingPort proxySettingListenerHelp saveProxySettingsButton reloadProxySettingsButton
   openCertFolderButton proxySettingsNextProxyAddr
   proxySettingsCaptureCap proxySettingsStartupPath
@@ -2343,6 +2343,13 @@ function bindEvents() {
     return loadSettings()
       .then(renderProxySettings)
       .catch((error) => console.error(error));
+  });
+  els.connectElsewhereRows?.addEventListener("input", readConnectElsewhere);
+  els.connectElsewhereRows?.addEventListener("click", changeConnectElsewhereRow);
+  els.connectElsewhereAdd?.addEventListener("click", () => {
+    els.connectElsewhereRows.insertAdjacentHTML("beforeend", connectElsewhereRow());
+    slideIn(els.connectElsewhereRows.lastElementChild);
+    els.connectElsewhereRows.lastElementChild.querySelector("input").focus();
   });
   const captureSettings = document.getElementById("proxySettingsPanel");
   for (const type of ["input", "change"]) captureSettings?.addEventListener(type, syncCaptureSettingsForm);
@@ -19672,6 +19679,52 @@ function fillProxySetting(input, saved) {
   filled.set(input, { key, value: input[key] });
 }
 
+// Connect elsewhere: the rows are drawn from, and read back into, one hidden
+// field of the form, so that the list is filled, compared and saved as any other.
+function connectElsewhereRow({ host = "", server = "" } = {}) {
+  return `<div class="connect-elsewhere-row">
+    <input value="${escapeHtml(host)}" placeholder="app.example.com or *.example.com" aria-label="Host" autocomplete="off" spellcheck="false" />
+    <span aria-hidden="true">→</span>
+    <input value="${escapeHtml(server)}" placeholder="192.0.2.10 or staging.example.com:8443" aria-label="Server" autocomplete="off" spellcheck="false" />
+    <button type="button" data-elsewhere-up title="Move up" aria-label="Move up">&uarr;</button>
+    <button type="button" data-elsewhere-remove title="Remove" aria-label="Remove">&times;</button>
+  </div>`;
+}
+
+// A row left blank is no entry.
+function connectElsewhereRowsValue() {
+  const entries = [...(els.connectElsewhereRows.children || [])].map((row) => {
+    const [host, server] = [...row.querySelectorAll("input")].map((input) => input.value.trim());
+    return { host, server };
+  });
+  return JSON.stringify(entries.filter(({ host, server }) => host || server));
+}
+
+function readConnectElsewhere() {
+  els.connectElsewhere.value = connectElsewhereRowsValue();
+}
+
+function renderConnectElsewhere() {
+  if (connectElsewhereRowsValue() === els.connectElsewhere.value) return;
+  els.connectElsewhereRows.innerHTML = JSON.parse(els.connectElsewhere.value).map(connectElsewhereRow).join("");
+}
+
+function changeConnectElsewhereRow(event) {
+  const button = event.target.closest("button");
+  const row = button?.closest(".connect-elsewhere-row");
+  if (!row) return;
+  if ("elsewhereUp" in button.dataset) {
+    row.previousElementSibling?.before(row);
+    button.focus();
+  } else {
+    (row.nextElementSibling || row.previousElementSibling)?.querySelector("input").focus();
+    row.remove();
+    if (!els.connectElsewhereRows.children.length) els.connectElsewhereAdd.focus();
+  }
+  readConnectElsewhere();
+  syncCaptureSettingsForm();
+}
+
 function renderProxySettings() {
   if (els.upstreamPeerSection) renderUpstreamPeerSettings();
   if (els.historyRetentionSection) renderHistoryRetentionSettings();
@@ -19697,6 +19750,8 @@ function renderProxySettings() {
   fillProxySetting(els.proxySettingUpstreamInsecure, state.runtime.upstream_insecure !== false);
   fillProxySetting(els.proxySettingPassthroughHosts, (state.runtime.passthrough_hosts || []).join("\n"));
   fillProxySetting(els.proxyChainBypassHosts, (state.runtime.upstream_bypass_hosts || []).join("\n"));
+  fillProxySetting(els.connectElsewhere, JSON.stringify(state.proxySettingsShown.connect_elsewhere));
+  renderConnectElsewhere();
   if (startup) {
     fillProxySetting(els.proxySettingBindHost, startup.proxy_bind_host);
     fillProxySetting(els.proxySettingPort, String(startup.proxy_port));
@@ -19733,6 +19788,7 @@ function proxySettingsFormValues() {
     },
     passthrough_hosts: list("proxySettingPassthroughHosts"),
     upstream_bypass_hosts: list("proxyChainBypassHosts"),
+    connect_elsewhere: JSON.parse(value("connectElsewhere") || "[]"),
     oast_enabled: checked("proxySettingOastEnabled"),
     oast_provider: value("proxySettingOastProvider") || "custom",
     oast_server_url: value("proxySettingOastServerUrl"),
@@ -19777,6 +19833,7 @@ function proxySettingsFromRuntime(runtime) {
     },
     passthrough_hosts: list(runtime?.passthrough_hosts),
     upstream_bypass_hosts: list(runtime?.upstream_bypass_hosts),
+    connect_elsewhere: (runtime?.connect_elsewhere || []).map(({ host, server }) => ({ host, server })),
     oast_enabled: Boolean(runtime?.oast_enabled),
     oast_provider: runtime?.oast_provider || "custom",
     oast_server_url: runtime?.oast_server_url || "",
@@ -26389,6 +26446,7 @@ async function saveProxySettings() {
     },
     passthrough_hosts: passthroughHosts,
     upstream_bypass_hosts: bypassHosts,
+    connect_elsewhere: JSON.parse(els.connectElsewhere.value || "[]"),
     oast_enabled: document.getElementById("proxySettingOastEnabled")?.checked ?? false,
     oast_provider: oastProvider,
     oast_server_url: oastServerUrl,

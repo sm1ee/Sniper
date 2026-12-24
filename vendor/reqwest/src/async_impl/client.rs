@@ -172,6 +172,7 @@ struct Config {
     as_written: Option<crate::as_written::AsWritten>,
     holds: Option<crate::HoldsEach>,
     connects_to: Option<Uri>,
+    dials: Option<crate::Dials>,
     pool_idle_timeout: Option<Duration>,
     pool_max_idle_per_host: usize,
     tcp_keepalive: Option<Duration>,
@@ -305,6 +306,7 @@ impl ClientBuilder {
                 as_written: None,
                 holds: None,
                 connects_to: None,
+                dials: None,
                 pool_idle_timeout: Some(Duration::from_secs(90)),
                 pool_max_idle_per_host: usize::MAX,
                 tcp_keepalive: Some(Duration::from_secs(15)),
@@ -928,6 +930,7 @@ impl ClientBuilder {
         connector_builder.set_holds(config.holds);
         let connects_to_one = config.connects_to.is_some();
         connector_builder.set_connects_to(config.connects_to);
+        connector_builder.set_dials(config.dials.clone());
         connector_builder.set_keepalive(config.tcp_keepalive);
         connector_builder.set_keepalive_interval(config.tcp_keepalive_interval);
         connector_builder.set_keepalive_retries(config.tcp_keepalive_retries);
@@ -1065,6 +1068,7 @@ impl ClientBuilder {
         Ok(Client {
             inner: Arc::new(ClientRef {
                 connects_to_one,
+                dials: config.dials,
                 accepts: config.accepts,
                 #[cfg(feature = "cookies")]
                 cookie_store: config.cookie_store.clone(),
@@ -1531,6 +1535,14 @@ impl ClientBuilder {
     /// whatever a request names: it may then have any `raw_authority`.
     pub fn connects_to(mut self, server: Uri) -> ClientBuilder {
         self.config.connects_to = Some(server);
+        self
+    }
+
+    /// Sniper: a connection for a URI that `dials` has another server for goes
+    /// there, and still asks for the URI's name in TLS. The server has its port
+    /// written out. A proxy is asked for a tunnel to it, without TLS too.
+    pub fn dials(mut self, dials: crate::Dials) -> ClientBuilder {
+        self.config.dials = Some(dials);
         self
     }
 
@@ -2536,6 +2548,11 @@ impl Client {
         self.inner.connects_to_one
     }
 
+    /// Sniper: the server that `ClientBuilder::dials` has for `uri`.
+    pub fn dials(&self, uri: &Uri) -> Option<Uri> {
+        self.inner.dials.as_ref().and_then(|dials| dials(uri))
+    }
+
     /// Constructs a new `Client`.
     ///
     /// # Panics
@@ -2684,8 +2701,11 @@ impl Client {
             uri
         };
 
-        self.proxy_auth(&uri, &mut headers);
-        self.proxy_custom_headers(&uri, &mut headers);
+        // Sniper: the tunnel to another server has the proxy's headers itself.
+        if self.dials(&uri).is_none() {
+            self.proxy_auth(&uri, &mut headers);
+            self.proxy_custom_headers(&uri, &mut headers);
+        }
 
         // Sniper: the same server, so it is dialed and named in TLS as before.
         // The two above read the server from the URI, and stand first for that.
@@ -3019,6 +3039,7 @@ type LayeredFuture<T> = <LayeredService<T> as Service<http::Request<Body>>>::Fut
 struct ClientRef {
     accepts: Accepts,
     connects_to_one: bool,
+    dials: Option<crate::Dials>,
     #[cfg(feature = "cookies")]
     cookie_store: Option<Arc<dyn cookie::CookieStore>>,
     headers: HeaderMap,
