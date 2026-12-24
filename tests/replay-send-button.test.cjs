@@ -64,9 +64,14 @@ test("a click on Cancel cancels, and the second click of a double click does not
   assert.deepEqual(f.calls, ["cancel", "send"], "the keyboard's click has no count");
 });
 
-test("the arrows of the history come with a second send, and keep their place", () => {
-  const css = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/styles.css"), "utf8");
-  assert.match(css, /\.keeps-place\[hidden\] \{\s*display: inline-flex;\s*visibility: hidden;/);
+// Behind the address, which gives them the room: Send and the address stay where
+// they are, and no gap stands between the two before.
+test("the arrows of the history come with a second send, behind the address", () => {
+  const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
+  const at = ["sendReplayButton", "replayHostInput", "replayBackButton", "replayForwardButton"].map((id) => html.indexOf(`id="${id}"`));
+  assert.ok(at[0] > 0);
+  assert.deepEqual(at, [...at].sort((left, right) => left - right));
+  assert.doesNotMatch(html, /keeps-place" id="replay(Back|Forward)/);
   for (const [entries, index, hidden, back, forward] of [[[], null, true, true, true], [[{}], 0, true, true, true], [[{}, {}], 1, false, false, true]]) {
     const f = setup({ entries, index });
     f.context.syncReplayHistoryButtons(f.tab);

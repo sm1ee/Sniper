@@ -7032,7 +7032,6 @@ button.utility-button.replay-tab-add {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   min-width: 0;
   padding: 6px 8px;
@@ -7046,6 +7045,12 @@ button.utility-button.replay-tab-add {
   gap: 4px;
   min-width: 0;
   flex: 0 1 auto;
+}
+
+/* The arrows of the history and Follow come past the address, which gives them
+   their room: Send and the first fields stay where they are. */
+.replay-toolbar-actions:not(:has(> :not([hidden], .hidden))) {
+  display: none;
 }
 
 .replay-toolbar-actions .primary-action,
@@ -7071,9 +7076,7 @@ button.utility-button.replay-tab-add {
   justify-content: flex-end;
   gap: 8px;
   min-width: 0;
-  /* As wide as its fields need: beside the agent's panel they go on a line of
-     their own, where the last of them was cut off. */
-  flex: 1 1 400px;
+  flex: 1 1 0;
   overflow: hidden;
 }
 
@@ -8267,7 +8270,7 @@ button.utility-button.replay-tab-add {
   grid-template-columns: 86px minmax(160px, 1fr) 64px 96px;
   gap: 8px;
   min-width: 0;
-  width: min(100%, 610px);
+  width: 100%;
 }
 
 .replay-target-error {
@@ -9408,6 +9411,14 @@ button.utility-button.replay-tab-add {
   }
 }
 
+@container workspace (max-width: 640px) {
+  /* The four fields keep to one line, under Send. */
+  .replay-target-cluster {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
+
 @container workspace (max-width: 560px) {
   /* Panes stack, and the rail runs down the side of both so the inspector stays
      reachable. Placement is explicit because the stacked rows would otherwise
@@ -9464,7 +9475,6 @@ button.utility-button.replay-tab-add {
     width: 100%;
   }
 
-  /* The four fields keep to one line, under Send. */
   .replay-target-bar {
     grid-template-columns: 86px minmax(60px, 1fr) 64px 96px;
   }
