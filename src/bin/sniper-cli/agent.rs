@@ -198,6 +198,7 @@ pub(super) fn output_schema(operation: &str) -> Option<Value> {
         "status": {"type":"string","enum":["done","working","waits_for_person","failed"]},
         "answer": {"type":"string","description":"The agent's words since the message. They are whole once status is done."},
         "steps": {"type":"integer","minimum":0,"description":"How many things it did."},
+        "files": {"type":"array","items":{"type":"object"},"description":"The files that it made, by name, size and lines. The person has them in the Agent panel."},
         "card": {
             "type":"object", "additionalProperties":false, "required":["title","detail"],
             "properties":{"title":{"type":"string"},"detail":{"type":"string"}},
@@ -354,7 +355,9 @@ async fn follow(
     let items = turn["items"].as_array().into_iter().flatten();
     // One that stays is a word to the person, such as that it was stopped.
     let is_step = |item: &&Value| item["kind"] == "step" && item["stays"].is_null();
-    let steps = items.filter(is_step).count();
+    let steps = items.clone().filter(is_step).count();
+    let made = items.filter(|item| item["kind"] == "file");
+    let files: Vec<_> = made.map(|item| item["file"].clone()).collect();
     let hint = {
         // By its name, also where it was read as the last one.
         let after = turn["after"].as_str();
@@ -370,6 +373,9 @@ async fn follow(
     };
     turn["session_id"] = json!(session_id);
     turn["steps"] = json!(steps);
+    if !files.is_empty() {
+        turn["files"] = json!(files);
+    }
     if let Some(hint) = hint {
         turn["hint"] = json!(hint);
     }

@@ -39,6 +39,13 @@ The agent can show images too: a drawing it makes, such as the steps of a sign-i
 and the picture that a response in HTTP is. A drawing is made of plain shapes,
 lines and text. One that is made of more, or is very long, stays code.
 
+Ask for a file, such as a report in Markdown, a table in CSV or a page in HTML, and it
+is a line in the conversation. Click it to look at it, and **Save** puts it on your
+computer as the agent wrote it. A page is drawn without its scripts, and nothing in it
+sends a request there. Once you have saved it and open it in a browser, it is a page
+like any other. The agent makes text files of 2 MB at most, 50 in a conversation, and
+none that a double click runs, such as `.command` or `.exe`.
+
 You can write while the agent works. It reads that at its next step, and the
 message is dim until then. OMP and OpenCode cannot take a message in between, so
 they stop what they are at and go on with yours. A card that waits is skipped.
@@ -104,11 +111,11 @@ A change waits on a card that says what will be different. Some cards have **Don
 ask again**, which covers that kind of change until you start a new conversation.
 What sends nothing and can be put back needs no card: a new sequence, a color or a
 note on a request that has none, a Replay tab, a finding. **Look only** lets the
-agent do that too. It sends nothing and changes nothing that waits on a card.
+agent do that too, and make a file. It sends nothing and changes nothing that waits on a card.
 To hide a finding always waits on one, and **Never ask** leaves that to you.
 
-The agent cannot read or write files, delete Findings, install templates, or work in
-another session. For those it tells you that you can, in the app.
+The agent cannot reach the files on your computer, delete Findings, install templates,
+or work in another session. For those it tells you that you can, in the app.
 
 ## Checking a finding
 
@@ -268,6 +275,7 @@ sniper-cli agent stop --yes
 ```
 
 `send` prints JSON: the `status`, the `answer`, and `after`, the id to read on with.
+`files` names the files that the agent made. You save those in the panel.
 With `--wait` it comes back when the agent is done. After 100 seconds it comes back
 too, with the status `working`, and `read` goes on from there. `--request 12` says
 which request in HTTP it is about, `--new` starts a new conversation, and
@@ -331,8 +339,8 @@ name a password, as in a protobuf message. One that Sniper cannot tell is sent.
 is one, which the agent sees when it reads that request.
 
 Sniper keeps the conversation and the one before it in the session's folder,
-beside the traffic, with their images, and deletes them with the session. What the agent may do is not kept: after a restart it
-asks before sending. OMP and OpenCode also save each conversation, so Sniper has
+beside the traffic, with their images and files, and deletes them with the session.
+What the agent may do is not kept: after a restart it asks before sending. OMP and OpenCode also save each conversation, so Sniper has
 OpenCode delete it and removes OMP's file when the program ends. If Sniper is
 killed, OpenCode's copy stays in its list of sessions. OMP puts a copy of each
 image in `~/.omp/agent/blobs`, where it stays until you run `omp gc --blobs --apply`.

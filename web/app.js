@@ -12865,6 +12865,8 @@ function bindAgentPanel() {
     copy: copyTextToClipboard,
     openImage,
     showImage,
+    showFile,
+    size: formatSize,
     menu: showChoiceMenu,
     pick: showModelPicker,
     pointed: agentPointedAt,
@@ -13077,21 +13079,27 @@ async function openImage(blob, most = Infinity) {
   };
 }
 
-// An image of the agent panel, large and over everything. `drawing` is the
-// text of one that the agent drew.
+// An image or a file of the agent panel, large and over everything.
+function openAgentView(view, name, kind, focus = view) {
+  const backdrop = document.createElement("div");
+  backdrop.className = `modal-backdrop ${kind}-backdrop`;
+  view.setAttribute("role", "dialog");
+  view.setAttribute("aria-modal", "true");
+  view.setAttribute("aria-label", name);
+  backdrop.append(view);
+  const close = openOneUseDialog(backdrop);
+  focus.tabIndex = 0;
+  focus.focus();
+  return { backdrop, close };
+}
+
+// `drawing` is the text of an image that the agent drew.
 function showImage(source, name, drawing) {
-  const backdrop = document.createElement("div"), image = new Image();
-  backdrop.className = "modal-backdrop image-backdrop";
+  const image = new Image();
   image.src = source;
   image.alt = name;
-  image.tabIndex = 0;
   image.classList.toggle("is-drawing", !!drawing);
-  image.setAttribute("role", "dialog");
-  image.setAttribute("aria-modal", "true");
-  image.setAttribute("aria-label", name);
-  backdrop.append(image);
-  openOneUseDialog(backdrop);
-  image.focus();
+  const { backdrop } = openAgentView(image, name, "image");
   backdrop.addEventListener("contextmenu", (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -13099,6 +13107,41 @@ function showImage(source, name, drawing) {
     const pointer = { getBoundingClientRect: () => at, focus: () => image.focus() };
     showChoiceMenu(pointer, [{ rows: [{ label: "Copy image", pick: () => copyImage(source, drawing) }] }]);
   });
+}
+
+// `shown` is what the panel makes of the file, and `says` a word on it. A page
+// has none: the agent wrote it, but can have been told what to write by a site,
+// so it is drawn as Render draws what a site sent.
+function showFile({ name, text, url, shown, says = "" }) {
+  const card = document.createElement("div");
+  card.className = "modal-card";
+  card.innerHTML = `
+    <header class="modal-header"><h2 class="file-name"></h2><button class="modal-close" type="button" aria-label="Close">&times;</button></header>
+    <div class="modal-body"></div>
+    <footer class="modal-actions"><span class="file-says"></span>
+      <button class="secondary-action file-copy" type="button">Copy</button><a class="secondary-action file-save">Save</a></footer>`;
+  const part = (of) => card.querySelector(of);
+  let view = shown;
+  if (!view) {
+    const { html, draws } = sandboxedResponseDocument(text);
+    view = document.createElement("iframe");
+    view.className = "render-frame";
+    view.title = name;
+    view.setAttribute("sandbox", "");
+    view.referrerPolicy = "no-referrer";
+    view.srcdoc = html;
+    if (!draws) says = "Nothing to show: this page is drawn by its scripts, which do not run here.";
+  }
+  part(".file-name").textContent = name;
+  part(".file-says").textContent = says;
+  part(".modal-body").replaceChildren(view);
+  Object.assign(part(".file-save"), { href: url, download: name });
+  part(".file-copy").addEventListener("click", () => copyTextToClipboard(text)
+    .then(() => showToast("File copied.", "success"), handleWorkspaceActionError));
+  const { close } = openAgentView(card, name, "file", part(".modal-body"));
+  part(".modal-close").addEventListener("click", close);
+  // The number of a request opens it, in the window under this one.
+  card.addEventListener("click", ({ target }) => { if (target.closest(".agent-number")) close(); });
 }
 
 async function copyImage(source, drawing) {

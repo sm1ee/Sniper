@@ -39,6 +39,7 @@ const INSTRUCTIONS: &str = "You work beside a person inside Sniper, an intercept
     request with replay_open and send it with replay_send. When the person tells you to do \
     something in Sniper, do it: show goes to a screen, sequence_save makes a sequence, fuzzer_run \
     runs an attack, browser_do opens a page in a browser and uses it, browser_read reads that page, \
+    file_write makes a file for them to save, \
     and action does the rest, such as Scope, Intercept, Replace, scans and sessions. What a page \
     requested is in HTTP, the list of captured requests. For a sign-in, a CAPTCHA or a code that you do not have, end with \
     hand_over, say what the person has to do in the browser, and end your turn. When you have made \
@@ -2076,6 +2077,7 @@ impl Conversation {
                 }
                 What::Agent { text, .. } => format!("You: {text}"),
                 What::Step(step) => format!("({})", step.text),
+                What::File { file } => format!("(You made the file {}.)", file.name),
                 What::Ask {
                     state, method, url, ..
                 } if *state != AskState::Sent => {
@@ -3216,6 +3218,53 @@ mod tests {
         let refused = it.show(Kind::Codex, "Look", vec![one]).await;
         assert!(refused.unwrap_err().starts_with("The image was not kept: "));
         assert!(!folder.exists() && it.pictures().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_file_of_the_agent_is_kept_for_as_long_as_a_conversation_names_it() {
+        let mut it = Fixture::new();
+        let folder = it.dir.join(it.session.to_string()).join("agent-files");
+        let kept = || std::fs::read_dir(&folder).into_iter().flatten().count();
+        async fn made(it: &Fixture, name: &str, text: &str) -> super::super::File {
+            let (token, _messages) = it.agents.begin(it.session, Kind::Codex);
+            let file = it.agents.make_file(&token, name.into(), text.into());
+            file.await.unwrap()
+        }
+        let first = made(&it, "report.md", "# One").await;
+        // After a restart, and in the conversation before this one.
+        it.start_again().await;
+        it.agents.open(it.session).await;
+        assert_eq!(
+            it.now().1,
+            [What::File {
+                file: first.clone()
+            }]
+        );
+        let read = it.agents.file(it.session, "report.md").await;
+        assert_eq!(read, Some((first.clone(), b"# One".to_vec())));
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), 1);
+        // One that is not named yet stays as well: the agent is not done.
+        made(&it, "table.csv", "a,b").await;
+        it.agents.save().await;
+        assert_eq!(kept(), 2);
+
+        // The one before that is gone, and its files with it.
+        it.agents.new_conversation(it.session);
+        it.agents.save().await;
+        assert_eq!(kept(), 1);
+        assert_eq!(
+            it.agents.file(it.session, &first.id.to_string()).await,
+            None
+        );
+
+        // A program that starts later is told of it.
+        made(&it, "page.html", "<p>").await;
+        it.write(Kind::Codex, "Go on");
+        it.answer().await;
+        let told = given(&it.log()).remove(0).0;
+        assert!(told.contains("(You made the file page.html.)"), "{told}");
     }
 
     /// The messages the stand-ins were given: the words of each, and the

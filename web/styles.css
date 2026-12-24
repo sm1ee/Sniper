@@ -1546,7 +1546,8 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   margin: auto -8px 0;
 }
 
-.agent-start svg {
+:is(.agent-start, .agent-file-open) svg {
+  flex: none;
   width: 16px;
   height: 16px;
   fill: none;
@@ -1665,6 +1666,118 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   padding: 20px;
   object-fit: contain;
   background: #fff;
+}
+
+/* A file is a line like a step, and brighter: it is what was asked for. */
+.agent-file {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.agent-file + .agent-file {
+  margin-top: -8px;
+}
+
+.agent-file-open {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.agent-file-open > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-file-open:hover > span,
+.agent-file > a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.agent-file-open > small {
+  flex: none;
+  color: var(--text-dim);
+  font-size: var(--font-xs);
+}
+
+.agent-file > a {
+  margin-left: auto;
+  color: var(--text-soft);
+  text-decoration: none;
+}
+
+.agent-file > a:hover {
+  color: var(--text);
+}
+
+.agent-file > a:focus-visible {
+  border-radius: 4px;
+  outline: 2px solid var(--point-border);
+  outline-offset: 1px;
+}
+
+.file-backdrop > .modal-card {
+  width: min(960px, 100%);
+}
+
+.file-backdrop .modal-body {
+  overflow: auto;
+  font-size: var(--font-sm);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.file-backdrop .modal-body:focus-visible {
+  outline: 2px solid var(--point);
+  outline-offset: -2px;
+}
+
+.file-backdrop .modal-body:has(> .render-frame) {
+  display: flex;
+  height: 70svh;
+  padding: 0;
+}
+
+/* The window is what scrolls, and a table keeps its names in view. */
+.file-backdrop .agent-code > pre {
+  overflow: visible;
+  font-family: var(--mono);
+  font-size: var(--font-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.file-backdrop .modal-body > .agent-table {
+  overflow: visible;
+}
+
+.file-backdrop .modal-body > .agent-table th {
+  position: sticky;
+  top: -16px;
+  background: var(--panel);
+}
+
+.file-says {
+  margin-right: auto;
+  color: var(--text-dim);
+  font-size: var(--font-xs);
+}
+
+a.secondary-action {
+  display: inline-grid;
+  place-items: center;
+  text-decoration: none;
 }
 
 .agent-about {

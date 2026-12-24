@@ -23,6 +23,7 @@ use crate::{
 };
 
 pub mod acts;
+mod files;
 pub mod hidden;
 mod kept;
 pub mod pictures;
@@ -30,6 +31,7 @@ mod progress;
 mod run;
 
 use acts::{Act, Destination};
+pub use files::File;
 pub use run::{Installed, Message, Model, Place, Read, Turn, KEPT};
 
 /// The programs the panel can talk to.
@@ -302,6 +304,10 @@ pub enum What {
         #[serde(skip_serializing_if = "Option::is_none")]
         again: Option<String>,
         state: AskState,
+    },
+    /// A file that the agent made.
+    File {
+        file: File,
     },
     /// Why a run ended, in the agent's words.
     Error {

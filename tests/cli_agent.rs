@@ -312,6 +312,24 @@ async fn a_card_is_the_person_s_to_answer_and_the_wait_goes_on_after_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_names_the_files_that_were_made_for_it() {
+    let it = Fixture::start().await;
+    let (token, _messages) = it.state.agents.begin(it.session, Kind::Claude);
+    let agents = &it.state.agents;
+    let make = async |text: &str| {
+        let file = agents.make_file(&token, "report.md".to_string(), text.to_string());
+        json!(file.await.unwrap())
+    };
+    make("Of a message before").await;
+    it.claude(&["send", "Write it up", "--yes"]).await;
+    let made = [make("One").await, make("One\nTwo").await];
+    // Neither is a step of the agent.
+    let read = it.claude(&["read"]).await;
+    assert_eq!((&read["files"], &read["steps"]), (&json!(made), &json!(0)));
+    assert_eq!(made[1]["lines"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_that_is_not_active_has_its_own_agent() {
     let it = Fixture::start().await;
     let made = it

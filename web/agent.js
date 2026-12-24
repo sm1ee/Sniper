@@ -32,6 +32,12 @@
       ["M9 6v12M15 6v12", "Intercept requests like this"],
     ],
   };
+  const PAGE = "M14 4H7v16h11V8zM14 4v4h4";
+  // What a table shows of a file: one can have a million cells.
+  const TABLE = { rows: 500, columns: 100 };
+  // Characters of a file that are read for their Markdown or their colours. The
+  // nodes of a longer one hold the window for seconds.
+  const READ_FOR_LOOKS = 256 * 1024;
   const plain = (line) => line.replace("…", "");
   const BUTTONS = [...NEXT, ...Object.values(STARTS).flat().map(([, line]) => plain(line))];
   // Characters of a request in its card; the Replay tab has the rest.
@@ -239,6 +245,32 @@
         && [...part.children].every((child) => fits(child, deep + 1, marker, marks));
     };
     return fits(drawing) ? new root.XMLSerializer().serializeToString(drawing) : null;
+  }
+
+  // The rows of a CSV file. A quoted cell can hold the separator, the end of a
+  // line and, written twice, a quote.
+  function rowsOf(text, separator) {
+    const ends = new RegExp(`[${separator}\\r\\n]|$`, "g"), rows = [];
+    let row = [];
+    for (let at = 0; at < text.length; at += 1) {
+      let cell = "";
+      if (text[at] === '"') {
+        let end = at - 1;
+        do end = text.indexOf('"', end + 2); while (end >= 0 && text[end + 1] === '"');
+        if (end < 0) end = text.length;
+        cell = text.slice(at + 1, end).replace(/""/g, '"');
+        at = Math.min(end + 1, text.length);
+      }
+      ends.lastIndex = at;
+      const end = ends.exec(text).index;
+      row.push(cell + text.slice(at, end));
+      at = end;
+      if (text[at] === separator) continue;
+      if (row.length > 1 || row[0]) rows.push(row);
+      row = [];
+    }
+    if (row.length) rows.push(row);
+    return rows;
   }
 
   // The files of a paste or a drop. A browser can give them twice, or in the
@@ -533,6 +565,45 @@
       mark.setAttribute("data-actor", name);
       return mark;
     }
+    // A file of the conversation: a click shows it, and Save gives it as it is.
+    function fileParts(file) {
+      const url = `/api/agent/file?session_id=${session}&file=${file.id}`;
+      const open = button("agent-file-open", "", () => openFile(file, url).catch(app.fail)), save = make("a", "", "Save");
+      open.append(glyph(PAGE), make("span", "", file.name), make("small", "", app.size(file.size)));
+      Object.assign(save, { href: url, download: file.name });
+      save.setAttribute("aria-label", "Save " + file.name);
+      return [open, save];
+    }
+    async function openFile({ name }, url) {
+      const response = await app.request(url);
+      if (!response.ok) throw new Error("This file could not be read.");
+      const text = await response.text();
+      app.showFile({ name, text, url, ...view(name, text) });
+    }
+    // What a file is shown as, by its ending. A page has nothing here: the
+    // window draws it as Render does.
+    function view(name, text) {
+      const ending = name.split(".").pop().toLowerCase();
+      if (["html", "htm"].includes(ending)) return { shown: null };
+      if (["csv", "tsv"].includes(ending)) return table(rowsOf(text, ending === "csv" ? "," : "\t"));
+      if (text.length > READ_FOR_LOOKS) return { shown: make("div", "agent-code", [make("pre", "", text)]) };
+      if (["md", "markdown"].includes(ending)) {
+        return { shown: make("div", "agent-agent", prose(text, make, answers({ images: new Map(), blocks: [] }))) };
+      }
+      if (ending === "svg") return { shown: drawing(text) };
+      const kept = {};
+      codeBlock(text, ending, kept);
+      return { shown: make("div", "agent-code", [kept.pre]) };
+    }
+    function table(rows) {
+      const { length } = rows, count = Math.max(0, length - 1), columns = rows.reduce((most, row) => Math.max(most, row.length), 0);
+      const said = (all, most, word) => (all > most ? `the first ${most} of ` : "") + `${all.toLocaleString()} ${word}${all === 1 ? "" : "s"}`;
+      const says = [said(count, TABLE.rows, "row"), ...(columns > TABLE.columns ? [said(columns, TABLE.columns, "column")] : [])].join(", ");
+      const nodes = rows.slice(0, TABLE.rows + 1).map((row, at) => make("tr", "",
+        row.slice(0, TABLE.columns).map((cell) => make(at ? "td" : "th", "", cell))));
+      return { shown: make("div", "agent-table", [make("table", "", nodes)]), says: says[0].toUpperCase() + says.slice(1) };
+    }
+
     const written = ({ about, text, from, pictures = [] }) => [
       ...(about ? [make("span", "agent-about", about)] : []),
       ...(pictures.length ? [make("div", "agent-images", pictures.map((id, at) => picture(pictureUrl(id), at)))] : []),
@@ -554,6 +625,8 @@
         place(node, [...prose(item.text, make, answers(entry.kept)), ...done]);
       } else if (item.kind === "step" && (item.record_id || item.tab_id || item.screen)) {
         node.replaceChildren(button("agent-link", item.text, () => goTo(item)));
+      } else if (item.kind === "file") {
+        node.replaceChildren(...fileParts(item.file));
       } else {
         node.replaceChildren(...written(item));
       }

@@ -511,6 +511,7 @@ async fn the_agent_gets_its_tools_only_from_the_panel() {
             "replay_open",
             "replay_send",
             "finding_add",
+            "file_write",
             "browser_read",
             "browser_do",
             "show",
@@ -585,6 +586,122 @@ async fn a_response_that_is_a_picture_is_given_as_one() {
     assert!(text.contains("(binary, 29 bytes; 8 to 29 here)"), "{text}");
     assert!(text.contains(" 49 48 44 52 "), "{text}");
     assert!(more.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_of_the_agent_stands_in_the_conversation_and_is_saved_as_it_wrote_it() {
+    let fixture = Fixture::start().await;
+    // No mode asks about it, or refuses it: it sends nothing.
+    fixture.state.agents.set_mode(fixture.session, Mode::Look);
+    let (tools, _messages) = fixture.agent();
+    let write = async |name: &str, text: &str| {
+        let file = json!({ "name": name, "text": text });
+        tools.call("file_write", file).await
+    };
+    let page = "<form action=http://shop.example.com/pay method=post><input name=to></form>";
+    let answer = write("csrf 데모.html", page).await.unwrap();
+    assert!(answer.contains("csrf 데모.html"), "{answer}");
+    write("report.md", "# One\r\n").await.unwrap();
+    write("report.md", "# Two\n\nmore").await.unwrap();
+    let files = || -> Vec<Value> {
+        let lines = fixture.lines().into_iter();
+        lines
+            .map(|(_, what)| serde_json::to_value(what).unwrap())
+            .collect()
+    };
+    let shown: Vec<_> = files()
+        .iter()
+        .map(|line| {
+            let file = &line["file"];
+            json!([line["kind"], file["name"], file["size"], file["lines"]])
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            json!(["file", "csrf 데모.html", 75, 1]),
+            json!(["file", "report.md", 7, 1]),
+            json!(["file", "report.md", 11, 3]),
+        ]
+    );
+
+    // Each keeps its own, and none is a page of Sniper's.
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let get = async |file: &str, session: Uuid| {
+        let query = [("file", file), ("session_id", &session.to_string())];
+        let url = format!("{}/api/agent/file", fixture.api);
+        client.get(url).query(&query).send().await.unwrap()
+    };
+    let id = |at: usize| files()[at]["file"]["id"].as_str().unwrap().to_string();
+    for (at, text) in [(0, page), (1, "# One\r\n"), (2, "# Two\n\nmore")] {
+        let response = get(&id(at), fixture.session).await;
+        assert_eq!(response.status(), 200);
+        let name = match at {
+            0 => "csrf%20%EB%8D%B0%EB%AA%A8.html",
+            _ => "report.md",
+        };
+        for (header, value) in [
+            ("content-type", "application/octet-stream"),
+            ("x-content-type-options", "nosniff"),
+            (
+                "content-disposition",
+                &format!("attachment; filename*=UTF-8''{name}"),
+            ),
+            ("cache-control", "no-store"),
+        ] {
+            assert_eq!(response.headers()[header], value);
+        }
+        assert_eq!(response.text().await.unwrap(), text);
+    }
+    assert_eq!(get(&id(0), Uuid::new_v4()).await.status(), 404);
+
+    // What is not taken, in words for the agent, and nothing of it stays.
+    let long = "x".repeat(118) + ".md";
+    for (name, why) in [
+        ("", "a bare name"),
+        ("../report.md", "a bare name"),
+        ("a\\b.md", "a bare name"),
+        (".zshrc", "a bare name"),
+        ("a\nb.md", "a bare name"),
+        ("a\u{202e}dm.exe.md", "a bare name"),
+        (&long, "120 characters"),
+        ("run.command", "on a .command file"),
+        ("Setup.EXE", "on a .exe file"),
+        ("setup.exe. ", "a bare name"),
+        ("page.hta", "on a .hta file"),
+        ("site.webloc", "on a .webloc file"),
+        ("run.tool", "on a .tool file"),
+        ("proxy.mobileconfig", "on a .mobileconfig file"),
+        ("keys.reg", "on a .reg file"),
+        ("sniper.AppImage", "on a .appimage file"),
+    ] {
+        let refused = write(name, "x").await.expect_err(name);
+        assert!(refused.contains(why), "{name:?}: {refused}");
+    }
+    // What a proof of concept is made of.
+    for name in ["poc.js", "poc.py", "poc.sh"] {
+        write(name, "x").await.unwrap();
+    }
+    let large = "x".repeat(2 * 1024 * 1024);
+    write("large.txt", &large).await.unwrap();
+    let refused = write("larger.txt", &(large + "x")).await.unwrap_err();
+    assert!(refused.contains("2 MB at most"), "{refused}");
+    for _ in files().len()..50 {
+        write("one more.txt", "").await.unwrap();
+    }
+    let refused = write("too many.txt", "").await.unwrap_err();
+    assert!(refused.contains("50 files"), "{refused}");
+    let kept = fixture
+        .dir
+        .join("sessions")
+        .join(fixture.session.to_string());
+    let kept = std::fs::read_dir(kept.join("agent-files")).unwrap();
+    assert_eq!((files().len(), kept.count()), (50, 50));
+
+    // Only an agent of the panel makes one.
+    let file = json!({ "name": "a.md", "text": "a", "session_id": fixture.session });
+    let refused = fixture.post("/api/agent/file", &file).await;
+    assert_eq!(refused.status(), 403);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

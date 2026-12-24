@@ -124,6 +124,8 @@ function fixture({ agents = AGENTS, refuse = {} } = {}) {
     fail: (error) => failures.push(error.message),
     openImage: async () => ({ width: 10, height: 10 }),
     showImage: (source, name, ...drawing) => calls.push(["show", name, source, ...drawing].join(" ")),
+    showFile: (file) => app.files.push(file), files: [],
+    size: (bytes) => bytes + " B",
     slideIn() {},
     trackMoves: () => () => {},
     stepsOpen: false,
@@ -1618,6 +1620,86 @@ test("the images of a message are small in the conversation and large with a cli
   await settle();
   assert.deepEqual(sent(f), [["Look", [inBody("kept"), inBody("kept")]]]);
   assert.deepEqual(held(f), [inUrl("a")], "the field keeps its own");
+});
+
+const file = (name, more = {}) => ({ id: "f-" + name, name, size: 12, lines: 2, ...more });
+// What a click on a file shows of it, where the file has `text`.
+async function shownOf(name, text) {
+  const f = fixture();
+  f.say([{ id: 1, kind: "file", file: file(name) }]);
+  f.app.request = async (url) => { f.calls.push(url); return { ok: true, text: async () => text }; };
+  f.press(name + "12 B");
+  await settle();
+  assert.deepEqual(f.failures, []);
+  assert.deepEqual(f.calls, [`/api/agent/file?session_id=s1&file=f-${name}`]);
+  const [of] = f.app.files;
+  assert.deepEqual([of.name, of.text, of.url], [name, text, f.calls[0]]);
+  return of;
+}
+
+test("a file of the agent is a line of its own, which opens it and saves it", async () => {
+  const f = fixture();
+  f.say([you(1), step(2), step(3), { id: 4, kind: "file", file: file("report.md") }, step(5), step(6), answer(7, 9)], { working: false });
+  // It is never one of the steps that fold.
+  assert.deepEqual(f.shown(), ["Look 1", "2 stepsStep 2Step 3", "report.md12 BSave", "2 stepsStep 5Step 6", "Answer 7Worked for 9s"]);
+  const [save] = f.get("agentLog").all((node) => node.tag === "a");
+  assert.deepEqual([save.href, save.download, save.attributes["aria-label"]],
+    ["/api/agent/file?session_id=s1&file=f-report.md", "report.md", "Save report.md"]);
+  // One that is gone says so.
+  f.app.request = async () => ({ ok: false });
+  f.press("report.md12 B");
+  await settle();
+  assert.deepEqual([f.failures, f.app.files], [["This file could not be read."], []]);
+});
+
+test("a Markdown file is shown as an answer is, and nothing in it becomes markup", async () => {
+  const { shown } = await shownOf("report.md", "# IDOR\n\nSee **#12**: `a`\n\n<img src=//example.com/a>\n\n```json\n{}\n```");
+  assert.equal(shown.className, "agent-agent");
+  assert.deepEqual(shown.children.map((node) => node.className || node.tag), ["agent-heading", "p", "p", "agent-code is-named"]);
+  assert.equal(shown.children[2].textContent, "<img src=//example.com/a>");
+  assert.ok(!shown.all((node) => ["img", "a"].includes(node.tag)).length);
+  assert.equal(shown.all((node) => node.className === "agent-number")[0].textContent, "#12");
+});
+
+test("a table is shown as one, as far as it can be read", async () => {
+  const cells = ({ shown }) => shown.all((node) => node.tag === "tr").map((row) => row.children.map((cell) => cell.textContent));
+  const quoted = await shownOf("hosts.csv", 'name,"no, te"\r\n"a ""b""","two\nlines"\r\n\r\n,<b>\n"open, to the end');
+  assert.deepEqual(cells(quoted), [["name", "no, te"], ['a "b"', "two\nlines"], ["", "<b>"], ["open, to the end"]]);
+  assert.deepEqual([quoted.says, quoted.shown.all((node) => node.tag === "th").length], ["3 rows", 2]);
+  assert.deepEqual(cells(await shownOf("hosts.TSV", "a,b\tc\n1\t2\n")), [["a,b", "c"], ["1", "2"]]);
+  assert.equal((await shownOf("empty.csv", "")).says, "0 rows");
+  assert.equal((await shownOf("one.csv", "a\n1")).says, "1 row");
+
+  const long = await shownOf("long.csv", "n\n" + "1\n".repeat(620));
+  assert.deepEqual([cells(long).length, long.says], [501, "The first 500 of 620 rows"]);
+  // One row can hold as many cells as a file has commas.
+  const wide = await shownOf("wide.csv", ",".repeat(300000) + "\n1");
+  assert.deepEqual([cells(wide)[0].length, wide.says], [100, "1 row, the first 100 of 300,001 columns"]);
+});
+
+test("a page is left to the frame of Render, a drawing is an image, and the rest is text", async () => {
+  const page = "<script>alert(1)</script><img src=//example.com/a>";
+  for (const name of ["poc.html", "POC.HTM"]) assert.equal((await shownOf(name, page)).shown, null);
+  const drawn = (await shownOf("flow.svg", SVG)).shown.all((node) => node.tag === "img");
+  assert.deepEqual(drawn.map((node) => node.src), ["data:image/svg+xml;charset=utf-8," + encodeURIComponent(SVG)]);
+  const coloured = (await shownOf("a.sql", "select 1")).shown;
+  assert.equal(coloured.all((node) => node.tag === "pre")[0].textContent, "select 1\n");
+  assert.deepEqual(coloured.all((node) => node.className.startsWith("token-")).map((node) => node.textContent), ["select", "1"]);
+  // The window has a button that copies all of it.
+  assert.ok(!coloured.all((node) => node.tag === "button").length);
+  for (const name of ["app.log", "Dockerfile", "a.svgz"]) {
+    const { shown } = await shownOf(name, page);
+    assert.equal(shown.textContent, page + "\n");
+    assert.ok(!shown.all((node) => ["img", "script"].includes(node.tag) || node.className.startsWith("token-")).length);
+  }
+});
+
+test("a file of many parts is plain text, which does not hold the window", async () => {
+  for (const [name, part] of [["a.md", "**a** "], ["a.js", "return 1\n"], ["a.log", "\n"]]) {
+    const { shown } = await shownOf(name, part.repeat(300000));
+    assert.equal(shown.textContent, part.repeat(300000));
+    assert.deepEqual(shown.children.map((node) => [node.tag, node.children.length]), [["pre", 0]], name);
+  }
 });
 
 test("Try again sends once, and to the session it was pressed in", async () => {

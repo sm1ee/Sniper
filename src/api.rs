@@ -788,6 +788,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/agent/turn", get(agent_turn))
         .route("/api/agent/picture/:id", get(agent_picture))
         .route("/api/agent/captured/:number", get(agent_captured_picture))
+        .route("/api/agent/file", get(agent_file).post(make_agent_file))
         .route("/api/agent/choice", post(choose_agent))
         .route("/api/agent/settings", post(set_agent_settings))
         .route("/api/agent/answer", post(answer_agent))
@@ -1009,6 +1010,7 @@ async fn agent_run_guard(
             | "/api/agent/open"
             | "/api/agent/step"
             | "/api/agent/hidden"
+            | "/api/agent/file"
             | "/api/sign-ins/put"
             | "/api/replay/send"
             | "/api/workspace-state"
@@ -9823,6 +9825,63 @@ fn picture_response(bytes: Option<Vec<u8>>) -> Response {
         bytes,
     )
         .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentFileQuery {
+    session_id: Uuid,
+    /// Its id, or its name.
+    file: String,
+}
+
+/// A file of the conversation, to save or for a program to read. Never as what
+/// it is: a page the agent wrote would have Sniper's API at this address.
+async fn agent_file(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AgentFileQuery>,
+) -> Response {
+    state.agents.open(query.session_id).await;
+    let file = state.agents.file(query.session_id, &query.file).await;
+    let Some((file, bytes)) = file else {
+        return (StatusCode::NOT_FOUND, "The conversation has no such file.").into_response();
+    };
+    let name = crate::agent::hidden::encoded(&file.name);
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{name}"),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentMakeFilePayload {
+    name: String,
+    text: String,
+}
+
+/// Puts a file in the conversation of the run that asks. No card: it sends
+/// nothing, and touches nothing but the session's folder.
+async fn make_agent_file(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<AgentMakeFilePayload>,
+) -> Response {
+    let Some(token) = agent_token(&headers) else {
+        return (StatusCode::FORBIDDEN, "Only Sniper's agent makes a file.").into_response();
+    };
+    let made = state.agents.make_file(token, payload.name, payload.text);
+    match made.await {
+        Ok(file) => Json(file).into_response(),
+        Err(why) => (StatusCode::BAD_REQUEST, why).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]

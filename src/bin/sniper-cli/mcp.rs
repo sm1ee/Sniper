@@ -16,7 +16,7 @@ use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
         hidden::{encoded, named, Text, CUT},
-        pictures,
+        pictures, File,
     },
     browser::drive,
     model::MessageRecord,
@@ -297,6 +297,18 @@ fn tool_list() -> Vec<Value> {
                 },
             }),
             &["request", "title", "severity", "detail"],
+        ),
+        tool(
+            "file_write",
+            false,
+            "Makes a text file that the person can look at and save. Use it for a report, a table or a page \
+             that they ask for as a file, such as Markdown, CSV or HTML, and not for a short answer. \
+             What stands for a hidden value stays in it as it is.",
+            json!({
+                "name": text("Its name, such as report.md."),
+                "text": text("All that is in it."),
+            }),
+            &["name", "text"],
         ),
         tool(
             "browser_read",
@@ -607,6 +619,14 @@ struct FindingAdd {
     shows: Option<Vec<Shows>>,
 }
 
+/// The server says what is wrong with it.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct FileWrite {
+    name: String,
+    text: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrowserRead {
@@ -661,6 +681,7 @@ impl Tools {
             "replay_open" => self.replay_open(input(params)?).await,
             "replay_send" => self.replay_send(input(params)?).await,
             "finding_add" => self.finding_add(input(params)?).await,
+            "file_write" => self.file_write(input(params)?).await,
             "browser_read" => self.browser_read(input(params)?).await,
             "browser_do" => self.browser_do(input(params)?).await,
             "show" => self.show(input(params)?).await,
@@ -1426,6 +1447,17 @@ impl Tools {
             bail!(text);
         }
         serde_json::from_str(&text).context("Sniper's answer cannot be read")
+    }
+
+    /// The panel shows the file itself, so no step says it.
+    async fn file_write(&self, write: FileWrite) -> Result<String> {
+        let path = self.api.url("/api/agent/file");
+        let request = self.api.long_client.post(path).json(&write);
+        let file: File = self.told(request).await?;
+        Ok(format!(
+            "Made {} ({} lines, {} bytes). The person has it in the conversation, and can save it.",
+            file.name, file.lines, file.size
+        ))
     }
 
     /// The first Replay tab that is meant, with the workspace it is in.

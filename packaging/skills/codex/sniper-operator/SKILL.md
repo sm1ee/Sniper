@@ -73,7 +73,7 @@ sniper-cli --output compact agent read --after <id> --wait
 ```
 
 - It knows the session's traffic and not your conversation, so say all that it has to know. `--request 12` points at a request in HTTP.
-- `status` is `done`, `working`, `waits_for_person` or `failed`, and `answer` is what it says. `working` means that the 100 seconds of `--wait` are over: go on with `agent read --after <id> --wait`, and do not send the message again.
+- `status` is `done`, `working`, `waits_for_person` or `failed`, and `answer` is what it says. `files` names the files it made, which the user saves in the panel. `working` means that the 100 seconds of `--wait` are over: go on with `agent read --after <id> --wait`, and do not send the message again.
 - With `waits_for_person` a card is up in the panel, and only the user can answer it. Tell them what `card` says, then go on with `agent read`.
 - The user reads along in the panel. `agent stop` also stops what they asked for, so use it for your own work only.
 
