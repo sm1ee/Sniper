@@ -7964,10 +7964,19 @@ async fn stream_upstream_response_body(
                             } else if let Some(trailers) = frame.trailers_ref() {
                                 context.response_trailers.extend(trailers.clone());
                             }
+                            // A server that ends a call early resets the stream
+                            // behind the trailers: no failure of the answer.
+                            let whole = frame.is_trailers()
+                                && (!lacks_its_status
+                                    || context.response_trailers.contains_key("grpc-status"));
                             if tx.send(Ok(frame)).await.is_err() {
                                 notes.push(
                                     "Client disconnected before streamed response completed.".to_string(),
                                 );
+                                break;
+                            }
+                            if whole {
+                                complete = true;
                                 break;
                             }
                         }
@@ -8124,7 +8133,13 @@ async fn read_ahead(
         match frame.transpose() {
             Ok(Some(frame)) => match frame.into_data() {
                 Ok(chunk) => body.extend_from_slice(chunk.as_ref()),
-                Err(frame) => trailers.extend(frame.into_trailers().unwrap_or_default()),
+                Err(frame) => {
+                    trailers.extend(frame.into_trailers().unwrap_or_default());
+                    // What follows them is no part of the answer.
+                    if !lacks_its_status || trailers.contains_key("grpc-status") {
+                        break Ok(Some(trailers));
+                    }
+                }
             },
             Ok(None) if lacks_its_status && !trailers.contains_key("grpc-status") => {
                 break Err(anyhow!(NO_STATUS))

@@ -616,11 +616,13 @@ async fn read_frame(stream: &mut TcpStream) -> Option<(u8, u8, u32)> {
 
 /// An origin without TLS that answers each request with these frames.
 async fn origin_by_hand(answer: fn(u32) -> Vec<u8>) -> SocketAddr {
-    origin_that_tells(answer).await.0
+    origin_that_tells(HEADERS, answer).await.0
 }
 
-/// One that also tells which frames came: the kind, the flags and the stream.
+/// One that answers each frame of a kind, and tells which frames came: the
+/// kind, the flags and the stream.
 async fn origin_that_tells(
+    answered: u8,
     answer: fn(u32) -> Vec<u8>,
 ) -> (SocketAddr, mpsc::UnboundedReceiver<(u8, u8, u32)>) {
     let (tells, told) = mpsc::unbounded_channel();
@@ -636,7 +638,7 @@ async fn origin_that_tells(
                     let _ = tells.send((kind, flags, id));
                     let said = match kind {
                         SETTINGS if flags == 0 => frame(SETTINGS, 1, 0, &[]),
-                        HEADERS => answer(id),
+                        _ if kind == answered => answer(id),
                         _ => continue,
                     };
                     let _ = stream.write_all(&said).await;
@@ -721,7 +723,7 @@ async fn an_upload_that_its_client_cancels_does_not_end_at_the_server() {
         ("before its answer", nothing as fn(u32) -> Vec<u8>),
         ("in its answer", begins),
     ] {
-        let (origin, mut told) = origin_that_tells(answer).await;
+        let (origin, mut told) = origin_that_tells(HEADERS, answer).await;
         let (_state, proxy) = start_proxy("grpc-cancelled").await;
         let mut stream = tunnel(proxy, origin).await;
         let ask = call_by_hand(origin, "Upload", 0);
@@ -1006,6 +1008,62 @@ async fn an_answer_that_a_server_gave_up_is_no_whole_one() {
     let replayed = soon("the answer", sent).await.unwrap();
     assert_eq!(replayed.status, Some(200));
     assert!(replayed.cut_off().is_some(), "{:?}", replayed.notes);
+}
+
+// A gRPC server resets a call that it ended while the client's side was open,
+// right behind the status.
+#[tokio::test]
+async fn an_answer_with_its_status_is_whole_whatever_follows_it() {
+    fn ended(stream: u32) -> Vec<u8> {
+        let said = frame(DATA, 0, stream, &message("one"));
+        let status = head(END_STREAM, stream, &[("grpc-status", "0")]);
+        [head(0, stream, &ANSWER), said, status, reset(stream, 0)].concat()
+    }
+    for held in [false, true] {
+        let (origin, mut told) = origin_that_tells(DATA, ended).await;
+        let (state, proxy) = start_proxy("grpc-ended-early").await;
+        let mut channel = speak_http2(tunnel(proxy, origin).await).await;
+        let (says, body) = as_it_comes();
+        let mut ask = call(origin, "Chat", body);
+        let uri = ask.uri().to_string().replace("https:", "http:");
+        *ask.uri_mut() = uri.parse().unwrap();
+        let answer = tokio::spawn(channel.send_request(ask));
+        while soon("the call", told.recv()).await.unwrap().0 != HEADERS {}
+        // Turned on in the middle of the call, Intercept holds its answer.
+        let session = state.session().await;
+        let intercept = RuntimeSettingsUpdate {
+            intercept_enabled: Some(held),
+            intercept_scope_only: Some(false),
+            ..Default::default()
+        };
+        session.runtime.update(intercept).await.unwrap();
+        says.send(Frame::data(message("go"))).unwrap();
+        let lets_go = async {
+            while held {
+                for answer in session.response_intercepts.list().await {
+                    let answers = &session.response_intercepts;
+                    let shown = answers.get(answer.id).await.unwrap().response;
+                    let _ = answers.forward(answer.id, shown, false).await;
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        soon("the held answer", lets_go).await;
+        let answer = soon("the answer", answer).await.unwrap().unwrap();
+        let mut answer = answer.into_body();
+        assert_eq!(next(&mut answer).await, message("one"), "held: {held}");
+        let end = soon("the trailers", answer.frame()).await.unwrap().unwrap();
+        assert_eq!(end.into_trailers().unwrap()["grpc-status"], "0");
+        let noted = |record: &TransactionRecord| !record.notes.join("").contains("still");
+        let record = record_that(&state, "/echo.Echo/Chat", noted).await;
+        assert!(
+            record.cut_off().is_none(),
+            "held: {held}, {:?}",
+            record.notes
+        );
+        assert_eq!(record.response_trailers.len(), 1);
+    }
 }
 
 // A client waits for its own calls when the server takes no more, not for
