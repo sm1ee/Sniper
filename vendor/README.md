@@ -80,7 +80,8 @@ request.
 `Holds` of the caller, which says what goes on the wire by now, and sees what
 comes back. Sniper keeps the end of a request back with it, until the others that
 are to arrive at the same moment are there (`src/at_once.rs`). An error from a
-`Holds` ends the connection. Only Replay's Send at once sets it.
+`Holds` ends the connection. A write that fails does not, so that an answer sent
+before the end of the request is still read. Only Replay's Send at once sets it.
 
 ### The case of header names
 

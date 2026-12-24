@@ -47,14 +47,19 @@ impl<T: Write + Unpin> HeldConn<T> {
     fn poll_send(&mut self, cx: &mut Context<'_>, written: &[u8]) -> Poll<io::Result<()>> {
         self.holds.poll_out(cx, written, &mut self.out)?;
         while !self.out.is_empty() {
-            let went = ready!(Pin::new(&mut self.inner).poll_write(cx, &self.out))?;
-            if went == 0 {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            match ready!(Pin::new(&mut self.inner).poll_write(cx, &self.out)) {
+                Ok(went @ 1..) => drop(self.out.drain(..went)),
+                // The other side hung up. No error, or the answer that it gave
+                // before would not be read; the read says what became of it.
+                _ => {
+                    self.out.clear();
+                    return Poll::Ready(Ok(()));
+                }
             }
-            self.out.drain(..went);
         }
-        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
-        self.holds.went();
+        if ready!(Pin::new(&mut self.inner).poll_flush(cx)).is_ok() {
+            self.holds.went();
+        }
         Poll::Ready(Ok(()))
     }
 }

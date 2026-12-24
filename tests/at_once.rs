@@ -526,6 +526,33 @@ async fn one_that_is_answered_early_is_still_sent_whole() {
     }
 }
 
+// The server says no by the head of an upload, and hangs up on the rest of it.
+// Windows forgets what came before a reset.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_to_a_part_of_an_upload_is_read() {
+    let bench = Bench::new().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0; 1024]).await.unwrap();
+                // The connection has all it can take by then.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let answer = b"HTTP/1.1 413 Too Large\r\nContent-Length: 2\r\n\r\nno";
+                stream.write_all(answer).await.unwrap();
+            });
+        }
+    });
+    let body = "a".repeat(20_000_000);
+    let answer = bench
+        .at_once(json!([request("http", addr, "/", &body)]), 2)
+        .await;
+    assert_eq!(answer["answers"][0]["status"], 413, "{answer}");
+    assert_eq!(answer["answers"][0]["count"], 2, "{answer}");
+}
+
 // The one who asked went away, by Cancel or by closing the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_one_leaves_no_connection() {
