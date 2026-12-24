@@ -346,10 +346,44 @@ test('the server of a draft is changed beside its transport, as in Replay, and H
   // What is empty is the Host's again, and says so once it is left.
   f.c.document.activeElement = host;
   host.value = ''; f.c.setFuzzerServer();
-  assert.equal(f.model().effectiveTarget, 'https://example.com:8080');
-  assert.deepEqual([host.value, host.placeholder, port.value], ['', 'example.com:8080', '8080']);
+  assert.equal(f.model().effectiveTarget, 'https://example.com:8443');
+  assert.deepEqual([host.value, host.placeholder, port.value], ['', 'example.com:8080', '8443']);
   f.c.document.activeElement = null; f.c.renderFuzzerTransport();
   assert.equal(host.value, 'example.com');
+});
+
+test('a server that is emptied and typed anew keeps the port and transport of the draft', () => {
+  const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes;
+  f.state.fuzzerRequestText = rawRequest(''); f.override({ scheme: 'http', host: '127.0.0.1', port: '8080' });
+  f.c.renderFuzzerTransport(); f.c.document.activeElement = host;
+  for (const typed of ['', '1', '127.0.0.2']) { host.value = typed; f.c.setFuzzerServer(); }
+  assert.equal(f.model().effectiveTarget, 'http://127.0.0.2:8080');
+  assert.deepEqual([f.nodes.fuzzerTransportSelect.value, port.value], ['http', '8080']);
+});
+
+test('a port that is typed where the payloads name the server goes with each of them', () => {
+  const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes;
+  const type = (field, ...values) => { f.c.document.activeElement = field; for (const value of values) { field.value = value; f.c.setFuzzerServer(); } };
+  const goes = () => { const { samples: [sample], errors } = f.model(); return sample?.effectiveTarget || errors; };
+  f.state.fuzzerRequestText = rawRequest('').replace('§x§', 'x').replace('Host: example', 'Host: §example§');
+  f.c.renderFuzzerTransport();
+  type(port, '8443');
+  assert.equal(goes(), 'https://one.com:8443');
+  f.c.document.activeElement = null; f.c.renderFuzzerTransport();
+  assert.deepEqual([host.value, port.value, f.nodes.fuzzerClearTargetButton.classList.contains('hidden')], ['', '8443', false]);
+  // Neither field takes the transport along when it is emptied.
+  f.c.setFuzzerTransport('http'); type(port, '', '8080');
+  assert.equal(goes(), 'http://one.com:8080');
+  type(host, '127.0.0.1');
+  assert.equal(goes(), 'http://127.0.0.1:8080');
+  type(host, '', '127.0.0.2');
+  assert.equal(goes(), 'http://127.0.0.2:8080');
+  // Without the marks, the empty field is that of the Host's name.
+  type(host, ''); f.c.document.activeElement = null;
+  f.state.fuzzerRequestText = rawRequest(''); f.c.renderFuzzerTransport();
+  assert.deepEqual([host.value, port.value, f.model().effectiveTarget], ['example.com', '8080', 'http://example.com:8080']);
+  f.c.clearFuzzerTarget();
+  assert.equal(f.state.fuzzerTarget, null);
 });
 
 test('a server that cannot be one keeps the attack back, and stays as it was typed', () => {

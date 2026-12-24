@@ -23902,11 +23902,11 @@ function renderFuzzerTransport(raw = fuzzerRequestTextForAction(), template = un
   select.value = transport.scheme;
   select.disabled = transport.disabled;
   const { target, host = "" } = transport;
-  const server = target || (varies || /§|\$payload\$/.test(host) ? { host: "", port: "" } : normalizeRepeaterTargetInput(host, "", transport.scheme));
+  const own = varies || /§|\$payload\$/.test(host) ? { host: "", port: "" } : normalizeRepeaterTargetInput(host, "", transport.scheme);
   const typed = fuzzerServerError();
   for (const [id, value, error, hint] of [
-    ["fuzzerHostInput", server.host, typed?.hostError, host || "api.example.com"],
-    ["fuzzerPortInput", server.port, typed?.portError, "443"],
+    ["fuzzerHostInput", target?.host || own.host, typed?.hostError, host || "api.example.com"],
+    ["fuzzerPortInput", target?.port || own.port, typed?.portError, "443"],
   ]) {
     const input = fuzzerSetupNode(id);
     if (!input) continue;
@@ -23942,7 +23942,7 @@ function fuzzerServerError() {
 
 // The server beside the menu, as in Replay: a field left empty is the Host's.
 function setFuzzerServer() {
-  const { disabled, scheme } = fuzzerTransportState();
+  const { disabled, scheme, host: named } = fuzzerTransportState();
   if (disabled) return;
   const [host, port] = ["fuzzerHostInput", "fuzzerPortInput"].map((id) => fuzzerSetupNode(id).value.trim());
   const { valid, hostError, portError } = validateManualRepeaterTargetInput(host, port);
@@ -23952,11 +23952,15 @@ function setFuzzerServer() {
     return;
   }
   state._fuzzerServerError = null;
-  if (!host) {
+  if (!host && !port) {
     clearFuzzerTarget();
+    setFuzzerTransport(scheme);
     return;
   }
-  state.fuzzerTarget = normalizeFuzzerTargetOverride({ scheme, host, port });
+  // A field may be emptied to type another value, and the rest stays as it is.
+  // Where payloads name the server, the port and transport go with each.
+  const server = host || (/§|\$payload\$/.test(named) ? "" : authorityToTargetState(named, scheme).host);
+  state.fuzzerTarget = normalizeFuzzerTargetOverride({ scheme, host: server, port });
   state.fuzzerTargetRequestText = null;
   bindFuzzerTarget(fuzzerRequestTextForAction());
   markFuzzerDraftChanged();
