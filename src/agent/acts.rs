@@ -473,8 +473,12 @@ fn scanner_lines(config: &Value) -> Vec<String> {
         } else {
             ""
         };
-        let (name, pattern) = (shown(&rule["name"]), shown(&rule["pattern"]));
-        lines.push(format!("“{name}”: {pattern}{off}"));
+        let [name, target, header, pattern, severity] =
+            ["name", "target", "header_name", "pattern", "severity"]
+                .map(|field| cut(rule[field].as_str().unwrap_or_default(), VALUE));
+        let place = format!("{} {header}", target.replace('_', " "));
+        let place = place.trim();
+        lines.push(format!("“{name}” in {place}: {pattern} ({severity}){off}"));
     }
     lines
 }
@@ -591,19 +595,21 @@ fn rule_line(rule: &MatchReplaceRule) -> String {
         true => format!(" at {at}"),
         false => String::new(),
     };
+    let replace = match rule.replace.as_str() {
+        "" => "(nothing)",
+        replace => replace,
+    };
     let mut line = format!(
-        "{}{place}{at}: {}{}",
+        "{}{place}{at}: {}",
         match rule.description.trim() {
             "" => String::new(),
             description => format!("{description}, "),
         },
-        match rule.adds_header() {
-            true => String::new(),
-            false => format!("{} → ", rule.search),
-        },
-        match rule.replace.as_str() {
-            "" => "(nothing)",
-            replace => replace,
+        match rule.annotation_only_enabled {
+            // It marks what it finds and puts nothing in its place.
+            Some(_) => rule.search.clone(),
+            None if rule.adds_header() => replace.to_string(),
+            None => format!("{} → {replace}", rule.search),
         }
     );
     if rule.regex {

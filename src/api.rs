@@ -15025,8 +15025,23 @@ mod tests {
                 super::Answer::Skip,
             )
             .await;
-        let line = "request header value: old → new (note: look)";
+        let line = "request header value: old (note: look)";
         assert_eq!(detail, format!("− {line}\n+ {line} (off)\n"));
+        // It is another rule once it replaces what it finds.
+        let mut replaces = rule.clone();
+        replaces["annotation_note"] = "look".into();
+        let (_, detail, ..) = it
+            .asked(
+                "POST",
+                "/api/match-replace",
+                list(serde_json::json!([replaces])),
+                super::Answer::Skip,
+            )
+            .await;
+        assert_eq!(
+            detail,
+            format!("− {line}\n+ request header value: old → new (note: look)\n")
+        );
 
         let id = Uuid::new_v4();
         let mut rule = serde_json::json!({
@@ -15270,13 +15285,22 @@ mod tests {
             "pattern": "example-marker", "severity": "info", "category": "example",
             "description": "",
         }]);
+        let mut elsewhere = scanner.clone();
+        elsewhere["custom_rules"][0]["target"] = "response_header".into();
+        elsewhere["custom_rules"][0]["header_name"] = "Server".into();
         let relay = |settings: serde_json::Value, enabled: bool| serde_json::json!({ "enabled": enabled, "settings": settings });
         for (path, body, title, detail) in [
             (
                 "/api/scanner-config",
                 scanner,
                 "Change the passive scan?",
-                "− Header: on\n+ Header: off\n+ “Marker”: example-marker\n",
+                "− Header: on\n+ Header: off\n+ “Marker” in response body: example-marker (info)\n",
+            ),
+            (
+                "/api/scanner-config",
+                elsewhere,
+                "Change the passive scan?",
+                "− Header: on\n+ Header: off\n+ “Marker” in response header Server: example-marker (info)\n",
             ),
             (
                 "/api/tcp/listeners",
