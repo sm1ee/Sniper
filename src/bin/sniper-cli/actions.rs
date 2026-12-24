@@ -704,15 +704,6 @@ fn mark(text: &str, shown: &str, positions: &[String]) -> Result<String> {
     Ok(marked + &text[end..])
 }
 
-fn walk(value: &mut Value, change: &mut impl FnMut(&mut String) -> Result<()>) -> Result<()> {
-    match value {
-        Value::String(text) => change(text),
-        Value::Array(items) => items.iter_mut().try_for_each(|item| walk(item, change)),
-        Value::Object(fields) => fields.values_mut().try_for_each(|item| walk(item, change)),
-        _ => Ok(()),
-    }
-}
-
 impl Tools {
     async fn step_at(&self, text: &str, screen: Option<&str>) {
         self.say(json!({ "text": text, "screen": screen })).await;
@@ -1467,7 +1458,7 @@ impl Tools {
     }
 
     /// `content` with the values that were not shown: only ones that what it
-    /// changes holds already.
+    /// changes holds already, each in the same field.
     async fn put_back(
         &self,
         operation: &str,
@@ -1484,24 +1475,28 @@ impl Tools {
             "capture.intercept.forward" => (format!("/api/intercepts/{id}"), false),
             _ => (format!("/api/response-intercepts/{id}"), false),
         };
-        let mut now: Value = self
+        let now: Value = self
             .get(&session_query_path(&path, Some(self.session)))
             .await?;
-        let mut held = Vec::new();
-        walk(&mut now, &mut |text| {
-            held.push(text.clone());
-            Ok(())
-        })?;
-        let back = |text: &str| self.secrets.lock().unwrap().put_back(text, &held);
-        if !json {
-            return back(&content);
+        // `mask` takes numbers for what it hides.
+        let secrets = self.secrets.lock().unwrap().clone();
+        if json {
+            let content: Value = serde_json::from_str(&content).context("`content` is not JSON")?;
+            let mask = |text: &str| {
+                let mut value = serde_json::from_str(text).unwrap_or_default();
+                self.mask_all(&mut value, &mut Vec::new());
+                value.to_string()
+            };
+            return secrets.put_back(&content.to_string(), &[now.to_string()], &mask);
         }
-        let mut content: Value = serde_json::from_str(&content).context("`content` is not JSON")?;
-        walk(&mut content, &mut |text| {
-            *text = back(text)?;
-            Ok(())
-        })?;
-        Ok(content.to_string())
+        let message = now.get("request").unwrap_or(&now["response"]);
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+        let mut held = format!("{} {}\n", text(&message["method"]), text(&message["path"]));
+        for header in message["headers"].as_array().into_iter().flatten() {
+            held += &format!("{}: {}\n", text(&header["name"]), text(&header["value"]));
+        }
+        held += &format!("\n{}", text(&message["body"]));
+        secrets.put_back(&content, &[held], &|text| self.raw_text(text, false))
     }
 
     /// Hides what signs in where the shape of an answer shows it. The rest is

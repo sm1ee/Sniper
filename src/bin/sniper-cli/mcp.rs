@@ -236,7 +236,7 @@ fn tool_list() -> Vec<Value> {
                     "type": "object",
                     "additionalProperties": { "type": ["string", "array", "null"], "items": { "type": "string" } },
                     "description": "Headers to set. A text sets the header once, a list as many times as it has texts, and null removes it. \
-                        Where you want a hidden value back, write what stands for it.",
+                        In the field where a hidden value stood, write what stands for it.",
                 },
                 "body": text("The new body. Content-Length follows it."),
                 "sign_in_from": {
@@ -393,7 +393,7 @@ struct Tools {
 }
 
 /// The number of each value the agent was told is hidden.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Secrets(HashMap<String, usize>);
 
 impl Secrets {
@@ -449,23 +449,88 @@ impl Secrets {
     }
 
     /// A text the agent wrote, with the values it was not shown. Each has to
-    /// be in one of `held`: a value goes back to where it was, and to no
-    /// other place.
-    fn put_back(&self, text: &str, held: &[String]) -> Result<String> {
+    /// stand in one of `held` in the same field: a value goes back to where it
+    /// was, and to no other place. `mask` hides what the shape of an answer
+    /// shows, as the answer that shows this text will.
+    fn put_back(
+        &self,
+        text: &str,
+        held: &[String],
+        mask: &dyn Fn(&str) -> String,
+    ) -> Result<String> {
         let (mut whole, mut rest) = (String::new(), text);
+        let mut put = Vec::new();
         while let Some(at) = rest.find(HIDDEN) {
             let end = rest[at..].find(']').map(|end| at + end + 1);
             let shown = &rest[at..end.unwrap_or(rest.len())];
             let value = self.0.iter().find_map(|(value, number)| {
                 (shown == format!("{HIDDEN}: value {number}]")).then_some(value)
             });
-            let value = value.filter(|value| held.iter().any(|text| text.contains(*value)));
             whole += &rest[..at];
-            whole += value.with_context(|| format!("{shown} was not here before"))?;
+            let field = field_before(&whole);
+            let stood = |value: &String| {
+                held.iter().any(|text| {
+                    let mut places = text.match_indices(value.as_str());
+                    places.any(|(at, _)| field_before(&text[..at]) == field)
+                })
+            };
+            // JSON can have it with escapes.
+            let forms = value.map(|value| {
+                let escaped = json!(value).to_string();
+                [value.clone(), escaped[1..escaped.len() - 1].to_string()]
+            });
+            let value = forms.into_iter().flatten().find(stood);
+            let value = value.with_context(|| not_its_field(shown))?;
+            whole += &value;
+            put.push((shown, value));
             rest = &rest[at + shown.len()..];
         }
-        Ok(whole + rest)
+        whole += rest;
+        if put.is_empty() {
+            return Ok(whole);
+        }
+        // The field alone does not say that it is hidden there: `password` is
+        // a label when it has several words.
+        let answer = self.clone().hide(&mask(&whole), HashSet::new(), "")?;
+        for (shown, value) in put {
+            if times_shown(&answer, &value) > times_shown(text, &value) {
+                bail!(not_its_field(shown));
+            }
+        }
+        Ok(whole)
     }
+}
+
+fn not_its_field(shown: &str) -> String {
+    format!(
+        "{shown} did not stand there: a hidden value goes back only into the field that had it, \
+         written as it was shown"
+    )
+}
+
+/// The field that a value stands in, by the text before it: its name, the signs
+/// behind that, and what it has before the value, such as `Bearer`.
+fn field_before(text: &str) -> (String, String, String) {
+    // No name is longer, and a text can have a value very many times.
+    let text = &text[text.ceil_char_boundary(text.len().saturating_sub(1024))..];
+    let in_name = |letter: char| letter.is_alphanumeric() || "_-.$%".contains(letter);
+    let begins = text.trim_end_matches(|letter| in_name(letter) || letter == ' ');
+    let named = begins.trim_end_matches(|letter| !in_name(letter));
+    let name = &named[named.trim_end_matches(in_name).len()..];
+    (
+        name.to_ascii_lowercase(),
+        begins[named.len()..].split_whitespace().collect(),
+        text[begins.len()..].trim_start().to_string(),
+    )
+}
+
+/// How often a value is in a text beside what stands for hidden ones.
+fn times_shown(text: &str, value: &str) -> usize {
+    let mut parts = text.split(HIDDEN);
+    let first = parts.next().unwrap_or_default();
+    let others = parts.filter_map(|part| Some(part.split_once(']')?.1));
+    let parts = std::iter::once(first).chain(others);
+    parts.map(|part| part.matches(value).count()).sum()
 }
 
 #[derive(Deserialize)]
@@ -2447,9 +2512,9 @@ fn change(
 ) -> Result<()> {
     let stand_in = |value: &str| secrets.lock().unwrap().stand_in(value);
     // A value of the URL goes back to the URL, and one of the body to the body.
-    let given_back = |text: &str, had: &str| {
+    let given_back = |text: &str, had: &[String]| {
         let secrets = secrets.lock().unwrap();
-        secrets.put_back(text, &[had.to_string()])
+        secrets.put_back(text, had, &|text| text.to_string())
     };
     let named = |headers: &mut Vec<HeaderRecord>, name: &str, values: Vec<String>| {
         let is_it = |header: &HeaderRecord| header.name.eq_ignore_ascii_case(name);
@@ -2470,7 +2535,8 @@ fn change(
         request.method = method.trim().to_string();
     }
     if let Some(written) = open.url.as_deref().map(str::trim) {
-        let url = given_back(written, &request.path)?;
+        let whole = format!("{}://{}{}", request.scheme, request.host, request.path);
+        let url = given_back(written, &[request.path.clone(), whole])?;
         if is_absolute_http_url(&url) {
             // Read as a request line, which keeps the path as it is written.
             let line = format!("GET {url} HTTP/1.1");
@@ -2491,7 +2557,7 @@ fn change(
         }
     }
     if let Some(body) = &open.body {
-        let body = given_back(body, &request.body)?;
+        let body = given_back(body, std::slice::from_ref(&request.body))?;
         // They told of the old body.
         request.headers.retain(|header| {
             !["content-length", "content-encoding", "transfer-encoding"]
@@ -2740,11 +2806,19 @@ mod tests {
             );
         }
         let held = ["a 0123456789abcdef b".to_string()];
-        let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held);
-        assert_eq!(back("x <: value 3] y").unwrap(), "x 0123456789abcdef y");
+        let as_is = |text: &str| text.to_string();
+        let back = |text: &str| secrets.put_back(&text.replace('<', HIDDEN), &held, &as_is);
+        assert_eq!(back("a <: value 3] y").unwrap(), "a 0123456789abcdef y");
         assert_eq!(back("x").unwrap(), "x");
-        // Another value of the session, a part of one, and none at all.
-        for text in ["<: value 1]", "<]", "<: value 9]", "<: value 3"] {
+        // Another value of the session, a part of one, none at all, and one that
+        // did not stand there.
+        for text in [
+            "<: value 1]",
+            "<]",
+            "<: value 9]",
+            "<: value 3",
+            "<: value 3]",
+        ] {
             assert!(back(text).is_err(), "{text}");
         }
         // A value with a number needs nobody to name it again.
@@ -2783,6 +2857,79 @@ mod tests {
         assert!(shown
             .unwrap()
             .ends_with(&format!(": value {many}]&{parts}")));
+    }
+
+    #[test]
+    fn a_hidden_value_goes_back_to_its_own_field_alone() {
+        let secrets = Mutex::new(Secrets::default());
+        let v = secrets.lock().unwrap().stand_in("bobs-Secret-9");
+        let long = secrets.lock().unwrap().stand_in("0f3a9c71be5d4e26a8");
+        let json = r#"{"user":"bob","password":"V","ref":"L"}"#;
+        let form = "user=bob&password=V&ref=L";
+        let part = "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nV\r\n--b--";
+        for (had, written, is_its_own) in [
+            (json, r#"{"user":"eve","password":"V","ref":"L"}"#, true),
+            (
+                json,
+                "{\n  \"password\": \"V\",\n  \"role\": \"admin\"\n}",
+                true,
+            ),
+            (json, r#"{"login":{"user":"bob","pw":"V"}}"#, false),
+            (json, r#"{"user":"V"}"#, false),
+            (json, r#"{"password":"L"}"#, false),
+            (json, r#"{"note":"L"}"#, false),
+            (json, "V", false),
+            // A text of several words is a label to who hides by the name.
+            (json, r#"{"password":"it is V"}"#, false),
+            (json, r#"{"password":"V it is"}"#, false),
+            // Another form would need it written in another way.
+            (json, "password=V", false),
+            (form, "password=V&user=eve", true),
+            (form, "user=V&password=V", false),
+            (form, "user=bob&pw=V", false),
+            (part, &part.replace("--b", "--c"), true),
+            (part, &part.replace("\"password\"", "\"nick\""), false),
+            ("Bearer L", "Bearer L", true),
+            ("Bearer L", "Basic L", false),
+            // The name is not hidden, though it is the same text.
+            ("user=V&password=V", "user=V&password=x", false),
+        ] {
+            let real = |text: &str| {
+                text.replace('V', "bobs-Secret-9")
+                    .replace('L', "0f3a9c71be5d4e26a8")
+            };
+            for in_url in [false, true] {
+                if in_url && !had.starts_with("user=") {
+                    continue;
+                }
+                let shown = written.replace('V', &v).replace('L', &long);
+                let had = real(had);
+                let mut request = EditableRequest {
+                    scheme: "https".to_string(),
+                    host: "example.com".to_string(),
+                    method: "POST".to_string(),
+                    path: format!("/login?{had}"),
+                    headers: Vec::new(),
+                    body: if in_url { String::new() } else { had },
+                    body_encoding: BodyEncoding::Utf8,
+                    preview_truncated: false,
+                };
+                let open = ReplayOpen {
+                    url: in_url.then(|| format!("https://example.com/login?{shown}")),
+                    body: (!in_url).then_some(shown),
+                    ..Default::default()
+                };
+                let done = change(&mut request, &open, None, &secrets);
+                assert_eq!(done.is_ok(), is_its_own, "{written} in {in_url}: {done:?}");
+                let sent = match in_url {
+                    true => request.path.strip_prefix("/login?").unwrap(),
+                    false => &request.body,
+                };
+                if is_its_own {
+                    assert_eq!(sent, real(written));
+                }
+            }
+        }
     }
 
     fn header(name: &str, value: &str) -> HeaderRecord {

@@ -1568,7 +1568,8 @@ async fn a_saved_name_signs_a_request_in_only_where_it_was_saved_for() {
 }
 
 /// The agent has only a stand-in for the value, and can still have Sniper put it
-/// in another header, in the body and in the path. Nobody looks at a card here.
+/// in the name of a header, in the body and in what is held. Nobody looks at a
+/// card here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_saved_value_goes_to_no_other_host_in_any_part_of_a_request() {
     let fixture = Fixture::start().await;
@@ -1628,15 +1629,124 @@ async fn a_saved_value_goes_to_no_other_host_in_any_part_of_a_request() {
     let stand_in = opened.split(HIDDEN).nth(1).unwrap().split(']').next();
     let stand_in = format!("{HIDDEN}{}]", stand_in.unwrap());
     let forward = |host: &str| {
-        let content = format!("GET /orders/{stand_in} HTTP/1.1\nHost: {host}\n\n");
+        let content =
+            format!("GET /orders/2 HTTP/1.1\nHost: {host}\nCookie: session={stand_in}\n\n");
         json!({ "operation": "capture.intercept.forward", "input": { "id": id },
             "content": content })
     };
-    refused("the path", tools.call("action", forward(&elsewhere)).await);
+    refused(
+        "what is held",
+        tools.call("action", forward(&elsewhere)).await,
+    );
     assert!(went.is_empty(), "sent to {elsewhere}: {went:?}");
     assert_eq!(fixture.seen.lock().unwrap().len(), seen);
-    // At its own place it can stand anywhere.
+    let mut moved = forward(&fixture.shop);
+    moved["content"] = json!(format!("GET /orders/{stand_in} HTTP/1.1\n\n"));
+    let told = tools.call("action", moved).await.unwrap_err();
+    assert!(told.contains("did not stand there"), "{told}");
     tools.call("action", forward(&fixture.shop)).await.unwrap();
+}
+
+/// A short value is hidden by the name of its field alone, so the agent read it
+/// in the answer once it had it put in a field with another name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hidden_value_is_not_shown_by_another_field() {
+    const PASSWORD: &str = "bobs-Secret-9";
+    let fixture = Fixture::start().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let (tools, _messages) = fixture.agent();
+    let login = json!({
+        "session_id": fixture.session,
+        "request": {
+            "scheme": "http", "host": fixture.shop, "method": "POST", "path": "/login",
+            "headers": [{ "name": "Host", "value": fixture.shop }],
+            "body": json!({ "user": "bob", "password": PASSWORD }).to_string(),
+        },
+    });
+    let sent = fixture.post("/api/replay/send", &login).await;
+    assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    let rule = json!({
+        "id": Uuid::new_v4(), "enabled": false, "description": "Sign in", "scope": "request",
+        "target": "header_value", "search": "", "replace": "Cookie: sid=a1b2",
+        "regex": false, "case_sensitive": false,
+    });
+    let rules = serde_json::from_value(json!([rule])).unwrap();
+    let session = fixture.state.session().await;
+    session.match_replace.replace_all(rules).await;
+    let proxy = json!({ "session_id": fixture.session, "upstream_proxy": {
+        "enabled": false, "url": "http://127.0.0.1:9", "username": "bob", "password": "Hunter",
+    }});
+    let set = fixture.post("/api/runtime", &proxy).await;
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = read.unwrap();
+    let mut shown = Vec::new();
+    for operation in ["capture.auto_replace.list", "capture.proxy.get"] {
+        let list = json!({ "operation": operation });
+        shown.push(tools.call("action", list).await.unwrap());
+    }
+    let stand_in = |text: &str| {
+        let (_, from) = text.split_once(HIDDEN).expect("something hidden");
+        format!("{HIDDEN}{}]", from.split_once(']').unwrap().0)
+    };
+    let password = stand_in(&read);
+    let set = |operation: &str, content: String| {
+        let operation = format!("capture.{operation}");
+        json!({ "operation": operation, "content": content })
+    };
+    let (rules, proxy) = (&shown[0], &shown[1]);
+    let mut told = Vec::new();
+    for body in [
+        json!({ "login": { "user": "bob", "pw": password } }).to_string(),
+        format!("user={password}"),
+        password.clone(),
+    ] {
+        let open = json!({ "from": 1, "body": body });
+        told.push(tools.call("replay_open", open.clone()).await);
+        let steps = json!([{ "request": 1, "body": body }]);
+        let save = json!({ "name": "Log in", "steps": steps });
+        told.push(tools.call("sequence_save", save).await);
+    }
+    for (operation, content) in [
+        (
+            "auto_replace.set",
+            rules.replace("Sign in", &stand_in(rules)),
+        ),
+        ("auto_replace.set", rules.replace("Cookie:", "X-Note:")),
+        (
+            "proxy.configure",
+            proxy.replace("http://127.0.0.1:9", &stand_in(proxy)),
+        ),
+    ] {
+        told.push(tools.call("action", set(operation, content)).await);
+    }
+    for told in told {
+        let refused = told.unwrap_err();
+        assert!(refused.contains("did not stand there"), "{refused}");
+    }
+
+    let body = json!({ "user": "eve", "password": password }).to_string();
+    let open = json!({ "from": 1, "body": body });
+    let opened = tools.call("replay_open", open).await.unwrap();
+    assert!(!opened.contains(PASSWORD), "{opened}");
+    let text = fixture.tab(1).await["request_text"].to_string();
+    assert!(text.contains(PASSWORD) && text.contains("eve"), "{text}");
+    for (operation, content) in [
+        ("auto_replace.set", rules.replace("Sign in", "Sign bob in")),
+        (
+            "proxy.configure",
+            proxy.replace("127.0.0.1:9", "127.0.0.1:8"),
+        ),
+    ] {
+        tools.call("action", set(operation, content)).await.unwrap();
+    }
+    let rules = session.match_replace.snapshot().await;
+    assert_eq!(rules[0].description, "Sign bob in");
+    assert_eq!(rules[0].replace, "Cookie: sid=a1b2");
+    let proxy = session.runtime.snapshot().await.upstream_proxy;
+    assert_eq!(proxy.url, "http://127.0.0.1:8");
+    assert_eq!(proxy.password, "Hunter");
 }
 
 // A step writes what it took in the form of its place, and nobody had to encode
