@@ -319,6 +319,15 @@ impl Fixture {
 }
 
 impl Fixture {
+    /// What a window that shows a session keeps open.
+    async fn events(&self, session: Uuid) -> reqwest::Response {
+        let url = format!("{}/api/events?session_id={session}", self.api);
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let events = client.get(url).send().await.unwrap();
+        assert!(events.status().is_success());
+        events
+    }
+
     /// Answers a card as the window does, with the tab that it shows.
     async fn press(&self, card: u64, answer: Answer) {
         let lines = self.lines();
@@ -4222,10 +4231,23 @@ async fn the_agent_takes_the_person_to_a_screen() {
     let (tools, _messages) = fixture.agent();
     let record = &fixture.get("/api/transactions").await[0]["id"];
 
-    tools
-        .call("show", json!({ "screen": "scope" }))
-        .await
-        .unwrap();
+    // `sniper-cli agent send` works with no window open.
+    let show = json!({ "screen": "scope" });
+    let told = tools.call("show", show.clone()).await.unwrap();
+    assert_eq!(
+        told,
+        "No window shows this session now, so name it in your answer: Scope."
+    );
+    let made = json!({ "name": "Other", "activate": false });
+    let made = fixture.post("/api/sessions", &made).await;
+    let made: Value = made.json().await.unwrap();
+    let other = made["id"].as_str().unwrap().parse().unwrap();
+    let _other = fixture.events(other).await;
+    let told = tools.call("show", show.clone()).await.unwrap();
+    assert!(told.starts_with("No window"), "{told}");
+    let _window = fixture.events(fixture.session).await;
+    let told = tools.call("show", show).await.unwrap();
+    assert_eq!(told, "The person sees it now.");
     let step = fixture.last_step();
     assert_eq!((step.screen.as_deref(), step.show), (Some("scope"), true));
     assert_eq!(step.text, "Went to Scope");

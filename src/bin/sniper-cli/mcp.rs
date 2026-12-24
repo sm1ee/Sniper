@@ -785,14 +785,16 @@ impl Tools {
             .await;
     }
 
-    async fn say(&self, mut step: Value) {
+    /// Whether a window shows it.
+    async fn say(&self, mut step: Value) -> bool {
         // The next program is told these lines too.
         let text = step["text"].as_str().unwrap_or_default();
         let Ok(text) = self.hide(text).await else {
-            return;
+            return false;
         };
         step["text"] = json!(cut(&text, 300));
-        let _ = self.api.post_status("/api/agent/step", &step).await;
+        let said = self.api.post_json("/api/agent/step", &step).await;
+        said.unwrap_or(false)
     }
 
     /// A read with no time limit: a search of a long session takes its time.

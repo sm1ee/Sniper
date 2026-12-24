@@ -10286,15 +10286,17 @@ async fn agent_hidden(
     }
 }
 
+/// Answers whether a window shows the session.
 async fn agent_step(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(step): Json<Step>,
 ) -> Response {
-    if let Some(token) = agent_token(&headers) {
-        state.agents.step(token, step);
-    }
-    StatusCode::NO_CONTENT.into_response()
+    let token = agent_token(&headers).unwrap_or_default();
+    let of = state.agents.session_of(token);
+    state.agents.step(token, step);
+    let session = ok_or_return!(resolve_read_session_for_optional_id(&state, of).await);
+    Json(of.is_some() && session.workspace.is_shown()).into_response()
 }
 
 fn intercept_action_error_status(error: &anyhow::Error) -> StatusCode {

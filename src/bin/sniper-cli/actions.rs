@@ -758,8 +758,12 @@ impl Tools {
         let mut step = step;
         step["text"] = json!(format!("Went to {text}"));
         step["show"] = json!(true);
-        self.say(step).await;
-        Ok("The person sees it now.".to_string())
+        Ok(match self.say(step).await {
+            true => "The person sees it now.".to_string(),
+            false => {
+                format!("No window shows this session now, so name it in your answer: {text}.")
+            }
+        })
     }
 
     /// The request an attack or a step starts from.
