@@ -23,7 +23,7 @@ test("the update button uses the browser launcher's control height in every stat
   assert.equal((css.match(/#openUpdateButton\s*\{/g) || []).length, 1);
   // The shared utility controls, including other toolbar actions, keep their
   // original sizing. Only the header updater opts into the compact height.
-  assert.match(css, /\.metric-pill,\s*\.utility-button\s*\{[^}]*min-height:\s*36px;/);
+  assert.match(css, /\n\.utility-button\s*\{[^}]*min-height:\s*36px;/);
 });
 
 test("the update ring fits inside the smallest shared control height", () => {

@@ -26,7 +26,7 @@ test("Scope's site map marks in-scope hosts in the Map inspector's gold", () => 
 
 test("shared app surfaces use flat theme fills without decorative gloss", () => {
   const body = css.match(/^html,\nbody \{([^}]*)\}/m)[1];
-  const controls = css.match(/^\.metric-pill,\n\.utility-button \{([^}]*)\}/m)[1];
+  const controls = css.match(/^\.utility-button \{([^}]*)\}/m)[1];
   assert.match(body, /background: var\(--bg\);/);
   assert.match(controls, /background: var\(--panel-elevated\);/);
   for (const block of [body, controls, rule(".modal-card"), rule(".primary-action")]) {
@@ -78,8 +78,7 @@ test("flat primary and utility fills retain normal text contrast in all twelve t
   assert.equal(themes.length, 12);
   for (const [name, theme] of themes) {
     const text = rgba(theme["--text"]);
-    assert.match(rule(".metric-pill span"), /color: var\(--text-soft\);/);
-    assert.ok(contrast(rgba(theme["--text-soft"]), rgba(theme["--panel-elevated"])) >= 4.5, `${name}: metric caption`);
+    assert.ok(contrast(rgba(theme["--text-soft"]), rgba(theme["--panel-elevated"])) >= 4.5, `${name}: soft label`);
     assert.ok(contrast(text, rgba(theme["--panel-elevated"])) >= 4.5, `${name}: utility label`);
     for (const surface of ["--bg", "--shell", "--panel", "--panel-elevated"]) {
       const fill = composite(rgba(theme["--point-soft"]), rgba(theme[surface]));
