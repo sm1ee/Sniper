@@ -841,7 +841,8 @@ pub async fn try_send_replay_request_for_session(
 
     let started_at = Utc::now();
     let started = Instant::now();
-    let asked = sent_from.is_bound().then(|| destination(&request));
+    let stays = sent_from.is_bound() || matches!(sent_from, SentFrom::Access { .. });
+    let asked = stays.then(|| destination(&request));
     let written = request.headers.clone();
     let (request, mut notes, mut original_request_capture, request_color) =
         apply_request_match_replace(session.as_ref(), request, state.config.body_preview_bytes)
@@ -850,15 +851,18 @@ pub async fn try_send_replay_request_for_session(
         original.message.headers = written;
     }
     if let Some(asked) = asked {
-        // Scope and the person let through what the agent asked for: a rule may
-        // change what is sent, never where it goes.
+        // Scope and the person let through what the agent asked for, and Check
+        // access sends sign-ins that are saved for one place: a rule may change
+        // what is sent, never where it goes.
         if destination(&request) != asked {
             return Err(ReplaySendError::without_record(anyhow!(MOVED_BY_A_RULE)));
         }
-        let going = (&request, target.as_ref());
-        check_agent_target(&state, &session, true, going, &request)
-            .await
-            .map_err(ReplaySendError::without_record)?;
+        if sent_from.is_bound() {
+            let going = (&request, target.as_ref());
+            check_agent_target(&state, &session, true, going, &request)
+                .await
+                .map_err(ReplaySendError::without_record)?;
+        }
     }
     let mut request = build_replay_exchange_request(&request, target.as_ref())
         .map_err(ReplaySendError::without_record)?;
