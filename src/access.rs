@@ -632,7 +632,7 @@ impl Run {
             signed_out: None,
         };
         let Some(record) = self.session.store.get(endpoint.request).await else {
-            row.not_judged = Some("No longer in History".to_string());
+            row.not_judged = Some("No longer in HTTP".to_string());
             return row;
         };
         let mut request = EditableRequest::from_message_record(

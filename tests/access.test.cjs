@@ -275,7 +275,7 @@ test("a check that sniper-cli or the agent starts comes on screen, and one a per
   const chosen = () => f.get("accessChecks").children.find((option) => option.selected)?.value;
   f.controller.setVisible(true);
   await turn();
-  assert.equal(f.get("accessEmpty").textContent, "No checks yet. Start one from a request in HTTP history.");
+  assert.equal(f.get("accessEmpty").textContent, "No checks yet. Start one from a request in HTTP.");
   start("c1");
   t.mock.timers.tick(10_000);
   await turn();

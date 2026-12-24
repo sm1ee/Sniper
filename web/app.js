@@ -19879,7 +19879,7 @@ function accessHost() {
     // The rows of HTTP history under its filters, as many as one answer has.
     async shownRequests() {
       const response = await fetch(buildTransactionsPageUrl({ limit: 10_000 }));
-      await requireOkResponse(response, "Failed to read HTTP history.");
+      await requireOkResponse(response, "Could not read the requests in HTTP.");
       const { items, has_more: more } = await response.json();
       return { ids: items.map(({ id }) => id), more };
     },
@@ -19893,7 +19893,7 @@ function accessHost() {
     record: loadTransactionRecordById,
     compare: compareResponses,
     drawResponse(side, owner, record, why) {
-      const text = record?.response ? prettyFormat(buildRawResponse(record), record.response) : why || "No longer in HTTP history.";
+      const text = record?.response ? prettyFormat(buildRawResponse(record), record.response) : why || "No longer in HTTP.";
       updateCodePaneCM(`access-${side}`, document.querySelector(`[data-access-response="${side}"]`), text, { mode: "http", owner });
     },
     paint(changes, record) {

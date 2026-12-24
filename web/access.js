@@ -167,7 +167,7 @@
         if (asked !== mine) return;
         mine.all = ids;
         if (ids.length > 1) {
-          const label = `${more ? "The first" : "All"} ${ids.length.toLocaleString()} shown in HTTP history`;
+          const label = `${more ? "The first" : "All"} ${ids.length.toLocaleString()} shown in HTTP`;
           els.Which.replaceChildren(box("one", "This request", true, "radio"), box("all", label, false, "radio"));
         }
         await choose("one");
@@ -276,7 +276,7 @@
           line.children[1].prepend(element("span", "access-host", rows[index].host.replace(/^https?:\/\//, "")));
         });
       }
-      els.Empty.textContent = !checks ? "" : !open ? "No checks yet. Start one from a request in HTTP history."
+      els.Empty.textContent = !checks ? "" : !open ? "No checks yet. Start one from a request in HTTP."
         : rows.length ? "" : nothingLine(open);
       els.Empty.hidden = !els.Empty.textContent;
     }
