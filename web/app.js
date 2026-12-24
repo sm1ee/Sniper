@@ -23960,8 +23960,8 @@ function setFuzzerServer() {
   }
   // A field may be emptied to type another value, and the rest stays as it is.
   // Where payloads name the server, the port and transport go with each.
-  const server = host || (/§|\$payload\$/.test(named) ? "" : authorityToTargetState(named, scheme).host);
-  state.fuzzerTarget = normalizeFuzzerTargetOverride({ scheme, host: server, port });
+  const own = /§|\$payload\$/.test(named) ? {} : authorityToTargetState(named, scheme);
+  state.fuzzerTarget = normalizeFuzzerTargetOverride({ scheme, host: host || own.host || "", port: port || own.port || "" });
   state.fuzzerTargetRequestText = null;
   bindFuzzerTarget(fuzzerRequestTextForAction());
   markFuzzerDraftChanged();

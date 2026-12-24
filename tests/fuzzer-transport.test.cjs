@@ -352,6 +352,15 @@ test('the server of a draft is changed beside its transport, as in Replay, and H
   assert.equal(host.value, 'example.com');
 });
 
+test('a port that is emptied is that of the Host, or the usual one where the Host has none', () => {
+  const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes;
+  const empty = server => { host.value = server; port.value = ''; f.c.setFuzzerServer(); return f.model().effectiveTarget; };
+  assert.equal(empty('example.com'), 'https://example.com:8080');
+  assert.equal(empty('127.0.0.1'), 'https://127.0.0.1:8080');
+  f.state.fuzzerRequestText = f.state.fuzzerRequestText.replace('example.com:8080', 'example.com');
+  assert.equal(empty('127.0.0.1'), 'https://127.0.0.1:443');
+});
+
 test('a server that is emptied and typed anew keeps the port and transport of the draft', () => {
   const f = fixture(), { fuzzerHostInput: host, fuzzerPortInput: port } = f.nodes;
   f.state.fuzzerRequestText = rawRequest(''); f.override({ scheme: 'http', host: '127.0.0.1', port: '8080' });
