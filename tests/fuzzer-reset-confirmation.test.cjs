@@ -14,6 +14,7 @@ function fixture(kind = "manual") {
     fuzzerSourceTransactionId: kind === "imported" ? "synthetic-source" : null,
     fuzzerTarget: kind === "imported" ? { scheme: "https", host: "connect.example.com", port: "8443" } : null,
     fuzzerTargetRequestText: kind === "imported" ? "https://example.com" : null,
+    _fuzzerOpenedServer: kind === "imported" ? { scheme: "https", target: { scheme: "https", host: "connect.example.com", port: "8443" } } : null,
     fuzzerAttackType: "battering_ram", fuzzerUrlEncode: false, fuzzerConcurrency: 9,
     fuzzerDraftVersion: 3, fuzzerRunToken: 5, fuzzerRunning: false, fuzzerRunningAttackId: null,
     fuzzerAttackRecord: null, fuzzerAttackRecordId: null, _selectedFuzzerResultKey: null, _fuzzerDetailRecord: null };
@@ -24,10 +25,10 @@ function fixture(kind = "manual") {
   const names = ["resetFuzzer", "invalidateFuzzerRun", "updateFuzzerRequestText", "updateFuzzerPayloadsText", "markFuzzerDraftChanged",
     "fuzzerRequestTextForAction", "fuzzerResultsWorkflowState", "currentSessionId", "buildEditableRawRequest", "normalizedHeaders", "mergeHeaders", "headerNameEquals",
     "setFuzzerAttackRecord", "clearFuzzerAttackRecord", "normalizeFuzzerAttackRecord", "jsonArray", "hideFuzzerDetailPanel", "cancelPendingFuzzerComparison",
-    "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "cloneEditableRequest", "workspaceSnapshotValueChanged", "finishFuzzerOptionChange"];
+    "keepFuzzerBase", "bodyCharset", "applyFuzzerWorkspace", "snapshotFuzzerWorkspace", "cloneEditableRequest", "workspaceSnapshotValueChanged", "finishFuzzerOptionChange"];
   if (appSource.includes("function confirmFuzzerReset(")) names.push("confirmFuzzerReset");
   const c = loadFunctions(names, {
-    state, els, workspaceLoaded: true, workspaceStateGeneration: 7,
+    state, els, workspaceLoaded: true, workspaceStateGeneration: 7, openedCharsets: new WeakMap(),
     _fuzzerAttackLoadGeneration: 2, _fuzzerDetailGeneration: 4, compareLoadGeneration: 0,
     getCMView: () => ({ getContent: () => visibleRaw }), document: { getElementById: () => null },
     showConfirmDialog(message, confirm, options) { confirmations.push({ message, confirm, options }); },

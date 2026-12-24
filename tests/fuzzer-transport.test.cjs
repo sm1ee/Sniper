@@ -380,3 +380,58 @@ test('no server is shown where the payloads name it', () => {
   host.value = 'example.com'; f.c.setFuzzerServer();
   assert.equal(f.model().effectiveTarget, 'https://example.com:443');
 });
+
+// Reset beside what opens a draft: a captured request, or a paste into none.
+function resetFixture() {
+  const f = fixture(['resetFuzzer', 'invalidateFuzzerRun', 'updateFuzzerRequestText', 'openFuzzerFromRecord', 'keepFuzzerBase', 'bodyCharset',
+    'applyFuzzerWorkspace', 'readFuzzerWorkspace', 'snapshotFuzzerWorkspace', 'cloneEditableRequest', 'workspaceSnapshotValueChanged']);
+  Object.assign(f.c, { openedCharsets: new WeakMap(), isRequestPreviewTruncated: () => false, setActiveTool() {}, renderToolPanels() { f.c.renderFuzzerTransport(); },
+    editableRequestFromRecord: record => ({ ...f.c.createDefaultEditableRequest(), ...record.request }), setFuzzerAttackRecord() {} });
+  const type = (host, port) => { Object.assign(f.nodes.fuzzerHostInput, { value: host }); if (port) f.nodes.fuzzerPortInput.value = port; f.c.setFuzzerServer(); };
+  const paste = text => { f.c.updateFuzzerRequestText(text, { userEdit: true }); f.c.renderFuzzerTransport(); };
+  const shown = () => [f.nodes.fuzzerTransportSelect.value, f.nodes.fuzzerHostInput.value, f.nodes.fuzzerPortInput.value];
+  return Object.assign(f, { type, paste, shown });
+}
+const captured = (host, over = {}) => ({ id: 'row', kind: 'http', request: { method: 'GET', scheme: 'http', path: '/a', body: '',
+  host, headers: [{ name: 'Host', value: host }], ...over } });
+
+test('Reset lets go of the server of a pasted request, so that the next one goes to its own Host', () => {
+  const f = resetFixture();
+  f.state.fuzzerRequestText = ''; f.paste(rawRequest(''));
+  f.type('127.0.0.1');
+  assert.equal(f.model().effectiveTarget, 'https://127.0.0.1:443');
+  f.c.resetFuzzer();
+  f.paste(rawRequest('').replace('example.com', 'other.example.com'));
+  assert.equal(f.model().effectiveTarget, 'https://other.example.com:443');
+  assert.deepEqual(f.shown(), ['https', 'other.example.com', '443']);
+});
+
+test('Reset puts back the server and transport that a captured request came with', () => {
+  for (const [request, server] of [
+    [captured('example.com:8080'), ['http', 'example.com', '8080']],
+    // Read through a tunnel to an address, under a name of another server.
+    [captured('192.0.2.10:8443', { scheme: 'https', headers: [{ name: 'Host', value: 'shop.example.com' }] }), ['https', '192.0.2.10', '8443']],
+  ]) {
+    const f = resetFixture(); f.state.fuzzerPayloadsText = ''; f.c.openFuzzerFromRecord(request);
+    const text = f.state.fuzzerRequestText, opened = plain(f.c.snapshotFuzzerWorkspace(f.state));
+    assert.deepEqual(f.shown(), server);
+    f.c.setFuzzerTransport(server[0] === 'http' ? 'https' : 'http'); f.c.resetFuzzer();
+    assert.deepEqual(f.shown(), server);
+    f.type('127.0.0.1', '9443'); f.paste(text.replace(/Host: .*/, 'Host: other.example.com')); f.c.resetFuzzer();
+    assert.equal(f.state.fuzzerRequestText, text);
+    assert.deepEqual(f.shown(), server);
+    assert.deepEqual(plain(f.c.snapshotFuzzerWorkspace(f.state)), opened);
+    // A server that was refused goes too, with no other change.
+    f.type('127.0.0.1/v1'); assert.ok(f.c.fuzzerRunControls().error);
+    f.c.resetFuzzer();
+    assert.deepEqual([f.c.fuzzerRunControls().error, ...f.shown()], [undefined, ...server]);
+  }
+});
+
+test('Reset puts back the server that a saved draft came with', () => {
+  const f = resetFixture(); f.c.openFuzzerFromRecord(captured('example.com:8080')); f.type('127.0.0.1');
+  const saved = plain(f.c.snapshotFuzzerWorkspace(f.state));
+  const g = resetFixture(); g.c.applyFuzzerWorkspace(g.c.readFuzzerWorkspace(saved), 'session-a'); g.c.renderFuzzerTransport();
+  g.type('127.0.0.2'); g.c.resetFuzzer();
+  assert.deepEqual(g.shown(), ['http', '127.0.0.1', '8080']);
+});

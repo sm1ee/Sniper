@@ -4307,6 +4307,7 @@ function applyFuzzerWorkspace(fields, sessionId, { keepShownRun = false } = {}) 
     ...snapshotFuzzerWorkspace(source), notice: "", attack_record_id: null,
   });
   if (workspaceSnapshotValueChanged(draft(state), draft({ ...state, ...rest }))) {
+    state._fuzzerOpenedServer = rest.fuzzerBaseRequest && { scheme: rest.fuzzerBaseRequest.scheme, target: rest.fuzzerTarget };
     if (state._fuzzerFileGeneration) state._fuzzerFileGeneration += 1;
     const workflow = state.fuzzerResultsWorkflow;
     if (sessionId === currentSessionId() && workflow?.sessionId === sessionId) {
@@ -6471,6 +6472,7 @@ function resetSessionScopedUiState() {
   state.fuzzerSourceTransactionId = null;
   state.fuzzerTarget = null;
   state.fuzzerTargetRequestText = null;
+  state._fuzzerOpenedServer = null;
   state.fuzzerNotice = "";
   state.fuzzerRequestText = "";
   state.fuzzerPayloadsText = "";
@@ -22604,6 +22606,7 @@ async function readFuzzerSavedRun(action) {
           state.fuzzerTarget = target;
           state.fuzzerTargetRequestText = null;
           if (target) bindFuzzerTarget(requestText);
+          state._fuzzerOpenedServer = { scheme: baseRequest.scheme, target };
           clearFuzzerAttackRecord();
           state.fuzzerNotice = `Check the ${target ? "" : "target and the "}HTTP version before you start.`;
           scheduleWorkspaceStateSave();
@@ -24509,6 +24512,7 @@ async function openFuzzerFromReplay() {
   state.fuzzerTarget = normalizeFuzzerTargetOverride(target);
   state.fuzzerTargetRequestText = null;
   bindFuzzerTarget(tab.requestText);
+  state._fuzzerOpenedServer = { scheme: request.scheme, target: state.fuzzerTarget };
   state.fuzzerNotice = "";
   state.fuzzerRequestText = tab.requestText;
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
@@ -24587,6 +24591,7 @@ function openFuzzerFromRecord(record) {
   state.fuzzerSourceTransactionId = record.id;
   state.fuzzerTarget = target || normalizeFuzzerTargetOverride(authorityToTargetState(request.host, request.scheme));
   state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromEditableRequest(request);
+  state._fuzzerOpenedServer = { scheme: request.scheme, target: state.fuzzerTarget };
   state.fuzzerNotice = isRequestPreviewTruncated(record)
     ? buildTruncatedBodyNotice(record, "Fuzzer")
     : "";
@@ -24809,10 +24814,17 @@ function resetFuzzer() {
   if (!workspaceLoaded) return false;
   if (state.fuzzerRunning || state.fuzzerRunningAttackId) return;
   invalidateFuzzerRun();
+  // A request that was pasted came with no server of its own.
+  const opened = state._fuzzerOpenedServer;
+  if (opened) keepFuzzerBase({ ...state.fuzzerBaseRequest, scheme: opened.scheme });
   updateFuzzerRequestText(
     state.fuzzerBaseRequest ? buildEditableRawRequest(state.fuzzerBaseRequest) : "",
     { userEdit: true },
   );
+  state._fuzzerServerError = null;
+  state.fuzzerTarget = opened?.target || null;
+  if (state.fuzzerTarget) bindFuzzerTarget(state.fuzzerRequestText);
+  else if (!state.fuzzerBaseRequest) state.fuzzerTargetRequestText = null;
   state.fuzzerPayloadsText = "";
   clearFuzzerAttackRecord();
   state.fuzzerNotice = "";
@@ -33141,6 +33153,7 @@ function openFuzzerFromPacket(source, captured) {
   state.fuzzerSourceTransactionId = null;
   state.fuzzerTarget = target || normalizeFuzzerTargetOverride(authorityToTargetState(request.host, request.scheme));
   state.fuzzerTargetRequestText = fuzzerTargetAuthorityFromEditableRequest(request);
+  state._fuzzerOpenedServer = { scheme: request.scheme, target: state.fuzzerTarget };
   state.fuzzerNotice = "";
   state.fuzzerRequestText = packetRequestText(request);
   state.fuzzerDraftVersion = (state.fuzzerDraftVersion || 0) + 1;
