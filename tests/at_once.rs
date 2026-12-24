@@ -510,6 +510,16 @@ async fn the_log_names_where_they_went() {
     let line = &log.iter().find(|it| it.source == "replay").unwrap().message;
     let said = format!("3 of 3 at the same moment, POST {addr}/redeem: 3 × 200");
     assert_eq!(*line, said);
+
+    // The same request to two targets is not one address.
+    let other = origin.listen(None).await;
+    let mut there = tab.clone();
+    there["target"]["port"] = json!(other.port().to_string());
+    bench.at_once(json!([tab, there]), 1).await;
+    let log = bench.state.session().await.event_log.list(None).await;
+    let said = format!("2 of 2 at the same moment, POST {addr}/redeem and 1 other: 2 × 200");
+    let lines: Vec<_> = log.iter().map(|it| &it.message).collect();
+    assert!(lines.contains(&&said), "{lines:?}");
 }
 
 // It would go out as the last of what is sent, and the server answers and goes

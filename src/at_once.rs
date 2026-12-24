@@ -594,12 +594,13 @@ pub(crate) async fn send(
         Ok(record) => Some(record),
         Err(error) => error.record(),
     });
-    let first = &sends[0].request;
+    let (first, to) = (&sends[0].request, &sends[0].target);
     let mut what = match row {
         Some(row) => proxy::request_for_the_log(&row.method, &row.host, &row.path),
         None => proxy::request_for_the_log(&first.method, &first.host, &first.path),
     };
-    if sends.iter().any(|sent| sent.request != *first) {
+    let differs = |sent: &AtOnceRequest| sent.request != *first || sent.target != *to;
+    if sends.iter().any(differs) {
         what += &format!(" and {}", count_of(asked - 1, "other"));
     }
     let answers = kinds(ended);

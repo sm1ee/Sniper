@@ -115,7 +115,7 @@ impl EditableResponse {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RequestTargetOverride {
     pub scheme: String,
     pub host: String,
