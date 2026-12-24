@@ -4125,6 +4125,64 @@ async fn the_id_of_a_finding_that_the_agent_reads_is_one_that_it_can_use() {
     }
 }
 
+/// A card is kept with the conversation. Those of the Fuzzer and of a sequence
+/// show a body without what signs in, and these three showed it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_shows_no_body_with_what_signs_in() {
+    const PASSWORD: &str = "bobs-Secret-9";
+    let fixture = Fixture::start().await;
+    let encoded = STANDARD.encode(format!("user=bob&password={PASSWORD}"));
+    for (order, body, encoding) in [
+        (1002, format!("user=bob&password={PASSWORD}"), "utf8"),
+        (1001, encoded.clone(), "base64"),
+    ] {
+        let request = json!({
+            "scheme": "http", "host": fixture.shop, "method": "GET",
+            "path": format!("/orders/{order}"), "body": body, "body_encoding": encoding,
+            "headers": [{ "name": "Host", "value": fixture.shop }],
+        });
+        let send = json!({ "session_id": fixture.session, "request": request });
+        let sent = fixture.post("/api/replay/send", &send).await;
+        assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    }
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let write = json!({ "from": 1, "method": "POST" });
+    tools.call("replay_open", write).await.unwrap();
+    let action = |operation: &str, input: Value| json!({ "operation": operation, "input": input });
+    let finding = json!({
+        "request": 1, "title": "Any order can be read", "severity": "high", "detail": "x",
+        "control": 2, "shows": [{ "text": "order 1002" }],
+    });
+    for (tool, call, bodies) in [
+        ("finding_add", finding, 2),
+        (
+            "action",
+            action("access.change", json!({ "tab_id": 1, "look": 3 })),
+            1,
+        ),
+        (
+            "action",
+            action("replay.at_once", json!({ "tab_id": 1, "count": 2 })),
+            1,
+        ),
+    ] {
+        let (card, _) = fixture.asked(&tools, tool, call, Answer::Skip).await;
+        let What::Allow { title, detail, .. } = card else {
+            panic!("{card:?}")
+        };
+        assert_eq!(
+            detail.matches("\nuser=bob&password=").count(),
+            bodies,
+            "{title} {detail}"
+        );
+        assert!(
+            !detail.contains(PASSWORD) && !detail.contains(&encoded),
+            "{title} {detail}"
+        );
+    }
+}
+
 // One card for all that go at the same moment, and the next ones ask again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_at_once_ask_with_their_number_each_time() {

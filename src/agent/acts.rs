@@ -721,6 +721,32 @@ async fn without_values(
     shown.map(|text| printable(&text)).collect()
 }
 
+/// The bodies of requests for a card that has no other text of them.
+async fn bodies<'a>(
+    state: &AppState,
+    session: &SessionContext,
+    requests: impl Iterator<Item = &'a EditableRequest>,
+) -> Vec<String> {
+    let texts = requests.map(|request| (body_text(request), 0)).collect();
+    without_values(state, session, texts).await
+}
+
+fn has_position(text: &str) -> bool {
+    text.contains('§') || text.contains("$payload$")
+}
+
+fn body_text(request: &EditableRequest) -> String {
+    match request.body_encoding {
+        // One that holds a position is Base64 around it.
+        BodyEncoding::Base64 if !has_position(&request.body) => {
+            let bytes = request.body_bytes();
+            let count = count_of(bytes.len(), "byte");
+            String::from_utf8(bytes).unwrap_or(format!("(binary, {count})"))
+        }
+        _ => request.body.clone(),
+    }
+}
+
 /// A request as it goes out: its first line, its headers and its body. The
 /// number is how many of its bytes are headers.
 fn as_sent(
@@ -729,7 +755,6 @@ fn as_sent(
     http_version: Option<&str>,
     sets_length: bool,
 ) -> (String, usize) {
-    let has_position = |text: &str| text.contains('§') || text.contains("$payload$");
     let version = http_version.map_or(String::new(), |version| format!(" {version}"));
     // One line, so that the card can tell it from what follows.
     let line = line(&as_run(request), target) + &version;
@@ -743,15 +768,7 @@ fn as_sent(
         text += &format!("{name}: {value}\n");
     }
     let head = text.len();
-    let body = match request.body_encoding {
-        // One that holds a position is Base64 around it.
-        BodyEncoding::Base64 if !has_position(&request.body) => {
-            let bytes = request.body_bytes();
-            let count = count_of(bytes.len(), "byte");
-            String::from_utf8(bytes).unwrap_or(format!("(binary, {count})"))
-        }
-        _ => request.body.clone(),
-    };
+    let body = body_text(request);
     if !body.is_empty() {
         text += &format!("\n{body}");
     }
@@ -969,7 +986,7 @@ async fn sequence(
 }
 
 /// The requests of a finding, sent again to look whether it is still there.
-fn recheck(plan: &Plan) -> Result<Act, String> {
+async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Result<Act, String> {
     if let Some(why) = plan.refuses(true) {
         return Err(why);
     }
@@ -983,14 +1000,16 @@ fn recheck(plan: &Plan) -> Result<Act, String> {
     let says_whom = control.is_some_and(|control| whom(control) != whom(&plan.attack));
     let attack = (&plan.attack, plan.times, "");
     let control = control.map(|it| (it, 1, ", the control"));
+    let both = || std::iter::once(attack).chain(control);
+    let bodies = bodies(state, session, both().map(|(it, ..)| &it.request)).await;
     let (mut detail, mut sends) = (String::new(), Vec::new());
-    for (going, times, what) in std::iter::once(attack).chain(control) {
+    for ((going, times, what), body) in both().zip(&bodies) {
         let request = &going.request;
         let line = cut(&line(request, None), LINE);
         let whom = says_whom.then(|| whom(going)).unwrap_or_default();
         detail += &format!("{times} × {line}{what}{whom}\n");
-        if !request.body.is_empty() {
-            detail += &format!("{}\n", cut(&request.body, VALUE));
+        if !body.is_empty() {
+            detail += &format!("{}\n", cut(body, VALUE));
         }
         sends.extend(Destination::all(request, None));
     }
@@ -1065,8 +1084,7 @@ pub(crate) fn origins(requests: &[AtOnceRequest]) -> String {
 }
 
 /// One card for requests that go out at the same moment.
-fn at_once(body: &Value) -> Result<Act, String> {
-    let asked: AtOncePayload = read(body)?;
+fn at_once(asked: &AtOncePayload, bodies: &[String]) -> Result<Act, String> {
     let count = asked.sends()?.len();
     let to = origins(&asked.requests);
     let many = asked.requests.len();
@@ -1074,10 +1092,10 @@ fn at_once(body: &Value) -> Result<Act, String> {
         1 => format!("{count} × "),
         _ => String::new(),
     };
-    for AtOnceRequest {
-        request, target, ..
-    } in &asked.requests
-    {
+    for (sent, body) in asked.requests.iter().zip(bodies) {
+        let AtOnceRequest {
+            request, target, ..
+        } = sent;
         detail += &format!("{}\n", line(request, target.as_ref()));
         // Two that look alike may still be different requests. The value can
         // be what signs one in, and a card is saved.
@@ -1091,9 +1109,9 @@ fn at_once(body: &Value) -> Result<Act, String> {
         if !differs.is_empty() {
             detail += &format!("{}\n", differs.join(", "));
         }
-        if !request.body.is_empty() {
+        if !body.is_empty() {
             let longest = VALUE.min(DETAIL / 2 / many);
-            detail += &format!("{}\n", cut(&request.body, longest));
+            detail += &format!("{}\n", cut(body, longest));
         }
     }
     // One that is cut out could be of any kind.
@@ -1183,8 +1201,10 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
     };
     let write = line(&asked.request, asked.target.as_ref());
     let mut detail = format!("{write}\n");
-    if !asked.request.body.is_empty() {
-        detail += &format!("{}\n", cut(&asked.request.body, VALUE));
+    for body in bodies(state, session, std::iter::once(&asked.request)).await {
+        if !body.is_empty() {
+            detail += &format!("{}\n", cut(&body, VALUE));
+        }
     }
     let owner = look.owner.iter().map(|name| format!(" as {name}"));
     detail += &format!(
@@ -2310,7 +2330,7 @@ pub async fn read_act(
         }
         ("POST", ["findings", id, "retest"]) => {
             let id = Uuid::parse_str(id).map_err(|_| "This is not the id of a finding.")?;
-            recheck(&Plan::of(state, session, id).await?)?
+            recheck(state, session, &Plan::of(state, session, id).await?).await?
         }
         ("POST", ["target", "service-map", "get-scripts"]) => get_scripts(session.clone()).await?,
         ("POST", ["templates", "scans"]) => scan(state, body)?,
@@ -2372,7 +2392,11 @@ pub async fn read_act(
             .on("findings")
             .again("the passive scan")
         }
-        ("POST", ["replay", "at-once"]) => at_once(body)?,
+        ("POST", ["replay", "at-once"]) => {
+            let asked: AtOncePayload = read(body)?;
+            let requests = asked.requests.iter().map(|it| &it.request);
+            at_once(&asked, &bodies(state, session, requests).await)?
+        }
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
         ("POST", ["access", "change"]) => change(state, session, body).await?,
         ("POST", ["access", "around"]) => around(state, session, body).await?,
@@ -2599,6 +2623,12 @@ button "Near" @26 https://pay.example.com/b"#,
         json!({ "session_id": Uuid::nil(), "requests": tabs })
     }
 
+    fn card_of(group: &Value) -> Result<Act, String> {
+        let asked: AtOncePayload = read(group).unwrap();
+        let bodies = asked.requests.iter().map(|it| body_text(&it.request));
+        at_once(&asked, &bodies.collect::<Vec<_>>())
+    }
+
     // It said "…" for one letter and for a megabyte alike.
     #[test]
     fn a_card_says_how_much_of_a_text_it_leaves_out() {
@@ -2646,7 +2676,7 @@ button "Near" @26 https://pay.example.com/b"#,
         let none = host(json!([]));
         let role = host(json!([{ "name": "X-Role", "value": "admin" }]));
         let long = "a".repeat(5_000);
-        let act = at_once(&a_group(&[
+        let act = card_of(&a_group(&[
             ("POST", "/transfer", none.clone(), "amount=1"),
             ("POST", "/transfer", none.clone(), "amount=9&to=eve"),
             ("PURGE", "/transfer", role, &long),
@@ -2666,11 +2696,11 @@ button "Near" @26 https://pay.example.com/b"#,
         // not fit then is refused.
         let mut tabs = vec![("POST", "/transfer", none.clone(), &*long); 30];
         tabs.push(("DELETE", "/a/1", none.clone(), ""));
-        let act = at_once(&a_group(&tabs)).unwrap();
+        let act = card_of(&a_group(&tabs)).unwrap();
         assert_eq!(act.detail.matches("a… and 49").count(), 30);
         assert!(act.detail.ends_with("DELETE https://shop.example.com/a/1"));
         tabs[0].1 = &long;
-        assert!(at_once(&a_group(&tabs)).is_err());
+        assert!(card_of(&a_group(&tabs)).is_err());
     }
 
     // The lines were cut before they were compared.
@@ -2714,7 +2744,7 @@ button "Near" @26 https://pay.example.com/b"#,
             ("GET", &path, json!([]), ""),
             ("DELETE", "/a/1", json!([]), ""),
         ]);
-        let mut act = at_once(&group).unwrap();
+        let mut act = card_of(&group).unwrap();
         act.signed_in.insert("Ann".repeat(26));
         act.sent_as(&sign_ins);
         assert!(act.detail.starts_with("As AnnAnn"));
