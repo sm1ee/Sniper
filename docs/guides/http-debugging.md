@@ -566,10 +566,10 @@ shows a column for each account:
 | **Refused** | 401, 403, a sign-in page, or a 404 or 405 where the owner gets a 2xx |
 | **Unclear** | Everything else: no answer, one cut off, too large, or with nothing in it |
 
-A row stands out when an account gets **Same** and signed out gets **Refused** or
-**Different**. It is a lead: the data may be meant for every user. Where signed out
-gets **Same** too, the page is public. Press a cell to see both responses with the
-changes marked.
+A row stands out when an account gets **Same** and signed out is not given the data:
+**Refused**, **Different**, or any redirect or 4xx other than 429. It is a lead: the
+data may be meant for every user. Where signed out gets **Same** too, the page is
+public. Press a cell to see both responses with the changes marked.
 
 Only GET and HEAD go out, one request for each endpoint, the newest that was answered
 with a 2xx. Where saved accounts asked for it too, the newest of each goes out. Left

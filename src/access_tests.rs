@@ -39,11 +39,14 @@ async fn shop(headers: HeaderMap, uri: Uri) -> axum::response::Response {
             (StatusCode::FOUND, [("location", "/login")]).into_response()
         }
         ("/soft/7", None) => given(json!({ "error": "Sign in first" })),
+        // Sends a visitor home, and one that asks too often away.
+        ("/bills/7", None) => (StatusCode::FOUND, [("location", "/")]).into_response(),
+        ("/busy/7", None) => refused(StatusCode::TOO_MANY_REQUESTS),
         (_, None) => refused(StatusCode::UNAUTHORIZED),
         ("/orders/1001", Some("ada")) => given(order),
         ("/orders/1001", _) => refused(StatusCode::FORBIDDEN),
         // Asks for a sign-in, and not for whose.
-        ("/invoices/7" | "/soft/7", _) => given(order),
+        ("/invoices/7" | "/soft/7" | "/bills/7" | "/busy/7", _) => given(order),
         ("/stats", _) => {
             let at = ASKED.fetch_add(1, Ordering::SeqCst);
             given(json!({
@@ -205,6 +208,8 @@ async fn the_answers_that_others_get_too_stand_out() {
         "/stats",
         "/notes/7",
         "/soft/7",
+        "/bills/7",
+        "/busy/7",
     ];
     for path in paths {
         ids.push(
@@ -219,16 +224,18 @@ async fn the_answers_that_others_get_too_stand_out() {
         ("/invoices/7", Some(Same), Some(Refused), true),
         ("/stats", Some(Same), Some(Refused), true),
         ("/soft/7", Some(Same), Some(Different), true),
+        ("/bills/7", Some(Same), Some(Unclear), true),
         ("/orders/1001", Some(Refused), Some(Refused), false),
         ("/export/7", Some(Same), Some(Same), false),
         ("/me", Some(Different), Some(Refused), false),
         ("/news", Some(Same), Some(Same), false),
         ("/notes/7", Some(Different), Some(Refused), false),
+        ("/busy/7", Some(Same), Some(Unclear), false),
     ];
     assert_eq!(verdicts(&check), expected);
     let summary = &check.summary;
-    assert_eq!((summary.endpoints, summary.stand_out), (8, 3));
-    assert_eq!((summary.planned, summary.sent), (32, 32));
+    assert_eq!((summary.endpoints, summary.stand_out), (10, 4));
+    assert_eq!((summary.planned, summary.sent), (40, 40));
     assert!(!summary.stopped && summary.ended.is_empty());
     assert!(check
         .rows
@@ -246,7 +253,7 @@ async fn the_answers_that_others_get_too_stand_out() {
     };
     assert_eq!(
         (count(Some(ADA)), count(Some(BOB)), count(None)),
-        (16, 8, 8)
+        (20, 10, 10)
     );
     assert!(sent
         .iter()

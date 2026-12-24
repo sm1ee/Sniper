@@ -669,8 +669,15 @@ impl Run {
             }
         }
         let is_given = |it: &AccessAnswer| it.verdict == Some(Verdict::Same);
-        let is_kept =
-            |it: &AccessAnswer| matches!(it.verdict, Some(Verdict::Refused | Verdict::Different));
+        // A visitor who is sent home, or told that the request is wrong, was
+        // not given the data either. A 5xx can be an outage.
+        let is_turned_away = |it: &AccessAnswer| {
+            let turned = |status| (300..500).contains(&status) && status != 429;
+            it.why.is_none() && it.status.is_some_and(turned)
+        };
+        let is_kept = |it: &AccessAnswer| {
+            matches!(it.verdict, Some(Verdict::Refused | Verdict::Different)) || is_turned_away(it)
+        };
         row.stands_out =
             row.accounts.values().any(is_given) && row.signed_out.as_ref().is_none_or(is_kept);
         row
