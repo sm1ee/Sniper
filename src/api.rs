@@ -26951,6 +26951,30 @@ mod tests {
         }
     }
 
+    // One save held a worker of the runtime for 12 s on a disk that stood still.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn other_work_goes_on_while_a_workspace_is_written() {
+        for keepalive in [false, true] {
+            let (state, data_dir, session, mut candidate) =
+                workspace_commit_test_fixture("sniper-workspace-slow-write").await;
+            candidate.replay.tabs[0].request_text = "written slowly".into();
+            let (entered, release) = session.pause_next_workspace_commit();
+            let save = tokio::spawn(submit_workspace_commit_test_update(
+                state.clone(),
+                candidate,
+                keepalive,
+            ));
+            entered.await.unwrap();
+            tokio::spawn(async {}).await.unwrap();
+            // The write gives up waiting after a while, and says so here.
+            release.send(()).expect("the write held the worker");
+            assert_eq!(save.await.unwrap().status(), StatusCode::OK);
+            let saved = session.workspace.snapshot().await;
+            assert_eq!(saved.replay.tabs[0].request_text, "written slowly");
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
     #[tokio::test]
     async fn workspace_update_persists_without_registry_metadata_rewrite() {
         let data_dir = std::env::temp_dir().join(format!(

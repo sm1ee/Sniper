@@ -1643,8 +1643,16 @@ impl SessionContext {
         // copy stays as the load-time fallback, and a corrupt snapshot.json is
         // repaired on the next load rather than here.
         // Keep replacement and the caller's in-memory publication in one poll:
-        // yielding here would let cancellation leave memory behind disk.
-        let finalization_error = match self.write_workspace_snapshot(&workspace) {
+        // yielding here would let cancellation leave memory behind disk. A slow
+        // disk must not hold what else this worker has to do, so that moves on.
+        let write = || self.write_workspace_snapshot(&workspace);
+        let handle = tokio::runtime::Handle::current();
+        let written = match handle.runtime_flavor() {
+            // As in many tests: there is nothing that could move on.
+            tokio::runtime::RuntimeFlavor::CurrentThread => write(),
+            _ => tokio::task::block_in_place(write),
+        };
+        let finalization_error = match written {
             Ok(()) => None,
             Err(failure) if failure.committed => Some(failure.error),
             Err(failure) => return Err(failure.error),
