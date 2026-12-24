@@ -73,12 +73,12 @@ Only the relay sets it. Over HTTP/2 it changes nothing.
 `Response::frame()` gives the next frame of a body, where `chunk()` passes over
 the trailers. In them a gRPC server says how a call went.
 
-### A request that was not looked at
+### A request that its server reset
 
-`Error::refused_stream()` gives a `REFUSED_STREAM` where the server said, with
-that reset or as it closed the connection, that it did not look at a request.
-The relay passes it on, so that the client sends the request again. It goes by
-the test that reqwest's own retry has.
+`Error::reset_by_server()` gives the reset of an HTTP/2 server with its reason,
+and a `REFUSED_STREAM` where the server closed the connection and said that it
+did not look at a request, by the test that reqwest's own retry has. The relay
+passes it on, so that the client knows whether it can send the request again.
 
 ## Updating
 

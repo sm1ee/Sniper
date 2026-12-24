@@ -1096,8 +1096,19 @@ async fn sniper_sets_no_limit_of_calls_of_its_own() {
     }
 }
 
-/// The reset a client gets is the server's own, by which a gRPC library knows
-/// that it can send the call again.
+/// An error with those behind it.
+fn whole_error(error: &dyn std::error::Error) -> String {
+    let mut why = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        why += &format!(": {cause}");
+        source = cause.source();
+    }
+    why
+}
+
+/// The reset a client gets is the server's own: by its reason a gRPC library
+/// knows whether it can send the call again.
 #[tokio::test]
 async fn a_call_the_server_did_not_take_is_refused_to_the_client_too() {
     // GOAWAY with NO_ERROR says that streams above the last one it names were
@@ -1105,9 +1116,16 @@ async fn a_call_the_server_did_not_take_is_refused_to_the_client_too() {
     fn going_away(_: u32) -> Vec<u8> {
         frame(7, 0, 0, &[0; 8])
     }
-    for (what, answer) in [
-        ("refused", (|stream| reset(stream, 7)) as fn(u32) -> Vec<u8>),
-        ("going away", going_away),
+    const REFUSED: &str = "refused stream";
+    for (what, reason, answer) in [
+        (
+            "refused",
+            REFUSED,
+            (|stream| reset(stream, 7)) as fn(u32) -> Vec<u8>,
+        ),
+        ("going away", REFUSED, going_away),
+        ("cancelled", "no longer needed", |stream| reset(stream, 8)),
+        ("overloaded", "excessive load", |stream| reset(stream, 11)),
     ] {
         let origin = origin_by_hand(answer).await;
         let (state, proxy) = start_proxy("grpc-refused").await;
@@ -1117,16 +1135,35 @@ async fn a_call_the_server_did_not_take_is_refused_to_the_client_too() {
         *ask.uri_mut() = uri.parse().unwrap();
         let refused = soon(what, channel.send_request(ask)).await;
         let refused = refused.map(|answer| answer.status()).unwrap_err();
-        let mut why = refused.to_string();
-        let mut source = std::error::Error::source(&refused);
-        while let Some(cause) = source {
-            why += &format!(": {cause}");
-            source = cause.source();
-        }
-        assert!(why.contains("refused stream"), "{what}: {why}");
+        let why = whole_error(&refused);
+        assert!(why.contains(reason), "{what}: {why}");
         let record = record_that(&state, "/echo.Echo/Unary", |_| true).await;
         assert_eq!(record.request.body_bytes(), message("hello"), "{what}");
         let notes = record.notes.join(" ");
         assert!(notes.contains("not this 502"), "{what}: {notes}");
     }
+}
+
+// In the middle of an answer the reason went lost too.
+#[tokio::test]
+async fn an_answer_that_breaks_off_says_why_as_the_server_did() {
+    fn overloaded(stream: u32) -> Vec<u8> {
+        let said = frame(DATA, 0, stream, &message("one"));
+        [head(0, stream, &ANSWER), said, reset(stream, 11)].concat()
+    }
+    let origin = origin_by_hand(overloaded).await;
+    let (state, proxy) = start_proxy("grpc-overloaded").await;
+    let mut channel = speak_http2(tunnel(proxy, origin).await).await;
+    let mut ask = unary(origin, "Unary");
+    let uri = ask.uri().to_string().replace("https:", "http:");
+    *ask.uri_mut() = uri.parse().unwrap();
+    let answer = soon("the answer", channel.send_request(ask)).await.unwrap();
+    let mut answer = answer.into_body();
+    assert_eq!(next(&mut answer).await, message("one"));
+    let end = soon("the end", answer.frame()).await.unwrap().unwrap_err();
+    let why = whole_error(&end);
+    assert!(why.contains("excessive load"), "{why}");
+    let noted = |record: &TransactionRecord| !record.notes.join("").contains("still");
+    let record = record_that(&state, "/echo.Echo/Unary", noted).await;
+    assert!(record.cut_off().is_some(), "{:?}", record.notes);
 }

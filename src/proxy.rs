@@ -5465,19 +5465,19 @@ async fn serve_https_mitm(
     Ok(())
 }
 
-/// Goes with the answer to a request that its server did not look at. An HTTP/2
-/// client gets the server's reset in place of that answer, and by it knows that
-/// it can send the request again.
+/// Goes with the answer to a request that its server reset. An HTTP/2 client gets
+/// that reset in place of the answer, and by its reason knows whether it can
+/// send the request again: one to a 502 may be sent twice.
 #[derive(Clone, Debug)]
-struct NotLookedAt(Arc<dyn std::error::Error + Send + Sync>);
+struct ResetByServer(Arc<dyn std::error::Error + Send + Sync>);
 
-impl std::fmt::Display for NotLookedAt {
+impl std::fmt::Display for ResetByServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the server did not look at the request")
+        f.write_str("the server reset the request")
     }
 }
 
-impl std::error::Error for NotLookedAt {
+impl std::error::Error for ResetByServer {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&*self.0)
     }
@@ -5534,7 +5534,7 @@ where
                 Some(client) => CLIENT_CONNECTION.scope(client, answer).await,
                 None => answer.await,
             };
-            match answer.extensions_mut().remove::<NotLookedAt>() {
+            match answer.extensions_mut().remove::<ResetByServer>() {
                 Some(reset) => Err(reset),
                 None => Ok(answer),
             }
@@ -7885,7 +7885,7 @@ async fn execute_streaming_http_exchange(
             )
         }
         Err(error) => {
-            let refused = error.refused_stream().filter(|_| over_h2);
+            let reset = error.reset_by_server().filter(|_| over_h2);
             let message = log_unanswered(
                 &session,
                 error,
@@ -7897,8 +7897,8 @@ async fn execute_streaming_http_exchange(
             )
             .await;
             notes.push(message.clone());
-            if refused.is_some() {
-                notes.push("The client got the server's refusal, not this 502.".to_string());
+            if reset.is_some() {
+                notes.push("The client got the server's reset, not this 502.".to_string());
             }
             let (mut response, response_capture) = synthetic_error_response_for_method(
                 StatusCode::BAD_GATEWAY,
@@ -7931,10 +7931,10 @@ async fn execute_streaming_http_exchange(
                 with_auto_color(record, request_color.clone()),
             )
             .await;
-            if let Some(refused) = refused {
+            if let Some(reset) = reset {
                 response
                     .extensions_mut()
-                    .insert(NotLookedAt(refused.into()));
+                    .insert(ResetByServer(reset.into()));
             }
             response
         }
@@ -8050,8 +8050,9 @@ async fn stream_upstream_response_body(
                         }
                         Some(Err(error)) => {
                             let message = format!("{CUT_OFF_NOTE} {}", error_chain(&error));
-                            notes.push(message.clone());
-                            let _ = tx.send(Err(std::io::Error::other(message))).await;
+                            notes.push(message);
+                            // hyper finds the server's reason in it.
+                            let _ = tx.send(Err(std::io::Error::other(error))).await;
                             break;
                         }
                         None if lacks_its_status
