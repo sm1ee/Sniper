@@ -49,6 +49,20 @@ test("a typed break takes the ending of the break after it, so a multipart body 
     "H\n\n--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nnew\r\n--b\r\n\r\nX\r\n--b--\r\n", "a part typed at the top");
 });
 
+test("a pasted text keeps its CRLFs, and one without a CR takes those around it", () => {
+  const body = "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\n2\r\n--b--\r\n";
+  const paste = (state, from, to, text) => {
+    const { state: selected } = state.update({ selection: { anchor: from, head: to } });
+    return selected.update(endings.pasted(selected, text)).state;
+  };
+  assert.equal(endings.text(paste(CM.EditorState.create({ extensions: [endings.field] }), 0, 0, body)), body, "in an empty editor");
+  // The document is "H: 1\nX: 2\n\nold\nend".
+  const state = opened("H: 1\nX: 2\n\nold\r\nend");
+  assert.equal(endings.text(paste(state, 11, 14, body)), `H: 1\nX: 2\n\n${body}\r\nend`, "over a selection");
+  assert.equal(endings.text(paste(state, 0, state.doc.length, body)), body, "over the whole text");
+  assert.equal(endings.text(paste(state, 11, 11, "a\nb\n")), "H: 1\nX: 2\n\na\r\nb\r\nold\r\nend", "without a CR");
+});
+
 test("Undo and Redo give back the endings of the text they return to", () => {
   const text = "a\rb\r\nc\nd";
   let state = CM.EditorState.create({ doc: text, extensions: [endings.field, endings.undoable, CM.history({ newGroupDelay: 0 })] })
@@ -67,6 +81,13 @@ test("Undo and Redo give back the endings of the text they return to", () => {
   assert.equal(endings.text(state), "ac\nd");
   assert.equal(CM.redo(target), true);
   assert.equal(endings.text(state), "x\r\ny");
+  // So does a pasted text.
+  state = state.update(endings.pasted(state, "p\rq\r\n")).state;
+  assert.equal(endings.text(state), "p\rq\r\nx\r\ny");
+  assert.equal(CM.undo(target), true);
+  assert.equal(endings.text(state), "x\r\ny");
+  assert.equal(CM.redo(target), true);
+  assert.equal(endings.text(state), "p\rq\r\nx\r\ny");
 });
 
 test("a deleted break takes its ending with it", () => {

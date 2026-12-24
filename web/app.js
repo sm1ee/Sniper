@@ -17318,7 +17318,7 @@ async function runMenuEdit(action) {
   if (action === "paste") {
     try {
       const pasted = await navigator.clipboard.readText();
-      if (getCMView(key)?.view === view) view.dispatch({ ...view.state.replaceSelection(pasted), userEvent: "input.paste" });
+      if (getCMView(key)?.view === view) view.dispatch({ ...lineEndings.pasted(view.state, pasted), userEvent: "input.paste" });
     } catch (_) {
       showToast(`Could not read the clipboard. Press ${formatShortcut("mod+v")} to paste.`, "error");
     }
@@ -41702,6 +41702,16 @@ function createBaseExtensions(options = {}) {
     // is then forwarded or sent.
     const editing = CM.defaultKeymap.filter(({ key }) => key !== "Mod-Enter" && key !== "Mod-i");
     exts.push(CM.keymap.of([...editing, ...CM.historyKeymap]));
+    // CodeMirror's own paste makes every break "\n". It keeps the text without a
+    // CR, which has nothing to lose.
+    exts.push(CM.EditorView.domEventHandlers({
+      paste(event, view) {
+        const text = event.clipboardData?.getData("text/plain");
+        if (!text?.includes("\r")) return false;
+        view.dispatch({ ...lineEndings.pasted(view.state, text), userEvent: "input.paste", scrollIntoView: true });
+        return true;
+      },
+    }));
   }
   if (options.placeholder) {
     exts.push(CM.placeholder(options.placeholder));
@@ -41728,7 +41738,8 @@ const setSearchQuery = CM.StateEffect.define();
 // CRLF, and file bytes hold lone CR and LF. Each break that came in is kept as
 // a mark over its newline, mapped through edits and written back. A break the
 // user types takes the ending of the next break, as the line it splits had;
-// after the last break, the ending of the one before.
+// after the last break, the ending of the one before. So does a break in a
+// pasted text without a CR; one with a CR keeps its own.
 function createLineEndingTracker() {
   // The history maps these marks when it joins two edits into one Undo step.
   // A change kept out of the history would map them by the wrong positions.
@@ -41742,18 +41753,19 @@ function createLineEndingTracker() {
     },
   });
   const kinds = new Map(["\r\n", "\r", "\n"].map(ending => [ending, CM.Decoration.mark({ ending })]));
-  /** `text`'s line endings, placed in the document CodeMirror makes of it. */
-  const marks = text => {
+  /** `text`'s line endings, placed where CodeMirror has them once it stands at `start`. */
+  const breaksOf = (text, start) => {
     const found = [], breaks = /\r\n|\r|\n/g;
-    let at = 0, last = 0, match;
+    let at = start, last = 0, match;
     while ((match = breaks.exec(text))) {
       at += match.index - last;
       found.push(kinds.get(match[0]).range(at, at + 1));
       at += 1;
       last = match.index + match[0].length;
     }
-    return CM.Decoration.set(found);
+    return found;
   };
+  const marks = text => CM.Decoration.set(breaksOf(text, 0));
   /** Each line break's ending, in document order. */
   const endings = state => {
     const marks = state.field(field, false);
@@ -41779,6 +41791,13 @@ function createLineEndingTracker() {
     /** The effect that records `text`'s line endings, sent with its insertion. */
     record: text => record.of(marks(text)),
     recorded: transaction => transaction.effects.some(effect => effect.is(record)),
+    /** The edit that puts `text` in place of the selection. */
+    pasted(state, text) {
+      const edit = state.replaceSelection(text);
+      if (!text.includes("\r")) return edit;
+      const around = state.field(field).map(edit.changes);
+      return { ...edit, effects: record.of(around.update({ add: breaksOf(text, state.selection.main.from) })) };
+    },
     /** The document with each line break written as it came in. */
     text(state) {
       const marks = state.field(field, false);

@@ -24,6 +24,7 @@ function fixture({ selected = "", page = "", editable = true, clipboard = "typed
   const menu = { querySelectorAll: () => buttons, querySelector: () => section };
   const c = loadFunctions(["offerMenuEdits", "runMenuEdit", "getCMView", "getSelectedCMText"], {
     _cmViews: { replayReq: { view, _editable: editable } }, menuEdit: null, state: { runtime: { oast_enabled: oast } },
+    lineEndings: { pasted: (state, text) => ({ ...state.replaceSelection(text), breaks: text.match(/\r\n?|\n/g) }) },
     requestOastPayload: async () => payload, handleOastActionError: (error) => toasts.push(error.message),
     window: { getSelection: () => ({ anchorNode: page ? at : null, toString: () => page }) },
     navigator: { clipboard: readable ? { readText: async () => { if (clipboard == null) throw new Error("refused"); return clipboard; } } : {} },
@@ -51,14 +52,14 @@ test("a pane's menu offers what can be done with the text in it", () => {
 });
 
 test("Cut, Copy and Paste act on the selection in the editor", async () => {
-  const f = fixture({ selected: "host: example.com" });
+  const f = fixture({ selected: "host: example.com", clipboard: "a\r\nb" });
   f.open();
   await f.c.runMenuEdit("copy");
   assert.deepEqual([f.copied, f.edits], [["host: example.com"], []]);
   await f.c.runMenuEdit("cut");
   assert.deepEqual([f.copied.length, f.edits], [2, [{ inserted: "", userEvent: "delete.cut" }]]);
   await f.c.runMenuEdit("paste");
-  assert.deepEqual(f.edits[1], { inserted: "typed 'x' --", userEvent: "input.paste" });
+  assert.deepEqual(f.edits[1], { inserted: "a\r\nb", breaks: ["\r\n"], userEvent: "input.paste" });
   assert.deepEqual(f.toasts, []);
 });
 
