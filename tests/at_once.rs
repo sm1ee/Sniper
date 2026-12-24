@@ -490,6 +490,42 @@ async fn each_of_several_requests_goes_once() {
     assert!(failed["error"].is_string());
 }
 
+// It would go out as the last of what is sent, and the server answers and goes
+// on reading: a client that is let go ends its connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_that_is_answered_early_is_still_sent_whole() {
+    let bench = Bench::new().await;
+    let slow = Origin {
+        late: Duration::from_millis(400),
+        ..Origin::default()
+    };
+    let slow = slow.listen(Some(&["http/1.1"])).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let reads = (0..2).map(|_| async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut came = Vec::new();
+            while !came.ends_with(b"amount=") {
+                assert!(stream.read_buf(&mut came).await.unwrap() > 0);
+            }
+            let answer = b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(answer).await.unwrap();
+            stream.read_buf(&mut came).await.unwrap();
+            String::from_utf8(came).unwrap()
+        });
+        futures_util::future::join_all(reads).await
+    });
+    let upload = request("http", addr, "/", "amount=5");
+    let answer = bench
+        .at_once(json!([upload, upload, request("https", slow, "/", "")]), 1)
+        .await;
+    assert_eq!(answer["answered_early"], 2, "{answer}");
+    for came in server.await.unwrap() {
+        assert!(came.ends_with("amount=5"), "{came:?}");
+    }
+}
+
 // The one who asked went away, by Cancel or by closing the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_one_leaves_no_connection() {
@@ -548,6 +584,38 @@ async fn scope_and_the_limits_hold() {
     assert_eq!(answer["together"], 0, "{answer}");
     assert_eq!(answer["answers"][0]["status"], Value::Null, "{answer}");
     assert_eq!(origin.seen().connections, 0);
+}
+
+// The connection of a tab was made for the host its request names. A rule gave
+// another tab another host, for which that connection looked the name up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_a_rule_changes_still_goes_to_the_target_of_its_tab() {
+    let bench = Bench::new().await;
+    let origin = Origin::default();
+    let addr = origin.clone().listen(Some(&["h2"])).await;
+    let rules = json!({ "rules": [{
+        "id": Uuid::new_v4(), "enabled": true, "description": "", "scope": "request",
+        "target": "header_value", "search": "app.example.com", "replace": "localhost",
+        "regex": false, "case_sensitive": false, "path_pattern": "/b",
+    }] });
+    let (status, said) = bench.post("/api/match-replace", rules).await;
+    assert_eq!(status, 200, "{said}");
+    let scope = json!({ "scope_patterns": ["127.0.0.1"], "block_out_of_scope": true });
+    let (status, said) = bench.post("/api/runtime", scope).await;
+    assert_eq!(status, 200, "{said}");
+    let tab = |path: &str| {
+        let mut tab = request("https", addr, path, "");
+        tab["request"]["host"] = json!("app.example.com");
+        tab["request"]["headers"][0]["value"] = json!("app.example.com");
+        let port = addr.port().to_string();
+        tab["target"] = json!({ "scheme": "https", "host": "127.0.0.1", "port": port });
+        tab
+    };
+    let answer = bench.at_once(json!([tab("/a"), tab("/b")]), 1).await;
+    let mut asked = origin.seen().asked.clone();
+    asked.sort();
+    assert_eq!(asked, ["GET /a", "GET /b"], "{answer}");
+    assert_eq!(answer["together"], 2, "{answer}");
 }
 
 /// How far apart the ends come. Run it by hand, with --nocapture.

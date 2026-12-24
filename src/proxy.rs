@@ -956,7 +956,7 @@ pub(crate) async fn send_replay_at_once(
     }
     let is_for_http1 = requested_http_version.is_some_and(|version| version < Version::HTTP_2);
     let shared = at_once.filter(|_| !is_for_http1);
-    let client = match shared.and_then(crate::at_once::Place::client) {
+    let client = match shared.and_then(|place| place.client(&request.host)) {
         Some(client) => client,
         None => build_replay_client(
             upstream_insecure,
@@ -972,7 +972,7 @@ pub(crate) async fn send_replay_at_once(
         .map_err(ReplaySendError::without_record)?,
     };
     if let Some(place) = at_once {
-        place.has(&client);
+        place.has(&request.host, &client);
         // Before what follows: the list of HTTP shows the first words alone.
         notes.push(crate::model::AT_ONCE_NOTE.to_string());
     }

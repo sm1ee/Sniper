@@ -68,8 +68,10 @@ enum Way {
 #[derive(Default)]
 struct Lane {
     way: Option<Way>,
-    /// The one of the first request. HTTP/2 has one connection for them all.
-    client: Option<Client>,
+    /// Each with the host that its request names, the one of the first request
+    /// first. A client that goes closes its connection, and the end of what
+    /// that carries may still be to come: they stay until all is over.
+    clients: Vec<(String, Client)>,
 }
 
 #[derive(Clone, Default)]
@@ -128,16 +130,19 @@ pub(crate) struct Place {
 
 impl Place {
     /// The connection that is there already, for a request that HTTP/2 can say.
-    pub(crate) fn client(&self) -> Option<Client> {
+    /// It leads to the target for the host it was made for alone, and a rule
+    /// may have given this request another: any other name is looked up.
+    pub(crate) fn client(&self, host: &str) -> Option<Client> {
         let now = self.moment.now();
         let lane = now.lanes.get(self.lane)?;
         let shares = matches!(lane.way, Some(Way::Http2 { .. }));
-        lane.client.clone().filter(|_| shares)
+        let (of, client) = lane.clients.first().filter(|_| shares)?;
+        (of == host).then(|| client.clone())
     }
 
-    pub(crate) fn has(&self, client: &Client) {
+    pub(crate) fn has(&self, host: &str, client: &Client) {
         if let Some(lane) = self.moment.now().lanes.get_mut(self.lane) {
-            lane.client.get_or_insert_with(|| client.clone());
+            lane.clients.push((host.to_string(), client.clone()));
         }
     }
 
