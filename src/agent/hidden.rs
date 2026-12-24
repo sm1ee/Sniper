@@ -449,7 +449,7 @@ pub fn tells(name: &str, value: &str, typed: bool) -> bool {
     // `user[password]`
     let name = name.trim_end_matches(['[', ']']).rsplit('[').next();
     let shortest = shortest(name.unwrap_or_default(), typed, false);
-    shortest.is_some_and(|shortest| is_told(shortest, value, typed))
+    shortest.is_some_and(|shortest| value.len() > LONGEST_LABEL || is_told(shortest, value, typed))
 }
 
 /// Whether a text looks like a credential and not like a word, a time, a count
@@ -608,6 +608,9 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             found.push(value.range());
         }
     }
+    // Where the last value of a tag ends, which all that begin in it share, and
+    // the last long one: a value in that is a part of it.
+    let (mut tag_end, mut long) = (0, 0);
     for value in VALUE.captures_iter(text) {
         let (all, opened) = (value.get(0).expect("whole"), &value[1]);
         let from = text.floor_char_boundary(all.start().saturating_sub(OBJECT));
@@ -615,12 +618,19 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         let before = &before[before.rfind(['{', '<']).unwrap_or(before.len())..];
         let rest = &text[all.end()..];
         let end = match (opened, before.starts_with('<')) {
-            ("", true) => rest.find(|letter: char| letter.is_whitespace() || letter == '>'),
+            ("", true) => {
+                if tag_end < all.end() {
+                    let end = rest.find(|letter: char| letter.is_whitespace() || letter == '>');
+                    tag_end = end.map_or(text.len(), |end| all.end() + end);
+                }
+                (tag_end < text.len()).then(|| tag_end - all.end())
+            }
             // Code, or a number.
             ("", false) => None,
+            _ if opened.len() > DEEPEST => None,
             _ => quoted(rest, opened),
         };
-        let Some(end) = end else {
+        let Some(end) = end.filter(|end| all.end() + end > long) else {
             continue;
         };
         let after = &rest[end..rest.ceil_char_boundary(end + OBJECT)];
@@ -630,6 +640,9 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             .flat_map(|part| ITS_NAME.captures_iter(part));
         if names.any(|name| tells(&name[1], &rest[..end], false)) {
             found.push(all.end()..all.end() + end);
+            if end > LONGEST_LABEL {
+                long = all.end() + end;
+            }
         }
     }
     let apart = ELEMENT.captures_iter(text).map(|it| (it, false));
@@ -975,11 +988,16 @@ mod tests {
         const SIZE: usize = 256 * 1024;
         let many = |part: &str| part.repeat(SIZE / part.len());
         let id = concat!("AKIA", "0123456789ABCDEF ");
-        let deeper = (0..700).map(|deep| format!("token:{}\"", "\\".repeat(deep)));
+        let deeper = |field: &str| -> String {
+            let quote = |deep| format!("{field}{}\"", "\\".repeat(deep));
+            (0..700).map(quote).collect()
+        };
         let begun = std::time::Instant::now();
         for text in [
             format!("{{\"password\":\"{}", many("\\")),
-            deeper.collect(),
+            deeper("token:"),
+            deeper("{name=token,value="),
+            many(&format!("<name=token{}", ",value=".repeat(100))),
             many("token=,"),
             many("token=://,"),
             many("a.token=(,"),
