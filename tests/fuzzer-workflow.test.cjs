@@ -564,7 +564,9 @@ test("the rule for a selected value finds the same place in the other responses,
   assert.throws(() => rule("one\ntwo", "one\ntwo"), /one value on one line/);
   assert.throws(() => rule("one", " \n"), /one value on one line/);
   assert.throws(() => workflow.valueRule(head, -1, -1), /one value on one line/);
-  assert.throws(() => rule(`${'"a":1,'.repeat(600)}"a":77`, "77"), /Too many/);
+  // Each one before it costs the server time on every response it reads.
+  assert.throws(() => rule(`${'"a":1,'.repeat(101)}"a":77`, "77"), /Too many/);
+  assert.deepEqual(taken(rule(`${'"a":1,'.repeat(100)}"a":77`, "77"), `${'"a":1,'.repeat(100)}"a":78`), ["78"]);
 });
 
 // Pretty shows a page by its tags and JSON by its fields. The rule once counted

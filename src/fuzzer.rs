@@ -775,7 +775,10 @@ pub async fn shown_values(
                 }
                 false => None,
             };
-            value = value_taken(&rule, &response, unseen.as_ref());
+            let rule = rule.clone();
+            // On a large body a pattern can take long.
+            let taken = move || value_taken(&rule, &response, unseen.as_ref());
+            value = tokio::task::spawn_blocking(taken).await.ok().flatten();
         }
         if let Some(value) = &mut value {
             if let Some((end, _)) = value.char_indices().nth(MAX_FUZZER_SHOWN_VALUE_CHARS) {

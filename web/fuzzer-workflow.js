@@ -615,7 +615,8 @@
       earlier += 1;
     }
     if (at !== lead.at) throw new Error(NOT_FOUND);
-    if (earlier > 500) throw new Error("Too many like it stand before this value. Select one nearer to the start.");
+    // The server looks for each of them again in every response.
+    if (earlier > 100) throw new Error("Too many like it stand before this value. Select one nearer to the start.");
     const ends = "\\s\"'<>,;&}\\])", isWord = !new RegExp(`[${ends}]`).test(value);
     // `ann` of `ann@example.com` ends at the @.
     const until = new RegExp(`[${ends}\\w]`).test(next) && (isWord || next === "\n") ? "" : next.replace(/[\]\\^-]/, "\\$&");

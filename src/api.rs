@@ -29235,6 +29235,11 @@ mod tests {
             }
         }
 
+        // A pattern can take long, and the runtime has the proxy to serve.
+        let row = [ended.results[0].transaction_id.unwrap()];
+        let first = crate::fuzzer::shown_values(&state, &session, id, &row, false);
+        assert!(futures_util::FutureExt::now_or_never(first).is_none());
+
         // It is saved with the attack; the values are not.
         session.persist_state_only().await.unwrap();
         let saved = std::fs::read_to_string(session.storage_dir().join("state.json")).unwrap();
