@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
 
 use super::{
@@ -79,7 +79,7 @@ static DEBUG_PAGES: &[(&str, Severity, &[&str], &str)] = &[
 ];
 
 /// A frame of a stack trace. Two of them make one.
-static FRAMES: LazyLock<Vec<(&str, &str, Regex)>> = LazyLock::new(|| {
+static FRAMES: LazyLock<[(&str, &str, Regex); 5]> = LazyLock::new(|| {
     [
         (
             "Node.js stack trace in response",
@@ -109,7 +109,6 @@ static FRAMES: LazyLock<Vec<(&str, &str, Regex)>> = LazyLock::new(|| {
         ),
     ]
     .map(|(title, near, frame)| (title, near, Regex::new(frame).expect("valid frame")))
-    .into()
 });
 
 /// What a database says of a query it could not read.
@@ -198,12 +197,27 @@ pub(super) fn finding(
         }
     }
 
-    static ERRORS: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    // One pass for all of them, and the regexes only where a frame may be.
+    static TEXTS: LazyLock<AhoCorasick> = LazyLock::new(|| {
         let engines = TEMPLATE_ERRORS.iter().map(|(text, _)| *text);
-        AhoCorasick::new(engines.chain(SQL_ERRORS.iter().copied())).expect("valid error texts")
+        let frames = FRAMES.iter().map(|(_, near, _)| *near);
+        AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostFirst)
+            .build(engines.chain(SQL_ERRORS.iter().copied()).chain(frames))
+            .expect("valid error texts")
     });
-    // A template that made a query is told by the engine's error.
-    if let Some(m) = ERRORS.find_iter(body).min_by_key(|m| m.pattern()) {
+    let errors = TEMPLATE_ERRORS.len() + SQL_ERRORS.len();
+    let mut error: Option<aho_corasick::Match> = None;
+    let mut near = [false; 5];
+    for m in TEXTS.find_iter(body) {
+        match m.pattern().as_usize().checked_sub(errors) {
+            Some(frame) => near[frame] = true,
+            // A template that made a query is told by the engine's error.
+            None if error.is_none_or(|it| m.pattern() < it.pattern()) => error = Some(m),
+            None => {}
+        }
+    }
+    if let Some(m) = error {
         let sent = odd.map_or(String::new(), |name| {
             format!(" The request sent a sign in {name} that can break one.")
         });
@@ -223,15 +237,18 @@ pub(super) fn finding(
         return shown(&Severity::Medium, title, detail, m.start(), m.len());
     }
 
-    FRAMES.iter().find_map(|(title, near, frame)| {
-        let mut frames = frame.find_iter(body.contains(near).then_some(body)?);
-        let (first, _) = (frames.next()?, frames.next()?);
-        let detail = format!(
+    FRAMES
+        .iter()
+        .zip(near)
+        .find_map(|((title, _, frame), near)| {
+            let mut frames = frame.find_iter(near.then_some(body)?);
+            let (first, _) = (frames.next()?, frames.next()?);
+            let detail = format!(
             "HTTP {status} shows a stack trace of the server, with its file paths, its functions \
              and the libraries it uses."
         );
-        shown(&Severity::Medium, title, detail, first.start(), first.len())
-    })
+            shown(&Severity::Medium, title, detail, first.start(), first.len())
+        })
 }
 
 /// The name of the first value in the request that has a sign with which a

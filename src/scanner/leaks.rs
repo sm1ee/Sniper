@@ -31,7 +31,8 @@ pub(super) fn aws_key(body: &str) -> Option<(Range<usize>, Range<usize>)> {
         let from = previous_char_boundary(body, id.start().saturating_sub(BESIDE));
         let to = next_char_boundary(body, (id.end() + BESIDE).min(body.len()));
         let near = &body[from..to];
-        if !contains_ascii_ci(near, "secret") {
+        // As the documentation of AWS writes its samples.
+        if id.as_str().ends_with("EXAMPLE") || !contains_ascii_ci(near, "secret") {
             return None;
         }
         // Of random signs, not a digest in hex or a word in capitals.
@@ -320,6 +321,16 @@ mod tests {
             (
                 JSON,
                 format!("{{\"key\":\"{lasting}\",\"secret\":\"***\",\"etag\":\"{digest}\"}}"),
+                vec![],
+            ),
+            // The pair that the documentation of AWS shows.
+            (
+                "application/javascript",
+                format!(
+                    "{{accessKeyId:'{}',secretAccessKey:'{}'}}",
+                    concat!("AKIA", "IOSFODNN7EXAMPLE"),
+                    concat!("wJalrXUtnFEMI/K7MDENG/", "bPxRfiCYEXAMPLEKEY"),
+                ),
                 vec![],
             ),
             // Far apart, and an ID that is part of a longer word.

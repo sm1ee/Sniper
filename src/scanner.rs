@@ -2457,7 +2457,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
     static PATTERNS: &[(&str, &str, Severity)] = &[
         // ── Cloud provider secrets ──
         (
-            r#"(?i)\b(aws_secret_access_key|aws_secret)\b["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}"#,
+            r#"(?i)\b(aws_secret_access_key|aws_secret|secretAccessKey)\b["']?\s*[:=]\s*["']?[A-Za-z0-9/+=]{40}"#,
             "AWS Secret Access Key",
             Severity::High,
         ),
@@ -2616,7 +2616,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             Severity::High,
         ),
         (
-            r"\bpat[A-Za-z0-9]{14}\.[a-f0-9]{64}\b",
+            r"pat[A-Za-z0-9]{14}\.[a-f0-9]{64}",
             "Airtable token",
             Severity::High,
         ),
@@ -2626,12 +2626,12 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
             Severity::High,
         ),
         (
-            r"\b[0-9a-f]{32}-us[0-9]{1,2}\b",
+            r"[0-9a-f]{32}-us[0-9]{1,2}",
             "Mailchimp API Key",
             Severity::High,
         ),
         (
-            r"\b[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_-]{60,}",
+            r"[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9_-]{60,}",
             "Terraform Cloud token",
             Severity::High,
         ),
@@ -2849,7 +2849,7 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                     continue;
                 }
                 "AWS Secret Access Key" => {
-                    for lit in ["aws_secret"] {
+                    for lit in ["aws_secret", "secretaccesskey"] {
                         folded_lits.push(lit.to_string());
                         folded_owners.push(idx);
                     }
@@ -3180,13 +3180,21 @@ fn check_sensitive_data(record: &TransactionRecord, findings: &mut Vec<ScannerFi
                 {
                     continue;
                 }
+                // As the documentation of AWS writes its samples.
+                if label == "AWS Secret Access Key" && m.as_str().contains("EXAMPLE") {
+                    continue;
+                }
                 if label.starts_with("GitHub ") && !github_checksum_holds(body, &m) {
                     continue;
                 }
                 if label == "Mailgun API Key" && !mailgun_key_match_has_context(body, &m) {
                     continue;
                 }
-                if label == "Replicate API Token" && !replicate_token_has_boundaries(body, &m) {
+                if matches!(
+                    label,
+                    "Replicate API Token" | "Airtable token" | "Mailchimp API Key"
+                ) && !token_has_boundaries(body, &m)
+                {
                     continue;
                 }
                 // A 404 that names the path it could not find repeats `/.svn`.
@@ -3342,7 +3350,7 @@ fn connection_string_password_matches(body: &str) -> Vec<std::ops::Range<usize>>
 // Inspect adjacent bytes without consuming delimiters or slicing UTF-8. Unicode
 // prose remains a delimiter; ASCII hyphens conservatively count as continuation,
 // even when a genuine token happens to touch hyphen punctuation.
-fn replicate_token_has_boundaries(body: &str, m: &regex::Match<'_>) -> bool {
+fn token_has_boundaries(body: &str, m: &regex::Match<'_>) -> bool {
     let bytes = body.as_bytes();
     let adjacent = [
         m.start().checked_sub(1).and_then(|index| bytes.get(index)),
@@ -3956,7 +3964,18 @@ fn secret_candidate_is_placeholder(value: &str) -> bool {
         "your_",
         "_here",
     ];
-    placeholder_exact.contains(&collapsed.as_str())
+    // `web_client_secret`: the name of a setting, not its value.
+    let names_a_key = [
+        "api_key",
+        "access_token",
+        "auth_token",
+        "client_secret",
+        "secret_key",
+    ]
+    .iter()
+    .any(|name| collapsed.ends_with(name));
+    names_a_key
+        || placeholder_exact.contains(&collapsed.as_str())
         || placeholder_fragments
             .iter()
             .any(|fragment| collapsed.contains(fragment))
@@ -6889,6 +6908,7 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                 // Check if Location contains user-controlled input (common open redirect patterns)
                 if let Some((_, raw_query)) = record.path.split_once('?') {
                     let query = raw_query.split('#').next().unwrap_or(raw_query);
+                    // Without `_` and `-`, so that `returnUrl` is `return_url`.
                     let redirect_params = [
                         "redirect",
                         "url",
@@ -6896,17 +6916,29 @@ fn check_auth_issues(record: &TransactionRecord, findings: &mut Vec<ScannerFindi
                         "return",
                         "goto",
                         "redir",
-                        "redirect_uri",
-                        "return_url",
+                        "redirecturi",
+                        "redirecturl",
+                        "redirectto",
+                        "returnurl",
+                        "returnuri",
+                        "returnto",
+                        "relaystate",
+                        "callback",
+                        "callbackurl",
                         "continue",
+                        "continueurl",
                         "dest",
                         "destination",
+                        "target",
+                        "forward",
+                        "to",
                     ];
                     let matched_param = query.split('&').find_map(|pair| {
                         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
                         let key = key.replace('+', " ");
                         let decoded_key = percent_decode(&key).to_ascii_lowercase();
-                        if !redirect_params.contains(&decoded_key.as_str()) {
+                        if !redirect_params.contains(&decoded_key.replace(['_', '-'], "").as_str())
+                        {
                             return None;
                         }
                         let value = value.replace('+', " ");
@@ -8808,6 +8840,44 @@ mod tests {
                 .any(|finding| finding.title == "Possible open redirect"),
             "substring matches like curl should not be treated as url parameters"
         );
+    }
+
+    #[test]
+    fn open_redirect_detection_knows_the_usual_names_however_they_are_written() {
+        for (name, expected) in [
+            ("returnUrl", true),
+            ("return-url", true),
+            ("redirect_url", true),
+            ("redirectUrl", true),
+            ("redirect_to", true),
+            ("return_to", true),
+            ("RelayState", true),
+            ("callback", true),
+            ("callbackUrl", true),
+            ("continue_url", true),
+            ("target", true),
+            ("to", true),
+            ("curl", false),
+            ("photo", false),
+            ("my_url", false),
+            ("callback_id", false),
+        ] {
+            let mut record = make_record(
+                vec![],
+                vec![("location", "https://evil.example/landing")],
+                "",
+                302,
+            );
+            record.path = format!("/login?{name}=https://evil.example/landing");
+            let found = findings_for_rule(&record, "auth");
+            let titles: Vec<_> = found.iter().map(|it| it.title.as_str()).collect();
+            let expected = if expected {
+                vec!["Possible open redirect"]
+            } else {
+                vec![]
+            };
+            assert_eq!(titles, expected, "{name}");
+        }
     }
 
     #[test]
@@ -11521,6 +11591,47 @@ mod tests {
         assert!(findings
             .iter()
             .any(|f| f.title.contains("AWS Secret Access Key")));
+
+        // As the SDK for JavaScript takes it, with no key ID in sight.
+        for (kind, body) in [
+            (
+                "application/json",
+                format!(r#"{{"secretAccessKey":"{fake_secret}"}}"#),
+            ),
+            (
+                "application/javascript",
+                format!("AWS.config.update({{accessKeyId:e.id,secretAccessKey:'{fake_secret}'}})"),
+            ),
+        ] {
+            let titles = titles_for("/aws", kind, &body);
+            assert_eq!(
+                titles,
+                ["AWS Secret Access Key detected in response"],
+                "{body}"
+            );
+        }
+        for body in [
+            "AWS.config.update({secretAccessKey:process.env.AWS_SECRET})",
+            r#"{"secretAccessKey":"********"}"#,
+        ] {
+            assert!(
+                titles_for("/aws", "application/javascript", body).is_empty(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_that_ends_with_the_name_of_its_key_is_no_secret() {
+        for (value, expected) in [
+            ("web_client_secret", 0),
+            ("LOGIN-CLIENT-SECRET", 0),
+            ("web_Xk29pLm7QwRt58vB", 1),
+        ] {
+            let body = format!("var options = {{ client_secret: \"{value}\" }};");
+            let found = titles_for("/a.js", "application/javascript", &body);
+            assert_eq!(found.len(), expected, "{value}: {found:?}");
+        }
     }
 
     #[test]
