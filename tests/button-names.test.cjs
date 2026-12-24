@@ -24,6 +24,7 @@ function fixture() {
     Date: { now: () => now },
     setTimeout: (run, ms) => { const timer = { run, at: now + ms }; timers.push(timer); return timer; },
     clearTimeout: (timer) => { timers = timers.filter((each) => each !== timer); },
+    getComputedStyle: () => ({ textOverflow: "ellipsis" }),
   });
   context.bindButtonNames();
   const button = (title, text = "") => {
@@ -109,4 +110,18 @@ test("a name that changed under the pointer is kept", () => {
   button.title = "Stop";
   f.fire("pointerout", button);
   assert.equal(button.title, "Stop");
+});
+
+test("text that its column cuts is said whole, and the text has no title after it", () => {
+  const f = fixture();
+  const cell = { ...f.button("", "/api/orders/21/lines"), scrollWidth: 180, clientWidth: 120, closest: () => null };
+  f.fire("pointerover", cell);
+  f.pass(500);
+  assert.equal(f.name(), "/api/orders/21/lines");
+  f.fire("pointerout", cell);
+  assert.deepEqual([f.name(), cell.title], [null, ""], "the row can say something else by then");
+  const whole = { ...cell, scrollWidth: 120 };
+  f.fire("pointerover", whole);
+  f.pass(500);
+  assert.equal(f.name(), null);
 });

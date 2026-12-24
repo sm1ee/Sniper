@@ -38496,11 +38496,12 @@ document.querySelectorAll("kbd[data-shortcut]").forEach((kbd) => {
 // The desktop app shows no title, so a button that is only a glyph says its name
 // here, in the Map's popup. Once one is out, the next comes with the pointer, as
 // in any Mac app. The title is off the button until then: a browser shows its own.
+// Text that its column cuts is said whole in the same way.
 function bindButtonNames() {
-  let popup = null, timer = null, over = null, name = "", left = 0;
+  let popup = null, timer = null, over = null, named = false, name = "", left = 0;
   const hide = () => {
     clearTimeout(timer);
-    if (over && !over.title) over.title = name;
+    if (named && over && !over.title) over.title = name;
     if (popup) popup.hidden = true;
   };
   const leave = () => {
@@ -38525,15 +38526,19 @@ function bindButtonNames() {
     popup.style.left = `${at.left}px`;
     popup.style.top = `${at.top}px`;
   };
+  const isCut = (text) => text.scrollWidth > text.clientWidth && !text.closest("[title]")
+    && getComputedStyle(text).textOverflow === "ellipsis" && !!text.textContent.trim();
   const come = (event) => {
     const button = event.target.closest?.("button[title], summary[title]");
+    const next = button || (isCut(event.target) ? event.target : null);
     // A pressed one stays quiet until the pointer has left it.
-    if (!button || button === over) return;
+    if (!next || next === over) return;
     if (over) leave();
-    if (!button.title || /[\p{L}\p{N}]/u.test(button.textContent)) return;
-    over = button;
-    name = button.title;
-    button.title = "";
+    if (button && (!button.title || /[\p{L}\p{N}]/u.test(button.textContent))) return;
+    over = next;
+    named = !!button;
+    name = named ? button.title : next.textContent.trim().slice(0, 1000);
+    if (named) button.title = "";
     if (Date.now() - left < 300) show();
     else timer = setTimeout(show, 500);
   };
