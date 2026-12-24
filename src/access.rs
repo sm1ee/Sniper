@@ -310,6 +310,7 @@ impl StartCheck {
         if self.preview && self.accounts.is_empty() {
             return Ok(plan);
         }
+        plan.only(&self.accounts, self.signed_out, &state.sign_ins)?;
         if plan.endpoints.is_empty() {
             let left_out = match told(&plan.left_out) {
                 none if none.is_empty() => "no request was chosen".to_string(),
@@ -326,7 +327,6 @@ impl StartCheck {
         if self.accounts.is_empty() && !self.signed_out {
             return Err("Choose an account, or signed out.".to_string());
         }
-        plan.only(&self.accounts, &state.sign_ins)?;
         Ok(plan)
     }
 }
@@ -365,7 +365,7 @@ pub async fn start(
     let mut plan = plan.map_err(refused)?;
     if asked.preview {
         let accounts = plan.accounts();
-        let only = plan.only(&asked.accounts, &state.sign_ins);
+        let only = plan.only(&asked.accounts, asked.signed_out, &state.sign_ins);
         only.map_err(refused)?;
         return Ok(Json(serde_json::json!(AccessPreview {
             preview: true,

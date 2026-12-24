@@ -117,7 +117,7 @@ test("the lines say how many requests there are and why the rest is left out", (
   const plan = read("../src/access/plan.rs");
   const snake = (name) => name.replace(/(?!^)([A-Z])/g, "_$1").toLowerCase();
   const words = [...plan.matchAll(/Self::(\w+) => "([^"]+)"/g)];
-  assert.equal(words.length, 10);
+  assert.equal(words.length, 11);
   for (const [, name, text] of words) assert.equal(leftOutLine({ [snake(name)]: 2 }), `2 ${text}`);
 });
 

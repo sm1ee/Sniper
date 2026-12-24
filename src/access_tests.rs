@@ -361,6 +361,48 @@ async fn nothing_goes_out_before_it_is_asked_for() {
 }
 
 #[tokio::test]
+async fn nothing_goes_out_where_nobody_else_is_asked() {
+    let app = App::new().await;
+    app.save("ada", ADA).await;
+    app.save("bob", BOB).await;
+    let here = app.walk("/me", &[("cookie", ADA)]).await;
+    // Bob is saved for no other host.
+    let mut elsewhere = app.session.store.get(here).await.unwrap();
+    elsewhere.id = Uuid::new_v4();
+    elsewhere.host = "other.example.com".to_string();
+    let ids = [here, elsewhere.id];
+    app.session.store.insert(elsewhere).await;
+    let count = |body: Value| {
+        let mut body = body;
+        body["requests"] = json!(ids);
+        body["preview"] = json!(true);
+        app.ask(body)
+    };
+    let bob = count(json!({ "as": ["bob"] })).await.unwrap();
+    let left_out = json!({ "no_other_account": 1 });
+    assert_eq!((&bob["planned"], &bob["left_out"]), (&json!(3), &left_out));
+    let hosts = json!([format!("http://{}", app.shop)]);
+    assert_eq!(bob["hosts"], hosts);
+    // Signed out is somebody else everywhere, and the dialog has not asked yet.
+    let both = count(json!({ "as": ["bob"], "signed_out": true }))
+        .await
+        .unwrap();
+    assert_eq!(
+        (&both["endpoints"], &both["planned"]),
+        (&json!(2), &json!(7))
+    );
+    let nobody = count(json!({})).await.unwrap();
+    assert_eq!(nobody["endpoints"], 2);
+    // The one whose requests they are.
+    let (status, why) = count(json!({ "as": ["ada"] })).await.unwrap_err();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        why,
+        "There is nothing to check: left out 2 without another account."
+    );
+}
+
+#[tokio::test]
 async fn an_owner_who_gets_nothing_is_no_measure() {
     let app = App::new().await;
     app.save("bob", BOB).await;

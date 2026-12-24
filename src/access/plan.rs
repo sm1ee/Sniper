@@ -40,6 +40,8 @@ pub enum LeftOut {
     /// The URL has a key, or a code that works once.
     KeyInUrl,
     OutOfScope,
+    /// None of the chosen accounts can be asked there but its own.
+    NoOtherAccount,
     /// It is no longer in History.
     Gone,
 }
@@ -56,6 +58,7 @@ impl LeftOut {
             Self::NoSignIn => "without a sign-in",
             Self::KeyInUrl => "with a key in the URL",
             Self::OutOfScope => "outside Scope",
+            Self::NoOtherAccount => "without another account",
             Self::Gone => "no longer in History",
         }
     }
@@ -154,9 +157,14 @@ impl Plan {
         plan
     }
 
-    /// Keeps the accounts that were asked for. The error names one that is
-    /// saved for none of the hosts.
-    pub(crate) fn only(&mut self, accounts: &[String], sign_ins: &SignIns) -> Result<(), String> {
+    /// Keeps the accounts that were asked for, and the endpoints where somebody
+    /// is asked. The error names one that is saved for none of the hosts.
+    pub(crate) fn only(
+        &mut self,
+        accounts: &[String],
+        signed_out: bool,
+        sign_ins: &SignIns,
+    ) -> Result<(), String> {
         for name in accounts {
             // Says that there is no such name, or where it was saved for.
             let fits = |at: &Endpoint| {
@@ -170,6 +178,15 @@ impl Plan {
         }
         for endpoint in &mut self.endpoints {
             endpoint.others.retain(|name| accounts.contains(name));
+        }
+        // With nobody chosen it is the dialog that counts, before a choice.
+        if !signed_out && !accounts.is_empty() {
+            let found = self.endpoints.len();
+            self.endpoints.retain(|it| !it.others.is_empty());
+            let alone = found - self.endpoints.len();
+            if alone > 0 {
+                self.left_out.insert(LeftOut::NoOtherAccount, alone);
+            }
         }
         Ok(())
     }
