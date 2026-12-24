@@ -3530,6 +3530,7 @@ impl TransactionStore {
             let mut file =
                 storage_dir.and_then(|dir| fs::File::open(dir.join("transactions.ndjson")).ok());
             let mut tally = ParameterTally::default();
+            let mut returned = ReturnedTally::default();
             let (mut read, mut budget, mut unread) = (0, MAX_TOTAL_BODY_BYTES, 0);
             for mut row in rows {
                 let body = parameter_body(
@@ -3540,14 +3541,14 @@ impl TransactionStore {
                     &mut row,
                 );
                 unread += usize::from(body.is_none());
-                tally.add_row(
-                    row.query.as_deref(),
-                    row.content_type.as_deref(),
-                    body.as_deref().unwrap_or(""),
-                );
+                let (query, kind) = (row.query.as_deref(), row.content_type.as_deref());
+                let body = body.as_deref().unwrap_or("");
+                tally.add_row(query, kind, body);
+                // Most of these are older than the rows below, which a page that
+                // polls the path fills.
+                returned.sent(query, kind, body);
                 read += 1;
             }
-            let mut returned = ReturnedTally::default();
             for (row, answered) in answers {
                 let (sent, answered) = match (row.locator, file.as_mut()) {
                     (Some(locator), Some(file)) => {
@@ -9099,6 +9100,42 @@ pub(crate) mod tests {
                 assert_eq!(update.newest, Some(rows[0].id));
                 // Nothing is sent with a read.
                 assert!(read("GET", "/users/9").await.returned.is_empty());
+                drop(store);
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+
+        // The page polls the path, and its reads are the newest rows.
+        #[tokio::test]
+        async fn a_field_that_an_older_request_sent_is_not_named_as_never_sent() {
+            use crate::service_map_parameters::MAX_ANSWERS;
+            for newest in ["an update", "a read"] {
+                let kind = Some("application/json".to_string());
+                let mut rows = Vec::new();
+                let mut add = |method: &str, sent: &str| {
+                    let mut row = api_record(rows.len() as u64 + 1, method, "/me", sent, 0);
+                    row.request.content_type.clone_from(&kind);
+                    let response = row.response.as_mut().unwrap();
+                    response.content_type.clone_from(&kind);
+                    response.body_preview =
+                        r#"{"name":"B","email":"b@example.com","plan":"pro"}"#.into();
+                    response.body_size = response.body_preview.len();
+                    rows.push(row);
+                };
+                add("PATCH", r#"{"email":"b@example.com"}"#);
+                if newest == "a read" {
+                    add("PATCH", r#"{"name":"B"}"#);
+                }
+                (0..MAX_ANSWERS).for_each(|_| add("GET", ""));
+                if newest == "an update" {
+                    add("PATCH", r#"{"name":"B"}"#);
+                }
+                let (store, dir) = fixture_store(&rows, true).await;
+                let origin = "https://api.example.com";
+                let read = store.service_map_parameters(Uuid::new_v4(), origin, "PATCH", "/me");
+                let read = read.await;
+                let names: Vec<_> = read.returned.iter().map(|it| &*it.name).collect();
+                assert_eq!(names, ["plan"], "newest: {newest}");
                 drop(store);
                 fs::remove_dir_all(dir).unwrap();
             }
