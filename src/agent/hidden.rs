@@ -251,6 +251,9 @@ static PART: LazyLock<Regex> = LazyLock::new(|| {
     let part = r#"(?i)[ ;]name=\\*"([^"\\\r\n]+)\\*"(?:\r?\n|\\r\\n){2}"#;
     Regex::new(part).expect("a valid pattern")
 });
+/// Where that ends.
+static PART_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"[\r\n{CUT}]|\\r\\n")).expect("a valid pattern"));
 /// A cookie that a head sets, where it stands in a text: whatever its name is.
 static SET_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
     let cookie = r#"(?i)set-cookie[ \t]*:[ \t]*[^=;\s]*=([^;\s"\\]{8,})"#;
@@ -268,6 +271,12 @@ static BASE64_RUN: LazyLock<Regex> =
 
 /// No server takes a longer header, and a file can be a single line.
 const LONGEST: usize = 64 * 1024;
+/// What is longer is no label. A body can have a name on every line and no end
+/// of a value, so only this much is looked at to tell whether one is a value.
+const LONGEST_LABEL: usize = 1024;
+/// A quote with its backslashes, in JSON that is in a text of JSON six times.
+/// Each time doubles them.
+const DEEPEST: usize = 64;
 /// How far beside it an AWS secret key has its id or its name.
 const BESIDE: usize = 200;
 
@@ -368,6 +377,9 @@ pub fn looks_random(value: &str) -> bool {
 /// form, JSON or a file of settings. Sniper may never have seen it in a header.
 pub fn named(text: &str) -> Vec<Range<usize>> {
     let mut found = Vec::new();
+    // Where the last long value ended, and how deep in URLs its field was if an
+    // encoded sign ended it. A field in it has a part of it, and is passed over.
+    let mut long = (0, None);
     for field in FIELD.captures_iter(text) {
         let (all, name) = (field.get(0).expect("whole"), field.get(1).expect("a name"));
         let group = |index: usize| field.get(index).map_or("", |part| part.as_str());
@@ -391,6 +403,9 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             // `"password="+e+"…"`: the quote ends a text, and code follows.
             let code =
                 name_ends_quoted.is_empty() && rest.starts_with(['+', ')', ',', ';', ']', '}']);
+            if opened.len() > DEEPEST {
+                continue;
+            }
             match quoted(rest, opened) {
                 Some(end) if !code => end,
                 _ => continue,
@@ -414,22 +429,44 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
             if spaced.is_empty() && !gap.is_empty() {
                 continue;
             }
-            let end = rest.find(|letter: char| {
+            let depth = field.get(7).map(|depth| depth.len());
+            if all.end() < long.0 && depth >= long.1 {
+                continue;
+            }
+            let ends = |letter: char| {
                 letter.is_whitespace()
                     || "&;#\"'`<>\\[]{}".contains(letter)
                     || letter == CUT
                     // `;jsessionid=…?page=2`
                     || letter == '?' && before.ends_with(';')
-            });
-            let end = end.unwrap_or(rest.len());
-            let depth = field.get(7).map(|depth| depth.len());
-            let nested = ENCODED_END.captures_iter(&rest[..end]).find(|end| {
-                depth.is_some_and(|depth| end.get(1).map_or(0, |its| its.len()) <= depth)
-            });
-            let end = nested.map_or(end, |it| it.get(0).expect("whole").start());
+            };
+            let end = |within: &str| {
+                let end = within.find(ends);
+                let value = &within[..end.unwrap_or(within.len())];
+                let nested = depth.and_then(|depth| {
+                    ENCODED_END
+                        .captures_iter(value)
+                        .find(|end| end.get(1).map_or(0, |its| its.len()) <= depth)
+                });
+                let nested = nested.map(|it| (it.get(0).expect("whole").start(), depth));
+                nested.or(end.map(|end| (end, None)))
+            };
+            let is_code = |value: &str| {
+                value.contains('(') || !in_url && !value.bytes().any(|byte| byte.is_ascii_digit())
+            };
+            let near = &rest[..rest.floor_char_boundary(LONGEST_LABEL)];
+            let near_end = end(near);
+            if near_end.is_none() && is_code(near) {
+                continue;
+            }
+            let (end, ended_at) = near_end.or_else(|| end(rest)).unwrap_or((rest.len(), None));
             let value = rest[..end].trim_end_matches([',', '.', ')', ':']);
-            let digit = value.bytes().any(|byte| byte.is_ascii_digit());
-            if value.contains('(') || !in_url && !digit {
+            if value.len() > LONGEST_LABEL {
+                long = (all.end() + value.len(), ended_at);
+                found.push(all.end()..long.0);
+                continue;
+            }
+            if is_code(value) {
                 continue;
             }
             value.len()
@@ -473,8 +510,7 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
     for part in PART.captures_iter(text) {
         let from = part.get(0).expect("whole").end();
         let rest = &text[from..];
-        let end = [rest.find(['\r', '\n', CUT]), rest.find("\\r\\n")];
-        let end = end.into_iter().flatten().min().unwrap_or(rest.len());
+        let end = PART_END.find(rest).map_or(rest.len(), |end| end.start());
         if shortest(&part[1], true, false).is_some_and(|shortest| end >= shortest)
             && !is_to_fill_in(&rest[..end])
         {
@@ -505,12 +541,13 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
                 .map(|run| run.range())
                 .filter(|run| {
                     let key = &text[run.clone()];
+                    let near = beside.partition_point(|it| it.end + BESIDE < run.start);
+                    let mut near = beside[near..]
+                        .iter()
+                        .take_while(|it| it.start <= run.end + BESIDE);
                     run.len() == 40
                         && !key.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        && beside.iter().any(|it| {
-                            it.end <= run.start && run.start - it.end <= BESIDE
-                                || run.end <= it.start && it.start - run.end <= BESIDE
-                        })
+                        && near.any(|it| it.end <= run.start || run.end <= it.start)
                 }),
         );
     }
@@ -524,6 +561,8 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
 pub fn in_headers(text: &str) -> Vec<Range<usize>> {
     let found = RefCell::new(Vec::new());
     let mut done = 0;
+    // Whether a quote is open where the last name of a header stood.
+    let (mut open, mut read) = ([false; 2], 0);
     for header in HEADER.captures_iter(text) {
         let (all, name) = (
             header.get(0).expect("whole"),
@@ -539,17 +578,28 @@ pub fn in_headers(text: &str) -> Vec<Range<usize>> {
             Some(opened) => in_quotes(text, opened, in_list),
             // It can stand in the quotes of an argument, or of a whole line.
             None => {
+                for byte in text[read..name.start].bytes() {
+                    match byte {
+                        b'"' => open[0] ^= true,
+                        b'\'' => open[1] ^= true,
+                        b'\n' => open = [false; 2],
+                        _ => {}
+                    }
+                }
+                read = name.start;
                 let rest = &text[all.end()..text.floor_char_boundary(all.end() + LONGEST)];
-                let line = &rest[..rest.find(['\r', '\n']).unwrap_or(rest.len())];
-                let from = text.ceil_char_boundary(name.start.saturating_sub(LONGEST));
-                let before = &text[from..name.start];
-                let before = before.rsplit('\n').next().unwrap_or_default();
-                let is_open = |quote: &char| before.matches(*quote).count() % 2 == 1;
-                let open = ['"', '\''].into_iter().filter(is_open);
-                // Go prints a list without quotes.
-                let ends = open.chain(in_list.then_some(']'));
-                let end = ends.filter_map(|end| line.find(end)).min();
-                vec![all.end()..all.end() + end.unwrap_or(line.len())]
+                let ends = |(at, byte): (usize, u8)| match byte {
+                    b'\r' | b'\n' => true,
+                    // A line that is in a text of JSON.
+                    b'\\' => rest[at + 1..].starts_with(['r', 'n']),
+                    b'"' => open[0],
+                    b'\'' => open[1],
+                    // Go prints a list without quotes.
+                    b']' => in_list,
+                    _ => false,
+                };
+                let end = rest.bytes().enumerate().position(ends);
+                vec![all.end()..all.end() + end.unwrap_or(rest.len())]
             }
         };
         for value in values {
@@ -621,14 +671,15 @@ fn without_escape(text: &str, name: Range<usize>) -> Range<usize> {
 /// Where a text in quotes ends: at a quote like the one that opened it, with
 /// no more backslashes before it.
 fn quoted(rest: &str, opened: &str) -> Option<usize> {
+    let mut escapes = 0;
     for (at, letter) in rest.char_indices() {
         if letter == '\n' {
             return None;
         }
-        let escapes = at - rest[..at].trim_end_matches('\\').len();
         if letter == CUT || opened.ends_with(letter) && escapes < opened.len() {
             return Some(at - escapes);
         }
+        escapes = if letter == '\\' { escapes + 1 } else { 0 };
     }
     Some(rest.len())
 }
@@ -729,6 +780,46 @@ mod tests {
         );
         in_headers(&"token:x,key:y ".repeat(150_000));
         assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+    }
+
+    #[test]
+    fn a_body_that_is_made_to_take_long_is_read_in_a_moment() {
+        // The names of many values, whose ends are far away or nowhere.
+        const SIZE: usize = 256 * 1024;
+        let many = |part: &str| part.repeat(SIZE / part.len());
+        let id = concat!("AKIA", "0123456789ABCDEF ");
+        let deeper = (0..700).map(|deep| format!("token:{}\"", "\\".repeat(deep)));
+        let begun = std::time::Instant::now();
+        for text in [
+            format!("{{\"password\":\"{}", many("\\")),
+            deeper.collect(),
+            many("token=,"),
+            many("token=://,"),
+            many("a.token=(,"),
+            many("token%3D"),
+            many("token%3D") + "%26",
+            many("token%3Dsid=("),
+            many(r#"; name=\"password\"\r\n\r\n"#),
+            many(r#""token":["a","#),
+            format!(r#""token":[{}"#, many(r#""a","#)),
+            many(id) + &many(&format!("{AWS} ")),
+        ] {
+            named(&text);
+            assert!(begun.elapsed().as_secs() < 30, "{}", &text[..30]);
+        }
+        for text in [
+            many("\"token:x\","),
+            many("token:x,"),
+            many("token:[x,"),
+            many(r"cookie: \n"),
+        ] {
+            in_headers(&text);
+            assert!(begun.elapsed().as_secs() < 30, "{}", &text[..30]);
+        }
+        // All of a long value is hidden, and what comes behind it is read.
+        let long = "a1B2,token=".repeat(1_000);
+        let text = format!("id=1&token={long}&sid={HEX}&page=2");
+        assert_eq!(told(&text), [&long, HEX]);
     }
 
     #[test]
