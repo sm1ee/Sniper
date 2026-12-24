@@ -21968,13 +21968,8 @@ async function setFuzzerShownValue(rule) {
 
 function showFuzzerSelection(record, { text, from, to }) {
   try {
-    const rule = window.SniperFuzzerWorkflow.valueRule(text, from, to);
     // The pane can lay a body out anew, and the server reads it as it came.
-    const body = splitRawHttpMessage(buildRawResponse(record)).body;
-    if (rule.source === "response_body" && !new RegExp(rule.pattern).exec(body)?.[rule.group]) {
-      throw new Error("This value cannot be found in other responses. Select it in Raw.");
-    }
-    setFuzzerShownValue(rule);
+    setFuzzerShownValue(window.SniperFuzzerWorkflow.valueRule(text, from, to, buildRawResponse(record)));
   } catch (error) {
     showToast(error.message, "error", 5000);
   }

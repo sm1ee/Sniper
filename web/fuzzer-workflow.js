@@ -581,6 +581,7 @@
 
   // ── The value a column of the results shows ──
 
+  const NOT_FOUND = "This value cannot be found in other responses.";
   const literally = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
 
   // What stands before a selected value, as a pattern: the name before a `:` or
@@ -607,11 +608,13 @@
   // not go on to a later one: that is somebody else's.
   function valuePattern(text, from, to) {
     const value = text.slice(from, to), next = text[to] ?? "\n", lead = valueLead(text, from);
-    let earlier = 0;
+    let earlier = 0, at = -1;
     for (const found of text.matchAll(new RegExp(lead.pattern, "g"))) {
-      if (found.index >= lead.at) break;
+      at = found.index;
+      if (at >= lead.at) break;
       earlier += 1;
     }
+    if (at !== lead.at) throw new Error(NOT_FOUND);
     if (earlier > 500) throw new Error("Too many like it stand before this value. Select one nearer to the start.");
     const ends = "\\s\"'<>,;&}\\])", isWord = !new RegExp(`[${ends}]`).test(value);
     // `ann` of `ann@example.com` ends at the @.
@@ -619,22 +622,37 @@
     const taken = next === '"' ? '(?:[^"\\\\]|\\\\.)*' : next === "'" || next === "<" ? `[^${next}]*`
       : `[^${isWord ? ends : "\\r\\n"}${until}]+`;
     const skipped = earlier ? `(?:${lead.pattern}[\\s\\S]*?){${earlier}}` : "";
-    return { name: lead.name, pattern: `${skipped}${lead.pattern}(?:${lead.open}(${taken})|)` };
+    const pattern = `${skipped}${lead.pattern}(?:${lead.open}(${taken})|)`;
+    // In a text with too few of them the pattern would try each way to find more.
+    const takes = other => (other.match(new RegExp(lead.pattern, "g"))?.length > earlier ? new RegExp(pattern).exec(other)?.[1] : undefined);
+    return { name: lead.name, pattern, takes };
+  }
+
+  // Where in `raw` the character stands that has `count` others before it, not
+  // counting spaces.
+  function placeAfter(raw, count) {
+    let at = 0;
+    for (; at < raw.length; at += 1) if (/\S/.test(raw[at]) && !count--) break;
+    return at;
   }
 
   /** The rule that takes the selected value out of a response, as a step of a
-   * Sequence has one. `text` is the response as its pane shows it. */
-  function valueRule(text, from, to) {
+   * Sequence has one. `text` is the response as its pane shows it, and `raw` as
+   * it came: Pretty changes only the space between its parts. */
+  function valueRule(text, from, to, raw = text) {
     if (from < 0) from = to = 0;
     while (from < to && /\s/.test(text[from])) from += 1;
     while (from < to && /\s/.test(text[to - 1])) to -= 1;
     // With its quotes or without them it is the same value.
     if (to - from > 2 && text[from] === '"' && text[to - 1] === '"') { from += 1; to -= 1; }
     if (from === to || text.slice(from, to).includes("\n")) throw new Error("Select one value on one line.");
+    const selected = text.slice(from, to), before = at => text.slice(0, at).replace(/\s+/g, "").length;
+    [text, from, to] = [raw, placeAfter(raw, before(from)), placeAfter(raw, before(to) - 1) + 1];
     const blank = text.indexOf("\n\n"), headEnd = blank < 0 ? text.length : blank;
     if (from >= headEnd) {
       const body = headEnd + 2;
-      const { name, pattern } = valuePattern(text.slice(body), from - body, to - body);
+      const { name, pattern, takes } = valuePattern(text.slice(body), from - body, to - body);
+      if (!takes(text.slice(body))?.startsWith(selected)) throw new Error(NOT_FOUND);
       return { variable_name: name || "Value", source: "response_body", pattern, group: 1 };
     }
     const start = text.lastIndexOf("\n", from - 1) + 1, line = text.slice(start).split("\n", 1)[0];

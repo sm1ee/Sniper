@@ -567,6 +567,51 @@ test("the rule for a selected value finds the same place in the other responses,
   assert.throws(() => rule(`${'"a":1,'.repeat(600)}"a":77`, "77"), /Too many/);
 });
 
+// Pretty shows a page by its tags and JSON by its fields. The rule once counted
+// the lines of that, which the response does not have: Chrome's engine tried
+// every way to find them, and a page with enough lines gave another value.
+test("a value picked in Pretty is the one of the response as it came", () => {
+  const { prettyFormat } = loadFunctions(["prettyFormat", "prettyMarkup", "prettyJsonText", "markupTagEnd"], { readableMessage: message => message });
+  let rule = null, said = "";
+  const { showFuzzerSelection } = loadFunctions(["showFuzzerSelection"], {
+    window: { SniperFuzzerWorkflow: workflow }, buildRawResponse: record => record.raw,
+    setFuzzerShownValue: found => { rule = found; }, showToast: text => { said = text; },
+  });
+  const pick = (type, body, value, { nth = 1, raw = false, head = "" } = {}) => {
+    const whole = `HTTP/1.1 200\nContent-Type: ${type}${head}\n\n${body}`;
+    // The editor has no carriage returns.
+    const text = (raw ? whole : prettyFormat(whole, { content_type: type })).replace(/\r/g, "");
+    let at = -1;
+    for (let i = 0; i < nth; i += 1) at = text.indexOf(value, at + 1);
+    assert.ok(at > 0, `${value} in ${text}`);
+    [rule, said] = [null, ""];
+    showFuzzerSelection({ raw: whole }, { text, from: at, to: at + value.length });
+    return body => (rule ? new RegExp(rule.pattern).exec(body)?.[1] : said);
+  };
+  const html = "text/html; charset=utf-8";
+  const list = (lines, end = "\n") => user => `${`<li>Item</li>${end}`.repeat(lines)}<p>Owner: <b>${user}</b></p>`;
+  assert.equal(pick(html, list(24)("ann"), "ann")(list(24)("ben")), "ben");
+
+  const page = user => `<table><tr><th>User</th><td>${user}</td></tr></table>\r\n<script>\r\n  var a = 1;\r\n${"  go(a);\r\n".repeat(9)}  var user = "${user}";\r\n</script>`;
+  for (const raw of [false, true]) {
+    assert.equal(pick(html, page("ann"), "ann", { raw })(page("ben")), "ben");
+    const inScript = pick(html, page("ann"), "ann", { raw, nth: 2 });
+    assert.equal(rule.variable_name, "user");
+    assert.equal(inScript(page("ben")), "ben");
+    const json = user => JSON.stringify({ list: ["ann", { note: "a \\/ \u00e9 \"ann\"" }, 3], user });
+    assert.equal(pick("application/json", json("ann"), "ann", { raw, nth: 3 })(json("ben")), "ben");
+    assert.equal(pick("application/json", json("ann"), "3", { raw })(json("ben").replace("3", "4")), "4");
+  }
+
+  for (const end of ["\n", ""]) {
+    const long = list(2000, end), began = performance.now();
+    assert.equal(pick(html, long("ann"), "ann")(long("ben")), "ben");
+    const rows = `<i>${"</i><i>".repeat(100)}`;
+    assert.equal(pick(html, `${rows}ann</i>${long("")}`, "ann")(`${rows}ben</i>${long("")}`), "ben");
+    assert.ok(performance.now() - began < 30_000, "no way to match is tried twice");
+  }
+});
+
 test("Pitchfork sends line N of every position's list, and says which list ends first", () => {
   const template = { scheme: "https", host: "example.com", method: "POST", path: "/login?next=§/§", headers: [
     { name: "Host", value: "example.com" }, { name: "Content-Type", value: "application/x-www-form-urlencoded" },
