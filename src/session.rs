@@ -1866,22 +1866,24 @@ impl SessionContext {
         generation: u64,
     ) -> Option<Uuid> {
         if let Some(listed) = self.scanner.listed_request(&finding).await {
-            if self.store.contains(listed).await {
-                if self.scanner.add_address(&finding, generation).await {
-                    self.schedule_state_persist();
-                }
-                return None;
+            if !self.store.contains(listed).await {
+                return self
+                    .scanner
+                    .replace_listed(finding, listed, generation)
+                    .await;
             }
-            return self
-                .scanner
-                .replace_listed(finding, listed, generation)
-                .await;
-        }
-        let id = finding.id;
-        self.scanner
-            .push_if_generation(finding, generation)
+        } else if self
+            .scanner
+            .push_if_generation(finding.clone(), generation)
             .await
-            .then_some(id)
+        {
+            return Some(finding.id);
+        }
+        // Listed before, or a moment ago by the answer of another host.
+        if self.scanner.add_address(&finding, generation).await {
+            self.schedule_state_persist();
+        }
+        None
     }
 
     /// Persists everything except transactions and websockets. Those two are

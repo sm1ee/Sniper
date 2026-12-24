@@ -15788,6 +15788,43 @@ mod tests {
         assert_eq!(store.snapshot(None).await[0].also_at.len(), MAX_ADDRESSES);
     }
 
+    #[tokio::test]
+    async fn answers_of_two_hosts_that_come_at_once_are_one_finding_with_both() {
+        let key = |host: &str| {
+            let body = concat!(r#"{"clientSecret":"Zk3vQ9pLx7Rt2WmN"#, r#"8sYb"}"#);
+            let title = "Secret/Token pattern detected in response";
+            let mut it = found(&[at(host, "/config", json_answer(body))], title);
+            it.pop().expect("a secret")
+        };
+        let data_dir = std::env::temp_dir().join(format!("sniper-two-hosts-{}", Uuid::new_v4()));
+        let state = crate::state::AppState::new(crate::config::AppConfig {
+            proxy_addr: "127.0.0.1:0".parse().unwrap(),
+            ui_addr: "127.0.0.1:0".parse().unwrap(),
+            max_entries: 100,
+            max_transaction_entries: 100,
+            body_preview_bytes: 4096,
+            data_dir: data_dir.clone(),
+        })
+        .unwrap();
+        let session = state.session().await;
+        let generation = session.scanner.clear_generation();
+        // Neither is listed when the other is looked for.
+        let held = session.scanner.entries.write().await;
+        let one = session.list_finding(key("www.example.com"), generation);
+        let two = session.list_finding(key("m.example.com"), generation);
+        let release = async {
+            tokio::task::yield_now().await;
+            drop(held);
+        };
+        let (one, two, ()) = tokio::join!(one, two, release);
+        assert!(one.is_some() && two.is_none());
+        let listed = session.scanner.list(None).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].also_at, ["m.example.com"]);
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     // One cookie of a site goes to each of its hosts, and each sign-in makes
     // another: that a kind of token does not expire is one thing.
     #[test]
