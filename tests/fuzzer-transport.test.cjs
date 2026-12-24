@@ -420,7 +420,7 @@ function resetFixture() {
   const f = fixture(['resetFuzzer', 'invalidateFuzzerRun', 'updateFuzzerRequestText', 'openFuzzerFromRecord', 'keepFuzzerBase', 'bodyCharset',
     'applyFuzzerWorkspace', 'readFuzzerWorkspace', 'snapshotFuzzerWorkspace', 'cloneEditableRequest', 'workspaceSnapshotValueChanged']);
   Object.assign(f.c, { openedCharsets: new WeakMap(), isRequestPreviewTruncated: () => false, setActiveTool() {}, renderToolPanels() { f.c.renderFuzzerTransport(); },
-    editableRequestFromRecord: record => ({ ...f.c.createDefaultEditableRequest(), ...record.request }), setFuzzerAttackRecord() {} });
+    editableRequestFromRecord: record => ({ ...f.c.createDefaultEditableRequest(), ...record.request }), setFuzzerAttackRecord() {}, hydrateFuzzerAttackRecordById() {} });
   const type = (host, port) => { Object.assign(f.nodes.fuzzerHostInput, { value: host }); if (port) f.nodes.fuzzerPortInput.value = port; f.c.setFuzzerServer(); };
   const paste = text => { f.c.updateFuzzerRequestText(text, { userEdit: true }); f.c.renderFuzzerTransport(); };
   const shown = () => [f.nodes.fuzzerTransportSelect.value, f.nodes.fuzzerHostInput.value, f.nodes.fuzzerPortInput.value];
@@ -468,4 +468,25 @@ test('Reset puts back the server that a saved draft came with', () => {
   const g = resetFixture(); g.c.applyFuzzerWorkspace(g.c.readFuzzerWorkspace(saved), 'session-a'); g.c.renderFuzzerTransport();
   g.type('127.0.0.2'); g.c.resetFuzzer();
   assert.deepEqual(g.shown(), ['http', '127.0.0.1', '8080']);
+});
+
+test('what was refused as the server of one draft is not said of another that is loaded or replaces it', () => {
+  const load = (f, saved, options) => {
+    f.c.applyFuzzerWorkspace(f.c.readFuzzerWorkspace(saved), 'session-a', options); f.c.renderFuzzerTransport();
+  };
+  for (const replaced of [false, true]) {
+    const f = resetFixture(); f.c.openFuzzerFromRecord(captured('example.com:8080')); f.type('127.0.0.1');
+    const saved = plain(f.c.snapshotFuzzerWorkspace(f.state));
+    f.type('127.0.0.1/v1'); assert.ok(f.c.fuzzerRunControls().error);
+    // A run of sniper-cli is no other draft: what is typed stays.
+    load(f, { ...saved, attack_record_id: 'run' }, { keepShownRun: true });
+    assert.equal(f.nodes.fuzzerHostInput.value, '127.0.0.1/v1');
+    if (replaced) load(f, { ...saved, target: { ...saved.target, host: '127.0.0.3' } }, { keepShownRun: true });
+    else {
+      // Another session is shown and left again. Its draft is empty.
+      load(f, {}); f.nodes.fuzzerHostInput.value = ''; load(f, saved);
+    }
+    assert.equal(f.c.fuzzerRunControls().error, undefined);
+    assert.deepEqual(f.shown(), ['http', replaced ? '127.0.0.3' : '127.0.0.1', '8080']);
+  }
 });

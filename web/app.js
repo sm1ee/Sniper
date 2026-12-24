@@ -4307,6 +4307,7 @@ function applyFuzzerWorkspace(fields, sessionId, { keepShownRun = false } = {}) 
     ...snapshotFuzzerWorkspace(source), notice: "", attack_record_id: null,
   });
   if (workspaceSnapshotValueChanged(draft(state), draft({ ...state, ...rest }))) {
+    state._fuzzerServerError = null;
     state._fuzzerOpenedServer = rest.fuzzerBaseRequest && { scheme: rest.fuzzerBaseRequest.scheme, target: rest.fuzzerTarget };
     if (state._fuzzerFileGeneration) state._fuzzerFileGeneration += 1;
     const workflow = state.fuzzerResultsWorkflow;
