@@ -6480,7 +6480,11 @@ async fn forward_websocket_request(
             EventLevel::Info,
             "websocket",
             "Session opened",
-            format!("{}{}", forwarded_request.host, request_path),
+            format!(
+                "{}{}",
+                forwarded_request.host,
+                target_for_the_log(&request_path)
+            ),
             about,
         )
         .await;
@@ -6545,7 +6549,11 @@ async fn forward_websocket_request(
                             EventLevel::Info,
                             "websocket",
                             "Session closed",
-                            format!("{}{request_path}: {close_note}", forwarded_request.host),
+                            format!(
+                                "{}{}: {close_note}",
+                                forwarded_request.host,
+                                target_for_the_log(&request_path)
+                            ),
                             about,
                         )
                         .await;
@@ -6590,7 +6598,7 @@ async fn maybe_intercept_request(
     }
 
     let id = Uuid::new_v4();
-    let mut message = format!("{} {}{}", request.method, request.host, request.path);
+    let mut message = request_for_the_log(&request.method, &request.host, &request.path);
     if !peer_addr.ip().is_loopback() {
         message += &format!(" from {}", peer_addr.ip());
     }
@@ -6749,10 +6757,8 @@ async fn maybe_intercept_response(
             "intercept",
             "Response queued",
             format!(
-                "{} {}{} answered {}",
-                record.method,
-                record.host,
-                record.path,
+                "{} answered {}",
+                request_for_the_log(&record.method, &record.host, &record.path),
                 status.as_u16()
             ),
             ("history", record.id),

@@ -744,3 +744,83 @@ async fn the_log_of_what_was_sent_has_no_user_and_no_query() {
         assert_eq!(titles, ["Completed", "Request sent", "Started"]);
     }
 }
+
+// The lines of what Intercept holds and of a WebSocket were built from the raw
+// target, and a quote in a query ended what was cut from them.
+#[tokio::test]
+async fn the_log_of_what_is_held_and_of_a_websocket_has_no_query() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let socket = tokio_tungstenite::accept_async(stream).await;
+                let _ = socket.unwrap().close(None).await;
+            });
+        }
+    });
+    let (origin, _) = origin().await;
+    let (state, proxy) = start_proxy("target-log-held").await;
+    let session = state.session().await;
+    let hold = |held| RuntimeSettingsUpdate {
+        intercept_enabled: Some(held),
+        intercept_scope_only: Some(false),
+        ..Default::default()
+    };
+    session.runtime.update(hold(true)).await.unwrap();
+    let query = "q=\"a\"&access_token=hunter22";
+    let page = format!(
+        "GET http://{origin}/search?{query} HTTP/1.1\r\nHost: {origin}\r\nConnection: close\r\n\r\n"
+    );
+    let client = tokio::spawn(through_proxy(proxy, page));
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let held = session.intercepts.list().await[0].id;
+    let mut request = session.intercepts.get(held).await.unwrap().request;
+    // A whole URL can name a user, and the row keeps what was sent.
+    request.path = format!("http://alice:hunter22@{origin}/search?{query}");
+    let queue = &session.intercepts;
+    queue.forward(held, request, true).await.unwrap();
+    let answers = &session.response_intercepts;
+    while answers.list().await.is_empty() {
+        assert!(!client.is_finished(), "the answer is held");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let held = answers.list().await[0].id;
+    let answer = answers.get(held).await.unwrap().response;
+    answers.forward(held, answer, false).await.unwrap();
+    client.await.unwrap();
+
+    session.runtime.update(hold(false)).await.unwrap();
+    let upgrade = format!(
+        "GET http://{host}/live?{query} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    let _open = tokio::spawn(through_proxy(proxy, upgrade));
+    let titles = [
+        "Request queued",
+        "Response queued",
+        "Session opened",
+        "Session closed",
+    ];
+    let mut left = titles.to_vec();
+    for _ in 0..3_000 {
+        for entry in session.event_log.list(None).await {
+            left.retain(|title| *title != entry.title);
+            let text = &entry.message;
+            let said = ["alice", "hunter22", "access_token"];
+            assert!(
+                !said.iter().any(|it| text.contains(it)),
+                "{}: {text}",
+                entry.title
+            );
+        }
+        if left.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("not logged: {left:?}");
+}
