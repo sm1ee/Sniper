@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::{
     contains_ascii_ci, location_for_line, make_finding, next_char_boundary, previous_char_boundary,
     request_names, secret_candidate_is_masked, secret_candidate_is_placeholder, truncate_evidence,
-    ScannerFinding, Severity,
+    ScannerFinding, Severity, MOST_SEARCHED,
 };
 use crate::model::{MessageRecord, TransactionRecord};
 
@@ -112,7 +112,8 @@ pub(super) fn resident_numbers(
         let part = bytes.get(range)?;
         part.iter().all(u8::is_ascii_digit).then_some(part)
     };
-    let mut found = HashSet::new();
+    let (mut seen, mut left) = (HashSet::new(), MOST_SEARCHED);
+    let mut found = 0;
     let mut first = None;
     for (at, _) in body.match_indices('-') {
         let Some(born) = at.checked_sub(6).and_then(|from| digits_only(from..at)) else {
@@ -128,14 +129,15 @@ pub(super) fn resident_numbers(
         if alone(before)
             && alone(bytes.get(at + 8))
             && is_a_resident_number(&[born, rest].concat())
-            && !request_names(record, &body[at - 6..at + 8])
-            && found.insert(&body[at - 6..at + 8])
+            && seen.insert(&body[at - 6..at + 8])
+            && !request_names(record, &body[at - 6..at + 8], &mut left)
         {
+            found += 1;
             first.get_or_insert(at);
         }
     }
     let at = first?;
-    let (severity, detail) = match found.len() {
+    let (severity, detail) = match found {
         1 => (
             Severity::Medium,
             "The answer has a resident registration number with all of its digits.".to_string(),
@@ -244,7 +246,7 @@ pub(super) fn secret_claims_finding(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scanner::{scan_transaction, ScannerConfig};
+    use crate::scanner::{scan_transaction, ScannerConfig, INTERNAL_IP};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use serde_json::json;
 
@@ -442,6 +444,62 @@ mod tests {
             ""
         )
         .is_empty());
+    }
+
+    // The request is searched for a value and not for each place that has it,
+    // and not without an end for any number of values.
+    #[test]
+    fn a_large_request_is_not_searched_for_each_match() {
+        let address = |at: usize| format!(" ip 10.{}.{}.{}", at >> 16, at >> 8 & 255, at & 255);
+        let number = |at: usize| format!(" {}", resident_number(&format!("8002311{at:05}")));
+        let of_them = |count: usize, one: &dyn Fn(usize) -> String| -> String {
+            (0..count).map(one).collect()
+        };
+        let large = format!("/?q={}", "1".repeat(8 << 20));
+        let small = "/".to_string();
+        for (path, body, title, detail) in [
+            (
+                &large,
+                of_them(100_000, &|_| address(1)),
+                INTERNAL_IP,
+                "network.",
+            ),
+            (&large, of_them(100_000, &address), INTERNAL_IP, "more."),
+            (
+                &large,
+                of_them(100_000, &|_| number(1)),
+                RESIDENT_NUMBER,
+                "digits.",
+            ),
+            (
+                &large,
+                of_them(100_000, &number),
+                RESIDENT_NUMBER,
+                "people.",
+            ),
+            // Any number of them beside a request as they are.
+            (
+                &small,
+                of_them(20_000, &address),
+                INTERNAL_IP,
+                " 19999 more.",
+            ),
+            (
+                &small,
+                of_them(20_000, &number),
+                RESIDENT_NUMBER,
+                " 20000 people.",
+            ),
+        ] {
+            let (send, came) = std::sync::mpsc::channel();
+            let path = path.clone();
+            std::thread::spawn(move || send.send(listed("text/plain", &body, &path, "")).unwrap());
+            let wait = std::time::Duration::from_secs(30);
+            let found = came.recv_timeout(wait).expect("it takes too long");
+            assert_eq!(found.len(), 1, "{title}");
+            assert_eq!(found[0].title, title);
+            assert!(found[0].detail.ends_with(detail), "{}", found[0].detail);
+        }
     }
 
     #[test]

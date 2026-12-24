@@ -3464,11 +3464,13 @@ fn check_internal_ip_disclosure(
         return;
     }
     let listed = findings.len();
+    let (mut seen, mut left) = (HashSet::new(), MOST_SEARCHED);
     let mut more = HashSet::new();
     for m in INTERNAL_ADDRESS.find_iter(body) {
         if is_embedded_in_base64(body, &m)
             || !internal_ip_match_has_network_context(body, &m)
-            || request_names(record, m.as_str())
+            || !seen.insert(m.as_str())
+            || request_names(record, m.as_str(), &mut left)
         {
             continue;
         }
@@ -3489,15 +3491,23 @@ fn check_internal_ip_disclosure(
     count_the_others(&mut findings[listed..], more);
 }
 
+/// How much of a request one rule searches for the values of the answer, all of
+/// them together: 25 values in a request of 10 MB, 26,000 in one of 10 KB.
+const MOST_SEARCHED: usize = 1 << 28;
+
 /// Whether the client sent this itself, in the address, a header or the body.
-fn request_names(record: &TransactionRecord, value: &str) -> bool {
+/// True too when nothing is `left` to look for it: a value that nobody looked
+/// up is no finding.
+fn request_names(record: &TransactionRecord, value: &str, left: &mut usize) -> bool {
     let request = &record.request;
-    record.path.contains(value)
-        || request.body_preview.contains(value)
-        || request
-            .headers
-            .iter()
-            .any(|header| header.value.contains(value))
+    let headers = request.headers.iter().map(|header| &header.value);
+    let mut sent = [&record.path, &request.body_preview]
+        .into_iter()
+        .chain(headers);
+    sent.any(|text| {
+        *left = left.saturating_sub(text.len() + 1);
+        *left == 0 || text.contains(value)
+    })
 }
 
 fn internal_ip_match_has_network_context(body: &str, m: &regex::Match<'_>) -> bool {
