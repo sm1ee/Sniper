@@ -2384,10 +2384,13 @@ function bindEvents() {
     // about: the Jump button holds its id once the detail has loaded.
     [els.findingsReqCM, els.findingsResCM].forEach((view) => {
       view?.addEventListener("contextmenu", (e) => {
-        const recordId = els.findingsDetailJump?.dataset.recordId;
+        const left = view === els.findingsReqCM;
+        // A comparison has the control's response here and the attack's there.
+        const compared = state._findingCheck?.compared?.records[left ? 0 : 1];
+        const recordId = compared?.id || els.findingsDetailJump?.dataset.recordId;
         if (!recordId) return;
         e.preventDefault();
-        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId()), view === els.findingsReqCM ? "request" : "response");
+        paneMenuOpen(e, createTransactionRecordMenuTarget(recordId, currentSessionId(), compared), left && !compared ? "request" : "response");
       });
     });
     // These panes hold the record they show, and the menu acts on that one: a
@@ -14082,7 +14085,9 @@ function showFindingDetail(finding, record) {
 
 // What came of sending a finding again, in the server's words. Only a finding
 // that was written with a control has it, and only that one has Retest.
-function showFindingCheck(finding, record, compared = false) {
+// `compared` has the records of the control and of the attack while their
+// responses are on screen.
+function showFindingCheck(finding, record, compared = null) {
   const check = finding?.check;
   state._findingCheck = check ? { finding, record, compared } : null;
   if (!els.findingsDetailCheck) return;
@@ -14095,7 +14100,7 @@ function showFindingCheck(finding, record, compared = false) {
     : "Not checked";
   // Retest sends the control too, and only the request of the finding is on screen.
   line.title = ["Compare with the control", check?.control].filter(Boolean).join(", ");
-  line.setAttribute("aria-pressed", String(compared));
+  line.setAttribute("aria-pressed", String(Boolean(compared)));
   const names = compared ? ["Control response", "Attack response"] : ["Request", "Response"];
   [els.findingsReqSearchInput, els.findingsResSearchInput].forEach((input, index) => {
     input.closest(".findings-pane").querySelector("strong").textContent = names[index];
@@ -14133,7 +14138,7 @@ async function compareFindingCheck() {
     show("findingsReq", els.findingsReqCM, control, els.findingsReqSearchInput, els.findingsReqSearchMeta);
     show("findingsRes", els.findingsResCM, attack, els.findingsResSearchInput, els.findingsResSearchMeta);
     markFindingChanges(changes, attack);
-    showFindingCheck(finding, record, true);
+    showFindingCheck(finding, record, { records: [control, attack] });
   } catch (error) {
     if (isCurrent()) handleFindingActionError(error);
   }

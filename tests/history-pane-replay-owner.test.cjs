@@ -113,6 +113,16 @@ for(const surface of ['findingsReqCM','findingsResCM'])test(`${surface} opens th
   let kept=0;g.els[surface].dispatch('contextmenu',{preventDefault(){kept++;}});
   assert.equal(kept,0);assert.equal(g.pane.classList.contains('hidden'),true);
 });
+// A comparison has two responses there: the control's and the attack's.
+for(const [surface,id] of [['findingsReqCM','control'],['findingsResCM','attack']])test(`${surface} opens the pane menu for the response it compares`,async()=>{
+  const f=fixture(false,surface),copy={dataset:{paneAction:'copy-request-body'}};
+  f.pane.querySelectorAll=()=>[copy];
+  f.state._findingCheck={compared:{records:['control','attack'].map(id=>({...record,id}))}};
+  f.open();
+  assert.equal(copy.textContent,'Copy response body');
+  f.click();await tick();
+  assert.equal(f.requests.length,0);assert.deepEqual(f.observed().sourceIds,[id]);
+});
 // So do a Fuzzer result, the response of a Replay tab and a captured handshake.
 // They hold the record they show, so the menu reads nothing: a Replay response
 // outlives its row in History.

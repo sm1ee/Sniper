@@ -120,6 +120,8 @@ test("a press opens the two responses with the changes marked, another the reque
   assert.deepEqual([f.panes.left.title.textContent, f.panes.right.title.textContent], ["Control response", "Attack response"]);
   assert.equal(f.panes.left.input.placeholder, "Search control response");
   assert.equal(f.els.findingsReqSearchMeta.innerHTML, "8 lines");
+  // The menu of a pane acts on the one it shows.
+  assert.equal(f.state._findingCheck.compared.records.map((it) => it.id).join(), "sent-control,sent-attack");
   // The marks go with the text of these two.
   assert.equal(f.owner, "finding-check");
   await f.c.compareFindingCheck();
