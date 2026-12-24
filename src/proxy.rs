@@ -6688,6 +6688,7 @@ async fn forward_websocket_request(
     let connected = connect_upstream_websocket(
         &forwarded_request,
         &handshake,
+        &client_request_headers,
         session.runtime.upstream_insecure().await,
         &session.runtime.upstream_proxy().await,
         asked.as_ref().map(|AskedName(name)| &**name),
@@ -10694,23 +10695,26 @@ fn first_line(read: &[u8]) -> String {
 async fn connect_upstream_websocket(
     request: &EditableRequest,
     handshake: &[HeaderRecord],
+    came: &HeaderMap,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     tls_name: Option<&str>,
 ) -> std::result::Result<ConnectedWebSocket, UpstreamWebSocketConnectError> {
     let url = websocket_url(request).and_then(|url| Ok(url.parse()?));
     let url = url.map_err(UpstreamWebSocketConnectError::Other)?;
-    open_upstream_websocket(&url, handshake, upstream_insecure, proxy, tls_name).await
+    open_upstream_websocket(&url, handshake, came, upstream_insecure, proxy, tls_name).await
 }
 
 /// Connects and upgrades, for the relay and for a WebSocket Replay. Not by
 /// tungstenite's own handshake: that drops the connection of a refused upgrade
 /// with what is left of the body, takes `Connection: Upgrade` alone, and writes
-/// headers of its own. The `handshake` goes out as it is. `tls_name` is the name
-/// to ask for in TLS, when that is not the host to connect to.
+/// headers of its own. The `handshake` goes out as it is, and `came` is what a
+/// client sent of it. `tls_name` is the name to ask for in TLS, when that is not
+/// the host to connect to.
 pub(crate) async fn open_upstream_websocket(
     url: &Uri,
     handshake: &[HeaderRecord],
+    came: &HeaderMap,
     upstream_insecure: bool,
     proxy: &crate::upstream_proxy::UpstreamProxy,
     tls_name: Option<&str>,
@@ -10742,7 +10746,7 @@ pub(crate) async fn open_upstream_websocket(
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         let path = url.path_and_query().map_or("/", |path| path.as_str());
-        let mut head = as_written::head(&format!("GET {path} HTTP/1.1"), handshake, &[]);
+        let mut head = as_written::head(&format!("GET {path} HTTP/1.1"), handshake, &[], came);
         head.extend_from_slice(b"\r\n");
         let mut stream = if secure {
             let name = tls_name.unwrap_or(host.trim_matches(['[', ']'])).to_owned();
@@ -17591,8 +17595,9 @@ mod tests {
         let direct = Default::default();
         let mut handshake = request.headers.clone();
         as_written::settle_upgrade(&mut handshake, "");
+        let came = HeaderMap::new();
         let Err(UpstreamWebSocketConnectError::Unreadable(refused, _)) =
-            connect_upstream_websocket(&request, &handshake, false, &direct, None).await
+            connect_upstream_websocket(&request, &handshake, &came, false, &direct, None).await
         else {
             panic!("the certificate is taken");
         };
@@ -17601,7 +17606,7 @@ mod tests {
             "TLS handshake failed: invalid peer certificate: UnknownIssuer"
         );
         let Ok(connected) =
-            connect_upstream_websocket(&request, &handshake, true, &direct, None).await
+            connect_upstream_websocket(&request, &handshake, &came, true, &direct, None).await
         else {
             panic!("the WebSocket does not open");
         };

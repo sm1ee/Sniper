@@ -647,8 +647,38 @@ async fn the_row_says_which_headers_connection_kept_from_the_server() {
         assert_eq!(origin.request(path).await, wanted);
         let mut notes = record_for(&state, path).await.notes;
         notes.retain(|note| note.starts_with("Not sent"));
-        let wanted = "Not sent: X-Foo. The Connection header names it, so it was for the proxy alone.";
+        let wanted =
+            "Not sent: X-Foo. The Connection header names it, so it was for the proxy alone.";
         assert_eq!(notes, vec![wanted; said.into()]);
+    }
+}
+
+// The handshake is written from the row, which has text alone: a byte that is not
+// UTF-8 went out as U+FFFD, where a page has it as the client wrote it.
+#[tokio::test]
+async fn an_upgrade_keeps_the_bytes_that_are_not_utf_8() {
+    let origin = origin().await;
+    let (state, proxy) = start_proxy("wire-upgrade-bytes").await;
+    let target = origin.addr;
+    let own = b"X-L: caf\xe9\r\nx-l: caf\xe8\r\nCookie: a=\xe9\r\nX-Word: caf\xc3\xa9\r\n";
+    for (path, added) in [("/own", ""), ("/rule", "X-New: 1\r\n")] {
+        if !added.is_empty() {
+            name_rule(&state, "", added.trim_end()).await;
+        }
+        let line = format!("GET http://{target}{path} HTTP/1.1\r\nHost: {target}\r\n");
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let mut stream = TcpStream::connect(proxy).await.unwrap();
+        let sent = [line.as_bytes(), own, upgrade.as_bytes(), b"\r\n"].concat();
+        stream.write_all(&sent).await.unwrap();
+        origin.request(path).await;
+        let came = origin.seen.lock().unwrap().pop().unwrap();
+        let line = format!("GET {path} HTTP/1.1\r\nHost: {target}\r\n");
+        let wanted = [line.as_bytes(), own, upgrade.as_bytes(), added.as_bytes()];
+        let wanted = [&wanted.concat()[..], b"\r\n"].concat();
+        assert_eq!(
+            came.escape_ascii().to_string(),
+            wanted.escape_ascii().to_string()
+        );
     }
 }
 

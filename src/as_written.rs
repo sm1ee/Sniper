@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Version};
 
 use crate::{
     model::{EditableRequest, HeaderRecord},
@@ -48,6 +48,7 @@ impl AsWritten {
             &format!("{method} {target} {version:?}"),
             &request.headers,
             unspaced,
+            &HeaderMap::new(),
         );
         let signs_in = chain.map(|(chain, _)| chain).filter(|chain| {
             !chain.username.is_empty() && named(&request.headers, "proxy-authorization").is_none()
@@ -86,16 +87,31 @@ impl AsWritten {
 
 /// A request line and the headers after it as they are written, up to where more
 /// of them or the empty line can follow. `unspaced` has the places of those that
-/// were typed without a space after the colon, which no `HeaderRecord` says.
-pub(crate) fn head(line: &str, headers: &[HeaderRecord], unspaced: &[usize]) -> Vec<u8> {
+/// were typed without a space after the colon, which no `HeaderRecord` says. Nor
+/// does one say a byte that is not UTF-8, so a value that is still the one that
+/// `came` from a client goes out as that.
+pub(crate) fn head(
+    line: &str,
+    headers: &[HeaderRecord],
+    unspaced: &[usize],
+    came: &HeaderMap,
+) -> Vec<u8> {
+    let mut came: Vec<_> = came.iter().collect();
     let mut bytes = format!("{line}\r\n").into_bytes();
     for (place, HeaderRecord { name, value }) in headers.iter().enumerate() {
         let colon = match unspaced.contains(&place) {
             true => ":",
             false => ": ",
         };
-        for part in [name, colon, value, "\r\n"] {
-            bytes.extend_from_slice(part.as_bytes());
+        let is_it = |(its, raw): &(&HeaderName, &HeaderValue)| {
+            name.eq_ignore_ascii_case(its.as_str())
+                && String::from_utf8_lossy(raw.as_bytes()) == *value
+        };
+        // Two of one name can look the same here: each goes out once.
+        let raw = came.iter().position(is_it).map(|at| came.remove(at).1);
+        let value = raw.map_or(value.as_bytes(), HeaderValue::as_bytes);
+        for part in [name.as_bytes(), colon.as_bytes(), value, b"\r\n"] {
+            bytes.extend_from_slice(part);
         }
     }
     bytes

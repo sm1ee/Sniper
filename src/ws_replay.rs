@@ -418,8 +418,16 @@ impl WsReplayStore {
             async move {
                 let name = websocket_name_at_address(&server, &handshake);
                 let name = name.as_deref();
-                let opened =
-                    open_upstream_websocket(&server, &handshake, upstream_insecure, &proxy, name);
+                // No client sent it.
+                let came = Default::default();
+                let opened = open_upstream_websocket(
+                    &server,
+                    &handshake,
+                    &came,
+                    upstream_insecure,
+                    &proxy,
+                    name,
+                );
                 match opened.await {
                     Ok(connected) => {
                         drop(log_in);
