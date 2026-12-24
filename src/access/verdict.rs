@@ -60,9 +60,10 @@ pub(super) fn judge(
         return (Unclear, Some(why.sentence()));
     }
     let by_itself: Option<Vec<_>> = in_body(&own).map(|change| change.range.clone()).collect();
-    let Some(by_itself) = by_itself else {
+    let Some(mut by_itself) = by_itself else {
         return (Unclear, Some(OWN_DIFFER));
     };
+    let mut own = in_body(&own).filter(|change| !change.noise).count();
     let body = text(owner.response.as_ref());
     let units: Vec<u16> = body.iter().flat_map(|body| body.encode_utf16()).collect();
     let (mut left, mut differs) = (Vec::new(), false);
@@ -79,6 +80,12 @@ pub(super) fn judge(
         let touches = |own: &Range<usize>| own.start < range.end && range.start < own.end;
         differs |= !change.noise && !by_itself.iter().any(touches);
         left.push(range.clone());
+    }
+    // Some lists come in another order each time, and are the same data.
+    if (!left.is_empty() || own > 0) && is_reordered(body.as_deref(), other) {
+        (differs, own) = (false, 0);
+        left.clear();
+        by_itself.clear();
     }
     if differs {
         let body = body.as_deref().unwrap_or_default();
@@ -98,7 +105,6 @@ pub(super) fn judge(
         None => usize::MAX,
     };
     // A feed of other things each time is alike for all in its form alone.
-    let own = in_body(&own).filter(|change| !change.noise).count();
     match told {
         0 => (Unclear, Some("The answer says nothing")),
         _ if own > told => (Unclear, Some(OWN_DIFFER)),
@@ -121,6 +127,28 @@ fn holds(own: &Range<usize>, change: &Range<usize>) -> bool {
         true => own.start < change.start && change.end < own.end,
         false => own.start <= change.start && change.end <= own.end,
     }
+}
+
+/// Whether two bodies are the same JSON but for the order of what is in its lists.
+fn is_reordered(owner: Option<&str>, other: &TransactionRecord) -> bool {
+    fn in_order(mut value: Value) -> Value {
+        match &mut value {
+            Value::Array(items) => {
+                *items = items.drain(..).map(in_order).collect();
+                items.sort_by_cached_key(Value::to_string);
+            }
+            Value::Object(fields) => {
+                for field in fields.values_mut() {
+                    *field = in_order(field.take());
+                }
+            }
+            _ => {}
+        }
+        value
+    }
+    let read = |body: &str| serde_json::from_str(body).ok().map(in_order);
+    let owner = owner.and_then(read);
+    owner.is_some() && owner == text(other.response.as_ref()).and_then(|body| read(&body))
 }
 
 /// Whether a field says how long the answer took. Two answers have the same few
@@ -344,6 +372,12 @@ mod tests {
                 .map(|(id, title)| format!(r#"{{"id":{id},"title":"{title}","type":"product"}}"#));
             format!(r#"{{"code":"0000","items":[{}]}}"#, items.join(","))
         };
+        let list = |ids: &[u32]| {
+            let items = ids
+                .iter()
+                .map(|id| format!(r#"{{"id":{id},"name":"Thing {id}"}}"#));
+            format!(r#"{{"items":[{}]}}"#, items.collect::<Vec<_>>().join(","))
+        };
         let (token, other_token) = ("k3Jd82hfKs91LqPz7XcV0bNm", "Zp07Wq5rTy3Ua9Sd1Fg6HjKl");
         let shell = "<!doctype html><html><head><title>Shop</title></head><body>\
                      <noscript>You need JavaScript.</noscript><div id=root></div>\
@@ -524,6 +558,22 @@ mod tests {
                 "one number of their own",
                 [42, 42, 7]
                     .map(|left| json(200, &format!(r#"{{"code":"0000","balance":{left}}}"#))),
+                Different,
+            ),
+            (
+                "the same list in another order",
+                [[1, 2, 3], [2, 3, 1], [3, 1, 2]].map(|ids| json(200, &list(&ids))),
+                Same,
+            ),
+            (
+                "a longer one that is shuffled each time",
+                [[1, 2, 3, 4, 5], [5, 3, 1, 4, 2], [4, 5, 2, 1, 3]]
+                    .map(|ids| json(200, &list(&ids))),
+                Same,
+            ),
+            (
+                "a list that has one of theirs",
+                [[1, 2, 3], [2, 3, 1], [3, 1, 9]].map(|ids| json(200, &list(&ids))),
                 Different,
             ),
             (
