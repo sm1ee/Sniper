@@ -2496,7 +2496,7 @@
           </div>
           <div class="sd-card">
             <div class="sd-card-head">
-              <span><strong>Results</strong> <span class="sd-meta-text">${state.scanRunning ? "running" : "completed"} · ${state.scanSent} of ${state.scanTotal} sent · ${state.scanResults.length} matched</span></span>
+              <span><strong>Results</strong> <span class="sd-meta-text">${esc(state.scanTargets.trim() || "https://admin.example.com")}</span></span>
               <button type="button" class="sd-btn${state.scanMatchedOnly ? " is-primary" : ""}" data-act="toggle-scan-matched">Matched only</button>
             </div>
             <div class="sd-table-wrap">

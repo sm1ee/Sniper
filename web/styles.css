@@ -11631,6 +11631,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 /* Templates | Results, there only once a scan has results to show. */
 .templates-views { display: flex; gap: 4px; }
 .templates-results-title { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.templates-results-note:not(:empty) { padding: 4px 12px; border-bottom: 1px solid var(--line); font-size: var(--font-sm); }
 .templates-shell .secondary-action.active { color: var(--point-text, var(--point)); border-color: var(--point-border); background: var(--point-soft); }
 .templates-results-table th[data-result-sort="status"] { width: 64px; }
 .templates-results-table th[data-result-sort="method"] { width: 72px; }

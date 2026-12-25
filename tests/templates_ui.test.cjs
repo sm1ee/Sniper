@@ -195,8 +195,8 @@ test("previews and jobs read as what was or will be sent", () => {
     "Sends 3 requests from 1 template to https://app.example.com. Left out: 2 OAST templates (no Interactsh server).",
   );
   assert.equal(
-    templates.jobLine({ status: "running", sent: 10, planned: 20, matched: 1, failed: 2, blocked: 0 }),
-    "running · 10 of 20 sent · 1 matched · 2 failed",
+    templates.jobCounts({ sent: 10, planned: 20, matched: 1, failed: 2, blocked: 0 }),
+    "10 of 20 sent · 1 matched · 2 failed",
   );
 });
 
@@ -260,7 +260,7 @@ test("the Scan tool is registered where the UI and the server keep their tool li
   assert.match(app, /const IMPLEMENTED_TOOLS = new Set\(\[[^\]]*"templates"/);
   assert.match(settings, /const ACTIVE_TOOL_OPTIONS: &\[&str\] = &\[[^\]]*"templates"/);
   for (const id of ["Status", "Progress", "ProgressBar", "Download", "Check", "Import", "ImportFile", "Notice", "ScopeNote",
-    "More", "Switch", "ImportMenu", "Views", "ResultsHead", "ResultsRows", "ResultsTitle", "ResultsMatched", "ResultsStop",
+    "More", "Switch", "ImportMenu", "Views", "ResultsHead", "ResultsRows", "ResultsTitle", "ResultsNote", "ResultsMatched", "ResultsStop",
     "ScanKeepAll", "AutoOptions",
     "Search", "Severity", "Support", "EnableShown", "DisableShown", "Meta", "Rows", "Detail",
     "PageMeta", "Previous", "Next", "ScanTargets", "ScanSelection", "ScanRisks", "ScanRate", "ScanDelay", "ScanConcurrency",

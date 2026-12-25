@@ -21,11 +21,35 @@ test('Matched only describes the recent log when an older retained match has rol
   await openJob(f, job);
   assert.equal(f.get('ResultsRows').children.length, 200);
   f.get('ResultsMatched').dispatch('click');
-  assert.match(f.get('ResultsTitle').textContent, /201 of 201 sent · 1 matched/);
+  assert.match(f.get('ScanJobs').children[0].children[1].textContent, /201 of 201 sent · 1 matched/);
   assert.equal(f.get('ResultsRows').children[0].children[0].textContent, 'No matches in the recent request log.');
   assert.equal(job.results[0].record_id, 'retained-record', 'the retained match is not discarded');
   f.get('ResultsMatched').dispatch('click');
   assert.equal(f.get('ResultsRows').children.length, 200);
+  f.controller.dispose();
+});
+
+test('a scan has no pane before a request is chosen, and says beside the table what went wrong', async () => {
+  const f = await fixture();
+  const job = { ...scan('quiet-job', 'session-a', 'completed'), auto: false, library: 'v10.5.2', rate: 10, concurrency: 4, max_requests: 10000, allow_risks: ['intrusive'], history: 'all',
+    recent: [{ at: '0', template_id: 'example-template', method: 'GET', url: 'https://quiet-job.example.com/', error: 'timeout', ms: 1 }] };
+  await openJob(f, job);
+  assert.equal(f.get('Detail').hidden, true);
+  assert.equal(f.get('ResultsTitle').textContent, 'https://quiet-job.example.com', 'the counts are on the card');
+  assert.deepEqual(f.get('ResultsNote').children, []);
+  const facts = f.get('ScanJobs').children[0].title;
+  for (const fact of ['Manual scan', 'v10.5.2', '10 a second', 'limit 10,000', 'Allowed risks: intrusive', 'every request']) assert.ok(facts.includes(fact), fact);
+  assert.equal(f.get('ResultsTitle').title, facts);
+
+  f.get('ResultsRows').dispatch('click', { target: inside(f.get('ResultsRows').children[0]) });
+  assert.equal(f.get('Detail').hidden, false);
+  f.get('Detail').dispatch('click', { target: inside({ dataset: { detailClose: '' } }) });
+  assert.equal(f.get('Detail').hidden, true);
+
+  Object.assign(job, { warnings: ['1 template was not sent.'], skipped_targets: ['https://down.example.com'], redirects_not_followed: 2 });
+  f.runTimers(); await f.controller.syncSession(); await settle();
+  assert.deepEqual(f.get('ResultsNote').children.map((line) => line.textContent),
+    ['1 template was not sent.', 'Not sent to https://down.example.com', '2 redirects not followed']);
   f.controller.dispose();
 });
 
