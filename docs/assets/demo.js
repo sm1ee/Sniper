@@ -2323,14 +2323,14 @@
       if (state.mapSub === "flow") {
         const flowGroups = [
           {
-            title: "Page load www.example.com/products/42",
+            title: "www.example.com/products/42",
             steps: [
               { dt: "+0ms", method: "GET", host: "api.example.com", path: "/v1/products/42", status: 200, txId: 18, redirect: false },
               { dt: "+0.2s", method: "GET", host: "api.example.com", path: "/v1/reviews?product_id=42", status: 200, txId: 20, redirect: false },
             ],
           },
           {
-            title: "Page load www.example.com/login",
+            title: "www.example.com/login",
             steps: [
               { dt: "+1.1s", method: "GET", host: "www.example.com", path: "/login → auth.example.org/authorize", status: 302, txId: 24, redirect: true },
               { dt: "+1.3s", method: "GET", host: "auth.example.org", path: "/authorize?client_id=shop", status: 200, txId: 26, redirect: false },
@@ -2339,7 +2339,7 @@
             ],
           },
           {
-            title: "Page load www.example.com/account",
+            title: "www.example.com/account",
             steps: [
               { dt: "+3.2s", method: "GET", host: "api.example.com", path: "/v1/me", status: 200, txId: 34, redirect: false },
               { dt: "+3.5s", method: "POST", host: "api.example.com", path: "/v1/cart", status: 201, txId: 38, redirect: false },
