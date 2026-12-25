@@ -11623,8 +11623,8 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .templates-results-table tbody tr[data-result-key] { cursor: pointer; }
 .templates-request-url { font-family: var(--mono); }
 .templates-request-error { color: var(--danger); }
-.templates-results-table .templates-matched td { color: var(--point-text, var(--point)); }
-.templates-match-mark { text-align: center; }
+.templates-results-table tr:not(.templates-matched) > td:not(.templates-request-error) { color: var(--text-dim); }
+.templates-results-table .templates-match-mark { color: var(--point-text, var(--point)); text-align: center; }
 /* A scan's card is the way to its results. */
 .templates-job { cursor: pointer; }
 .templates-job:hover { background: color-mix(in srgb, var(--text) 4%, transparent); }
