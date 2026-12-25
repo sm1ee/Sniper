@@ -7968,10 +7968,8 @@ button.utility-button.replay-tab-add {
 .findings-badge.hidden { display: none; }
 
 /* Not read yet: the room of two digits, so that the tabs after it stay. */
-#findingsBadge:empty {
-  min-width: calc(2ch + 12px);
-  visibility: hidden;
-}
+#findingsBadge:empty { visibility: hidden; }
+#findingsBadge:empty::before { content: "00"; }
 
 /* A count like any other, until one of them is Critical or High. */
 #findingsBadge:not(.severe) {
