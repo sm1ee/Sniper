@@ -2157,17 +2157,20 @@ fn close_restored_open_responses(records: &mut [TransactionRecord]) {
 }
 
 fn close_restored_open_websockets(records: &mut [WebSocketSessionRecord]) -> bool {
-    let closed_at = Utc::now();
     let mut changed = false;
     for record in records {
         if record.closed_at.is_none() {
-            record.duration_ms.get_or_insert_with(|| {
-                closed_at
-                    .signed_duration_since(record.started_at)
-                    .num_milliseconds()
-                    .max(0) as u64
-            });
-            record.closed_at = Some(closed_at);
+            // It ended while nothing ran here. Its last frame is the last that is
+            // known of it, and one without a frame has no duration to show.
+            let last = record.frames.last().map(|frame| frame.captured_at);
+            if let Some(last) = last {
+                record.duration_ms.get_or_insert_with(|| {
+                    last.signed_duration_since(record.started_at)
+                        .num_milliseconds()
+                        .max(0) as u64
+                });
+            }
+            record.closed_at = Some(last.unwrap_or(record.started_at));
             record
                 .notes
                 .push("Sniper restarted before this WebSocket session was closed.".to_string());
@@ -8134,11 +8137,47 @@ mod tests {
 
         let restored = &records[0];
         assert!(restored.closed_at.is_some());
-        assert!(restored.duration_ms.unwrap_or_default() >= 5_000);
         assert!(restored
             .notes
             .iter()
             .any(|note| note.contains("restarted before this WebSocket session was closed")));
+    }
+
+    // Sniper can be started again days after it was killed.
+    #[test]
+    fn a_websocket_that_a_restart_closed_ended_with_its_last_frame() {
+        let started_at = Utc::now() - ChronoDuration::days(1);
+        let frame = |seconds: i64| {
+            serde_json::json!({
+                "captured_at": started_at + ChronoDuration::seconds(seconds),
+                "direction": "server_to_client", "kind": "text",
+            })
+        };
+        let open = |frames: serde_json::Value| {
+            serde_json::from_value::<WebSocketSessionRecord>(serde_json::json!({
+                "id": Uuid::new_v4(), "started_at": started_at, "closed_at": null,
+                "duration_ms": null, "scheme": "wss", "host": "example.com",
+                "path": "/ws", "status": 101, "response": null, "frames": frames, "notes": [],
+                "request": MessageRecord::from_headers_and_body(&http::HeaderMap::new(), &[], 1024),
+            }))
+            .unwrap()
+        };
+        let mut records = [
+            open(serde_json::json!([frame(1), frame(6)])),
+            open(serde_json::json!([])),
+        ];
+        assert!(super::close_restored_open_websockets(&mut records));
+        let [spoke, silent] = records;
+        let end = started_at + ChronoDuration::seconds(6);
+        assert_eq!(
+            (spoke.closed_at, spoke.duration_ms),
+            (Some(end), Some(6_000))
+        );
+        assert_eq!(
+            (silent.closed_at, silent.duration_ms),
+            (Some(started_at), None)
+        );
+        assert!(!super::close_restored_open_websockets(&mut [spoke, silent]));
     }
 
     #[tokio::test]
