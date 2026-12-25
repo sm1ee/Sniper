@@ -34,6 +34,8 @@ test("the response's foot says how long the exchange took", () => {
 
 test("over a response there is no status, time or type, in Replay or the Fuzzer", () => {
   assert.doesNotMatch(appSource, /replayResponseMeta\.textContent = \[\s*`\$\{formatStatus/);
-  assert.equal((appSource.match(/els\.replayResponseMeta\.textContent = "";\s*\/\/ The response says its status/g) || []).length, 2);
+  const written = appSource.match(/els\.replayResponseMeta\.textContent = [^;]*;/g) || [];
+  assert.ok(written.length);
+  for (const line of written) assert.match(line, /= (?:""|"Loading session…"|shown \? REPLAY_REQUEST_CHANGED : "");$/);
   assert.doesNotMatch(appSource, /fuzzerDetailResponseMeta\.textContent = `\$\{record\.status/);
 });
