@@ -704,10 +704,11 @@ test('an authentication server is Auth, and an origin serving pages and API data
   assert.deepEqual(roles(idp), ['auth']);
 });
 
-test('only an error or the first load shows above the map; counts sit under Limits', async () => {
+test('only an error shows above the map, and the first load says one line in it; counts sit under Limits', async () => {
   const f = fixture();
   const reading = f.controller.refresh();
-  assert.equal(f.els.alert.textContent, 'Loading retained HTTP metadata…');
+  assert.equal(f.els.alert.textContent, '', 'a bar that goes again moves the map');
+  assert.equal(f.els.canvas.innerHTML, '<div class="service-map-empty is-loading" role="status"><h3>Reading captured requests…</h3></div>');
   f.requests.at(-1).resolve(response(snapshot(relatedOrigins()))); await reading;
   assert.equal(f.els.alert.textContent, '');
   assert.match(f.els.status.textContent, /requests read/, 'the full status stays under Limits');

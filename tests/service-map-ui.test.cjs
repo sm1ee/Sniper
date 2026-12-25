@@ -266,7 +266,7 @@ for (const boundary of ['reset', 'disconnect']) test(`${boundary} clears pending
 });
 test('refresh progress change preserves initial loading, stale summary and failure semantics', async () => {
   const f = fixture(); const initial = f.controller.refresh();
-  assert.equal(f.els.status.textContent, 'Loading retained HTTP metadata…');
+  assert.equal(f.els.status.textContent, 'Reading captured requests…');
   f.requests.at(-1).resolve(response(snapshot())); await initial;
   f.controller.markDirty(); const stale = f.els.status.textContent;
   assert.match(stale, /HTTP changed: counts are from the previous snapshot/);
@@ -2289,6 +2289,8 @@ test('Fit is safe for empty, one-origin, and dense maps and never changes displa
 test('a map without an origin has no foot, which holds the zoom', async () => {
   const f = fixture(); f.els.linkKinds.parentElement = node();
   const hidden = () => f.els.linkKinds.parentElement.classList.contains('hidden');
+  const reading = f.controller.refresh(); assert.equal(hidden(), true, 'the foot comes with the map');
+  f.requests.at(-1).resolve(response(snapshot())); await reading; assert.equal(hidden(), false);
   await f.load(snapshot([])); assert.equal(hidden(), true);
   await f.load(); assert.equal(hidden(), false);
 });

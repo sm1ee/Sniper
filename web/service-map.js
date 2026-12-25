@@ -2091,7 +2091,7 @@
     function updateZoomControls() {
       const available = zoomAvailable();
       // Nothing to zoom and no line to name on a map without an origin.
-      const empty = !!state.snapshot && !state.snapshot.origins.length;
+      const empty = !state.snapshot?.origins.length;
       els.linkKinds?.parentElement?.classList?.toggle("hidden", empty);
       if (els.zoomOut) els.zoomOut.disabled = !available || state.zoomScale <= ZOOM_LIMITS.min;
       if (els.zoomIn) els.zoomIn.disabled = !available || state.zoomScale >= ZOOM_LIMITS.max;
@@ -3736,7 +3736,7 @@
       if (!els.status) return;
       const snapshot = state.snapshot?.snapshot;
       let status = "Open a session to view its retained history.";
-      if (state.loading && !snapshot) status = "Loading retained HTTP metadata…";
+      if (state.loading && !snapshot) status = "Reading captured requests…";
       if (snapshot) {
         status = `${count(snapshot.considered_rows).toLocaleString()} of ${count(snapshot.retained_rows).toLocaleString()} requests read`;
         if (snapshot.complete !== true) status += ` · Incomplete: ${array(snapshot.stopped_by).join(", ") || "projection bounds reached"}`;
@@ -3761,12 +3761,10 @@
         ? `${state.error} Automatic refresh paused. ${snapshot ? "Showing the previous snapshot as stale; use Reload to retry." : "Use Reload to retry."}` : state.error;
       if (activeInspectionsBlocked()) status += ` · ${INACTIVE_SESSION_NOTICE}`;
       els.status.textContent = error ? `${error}${snapshot ? ` ${status}` : ""}` : status;
-      // Above the map, only what needs attention: an error, the first load, or
-      // that products may still be missing. Counts, coverage and windows stay
-      // under Details.
+      // Above the map, only what needs attention: an error, or that products
+      // may still be missing. Counts, coverage and windows stay under Limits.
       if (els.alert) {
-        const alert = error || (state.loading && !snapshot ? "Loading retained HTTP metadata…"
-          : snapshot && state.waitingBodies ? `Reading responses… ${state.waitingBodies.toLocaleString()} left` : "");
+        const alert = error || (snapshot && state.waitingBodies ? `Reading responses… ${state.waitingBodies.toLocaleString()} left` : "");
         els.alert.textContent = alert;
         els.alert.classList.toggle("hidden", !alert);
         els.alert.classList.toggle("service-map-error", !!state.error);
@@ -3954,7 +3952,7 @@
           return;
         }
         const loading = state.loading && !state.snapshot, filtered = count(state.snapshot?.snapshot.filtered_rows) || state.query || state.scopeOnly || state.productId || state.productVersion;
-        replace(els.canvas, `<div class="service-map-empty">${loading ? '<span class="service-map-loading" aria-hidden="true"><span></span><span></span></span>' : ""}<h3>${loading ? "Loading service origins…" : state.error && !state.snapshot ? "Service map unavailable" : filtered ? "No matching origins" : "No requests yet"}</h3>${filtered && !loading ? "<p>Change the origin search, the filters or In scope.</p>" : ""}</div>`);
+        replace(els.canvas, `<div class="service-map-empty${loading ? ' is-loading" role="status' : ""}"><h3>${loading ? "Reading captured requests…" : state.error && !state.snapshot ? "Service map unavailable" : filtered ? "No matching origins" : "No requests yet"}</h3>${filtered && !loading ? "<p>Change the origin search, the filters or In scope.</p>" : ""}</div>`);
         els.graphBounds.textContent = ["0 matching origins", untyped ? `${untyped} with no typed response hidden` : "", stages.queryHidden ? `${stages.queryHidden} hidden by query` : "", stages.productHidden ? `${stages.productHidden} hidden by products/versions` : "", state.anchorOrigin ? "Direct relations will resume after a fresh snapshot verifies the pinned origin." : state.modeNotice, selectionNotice].filter(Boolean).join(" · ");
         return;
       }
