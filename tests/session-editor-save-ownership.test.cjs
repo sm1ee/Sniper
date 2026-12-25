@@ -208,15 +208,15 @@ for (const kind of ['scope', 'rules']) {
     f.success(0); assert.notEqual(await saving, false); assert.equal(f.toasts.length, 0);
   });
 }
-for (const changed of [false, true]) test(`rules: Delete ${changed ? 'preserves a later edit without false success' : 'retains its normal success feedback'}`, async () => {
+for (const changed of [false, true]) test(`rules: Delete ${changed ? 'keeps a later edit, not saved yet' : 'retains its normal success feedback'}`, async () => {
   const f = fixture('rules'); f.state.matchReplaceRules.unshift({ ...f.rule, id: 'synthetic-deleted' });
+  f.state.matchReplaceSavedRules = f.state.matchReplaceRules.map(rule => ({ ...rule }));
   f.state.selectedMatchReplaceRuleId = 'synthetic-deleted'; const deleting = f.context.deleteSelectedMatchReplaceRule();
   assert.equal(f.state.matchReplaceDraftVersion, 1);
   assert.equal(JSON.parse(f.requests[0].options.body).rules.every(rule => !rule.enabled && !rule.search && !rule.replace), true);
   if (changed) f.edit(true);
   f.success(0); await deleting; assert.equal(f.toasts.length, 1);
-  if (changed) { assert.match(f.toasts[0][0], earlierSaveMessage); assert.equal(f.draft(), true); assert.equal(f.dirty(), true); }
-  else assert.equal(f.toasts[0][0], 'Rule deleted');
+  assert.equal(f.toasts[0][0], 'Rule deleted'); assert.equal(f.draft(), changed); assert.equal(f.dirty(), changed);
 });
 // One click took the rule for good.
 test('rules: Undo puts a deleted rule back in its place and saves it', async () => {
@@ -242,10 +242,28 @@ test('rules: Undo leaves a rule that was not saved yet unsaved', async () => {
   const f = fixture('rules'), typed = { ...f.rule, id: 'synthetic-typed', search: 'half ty' };
   f.state.matchReplaceSavedRules = [{ ...f.rule }];
   f.state.matchReplaceRules.unshift(typed); f.state.selectedMatchReplaceRuleId = typed.id;
-  const deleting = f.context.deleteSelectedMatchReplaceRule(); f.success(0); await deleting;
+  await f.context.deleteSelectedMatchReplaceRule();
+  assert.equal(f.state.matchReplaceDirty, false);
   await f.toasts[0][2]();
-  assert.equal(f.requests.length, 1); assert.equal(f.state.matchReplaceDirty, true);
+  assert.equal(f.requests.length, 0, 'the server never had it'); assert.equal(f.state.matchReplaceDirty, true);
   assert.equal(f.state.matchReplaceRules[0].search, 'half ty');
+});
+// Undo put the edit back unsaved, and the rule that was saved was gone.
+test('rules: Undo of an edited rule brings back the saved one, with the edit unsaved', async () => {
+  const f = fixture('rules'), saved = { ...f.rule, id: 'synthetic-deleted', search: 'saved' };
+  const half = { ...f.rule, id: 'synthetic-half', search: 'or' };
+  const sent = () => JSON.parse(f.requests.at(-1).options.body).rules.map(rule => rule.search);
+  f.state.matchReplaceSavedRules = [{ ...f.rule }, saved];
+  f.state.matchReplaceRules = [half, { ...f.rule }, { ...saved, search: 'edited' }]; f.state.selectedMatchReplaceRuleId = saved.id;
+  const deleting = f.context.deleteSelectedMatchReplaceRule();
+  assert.deepEqual(sent(), [''], 'the other rule that is half typed stays here');
+  f.success(0); await deleting;
+  assert.deepEqual(Array.from(f.state.matchReplaceRules, rule => rule.search), ['or', '']); assert.equal(f.dirty(), true);
+  const undoing = f.toasts[0][2]();
+  assert.deepEqual(sent(), ['', 'saved']);
+  f.success(1, [{ ...f.rule }, saved]); await undoing;
+  assert.deepEqual(Array.from(f.state.matchReplaceRules, rule => rule.search), ['or', '', 'edited']);
+  assert.deepEqual(Array.from(f.state.matchReplaceSavedRules, rule => rule.search), ['', 'saved']); assert.equal(f.dirty(), true);
 });
 for (const changed of [false, true]) test(`scope: ordinary loader ${changed ? 'ignores a prior generation' : 'retains its existing manual read behavior'}`, async () => {
   const f = fixture('scope'); f.state.targetScopeDirty = false;

@@ -9584,6 +9584,7 @@ async function adoptNewerMatchReplaceRules(response, write) {
   return true;
 }
 
+// With `rules` it saves that list, and what is typed in the editor stays unsaved.
 async function saveMatchReplaceRules(options = {}) {
   const sessionId = options.sessionId || currentSessionId();
   if (!sessionId) return;
@@ -9596,7 +9597,8 @@ async function saveMatchReplaceRules(options = {}) {
   }
   const draftVersion = state.matchReplaceDraftVersion || 0;
   const submittedRules = JSON.stringify(state.matchReplaceRules);
-  const payload = matchReplaceRulesPayload(JSON.parse(submittedRules));
+  const payload = matchReplaceRulesPayload(JSON.parse(options.rules ? JSON.stringify(options.rules) : submittedRules));
+  const before = state.matchReplaceSavedRules;
   const write = beginMatchReplaceWrite(payload);
   try {
     const response = await fetch(sessionWritePath("/api/match-replace", sessionId, options), {
@@ -9609,6 +9611,11 @@ async function saveMatchReplaceRules(options = {}) {
     const rules = readMatchReplaceRules(await response.json());
     if (sessionId !== currentSessionId() || !matchReplaceWriteIsCurrent(write)) return false;
     acknowledgeMatchReplaceRules(write, rules);
+    if (options.rules) {
+      putRuleEditsOnTop(state.matchReplaceRules, before, rules);
+      renderMatchReplaceRules();
+      return true;
+    }
     // Acknowledged server state is distinct from a newer unsaved editor draft.
     if (draftVersion !== (state.matchReplaceDraftVersion || 0)
       || write.token !== state.matchReplaceSaveToken
@@ -23505,13 +23512,15 @@ async function deleteSelectedMatchReplaceRule() {
   const index = state.matchReplaceRules.findIndex((rule) => rule.id === state.selectedMatchReplaceRuleId);
   if (index < 0) return;
   const rule = state.matchReplaceRules[index];
-  const unsaved = matchReplaceRuleUnsaved(rule);
+  const savedIndex = state.matchReplaceSavedRules.findIndex((item) => item.id === rule.id);
+  const savedRule = state.matchReplaceSavedRules[savedIndex];
   state.matchReplaceRules = state.matchReplaceRules.filter((rule) => rule.id !== state.selectedMatchReplaceRuleId);
   state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
   state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
+  state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
   renderMatchReplaceRules();
-  const saved = await saveMatchReplaceRules();
-  if (saved === false) return;
+  // Neither Delete nor Undo saves what is typed in a rule, this one or another.
+  if (savedRule && await saveMatchReplaceRules({ rules: state.matchReplaceSavedRules.filter((item) => item !== savedRule) }) === false) return;
   showActionToast("Rule deleted", "Undo", async () => {
     if (sessionId !== currentSessionId()) throw new Error("The rule was not restored: it is in another session.");
     if (state.matchReplaceRules.some((item) => item.id === rule.id)) return;
@@ -23522,7 +23531,10 @@ async function deleteSelectedMatchReplaceRule() {
     state.matchReplaceDirty = true;
     state.matchReplaceEditorSessionId = sessionId;
     renderMatchReplaceRules();
-    if (!unsaved) await saveMatchReplaceRules();
+    if (!savedRule) return;
+    const rules = [...state.matchReplaceSavedRules];
+    rules.splice(savedIndex, 0, savedRule);
+    await saveMatchReplaceRules({ rules });
   }, "toast-success", 8000);
 }
 
