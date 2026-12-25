@@ -46,10 +46,9 @@ function fixture(overrides = {}) {
   for (const key of ["displaySettingsModal", "filterModal", "curlImportModal", "wsFrameContextMenu"]) {
     els[key].classList.add("hidden");
   }
-  const row = element(), bubble = element();
+  const row = element();
   row.classList.add("frame-selected");
-  bubble.classList.add("ws-frame-bubble", "selected");
-  els.websocketFramesBody.children = [row, bubble];
+  els.websocketFramesBody.children = [row];
   document.activeElement = opener;
   document.querySelector = () => elsewhere;
   const state = {
@@ -115,14 +114,13 @@ function fixture(overrides = {}) {
     for (const handler of keydownHandlers) handler(event);
     return event;
   }
-  return { state, context, els, document, opener, elsewhere, element, row, bubble, calls, key };
+  return { state, context, els, document, opener, elsewhere, element, row, calls, key };
 }
 
 function assertFrameUnchanged(f) {
   assert.equal(f.state.selectedFrameIdx, 7);
   assert.equal(f.els.frameDetailPanel.classList.contains("hidden"), false);
   assert.equal(f.row.classList.contains("frame-selected"), true);
-  assert.equal(f.bubble.classList.contains("selected"), true);
   assert.deepEqual(f.calls, []);
 }
 
@@ -132,7 +130,6 @@ function assertFrameClosed(f) {
   assert.equal(f.els.frameDetailPanel.classList.contains("hidden"), true);
   assert.equal(f.els.frameDetailResizer.classList.contains("hidden"), true);
   assert.equal(f.row.classList.contains("frame-selected"), false);
-  assert.equal(f.bubble.classList.contains("selected"), false);
   assert.deepEqual(f.calls, []);
 }
 

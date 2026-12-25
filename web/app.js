@@ -1063,7 +1063,7 @@ for (const id of `
   contextMenuNotes contextMenuNotesSection contextMenuNotesDivider tryAroundButton wsFrameContextMenu
   httpReplayToolbar httpReplayWorkbench wsReplayPanel wsSchemeSelect wsHostInput wsPortInput
   wsPathInput wsConnectButton wsStatusBar wsStatusIndicator wsStatusText wsMessageEditor
-  wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameCount wsFrameDetailPath
+  wsSendButton wsMessageType wsHandshakeHeaders wsHandshakeNotes wsFrameList wsFrameDetailPath
   wsFrameDetail wsFrameDetailClose wsFrameDetailTitle wsFrameDetailView wsReplayPaneResizer wsReplayFrameResizer wsHandshakeLines
   wsHandshakeSearchInput wsHandshakeSearchMeta wsMessageHighlight findingsReqCM findingsResCM
   websocketHandshakeCM interceptRequestCM interceptResponseCM replayRequestCM fuzzerRequestCM
@@ -33943,7 +33943,6 @@ function hideFrameDetail() {
   state.selectedFrameIdx = null;
   els.frameDetailResizer.classList.add("hidden");
   els.frameDetailPanel.classList.add("hidden");
-  els.websocketFramesBody.querySelectorAll(".ws-frame-bubble.selected").forEach((r) => r.classList.remove("selected"));
   els.websocketFramesBody.querySelectorAll(".frame-selected").forEach((r) => r.classList.remove("frame-selected"));
 }
 
@@ -37449,7 +37448,6 @@ function renderWsFrameList() {
 
   const frames = getWsReplayFrames(tab);
   tab.wsFrames = frames;
-  els.wsFrameCount.textContent = frames.length ? `${frames.length} frame${frames.length === 1 ? "" : "s"}` : "";
   const previousFrameListScrollTop = els.wsFrameList.scrollTop;
   const wasNearBottom = els.wsFrameList.scrollHeight - els.wsFrameList.scrollTop - els.wsFrameList.clientHeight < 24;
   const hasSelectedFrame = tab.wsSelectedFrameIndex != null && tab.wsSelectedFrameIndex >= 0;
@@ -37471,24 +37469,26 @@ function renderWsFrameList() {
   const tailWindowUnpinned = !hasSelectedFrame && !hasPreferredFrameWindow;
   tab.wsFrameWindowStart = tailWindowUnpinned && windowAtTail ? null : frameWindow.start;
 
-  els.wsFrameList.innerHTML = renderedFrames.map((frame) => {
+  // The rows of Capture ▸ WebSocket. A kind is named where it is not plain text.
+  els.wsFrameList.innerHTML = `<table class="mini-table frame-table">
+    <thead><tr><th>#</th><th></th><th>Size</th><th>Time</th><th>Preview</th></tr></thead>
+    <tbody>${renderedFrames.map((frame) => {
     const isClient = frame.direction === "client_to_server";
-    const dirClass = isClient ? "client" : "server";
-    const dirLabel = isClient ? "you" : "server";
-    const selected = tab.wsSelectedFrameIndex === frame.index ? "selected" : "";
-    const rawBody = frame.body_encoding === "base64"
-      ? `[binary ${formatWsFrameSize(frame.body_size)}]`
-      : (frame.body || "").substring(0, 120);
+    const way = isClient ? "To the server" : "From the server";
+    const kind = frame.kind && frame.kind !== "text" ? `[${frame.kind}] ` : "";
+    const body = frame.body_encoding === "base64" ? "" : (frame.body || "").slice(0, WEBSOCKET_FRAME_ROW_PREVIEW_CHARS);
     const time = frame.captured_at
       ? new Date(frame.captured_at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })
       : "";
-    const size = formatWsFrameSize(frame.body_size);
 
-    return `<div class="ws-frame-bubble ${dirClass} ${selected}" data-frame-index="${frame.index}">
-      <div class="ws-frame-bubble-meta"><span>${dirLabel}</span><span>${size} · ${time}</span></div>
-      <div class="ws-frame-bubble-body">${escapeHtml(rawBody)}</div>
-    </div>`;
-  }).join("");
+    return `<tr class="history-row${tab.wsSelectedFrameIndex === frame.index ? " frame-selected" : ""}" data-frame-index="${frame.index}">
+      <td class="cell-narrow">${frame.index + 1}</td>
+      <td class="cell-narrow ${isClient ? "dir-client" : "dir-server"}"><span role="img" aria-label="${way}" title="${way}">${isClient ? "→" : "←"}</span></td>
+      <td class="cell-narrow">${formatWsFrameSize(frame.body_size)}</td>
+      <td class="cell-narrow">${time}</td>
+      <td class="cell-url">${escapeHtml(`${kind}${body}` || "(empty)")}</td>
+    </tr>`;
+  }).join("")}</tbody></table>`;
 
   if ((wasNearBottom && windowAtTail) || (tailWindowUnpinned && windowAtTail)) {
     els.wsFrameList.scrollTop = els.wsFrameList.scrollHeight;
@@ -37512,20 +37512,20 @@ function renderWsFrameList() {
 
   els.wsFrameList.onclick = (event) => {
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
-    const bubble = target?.closest(".ws-frame-bubble");
-    if (!bubble || !els.wsFrameList.contains(bubble)) return;
-    const idx = parseInt(bubble.dataset.frameIndex, 10);
+    const row = target?.closest(".history-row");
+    if (!row || !els.wsFrameList.contains(row)) return;
+    const idx = parseInt(row.dataset.frameIndex, 10);
     tab.wsSelectedFrameIndex = idx;
     scheduleWorkspaceStateSave();
-    els.wsFrameList.querySelectorAll(".ws-frame-bubble").forEach((node) => node.classList.remove("selected"));
-    bubble.classList.add("selected");
+    els.wsFrameList.querySelectorAll(".frame-selected").forEach((node) => node.classList.remove("frame-selected"));
+    row.classList.add("frame-selected");
     renderWsFrameDetail();
   };
   els.wsFrameList.ondblclick = (event) => {
     const target = event.target instanceof Element ? event.target : event.target?.parentElement;
-    const bubble = target?.closest(".ws-frame-bubble");
-    if (!bubble || !els.wsFrameList.contains(bubble)) return;
-    const idx = parseInt(bubble.dataset.frameIndex, 10);
+    const row = target?.closest(".history-row");
+    if (!row || !els.wsFrameList.contains(row)) return;
+    const idx = parseInt(row.dataset.frameIndex, 10);
     const frame = frames.find((item) => item.index === idx);
     if (frame && frame.direction === "client_to_server") {
       if (frame.preview_truncated) {

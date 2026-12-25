@@ -54,6 +54,24 @@ test("the handshake goes out as it is typed, and the tab says what Sniper change
   assert.equal(wsHandshakeNotes.textContent, "No Host header went out.");
 });
 
+test("the frames of a tab are the rows of Capture, and the arrow says the way", () => {
+  const frame = (index, direction, more) => ({ index, direction, kind: "text", body_encoding: "utf8", body: "", body_size: 4, ...more });
+  const frames = [frame(0, "server_to_client", { body: "<b>hi</b>" }), frame(1, "client_to_server", { body: "ping" }), frame(2, "server_to_client"),
+    frame(3, "client_to_server", { kind: "binary", body: "AAEC", body_encoding: "base64" }), frame(4, "server_to_client", { kind: "close", body: "1000" })];
+  const tab = { type: "websocket", wsSelectedFrameIndex: 1 }, wsFrameList = { scrollTop: 0, scrollHeight: 0, clientHeight: 0 };
+  const context = loadFunctions(["renderWsFrameList", "wsReplayRenderedFrameWindow", "formatWsFrameSize", "escapeHtml"], {
+    els: { wsFrameList }, getActiveReplayTab: () => tab, clearWsFrameListRender() {}, getWsReplayFrames: () => frames, renderWsFrameDetail() {},
+    WS_REPLAY_MAX_RENDERED_FRAMES: 1000, WEBSOCKET_FRAME_ROW_PREVIEW_CHARS: 160,
+  });
+  context.renderWsFrameList();
+  const rows = wsFrameList.innerHTML.split('<tr class="history-row').slice(1);
+  assert.deepEqual(rows.map((row) => row.startsWith(" frame-selected")), [false, true, false, false, false]);
+  assert.deepEqual(rows.map((row) => row.match(/aria-label="([^"]+)"[^>]*>(.)</).slice(1).join(" ")),
+    ["From the server ←", "To the server →", "From the server ←", "To the server →", "From the server ←"]);
+  assert.deepEqual(rows.map((row) => row.match(/cell-url">([^\n]*)<\/td>/)[1]),
+    ["&lt;b&gt;hi&lt;/b&gt;", "ping", "(empty)", "[binary] ", "[close] 1000"]);
+});
+
 test("a second click that follows at once does not close what the first opened", () => {
   const tab = { type: "websocket", wsStatus: "disconnected" };
   const f = setup(tab);

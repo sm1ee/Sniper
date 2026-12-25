@@ -4216,7 +4216,7 @@ input.switch-input:focus-visible {
 .session-table .history-row.selected > td,
 .fuzzer-result-selected > td,
 .recon-table tbody tr.recon-selected > td,
-.websocket-frames-column tr.frame-selected > td {
+.frame-table tr.frame-selected > td {
   background: var(--point-soft);
 }
 
@@ -6252,14 +6252,6 @@ button.target-path-item:focus-visible {
 
 .ws-frame-list {
   min-height: 80px;
-}
-
-.ws-frame-bubble.client {
-  border: 1px solid var(--point-border);
-}
-
-.ws-frame-bubble.server {
-  border: 1px solid var(--line);
 }
 
 .frame-detail-panel {
@@ -10284,59 +10276,20 @@ button.utility-button.replay-tab-add {
 
 .ws-frame-list {
   flex: 1;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 8px;
+  overflow: auto;
 }
+
+/* Not under the head that stays at the top. */
+.ws-frame-list .history-row {
+  scroll-margin-top: calc(var(--font-xs) + 18px);
+}
+
+.ws-frame-list :is(th, td):nth-child(1) { width: 48px; }
+.ws-frame-list :is(th, td):nth-child(3) { width: 72px; }
+.ws-frame-list :is(th, td):nth-child(4) { width: 76px; }
 
 .ws-frame-list .empty-copy {
   padding: 14px;
-}
-
-.ws-frame-bubble {
-  max-width: 85%;
-  padding: 6px 10px;
-  border-radius: 8px;
-  font-size: var(--font-xs);
-  font-family: var(--mono);
-  cursor: pointer;
-  word-break: break-all;
-  line-height: 1.4;
-  border: 1px solid transparent;
-  transition: border-color 0.15s;
-}
-
-.ws-frame-bubble.client {
-  align-self: flex-end;
-  background: color-mix(in srgb, var(--point) 10%, transparent);
-  border-color: var(--point-border);
-}
-
-.ws-frame-bubble.server {
-  align-self: flex-start;
-  background: rgba(255, 255, 255, 0.03);
-  border-color: var(--line);
-}
-
-.ws-frame-bubble:hover { border-color: var(--line-strong); }
-.ws-frame-bubble.selected { border-color: var(--point); background: var(--point-soft); }
-
-.ws-frame-bubble-meta {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: var(--font-xs);
-  color: var(--text-soft);
-  margin-bottom: 2px;
-}
-
-.ws-frame-bubble-body {
-  color: var(--text);
-  white-space: pre-wrap;
-  overflow: hidden;
-  max-height: 60px;
 }
 
 .ws-frame-detail {
