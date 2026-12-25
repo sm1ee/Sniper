@@ -41,3 +41,14 @@ test("a code font falls back to the system's coding font before a proportional o
     assert.equal(stack.at(-1), "monospace");
   }
 });
+
+// Their "…" stands at half height and looks like the "⋯" of a menu button.
+test("the ellipsis of the interface does not come from a Korean system font", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  assert.match(css, /@font-face \{\s*font-family: "Sniper Ellipsis";\s*src: local\([^;]+;\s*unicode-range: U\+2026;\s*\}/);
+  const stacks = [...css.matchAll(/--sans:\s*([^;]+);/g)].map((match) => match[1]);
+  assert.equal(stacks.length, 6);
+  for (const stack of stacks) {
+    for (const korean of ["Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic"]) assert.ok(stack.indexOf("Sniper Ellipsis") < stack.indexOf(korean), stack);
+  }
+});

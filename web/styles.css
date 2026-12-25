@@ -6,6 +6,14 @@
   font-display: swap;
 }
 
+/* The Korean system fonts draw "…" at half height, where it reads as the "⋯" of
+   a menu button. Only that sign is taken from a font every Mac and Windows has. */
+@font-face {
+  font-family: "Sniper Ellipsis";
+  src: local("Helvetica Neue"), local("Arial");
+  unicode-range: U+2026;
+}
+
 :root {
   --bg: rgb(19, 19, 19);
   --bg-glow: rgba(255, 255, 255, 0.025);
@@ -85,7 +93,7 @@
      reaches SF Mono as ui-monospace, not by its name. */
   --mono-system: ui-monospace, "SF Mono", "Menlo", "Cascadia Mono", "Consolas", "Apple SD Gothic Neo", "Malgun Gothic", monospace;
   --mono: "JetBrains Mono", "D2Coding", "Nanum Gothic Coding", "Noto Sans Mono CJK KR", var(--mono-system);
-  --sans: "IBM Plex Sans", "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", "Nanum Gothic", "Malgun Gothic", "Segoe UI", sans-serif;
+  --sans: "Sniper Ellipsis", "IBM Plex Sans", "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", "Nanum Gothic", "Malgun Gothic", "Segoe UI", sans-serif;
 }
 
 * {
@@ -645,23 +653,23 @@ code,
 }
 
 body[data-ui-font="system"] {
-  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", "Segoe UI", "Helvetica Neue", sans-serif;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Sniper Ellipsis", "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", "Segoe UI", "Helvetica Neue", sans-serif;
 }
 
 body[data-ui-font="pretendard"] {
-  --sans: "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", "Segoe UI", sans-serif;
+  --sans: "Sniper Ellipsis", "Pretendard Variable", "Pretendard", "Apple SD Gothic Neo", "Noto Sans KR", "Malgun Gothic", "Segoe UI", sans-serif;
 }
 
 body[data-ui-font="notokr"] {
-  --sans: "Noto Sans KR", "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", sans-serif;
+  --sans: "Sniper Ellipsis", "Noto Sans KR", "Pretendard", "Apple SD Gothic Neo", "Malgun Gothic", "Segoe UI", sans-serif;
 }
 
 body[data-ui-font="applekr"] {
-  --sans: "Apple SD Gothic Neo", "Pretendard Variable", "Pretendard", "Noto Sans KR", "Nanum Gothic", "Malgun Gothic", "Segoe UI", sans-serif;
+  --sans: "Sniper Ellipsis", "Apple SD Gothic Neo", "Pretendard Variable", "Pretendard", "Noto Sans KR", "Nanum Gothic", "Malgun Gothic", "Segoe UI", sans-serif;
 }
 
 body[data-ui-font="nanumgothic"] {
-  --sans: "Nanum Gothic", "Apple SD Gothic Neo", "Noto Sans KR", "Pretendard Variable", "Pretendard", "Malgun Gothic", "Segoe UI", sans-serif;
+  --sans: "Sniper Ellipsis", "Nanum Gothic", "Apple SD Gothic Neo", "Noto Sans KR", "Pretendard Variable", "Pretendard", "Malgun Gothic", "Segoe UI", sans-serif;
 }
 
 body[data-mono-font="sfmono"] {
