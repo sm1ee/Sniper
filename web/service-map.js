@@ -3456,9 +3456,9 @@
         origin.technology_observations.forEach((item) => add(item.evidence, productText(item)));
         origin.redirects.forEach((item) => add(item.evidence, `Redirect instruction → ${item.target_origin}`));
         origin.header_links.forEach((item) => add(item.evidence, `${item.relationship === "origin_header" ? "Origin" : "Referer"} header: ${item.source_origin}`));
-        // Each section's own View source reads one of these. The endpoint
-        // samples keep only the newest rows, so a token from an older row was
-        // refused and the button did nothing.
+        // Each section's own rows open one of these. The endpoint samples keep
+        // only the newest requests, so a token from an older one was refused
+        // and the button did nothing.
         array(origin.auth).forEach((item) => add(item.evidence, `${authName(item)} · authentication`));
         array(origin.server_technologies).forEach((item) => add(item.evidence, `${item.name} · ${item.category === "exposure" ? "exposure" : "server"}`));
         ["banners", "headers", "cookies"].forEach((kind) => array(origin.unnamed?.[kind]).forEach((signal) => add(signal.evidence, `${signal.value} · unnamed`)));
@@ -4180,7 +4180,7 @@
       const metadata = (group?.items || []).slice(0, MAX_REFERENCE_SOURCES);
       const shown = inspected.slice(0, Math.max(0, MAX_REFERENCE_SOURCES - metadata.length));
       const omitted = (group?.omitted || 0) + inspected.length - shown.length;
-      return `<h4>Shown relationships</h4><div class="service-map-evidence-list">${metadata.map((item) => `<button class="service-map-evidence-button service-map-relation${JSON.stringify([item.sourceOrigin, item.targetOrigin, item.relationship]) === state.highlightedRelation ? " highlighted" : ""}" type="button" data-service-relation-origin="${escape(item.capturedOrigin)}" data-service-relation-evidence="${escape(item.evidence)}" data-service-focus="relation:${escape(JSON.stringify([item.sourceOrigin, item.targetOrigin, item.targetPath || "", item.label]))}"><span><strong>${escape(item.label)}</strong>${escape(item.sourceOrigin)} → ${escape(item.targetOrigin)}${escape(item.targetPath || "")}${item.kinds ? `<br><span class="service-map-relation-kinds">${item.kinds.map(([kind, rows]) => `${escape(REQUEST_KIND_LABELS[kind])} ${rows}`).join(" · ")}${item.cors?.[0] ? ` · ${corsText(item.cors)}` : ""}</span>` : ""}</span><span>View source ›</span></button>`).join("")}${shown.map((item) => `<button class="service-map-evidence-button service-map-relation" type="button" data-service-relation-origin="${escape(item.layer.source.origin)}" data-service-relation-evidence="${escape(item.layer.source.evidenceId)}" data-service-focus="relation:${escape(JSON.stringify([layerKey(item.layer), item.target_origin, item.relation || "body", item.header_index ?? 0, item.relation_span?.start ?? 0]))}"><span><strong>${escape(item.layer.kind === "link" ? LINK_RELATIONS[item.relation].label : "Literal body URL reference")}</strong>${escape(item.layer.source.origin)} → ${escape(item.target_origin)}<br>Source sequence ${escape(item.layer.source.sequence)} · ${item.layer.scan.complete ? "Complete" : "Partial"} inspection${item.layer.kind === "body" ? `<br>${item.occurrences} literal occurrences · Preview byte offsets: ${item.preview_byte_offsets.join(", ")}${item.omitted_offsets ? ` · ${item.omitted_offsets} offsets omitted` : ""}` : `<br>Link header ${item.header_index} · Member bytes ${item.link_value_span.start}–${item.link_value_span.end} · Target ${item.target_span.start}–${item.target_span.end} · Relation ${item.relation_span.start}–${item.relation_span.end}`}</span><span>View source ›</span></button>`).join("")}</div>${omitted ? `<p class="service-map-muted">${omitted} additional relationship declarations omitted from this pane.</p>` : ""}`;
+      return `<h4>Relationships</h4><div class="service-map-evidence-list">${metadata.map((item) => `<button class="service-map-evidence-button service-map-relation${JSON.stringify([item.sourceOrigin, item.targetOrigin, item.relationship]) === state.highlightedRelation ? " highlighted" : ""}" type="button" data-service-relation-origin="${escape(item.capturedOrigin)}" data-service-relation-evidence="${escape(item.evidence)}" title="View a request that says it" data-service-focus="relation:${escape(JSON.stringify([item.sourceOrigin, item.targetOrigin, item.targetPath || "", item.label]))}"><span><strong>${escape(item.label)}</strong>${escape(item.sourceOrigin)} → ${escape(item.targetOrigin)}${escape(item.targetPath || "")}${item.kinds ? `<br><span class="service-map-relation-kinds">${item.kinds.map(([kind, rows]) => `${escape(REQUEST_KIND_LABELS[kind])} ${rows}`).join(" · ")}${item.cors?.[0] ? ` · ${corsText(item.cors)}` : ""}</span>` : ""}</span><span aria-hidden="true">›</span></button>`).join("")}${shown.map((item) => `<button class="service-map-evidence-button service-map-relation" type="button" data-service-relation-origin="${escape(item.layer.source.origin)}" data-service-relation-evidence="${escape(item.layer.source.evidenceId)}" title="View a request that says it" data-service-focus="relation:${escape(JSON.stringify([layerKey(item.layer), item.target_origin, item.relation || "body", item.header_index ?? 0, item.relation_span?.start ?? 0]))}"><span><strong>${escape(item.layer.kind === "link" ? LINK_RELATIONS[item.relation].label : "Literal body URL reference")}</strong>${escape(item.layer.source.origin)} → ${escape(item.target_origin)}<br>Source sequence ${escape(item.layer.source.sequence)} · ${item.layer.scan.complete ? "Complete" : "Partial"} inspection${item.layer.kind === "body" ? `<br>${item.occurrences} literal occurrences · Preview byte offsets: ${item.preview_byte_offsets.join(", ")}${item.omitted_offsets ? ` · ${item.omitted_offsets} offsets omitted` : ""}` : `<br>Link header ${item.header_index} · Member bytes ${item.link_value_span.start}–${item.link_value_span.end} · Target ${item.target_span.start}–${item.target_span.end} · Relation ${item.relation_span.start}–${item.relation_span.end}`}</span><span aria-hidden="true">›</span></button>`).join("")}</div>${omitted ? `<p class="service-map-muted">${omitted} additional relationship declarations omitted from this pane.</p>` : ""}`;
     }
     function bodyReferencesMarkup() {
       const result = state.bodyReferences;
@@ -4255,13 +4255,22 @@
       const details = els.overlayStatus.querySelector?.(".service-map-collection");
       if (details && open !== undefined) details.open = open;
     }
-    function technologyMarkup(items, origin = null, sourceRow = null) {
+    // What an origin was seen to use, as one row that opens a request which shows
+    // it. The tooltip says where it stood, and the numbers of the other requests.
+    function sourceRow(markup, item, origin, focus, where = "") {
+      const requests = item.evidence.map((id) => id.split(".")[3]).filter(Boolean);
+      const title = [where, requests.length > 1 ? `Requests ${requests.join(", ")}` : ""].filter(Boolean).join(" · ");
+      const line = `<span>${markup}</span><span>${rowCount(item.row_count)}${item.evidence.length ? " ›" : ""}</span>`;
+      return item.evidence.length
+        ? `<button class="service-map-source-row" type="button" title="${escape(title)}" data-service-relation-origin="${escape(origin)}" data-service-relation-evidence="${escape(item.evidence[0])}" data-service-focus="${escape(focus)}">${line}</button>`
+        : `<div class="service-map-source-row" title="${escape(title)}">${line}</div>`;
+    }
+    function technologyMarkup(items, origin) {
       if (!items.length) return "";
-      const rows = items.map((item) => {
-        const sources = origin ? `<div class="service-map-evidence-list">${item.evidence.map((id, index) => `<button class="service-map-evidence-button" type="button" data-service-relation-origin="${escape(origin.origin)}" data-service-relation-evidence="${escape(id)}" data-service-focus="technology:${escape(JSON.stringify([item.product_id, item.header_name, item.reported_version, item.version_status, id]))}"><span>${escape(productText(item))}</span><span>View source${item.evidence.length > 1 ? ` ${index + 1}` : ""} ›</span></button>`).join("")}</div>` : "";
-        return `<li><strong>${escape(productText(item))}</strong><p class="service-map-muted">${escape(TECHNOLOGY_CATEGORIES[item.catalog_category])} · ${escape(item.header_name)} header${origin ? ` · ${rowCount(item.row_count)}` : ""}</p>${sources}</li>`;
-      }).join("");
-      return `<section class="service-map-technologies" aria-label="Header-reported technologies"><h4>Header-reported technologies</h4><ul class="service-map-references">${rows}</ul></section>`;
+      return `<section class="service-map-technologies" aria-label="Technologies"><h4>Technologies</h4>${items.map((item) => sourceRow(
+        `<strong>${escape(productText(item))}</strong>`, item, origin.origin,
+        `technology:${JSON.stringify([item.product_id, item.header_name, item.reported_version, item.version_status])}`,
+        `${TECHNOLOGY_CATEGORIES[item.catalog_category]} · ${item.header_name} header`)).join("")}</section>`;
     }
     function parametersMarkup(origin, endpoint) {
       const current = state.parametersKey === endpointParametersKey(origin.origin, endpoint);
@@ -4289,16 +4298,15 @@
     // open. It leads the APIs tab: it is the first thing a test needs.
     function authMarkup(origin) {
       if (!origin.auth?.length) return "";
-      return `<section class="service-map-technologies service-map-auth-methods" aria-label="Authentication"><h4>Authentication</h4>${origin.auth.map((item) => {
-        const line = `<span><strong>${escape(authName(item))}</strong>${item.name && item.kind !== "scheme" ? ` · <code>${escape(item.name)}</code>` : ""}</span><span>${rowCount(item.row_count)}${item.evidence.length ? " ›" : ""}</span>`;
-        return item.evidence.length
-          ? `<button class="service-map-auth-method" type="button" title="View a request that carried it" data-service-relation-origin="${escape(origin.origin)}" data-service-relation-evidence="${escape(item.evidence[0])}" data-service-focus="auth:${escape(JSON.stringify([item.kind, item.name || "", item.evidence[0]]))}">${line}</button>`
-          : `<div class="service-map-auth-method">${line}</div>`;
-      }).join("")}</section>`;
+      return `<section class="service-map-technologies service-map-auth-methods" aria-label="Authentication"><h4>Authentication</h4>${origin.auth.map((item) => sourceRow(
+        `<strong>${escape(authName(item))}</strong>${item.name && item.kind !== "scheme" ? ` · <code>${escape(item.name)}</code>` : ""}`, item, origin.origin,
+        `auth:${JSON.stringify([item.kind, item.name || "", item.evidence[0]])}`, "View a request that carried it")).join("")}</section>`;
     }
     function serverTechnologiesMarkup(origin) {
       const items = origin.server_technologies || [];
-      const list = (entries) => `<ul class="service-map-references">${entries.map((item) => `<li><strong>${escape(item.name)}</strong>${item.version ? ` · ${escape(item.version)}` : ""}${SERVER_LABELS[item.category] ? ` <span class="service-map-muted">${SERVER_LABELS[item.category]}</span>` : ""}<p class="service-map-muted">${rowCount(item.row_count)} · ${item.signals.join(", ")}</p><div class="service-map-evidence-list">${item.evidence.map((id, index) => `<button class="service-map-evidence-button" type="button" data-service-relation-origin="${escape(origin.origin)}" data-service-relation-evidence="${escape(id)}" data-service-focus="server:${escape(JSON.stringify([item.product_id, item.version, id]))}"><span>${escape(item.name)}</span><span>View source${item.evidence.length > 1 ? ` ${index + 1}` : ""} ›</span></button>`).join("")}</div></li>`).join("")}</ul>`;
+      const list = (entries) => entries.map((item) => sourceRow(
+        `<strong>${escape(item.name)}</strong>${item.version ? ` · ${escape(item.version)}` : ""}${SERVER_LABELS[item.category] ? ` <span class="service-map-muted">${SERVER_LABELS[item.category]}</span>` : ""}`, item, origin.origin,
+        `server:${JSON.stringify([item.product_id, item.version])}`, item.signals.join(", "))).join("");
       const exposures = items.filter((item) => item.category === "exposure"), servers = items.filter((item) => item.category !== "exposure");
       return `${exposures.length ? `<section class="service-map-technologies service-map-exposures" aria-label="Exposures"><h4>Exposures</h4>${list(exposures)}</section>` : ""}${servers.length ? `<section class="service-map-technologies" aria-label="Server"><h4>Server</h4>${list(servers)}</section>` : ""}`;
     }
@@ -4308,7 +4316,7 @@
       const groups = [["banners", "Banners"], ["headers", "Headers"], ["cookies", "Cookies"]].filter(([kind]) => origin.unnamed?.[kind]?.length);
       if (!groups.length) return "";
       const total = groups.reduce((sum, [kind]) => sum + origin.unnamed[kind].length, 0);
-      return `<details class="service-map-technologies service-map-unnamed"><summary data-service-focus="unnamed:summary">Unnamed signals · ${total}</summary>${groups.map(([kind, title]) => `<h4>${title}</h4><div class="service-map-evidence-list">${origin.unnamed[kind].map((signal) => `<button class="service-map-evidence-button" type="button" data-service-relation-origin="${escape(origin.origin)}" data-service-relation-evidence="${escape(signal.evidence[0] || "")}" data-service-focus="unnamed:${escape(JSON.stringify([kind, signal.value]))}" ${signal.evidence.length ? "" : "disabled"}><span><code>${escape(signal.value)}</code> · ${rowCount(signal.row_count)}</span><span>View source ›</span></button>`).join("")}</div>`).join("")}</details>`;
+      return `<details class="service-map-technologies service-map-unnamed"><summary data-service-focus="unnamed:summary">Unnamed signals · ${total}</summary>${groups.map(([kind, title]) => `<h4>${title}</h4>${origin.unnamed[kind].map((signal) => sourceRow(`<code>${escape(signal.value)}</code>`, signal, origin.origin, `unnamed:${JSON.stringify([kind, signal.value])}`, signal.value)).join("")}`).join("")}</details>`;
     }
     // The map carries counts only; the advisories behind a badge are read
     // when the inspector shows the library, before any Rescan raises findings.
@@ -4343,7 +4351,12 @@
     }
     function frontTechnologiesMarkup(origin) {
       if (!origin.front_technologies?.length) return "";
-      return `<section class="service-map-technologies" aria-label="Front-end"><h4>Front-end</h4><ul class="service-map-references">${origin.front_technologies.map((item) => { const known = (origin.known_vulnerabilities || []).filter((entry) => entry.product_id === item.product_id && entry.version === item.version); return `<li><strong>${escape(item.name)}</strong>${item.version ? ` · ${escape(item.version)}` : ""}${advisoryBadges(known)}<p class="service-map-muted">${item.row_count} retained request${item.row_count === 1 ? "" : "s"} from ${escape(item.source_origin)}</p>${known.map((entry) => `<p class="service-map-muted">${escape(advisorySentence(entry))}</p>${advisoryListFor(entry)}`).join("")}<div class="service-map-evidence-list">${item.evidence.map((id, index) => `<button class="service-map-evidence-button" type="button" data-service-relation-origin="${escape(item.source_origin)}" data-service-relation-evidence="${escape(id)}" data-service-focus="library:${escape(JSON.stringify([item.product_id, item.version, id]))}"><span>${escape(item.name)}${item.version ? ` ${escape(item.version)}` : ""}</span><span>View source${item.evidence.length > 1 ? ` ${index + 1}` : ""} ›</span></button>`).join("")}</div></li>`; }).join("")}</ul></section>`;
+      return `<section class="service-map-technologies" aria-label="Front-end"><h4>Front-end</h4>${origin.front_technologies.map((item) => {
+        const known = (origin.known_vulnerabilities || []).filter((entry) => entry.product_id === item.product_id && entry.version === item.version);
+        const elsewhere = item.source_origin === origin.origin ? "" : ` <span class="service-map-muted">${escape(item.source_origin)}</span>`;
+        return sourceRow(`<strong>${escape(item.name)}</strong>${item.version ? ` · ${escape(item.version)}` : ""}${advisoryBadges(known)}${elsewhere}`, item, item.source_origin, `library:${JSON.stringify([item.product_id, item.version, item.source_origin])}`, elsewhere && `From ${item.source_origin}`)
+          + known.map((entry) => `<p class="service-map-muted">${escape(advisorySentence(entry))}</p>${advisoryListFor(entry)}`).join("");
+      }).join("")}</section>`;
     }
     function evidenceMarkup(origin) {
       const items = evidenceItems(origin), row = state.evidence, endpoint = state.endpointIndex === null ? null : origin.endpoints[state.endpointIndex];
@@ -4480,7 +4493,7 @@
         const path = pathMarkup(row.path).replace(/\{[^{}]*\}/g, '<span class="service-map-path-id">$&</span>') + escape(name.slice(row.path.length));
         const source = String(row.named_in_url || "");
         const file = source.split(/[?#]/)[0].split("/").pop() || "/";
-        return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, name]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(name)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count">Open in Replay<span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
+        return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" title="Open in Replay" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, name]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(name)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count"><span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
       }).join("");
       const empty = state.notCalledError || (!state.notCalled ? "Reading the captured scripts…" : allHidden ? "No loaded endpoints match current filters."
         : state.notCalled.partial ? "No endpoints in the part that was read" : "No endpoints");
@@ -4529,7 +4542,7 @@
       els.catalog.classList.toggle("hidden", state.view !== "apis");
     }
     // A recorded arrow opens the relationship it stands for: the origin that
-    // recorded it is selected, and its entry (rows by kind, CORS, View source)
+    // recorded it is selected, and its entry (rows by kind, CORS, a request)
     // is marked and focused in the inspector.
     function selectEdge(edge) {
       if (!edge?.kind) return;

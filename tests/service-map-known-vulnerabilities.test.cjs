@@ -58,9 +58,8 @@ test("a product with advisories takes a card place before higher-ranked ones", (
 
 test("the inspector's badges sit on the product line, KEV in the danger colour", () => {
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
-  // `.service-map-references span` makes every span in that list a dim block.
-  assert.match(css, /\.service-map-references \.service-map-advisories, \.service-map-references \.service-map-kev \{[^}]*display: inline-block;/);
-  assert.match(css, /\.service-map-references \.service-map-kev \{[^}]*color: var\(--danger\);/);
+  assert.doesNotMatch(css, /\.service-map-source-row (?:span|> :first-child) \{[^}]*display: block;/);
+  assert.match(css, /\n\.service-map-kev \{[^}]*color: var\(--danger\);/);
 });
 
 test("the inspector lists a version's advisories as the finding does, escaped", () => {

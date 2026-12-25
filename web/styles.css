@@ -11247,11 +11247,11 @@ button.utility-button.replay-tab-add {
 .service-map-detail h4 { font-size: var(--font-md); margin: 14px 0 6px; }
 .service-map-evidence-summary p { margin: 0; color: var(--text-dim); font-size: var(--font-xs); line-height: 1.5; }
 /* A way to sign in: its name, and how many requests carried it. */
-.service-map-auth-method { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; min-height: 28px; padding: 0; border: 0; background: none; color: var(--text-soft); font: inherit; font-size: var(--font-xs); text-align: left; }
-.service-map-auth-method > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.service-map-auth-method > :last-child { flex: none; color: var(--text-dim); }
-button.service-map-auth-method { cursor: pointer; }
-button.service-map-auth-method:hover > :last-child { color: var(--point-text, var(--point)); }
+.service-map-source-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; min-height: 28px; padding: 0; border: 0; background: none; color: var(--text-soft); font: inherit; font-size: var(--font-xs); text-align: left; }
+.service-map-source-row > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.service-map-source-row > :last-child { flex: none; color: var(--text-dim); }
+button.service-map-source-row { cursor: pointer; }
+button.service-map-source-row:hover > :last-child { color: var(--point-text, var(--point)); }
 .service-map-empty { display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; min-height: 250px; padding: 30px; gap: 8px; color: var(--text-dim); }
 .service-map-empty h3 { margin: 0; font-size: var(--font-sm); font-weight: 500; }
 .service-map-empty p { max-width: 300px; line-height: 1.6; margin: 0; }
@@ -11275,9 +11275,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .service-map-evidence-button.highlighted { border-color: var(--point); box-shadow: 0 0 0 1px var(--point); }
 .service-map-references { padding-left: 16px; color: var(--text-soft); font-size: var(--font-xs); line-height: 1.7; overflow-wrap: anywhere; }
 .service-map-references span { display: block; color: var(--text-dim); }
-/* A badge sits on its product's line, not on a dim line of its own. */
-.service-map-references .service-map-advisories, .service-map-references .service-map-kev { display: inline-block; color: var(--text-soft); }
-.service-map-references .service-map-kev { color: var(--danger); }
 .service-map-api-catalog { overflow: auto; padding: 18px; }
 .service-map-pagination { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 16px 0 4px; color: var(--text-dim); font-size: var(--font-xs); }
 .service-map-viewport:focus-visible { outline: 2px solid var(--point); outline-offset: -3px; }

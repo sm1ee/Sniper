@@ -160,7 +160,7 @@ test('only explicit Link Inspect issues one exact GET without catalog headers; p
   assert.equal(f.controller.showLinkDeclarationsOnMap(), true); assert.equal(f.requests.length, count + 1);
   for (const type of LINK_TYPES) assert.match(f.els.canvas.innerHTML, new RegExp(`data-relationship="${type}"`));
   f.controller.selectOrigin(TARGET); assert.equal(f.state.anchorOrigin, SOURCE); assert.match(f.els.detail.innerHTML, /no service role or request count is established/);
-  assert.doesNotMatch(f.els.detail.innerHTML, /Header-reported technologies/); assert.equal(f.requests.length, count + 1);
+  assert.doesNotMatch(f.els.detail.innerHTML, /<h4>Technologies/); assert.equal(f.requests.length, count + 1);
 });
 
 for (const direction of ['body-link', 'link-body']) test(`${direction}: Inspect preserves entries and explicit Show accumulates independent immutable kinds`, async () => {

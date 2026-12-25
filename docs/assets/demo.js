@@ -2311,7 +2311,7 @@
                        .join("")}
                    </div>`
                 : `<div>
-                     <div class="sd-section-h">Header-reported technologies</div>
+                     <div class="sd-section-h">Technologies</div>
                      <div style="margin-bottom:10px">${selected.stack.map((st) => `<span class="sd-chip">${esc(st)}</span>`).join("")}</div>
                      <div class="sd-section-h">Summary</div>
                      <p style="margin:0;color:var(--sd-soft-text);font-size:11.5px">${esc(selected.tech)}</p>

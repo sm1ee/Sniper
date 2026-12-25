@@ -1931,7 +1931,7 @@ test('old-server absence and new empty technology arrays remain independently co
   const pending = f.controller.loadEvidence('evidence-one'); f.requests.at(-1).resolve(response(evidence())); assert.equal(await pending, true);
   assert.equal(f.state.evidence.technology_observations.length, 0); assert.doesNotMatch(f.els.detail.innerHTML, /Observed header clues/);
   assert.equal(f.state.snapshot.origins[0].technology_clues[0].name, 'nginx');
-  assert.doesNotMatch(f.els.detail.innerHTML, /Header-reported technologies|Reported version/);
+  assert.doesNotMatch(f.els.detail.innerHTML, /<h4>Technologies|Reported version/);
   value.origins[0].technology_observations = []; await f.load(value);
   assert.equal(f.state.snapshot.origins[0].technology_observations.length, 0);
 });
@@ -1950,7 +1950,7 @@ test('Apache plus PHP remains two source observations and no inferred stack rela
   const apache = technologyRow(technologyProducts[1], '2.4.62'), php = technologyRow(technologyProducts[6], '8.3.12', { product_span: { start: 14, end: 17 }, version_span: { start: 18, end: 24 } });
   const f = await technologyFixture(technologySnapshot([technologyAggregate(apache), technologyAggregate(php)]));
   assert.match(f.els.detail.innerHTML, /<strong>Apache 2\.4\.62<\/strong>/); assert.match(f.els.detail.innerHTML, /<strong>PHP 8\.3\.12<\/strong>/);
-  assert.match(f.els.detail.innerHTML, /Web server · server header · 1 request/); assert.match(f.els.detail.innerHTML, /Language runtime · /);
+  assert.match(f.els.detail.innerHTML, /title="Web server · server header"[^>]*><span><strong>Apache 2\.4\.62<\/strong><\/span><span>1 request ›/); assert.match(f.els.detail.innerHTML, /title="Language runtime · /);
   assert.equal(f.requests.length, 1); assert.equal(await resolveTechnologySource(f, technologyEvidence([apache, php])), true);
   assert.deepEqual(JSON.parse(JSON.stringify(f.state.evidence.technology_observations)), [apache, php], 'both exact observations remain separate for the packet span adapter');
   assert.doesNotMatch(f.els.detail.innerHTML, /service-map-verified/);
@@ -1958,19 +1958,28 @@ test('Apache plus PHP remains two source observations and no inferred stack rela
   assert.equal(f.requests.length, 2); assert.doesNotMatch(f.requests.map(r => r.url).join(' '), /body-references|transactions|replay|scan|capture/);
 });
 
-test('conflicting versions stay separate, each with exact View source navigation', async () => {
+test('conflicting versions stay separate, each row opens its own request', async () => {
   const first = technologyAggregate(technologyRow(undefined, '1.24.0'));
   const second = technologyAggregate(technologyRow(undefined, '1.26.2'), { first_seen: technologyLast, last_seen: technologyLast, evidence: [technologyToken('2')] });
   const f = await technologyFixture(technologySnapshot([first, second]));
   assert.equal(f.state.snapshot.origins[0].technology_observations.length, 2);
   assert.match(f.els.detail.innerHTML, /<strong>nginx 1\.24\.0<\/strong>/); assert.match(f.els.detail.innerHTML, /<strong>nginx 1\.26\.2<\/strong>/);
-  assert.match(f.els.detail.innerHTML, /Web server · server header · 1 request/);
+  assert.equal(f.els.detail.innerHTML.match(/title="Web server · server header"/g).length, 2);
   f.els.panel.dispatch('click', { target: { closest: () => ({ dataset: { serviceRelationOrigin: originA, serviceRelationEvidence: technologyToken('2') } }) } });
   assert.equal(f.requests.length, 2); assert.equal(new URL(f.requests.at(-1).url, originA).searchParams.get('evidence_id'), technologyToken('2'));
   f.requests.at(-1).resolve(response(technologyEvidence([technologyRow()], technologyToken('2')))); await new Promise(resolve => setImmediate(resolve));
   assert.equal(f.state.evidence.sequence, '2'); assert.equal(f.state.detailTab, 'evidence');
   assert.equal(f.state.snapshot.origins[0].technology_observations.length, 2);
   assert.doesNotMatch(f.requests.map(r => r.url).join(' '), /body-references|transactions/);
+});
+
+test('a technology seen in several requests is one row, and its tooltip numbers them', async () => {
+  const item = technologyAggregate(technologyRow(undefined, '1.26.2'), { row_count: 2, evidence: ['1', '2'].map(technologyToken) });
+  const f = await technologyFixture(technologySnapshot([item]));
+  const section = f.els.detail.innerHTML.split('<h4>Technologies</h4>')[1].split('</section>')[0];
+  assert.equal(section.match(/<button/g).length, 1);
+  assert.match(section, /title="Web server · server header · Requests 1, 2"/);
+  assert.ok(section.includes(`data-service-relation-evidence="${technologyToken('1')}"`));
 });
 
 for (const [status, product] of [
@@ -2401,7 +2410,7 @@ for (const items of [[], [technologyRow()]]) test(`token-budget partial scan is 
   assert.equal(f.state.evidence.technology_observations.length, items.length);
   assert.match(f.els.detail.innerHTML, /Header technology scan is partial: token candidate limit reached/);
   assert.match(f.els.detail.innerHTML, /Additional declarations may be omitted/);
-  if (!items.length) assert.doesNotMatch(f.els.detail.innerHTML, /Header-reported technologies|No technologies|No products/);
+  if (!items.length) assert.doesNotMatch(f.els.detail.innerHTML, /<h4>Technologies|No technologies|No products/);
   assert.equal(f.requests.length, 2); assert.equal(f.requests.some(request => /body-references|transactions|replay|scan|capture/.test(request.url)), false);
 });
 

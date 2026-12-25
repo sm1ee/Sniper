@@ -124,7 +124,7 @@ test('a captured row keeps another row\'s evidence open, and its own row clears 
   assert.equal(f.state.evidence, null);
 });
 
-test('View source reads a server or exposure row the endpoint samples no longer hold', async () => {
+test('a row reads a server or exposure request the endpoint samples no longer hold', async () => {
   const value = origin();
   value.server_technologies = [{ product_id: 'spring_actuator', name: 'Spring Boot Actuator', category: 'exposure', signals: ['body'], row_count: 1, evidence: [token(77)] }];
   const f = fixture(); await f.load(snapshot([value]));

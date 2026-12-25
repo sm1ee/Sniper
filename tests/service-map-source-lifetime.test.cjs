@@ -370,7 +370,7 @@ test('an exact row never inherits its origin products, whether its own were omit
     const task = f.controller.loadEvidence(TOKEN), payload = evidence(); if (present) payload.row.technology_observations = [];
     f.requests.at(-1).resolve(result(payload)); assert.equal(await task, true);
     assert.equal(f.state.evidence.technology_observations_present, present);
-    assert.doesNotMatch(f.els.detail.innerHTML, /nginx|1\.26\.2|Header-reported technologies/, 'exact source never inherits its origin aggregate');
+    assert.doesNotMatch(f.els.detail.innerHTML, /nginx|1\.26\.2|<h4>Technologies/, 'exact source never inherits its origin aggregate');
   }
 });
 test('showing another session and external session changes use the existing workspace reset chain', () => {
