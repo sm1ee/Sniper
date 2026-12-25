@@ -98,6 +98,7 @@ const codeLine = (...of) => [...codeLineTokens(...of)].map(({ cls, from, to }) =
 function fixture({ agents = AGENTS, refuse = {} } = {}) {
   const nodes = new Map(), calls = [], menus = [], picks = [], failures = [], app = {};
   const document = new Node();
+  document.documentElement = new Node("html");
   document.getElementById = (id) => {
     assert.ok(html.includes(`id="${id}"`), `${id} is in the page`);
     if (!nodes.has(id)) nodes.set(id, new Node());
@@ -1534,6 +1535,20 @@ test("an image that is pasted or dropped goes with the message, and words are no
   assert.ok(!drop("dragover", inside, ["text/plain"], []).prevented);
   await settle();
   assert.deepEqual([held(f), f.failures], [[], []]);
+});
+
+// Render's frame and that of a page the agent made take a drop themselves.
+test("a frame gets no file from outside the window, and the pointer as ever", () => {
+  const { app: { document } } = fixture(), page = document.documentElement;
+  const isLeftOut = () => page.classList.contains("is-pointer-away");
+  assert.ok(!isLeftOut());
+  page.fire("mouseleave");
+  document.fire("dragover", { target: page, dataTransfer: { types: ["Files"], items: [], files: [] } });
+  assert.ok(isLeftOut(), "no pointer moves while a file is dragged");
+  document.fire("mousemove");
+  assert.ok(!isLeftOut());
+  const styles = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  assert.match(styles, /\.is-pointer-away \.render-frame \{\s*pointer-events: none;/);
 });
 
 test("words are pasted as ever", async () => {

@@ -4993,6 +4993,10 @@ body.pane-resizing-y {
   background: #fff;
 }
 
+.is-pointer-away .render-frame {
+  pointer-events: none;
+}
+
 .render-image {
   /* Natural size, shrunk only to fit: a flex item would otherwise stretch an
      icon across the whole pane. */

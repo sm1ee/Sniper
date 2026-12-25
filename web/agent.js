@@ -1234,6 +1234,12 @@
         if (here && kind === "drop") add(filesOf(data));
       });
     }
+    // A frame with a page would take the file, and has no script to refuse it. A
+    // file comes from outside the window and no mouse moves with it, so a frame
+    // is left out from when the pointer leaves until it moves here again.
+    const page = document.documentElement;
+    page.addEventListener("mouseleave", () => page.classList.toggle("is-pointer-away", true));
+    document.addEventListener("mousemove", () => page.classList.toggle("is-pointer-away", false));
     log.addEventListener("scroll", drawEnd);
     end.addEventListener("click", () => {
       const card = waitingCard(), settle = foldSteps(true);
