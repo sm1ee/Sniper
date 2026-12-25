@@ -559,10 +559,20 @@ fn field_before(text: &str) -> (String, String, String) {
     let begins = text.trim_end_matches(|letter| in_name(letter) || letter == ' ');
     let named = begins.trim_end_matches(|letter| !in_name(letter));
     let name = &named[named.trim_end_matches(in_name).len()..];
+    let mut inner = text[begins.len()..].trim_start();
+    // An address in it has fields of its own, and the others can change.
+    let lower = inner.to_ascii_lowercase();
+    let ends = ["%26", "%3f", "%3b", "%2526", "%253f", "%253b"];
+    let ends = ends
+        .iter()
+        .filter_map(|end| Some(lower.rfind(end)? + end.len()));
+    if let Some(end) = ends.max().filter(|end| *end < inner.len()) {
+        inner = &inner[end..];
+    }
     (
         name.to_ascii_lowercase(),
         begins[named.len()..].split_whitespace().collect(),
-        text[begins.len()..].trim_start().to_string(),
+        inner.to_string(),
     )
 }
 
@@ -2986,6 +2996,8 @@ mod tests {
         let long = secrets.lock().unwrap().stand_in("0f3a9c71be5d4e26a8");
         let json = r#"{"user":"bob","password":"V","ref":"L"}"#;
         let form = "user=bob&password=V&ref=L";
+        let nested = "user=bob&next=%2Fa%3Fid%3D2%26token%3DL";
+        let deeper = "user=bob&next=b%253Fid%253D2%2526token%253DL";
         let part = "--b\r\nContent-Disposition: form-data; name=\"password\"\r\n\r\nV\r\n--b--";
         for (had, written, is_its_own) in [
             (json, r#"{"user":"eve","password":"V","ref":"L"}"#, true),
@@ -3017,6 +3029,12 @@ mod tests {
             (part, &part.replace("\"password\"", "\"nick\""), false),
             ("Bearer L", "Bearer L", true),
             ("Bearer L", "Basic L", false),
+            // An address within a field, with another field of that one.
+            (nested, "user=bob&next=%2Fa%3Fid%3D3%26token%3DL", true),
+            (nested, "user=bob&next=%2Fa%3Fid%3D2%26note%3DL", false),
+            (nested, "user=bob&back=%2Fa%3Fid%3D2%26token%3DL", false),
+            (nested, "user=bob&next=%2Fa%3Fid%3D2%26L", false),
+            (deeper, "user=bob&next=b%253Fid%253D3%2526token%253DL", true),
             // The name is not hidden, though it is the same text.
             ("user=V&password=V", "user=V&password=x", false),
         ] {
