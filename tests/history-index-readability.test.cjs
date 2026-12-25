@@ -63,9 +63,15 @@ test("only semantic index data cells gain horizontal room; headers and row heigh
   const rule = css.match(/\.history-table td\.history-index-cell\s*\{([^}]+)\}/);
   assert.ok(rule, "Missing scoped index data-cell padding");
   // The left edge is the one the other columns' text keeps to.
-  assert.equal(rule[1].trim(), "padding-inline: 12px 4px;");
+  assert.equal(rule[1].trim(), "position: relative;\n  padding-inline: 12px 14px;");
   assert.match(css, /\.history-table th,\s*\.history-table td\s*\{\s*padding: 6px 12px;/);
-  assert.equal((css.match(/history-index-cell/g) || []).length, 1);
+});
+
+test("a color tag is a dot in the # cell, and no row has a stripe at its left", () => {
+  assert.match(css, /\.history-row\[class\*="tagged-"\] > \.history-index-cell::after \{[^}]*border-radius: 50%;[^}]*background: var\(--row-tag\);/);
+  // What is left is the place where a dragged column lands.
+  assert.deepEqual(css.match(/^.*\{\n[^}]*inset 3px 0 0/gm).map((rule) => rule.split(" {")[0]), [".history-table thead th.column-drag-over-left"]);
+  assert.doesNotMatch(css, /border-left: [2-9]px/);
 });
 
 function eventTarget() {
@@ -104,7 +110,7 @@ test("frontend, CSS and backend index defaults and resize bounds remain unchange
   assert.equal(c.createDefaultHistoryColumnWidths().index, 48);
   assert.equal(c.sanitizeHistoryColumnWidths(undefined).index, 48);
   assert.equal(c.sanitizeHistoryColumnWidths({ host: 444 }).index, 48);
-  assert.match(css, /\.history-table \.col-index\s*\{[^}]*width: max\(var\(--history-col-index, 48px\), calc\(5ch \+ 20px\)\)/);
+  assert.match(css, /\.history-table \.col-index\s*\{[^}]*width: max\(var\(--history-col-index, 48px\), calc\(5ch \+ 28px\)\)/);
   const backendDefaults = settings.match(/fn default_history_column_widths\(\)[^]*?\n\}/)[0];
   assert.match(backendDefaults, /\("index"\.to_string\(\), 48\)/);
 });
