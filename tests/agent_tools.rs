@@ -1701,6 +1701,205 @@ async fn a_saved_value_goes_to_no_other_host_in_any_part_of_a_request() {
     tools.call("action", forward(&fixture.shop)).await.unwrap();
 }
 
+/// Under 16 characters a saved value is told by its name alone, and one who
+/// types many could try them all: each way to leave one in Sniper, or to be
+/// refused before the person is asked, says the same of a right guess and of a
+/// wrong one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guess_at_a_short_saved_value_is_told_by_a_send_alone() {
+    const THEIRS: &str = "alice-7315";
+    let fixture = Fixture::start().await;
+    fixture.save_as_user_b(THEIRS).await;
+    let cookie = |value: &str| {
+        json!([{ "name": "Host", "value": fixture.shop },
+            { "name": "Cookie", "value": format!("session={value}") }])
+    };
+    // One that nobody saved, so that a value is hidden in this field.
+    fixture.capture_with("/orders/1", cookie("bob-1")).await;
+    let shop = format!("http://{}/me", fixture.shop);
+    let elsewhere = shop.replace("127.0.0.1", "localhost");
+    let (tools, _messages) = fixture.agent();
+    let mut told = Vec::new();
+    for guess in [THEIRS, "alice-7316"] {
+        let mut answers = Vec::new();
+        let open = |change: Value| {
+            let tools = tools.clone();
+            async move { tools.call("replay_open", change).await }
+        };
+        let number = |answer: &Result<String, String>| -> usize {
+            let text = answer.as_ref().unwrap();
+            let (_, tab) = text.split_once(" tab ").unwrap();
+            tab.split('.').next().unwrap().parse().unwrap()
+        };
+        let typed = json!({ "Cookie": format!("session={guess}") });
+        // A header can stand in the name of another one.
+        let mut hidden_in_a_name = serde_json::Map::new();
+        hidden_in_a_name.insert(format!("Cookie: session={guess}; x"), json!("1"));
+        for headers in [typed.clone(), json!(hidden_in_a_name)] {
+            answers.push(open(json!({ "url": elsewhere, "headers": headers })).await);
+        }
+        // What is left there is changed later.
+        let there = number(&answers[0]);
+        answers.push(open(json!({ "tab": there, "method": "POST" })).await);
+        answers.push(open(json!({ "from_tab": there, "url": "/orders/1" })).await);
+
+        // It was left where it belongs, and goes from there.
+        let at_home = open(json!({ "url": shop, "headers": typed })).await;
+        let home = number(&at_home);
+        let shown = at_home.as_ref().unwrap().split(HIDDEN).nth(1).unwrap();
+        let shown = format!("session={HIDDEN}{}]", shown.split(']').next().unwrap());
+        answers.push(at_home);
+        answers.push(open(json!({ "from_tab": home, "url": elsewhere })).await);
+        let by_number = json!({ "from": 1, "url": elsewhere, "headers": { "Cookie": shown } });
+        answers.push(open(by_number).await);
+        let by_number = json!({ "tab": there, "headers": { "Cookie": shown } });
+        answers.push(open(by_number).await);
+        let file = json!({ "name": "a.txt", "text": format!("Cookie: session={guess}") });
+        tools.call("file_write", file).await.unwrap();
+        let file = tools.call("file_read", json!({ "file": "a.txt" })).await;
+        let shown = file.as_ref().unwrap().split(HIDDEN).nth(1).unwrap();
+        let shown = format!("session={HIDDEN}{}]", shown.split(']').next().unwrap());
+        let by_number = json!({ "from": 1, "url": elsewhere, "headers": { "Cookie": shown } });
+        answers.push(open(by_number).await);
+
+        // As whom a request of its own goes is what it asks there.
+        let id = fixture.tab(open_write(&tools, &shop, guess).await).await["id"].clone();
+        let preview = json!({ "operation": "access.change",
+            "input": { "tab_id": id, "dry_run": true } });
+        answers.push(tools.call("action", preview).await);
+
+        // What the mode refuses is refused for that alone.
+        fixture.state.agents.set_mode(fixture.session, Mode::Look);
+        answers.push(tools.call("replay_send", json!({ "tab": there })).await);
+        let run = json!({ "tab": there, "positions": ["/§me§"], "payloads": ["a"] });
+        answers.push(tools.call("fuzzer_run", run).await);
+        let steps = json!([{ "tab": there, "label": "One" }]);
+        let save = json!({ "name": "Elsewhere", "steps": steps });
+        let saved = tools.call("sequence_save", save).await;
+        let id = saved.as_ref().unwrap().split("id is ").nth(1).unwrap()[..36].to_string();
+        answers.push(saved);
+        let run = json!({ "operation": "sequence.run", "input": { "id": id } });
+        answers.push(tools.call("action", run).await);
+        fixture.state.agents.set_mode(fixture.session, Mode::Ask);
+
+        // The same card comes up, and a yes does not take it there.
+        let send = json!({ "tab": there });
+        let (card, sent) = fixture
+            .asked(&tools, "replay_send", send, Answer::Send)
+            .await;
+        assert_eq!(json!(card)["sign_in"], Value::Null, "{card:?}");
+        let why = format!("user B was not saved for {}", elsewhere.replace("/me", ""));
+        match guess == THEIRS {
+            true => assert!(sent.unwrap_err().contains(&why)),
+            false => assert!(sent.unwrap().contains("Response"), "{guess}"),
+        }
+        told.push(answers);
+    }
+    let [right, wrong] = &told[..] else {
+        unreachable!()
+    };
+    let words = |answer: &Result<String, String>| match answer {
+        Ok(text) => format!("done: {}", without_what_changes(text)),
+        Err(text) => format!("refused: {}", without_what_changes(text)),
+    };
+    let answers = right.iter().zip(wrong).enumerate();
+    let differ = answers.filter(|(_, (right, wrong))| words(right) != words(wrong));
+    let differ: Vec<_> = differ.collect();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// A tab with a write that has this cookie, and its number.
+async fn open_write(tools: &Tools, url: &str, cookie: &str) -> u64 {
+    let headers = json!({ "Cookie": format!("session={cookie}") });
+    let open = json!({ "url": url, "method": "POST", "headers": headers });
+    let opened = tools.call("replay_open", open).await.unwrap();
+    let (_, tab) = opened.split_once(" tab ").unwrap();
+    tab.split('.').next().unwrap().parse().unwrap()
+}
+
+/// What the agent did not write is checked as ever, whatever its length.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_saved_value_is_left_for_no_other_host() {
+    const THEIRS: &str = "alice-7315";
+    let fixture = Fixture::start().await;
+    fixture.save_as_user_b(THEIRS).await;
+    for value in [THEIRS, "bob-1"] {
+        let headers = json!([{ "name": "Host", "value": fixture.shop },
+            { "name": "Cookie", "value": format!("session={value}") }]);
+        fixture.capture_with("/orders/1", headers).await;
+    }
+    let shop = format!("http://{}/me", fixture.shop);
+    let elsewhere = shop.replace("127.0.0.1", "localhost");
+    let (tools, _messages) = fixture.agent();
+    let open = |change: Value| tools.call("replay_open", change);
+    let read = tools.call("request_read", json!({ "request": 1 })).await;
+    let read = read.unwrap();
+    let shown = read.split(HIDDEN).nth(1).unwrap().split(']').next();
+    let shown = json!({ "Cookie": format!("session={HIDDEN}{}]; a=b", shown.unwrap()) });
+
+    // It goes back to its own host.
+    let at_home = json!({ "from": 1, "url": "/me", "headers": shown });
+    open(at_home).await.unwrap();
+    let text = fixture.tab(1).await["request_text"].to_string();
+    assert!(text.contains(&format!("session={THEIRS}; a=b")), "{text}");
+    // That of a request nobody saved goes anywhere with it.
+    open(json!({ "from": 2, "url": elsewhere })).await.unwrap();
+
+    let why = "user B was not saved for http://localhost";
+    let own = "goes back only to the host it was read at";
+    let stays = "does not go to another host with it";
+    for (change, why) in [
+        (json!({ "from": 1, "url": elsewhere }), why),
+        (json!({ "url": elsewhere, "sign_in_from": 1 }), why),
+        (json!({ "url": elsewhere, "sign_in_from": "user B" }), why),
+        (
+            json!({ "from": 1, "url": elsewhere, "headers": shown }),
+            own,
+        ),
+        (
+            json!({ "from": 2, "url": elsewhere, "headers": shown }),
+            own,
+        ),
+        (json!({ "tab": 2, "headers": shown }), own),
+        (json!({ "tab": 1, "url": elsewhere }), stays),
+        (json!({ "from_tab": 1, "url": elsewhere }), stays),
+    ] {
+        let refused = open(change.clone()).await.expect_err(&change.to_string());
+        assert!(refused.contains(why), "{change}: {refused}");
+    }
+    // A longer one that nothing but its name tells is no guess.
+    let address = "user=kim.example@mail.example.com";
+    let headers = json!([{ "name": "Host", "value": fixture.shop },
+        { "name": "Cookie", "value": address }]);
+    fixture.capture_with("/orders/1", headers).await;
+    let save = json!({ "session_id": fixture.session, "request": "3", "name": "user C" });
+    let saved = fixture.post("/api/sign-ins", &save).await;
+    assert!(saved.status().is_success());
+    let read = tools.call("request_read", json!({ "request": 3 })).await;
+    let read = read.unwrap();
+    let shown = read.split(HIDDEN).nth(1).unwrap().split(']').next();
+    let shown = json!({ "Cookie": format!("user={HIDDEN}{}]", shown.unwrap()) });
+    let there = json!({ "from": 3, "url": elsewhere, "headers": shown });
+    let refused = open(there).await.unwrap_err();
+    assert!(refused.contains("user C was not saved for"), "{refused}");
+    let workspace = fixture.get("/api/workspace-state").await;
+    for tab in workspace["replay"]["tabs"].as_array().unwrap() {
+        let is_there = tab["target_host"] == "localhost";
+        let has_it = tab["request_text"].as_str().unwrap().contains(THEIRS);
+        assert!(!(is_there && has_it), "{tab}");
+    }
+    // The person has it there: they can send it, and the agent cannot.
+    fixture.move_tabs_to_localhost().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let seen = fixture.seen.lock().unwrap().len();
+    let run = json!({ "tab": 1, "positions": ["/§me§"], "payloads": ["orders/1"] });
+    for (tool, arguments) in [("replay_send", json!({ "tab": 1 })), ("fuzzer_run", run)] {
+        let refused = tools.call(tool, arguments).await.expect_err(tool);
+        assert!(refused.contains(why), "{tool}: {refused}");
+    }
+    assert_eq!(fixture.seen.lock().unwrap().len(), seen);
+}
+
 /// A short value is hidden by the name of its field alone, so the agent read it
 /// in the answer once it had it put in a field with another name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

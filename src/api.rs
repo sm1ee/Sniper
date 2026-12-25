@@ -10302,6 +10302,10 @@ async fn agent_ask(
 struct AgentOpenPayload {
     request: EditableRequest,
     target: Option<RequestTargetOverride>,
+    /// The headers that came with what the request was made of. A short value
+    /// is looked for in these alone: in one the agent typed, a refusal would
+    /// tell that its guess is right.
+    came_with: Vec<HeaderRecord>,
 }
 
 /// Whether the agent may leave a request in Replay. The person can send it
@@ -10310,7 +10314,7 @@ struct AgentOpenPayload {
 async fn agent_open(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(AgentOpenPayload { request, target }): Json<AgentOpenPayload>,
+    Json(payload): Json<AgentOpenPayload>,
 ) -> Response {
     let session_id = agent_token(&headers).and_then(|token| state.agents.session_of(token));
     let Some(session_id) = session_id else {
@@ -10318,8 +10322,10 @@ async fn agent_open(
     };
     let session = ok_or_return!(resolve_session_for_required_id(&state, Some(session_id)).await);
     // One that has no address yet goes nowhere.
-    if let Ok(place) = sign_ins::place(&request, target.as_ref()) {
-        if let Err(why) = state.sign_ins.check(&request, &place, &session).await {
+    let (request, came_with) = (&payload.request, &payload.came_with);
+    if let Ok(place) = sign_ins::place(request, payload.target.as_ref()) {
+        let checked = state.sign_ins.check(request, came_with, &place, &session);
+        if let Err(why) = checked.await {
             return (StatusCode::FORBIDDEN, why).into_response();
         }
     }

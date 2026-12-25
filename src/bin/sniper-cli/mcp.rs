@@ -113,7 +113,9 @@ pub(super) async fn serve(api: Option<String>, session: Option<Uuid>) -> Result<
                 let (tools, answers) = (tools.clone(), answers.clone());
                 let name = id.to_string();
                 let call = tokio::spawn(async move {
-                    let (text, picture, failed) = match tools.call(&message["params"]).await {
+                    let called = tools.call(&message["params"]);
+                    let called = READ_AT.scope(RefCell::default(), called).await;
+                    let (text, picture, failed) = match called {
                         Ok((text, picture)) => (text, picture, false),
                         Err(error) => (format!("{error:#}"), None, true),
                     };
@@ -238,7 +240,8 @@ fn tool_list() -> Vec<Value> {
                     "type": "object",
                     "additionalProperties": { "type": ["string", "array", "null"], "items": { "type": "string" } },
                     "description": "Headers to set. A text sets the header once, a list as many times as it has texts, and null removes it. \
-                        In the field where a hidden value stood, write what stands for it.",
+                        In the field where a hidden value stood, write what stands for it. One whose number begins with 0 \
+                        goes back only to the host it was read at.",
                 },
                 "body": text("The new body. Content-Length follows it."),
                 "sign_in_from": {
@@ -395,14 +398,25 @@ struct Tools {
     fuzzer_text: Mutex<Option<String>>,
 }
 
+tokio::task_local! {
+    /// The place of the request that a call shows, once it knows it.
+    static READ_AT: RefCell<String>;
+}
+
+/// From here on, what a call hides was read at the place of a request.
+fn read_at(place: Result<String, String>) {
+    let _ = READ_AT.try_with(|at| at.replace(place.unwrap_or_default()));
+}
+
 /// What stands for each value that the agent was told is hidden.
 #[derive(Clone, Default)]
 struct Secrets {
     /// The number of a long value, the same in every answer.
     numbers: HashMap<String, usize>,
-    /// The short ones, each as often as it was shown. A guess can be one of
-    /// those, so no number says that two places have the same.
-    short: Vec<String>,
+    /// The short ones, each as often as it was shown, with the place where it
+    /// was read. A guess can be one of those, so no number says that two places
+    /// have the same.
+    short: Vec<(String, String)>,
     /// The ids of Sniper's own sessions, which sign in nowhere.
     sessions: HashSet<String>,
 }
@@ -412,7 +426,9 @@ impl Secrets {
     /// as long as the next one: a part of a body begins where the last one ended.
     fn stand_in(&mut self, value: &str) -> String {
         if value.len() < SHORTEST {
-            self.short.push(value.to_string());
+            let place = READ_AT.try_with(|at| at.borrow().clone());
+            self.short
+                .push((value.to_string(), place.unwrap_or_default()));
             return format!("{HIDDEN}: value 0{:05}]", self.short.len());
         }
         let next = self.numbers.len() + 1;
@@ -426,12 +442,33 @@ impl Secrets {
         let number = number.strip_suffix(']')?;
         let at: usize = number.parse().ok()?;
         match number.starts_with('0') {
-            true => self.short.get(at.checked_sub(1)?),
+            true => self.short.get(at.checked_sub(1)?).map(|(value, _)| value),
             false => self
                 .numbers
                 .iter()
                 .find_map(|(value, number)| (*number == at).then_some(value)),
         }
+    }
+
+    /// Refuses a short value in a header of a request to a place where it was
+    /// not read, whatever it is. It can be the agent's own guess, shown to it
+    /// with a number, and a check of that would tell whether it is right.
+    fn stay_at(&self, place: &str, written: &str) -> Result<()> {
+        for part in written.split(HIDDEN).skip(1) {
+            let number = part.split(']').next().unwrap_or_default();
+            let short = number.strip_prefix(": value 0").and_then(|at| {
+                let at = at.parse::<usize>().ok()?.checked_sub(1)?;
+                self.short.get(at)
+            });
+            if short.is_some_and(|(_, at)| at.is_empty() || at != place) {
+                bail!(
+                    "{HIDDEN}{number}] goes back only to the host it was read at with request_read. \
+                     To take the sign-in of a captured request to another host, start `from` it \
+                     and leave the header out."
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The values that have a number of their own, as they are and encoded.
@@ -746,6 +783,15 @@ struct FindingAdd {
     evidence: String,
     control: Option<u64>,
     shows: Option<Vec<Shows>>,
+}
+
+impl HeaderTexts {
+    fn each(&self) -> &[String] {
+        match self {
+            Self::One(text) => std::slice::from_ref(text),
+            Self::Each(texts) => texts,
+        }
+    }
 }
 
 /// The server says what is wrong with it.
@@ -1116,6 +1162,7 @@ impl Tools {
                     .with_context(|| format!("there is no Replay tab {number}"))?;
                 let label = replay_tab_label(&tab, &workspace.replay.tabs);
                 let going = outgoing(&tab)?;
+                read_at(sign_ins::place(&going.request, going.target.as_ref()));
                 let request = going.request;
                 let read = format!("Read Replay tab “{label}”");
                 self.step(&read, None, Some(&tab.id)).await;
@@ -1138,6 +1185,7 @@ impl Tools {
             let before = self.record(number).await?;
             return Ok((self.compared(&before, &record).await?, None));
         }
+        read_at(sign_ins::place_of(&record));
         let record = as_text(record);
         let number = record.sequence;
         let request = record.editable_request();
@@ -1775,6 +1823,8 @@ impl Tools {
         let mut tab = ReplayTabState::default();
         // What an own tab held when it was read.
         let mut held = String::new();
+        // Where a tab of an agent went, which can have typed what is in it.
+        let mut went_to = None;
         let (mut request, version) = if let Some(number) = open.from {
             let record = self.record(number).await?;
             tab.source_transaction_id = Some(record.id);
@@ -1789,6 +1839,9 @@ impl Tools {
                     .1
             };
             let going = outgoing(&source)?;
+            if source.opened_by.is_some() {
+                went_to = Some(sign_ins::place(&going.request, going.target.as_ref()));
+            }
             held = source.request_text;
             tab.source_transaction_id = source.source_transaction_id;
             tab.target_scheme = source.target_scheme;
@@ -1833,9 +1886,33 @@ impl Tools {
             .as_deref()
             .map(normalize_replay_tab_label)
             .unwrap_or_default();
-        // Whatever it was made of: the person can send it, and is not asked.
         let going = outgoing(&tab)?;
-        let going = json!({ "request": going.request, "target": going.target });
+        let place = sign_ins::place(&going.request, going.target.as_ref());
+        for texts in open.headers.values().flatten() {
+            for text in texts.each() {
+                let to = place.as_deref().unwrap_or_default();
+                self.secrets.lock().unwrap().stay_at(to, text)?;
+            }
+        }
+        // Not of the text: the name of a header can have another one in it.
+        let mut came_with = request.headers;
+        let is_named = |header: &HeaderRecord, name: &String| {
+            header.name.trim().eq_ignore_ascii_case(name.trim())
+        };
+        came_with.retain(|header| !open.headers.keys().any(|name| is_named(header, name)));
+        if let Some(went_to) = went_to.filter(|_| sign_in.is_none()) {
+            if went_to != place && sign_ins::have_a_short_one(&came_with) {
+                bail!(
+                    "This tab signs in with a value under 16 characters, which does not go to \
+                     another host with it. Start `from` a captured request, or write the header."
+                );
+            }
+            came_with.clear();
+        }
+        // Whatever it was made of: the person can send it, and is not asked.
+        let going = json!({
+            "request": going.request, "target": going.target, "came_with": came_with,
+        });
         self.api.post_status("/api/agent/open", &going).await?;
 
         let own = open.tab.and_then(|number| self.own(number));
@@ -1876,6 +1953,7 @@ impl Tools {
         let done = if own.is_some() { "Changed" } else { "Opened" };
         self.step(&format!("{done} Replay tab “{label}”"), None, Some(&tab.id))
             .await;
+        read_at(place);
         Ok(format!(
             "{done} tab {number}. Nothing is sent yet. It goes to {}://{}:{}.\n\n{}",
             tab.target_scheme,
@@ -1993,6 +2071,7 @@ impl Tools {
         if !notice.is_empty() {
             bail!("{sent}\n{notice}");
         }
+        read_at(sign_ins::place_of(&record));
         let mut answer = format!("{sent}\n\n");
         if tab.request_text != asked {
             answer += &format!(
@@ -2685,11 +2764,7 @@ fn change(
     let had = request.headers.clone();
     for (name, texts) in &open.headers {
         in_one_line("headers", name)?;
-        let texts = match texts {
-            None => &[],
-            Some(HeaderTexts::One(text)) => std::slice::from_ref(text),
-            Some(HeaderTexts::Each(texts)) => texts.as_slice(),
-        };
+        let texts = texts.as_ref().map_or(&[][..], HeaderTexts::each);
         let secrets = secrets.lock().unwrap();
         let texts = texts
             .iter()

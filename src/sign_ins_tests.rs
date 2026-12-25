@@ -1094,7 +1094,7 @@ async fn a_saved_value_strays_only_where_no_client_sends_it() {
         let session = session.clone();
         async move {
             let sent = draft("https", "x", &[("Cookie", cookie)]);
-            sign_ins.check(&sent, place, &session).await
+            sign_ins.check(&sent, &sent.headers, place, &session).await
         }
     };
 
@@ -1184,13 +1184,19 @@ async fn a_saved_value_is_found_wherever_a_request_has_it() {
             header("Cookie ", "user=kim.example@mail.example.com"),
         ),
     ] {
-        let why = sign_ins.check(&request, place, &session).await.err();
+        let why = sign_ins
+            .check(&request, &request.headers, place, &session)
+            .await
+            .err();
         let why = why.unwrap_or_else(|| panic!("{what} passes"));
         assert_eq!(
             why,
             format!("user A was not saved for {place}, only for {shop}.")
         );
-        sign_ins.check(&request, shop, &session).await.expect(what);
+        sign_ins
+            .check(&request, &request.headers, shop, &session)
+            .await
+            .expect(what);
     }
     for (what, request) in [
         (
@@ -1205,7 +1211,10 @@ async fn a_saved_value_is_found_wherever_a_request_has_it() {
         ("in Base64", body(encoded(sid.as_bytes()))),
         ("cut in two", body(format!("{}-{}", &sid[..9], &sid[9..]))),
     ] {
-        sign_ins.check(&request, place, &session).await.expect(what);
+        sign_ins
+            .check(&request, &request.headers, place, &session)
+            .await
+            .expect(what);
     }
 
     // The same value signs in at a third host, under another name.
@@ -1219,15 +1228,27 @@ async fn a_saved_value_is_found_wherever_a_request_has_it() {
     session.store.delete_all().await.unwrap();
     let there = header("X-Note", sid);
     let api = "https://api.example.com";
-    sign_ins.check(&there, api, &session).await.unwrap();
-    assert!(sign_ins.check(&there, place, &session).await.is_err());
+    sign_ins
+        .check(&there, &there.headers, api, &session)
+        .await
+        .unwrap();
+    assert!(sign_ins
+        .check(&there, &there.headers, place, &session)
+        .await
+        .is_err());
 
     // A client of the session has it in its address there.
     let client = row(&format!("{place}/c?x={sid}"), &[], 200, &[]);
     session.store.insert(client).await;
-    sign_ins.check(&there, place, &session).await.unwrap();
+    sign_ins
+        .check(&there, &there.headers, place, &session)
+        .await
+        .unwrap();
     let other = header("X-Note", token);
-    assert!(sign_ins.check(&other, place, &session).await.is_err());
+    assert!(sign_ins
+        .check(&other, &other.headers, place, &session)
+        .await
+        .is_err());
 }
 
 #[tokio::test]
@@ -1241,7 +1262,11 @@ async fn a_saved_value_is_found_however_often_it_was_encoded() {
     let to = |place: &str, form: &str| row(&format!("{place}/c?x={form}"), &[], 200, &[]);
     let check = |place, form: &str| {
         let request = to(place, form).editable_request();
-        async move { sign_ins.check(&request, place, &session).await }
+        async move {
+            sign_ins
+                .check(&request, &request.headers, place, &session)
+                .await
+        }
     };
     for (saved, sent) in [
         (forms[0], &[forms[0], forms[1]][..]),
@@ -1304,7 +1329,11 @@ async fn a_held_request_tells_where_a_client_sends_a_value() {
         tokio::task::yield_now().await;
     }
     let changed = api(&[("Cookie", &format!("{A}; role=admin"))]);
-    let check = |place| app.state.sign_ins.check(&changed, place, &session);
+    let check = |place| {
+        app.state
+            .sign_ins
+            .check(&changed, &changed.headers, place, &session)
+    };
     check("https://api.example.com").await.unwrap();
     for place in ["https://other.example.com", "http://api.example.com"] {
         assert!(check(place).await.is_err(), "{place}");

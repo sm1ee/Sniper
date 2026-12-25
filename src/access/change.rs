@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
-    api::version_to_send_again,
+    api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
     model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord},
     recheck::{asks_password, is_cut},
@@ -782,7 +782,11 @@ async fn checked(
     let session = session.map_err(|error| session_load_error(error).into_response())?;
     let plan = asked.plan(&session, &state).await.map_err(refused)?;
     if asked.preview {
-        let owner = state.sign_ins.carried(&asked.request.headers, &plan.place);
+        // Of what the agent typed, a name would tell it that its guess is right.
+        let owner = match agent_token(headers) {
+            Some(_) => None,
+            None => state.sign_ins.carried(&asked.request.headers, &plan.place),
+        };
         return Ok(serde_json::json!({
             "preview": true,
             "session_id": session.id(),

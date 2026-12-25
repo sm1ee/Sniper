@@ -5,7 +5,7 @@
 //! the names of its headers.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -138,14 +138,19 @@ impl SignIns {
 
     /// Refuses a request that takes a saved value to a place it was not saved
     /// for, for what the agent sends. A value that a client of the session
-    /// sends there too is no secret at that place.
+    /// sends there too is no secret at that place. A short one is looked for in
+    /// the headers `short_in` alone: where nobody is asked and nothing goes
+    /// out, a refusal would tell the agent that a value it guessed is right.
     pub async fn check(
         &self,
         request: &EditableRequest,
+        short_in: &[HeaderRecord],
         place: &str,
         session: &SessionContext,
     ) -> Answer<()> {
-        let sent = Said::by(request);
+        let mut sent = Said::by(request);
+        sent.pairs.retain(|(pair, _)| !is_short(pair));
+        sent.pairs.extend(pairs(short_in));
         let strays: Vec<(Pair, String)> = {
             let saved = self.saved();
             let of = |(_, it)| {
@@ -913,6 +918,28 @@ fn alone((name, value): &Pair) -> Option<&str> {
     }
     let value = credentials(value).1.trim_matches('"');
     (value.len() >= SHORTEST).then_some(value)
+}
+
+/// Whether who types many values can come upon this one. It is so for each that
+/// the agent sees with a number that says nothing.
+fn is_short((name, value): &Pair) -> bool {
+    let cookie = name.strip_prefix(COOKIE);
+    let cookie = cookie.map(|name| format!("{name}={value}"));
+    let short = Cell::new(true);
+    let measure = |hidden: &str| {
+        short.set(hidden.len() < SHORTEST);
+        String::new()
+    };
+    match cookie {
+        Some(cookie) => mask("cookie", &cookie, &measure),
+        None => mask(name, value, &measure),
+    };
+    short.get()
+}
+
+/// Whether headers sign in with a short value.
+pub fn have_a_short_one(headers: &[HeaderRecord]) -> bool {
+    identity(headers).iter().any(is_short)
 }
 
 /// What a request says: its credentials by their names, and all of it as text.

@@ -1680,9 +1680,11 @@ pub(crate) fn kept_from_agent(state: &AppState) -> Vec<SocketAddr> {
 /// which nobody was shown. Scope looks at no port, so a person who tests an
 /// app on this machine lets the agent reach every port of it. A proxy on the
 /// way goes to the host that the request names, so each of those counts too. A
-/// name is looked up when `look_up` says so. It also keeps the sign-ins the
-/// person saved at the hosts they were saved for: `says` is all that goes out,
-/// which may be no whole request yet.
+/// name is looked up when `look_up` says so, as it is once this goes out. It
+/// also keeps the sign-ins the person saved at the hosts they were saved for:
+/// `says` is all that goes out, which may be no whole request yet. A short one
+/// is looked for with the names: an error in place of a card, or of what the
+/// mode refuses, would tell the agent for nothing that a guess of it is right.
 pub(crate) async fn check_agent_target(
     state: &AppState,
     session: &SessionContext,
@@ -1692,7 +1694,8 @@ pub(crate) async fn check_agent_target(
 ) -> Result<()> {
     // Before a name is looked up, for it can have a value in it.
     let place = goes_to(request, target)?;
-    let checked = state.sign_ins.check(says, &place, session);
+    let short_in = if look_up { &says.headers[..] } else { &[] };
+    let checked = state.sign_ins.check(says, short_in, &place, session);
     checked.await.map_err(|why| anyhow!(why))?;
     let (scheme, host, port) = connects_to(request, target)?;
     let at = |authority: &str| {

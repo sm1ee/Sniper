@@ -331,8 +331,10 @@ the agent that has a saved value anywhere in it, in its address, a header or its
 is refused for any other host, unless a client of the session sends the value there
 too. In the browser that holds for the addresses it opens and for what it types. The
 value is found percent-encoded as well, as a sequence and the Fuzzer write it in a URL
-or a form. One shorter than 16 characters is looked for under its own name only. One
-that is written another way is not found: in Base64, cut in two, compressed or in
+or a form. One shorter than 16 characters is looked for under its own name only, and
+one that the agent typed only once the request goes out: a refusal before that would tell
+it that its guess is right. By its number, a short one goes back only to the host it was
+read at. One that is written another way is not found: in Base64, cut in two, compressed or in
 UTF-16. What you send yourself is not checked.
 
 What a sequence or a scanner rule of its own takes out of a header is not shown to
