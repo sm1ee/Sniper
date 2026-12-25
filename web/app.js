@@ -4110,7 +4110,7 @@ async function reconcileSessionsAfterActionError(sessionId, workspaceGeneration)
   );
 }
 
-async function reconcileSessionsAfterCompletedAction() {
+async function reconcileSessionsAfterCompletedAction(done = "Done. This session is still open.") {
   const sessionId = currentSessionId();
   const workspaceGeneration = workspaceStateGeneration;
   let readFailed = false;
@@ -4124,7 +4124,7 @@ async function reconcileSessionsAfterCompletedAction() {
   showToast(
     readFailed
       ? "Done, but the list is old. Reload sessions."
-      : "Done. This session is still open.",
+      : done,
     readFailed ? "error" : "info",
     7000,
   );
@@ -6846,7 +6846,7 @@ async function viewSessionById(id) {
     actionSessionId, actionWorkspaceGeneration, actionWorkspaceSaveVersion,
     actionScopeDraftVersion, actionMatchReplaceDraftVersion, actionSequenceDraftVersion,
   )) {
-    await reconcileSessionsAfterCompletedAction();
+    await reconcileSessionsAfterCompletedAction("Something changed here while the other session loaded. Click it again to open it.");
     return;
   }
   state.viewedSessionId = id;
@@ -23051,7 +23051,7 @@ async function showFuzzerResultDetail(transactionId, selectionKey = `tx:${transa
     const resp = await fetch(transactionPath(transactionId, sessionId));
     if (!ownsSelection()) return;
     if (!resp.ok) {
-      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, `Could not load the request: ${resp.status}`, { mode: "http" });
+      updateCodePaneCM("fuzzerDetailReq", els.fuzzerDetailReqCM, resp.status === 404 ? "This request is no longer in HTTP." : `Could not load the request: ${resp.status}`, { mode: "http" });
       clearFuzzerResponsePane();
       if (els.fuzzerDetailResponseMeta) els.fuzzerDetailResponseMeta.textContent = "";
       return;

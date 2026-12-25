@@ -348,7 +348,7 @@ function setupCompletedAction() {
     f.succeed(next, f.rows(owner)); await tick();
     assert.equal(f.requests.length, next + 1, 'completed action may only refresh rows, never reload or retry');
     assert.equal(await action.pending, undefined);
-    assert.match(f.toasts.at(-1)[0], /^Done\. This session is still open\.$/);
+    assert.match(f.toasts.at(-1)[0], /^(?:Done\. This session is still open|Something changed here while the other session loaded\. Click it again to open it)\.$/);
   };
   return f;
 }
@@ -480,7 +480,7 @@ test('completed-action reconciliation cannot overwrite a newer accepted session 
   assert.equal(f.requests.length, 3);
   assert.equal(await action.pending, undefined);
   f.assertRetained(before); assert.equal(f.state.sessions.find(row => row.active).id, 'session-c');
-  assert.equal(f.requests.length, 3); assert.match(f.toasts.at(-1)[0], /^Done\. This session is still open\.$/);
+  assert.equal(f.requests.length, 3); assert.match(f.toasts.at(-1)[0], /Click it again to open it\.$/);
 });
 
 for (const operation of ['create', 'view']) test(`${operation}: a real post-dispatch pin save prevents the action from resetting its workspace`, async () => {
