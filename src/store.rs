@@ -4107,8 +4107,26 @@ impl TransactionStore {
     pub(crate) async fn visit_these<T: Send + 'static>(
         &self,
         ids: Vec<Uuid>,
-        mut accumulator: T,
+        accumulator: T,
         visit: impl Fn(&mut T, &TransactionRecord) + Send + 'static,
+    ) -> Option<(T, usize)> {
+        self.visit_with_bodies(ids, accumulator, move |accumulator, _, _, read| {
+            if let Some(record) = read() {
+                visit(accumulator, &record);
+            }
+        })
+        .await
+    }
+
+    /// The same for a `visit` that may know what a record has: it gets the ID of
+    /// the record, that of its bodies, which an edit changes, and what reads them.
+    pub(crate) async fn visit_with_bodies<T: Send + 'static>(
+        &self,
+        ids: Vec<Uuid>,
+        mut accumulator: T,
+        visit: impl Fn(&mut T, Uuid, Uuid, &mut dyn FnMut() -> Option<TransactionRecord>)
+            + Send
+            + 'static,
     ) -> Option<(T, usize)> {
         let storage_dir = self.storage_dir.clone();
         let inner = Arc::clone(&self.inner);
@@ -4116,11 +4134,18 @@ impl TransactionStore {
             let mut unreadable = 0;
             let mut file = Default::default();
             for id in ids {
-                match read_whole(&inner, storage_dir.as_deref(), &id, &mut file) {
-                    Some(Some(record)) => visit(&mut accumulator, &record),
-                    Some(None) => unreadable += 1,
-                    None => {}
-                }
+                // Asked before the bodies are read: those of an edit in between
+                // are then read once more, and never taken for newer ones.
+                let bodies = {
+                    let inner = inner.blocking_read();
+                    inner.index_of(&id).map(|at| inner.body_generations[at])
+                };
+                let Some(bodies) = bodies else { continue };
+                visit(&mut accumulator, id, bodies, &mut || {
+                    let read = read_whole(&inner, storage_dir.as_deref(), &id, &mut file)?;
+                    unreadable += usize::from(read.is_none());
+                    read
+                });
             }
             (accumulator, unreadable)
         })

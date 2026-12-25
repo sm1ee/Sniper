@@ -1604,6 +1604,11 @@ fn js_candidates(
         if is_cancelled(cancel) {
             return true;
         }
+        // Most texts are no address, whatever an escape or a value in front of
+        // one stands for: they are not worth a copy.
+        if !literal.starts_with(['/', '.', 'h', 'w', '\\', '$', '{']) {
+            continue;
+        }
         let literal = literal
             .replace("\\/", "/")
             .replace("\\u002f", "/")

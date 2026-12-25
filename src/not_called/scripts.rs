@@ -75,7 +75,7 @@ pub(super) struct Missing {
     exclude: Vec<String>,
     pub(super) scripts: Vec<NotLoaded>,
     /// Whether a text named more than was read of it.
-    pub(super) partial: Cell<bool>,
+    pub(super) partial: bool,
 }
 
 impl Missing {
@@ -89,39 +89,44 @@ impl Missing {
             include,
             exclude,
             scripts: Vec::new(),
-            partial: Cell::new(false),
+            partial: false,
         }
     }
 
-    pub(super) fn read(&mut self, named_by: Uuid, script: Option<&Url>, page: &Url, body: &str) {
+    pub(super) fn add(&mut self, named_by: Uuid, page: &Url, named: &[Url]) {
         // The list has no room for more.
         if self.scripts.len() > MAX_ROWS {
             return;
         }
         let site = page.origin().ascii_serialization();
-        let mut named = Vec::new();
-        if script.is_some() {
-            named_in(script, page, body, &mut named, &self.partial);
-        } else {
-            let (base, texts) = inline_scripts(page, body);
-            for text in texts {
-                named_in(None, &base, text, &mut named, &self.partial);
-            }
-        }
         for url in named {
-            let host = host_of(&url);
+            let host = host_of(url);
             // Without a Scope they are those of the page's own site.
             let is_wanted = is_host_in_scope(&host, &self.include, &self.exclude)
                 && (!self.include.is_empty() || origin_is_same_site(&site, url.scheme(), &host));
             let origin = url.origin().ascii_serialization();
             if is_wanted && self.known.insert((origin, percent_decode(url.path()))) {
                 self.scripts.push(NotLoaded {
-                    url: url.into(),
+                    url: url.to_string(),
                     named_in: named_by,
                 });
             }
         }
     }
+}
+
+/// The scripts that a captured one, or a page, names, had or not.
+pub(super) fn named(script: Option<&Url>, page: &Url, body: &str, cut: &Cell<bool>) -> Vec<Url> {
+    let mut found = Vec::new();
+    if script.is_some() {
+        named_in(script, page, body, &mut found, cut);
+    } else {
+        let (base, texts) = inline_scripts(page, body);
+        for text in texts {
+            named_in(None, &base, text, &mut found, cut);
+        }
+    }
+    found
 }
 
 fn host_of(url: &Url) -> String {
@@ -167,7 +172,12 @@ fn named_in(script: Option<&Url>, page: &Url, body: &str, found: &mut Vec<Url>, 
         let start = literal.as_ptr() as usize - body.as_ptr() as usize - 1;
         let before = &body[end..start];
         end = start + literal.len() + 2;
-        in_list = in_list && before.trim() == "," || list.is_match(before);
+        in_list = in_list && before.trim() == ","
+            || before.trim_end().ends_with('[') && list.is_match(before);
+        // Most texts name nothing, and a copy of each takes the longest.
+        if !in_list && next.is_none() && !literal.starts_with(['.', '/', 'h', '\\']) {
+            continue;
+        }
         let name = literal.replace("\\u002F", "/").replace("\\u002f", "/");
         if in_list {
             listed.push(name);
@@ -929,11 +939,14 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
             let page = Url::parse("https://shop.example.com/account/orders").unwrap();
             // A Scope with every host in it.
             let mut missing = Missing::new(HashSet::new(), vec!["*".into()], Vec::new());
-            missing.read(Uuid::nil(), Url::parse(script).ok().as_ref(), &page, text);
+            let script = Url::parse(script).ok();
+            let cut = Cell::new(false);
+            let urls = super::named(script.as_ref(), &page, text, &cut);
+            missing.add(Uuid::nil(), &page, &urls);
             let named: Vec<_> = missing.scripts.iter().map(|it| &*it.url).collect();
             let named = named.join(" ").replace("https://shop.example.com", "");
             assert_eq!(named, expected, "{why}: {text}");
-            assert!(!missing.partial.get(), "{why}");
+            assert!(!cut.get(), "{why}");
         }
     }
 
@@ -945,9 +958,11 @@ u(()=>import("./Billing-4c1f0a2b.js"),__vite__mapDeps([0,1]))"#,
         std::thread::spawn(move || {
             let page = Url::parse("https://shop.example.com/").unwrap();
             let mut missing = Missing::new(HashSet::new(), vec!["*".into()], Vec::new());
-            missing.read(Uuid::nil(), Some(&script), &page, &text);
+            let cut = Cell::new(false);
+            let urls = super::named(Some(&script), &page, &text, &cut);
+            missing.add(Uuid::nil(), &page, &urls);
             let urls = missing.scripts.iter().map(|it| it.url.len());
-            let named = (urls.len(), urls.sum(), missing.partial.get());
+            let named = (urls.len(), urls.sum(), cut.get());
             send.send(named).unwrap();
         });
         let wait = Duration::from_secs(30);

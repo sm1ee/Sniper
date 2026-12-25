@@ -10,7 +10,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Bound::{Included, Unbounded},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use serde::{Deserialize, Serialize};
@@ -582,6 +582,85 @@ impl Source {
     }
 }
 
+/// What each captured text names. The list is read again and again, and most of
+/// its time goes into the same scripts.
+#[derive(Default)]
+pub(crate) struct TextsRead(Mutex<HashMap<Uuid, Arc<TextRead>>>);
+
+/// Of all that is kept of them, about in bytes.
+const MAX_KEPT: usize = MAX_BYTES / 4;
+
+struct TextRead {
+    /// The bodies that it was read in. None when it may not be used again.
+    bodies: Option<Uuid>,
+    /// What its addresses are of.
+    page: Url,
+    named: Vec<Named>,
+    scripts: Vec<Url>,
+    written: Vec<graphql::Written>,
+    /// How much of `graphql::MOST_READ` it took.
+    spent: usize,
+    /// Whether it names more than was read of it.
+    cut: bool,
+}
+
+impl TextRead {
+    fn of(
+        record: &TransactionRecord,
+        bodies: Uuid,
+        (page, script): &(Url, Option<Url>),
+        known: impl Fn(&str) -> bool,
+        mut left: usize,
+    ) -> Option<Self> {
+        let response = record.response.as_ref()?;
+        if response.body_encoding == BodyEncoding::Base64 {
+            return None;
+        }
+        let content_type = response.content_type.as_deref().unwrap_or("");
+        let content_type = content_type.to_ascii_lowercase();
+        // A description is read for the hosts that are known by now.
+        let is_json = content_type.contains("json");
+        let (body, cut, before) = (&response.body_preview, Cell::new(false), left);
+        let known = |origin: &str| !is_json || known(origin);
+        let named = named_in(page, &content_type, body, known, &cut);
+        let (mut scripts, mut written) = (Vec::new(), Vec::new());
+        if !is_json {
+            scripts = scripts::named(script.as_ref(), page, body, &cut);
+            written = graphql::in_script(body, &mut left);
+        }
+        Some(Self {
+            // With nothing left, its GraphQL was not read to its end.
+            bodies: (!is_json && left > 0).then_some(bodies),
+            page: page.clone(),
+            named,
+            scripts,
+            written,
+            spent: before - left,
+            cut: cut.get(),
+        })
+    }
+
+    fn size(&self) -> usize {
+        let named = self.named.iter().map(Named::size).sum::<usize>();
+        let scripts = self.scripts.iter();
+        let scripts = scripts.map(|url| std::mem::size_of::<Url>() + url.as_str().len());
+        std::mem::size_of::<Self>() + named + scripts.sum::<usize>() + self.spent
+    }
+}
+
+impl TextsRead {
+    fn all(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Arc<TextRead>>> {
+        self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Drops those that the list reads no more, and says how much room is left.
+    fn room(&self, is_read: impl Fn(&Uuid) -> bool) -> usize {
+        let mut texts = self.all();
+        texts.retain(|id, _| is_read(id));
+        MAX_KEPT.saturating_sub(texts.values().map(|text| text.size()).sum())
+    }
+}
+
 /// What names an endpoint.
 enum By<'a> {
     Request(Uuid),
@@ -705,38 +784,46 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     ids.sort_by_key(|id| std::cmp::Reverse(from[id].0));
     let missing = scripts::Missing::new(loaded, include, exclude);
     let written = (Vec::new(), graphql::MOST_READ);
-    let read = (Vec::new(), written, missing, 0);
+    let texts = session.texts_read.clone();
+    let room = texts.room(|id| from.contains_key(id));
+    let read = (Vec::new(), written, missing, 0, room);
     let named = session
         .store
-        .visit_these(ids, read, move |(named, written, missing, size), record| {
+        .visit_with_bodies(ids, read, move |list, id, bodies, read| {
+            let (named, (written, left), missing, size, room) = list;
             if *size > MAX_NAMED {
                 return;
             }
-            let Some(response) = &record.response else {
-                return;
-            };
-            if response.body_encoding == BodyEncoding::Base64 {
-                return;
-            }
-            let content_type = response.content_type.as_deref().unwrap_or("");
-            let content_type = content_type.to_ascii_lowercase();
             let known = |origin: &str| known.contains(origin);
-            let (page, script) = &pages[&record.id];
-            let body = &response.body_preview;
-            let found = named_in(page, &content_type, body, known, &missing.partial);
-            *size += found.iter().map(Named::size).sum::<usize>();
-            named.extend(found.into_iter().map(|it| (it, By::Request(record.id))));
-            if !content_type.contains("json") {
-                missing.read(record.id, script.as_ref(), page, body);
-                let found = graphql::in_script(body, &mut written.1);
-                written
-                    .0
-                    .extend(found.into_iter().map(|it| (it, record.id)));
+            let kept = texts.all().get(&id).cloned();
+            let kept = kept.filter(|text| {
+                text.bodies == Some(bodies) && text.page == pages[&id].0 && text.spent < *left
+            });
+            let text = kept.or_else(|| {
+                let text = TextRead::of(&read()?, bodies, &pages[&id], known, *left)?;
+                let text = Arc::new(text);
+                if let Some(rest) = room
+                    .checked_sub(text.size())
+                    .filter(|_| text.bodies.is_some())
+                {
+                    *room = rest;
+                    texts.all().insert(id, text.clone());
+                }
+                Some(text)
+            });
+            let Some(text) = text else { return };
+            for it in text.named.iter().filter(|it| known(&it.origin)) {
+                *size += it.size();
+                named.push((it.clone(), By::Request(id)));
             }
+            missing.add(id, &text.page, &text.scripts);
+            missing.partial |= text.cut;
+            *left -= text.spent;
+            written.extend(text.written.iter().map(|it| (it.clone(), id)));
         })
         .await;
-    let ((named, (written, left), missing, size), unread) = named.unwrap_or_default();
-    partial |= size > MAX_NAMED || missing.partial.get() || left == 0;
+    let ((named, (written, left), missing, size, _), unread) = named.unwrap_or_default();
+    partial |= size > MAX_NAMED || missing.partial || left == 0;
     let is_graphql = |origin: &str, path: &str| asked_at.get(origin).is_some_and(|it| it.0 == path);
     let untold = untold.into_iter().filter_map(|(origin, path, id)| {
         let is_one = is_graphql(&origin, &path) || operations.contains(&(origin, path));
@@ -1071,36 +1158,115 @@ mod tests {
         }
     }
 
-    /// The list of a session that has these answers of https://shop.example.com,
-    /// which GraphQL went to before.
-    async fn list_of(answers: Vec<(String, &str, String)>) -> NotCalledList {
-        let config = crate::config::AppConfig {
+    fn config() -> crate::config::AppConfig {
+        crate::config::AppConfig {
             proxy_addr: "127.0.0.1:0".parse().unwrap(),
             ui_addr: "127.0.0.1:0".parse().unwrap(),
             max_entries: 100,
             max_transaction_entries: 100,
             body_preview_bytes: 4096,
             data_dir: std::env::temp_dir().join(format!("sniper-not-called-{}", Uuid::new_v4())),
-        };
+        }
+    }
+
+    fn message(kind: &str, text: &str) -> MessageRecord {
+        let kind = HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_str(kind).unwrap())]);
+        MessageRecord::from_headers_and_body(&kind, text.as_bytes(), text.len())
+    }
+
+    fn answered(path: String, kind: &str, text: &str) -> TransactionRecord {
+        let mut row = crate::store::tests::graphql_request("");
+        (row.method, row.path) = ("GET".into(), path);
+        row.request = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
+        row.response = Some(message(kind, text));
+        row
+    }
+
+    /// The list of a session that has these answers of https://shop.example.com,
+    /// which GraphQL went to before.
+    async fn list_of(answers: Vec<(String, &str, String)>) -> NotCalledList {
+        let config = config();
         let state = crate::state::AppState::new(config.clone()).unwrap();
         let session = state.session().await;
         let asked = crate::store::tests::graphql_request("query Me { me }");
-        let answered = answers.into_iter().map(|(path, kind, text)| {
-            let mut row = crate::store::tests::graphql_request("");
-            (row.method, row.path) = ("GET".into(), path);
-            row.request = MessageRecord::from_headers_and_body(&HeaderMap::new(), b"", 0);
-            let kind = HeaderMap::from_iter([(CONTENT_TYPE, HeaderValue::from_str(kind).unwrap())]);
-            let answer = MessageRecord::from_headers_and_body(&kind, text.as_bytes(), text.len());
-            row.response = Some(answer);
-            row
-        });
-        for row in answered.chain([asked]) {
+        let rows = answers.into_iter();
+        let rows = rows.map(|(path, kind, text)| answered(path, kind, &text));
+        for row in rows.chain([asked]) {
             session.store.insert(row).await;
         }
         let list = read(&session).await;
+        // What is kept of the texts makes no other one.
+        assert_eq!(json!(read(&session).await), json!(list));
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
         list
+    }
+
+    // What a text names is kept, or a session with 60 MB of scripts is read whole
+    // each time that the list is asked for.
+    #[tokio::test]
+    async fn a_text_is_read_again_when_it_or_its_page_is_another() {
+        const JS: &str = "text/javascript";
+        let config = config();
+        let state = crate::state::AppState::new(config.clone()).unwrap();
+        let session = state.session().await;
+        let from = |mut row: TransactionRecord, page: &str| {
+            let referer = HeaderMap::from_iter([("referer", page)].map(|(name, value)| {
+                (
+                    http::HeaderName::from_static(name),
+                    HeaderValue::from_str(value).unwrap(),
+                )
+            }));
+            row.request = MessageRecord::from_headers_and_body(&referer, b"", 0);
+            row
+        };
+        let text = r#"get("/api/orders");import("./orders.js");`query Orders { a }`"#;
+        let mut script = answered("/js/late.js".into(), JS, text);
+        script.host = "cdn.shop.example.com".into();
+        let script = from(script, "https://cdn.shop.example.com/js/app.js");
+        let page = answered("/cart".into(), "text/html", "");
+        let asked = crate::store::tests::graphql_request("query Me { me }");
+        for row in [&script, &page, &asked] {
+            session.store.insert(row.clone()).await;
+        }
+        let list = || async {
+            let list = read(&session).await;
+            let named = list.endpoints.into_iter().map(|it| {
+                let name = it.operation.unwrap_or(it.path);
+                name + " of " + &it.origin["https://".len()..]
+            });
+            let scripts = list.scripts.into_iter();
+            let scripts = scripts.map(|it| it.url["https://".len()..].to_string());
+            named.chain(scripts).collect::<Vec<_>>().join(", ")
+        };
+        let kept = || session.texts_read.all().get(&script.id).cloned().unwrap();
+
+        let first = "/api/orders of cdn.shop.example.com, query Orders of shop.example.com, cdn.shop.example.com/js/orders.js";
+        assert_eq!(list().await, first);
+        let read_before = kept();
+        assert_eq!(list().await, first);
+        assert!(Arc::ptr_eq(&read_before, &kept()), "it was read again");
+
+        // The script that loaded it comes in, with the page that it is of.
+        let mut app = answered("/js/app.js".into(), JS, "");
+        app.host = script.host.clone();
+        let app = from(app, "https://shop.example.com/cart");
+        session.store.insert(app).await;
+        let moved = first.replacen("cdn.shop", "shop", 1);
+        assert_eq!(list().await, moved);
+
+        let edit = |row: &mut TransactionRecord| {
+            row.response = Some(message(JS, r#"get("/api/refund");"#));
+        };
+        session.store.update_record(script.id, edit).await.unwrap();
+        assert_eq!(list().await, "/api/refund of shop.example.com");
+
+        // What the list no longer reads is not kept.
+        session.store.replace_all(vec![page, asked]).await;
+        assert_eq!(list().await, "");
+        assert_eq!(session.texts_read.all().len(), 1);
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
     }
 
     // It opens in Replay as the script has it, and a press on Send with the

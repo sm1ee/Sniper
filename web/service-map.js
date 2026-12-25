@@ -3009,8 +3009,9 @@
     function followScripts() {
       if (gettingScripts || (state.notCalled?.getting ?? null) !== null) notCalledTimer = root.setTimeout?.(askWhatIsLeft, 2000) ?? null;
     }
-    // The whole list takes a second for 60 MB of scripts. It is read when one
-    // came, for a tenth of the time at most, and when all is over.
+    // The whole list takes half a second for 60 MB of scripts that it did not read
+    // before. It is read when one came, for a tenth of the time at most, and when
+    // all is over.
     async function askWhatIsLeft() {
       notCalledTimer = null;
       const sessionId = getSessionId();
