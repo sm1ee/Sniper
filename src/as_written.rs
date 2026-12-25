@@ -14,7 +14,7 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Version};
 
 use crate::{
-    model::{EditableRequest, HeaderRecord},
+    model::{BodyEncoding, EditableRequest, HeaderRecord},
     upstream_proxy::UpstreamProxy,
 };
 
@@ -221,10 +221,22 @@ pub(crate) fn can_hold_another(request: &EditableRequest) -> bool {
     !request.body_bytes().is_empty() && is_read_one_way(&framed).is_err()
 }
 
-/// Whether it says `Transfer-Encoding`, which no payload or value that is filled
-/// in later takes out.
-pub(crate) fn says_chunks(request: &EditableRequest) -> bool {
-    named(&request.headers, "transfer-encoding").is_some()
+/// The same of one that is still filled in, its body too if that `varies`.
+pub(crate) fn can_hold_another_filled_in(
+    request: &EditableRequest,
+    varies: bool,
+    sets_length: bool,
+) -> bool {
+    if request.body.is_empty() || !sets_length {
+        return !request.body.is_empty() && (varies || can_hold_another(request));
+    }
+    // Any body will do, as Sniper says how long each one is.
+    let mut request = request.clone();
+    request.body = "x".to_string();
+    request.body_encoding = BodyEncoding::Utf8;
+    request.normalize_content_length();
+    say_length_of_body(&mut request);
+    can_hold_another(&request)
 }
 
 /// Says that a length is not the body's. A server that waits for the rest

@@ -51,8 +51,12 @@ mod odd;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 use crate::{
+    as_written,
     event_log::{count_of, requests_sent, EventLevel},
-    model::{percent_encode, BodyEncoding, EditableRequest, MessageRecord, RequestTargetOverride},
+    model::{
+        percent_encode, BodyEncoding, EditableRequest, HeaderRecord, MessageRecord,
+        RequestTargetOverride,
+    },
     proxy,
     sequence::{value_taken, ExtractionRule, Place, PlaceReader},
     session::SessionContext,
@@ -876,6 +880,41 @@ pub(crate) struct AttackPlan {
     pub requests: Vec<(Option<usize>, usize)>,
     /// Which list of Pitchfork's ends the attack before the others do.
     pub shortest: Option<String>,
+}
+
+impl AttackPlan {
+    /// Whether the body of a request of this can hold another. A payload can be
+    /// its length, or the name of a header that says where it ends.
+    pub(crate) fn can_hold_another(&self, template: &EditableRequest, sets_length: bool) -> bool {
+        let says_the_end = |name: &str| {
+            ["content-length", "transfer-encoding"]
+                .iter()
+                .any(|it| name.trim().eq_ignore_ascii_case(it))
+        };
+        let names_the_end = |name: &str| {
+            let mut marks = MARKER_REGEX.find_iter(name);
+            let Some(mark) = marks.next() else {
+                return false;
+            };
+            let (before, after) = (&name[..mark.start()], &name[mark.end()..]);
+            let payloads = || self.payloads.iter().flatten();
+            marks.next().is_some()
+                || before.trim().len() + after.trim().len() <= "transfer-encoding".len()
+                    && payloads().any(|it| says_the_end(&format!("{before}{it}{after}")))
+        };
+        let is_filled_in = |header: &HeaderRecord| {
+            names_the_end(&header.name)
+                || says_the_end(&header.name) && MARKER_REGEX.is_match(&header.value)
+        };
+        let varies = MARKER_REGEX.is_match(&template.body);
+        let without_payload =
+            build_request_with(template, &[""], Some(usize::MAX), false, sets_length);
+        !template.body.is_empty() && template.headers.iter().any(is_filled_in)
+            || without_payload.is_ok_and(|mut request| {
+                request.body = template.body.clone();
+                as_written::can_hold_another_filled_in(&request, varies, sets_length)
+            })
+    }
 }
 
 pub(crate) fn plan_attack(
@@ -1770,11 +1809,7 @@ fn encode_form_payload(payload: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::AppConfig,
-        model::{BodyEncoding, HeaderRecord},
-        state::AppState,
-    };
+    use crate::{config::AppConfig, model::BodyEncoding, state::AppState};
     use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},

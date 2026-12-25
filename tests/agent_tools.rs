@@ -3579,6 +3579,184 @@ async fn a_body_that_can_hold_a_second_request_goes_once_the_person_has_seen_it(
     assert!(came.try_recv().is_err());
 }
 
+/// Replay asked about a body that is longer than its length says. Each of these
+/// sent it with no card, to a server that read the rest as a request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_that_can_hold_a_second_request_asks_however_it_goes() {
+    const BODY: &str = "a=1GET /admin HTTP/1.1\nHost: outside.example.com\n\n";
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let session = fixture.state.session().await;
+    // Nothing listens there, so nothing leaves this machine.
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let chain = format!("socks5h://{}", nobody.local_addr().unwrap());
+    drop(nobody);
+    let runtime = json!({
+        "session_id": fixture.session, "scope_patterns": ["shop.example.com"],
+        "upstream_proxy": { "enabled": true, "url": chain },
+    });
+    let set = fixture.post("/api/runtime", &runtime).await;
+    assert!(set.status().is_success(), "{}", set.text().await.unwrap());
+    let id = fixture.answer(200, &[], "{\"order\":1002}").await;
+    let mut look = session.store.get(id).await.unwrap();
+    look.id = Uuid::new_v4();
+    let signs_in = json!({ "name": "Cookie", "value": format!("session={SESSION}") });
+    look.request.headers = vec![serde_json::from_value(signs_in).unwrap()];
+    session.store.insert(look).await;
+
+    let open = |length: &str| {
+        json!({
+            "url": "http://shop.example.com/orders", "method": "POST", "body": BODY,
+            "headers": { "Content-Length": length, "X-Name": "5" },
+        })
+    };
+    let right = BODY.len().to_string();
+    for length in ["3", &right] {
+        tools.call("replay_open", open(length)).await.unwrap();
+    }
+    let action = |operation: &str, input: Value| json!({ "operation": operation, "input": input });
+    let steps = |tab: u64| json!({ "name": "Orders", "steps": [{ "tab": tab }] });
+    let mut sequences = Vec::new();
+    for tab in [1, 2] {
+        let saved = tools.call("sequence_save", steps(tab)).await.unwrap();
+        let id = saved.split("Its id is ").nth(1).unwrap().split('.').next();
+        sequences.push(action("sequence.run", json!({ "id": id })));
+    }
+    let attack = |tab: u64, position: &str, payload: &str| json!({ "tab": tab, "positions": [position], "payloads": [payload] });
+    let settings = |sets_length: bool| {
+        let state = fixture.state.clone();
+        async move {
+            let mut settings = state.ui_settings.snapshot().await;
+            settings.auto_content_length = sets_length;
+            state.ui_settings.replace_snapshot(settings).await.unwrap();
+        }
+    };
+    let length = format!("Content-Length: §{right}§");
+    for (way, sets_length, tool, call, asks) in [
+        (
+            "at once",
+            true,
+            "action",
+            action("replay.at_once", json!({ "tab_id": 1, "count": 2 })),
+            true,
+        ),
+        (
+            "Check change",
+            true,
+            "action",
+            action("access.change", json!({ "tab_id": 1, "look": 2 })),
+            true,
+        ),
+        // Sniper corrects the length of these, unless it is told not to.
+        ("a sequence", true, "action", sequences[0].clone(), false),
+        (
+            "an attack",
+            true,
+            "fuzzer_run",
+            attack(1, "§/orders§", "/a"),
+            false,
+        ),
+        (
+            "its length",
+            true,
+            "fuzzer_run",
+            attack(2, &length, "3"),
+            true,
+        ),
+        (
+            "a name",
+            true,
+            "fuzzer_run",
+            attack(2, "§X-Name§: 5", "X-Other"),
+            false,
+        ),
+        (
+            "a name that ends it",
+            true,
+            "fuzzer_run",
+            attack(2, "§X-Name§: 5", "transfer-Encoding "),
+            true,
+        ),
+        (
+            "a sequence as it is",
+            false,
+            "action",
+            sequences[0].clone(),
+            true,
+        ),
+        ("a right one", false, "action", sequences[1].clone(), false),
+        (
+            "an attack as it is",
+            false,
+            "fuzzer_run",
+            attack(1, "§/orders§", "/a"),
+            true,
+        ),
+        (
+            "a right attack",
+            false,
+            "fuzzer_run",
+            attack(2, "§/orders§", "/a"),
+            false,
+        ),
+        (
+            "its body",
+            false,
+            "fuzzer_run",
+            attack(2, "a=§1§", "1&b=2"),
+            true,
+        ),
+    ] {
+        settings(sets_length).await;
+        fixture.state.agents.set_mode(fixture.session, Mode::Never);
+        let told = tools.call(tool, call.clone()).await;
+        let told = told.unwrap_or_else(|why| why);
+        let refused = told.contains("in Never ask nobody does");
+        assert_eq!(refused, asks, "{way}: {told}");
+        if !asks {
+            continue;
+        }
+        fixture.state.agents.set_mode(fixture.session, Mode::Scope);
+        let (card, _) = fixture.asked(&tools, tool, call, Answer::Skip).await;
+        let What::Allow { detail, .. } = card else {
+            panic!("{card:?}");
+        };
+        let says = "The body can hold a second request.\n";
+        assert!(detail.starts_with(says), "{way}: {detail}");
+    }
+
+    settings(true).await;
+    let record: sniper::intercept::InterceptRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+        "is_websocket": false,
+        "request": {
+            "scheme": "http", "host": "shop.example.com", "method": "GET", "path": "/orders",
+            "headers": [{ "name": "Host", "value": "shop.example.com" }],
+            "body": "", "body_encoding": "utf8", "preview_truncated": false,
+        },
+    }))
+    .unwrap();
+    let id = record.id;
+    let queue = session.clone();
+    let _held = tokio::spawn(async move { queue.intercepts.enqueue(record).await });
+    while session.intercepts.held().await == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut forward = action("capture.intercept.forward", json!({ "id": id }));
+    let head = "POST /orders HTTP/1.1\nHost: shop.example.com\nContent-Length: 3";
+    forward["content"] = json!(format!("{head}\n\n{BODY}"));
+    fixture.state.agents.set_mode(fixture.session, Mode::Never);
+    let refused = tools.call("action", forward.clone()).await.unwrap_err();
+    assert!(refused.contains("in Never ask nobody does"), "{refused}");
+    fixture.state.agents.set_mode(fixture.session, Mode::Scope);
+    let (card, _) = fixture.asked(&tools, "action", forward, Answer::Skip).await;
+    assert!(
+        format!("{card:?}").contains("can hold a second request"),
+        "{card:?}"
+    );
+    assert_eq!(session.intercepts.held().await, 1);
+}
+
 // An edit in Intercept goes out as it is written, and so would a request in it.
 // What is refused stays held, for the person or the agent to change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

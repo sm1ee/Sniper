@@ -22,7 +22,7 @@ use crate::{
         StartCheck,
     },
     api::{keep_held_destination, names_a_server},
-    as_written::says_chunks,
+    as_written::can_hold_another_filled_in,
     at_once::{AtOncePayload, AtOnceRequest},
     browser::{
         drive::{self, Drive, Found, Page},
@@ -100,6 +100,9 @@ pub struct Act {
     pub risky: bool,
     /// Why it is refused in "Never ask", where no person would see it.
     pub needs_person: Option<&'static str>,
+    /// Whether a body can hold a second request, where what is sent is still
+    /// filled in. Of the rest, `read_act` tells it by `sends`.
+    pub holds_another: Option<bool>,
     /// Sends bytes in which Sniper reads no request.
     pub bytes: bool,
     /// What the route reads by an id, all of it: a card cuts most of that.
@@ -291,14 +294,15 @@ impl Act {
     }
 
     fn sending(mut self, sends: Vec<Destination>) -> Self {
-        let holds_another = |to: &Destination| !to.says.body.is_empty() && says_chunks(&to.says);
-        if sends.iter().any(holds_another) {
-            self.always_asks = true;
-            self.risky = true;
-            self.needs_person = Some(HOLDS_ANOTHER);
-            self.detail = format!("The body can hold a second request.\n{}", self.detail);
-        }
         self.sends = sends;
+        self
+    }
+
+    fn holding_another(mut self) -> Self {
+        self.always_asks = true;
+        self.risky = true;
+        self.needs_person = Some(HOLDS_ANOTHER);
+        self.detail = format!("The body can hold a second request.\n{}", self.detail);
         self
     }
 
@@ -839,6 +843,7 @@ async fn attack(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let (count, origin) = (plan.requests.len(), origin(&as_run(request), target));
     let requests = if count == 1 { "request" } else { "requests" };
     let sets_length = state.ui_settings.snapshot().await.auto_content_length;
+    let holds_another = plan.can_hold_another(request, sets_length);
     // Pitchfork's go together, one for each position.
     let payloads = plan.payloads.iter().map(|payloads| {
         let each: Vec<_> = payloads.iter().map(|value| value.as_ref()).collect();
@@ -862,14 +867,16 @@ async fn attack(state: &AppState, session: &SessionContext, body: &Value) -> Res
     // Last, so that no line of the body can pass for one of these.
     let room = DETAIL.saturating_sub(detail.chars().count());
     detail += &cut(rest.trim(), room);
-    Ok(Act::asks(
+    let mut act = Act::asks(
         format!("Send {count} Fuzzer {requests} to {origin}?"),
         "Run",
         format!("Started the Fuzzer: {count} {requests} to {origin}"),
     )
     .detail(detail.trim_end())
     .on("fuzzer")
-    .sending(sends))
+    .sending(sends);
+    act.holds_another = Some(holds_another);
+    Ok(act)
 }
 
 fn step_line(at: usize, step: &SequenceStep) -> String {
@@ -920,6 +927,7 @@ async fn sequence(
 ) -> Result<Act, String> {
     let sets_length = state.ui_settings.snapshot().await.auto_content_length;
     let (mut sends, mut texts) = (Vec::new(), Vec::new());
+    let mut holds_another = false;
     for (at, step) in definition.steps.iter().enumerate() {
         let (request, target) = (&step.request, step.target.as_ref());
         let to = Destination::all(request, target);
@@ -930,6 +938,8 @@ async fn sequence(
             ));
         }
         sends.extend(to);
+        let varies = request.body.contains("{{");
+        holds_another |= can_hold_another_filled_in(request, varies, sets_length);
         texts.push(as_sent(
             request,
             target,
@@ -974,16 +984,17 @@ async fn sequence(
     let name = short(&definition.name, 80);
     let count = definition.steps.len();
     let requests = if count == 1 { "request" } else { "requests" };
-    let act = Act::asks(
+    let mut act = Act::asks(
         format!("Run the sequence “{name}”, {count} {requests}?"),
         "Run",
         format!("Ran the sequence “{name}”"),
-    );
-    Ok(act
-        .detail(detail.trim_end())
-        .on("sequence")
-        .reading(json!(definition))
-        .sending(sends))
+    )
+    .detail(detail.trim_end())
+    .on("sequence")
+    .reading(json!(definition))
+    .sending(sends);
+    act.holds_another = Some(holds_another);
+    Ok(act)
 }
 
 /// The requests of a finding, sent again to look whether it is still there.
@@ -2284,15 +2295,16 @@ pub async fn read_act(
             if method == Method::POST {
                 let mut act = sequence(state, session, &definition).await?;
                 act.item_id = Some(id);
-                return Ok(act);
+                act
+            } else {
+                let name = short(&definition.name, 80);
+                Act::asks(
+                    format!("Delete the sequence “{name}”?"),
+                    "Delete",
+                    format!("Deleted the sequence “{name}”"),
+                )
+                .on("sequence")
             }
-            let name = short(&definition.name, 80);
-            Act::asks(
-                format!("Delete the sequence “{name}”?"),
-                "Delete",
-                format!("Deleted the sequence “{name}”"),
-            )
-            .on("sequence")
         }
         ("POST", ["findings", "hide"]) => {
             let mut found: Vec<ScannerFinding> = Vec::new();
@@ -2501,7 +2513,16 @@ pub async fn read_act(
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
     };
     act.risky |= method == Method::DELETE;
-    Ok(act)
+    let mut holds_another = act.holds_another.unwrap_or_default();
+    if act.holds_another.is_none() {
+        for to in &act.sends {
+            holds_another |= crate::proxy::can_hold_another(state, &to.says).await;
+        }
+    }
+    Ok(match holds_another {
+        true => act.holding_another(),
+        false => act,
+    })
 }
 
 #[cfg(test)]
