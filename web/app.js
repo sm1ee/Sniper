@@ -1944,8 +1944,9 @@ function bindEvents() {
     if (file) withButtonProgress(document.getElementById("historyMoreButton"), () => importFile(file).catch(showImportError));
   });
   els.historyFirst?.addEventListener("click", () => {
-    const first = historyBodySearch()?.first;
-    if (first) jumpToTransaction(first.id);
+    const search = historyBodySearch();
+    if (!search) searchHistoryBodies().catch(handleWorkspaceActionError);
+    else if (search.first) jumpToTransaction(search.first.id);
   });
   els.historySinceClear.addEventListener("click", () => {
     if (document.activeElement === els.historySinceClear) els.trafficRegion.focus({ preventScroll: true });
@@ -7087,15 +7088,19 @@ async function searchHistoryBodies() {
   renderHistoryFirst();
 }
 
-// Beside the count: that the bodies are being searched, then where the text was
-// first. A search that stopped never came to the oldest, so it cannot tell that.
+// Beside the count: a search of the bodies, as rows that were found read as all
+// there are, then that it runs, then where the text was first. A search that
+// stopped never came to the oldest, so it cannot tell that.
 function renderHistoryFirst() {
-  const { running, first, complete } = (state.query && historyBodySearch()) || {};
-  const shown = running || (first && state._historyEntries?.length > 0);
-  els.historyFirst.classList.toggle("hidden", !shown);
+  const search = state.query && historyBodySearch();
+  const { running, first, complete } = search || {};
+  const rows = state._historyEntries?.length > 0;
+  const offered = !!state.query && !search && rows;
+  const shown = running || (first && rows);
+  els.historyFirst.classList.toggle("hidden", !shown && !offered);
   els.historyFirst.disabled = !!running;
-  els.historyFirst.textContent = running ? "Searching bodies…" : shown ? `First in #${first.sequence}` : "";
-  els.historyFirst.title = !running && shown
+  els.historyFirst.textContent = running ? "Searching bodies…" : offered ? "Search bodies" : shown ? `First in #${first.sequence}` : "";
+  els.historyFirst.title = offered ? "Searched: hosts, paths and headers" : !running && shown
     ? `${first.method} ${first.host}${first.path}${complete ? "" : "\nSome bodies could not be searched."}` : "";
 }
 
