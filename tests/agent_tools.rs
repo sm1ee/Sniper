@@ -5026,7 +5026,9 @@ async fn the_agent_fuzzes_one_place_and_leaves_the_persons_request() {
     }
 
     let hidden = format!("session=§{HIDDEN} 1]§");
-    for (position, why) in [("§1003§", "has no"), (&*hidden, "hidden value")] {
+    // With a part of the path: the port in `Host` can have any four digits.
+    let none = "/orders/§1003§";
+    for (position, why) in [(none, "has no"), (&*hidden, "hidden value")] {
         let error = tools
             .call("fuzzer_run", run(position, &["1"]))
             .await
