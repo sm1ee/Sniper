@@ -9006,7 +9006,9 @@ fn with_auto_color(mut record: TransactionRecord, color: Option<String>) -> Tran
 fn apply_streamed_record_update(stored: &mut TransactionRecord, record: &TransactionRecord) {
     stored.status = record.status;
     stored.duration_ms = record.duration_ms;
-    if stored.request.body_size != record.request.body_size {
+    // The size can be that of its Content-Length from the start, before all of
+    // the body has come.
+    if stored.request.body_size != record.request.body_size || stored.request.preview_truncated {
         stored.request = record.request.clone();
         stored.original_request = record.original_request.clone();
     }
