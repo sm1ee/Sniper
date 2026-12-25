@@ -690,6 +690,8 @@ mod history_fixture {
         response_headers: Mutex<HeaderMap>,
         chunked_payload: Mutex<bool>,
         stalled_payload: Mutex<bool>,
+        /// How many bodies each next map has yet to read. The most is a refusal.
+        waiting_bodies: Mutex<Vec<usize>>,
         requests: Mutex<Vec<RecordedRequest>>,
     }
 
@@ -720,6 +722,7 @@ mod history_fixture {
                 response_headers: Mutex::new(HeaderMap::new()),
                 chunked_payload: Mutex::new(false),
                 stalled_payload: Mutex::new(false),
+                waiting_bodies: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
             });
             let app = Router::new()
@@ -892,6 +895,16 @@ mod history_fixture {
                     (status, Json(payload)).into_response()
                 };
                 response.headers_mut().extend(state.response_headers.lock().unwrap().clone());
+                let mut waiting = state.waiting_bodies.lock().unwrap();
+                let left = if waiting.is_empty() { 0 } else { waiting.remove(0) };
+                if left == usize::MAX {
+                    return StatusCode::TOO_MANY_REQUESTS.into_response();
+                }
+                if left > 0 {
+                    response
+                        .headers_mut()
+                        .insert("x-sniper-service-map-waiting", left.into());
+                }
                 if status.is_redirection() {
                     response
                         .headers_mut()
@@ -1061,6 +1074,46 @@ mod history_fixture {
         assert!(requests
             .iter()
             .all(|request| request.method == "GET" && request.body_len == 0));
+    }
+
+    // The server reads bodies for about a second in each map, and says in a
+    // header how many are left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_map_of_every_row_is_asked_for_until_its_bodies_are_read() {
+        let mock = MockApi::new().await;
+        let mut payload = map_payload();
+        payload["technology_catalog_version"] = json!(2);
+        *mock.state.payload.lock().unwrap() = payload.clone();
+        let session = Uuid::nil().to_string();
+        for (waiting, maps, note) in [
+            (vec![900, 40, 0], 3, ""),
+            (vec![0], 1, ""),
+            (
+                vec![900, 40, usize::MAX],
+                3,
+                "Warning: Bodies that are not read yet: 40. Products and their versions can be missing; run this again for the rest.\n",
+            ),
+        ] {
+            *mock.state.waiting_bodies.lock().unwrap() = waiting.clone();
+            let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_sniper-cli"))
+                .args(["--api", &mock.api, "scope", "service-map", "--all-rows"])
+                .args(["--session-id", &session])
+                .env("SNIPER_DATA_DIR", &mock.unused_dir)
+                .env("HOME", mock.unused_dir.join("home"))
+                .env("USERPROFILE", mock.unused_dir.join("home"))
+                .kill_on_drop(true)
+                .output();
+            let output = output.await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let map: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(map, payload);
+            assert_eq!(String::from_utf8_lossy(&output.stderr), note);
+            let requests = std::mem::take(&mut *mock.state.requests.lock().unwrap());
+            let read = requests
+                .iter()
+                .filter(|it| it.path == "/api/target/service-map");
+            assert_eq!(read.count(), maps, "{waiting:?}: {requests:?}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

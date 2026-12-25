@@ -6885,7 +6885,7 @@ async fn get_target_service_map_impl(
     let worker_exclude = exclude.clone();
     let worker_session = session.clone();
     // The window shows nothing until its first map is there; for the next ones it
-    // has a tag. The CLI has none either, but asks once, and never for a fresh one.
+    // has a tag. The CLI has none either, but never asks for a fresh one.
     let read_for = if fresh && !headers.contains_key(header::IF_NONE_MATCH) {
         crate::store::FIRST_LIBRARY_READS
     } else {

@@ -235,6 +235,10 @@ fn json_preview(value: &impl Serialize) -> Value {
 
 const SERVICE_MAP_CATALOG_HEADER: &str = "X-Sniper-Technology-Catalog-Version";
 const SERVICE_MAP_ERROR_HEADER: &str = "x-sniper-service-map-error";
+/// How many bodies a map of every row has yet to read. Each such map reads for
+/// a second at most, and the next one goes on from there.
+const SERVICE_MAP_WAITING_HEADER: &str = "x-sniper-service-map-waiting";
+const SERVICE_MAP_READS_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 const SERVICE_MAP_LEGACY_CATALOG_WARNING: &str = "Warning: Service Map API returned legacy technology catalog v1; technology coverage is limited to v1.";
 const SERVICE_MAP_PEER_SCOPE_WORK_WARNING: &str = "Warning: Recorded socket peer scope matching exceeded the work limit; use a smaller --max-records window or deliberately simplify scope rules. No retries or settings changes were made.";
 
@@ -3130,7 +3134,8 @@ struct ServiceMapArgs {
     max_records: usize,
     /// Read every retained row, as the desktop map does, instead of the newest
     /// --max-records rows. The server may answer from its last map of an
-    /// unchanged or recent history.
+    /// unchanged or recent history. Waits up to 30 seconds for the bodies to be
+    /// read, and says on stderr how many are not.
     #[arg(long, conflicts_with = "max_records")]
     all_rows: bool,
     /// Select the literal response-header technology catalog (default: 2).
@@ -13454,6 +13459,17 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
     path: &str,
     catalog_version: Option<u32>,
 ) -> Result<T> {
+    let read = service_map_get_and_waiting(api, client, path, catalog_version);
+    Ok(read.await?.0)
+}
+
+/// Also says how many bodies the map has yet to read.
+async fn service_map_get_and_waiting<T: DeserializeOwned>(
+    api: &ApiClient,
+    client: &reqwest::Client,
+    path: &str,
+    catalog_version: Option<u32>,
+) -> Result<(T, usize)> {
     let mut request = client.get(api.url(path));
     if let Some(version) = catalog_version {
         request = request.header(SERVICE_MAP_CATALOG_HEADER, version.to_string());
@@ -13515,7 +13531,8 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
             2 * 1024 * 1024,
             "The selected API returned invalid or oversized retained packet data",
         )
-        .await;
+        .await
+        .map(|read| (read, 0));
     }
     if path.starts_with("/api/target/service-map/socket-peer-matches?") {
         return service_map_bounded(
@@ -13523,14 +13540,18 @@ async fn service_map_get_with_catalog<T: DeserializeOwned>(
             sniper::service_map_peer_matches::MAX_PROJECTION_BYTES,
             "The selected API returned invalid or oversized recorded socket peer matches",
         )
-        .await;
+        .await
+        .map(|read| (read, 0));
     }
-    response.json().await.map_err(|_| {
+    let waiting = response.headers().get(SERVICE_MAP_WAITING_HEADER);
+    let waiting = waiting.and_then(|it| it.to_str().ok()?.parse().ok());
+    let read = response.json().await.map_err(|_| {
         service_map_error(
             "INVALID_RESPONSE",
             "The selected API returned invalid Service Map metadata",
         )
-    })
+    })?;
+    Ok((read, waiting.unwrap_or(0)))
 }
 
 fn service_map_safe_path(path: &str) -> bool {
@@ -14879,13 +14900,24 @@ async fn read_service_map(api: &ApiClient, args: &ServiceMapArgs) -> Result<Serv
             anyhow!("no active session; pass --session-id to choose a session explicitly")
         })?
     };
-    let result: ServiceMap = service_map_get_with_catalog(
-        api,
-        &client,
-        &service_map_path(args, Some(session_id)),
-        Some(args.technology_catalog_version),
-    )
-    .await?;
+    let path = service_map_path(args, Some(session_id));
+    let catalog = Some(args.technology_catalog_version);
+    let read = || service_map_get_and_waiting::<ServiceMap>(api, &client, &path, catalog);
+    let began = std::time::Instant::now();
+    let (mut result, mut waiting) = read().await?;
+    while waiting > 0 {
+        let next = if began.elapsed() < SERVICE_MAP_READS_FOR {
+            read().await.ok()
+        } else {
+            None
+        };
+        // What was read is a map all the same.
+        let Some(next) = next else {
+            eprintln!("Warning: Bodies that are not read yet: {waiting}. Products and their versions can be missing; run this again for the rest.");
+            break;
+        };
+        (result, waiting) = next;
+    }
     validate_service_map_response(&result, args, session_id)?;
     warn_legacy_service_map_catalog(result.technology_catalog_version);
     Ok(result)

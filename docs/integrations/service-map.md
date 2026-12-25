@@ -215,9 +215,10 @@ One map reads bodies for up to a second, the GUI's first one for 0.1 seconds,
 and later reads continue with the rest. Products can therefore keep appearing
 after `snapshot.complete` is true. A read of every row says how many bodies are
 left in the `x-sniper-service-map-waiting` header. The GUI shows that number
-above the map and reads on until none is left. The inspector lists products
-under **Front-end**, and the API and the CLI carry `front_technologies`, at most
-32 per origin.
+above the map and reads on until none is left. `sniper-cli` with `--all-rows`
+reads on too, for up to 30 seconds, and then says on stderr how many are left.
+The inspector lists products under **Front-end**, and the API and the CLI carry
+`front_technologies`, at most 32 per origin.
 
 ## Server technologies and exposures
 
