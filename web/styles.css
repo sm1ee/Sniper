@@ -1162,8 +1162,8 @@ details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters)
   background: var(--point);
 }
 
-/* Something went wrong since the log was last open. */
-.main-tab:is(.is-warning, .is-error)::before {
+/* Something went wrong since the log was last open, or waits in Intercept. */
+:is(.main-tab, .sub-tab):is(.is-warning, .is-error)::before {
   position: absolute;
   top: calc(50% - 9px);
   right: 1px;
@@ -8027,6 +8027,12 @@ button.utility-button.replay-tab-add {
 }
 
 .findings-badge.hidden { display: none; }
+
+/* Not read yet: the room of two digits, so that the tabs after it stay. */
+#findingsBadge:empty {
+  min-width: calc(2ch + 12px);
+  visibility: hidden;
+}
 
 /* A count like any other, until one of them is Critical or High. */
 #findingsBadge:not(.severe) {

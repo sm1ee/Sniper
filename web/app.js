@@ -980,7 +980,7 @@ for (const id of `
   sessionSidebarNewButton sessionSidebarNewGroupButton sessionSortButton sessionSidebarCreate
   sessionSidebarCreateName sessionSidebarGroup sessionSidebarGroupName proxyStatusIndicator
   proxyStatusLabel captureUnsaved remoteUiIndicator appVersionLabel openUpdateButton proxyAddr uiAddr
-  historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
+  interceptTab historyMeta historyUnread historyFirst historySince historySinceLabel historySinceClear historyTable historyTableBody searchInput methodFilter proxyShell replayShell
   toolsShell toolsOutputNote replayTabStrip newReplayTabButton
   replayTabSettings replayTabsWrapInput replayStackedInput replayPaneResizer proxySettingAutoContentLength replayEmptyState replayEmptyNewTabButton replayEmptyReopenButton
   replayEmptyImportCurlButton fuzzerShell sequenceShell targetShell mapShell loggerShell filterBar
@@ -13531,6 +13531,7 @@ function commitFindingsBadgeCount(counts, read) {
   findingsBadgeCount = counts.count;
   findingsBadgeSevere = counts.severe;
   state._findingsHiddenCount = counts.hidden || 0;
+  state._findingsCountKnown = true;
   return true;
 }
 
@@ -13569,7 +13570,9 @@ function updateFindingsBadge() {
   els.findingsBadge.title = atCap
     ? `The newest ${count}. Older ones were dropped.`
     : "";
-  els.findingsBadge.classList.toggle("hidden", count === 0);
+  // The tabs after it move aside for a number. Until the one of this session is
+  // read they stay where they are.
+  if (count || state._findingsCountKnown) els.findingsBadge.classList.toggle("hidden", count === 0);
   els.findingsBadge.classList.toggle("severe", findingsBadgeSevere);
   const hidden = state._findingsHiddenCount;
   els.findingsHiddenButton?.classList.toggle("hidden", !hidden || Boolean(state._hiddenFindings));
@@ -13713,6 +13716,7 @@ function resetFindingsUiState() {
   state._findingsEntries = [];
   state._hiddenFindings = null;
   state._findingsHiddenCount = 0;
+  state._findingsCountKnown = false;
   state._findingsOpenGroups?.clear();
   clearFindingDetail();
   renderFindings();
@@ -16309,8 +16313,14 @@ function sessionProxyAddress(sessionId) {
 // A full disk leaves the requests in the list as they were, and a crash then
 // loses them. So the window says it for as long as it lasts.
 function renderUnsavedCapture() {
+  const activity = state.sessionActivity?.get(currentSessionId());
+  // What is held hangs until somebody looks: the Intercept tab has a dot.
+  if (els.interceptTab) {
+    els.interceptTab.classList.toggle("is-warning", activity?.held > 0);
+    els.interceptTab.title = activity?.held ? `${activity.held.toLocaleString()} held` : "";
+  }
   if (!els.captureUnsaved) return;
-  const reason = state.sessionActivity?.get(currentSessionId())?.unsaved;
+  const reason = activity?.unsaved;
   els.captureUnsaved.classList.toggle("hidden", !reason);
   // Written only when it changes: a screen reader reads each write.
   const text = reason ? `Capture is not being saved: ${reason}` : "";

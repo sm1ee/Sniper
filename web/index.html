@@ -177,12 +177,12 @@
 
         <section class="proxy-shell" id="proxyShell">
           <nav class="sub-tabs" aria-label="Capture tools">
-            <button class="sub-tab" data-proxy-tab="intercept">Intercept</button>
+            <button class="sub-tab" id="interceptTab" data-proxy-tab="intercept">Intercept</button>
             <button class="sub-tab active" data-proxy-tab="http-history">HTTP</button>
             <button class="sub-tab" data-proxy-tab="websockets-history">WebSocket</button>
             <button class="sub-tab" data-proxy-tab="tcp-history">TCP</button>
             <button class="sub-tab" data-proxy-tab="replace">Replace</button>
-            <button class="sub-tab" data-proxy-tab="findings">Findings <span class="findings-badge hidden" id="findingsBadge"></span></button>
+            <button class="sub-tab" data-proxy-tab="findings">Findings <span class="findings-badge" id="findingsBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="oast">OAST <span class="findings-badge hidden" id="oastBadge"></span></button>
             <button class="sub-tab" data-proxy-tab="proxy-settings">Settings</button>
           </nav>

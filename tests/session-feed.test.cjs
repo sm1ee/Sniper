@@ -229,6 +229,26 @@ test("the window says that capture is not saved for as long as it is not", () =>
   assert.equal(notice.classes.has("hidden"), false);
 });
 
+test("the Intercept tab has a dot while something of the session on screen is held", () => {
+  const f = fixture(["applySessionActivity", "updateProxyStatusIndicator"], {
+    extra: { sessionListRefresh: null, loadSessions: () => new Promise(() => {}), renderSessionSidebar() {}, renderSessionFeed() {} },
+  });
+  const tab = f.els.interceptTab = element();
+  const poll = (main, agent) => {
+    f.context.applySessionActivity([
+      { id: "main", name: "Session main", running: [], held: main, active: true },
+      { id: "agent", name: "Session agent", running: [], held: agent, active: false, proxy_port: 18081, proxy_port_open: true },
+    ]);
+    return [tab.classes.has("is-warning"), tab.title];
+  };
+  assert.deepEqual(poll(6, 0), [true, "6 held"]);
+  assert.deepEqual(poll(0, 2), [false, ""], "that of another session is on its row");
+  f.state.activeSession = f.sessions[1];
+  f.state.viewedSessionId = "agent";
+  f.context.updateProxyStatusIndicator();
+  assert.deepEqual([tab.classes.has("is-warning"), tab.title], [true, "2 held"]);
+});
+
 test("the table of all sessions marks the session on screen and offers only what can be done", () => {
   const f = fixture(["renderDashboard", "sessionFindingCount", "formatSize"], {
     shown: "idle",

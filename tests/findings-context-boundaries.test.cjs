@@ -207,7 +207,7 @@ function assertCleared(f) {
     assert.equal(f.els[`findings${side}SearchInput`].value, "");
     assert.equal(f.els[`findings${side}SearchMeta`].innerHTML, "0 lines");
   }
-  assert.equal(f.els.findingsBadge.classes.has("hidden"), true);
+  assert.equal(f.els.findingsBadge.classes.has("hidden"), false, "it is empty and keeps its room until the count is read");
   for (const button of [f.els.findingsDetailJump, ...Object.values(f.buttons)]) {
     assert.equal(button.disabled, true);
     assert.equal(button.classes.has("is-working"), false);

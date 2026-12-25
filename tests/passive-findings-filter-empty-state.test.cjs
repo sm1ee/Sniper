@@ -217,7 +217,7 @@ for (const pending of [false, true]) {
     assert.equal(f.els.findingsFilterSearch.value, "does-not-match");
     assert.equal(f.c.findingsBadgeCount, 0);
     assert.equal(f.els.findingsBadge.textContent, "");
-    assert.equal(f.badgeClasses.has("hidden"), true);
+    assert.equal(f.badgeClasses.has("hidden"), false, "it keeps its room until the count is read");
     f.flush();
     f.assertMessage(emptyMessage);
     assert.deepEqual(f.ids(), []);
