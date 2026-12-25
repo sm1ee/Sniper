@@ -15615,7 +15615,8 @@ function toggleOastSort(key) {
 }
 
 function selectOastCallback(id) {
-  if (state.selectedOastId !== id) renderOastDetailLoading();
+  // The row has what the title says; the data comes with the read.
+  if (state.selectedOastId !== id) showOastDetail(state.oastCallbacks.find((cb) => cb.id === id), "");
   state.selectedOastId = id;
   loadOastDetail(id).catch(handleOastActionError);
   renderOastCallbacks();
@@ -15670,21 +15671,17 @@ function updateOastBadge(count = state.oastCallbacks.length) {
 }
 
 // With no callback selected the list has all the room.
-function showOastDetail(title, text, time = "") {
+function showOastDetail(cb, text) {
   if (!els.oastDetailView) return;
-  els.oastDetailTitle.textContent = title;
-  els.oastDetailTitle.title = time;
+  els.oastDetailTitle.textContent = cb ? `${cb.protocol.toUpperCase()} from ${cb.remote_addr} · ${formatTimestamp(cb.received_at)}` : "";
+  els.oastDetailTitle.title = cb?.received_at || "";
   els.oastSentIn.replaceChildren();
   els.oastDetailView.textContent = text;
-  els.oastDetail.hidden = !title;
+  els.oastDetail.hidden = !cb;
 }
 
 function clearOastDetail() {
-  showOastDetail("", "");
-}
-
-function renderOastDetailLoading() {
-  showOastDetail("Loading callback", "Loading…");
+  showOastDetail(null, "");
 }
 
 function resetOastUiState() {
@@ -15709,28 +15706,20 @@ async function loadOastDetail(id) {
   const sessionId = currentSessionId();
   const generation = (state._oastDetailGeneration || 0) + 1;
   state._oastDetailGeneration = generation;
-  const response = await fetch(sessionQueryPath(`/api/oast/callbacks/${id}`, sessionId));
-  if (sessionId !== currentSessionId()
-    || state.selectedOastId !== id
-    || state._oastDetailGeneration !== generation) {
+  const isCurrent = () => sessionId === currentSessionId()
+    && state.selectedOastId === id && state._oastDetailGeneration === generation;
+  let cb;
+  try {
+    const response = await fetch(sessionQueryPath(`/api/oast/callbacks/${id}`, sessionId));
+    await requireOkResponse(response, "Could not load the callback.");
+    cb = await response.json();
+  } catch (error) {
+    if (isCurrent()) els.oastDetailView.textContent = error?.message || "Could not load the callback.";
     return;
   }
-  if (!response.ok) {
-    state.selectedOastId = null;
-    clearOastDetail();
-    renderOastCallbacks();
-    return;
-  }
-  const cb = await response.json();
-  if (sessionId !== currentSessionId()
-    || state.selectedOastId !== id
-    || state._oastDetailGeneration !== generation) {
-    return;
-  }
-  showOastDetail(`${cb.protocol.toUpperCase()} from ${cb.remote_addr} · ${formatTimestamp(cb.received_at)}`,
-    cb.raw_data || "No data", cb.received_at);
-  await showOastSentIn(cb, () => sessionId === currentSessionId()
-    && state.selectedOastId === id && state._oastDetailGeneration === generation);
+  if (!isCurrent()) return;
+  showOastDetail(cb, cb.raw_data || "No data");
+  await showOastSentIn(cb, isCurrent);
 }
 
 // The requests that carried the payload which called back. Replay and the

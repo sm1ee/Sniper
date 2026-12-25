@@ -6374,16 +6374,27 @@ button.target-path-item:focus-visible {
   flex: 1;
 }
 
+/* In the line of the title, so that they push nothing when they come. */
 .oast-sent-in {
   display: flex;
+  flex: 1;
+  gap: 14px;
+  min-width: 0;
+  overflow: auto hidden;
+  scrollbar-width: none;
+}
+
+.oast-sent-in > button {
   flex: none;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  max-height: 40%;
-  padding: 8px 10px;
-  overflow: auto;
-  border-bottom: 1px solid var(--line);
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* At the right, and at the left once they do not fit: the first stays in reach. */
+.oast-sent-in > button:first-child {
+  margin-left: auto;
 }
 
 .oast-sent-in:empty {
