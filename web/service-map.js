@@ -3951,8 +3951,8 @@
           els.graphBounds.textContent = [`0 / ${direct.neighbors.length} known direct neighbors shown`, "Pinned anchor is hidden from the map; direct mode retained.", selectionNotice].filter(Boolean).join(" · ");
           return;
         }
-        const loading = state.loading && !state.snapshot, filtered = count(state.snapshot?.snapshot.filtered_rows) || state.query || state.scopeOnly || state.productId || state.productVersion;
-        replace(els.canvas, `<div class="service-map-empty${loading ? ' is-loading" role="status' : ""}"><h3>${loading ? "Reading captured requests…" : state.error && !state.snapshot ? "Service map unavailable" : filtered ? "No matching origins" : "No requests yet"}</h3>${filtered && !loading ? "<p>Change the origin search, the filters or In scope.</p>" : ""}</div>`);
+        const loading = state.loading && !state.snapshot, filtered = isFiltered();
+        replace(els.canvas, `<div class="service-map-empty${loading ? ' is-loading" role="status' : ""}"><h3>${emptyText(filtered && "No matching origins")}</h3>${filtered && !loading ? "<p>Change the origin search, the filters or In scope.</p>" : ""}</div>`);
         els.graphBounds.textContent = ["0 matching origins", untyped ? `${untyped} with no typed response hidden` : "", stages.queryHidden ? `${stages.queryHidden} hidden by query` : "", stages.productHidden ? `${stages.productHidden} hidden by products/versions` : "", state.anchorOrigin ? "Direct relations will resume after a fresh snapshot verifies the pinned origin." : state.modeNotice, selectionNotice].filter(Boolean).join(" · ");
         return;
       }
@@ -4127,7 +4127,16 @@
       renderCatalog();
     }
     const pathFilterMarkup = (place) => `<input type="search" value="${escape(state.endpointPath)}" data-service-endpoint-filter="path" data-service-focus="${place}:path" aria-label="Path contains" placeholder="Filter paths" autocomplete="off" spellcheck="false" />`;
-    function endpointFiltersMarkup(place) {
+    // A list that fits a screen needs no filter of its own. One that is set, or
+    // that somebody just emptied to write another, stays to be changed.
+    const filtersEndpoints = (place, loaded) => loaded >= 15 || state.endpointMethod || state.endpointPath
+      || doc?.activeElement?.dataset?.serviceFocus?.startsWith(`${place}:`);
+    // What a map or a list of endpoints without a row says of itself.
+    const emptyText = (filtered) => state.loading && !state.snapshot ? "Reading captured requests…"
+      : state.error && !state.snapshot ? "Service map unavailable" : filtered || "No requests yet";
+    const isFiltered = () => count(state.snapshot?.snapshot.filtered_rows) || state.query || state.scopeOnly || state.productId || state.productVersion;
+    function endpointFiltersMarkup(place, loaded) {
+      if (!filtersEndpoints(place, loaded)) return "";
       const methods = new Set(loadedEndpointEntries(state.snapshot?.origins || [], false).map(({ endpoint }) => endpoint.method));
       const missingMethod = !!state.endpointMethod && !methods.has(state.endpointMethod);
       if (state.endpointMethod) methods.add(state.endpointMethod);
@@ -4145,6 +4154,8 @@
     }
     function endpointCoverageMarkup(matching, loaded, start, hiddenOrigins = 0, hiddenProducts = 0, paths = matching) {
       const hidden = [[loaded - hiddenOrigins - hiddenProducts - paths, "filter"], [hiddenProducts, "product"], [hiddenOrigins, "origin search"]];
+      // All of them are in the list below.
+      if (matching <= API_PAGE_SIZE && paths === matching && !hidden.some(([rows]) => rows)) return "";
       return `<p class="service-map-muted service-map-endpoint-counts" role="status">${[
         `${matching > API_PAGE_SIZE ? `${start + 1}–${Math.min(start + API_PAGE_SIZE, matching)} of ` : ""}${matching.toLocaleString()} endpoint${matching === 1 ? "" : "s"}`,
         paths !== matching ? `${paths.toLocaleString()} paths` : "",
@@ -4467,7 +4478,7 @@
       if (!state.detailPageAnchor && units[start]) state.detailPageAnchor = endpointIdentity(units[start].members[0]);
       replaceDetail(`<header class="service-map-detail-header">${originTitleMarkup(origin)}${scopeMarkup(origin.in_scope ? "In scope" : "Out of scope")}</header>${originActionsMarkup(origin)}
         <div class="service-map-detail-tabs" role="tablist" aria-label="Origin details"><button type="button" role="tab" id="serviceMapDetailApisTab" aria-controls="serviceMapDetailBody" aria-selected="${state.detailTab === "apis"}" tabindex="${state.detailTab === "apis" ? 0 : -1}" data-service-detail-tab="apis" data-service-focus="detail:apis">APIs</button><button type="button" role="tab" id="serviceMapDetailEvidenceTab" aria-controls="serviceMapDetailBody" aria-selected="${state.detailTab === "evidence"}" tabindex="${state.detailTab === "evidence" ? 0 : -1}" data-service-detail-tab="evidence" data-service-focus="detail:evidence">Details</button></div>
-        <div class="service-map-detail-body${state.detailTab === "apis" ? "" : " packet-details"}" id="serviceMapDetailBody" role="tabpanel" aria-labelledby="${state.detailTab === "apis" ? "serviceMapDetailApisTab" : "serviceMapDetailEvidenceTab"}">${endpointSelectionNotice(origin)}${state.detailTab === "evidence" ? evidenceMarkup(origin) : `${authMarkup(origin)}${state.endpointIndex === null ? "" : parametersMarkup(origin, origin.endpoints[state.endpointIndex])}${origin.endpoints.length ? endpointFiltersMarkup("serviceMapDetail") : ""}${endpointCoverageMarkup(units.length, origin.endpoints.length, start, 0, 0, entries.length)}${origin.endpoints.length ? `<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit)).join("") || '<p class="empty-copy">No loaded endpoints match these filters.</p>'}</div>` : ""}${pageCount > 1 ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage - 1}" ${state.detailPage === 0 ? "disabled" : ""}>Previous</button><span>${state.detailPage + 1} / ${pageCount}</span><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage + 1}" ${state.detailPage + 1 >= pageCount ? "disabled" : ""}>Next</button></div>` : ""}${peerOriginMarkup(origin)}${technologyMarkup(origin.technology_observations, origin)}${serverTechnologiesMarkup(origin)}${frontTechnologiesMarkup(origin)}${unnamedMarkup(origin)}${relationshipMarkup(origin)}<div class="service-map-evidence-summary"><p>${amount(origin.request_count, "request")} · ${amount(origin.redirects.length, "redirect")}</p></div>`}</div>`);
+        <div class="service-map-detail-body${state.detailTab === "apis" ? "" : " packet-details"}" id="serviceMapDetailBody" role="tabpanel" aria-labelledby="${state.detailTab === "apis" ? "serviceMapDetailApisTab" : "serviceMapDetailEvidenceTab"}">${endpointSelectionNotice(origin)}${state.detailTab === "evidence" ? evidenceMarkup(origin) : `${authMarkup(origin)}${state.endpointIndex === null ? "" : parametersMarkup(origin, origin.endpoints[state.endpointIndex])}${origin.endpoints.length ? endpointFiltersMarkup("serviceMapDetail", origin.endpoints.length) : ""}${endpointCoverageMarkup(units.length, origin.endpoints.length, start, 0, 0, entries.length)}${origin.endpoints.length ? `<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit) => endpointUnitMarkup(unit)).join("") || '<p class="empty-copy">No endpoints match</p>'}</div>` : ""}${pageCount > 1 ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage - 1}" ${state.detailPage === 0 ? "disabled" : ""}>Previous</button><span>${state.detailPage + 1} / ${pageCount}</span><button class="secondary-action" type="button" data-service-detail-page="${state.detailPage + 1}" ${state.detailPage + 1 >= pageCount ? "disabled" : ""}>Next</button></div>` : ""}${peerOriginMarkup(origin)}${technologyMarkup(origin.technology_observations, origin)}${serverTechnologiesMarkup(origin)}${frontTechnologiesMarkup(origin)}${unnamedMarkup(origin)}${relationshipMarkup(origin)}<div class="service-map-evidence-summary"><p>${amount(origin.request_count, "request")} · ${amount(origin.redirects.length, "redirect")}</p></div>`}</div>`);
     }
     function scriptsMarkup() {
       const { scripts = [], getting = null } = state.notCalled || {};
@@ -4496,10 +4507,11 @@
         const file = source.split(/[?#]/)[0].split("/").pop() || "/";
         return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" title="Open in Replay" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, name]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(name)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count"><span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
       }).join("");
-      const empty = state.notCalledError || (!state.notCalled ? "Reading the captured scripts…" : allHidden ? "No loaded endpoints match current filters."
+      const empty = state.notCalledError || (!state.notCalled ? "Reading the captured scripts…" : allHidden ? "No endpoints match"
         : state.notCalled.partial ? "No endpoints in the part that was read" : "No endpoints");
       const files = (state.notCalled?.definitions || []).map(({ id, name, endpoints }) => `<span class="agent-chip" title="${escape(`${name}: ${amount(endpoints, "endpoint")}`)}"><span>${escape(name)}</span><button type="button" data-service-definition="${escape(id)}" data-service-focus="definition:${escape(id)}" aria-label="Remove ${escape(name)}" title="Remove">×</button></span>`).join("");
-      return `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${pathFilterMarkup("serviceMapCatalog")}${files && `<div class="service-map-definitions" role="group" aria-label="Imported files">${files}</div>`}</div></div>${scriptsMarkup()}${allHidden ? endpointCoverageMarkup(0, loaded.length, 0, loaded.length - searched.length) : ""}<div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
+      const filters = filtersEndpoints("serviceMapCatalog", loaded.length) ? pathFilterMarkup("serviceMapCatalog") : "";
+      return `${(filters || files) && `<div class="service-map-endpoint-filters" role="group" aria-label="Filter endpoints"><div class="service-map-endpoint-filter-controls">${filters}${files && `<div class="service-map-definitions" role="group" aria-label="Imported files">${files}</div>`}</div></div>`}${scriptsMarkup()}${allHidden ? endpointCoverageMarkup(0, loaded.length, 0, loaded.length - searched.length) : ""}<div class="service-map-api-list">${list || `<p class="empty-copy">${escape(empty)}</p>`}</div>${list && state.notCalled.partial ? '<p class="service-map-muted">There are more.</p>' : ""}`;
     }
     function openNotCalled(index) {
       const row = state.notCalled?.rows[index];
@@ -4525,11 +4537,11 @@
       if (state.snapshot) state.page = Math.min(state.page, pages - 1);
       const start = state.page * API_PAGE_SIZE;
       if (!state.pageAnchor && units[start]) state.pageAnchor = endpointIdentity(units[start].members[0]);
-      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog")}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit, at, shown) => {
+      replace(els.catalog, `${endpointFiltersMarkup("serviceMapCatalog", loaded.length)}${endpointSelectionNotice()}${endpointCoverageMarkup(units.length, loaded.length, start, loaded.length - searchedEntries.length, searchedEntries.length - originEntries.length, entries.length)}<div class="service-map-api-list">${units.slice(start, start + API_PAGE_SIZE).map((unit, at, shown) => {
         // An origin once, above its rows, and again at the top of a page.
         const { origin } = unit.members[0].origin;
         return `${origin === shown[at - 1]?.members[0].origin.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(origin)}">${escape(origin)}</h4>`}${endpointUnitMarkup(unit)}`;
-      }).join("") || `<p class="empty-copy">${state.loading && !state.snapshot ? "Loading API paths…" : "No loaded endpoints match current filters."}</p>`}</div>${pages > 1 || state.page ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-page="${state.page - 1}" ${!state.snapshot || state.page === 0 ? "disabled" : ""}>Previous</button><span>${units.length ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, units.length)} / ${units.length}</span><button class="secondary-action" type="button" data-service-page="${state.page + 1}" ${state.page + 1 >= pages ? "disabled" : ""}>Next</button></div>` : ""}`);
+      }).join("") || `<p class="empty-copy">${emptyText(loaded.length || isFiltered() ? "No endpoints match" : state.snapshot?.origins.length && "No endpoints")}</p>`}</div>${pages > 1 || state.page ? `<div class="service-map-pagination"><button class="secondary-action" type="button" data-service-page="${state.page - 1}" ${!state.snapshot || state.page === 0 ? "disabled" : ""}>Previous</button><span>${units.length ? start + 1 : 0}–${Math.min(start + API_PAGE_SIZE, units.length)} / ${units.length}</span><button class="secondary-action" type="button" data-service-page="${state.page + 1}" ${state.page + 1 >= pages ? "disabled" : ""}>Next</button></div>` : ""}`);
     }
     function render() {
       if (destroyed) return;

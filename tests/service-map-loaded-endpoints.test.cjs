@@ -160,6 +160,19 @@ test('combined local filters preserve original endpoint indexes and selected met
   assert.equal(f.requests.length, 1);
 });
 
+test('a list of endpoints that fits a screen has no filters of its own, unless one is set', async () => {
+  const f = fixture(), some = count => Array.from({ length: count }, (_, index) => endpoint(`/item-${index}`));
+  const filters = () => [f.els.detail, f.els.catalog].map(pane => /data-service-endpoint-filter/.test(pane.innerHTML));
+  await f.load(snapshot([origin(A, some(14))])); f.controller.selectOrigin(A);
+  assert.deepEqual(filters(), [false, false]);
+  assert.doesNotMatch(f.els.catalog.innerHTML, /14 endpoints/, 'all of them are listed');
+  f.filter('path', '/item-3'); assert.deepEqual(filters(), [true, true]);
+  assert.match(f.els.catalog.innerHTML, />1 endpoint · 13 hidden by filter</);
+  f.document.activeElement = { dataset: { serviceFocus: 'serviceMapDetail:path' } };
+  f.filter('path', ''); assert.deepEqual(filters(), [true, false], 'the field somebody just emptied stays under the hand');
+  await f.load(snapshot([origin(A, some(15))])); assert.deepEqual(filters(), [true, true]);
+});
+
 test('filters reset both pages but preserve verified evidence and graph state outside filters', async () => {
   const f = fixture(); await f.load(); f.controller.selectOrigin(A, 110); await f.verify(many()[110]);
   f.click({ servicePage: '2' }); f.controller.setZoom(1.5);
@@ -168,7 +181,7 @@ test('filters reset both pages but preserve verified evidence and graph state ou
   assert.equal(f.state.page, 0); assert.equal(f.state.detailPage, 0); assert.equal(f.state.evidence, verified);
   assert.equal(f.state.endpointSelection.path, '/path-110'); assert.equal(f.els.canvas.innerHTML, graph); assert.equal(f.state.zoomScale, zoom);
   assert.match(f.els.detail.innerHTML, /outside the loaded endpoint filters/); assert.match(f.els.detail.innerHTML, /Capture info/);
-  tab(f, 'apis'); assert.match(f.els.detail.innerHTML, /No loaded endpoints match/);
+  tab(f, 'apis'); assert.match(f.els.detail.innerHTML, /No endpoints match/);
   f.filter('method', ''); f.filter('path', ''); assert.equal(f.state.endpointMethod, ''); assert.equal(f.state.endpointPath, '');
   assert.equal(f.state.evidence, verified); assert.doesNotMatch(f.els.detail.innerHTML, /outside the loaded endpoint filters/);
   assert.equal(f.requests.length, 2);
@@ -287,5 +300,6 @@ test('a truly empty fresh result clamps both pages after transient invalidation'
   assert.equal(f.state.page, 0); assert.equal(f.state.detailPage, 0);
   assert.equal(f.state.pageAnchor, null); assert.equal(f.state.detailPageAnchor, null);
   assert.deepEqual(rows(f.els.catalog), []); assert.deepEqual(rows(f.els.detail), []);
-  assert.match(f.els.catalog.innerHTML, />0 endpoints</);
+  assert.equal(f.els.catalog.innerHTML, '<div class="service-map-api-list"><p class="empty-copy">No endpoints</p></div>', 'nothing is hidden, so there is nothing to filter');
+  await f.load(snapshot([])); assert.match(f.els.catalog.innerHTML, /^<div class="service-map-api-list"><p class="empty-copy">No requests yet</);
 });

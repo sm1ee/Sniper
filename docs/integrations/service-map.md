@@ -285,7 +285,8 @@ The APIs tab and the API catalog list endpoints by method and path. Paths that
 differ only in an ID share one row under a template, carried as `path_group`
 (`/web/chats/{number}/posts/{hex}`). An ID is up to 18 digits, a UUID, or 16 to
 128 hex digits mixing digits and letters. Both lists filter the loaded snapshot
-by method and path substring, case-sensitive, without new reads. A path of GraphQL
+by method and path substring, case-sensitive, without new reads. The two filters show
+from 15 endpoints on, or while one is set. A path of GraphQL
 has a row for each operation, `/graphql · query GetOrder`, with its own parameters.
 
 A request that the Fuzzer or Active scan sent counts for its origin and for no
