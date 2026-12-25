@@ -1530,6 +1530,7 @@ function bindEvents() {
   }
 
   // Event delegation for HTTP history table rows (click & contextmenu)
+  els.historyTableBody.addEventListener("pointerdown", holdHistoryRows);
   els.historyTableBody.addEventListener("click", (event) => {
     const row = event.target.closest(".history-row");
     if (!row) return;
@@ -16517,6 +16518,29 @@ async function passHostThrough(sessionId, host) {
   await loadUnreadHosts();
 }
 
+// The rows stay while one of them is pressed. Leaving a note draws them again,
+// as a new request does, and a row replaced before the button is up gets no click.
+function holdHistoryRows(event) {
+  if (event.button !== 0) return;
+  const press = state._historyPress = { redraw: Boolean(state._historyPress?.redraw) };
+  const release = () => { if (state._historyPress === press) state._historyPress = null; };
+  const letGo = () => {
+    window.removeEventListener("pointerup", letGo, true);
+    window.removeEventListener("pointercancel", letGo, true);
+    window.removeEventListener("blur", letGo);
+    // The click comes after the button is up, and draws the row it selects.
+    window.setTimeout(() => {
+      window.removeEventListener("click", release, true);
+      release();
+      if (press.redraw && !state._historyPress) renderHistory({ preserveNoteEditor: true });
+    }, 0);
+  };
+  window.addEventListener("click", release, true);
+  window.addEventListener("pointerup", letGo, true);
+  window.addEventListener("pointercancel", letGo, true);
+  window.addEventListener("blur", letGo);
+}
+
 function renderHistory(options = {}) {
   if (state._historyNoteEditWindow) currentHistoryNoteEditWindow();
   const visibleEntries = getVisibleEntries();
@@ -16564,6 +16588,10 @@ function renderHistory(options = {}) {
     : null;
   if (noteInput) {
     noteInput.dataset.historyRenderPending = "true";
+    return;
+  }
+  if (state._historyPress) {
+    state._historyPress.redraw = true;
     return;
   }
 
@@ -38534,6 +38562,7 @@ async function beginNoteEdit(cell, transactionId) {
   // Then compare against each queued save, so reverting after autosave still
   // writes the changed value (including clearing the field back to empty).
   let lastSaved = input.value.trim();
+  const opened = lastSaved;
   input.hasPendingNoteEdit = () => !settled && (composing || compositionFinishing
     || truncateUtf8(input.value, MAX_ANNOTATION_NOTE_BYTES).trim() !== lastSaved);
   const noteEdit = { cell, input, sessionId, closed: false, removed: null };
@@ -38592,6 +38621,14 @@ async function beginNoteEdit(cell, transactionId) {
     noteEdit.committing = false;
     releaseHistoryNoteEdit(noteEdit);
   };
+  // What is typed is saved on the way, so the note as it was is written again.
+  const cancel = () => {
+    if (settled || lastSaved === opened) return closeEditor();
+    closeEditor(true);
+    updateAnnotations(transactionId, { user_note: current || null }, sessionId, noteEdit);
+    noteEdit.committing = false;
+    releaseHistoryNoteEdit(noteEdit);
+  };
   const scheduleSave = () => {
     if (settled) return;
     window.clearTimeout(debounce);
@@ -38641,7 +38678,7 @@ async function beginNoteEdit(cell, transactionId) {
       commit();
     } else if (event.key === "Escape") {
       event.preventDefault();
-      closeEditor();
+      cancel();
     }
   });
   input.addEventListener("blur", commit);

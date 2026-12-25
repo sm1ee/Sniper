@@ -475,7 +475,8 @@ for (const close of ["blur", "Enter", "Escape"]) {
     input.dispatch("compositionend");
     runTimers(f);
     assert.equal(f.historyWrites.length, 1, "late events cannot drain the deferred repaint again");
-    assert.equal(annotationRequests(f).length, 1, "closing an already saved note does not issue another PATCH");
+    if (close !== "Escape") assert.equal(annotationRequests(f).length, 1, "closing an already saved note does not issue another PATCH");
+    else assert.equal(JSON.parse(annotationRequests(f)[1].options.body).user_note, "Saved note", "Escape puts the note back");
     assert.equal(f.timers.size, 0);
   });
 }
@@ -638,7 +639,8 @@ for (const composing of [false, true]) {
       input.dispatch(close === "blur" ? "blur" : "keydown", close);
       assert.equal(f.historyWrites.length, 1);
       assert.match(f.historyWrites[0], /Restored 日本/);
-      assert.equal(annotationRequests(f).length, 2);
+      // Escape writes the note as it was opened once more.
+      assert.equal(annotationRequests(f).length, close === "Escape" ? 3 : 2);
       for (const request of annotationRequests(f)) {
         assert.deepEqual(Object.keys(JSON.parse(request.options.body)).sort(), ["client_id", "client_version", "user_note"]);
       }
@@ -806,7 +808,7 @@ test("a list replacement immediately discards recovery even with a final save pe
   assert.equal(f.state.items.length, 0);
 });
 
-for (const leave of ["Escape", "blur", "render", "virtual render"]) {
+for (const leave of ["Enter", "blur", "render", "virtual render"]) {
   test(`removed-note recovery is released after ${leave} with no pending save`, async () => {
     const f = fixture({ joinAnnotations: true });
     f.state.filterSettings.onlyNotes = true;
@@ -858,7 +860,7 @@ test("a superseded matching candidate cannot resurrect the row before the latest
   assert.equal(annotationRequests(f).length, 3);
   await acknowledgeAnnotation(f, annotationRequests(f)[2]);
   assert.equal(f.state.items.length, 0);
-  input.dispatch("keydown", "Escape");
+  input.dispatch("keydown", "Enter");
   assert.equal(f.state._historyNoteEditWindow, null);
 });
 
@@ -1073,7 +1075,7 @@ test("a late note read cannot reopen a cell released while the read was pending"
   first.value = "Transient restore"; first.dispatch("input"); runTimers(f);
   const restoring = annotationRequests(f)[1];
   first.value = ""; first.dispatch("input"); runTimers(f);
-  first.dispatch("keydown", "Escape");
+  first.dispatch("keydown", "Enter");
   const reopening = f.context.beginNoteEdit(f.cell, f.item.id);
   const reading = f.requests.at(-1);
   await acknowledgeAnnotation(f, restoring);
@@ -1106,7 +1108,7 @@ test("reopening before the old acknowledgement assumes recovery before the new e
   first.value = "Transient restore"; first.dispatch("input"); runTimers(f);
   const restoring = annotationRequests(f)[1];
   first.value = ""; first.dispatch("input"); runTimers(f);
-  first.dispatch("keydown", "Escape");
+  first.dispatch("keydown", "Enter");
   const reopening = f.context.beginNoteEdit(f.cell, f.item.id);
   f.requests.at(-1).resolve(response({ user_note: "" })); await reopening;
   const reopened = f.inputs.at(-1);
@@ -1156,7 +1158,7 @@ for (const leave of ["session", "cell"]) {
     await acknowledgeAnnotation(f, annotationRequests(f)[0]);
     if (leave === "session") f.context.session = "another-session";
     else f.cell.isConnected = false;
-    input.dispatch("keydown", "Escape");
+    input.dispatch("keydown", "Enter");
     assert.equal(f.historyWrites.length, 0);
     assert.equal(annotationRequests(f).length, 1);
   });
@@ -1573,6 +1575,39 @@ test("Escape before autosave keeps the existing note", async () => {
   assert.equal(f.cell.innerHTML, before);
   assert.equal(f.saves.length, 0);
   assert.equal(f.timers.size, 0);
+});
+
+test("Escape after an autosave puts back the note as it was", async () => {
+  const f = fixture();
+  const loading = f.context.beginNoteEdit(f.cell, "fixture-record");
+  f.requests[0].resolve(response({ user_note: "The note\nto keep" }));
+  await loading;
+  f.inputs[0].value = "Typed by mistake";
+  f.inputs[0].dispatch("input");
+  runTimers(f);
+  f.inputs[0].dispatch("keydown", "Escape");
+  f.inputs[0].dispatch("blur");
+  assert.deepEqual(f.saves.map(([, { user_note }]) => user_note), ["Typed by mistake", "The note\nto keep"]);
+  assert.equal(f.timers.size, 0);
+});
+
+// The rows were replaced between the press and the click, which then had no row.
+test("a click that leaves a note finds the row it was pressed on", async () => {
+  const f = fixture({ joinAnnotations: true });
+  vm.runInContext(appSource.match(/^function holdHistoryRows\([^]*?^\}/m)[0], f.context);
+  const input = await openSavedNote(f);
+  input.value = "Another note";
+  input.dispatch("input");
+  runTimers(f);
+  await acknowledgeAnnotation(f, annotationRequests(f)[0]);
+  f.context.holdHistoryRows({ button: 0 });
+  input.dispatch("blur");
+  assert.equal(f.historyWrites.length, 0, "the pressed row is still there");
+  f.context.window.dispatch("pointerup");
+  f.context.window.dispatch("click");
+  runTimers(f);
+  assert.equal(f.historyWrites.length, 1);
+  assert.match(f.historyWrites[0], /Another note/);
 });
 
 for (const invalid of [null, [], "not a record", { user_note: 123 }, { user_note: {} }]) {
