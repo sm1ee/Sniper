@@ -12,7 +12,7 @@ function sentFixture() {
   };
   f.els.replayShowResponseButton = button();
   f.els.replayFollowRedirectButton = button();
-  for (const name of ["recordRepeaterHistory", "isUnsentReplayEntry", "renderReplayEmptyResponse", "renderReplayResponseOnly", "showEarlierReplayResponse"]) vm.runInContext(source(name), f.context);
+  for (const name of ["recordRepeaterHistory", "isUnsentReplayEntry", "renderReplayEmptyResponse", "renderReplayResponseOnly", "showEarlierReplayResponse", "snapshotHttpReplayTab"]) vm.runInContext(source(name), f.context);
   Object.assign(f.context, {
     REPEATER_HISTORY_LIMIT: 50, _replayResponseCMView: null, buildRawResponse: (record) => record.text,
     renderReplayResponseView: (text) => { shown.text = text; },
@@ -51,6 +51,9 @@ test("a response that is asked for stays beside the edits, and says of which req
     f.edit(5, 5, text);
   }
   assert.equal(f.a.responseRecord.id, "answer");
+  const saved = f.context.snapshotHttpReplayTab(f.a);
+  assert.equal(saved.response_record, null, "whoever reads the tab gets no answer to another request");
+  assert.equal(saved.history_entries[0].response_record.id, "answer");
   for (let step = 0; step < 3; step++) f.undo();
   assert.equal(f.els.replayResponseMeta.textContent, "", "it is the answer to this request");
   f.edit(4, 5, "/x");

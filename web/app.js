@@ -4943,7 +4943,8 @@ function snapshotHttpReplayTab(tab) {
     notice: tab.notice || "",
     request_text: tab.requestText || "",
     http_version_mode: normalizeReplayHttpVersionMode(tab.httpVersionMode),
-    response_record: tab.responseRecord || null,
+    // The CLI and the agent read the two as a pair, so the answer to an earlier request stays out.
+    response_record: tab.responseRecord === tab.earlierResponse ? null : tab.responseRecord || null,
     target_scheme: tab.targetScheme || "https",
     target_host: tab.targetHost || "",
     target_port: normalizePortValue(tab.targetPort),
@@ -30357,6 +30358,7 @@ function restoreRepeaterHistoryEntry(tab, entry) {
   tab.requestText = entry.requestText || buildEditableRawRequest(entry.request);
   tab.httpVersionMode = replayHttpVersionState(entry.request, tab.requestText, entry.httpVersionMode);
   tab.responseRecord = entry.responseRecord || null;
+  tab.earlierResponse = undefined;
   tab.notice = entry.notice || "";
   tab.targetScheme = normalizedTarget.scheme;
   tab.targetHost = normalizedTarget.host;
