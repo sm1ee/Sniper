@@ -4357,7 +4357,7 @@
         const known = (origin.known_vulnerabilities || []).filter((entry) => entry.product_id === item.product_id && entry.version === item.version);
         const elsewhere = item.source_origin === origin.origin ? "" : ` <span class="service-map-muted">${escape(item.source_origin)}</span>`;
         return sourceRow(`<strong>${escape(item.name)}</strong>${item.version ? ` · ${escape(item.version)}` : ""}${advisoryBadges(known)}${elsewhere}`, item, item.source_origin, `library:${JSON.stringify([item.product_id, item.version, item.source_origin])}`, elsewhere && `From ${item.source_origin}`)
-          + known.map((entry) => `<p class="service-map-muted">${escape(advisorySentence(entry))}</p>${advisoryListFor(entry)}`).join("");
+          + known.map((entry) => `<div class="service-map-references"><p class="service-map-muted">${escape(advisorySentence(entry))}</p>${advisoryListFor(entry)}</div>`).join("");
       }).join("")}</section>`;
     }
     function evidenceMarkup(origin) {

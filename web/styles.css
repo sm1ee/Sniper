@@ -11674,7 +11674,8 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .templates-table th[data-sort="tags"] { width: 26%; }
 /* One line per value keeps rows level; the detail beside shows the rest. */
 .templates-table td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
-.templates-table .templates-off { color: var(--text-dim); }
+.templates-table :is(.templates-off, .templates-tags) { color: var(--text-dim); }
+#templatesMeta:empty { display: none; }
 /* The whole cell ticks its box; Shift-click sets a range without selecting text. */
 .templates-table .templates-on-cell { cursor: pointer; -webkit-user-select: none; user-select: none; }
 .templates-table .templates-name,
