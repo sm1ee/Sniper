@@ -163,7 +163,7 @@ for (const [controller, run] of Object.entries(controllers)) {
       run(f);
       assert.equal(f.shown(), notice || "No response yet");
       assert.equal(f.searched(), f.shown());
-      assert.equal(f.els.replayResponseMeta.textContent, notice || "");
+      assert.equal(f.els.replayResponseMeta.textContent, "", "the pane says it once");
       assert.deepEqual(dumpBytes(f.shown()), []);
     });
   }

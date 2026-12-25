@@ -20490,7 +20490,7 @@ function syncReplayResponsePreview(placeholder) {
 
 function renderReplayEmptyResponse(tab) {
   const notice = tab?.notice || "No response yet";
-  els.replayResponseMeta.textContent = tab?.notice || "";
+  els.replayResponseMeta.textContent = ""; // The pane says it.
   renderReplayResponseView(notice);
   updateReplaySearchPane("response", notice);
   els.replayFollowRedirectButton.classList.add("hidden");
@@ -27326,9 +27326,9 @@ function cancelReplaySend() {
   if (tab && tab.type !== "websocket") {
     renderReplayEmptyResponse(tab);
   } else {
-    els.replayResponseMeta.textContent = "Cancelled.";
+    els.replayResponseMeta.textContent = "";
     els.replayFollowRedirectButton?.classList.add("hidden");
-    renderReplayResponseView("");
+    renderReplayResponseView("Cancelled.");
   }
 }
 
@@ -27437,7 +27437,7 @@ async function sendReplay() {
     tab.responseRecord = null;
     tab.notice = e.message || "Could not parse the request.";
     els.replayFollowRedirectButton?.classList.add("hidden");
-    els.replayResponseMeta.textContent = "Error";
+    els.replayResponseMeta.textContent = "";
     renderReplayResponseView(tab.notice);
     updateReplaySearchPane("response", tab.notice);
     scheduleWorkspaceStateSave();
@@ -27733,9 +27733,7 @@ async function followRedirect() {
     currentRequest = parseEditableRawRequest(replayReqText, fallback);
     httpVersion = replayEffectiveHttpVersion(currentRequest, replayReqText, tab.httpVersionMode);
   } catch (e) {
-    const message = e?.message || "Could not parse the request.";
-    els.replayResponseMeta.textContent = "Error";
-    showToast(message, "error");
+    showToast(e?.message || "Could not parse the request.", "error");
     return;
   }
 
