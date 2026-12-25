@@ -731,7 +731,9 @@ async fn bodies<'a>(
     session: &SessionContext,
     requests: impl Iterator<Item = &'a EditableRequest>,
 ) -> Vec<String> {
-    let texts = requests.map(|request| (body_text(request), 0)).collect();
+    let texts = requests
+        .map(|request| (body_text(&request.body, &request.body_encoding), 0))
+        .collect();
     without_values(state, session, texts).await
 }
 
@@ -739,15 +741,15 @@ fn has_position(text: &str) -> bool {
     text.contains('§') || text.contains("$payload$")
 }
 
-fn body_text(request: &EditableRequest) -> String {
-    match request.body_encoding {
+fn body_text(body: &str, encoding: &BodyEncoding) -> String {
+    match encoding {
         // One that holds a position is Base64 around it.
-        BodyEncoding::Base64 if !has_position(&request.body) => {
-            let bytes = request.body_bytes();
+        BodyEncoding::Base64 if !has_position(body) => {
+            let bytes = STANDARD.decode(body).unwrap_or_default();
             let count = count_of(bytes.len(), "byte");
             String::from_utf8(bytes).unwrap_or(format!("(binary, {count})"))
         }
-        _ => request.body.clone(),
+        _ => body.to_string(),
     }
 }
 
@@ -772,7 +774,7 @@ fn as_sent(
         text += &format!("{name}: {value}\n");
     }
     let head = text.len();
-    let body = body_text(request);
+    let body = body_text(&request.body, &request.body_encoding);
     if !body.is_empty() {
         text += &format!("\n{body}");
     }
@@ -1760,12 +1762,31 @@ fn held_id(id: &str) -> Result<Uuid, String> {
     Uuid::parse_str(id).map_err(|_| "This is not the id of a held message.".to_string())
 }
 
-fn changed_headers(now: &[HeaderRecord], next: &[HeaderRecord]) -> String {
-    let lines = |headers: &[HeaderRecord]| -> Vec<String> {
-        let line = |header: &HeaderRecord| format!("{}: {}", header.name, header.value);
-        headers.iter().map(line).collect()
-    };
-    difference(&lines(now), &Value::from(lines(next)), "")
+/// What is held once it is changed: where it goes, the headers that are gone and
+/// the new ones, and its body.
+async fn as_changed(
+    state: &AppState,
+    session: &SessionContext,
+    line: String,
+    now: &[HeaderRecord],
+    next: &[HeaderRecord],
+    body: String,
+) -> String {
+    let gone = now.iter().filter(|header| !next.contains(header));
+    let new = next.iter().filter(|header| !now.contains(header));
+    let headers = gone.map(|it| ("−", it)).chain(new.map(|it| ("+", it)));
+    let (marks, headers): (Vec<_>, Vec<_>) = headers.unzip();
+    let mut texts = vec![(line, 0), (body, 0)];
+    texts.extend(headers.iter().map(|HeaderRecord { name, value }| {
+        let line = format!("{name}: {value}");
+        let head = line.len();
+        (line, head)
+    }));
+    let shown = without_values(state, session, texts).await;
+    let headers = marks.iter().zip(&shown[2..]);
+    let headers = headers.map(|(mark, line)| format!("{mark} {}\n", cut(line, LINE)));
+    let headers: String = headers.collect();
+    format!("{}\n{headers}\n{}", shown[0], shown[1])
 }
 
 /// What "don't ask again" is about where something held is let go. The answer
@@ -1834,12 +1855,9 @@ async fn of_a_held(
                 let next: EditableResponse = read(&body["response"])?;
                 let now = session.response_intercepts.get(held_id(id)?).await;
                 let now = now.map_or(Vec::new(), |held| held.response.headers);
-                let detail = format!(
-                    "{what}\n{}\n{}\n{}",
-                    next.status,
-                    changed_headers(&now, &next.headers),
-                    next.body
-                );
+                let line = format!("{what}\n{}", next.status);
+                let body = body_text(&next.body, &next.body_encoding);
+                let detail = as_changed(state, session, line, &now, &next.headers, body).await;
                 return Ok(act.detail(detail).on("intercept"));
             } else {
                 // It can name another host now, so it is a send like any other.
@@ -1852,12 +1870,9 @@ async fn of_a_held(
                     .await
                     .map_err(|error| error.to_string())?;
                 let now = now.map_or(Vec::new(), |held| held.request.headers);
-                let detail = format!(
-                    "{}\n{}\n{}",
-                    line(&request, None),
-                    changed_headers(&now, &request.headers),
-                    request.body
-                );
+                let line = line(&request, None);
+                let body = body_text(&request.body, &request.body_encoding);
+                let detail = as_changed(state, session, line, &now, &request.headers, body).await;
                 return Ok(act
                     .detail(detail)
                     .on("intercept")
@@ -1870,13 +1885,22 @@ async fn of_a_held(
 }
 
 /// Data of a TCP connection as the person can read it.
-fn tcp_text(base64: &str) -> String {
-    let bytes = STANDARD.decode(base64).unwrap_or_default();
-    String::from_utf8(bytes)
-        .unwrap_or_else(|error| format!("(binary, {} bytes)", error.as_bytes().len()))
+async fn tcp_texts<'a>(
+    state: &AppState,
+    session: &SessionContext,
+    data: impl Iterator<Item = &'a str>,
+) -> Vec<String> {
+    let texts = data.map(|data| {
+        let text = body_text(data, &BodyEncoding::Base64);
+        // It can be HTTP, and any line of it a header.
+        let head = text.len();
+        (text, head)
+    });
+    without_values(state, session, texts.collect()).await
 }
 
 async fn of_the_relay(
+    state: &AppState,
     session: &SessionContext,
     method: &Method,
     rest: &[&str],
@@ -2022,21 +2046,24 @@ async fn of_the_relay(
                 .into_iter()
                 .find(|range| range.pending_id.to_string() == *held)
                 .ok_or("It is no longer held.")?;
-            let was = tcp_text(held.original_base64.as_deref().unwrap_or_default());
+            let was = held.original_base64.as_deref().unwrap_or_default();
             let from_client = held.direction == Direction::ClientToServer;
             let place = match from_client {
                 true => format!("to {to}"),
                 false => format!("from {to}"),
             };
             let changed = body["replacement_base64"].as_str();
+            let data = std::iter::once(was).chain(changed);
+            let data = tcp_texts(state, session, data).await;
+            let was = data[0].clone();
             let (title, button, done, detail) = match (body["action"] == "drop", changed) {
                 (true, _) => ("Drop held", "Drop", "Dropped held", was),
                 (_, None) => ("Forward held", "Forward", "Forwarded held", was),
-                (_, Some(next)) => (
+                (_, Some(_)) => (
                     "Forward changed",
                     "Forward",
                     "Forwarded changed",
-                    format!("− {was}\n+ {}\n", tcp_text(next)),
+                    format!("− {was}\n+ {}\n", data[1]),
                 ),
             };
             let act = Act::asks(
@@ -2072,13 +2099,13 @@ async fn of_the_relay(
             let to = format!("{host}:{port}");
             let messages = body["messages"].as_array().into_iter().flatten();
             let messages = messages.filter_map(Value::as_str);
-            let detail: Vec<_> = messages.map(|it| tcp_text(it) + "\n").collect();
+            let messages = tcp_texts(state, session, messages).await;
             Act::asks(
                 format!("Send TCP data to {to}?"),
                 "Send",
                 format!("Sent TCP data to {to}"),
             )
-            .detail(detail.concat())
+            .detail(messages.join("\n") + "\n")
             .on("tcp")
             .sending_bytes(session, Destination::port(host, port))
             .await
@@ -2509,7 +2536,7 @@ pub async fn read_act(
         )
         .on("sessions")
         .again("names and groups of sessions"),
-        (_, ["tcp", rest @ ..]) => of_the_relay(session, method, rest, body).await?,
+        (_, ["tcp", rest @ ..]) => of_the_relay(state, session, method, rest, body).await?,
         _ => return Err(NOT_FOR_THE_AGENT.to_string()),
     };
     act.risky |= method == Method::DELETE;
@@ -2642,7 +2669,8 @@ button "Near" @26 https://pay.example.com/b"#,
 
     fn card_of(group: &Value) -> Result<Act, String> {
         let asked: AtOncePayload = read(group).unwrap();
-        let bodies = asked.requests.iter().map(|it| body_text(&it.request));
+        let bodies = asked.requests.iter();
+        let bodies = bodies.map(|it| body_text(&it.request.body, &it.request.body_encoding));
         at_once(&asked, &bodies.collect::<Vec<_>>())
     }
 

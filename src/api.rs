@@ -14821,7 +14821,7 @@ mod tests {
         let path = format!("/api/intercepts/{held_id}/forward");
         let (_, detail, ..) = it.asked("POST", &path, forward, super::Answer::Skip).await;
         assert!(
-            detail.contains("− Cookie: sid=1\n+ Cookie: sid=2\n"),
+            detail.contains("− Cookie: sid=[hidden]\n+ Cookie: sid=[hidden]\n"),
             "{detail}"
         );
         // A new Host is what it says. It goes where it went.

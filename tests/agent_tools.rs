@@ -4380,6 +4380,91 @@ async fn a_card_shows_no_body_with_what_signs_in() {
     }
 }
 
+/// What is held and TCP data went on the card as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_of_an_edit_shows_no_value_that_signs_in() {
+    const COOKIE: &str = "q1w2e3r4t5";
+    const PASSWORD: &str = "bobs-Secret-9";
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let session = fixture.state.session().await;
+    let shop = &fixture.shop;
+    let body = format!("user=bob&password={PASSWORD}");
+    let request: sniper::intercept::InterceptRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z", "peer_addr": "",
+        "is_websocket": false,
+        "request": {
+            "scheme": "http", "host": shop, "method": "POST", "path": "/login?token=Zt5mR8rrQ2",
+            "headers": [
+                { "name": "Host", "value": shop },
+                { "name": "Cookie", "value": format!("sid={COOKIE}") },
+            ],
+            "body": body, "body_encoding": "utf8", "preview_truncated": false,
+        },
+    }))
+    .unwrap();
+    let response: sniper::intercept::ResponseInterceptRecord = serde_json::from_value(json!({
+        "id": Uuid::new_v4(), "started_at": "2026-12-23T00:00:00Z",
+        "scheme": "http", "host": shop, "method": "POST", "path": "/login", "status": 200,
+        "response": {
+            "status": 200, "body": "", "body_encoding": "utf8",
+            "headers": [{ "name": "Set-Cookie", "value": format!("sid={COOKIE}; Path=/") }],
+        },
+    }))
+    .unwrap();
+    let ids = (request.id, response.id);
+    let queue = session.clone();
+    let _held = tokio::spawn(async move { queue.intercepts.enqueue(request).await });
+    let queue = session.clone();
+    let _too = tokio::spawn(async move { queue.response_intercepts.enqueue(response).await });
+    while session.intercepts.held().await == 0
+        || session.response_intercepts.list().await.is_empty()
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let forward = |operation: &str, id: Uuid, content: String| json!({ "operation": operation, "input": { "id": id }, "content": content });
+    let head = format!("POST /login?token=Zt5mR8rrQ2 HTTP/1.1\nHost: {shop}");
+    let (host, port) = shop.split_once(':').unwrap();
+    let tcp = json!({ "operation": "tcp.replay", "input": {
+        "target_host": host, "target_port": port.parse::<u16>().unwrap(),
+        "messages": [format!("POST / HTTP/1.1\r\nCookie: sid={COOKIE}\r\n\r\n{body}")],
+    } });
+    for (call, shown) in [
+        (
+            forward(
+                "capture.intercept.forward",
+                ids.0,
+                format!("{head}\nCookie: sid={COOKIE}x\nX-Test: 1\n\n{body}"),
+            ),
+            format!(
+                "POST http://{shop}/login?token=[hidden]\n− Cookie: sid=[hidden]\n\
+                 + Cookie: sid=[hidden]\n+ X-Test: 1\n\nuser=bob&password=[hidden]"
+            ),
+        ),
+        (
+            forward(
+                "capture.response_intercept.forward",
+                ids.1,
+                format!("HTTP/1.1 201 Created\nX-Test: 1\n\n{{\"password\":\"{PASSWORD}\"}}"),
+            ),
+            format!(
+                "POST {shop}/login\n201\n− Set-Cookie: sid=[hidden]; Path=/\n+ X-Test: 1\n\n\
+                 {{\"password\":\"[hidden]\"}}"
+            ),
+        ),
+        (
+            tcp,
+            "POST / HTTP/1.1\nCookie: sid=[hidden]\n\nuser=bob&password=[hidden]".to_string(),
+        ),
+    ] {
+        let (card, _) = fixture.asked(&tools, "action", call, Answer::Skip).await;
+        let What::Allow { detail, .. } = card else {
+            panic!("{card:?}")
+        };
+        assert_eq!(detail.trim_end(), shown);
+    }
+}
+
 // One card for all that go at the same moment, and the next ones ask again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_at_once_ask_with_their_number_each_time() {
