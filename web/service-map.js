@@ -1661,37 +1661,37 @@
     // The headers come last, over a backdrop, so they can stay in view while
     // the steps scroll under them.
     const heads = `<g class="service-map-flow-heads"><rect class="service-map-flow-heads-backdrop" x="0" y="0" width="${layout.width}" height="${FLOW.top + FLOW.header + 6}"></rect>${lanes.join("")}</g>`;
-    const cards = layout.bands.map((band) => `<rect class="service-map-flow-phase" x="8" y="${band.y}" width="${layout.width - 16}" height="${band.height}" rx="8"></rect>`
-      + `<rect class="service-map-flow-phase-accent" x="8" y="${band.y + 8}" width="3" height="${band.height - 16}" rx="1.5"></rect>`);
+    const cards = layout.bands.map((band) => `<rect class="service-map-flow-phase" x="8" y="${band.y}" width="${layout.width - 16}" height="${band.height}" rx="8"></rect>`);
     // A card's title sits on a patch of its own colour so the lifelines pass behind it.
     const titles = layout.bands.map((band) => {
-      // Each label's width at 10px semibold, as the browser measures it.
-      const [kicker, kickerWidth] = band.page ? ["Page load", 42] : ["Before the first page load", 109];
-      const place = band.page ? flowFit(`${hostOf(band.page.origin)}${band.page.path}`, right - 120) : "";
-      const width = 16 + kickerWidth + (place ? 8 + place.length * 7.2 : 0);
+      const place = band.page && flowFit(`${hostOf(band.page.origin)}${band.page.path}`, right - 70);
+      // The label's width at 10px semibold, as the browser measures it.
+      const width = 16 + (place ? place.length * 7.2 : 109);
       return `<g class="service-map-flow-phase-title"><rect x="18" y="${band.y + 6}" width="${width}" height="20" rx="4"></rect>`
-        + `<text x="26" y="${band.y + 16}" dominant-baseline="central"><tspan class="service-map-flow-kicker">${kicker}</tspan>${place ? `<tspan class="service-map-flow-place" dx="8">${escape(place)}</tspan>` : ""}</text></g>`;
+        + `<text x="26" y="${band.y + 16}" dominant-baseline="central">${place ? `<tspan class="service-map-flow-place">${escape(place)}</tspan>` : '<tspan class="service-map-flow-kicker">Before the first page load</tspan>'}</text></g>`;
     });
     const arrows = layout.arrows.map(({ x, y, top, step, redirect, at }) => {
       const label = redirect ? flowRedirectLabel(step) : flowStepLabel(step);
       const labelY = y - 15, parts = [];
       let cursor = FLOW.clientX + 12;
       const pill = (text, kind) => { const made = flowPill(cursor, labelY, text, kind); parts.push(made.markup); cursor += made.width + 6; };
-      const words = (text, room) => {
+      const words = (text, room = Infinity, kind = "") => {
         const fitted = flowFit(text, room);
-        parts.push(`<text class="service-map-flow-path" x="${cursor}" y="${labelY}" dominant-baseline="central">${escape(fitted)}</text>`);
+        parts.push(`<text class="service-map-flow-path${kind}" x="${cursor}" y="${labelY}" dominant-baseline="central">${escape(fitted)}</text>`);
         cursor += fitted.length * 7.2 + 8;
       };
       if (redirect) {
-        pill(String(step.status ?? "3xx"), flowStatusClass(step.status));
+        words(String(step.status ?? "3xx"), Infinity, " status-info");
         words(`to ${hostOf(step.redirect.origin)}${step.redirect.path}`, right - cursor);
       } else {
         const method = step.method.toUpperCase();
-        pill(method, FLOW_METHODS.has(method) ? ` method-${method.toLowerCase()}` : "");
+        words(method, Infinity, FLOW_METHODS.has(method) ? ` method-${method.toLowerCase()}` : "");
         const after = (step.count > 1 ? 20 + String(step.count).length * 7 : 0) + (step.status == null ? 0 : 41);
         words(step.path, right - cursor - after);
         if (step.count > 1) pill(`×${step.count}`, " count");
-        if (step.status != null) pill(String(step.status), flowStatusClass(step.status));
+        // A pill on each word would hide the one that failed.
+        if (step.status >= 400) pill(String(step.status), flowStatusClass(step.status));
+        else if (step.status != null) words(String(step.status), Infinity, flowStatusClass(step.status));
       }
       // A request runs from the client to its origin; a redirect back again.
       const [from, to, back] = redirect ? [x, FLOW.clientX, 1] : [FLOW.clientX, x, -1];

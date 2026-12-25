@@ -11070,12 +11070,11 @@ button.utility-button.replay-tab-add {
 .service-map-edge.selected { stroke: var(--point); opacity: 1; stroke-width: calc(var(--edge-weight, 1.5px) + 0.5px); }
 /* Flow: one lane per origin, a card per page load and an arrow per step; a
    step opens its newest row in HTTP history, another lane shows its own flow.
-   Method and status pills take the colours of HTTP history. */
+   Method and status take the colours of HTTP history. */
 .service-map-flow { display: block; overflow: visible; font-size: 12px; --service-map-api-edge: var(--token-url-color); }
 .service-map-flow text { fill: var(--text-soft); }
 .service-map-flow-phase { fill: var(--panel-code); stroke: var(--line); }
 .service-map-flow-heads-backdrop { fill: var(--panel); }
-.service-map-flow-phase-accent { fill: var(--point); opacity: .6; }
 .service-map-flow-phase-title rect { fill: var(--panel-code); }
 .service-map-flow .service-map-flow-kicker { font-size: 10px; font-weight: 600; fill: var(--text-dim); }
 .service-map-flow .service-map-flow-place { font-family: var(--mono); fill: var(--text); }
@@ -11095,16 +11094,11 @@ button.utility-button.replay-tab-add {
 .service-map-flow .service-map-flow-path { font-family: var(--mono); fill: var(--text); stroke: var(--panel-code); stroke-width: 4px; stroke-linejoin: round; paint-order: stroke; }
 .service-map-flow-pill rect { fill: var(--panel-elevated); stroke: var(--line-strong); }
 .service-map-flow .service-map-flow-pill text { font-size: 10.5px; font-weight: 600; fill: var(--text-soft); }
-.service-map-flow-pill.method-get rect { fill: var(--point-soft); stroke: none; }
-.service-map-flow .service-map-flow-pill.method-get text { fill: var(--accent-strong); }
-.service-map-flow-pill.method-post rect { fill: rgba(246, 196, 110, 0.12); stroke: none; }
-.service-map-flow .service-map-flow-pill.method-post text { fill: var(--warning); }
-.service-map-flow-pill:is(.method-put, .method-patch) rect { fill: rgba(130, 184, 255, 0.12); stroke: none; }
-.service-map-flow .service-map-flow-pill:is(.method-put, .method-patch) text { fill: var(--info); }
-.service-map-flow-pill.method-delete rect { fill: rgba(255, 142, 142, 0.12); stroke: none; }
-.service-map-flow .service-map-flow-pill.method-delete text { fill: var(--danger); }
-.service-map-flow .service-map-flow-pill.status-ok text { fill: var(--success); }
-.service-map-flow .service-map-flow-pill.status-info text { fill: var(--info); }
+.service-map-flow .service-map-flow-path.method-get { fill: var(--accent-strong); }
+.service-map-flow .service-map-flow-path.method-post { fill: var(--warning); }
+.service-map-flow .service-map-flow-path:is(.method-put, .method-patch, .status-info) { fill: var(--info); }
+.service-map-flow .service-map-flow-path.method-delete { fill: var(--danger); }
+.service-map-flow .service-map-flow-path.status-ok { fill: var(--success); }
 .service-map-flow .service-map-flow-pill.status-warn text { fill: var(--warning); }
 .service-map-flow .service-map-flow-pill.status-error text { fill: var(--danger); }
 /* Arrows by request kind: API calls stand out, pages read plainly, scripts

@@ -1662,14 +1662,16 @@ test('a flow keeps its lanes, folds repeats, hides hidden kinds and draws a redi
   assert.equal(map.normalizeFlow(flowPayload('session-two'), 'session-one', originA), null, 'another session');
 });
 
-test('a flow draws method and status pills, each lane\'s requests and the time since the first request', () => {
+test('a flow keeps its pills for failures and repeats, and draws each lane\'s requests and the time since the first request', () => {
   const payload = flowPayload();
   payload.phases[0].steps[1].first_seen = '2026-10-20T00:00:01.500Z';
   payload.phases[1].steps[0].first_seen = '2026-10-20T00:01:05Z';
+  payload.phases[0].steps[0].status = 404;
   const markup = map.flowMarkup(map.flowLayout(map.normalizeFlow(payload, 'session-one', originA), ['static']));
-  assert.match(markup, /service-map-flow-pill method-get/);
-  assert.match(markup, /service-map-flow-pill status-ok/);
-  assert.match(markup, /service-map-flow-pill status-info/, 'the 302');
+  assert.match(markup, /service-map-flow-path method-get"[^>]*>GET</);
+  assert.match(markup, /service-map-flow-path status-ok"[^>]*>200</);
+  assert.match(markup, /service-map-flow-path status-info"[^>]*>302</);
+  assert.deepEqual([...markup.matchAll(/service-map-flow-pill([^"]*)"/g)].map((pill) => pill[1]), [' status-warn', ' count']);
   assert.match(markup, />×3</);
   assert.match(markup, />5 requests</, 'the client sent every shown request');
   assert.match(markup, />4 requests</, 'the API lane: the config three times and the login');
@@ -1679,10 +1681,10 @@ test('a flow draws method and status pills, each lane\'s requests and the time s
   assert.match(markup, /class="service-map-flow-head"/);
 });
 
-test('a flow names its phases in sentence case, as its Mermaid notes do', () => {
+test('a flow names a page load by its address alone', () => {
   const markup = map.flowMarkup(map.flowLayout(map.normalizeFlow(flowPayload(), 'session-one', originA), []));
-  assert.match(markup, /class="service-map-flow-kicker">Page load</);
-  assert.doesNotMatch(markup, /PAGE LOAD/);
+  assert.match(markup, /class="service-map-flow-place">api\.example\.com\/login</);
+  assert.doesNotMatch(markup, /page load/i);
 });
 
 test('a flow draws its lane headers last, on a backdrop, so they can stay in view', () => {
