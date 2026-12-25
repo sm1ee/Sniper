@@ -2495,8 +2495,19 @@ a.secondary-action {
   min-width: 0;
 }
 
+.session-sidebar-line {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The ports keep to the row's trailing edge, under each other. */
 .session-sidebar-name,
 .session-sidebar-identity {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2721,7 +2732,7 @@ a.secondary-action {
   margin-left: -4px;
 }
 
-/* The port that feeds a session, at the row's trailing edge. */
+/* The port that feeds a session. */
 .session-sidebar-port {
   flex: none;
   color: var(--text-dim);
@@ -2739,9 +2750,10 @@ a.secondary-action {
   line-height: calc(var(--font-xs) + 3px);
 }
 
+/* No taller than the name's line. */
 .session-sidebar-held {
   flex: none;
-  margin-left: 0;
+  margin: -1px 0;
 }
 
 /* What a session is doing, before its name. The place is as wide as a

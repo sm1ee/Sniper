@@ -11886,15 +11886,16 @@ function sessionSidebarRow(session, active, editing, pinned = (state.sessionPinn
   return `<li ${item}><button class="session-sidebar-row${active ? " active" : ""}" type="button" data-id="${escapeHtml(session.id)}"`
     + `${active ? ' aria-current="true"' : ""} tabindex="${active ? 0 : -1}" aria-label="${escapeHtml(label)}">`
     + `<span class="session-sidebar-status${status ? ` ${status}` : ""}"${status ? ` title="${escapeHtml(statusTitle)}"` : ""}></span>`
-    + `<span class="session-sidebar-text"><span class="session-sidebar-name">${sessionMakerMark(session)}${name}</span>`
-    + `${searching ? `<span class="session-sidebar-identity">${escapeHtml(session.group || "Default")}</span>`
-      : detail.text ? `<span class="session-sidebar-identity" title="${escapeHtml(detail.title)}">${escapeHtml(detail.text)}</span>` : ""}</span>`
+    // The name has its line to itself: the ports stand under it, where the hosts give way.
+    + `<span class="session-sidebar-text"><span class="session-sidebar-line"><span class="session-sidebar-name">${sessionMakerMark(session)}${name}</span>`
+    + `${held ? `<span class="findings-badge session-sidebar-held" title="${heldLabel}">${held.toLocaleString()}</span>` : ""}</span>`
+    + `<span class="session-sidebar-line">${searching ? `<span class="session-sidebar-identity">${escapeHtml(session.group || "Default")}</span>`
+      : detail.text ? `<span class="session-sidebar-identity" title="${escapeHtml(detail.title)}">${escapeHtml(detail.text)}</span>` : ""}`
     + `${relay ? `<span class="session-sidebar-tcp${relays.some((listener) => !listener.running) ? " failed" : ""}" title="${escapeHtml(relayLines.join("\n"))}">`
       + `${relay.udp ? "udp" : "tcp"}:${relay.port}${relays.length > 1 ? `+${relays.length - 1}` : ""}</span>` : ""}`
     + `${browser ? `<span class="session-sidebar-browser"${activity.browserColor ? ` style="--browser-color: ${activity.browserColor}"` : ""} title="${browser}"></span>` : ""}`
     + `${port ? `<span class="session-sidebar-port" title="${portTitle}">${escapeHtml(port)}</span>` : ""}`
-    + `${held ? `<span class="findings-badge session-sidebar-held" title="${heldLabel}">${held.toLocaleString()}</span>` : ""}`
-    + "</button>"
+    + "</span></span></button>"
     // Keep pin clicks separate from opening the session.
     + `<button class="session-sidebar-pin" type="button" data-pin="${escapeHtml(session.id)}" tabindex="-1" aria-pressed="${pinned}"`
     + ` aria-label="${pinned ? "Unpin" : "Pin"} ${name}" title="${pinned ? "Unpin" : "Pin"}"></button></li>`;
