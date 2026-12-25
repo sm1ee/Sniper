@@ -1090,11 +1090,16 @@ async fn recheck(state: &AppState, session: &SessionContext, plan: &Plan) -> Res
     Ok(act)
 }
 
-fn scan(state: &AppState, body: &Value) -> Result<Act, String> {
+async fn scan(
+    state: &AppState,
+    session: &Arc<SessionContext>,
+    body: &Value,
+) -> Result<Act, String> {
     let scan: StartScan = read(body)?;
     if scan.preview {
         return Ok(Act::free(""));
     }
+    scan.check(&state.templates, session).await?;
     let sends = scan
         .targets
         .iter()
@@ -2432,7 +2437,7 @@ pub async fn read_act(
             recheck(state, session, &Plan::of(state, session, id).await?).await?
         }
         ("POST", ["target", "service-map", "get-scripts"]) => get_scripts(session.clone()).await?,
-        ("POST", ["templates", "scans"]) => scan(state, body)?,
+        ("POST", ["templates", "scans"]) => scan(state, session, body).await?,
         ("POST", ["templates", "scans", _, "stop"]) => Act::free("Stopped the scan").on("scan"),
         ("POST", ["templates", "auto"]) => {
             // Its own list lets it go past Scope.

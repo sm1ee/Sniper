@@ -473,7 +473,50 @@ impl StartScan {
     pub(crate) fn reads(&self, templates: &TemplateLibrary) -> serde_json::Value {
         what_is_sent(templates, &self.chosen(templates).unwrap_or_default().0)
     }
+
+    /// Whether it has something to send, before the person is asked.
+    pub(crate) async fn check(
+        &self,
+        templates: &TemplateLibrary,
+        session: &SessionContext,
+    ) -> Result<(), String> {
+        let targets = parse_targets(&self.targets)?;
+        let allowed = parse_risks(&self.allow_risks)?;
+        let (metas, _) = self.chosen(templates).ok_or(CHOOSE_ONE_WAY)?;
+        let (metas, _) = apply_risks(metas, &allowed);
+        let (_, metas, oast_unavailable) = with_oast(session, metas).await;
+        self.check_plan(&metas, planned(&metas, &targets), oast_unavailable)
+    }
+
+    fn check_plan(
+        &self,
+        metas: &[TemplateMeta],
+        planned: usize,
+        oast_unavailable: usize,
+    ) -> Result<(), String> {
+        if metas.is_empty() && oast_unavailable > 0 {
+            return Err(format!(
+                "The selected templates cannot be sent: {OAST_UNAVAILABLE}"
+            ));
+        }
+        if metas.is_empty() {
+            return Err("No template that can be sent matches the selection.".to_string());
+        }
+        if planned > self.max_requests {
+            return Err(format!(
+                "This scan plans {planned} requests, more than its limit of {}. Choose fewer templates or targets, or raise the limit.",
+                self.max_requests
+            ));
+        }
+        Ok(())
+    }
 }
+
+fn planned(metas: &[TemplateMeta], targets: &[ScanTarget]) -> usize {
+    metas.iter().map(|meta| meta.requests).sum::<usize>() * targets.len()
+}
+
+const CHOOSE_ONE_WAY: &str = "Choose templates either by ids or by a filter.";
 
 /// An id names a template only together with the release it is of.
 fn what_is_sent(templates: &TemplateLibrary, chosen: &[TemplateMeta]) -> serde_json::Value {
@@ -712,9 +755,7 @@ pub async fn start(
         return Err(bad_request(error));
     }
     let Some((metas, ignored)) = request.chosen(&state.templates) else {
-        return Err(bad_request(
-            "Choose templates either by ids or by a filter.",
-        ));
+        return Err(bad_request(CHOOSE_ONE_WAY));
     };
     if !request.preview {
         let reads = || what_is_sent(&state.templates, &metas);
@@ -728,7 +769,7 @@ pub async fn start(
         .await
         .map_err(session_load_error)?;
     let (oast, metas, oast_unavailable) = with_oast(&session, metas).await;
-    let planned = metas.iter().map(|meta| meta.requests).sum::<usize>() * targets.len();
+    let planned = planned(&metas, &targets);
     // The operator named these targets, as they do in Replay and Recon; Scope
     // bounds only what Sniper sends on its own, the auto scan, unless the
     // session blocks what is outside it.
@@ -765,22 +806,9 @@ pub async fn start(
             "Confirm the scan: it sends the templates' requests to the targets.",
         ));
     }
-    if metas.is_empty() && oast_unavailable > 0 {
-        return Err(bad_request(format!(
-            "The selected templates cannot be sent: {OAST_UNAVAILABLE}"
-        )));
-    }
-    if metas.is_empty() {
-        return Err(bad_request(
-            "No template that can be sent matches the selection.",
-        ));
-    }
-    if planned > request.max_requests {
-        return Err(bad_request(format!(
-            "This scan plans {planned} requests, more than its limit of {}. Choose fewer templates or targets, or raise the limit.",
-            request.max_requests
-        )));
-    }
+    request
+        .check_plan(&metas, planned, oast_unavailable)
+        .map_err(bad_request)?;
     // A scan the operator starts comes first; the auto scan's host waits its
     // turn again.
     if let Some((id, origin)) = session.template_scans.running_auto() {
@@ -4702,6 +4730,47 @@ mod tests {
         let (status, why) = start(allowed, by_id).await;
         assert_eq!(status, 200, "{why}");
         server.abort();
+    }
+
+    // The person said yes, and the route then had nothing to send.
+    #[tokio::test]
+    async fn a_scan_that_cannot_start_brings_up_no_card() {
+        let state = scan_state("cannot-start", &[]).await;
+        let session = state.session().await;
+        for (which, answer) in [
+            (
+                serde_json::json!({ "filter": { "tag": "nothing-has-this" } }),
+                Err("No template that can be sent matches the selection."),
+            ),
+            (
+                serde_json::json!({ "ids": ["example-config"], "max_requests": 1 }),
+                Err("This scan plans 2 requests, more than its limit of 1."),
+            ),
+            (
+                serde_json::json!({
+                    "filter": { "tag": "slow", "limit": 1 }, "max_requests": 10, "rate": 2,
+                }),
+                Ok("Templates: tag: slow\nAt most 10 requests, 2 a second"),
+            ),
+            (
+                serde_json::json!({ "ids": ["example-config"], "max_requests": 2, "rate": 2 }),
+                Ok("Templates (1): example-config\nAt most 2 requests, 2 a second"),
+            ),
+        ] {
+            let mut body = serde_json::json!({
+                "session_id": session.id(), "acknowledged": true,
+                "targets": ["https://example.com", "https://shop.example.com"],
+            });
+            let fields = body.as_object_mut().unwrap();
+            fields.extend(which.as_object().unwrap().clone());
+            let path = "/api/templates/scans";
+            let act = crate::agent::acts::read_act(&state, &session, &Method::POST, path, &body);
+            match (act.await, answer) {
+                (Ok(act), Ok(detail)) => assert!(act.detail.starts_with(detail), "{}", act.detail),
+                (Err(why), Err(says)) => assert!(why.starts_with(says), "{why}"),
+                (card, _) => panic!("{which}: {:?}", card.map(|card| card.title)),
+            }
+        }
     }
 
     // "Turned on": the templates whose On box is ticked, whatever the search.

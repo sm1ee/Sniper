@@ -15587,15 +15587,6 @@ mod tests {
                 "Turn passive checks on?",
                 "Every template",
             ),
-            (
-                "/api/templates/scans",
-                serde_json::json!({
-                    "targets": ["https://shop.example.com"], "filter": { "tag": "waf", "limit": 1 },
-                    "acknowledged": true, "max_requests": 10, "rate": 2,
-                }),
-                "Scan https://shop.example.com?",
-                "Templates: tag: waf\nAt most 10 requests, 2 a second",
-            ),
         ] {
             let mut body = body;
             // The relay's routes take it in the address alone.
