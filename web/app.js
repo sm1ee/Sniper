@@ -24082,7 +24082,7 @@ function renderFuzzerSetup() {
     notice.textContent = state.workspaceLoadError || "Loading session…";
     notice.classList?.toggle("fuzzer-notice-error", !!state.workspaceLoadError);
     if (previewNotes) previewNotes.textContent = "";
-    if (samples) samples.textContent = "Preview is available after the session loads.";
+    if (samples) samples._drawn = samples.textContent = "Preview is available after the session loads.";
     return;
   }
   if (!model) {
@@ -24090,7 +24090,7 @@ function renderFuzzerSetup() {
     notice.textContent = raw.trim() ? error : "";
     notice.classList?.toggle("fuzzer-notice-error", !!raw.trim() && !!error);
     if (previewNotes) previewNotes.textContent = "";
-    if (samples) samples.textContent = "Add a valid request and payloads to preview.";
+    if (samples) samples._drawn = samples.textContent = "Add a valid request and payloads to preview.";
     return;
   }
   const authorityMayChange = (model.warnings || []).some((message) => /^(Host markers|Header-name markers)/.test(message));
@@ -24108,12 +24108,24 @@ function renderFuzzerSetup() {
   }
   if (previewNotes) previewNotes.textContent = (model.warnings || []).join(" ");
   if (samples) {
-    samples.innerHTML = (model.samples || []).map((sample) => {
+    const short = (value) => (value.length > 120 ? `${value.slice(0, 120)}…` : value);
+    const lines = (model.samples || []).map(({ request }) => short(`${request.method} ${request.path}`));
+    const drawn = (model.samples || []).map((sample, at) => {
       // A binary body shows as in the editor.
       const text = buildEditableRawRequest(sample.request, false, { bytes: true, opened: state.fuzzerBaseRequest });
       const preview = text.slice(0, 16384);
-      return `<details class="fuzzer-request-sample"><summary>Request ${sample.index + 1}${authorityMayChange ? ` · ${escapeHtml(sample.effectiveTarget || destination || "")}` : ""}${text.length > preview.length ? " · cut short here" : ""}</summary><pre>${escapeHtml(preview)}</pre></details>`;
+      const name = [
+        lines[at],
+        // A value in a header or the body: the line does not tell them apart.
+        ...(lines.indexOf(lines[at]) === lines.lastIndexOf(lines[at]) ? [] : [short([sample.payload].flat().join(", "))]),
+        ...(authorityMayChange ? [sample.effectiveTarget || destination || ""] : []),
+        ...(text.length > preview.length ? ["cut short here"] : []),
+      ].join(" · ");
+      return `<details class="fuzzer-request-sample"${at ? "" : " open"}><summary>${escapeHtml(name)}</summary><pre>${escapeHtml(preview)}</pre></details>`;
     }).join("") || (model.samplesOmitted ? "Too large to preview." : "Mark a value and add a payload to preview.");
+    // Drawn anew, it would open and close what the person has closed and opened.
+    if (samples._drawn !== drawn) samples.innerHTML = drawn;
+    samples._drawn = drawn;
   }
 }
 

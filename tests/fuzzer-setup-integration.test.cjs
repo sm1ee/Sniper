@@ -469,6 +469,23 @@ test('value action waits for a chosen value and is disabled again while running'
   assert.equal(nodes.fuzzerMarkCandidateButton.disabled, true);
 });
 
+test('each preview is named by its request line, and by its payload where the lines are alike', () => {
+  const f = fixture(), nodes = setupNodes(f), samples = nodes.fuzzerPreviewSamples;
+  const names = text => {
+    f.state.fuzzerRequestText = text; f.c.renderFuzzerSetup();
+    return [...samples.innerHTML.matchAll(/<details class="fuzzer-request-sample"( open)?><summary>(.*?)<\/summary>/g)].map(([, open, name]) => (open ? 'open ' : '') + name);
+  };
+  f.state.fuzzerBaseRequest = { ...f.state.fuzzerBaseRequest, body: '' };
+  f.state.fuzzerPayloadsText = '1\n<b>';
+  assert.deepEqual(names('GET /orders/§7§ HTTP/1.1\r\nHost: example.com\r\n\r\n'), ['open GET /orders/1', 'GET /orders/%3Cb%3E']);
+  assert.deepEqual(names('GET /orders HTTP/1.1\r\nHost: example.com\r\nX-Id: §7§\r\n\r\n'), ['open GET /orders · 1', 'GET /orders · &lt;b&gt;']);
+  // The person closed the first one: another draw of the same leaves it so.
+  samples.innerHTML = 'closed'; f.c.renderFuzzerSetup();
+  assert.equal(samples.innerHTML, 'closed');
+  names('not a request');
+  assert.equal(names('GET /orders HTTP/1.1\r\nHost: example.com\r\nX-Id: §7§\r\n\r\n').length, 2, 'they come back after an error took their place');
+});
+
 for (const rawHeader of ['$payload$: new.example.com', 'Host: $payload$']) test(`authority-changing ${rawHeader} keeps a visible warning beside Start`, () => {
   const f = fixture(), nodes = setupNodes(f);
   f.state.fuzzerBaseRequest = { ...f.state.fuzzerBaseRequest, host: 'old.example.com', body: '' };
