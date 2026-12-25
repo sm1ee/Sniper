@@ -1055,7 +1055,7 @@ for (const id of `
   fuzzerResultMinMs fuzzerResultMaxMs
   fuzzerResultFilterCount fuzzerResultFilterBadge fuzzerResultFilterSummary
   fuzzerClearResultFiltersButton fuzzerResultStatusRow fuzzerCompareButton
-  fuzzerSavedRuns fuzzerShowRunningButton fuzzerSavedRunSelect fuzzerReuseRunButton fuzzerDetailClose fuzzerNoteHead
+  fuzzerSavedRunsButton fuzzerShowRunningButton fuzzerDetailClose fuzzerNoteHead
   fuzzerValueHead fuzzerValueName fuzzerValueRemove
   fuzzerSavedRunNotice fuzzerResultsBody fuzzerResultsHead fuzzerDetailPanel fuzzerDetailReqCM
   fuzzerDetailResCM fuzzerDetailResRenderView fuzzerDetailResponseMeta startFuzzerButton
@@ -12981,7 +12981,6 @@ async function reloadForAgent(screen) {
   else if (screen === "capture-settings") await loadRuntimeSettings();
   else if (screen === "replace") await loadMatchReplaceRules();
   else if (screen === "sessions") await loadSessions();
-  else if (screen === "fuzzer") await refreshFuzzerSavedRuns();
   else if (screen === "sequence") await refreshSequences();
   else if (screen === "access") accessController?.refresh();
   else if (screen === "intercept") {
@@ -21958,9 +21957,9 @@ function renderFuzzer() {
     attackRecord.running ? `Sending… ${sent.toLocaleString()} of ${planned.toLocaleString()} requests`
       : cut ? `Cut off after at least ${sent.toLocaleString()} of ${planned.toLocaleString()} requests: Sniper ended`
       : attackRecord.stopped ? `Stopped after ${sent.toLocaleString()} of ${planned.toLocaleString()} requests${matched ? `: #${Number(matched.index) + 1} matched` : ""}`
-        : `${(attackRecord.payload_count ?? sent).toLocaleString()} payload${(attackRecord.payload_count ?? sent) === 1 ? "" : "s"}`,
-    ...(attackRecord.running || attackRecord.stopped || (attackRecord.status || "completed") === "completed" ? [] : [attackRecord.status]),
-  ].join(" · ") + fuzzerFailedText(sent, fuzzerFailedCount(attackRecord.results));
+        : (attackRecord.status || "completed") === "completed" ? "" : attackRecord.status,
+    fuzzerFailedText(sent, fuzzerFailedCount(attackRecord.results)),
+  ].filter(Boolean).join(" · ");
   renderFuzzerResultsVirtual();
 }
 
@@ -21980,7 +21979,7 @@ function fuzzerResultsWorkflowState() {
 // A request that failed has a result too, so the number of results alone does
 // not say how many were sent.
 function fuzzerFailedText(results, failed) {
-  return failed ? ` · ${(results - failed).toLocaleString()} sent, ${failed.toLocaleString()} failed` : "";
+  return failed ? `${(results - failed).toLocaleString()} sent, ${failed.toLocaleString()} failed` : "";
 }
 
 function fuzzerFailedCount(results) {
@@ -22262,29 +22261,8 @@ function initFuzzerResultsWorkflow() {
     event.preventDefault();
     event.target.click();
   });
-  // A closed list takes each arrow key as a choice where it does not open. The
-  // run is shown at Enter or once the keys rest, not one after another.
-  let keyAt = 0;
-  els.fuzzerSavedRunSelect?.addEventListener("keydown", (event) => {
-    keyAt = Date.now();
-    if (event.key === "Enter") return readFuzzerSavedRun("view");
-  });
-  els.fuzzerSavedRunSelect?.addEventListener("change", () => {
-    const workflow = fuzzerResultsWorkflowState();
-    workflow.selectedRunId = els.fuzzerSavedRunSelect.value;
-    workflow.readGeneration += 1;
-    workflow.readBusy = false;
-    workflow.notice = "";
-    renderFuzzerResultsWorkflow();
-    if (Date.now() - keyAt > 100) return readFuzzerSavedRun("view");
-    const generation = workflow.readGeneration;
-    setTimeout(() => {
-      if (workflow === state.fuzzerResultsWorkflow && workflow.readGeneration === generation) readFuzzerSavedRun("view");
-    }, 500);
-  });
-  els.fuzzerSavedRuns?.addEventListener("toggle", () => els.fuzzerSavedRuns.open && refreshFuzzerSavedRuns());
+  els.fuzzerSavedRunsButton?.addEventListener("click", openFuzzerSavedRuns);
   els.fuzzerShowRunningButton?.addEventListener("click", () => openAgentAttack(state.fuzzerRunningAttackId));
-  els.fuzzerReuseRunButton?.addEventListener("click", () => readFuzzerSavedRun("reuse"));
   els.fuzzerCompareButton?.addEventListener("click", () => compareSelectedFuzzerResult());
   // The row stays selected, so its request can still be compared or sent on.
   els.fuzzerDetailClose?.addEventListener("click", () => {
@@ -22356,28 +22334,37 @@ function renderFuzzerResultsWorkflow(results = visibleFuzzerResults()) {
     els.fuzzerCompareButton.classList.toggle("hidden", !label);
     if (label) els.fuzzerCompareButton.textContent = label;
   }
-  if (els.fuzzerSavedRunSelect) {
-    const severalHosts = new Set(workflow.runs.map((run) => run.host)).size > 1;
-    const options = '<option value="">Choose a saved run</option>' + workflow.runs.map((run) => {
-      const ended = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
-      const payloads = run.payload_count ?? run.result_count ?? 0;
-      const label = [
-        run.started_at ? formatTimestamp(run.started_at) : "Saved run",
-        `${severalHosts ? run.host || "" : ""}${run.path || ""}`,
-        `${payloads} payload${payloads === 1 ? "" : "s"}`,
-        ...(ended === "completed" ? [] : [ended]),
-        ...(run.failed_count ? [`${run.failed_count.toLocaleString()} failed`] : []),
-      ].join(" · ");
-      return `<option value="${escapeHtml(run.id)}">${escapeHtml(label)}</option>`;
-    }).join("");
-    if (els.fuzzerSavedRunSelect.innerHTML !== options) els.fuzzerSavedRunSelect.innerHTML = options;
-    els.fuzzerSavedRunSelect.value = workflow.selectedRunId;
-    els.fuzzerSavedRunSelect.disabled = !workspaceLoaded || !!state.fuzzerRunning;
-  }
-  if (els.fuzzerReuseRunButton) {
-    els.fuzzerReuseRunButton.disabled = !workspaceLoaded || !workflow.selectedRunId || workflow.readBusy || !!state.fuzzerRunning;
-  }
+  if (els.fuzzerSavedRunsButton) els.fuzzerSavedRunsButton.disabled = !workspaceLoaded || !!state.fuzzerRunning;
   if (els.fuzzerSavedRunNotice) els.fuzzerSavedRunNotice.textContent = workflow.notice;
+}
+
+// A line for each saved run, the one on screen marked, and what can be done
+// with that one.
+function fuzzerSavedRunMenu({ runs }) {
+  const severalHosts = new Set(runs.map((run) => run.host)).size > 1;
+  const read = (id, action) => () => {
+    fuzzerResultsWorkflowState().selectedRunId = id;
+    return readFuzzerSavedRun(action);
+  };
+  const shown = state.fuzzerAttackRecordId;
+  const rows = runs.map((run) => {
+    const ended = run.running ? "running" : run.stopped ? "stopped" : run.status || "completed";
+    const payloads = run.payload_count ?? run.result_count ?? 0;
+    const label = [
+      run.started_at ? formatTimestamp(run.started_at) : "Saved run",
+      `${severalHosts ? run.host || "" : ""}${run.path || ""}`,
+      `${payloads} payload${payloads === 1 ? "" : "s"}`,
+      ...(ended === "completed" ? [] : [ended]),
+      ...(run.failed_count ? [`${run.failed_count.toLocaleString()} failed`] : []),
+    ].join(" · ");
+    return { label, on: run.id === shown, pick: read(run.id, "view") };
+  });
+  return [...(rows.some((row) => row.on) ? [{ rows: [{ label: "Reuse setup", pick: read(shown, "reuse") }] }] : []), { rows }];
+}
+
+async function openFuzzerSavedRuns() {
+  if (!await refreshFuzzerSavedRuns() || state.activeTool !== "fuzzer") return;
+  showChoiceMenu(els.fuzzerSavedRunsButton, fuzzerSavedRunMenu(fuzzerResultsWorkflowState()));
 }
 
 function cancelPendingFuzzerComparison() {
@@ -22427,6 +22414,7 @@ function fuzzerSavedReadOwner(workflow, generation, field) {
     && (state.fuzzerDraftVersion || 0) === draftVersion && (state.fuzzerRunToken || 0) === runToken;
 }
 
+// Says whether there are any to choose from.
 async function refreshFuzzerSavedRuns() {
   const workflow = fuzzerResultsWorkflowState();
   if (!workflow.sessionId) return;
@@ -22458,6 +22446,7 @@ async function refreshFuzzerSavedRuns() {
         ? preserveReadNotice && selectionRemoved ? "The selected run is no longer listed. Choose another." : ""
         : "No saved runs yet";
     }
+    return workflow.runs.length > 0;
   } catch (error) {
     if (ownsRead() && !preserveReadNotice) workflow.notice = error?.message || "Could not list the saved Fuzzer runs.";
   } finally {
@@ -24028,7 +24017,7 @@ function renderFuzzerSetup() {
   }
   // Nothing to choose from, or nothing yet to preview, is not shown at all.
   fuzzerSetupNode("fuzzerValueRow")?.classList?.toggle("hidden", candidates.length === 0);
-  fuzzerSetupNode("fuzzerPreviewDisclosure")?.classList?.toggle("hidden", !raw.trim());
+  for (const id of ["fuzzerPreviewDisclosure", "fuzzerPreviewBody"]) fuzzerSetupNode(id)?.classList?.toggle("hidden", !raw.trim());
   if (select && select._fuzzerCandidateKey !== candidateKey) {
     select.innerHTML = `<option value="">Choose a value</option>` + candidates.map((candidate, index) =>
       `<option value="${index}">${escapeHtml(candidate.label)}</option>`).join("");
@@ -24402,6 +24391,14 @@ function initFuzzerSetupControls() {
     if (!workspaceLoaded) return;
     try { callback(event); } catch (error) { fuzzerSetupError(error); }
   });
+  for (const id of ["fuzzerPreviewDisclosure", "fuzzerOptionsButton", "fuzzerResultFilterSummary"]) {
+    const button = fuzzerSetupNode(id);
+    button?.addEventListener("click", () => {
+      const part = fuzzerSetupNode(button.getAttribute("aria-controls"));
+      slideHeight(part, () => { part.hidden = !part.hidden; });
+      button.setAttribute("aria-expanded", String(!part.hidden));
+    });
+  }
   fuzzerSetupNode("fuzzerClearTargetButton")?.addEventListener("click", clearFuzzerTarget);
   fuzzerSetupNode("fuzzerTransportSelect")?.addEventListener("change", (event) => {
     setFuzzerTransport(event.target.value);
@@ -25007,6 +25004,8 @@ async function runFuzzerAttack() {
   state.fuzzerRunToken = runToken;
   state.fuzzerRunning = true;
   state.fuzzerNoticeError = false;
+  // What was said of the saved runs is not of this one.
+  if (state.fuzzerResultsWorkflow) state.fuzzerResultsWorkflow.notice = "";
   renderFuzzer();
   const draftVersion = state.fuzzerDraftVersion || 0;
   try {
@@ -25186,7 +25185,6 @@ async function runFuzzerAttack() {
       state.fuzzerRunning = false;
       state.fuzzerRunningAttackId = null;
       renderFuzzer();
-      if (els.fuzzerSavedRuns?.open) refreshFuzzerSavedRuns();
     }
   }
 }

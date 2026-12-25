@@ -1075,7 +1075,8 @@ summary::-webkit-details-marker {
   display: none;
 }
 
-details:not(.more-menu, .service-map-api-op, .service-map-product-filters) > summary::before {
+details:not(.more-menu, .service-map-api-op, .service-map-product-filters) > summary::before,
+.fold-button::before {
   content: "";
   display: inline-block;
   flex: none;
@@ -1089,14 +1090,41 @@ details:not(.more-menu, .service-map-api-op, .service-map-product-filters) > sum
   transition: transform var(--motion);
 }
 
-details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters) > summary::before {
+details[open]:not(.more-menu, .service-map-api-op, .service-map-product-filters) > summary::before,
+.fold-button:is([aria-expanded="true"], [aria-haspopup])::before {
   transform: rotate(90deg);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  details > summary::before {
+  details > summary::before,
+  .fold-button::before {
     transition: none !important;
   }
+}
+
+/* A summary that stands in a row of other controls: what it opens is under the
+   row, or a menu. */
+.fold-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--control-h);
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text);
+  font-size: var(--font-xs);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fold-button:hover {
+  background: var(--accent-soft);
+}
+
+.fold-button[aria-haspopup]::before {
+  order: 1;
+  margin: 0 0 0 6px;
 }
 
 .main-tab,
@@ -5664,12 +5692,10 @@ body.pane-resizing-y {
   min-width: 0;
 }
 
-.fuzzer-header-row > div:first-child {
-  min-width: 0;
-}
-
+/* At the right on a line of its own too. */
 .fuzzer-header-row > .toolbar-actions {
   flex: 0 0 auto;
+  margin-left: auto;
 }
 
 .fuzzer-shell .fuzzer-help {
@@ -5684,10 +5710,12 @@ body.pane-resizing-y {
   margin-top: 4px;
 }
 
-/* Status and next step on one line; the preview, once there is one, below. */
+/* Status and next step on one line. */
 .fuzzer-preflight {
   display: flex;
+  flex: 1 1 180px;
   flex-wrap: wrap;
+  align-items: baseline;
   column-gap: 12px;
   min-width: 0;
 }
@@ -5695,6 +5723,7 @@ body.pane-resizing-y {
 .fuzzer-preflight-summary {
   color: var(--text);
   font-size: var(--font-sm);
+  font-weight: 600;
   overflow-wrap: anywhere;
   user-select: text;
   -webkit-user-select: text;
@@ -5789,7 +5818,7 @@ body.pane-resizing-y {
 }
 
 .fuzzer-shell #fuzzerPreflightNotice:empty,
-.fuzzer-shell #fuzzerSavedRunNotice:empty {
+.fuzzer-disclosure-body[hidden] {
   display: none;
 }
 
@@ -5862,10 +5891,6 @@ body.pane-resizing-y {
   overscroll-behavior: contain;
 }
 
-.fuzzer-preview-disclosure > summary {
-  padding-left: 0;
-}
-
 .fuzzer-preview-samples {
   user-select: text;
   -webkit-user-select: text;
@@ -5927,17 +5952,13 @@ body.pane-resizing-y {
   overflow: auto;
 }
 
-.fuzzer-result-tools {
-  display: flex;
-  align-items: flex-start;
-  flex-wrap: wrap;
-  flex: 0 0 auto;
-  border-bottom: 1px solid var(--line);
+.fuzzer-workflow-header > .fuzzer-disclosure-body {
+  padding: 0;
 }
 
-/* Closed they stand side by side; an open one has the width. */
-.fuzzer-result-tools > .fuzzer-disclosure[open] {
-  flex-basis: 100%;
+#fuzzerResultFilters {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--line);
 }
 
 .fuzzer-filter-grid {
@@ -8151,8 +8172,8 @@ button.utility-button.replay-tab-add {
   box-shadow: var(--shadow);
 }
 
-.choice-menu {
-  max-width: 320px;
+.context-menu.choice-menu {
+  max-width: 380px;
   max-height: min(60vh, 480px);
   overflow-y: auto;
 }
@@ -11702,9 +11723,6 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 }
 
 @container workspace (max-width: 560px) {
-  .fuzzer-header-row > .toolbar-actions {
-    margin-left: auto;
-  }
   .fuzzer-top-row > .fuzzer-template-card,
   .fuzzer-top-row > .fuzzer-payloads-card {
     min-width: 0;
@@ -11779,14 +11797,6 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .fuzzer-header-row h2 { margin-right: 2px; }
 .fuzzer-mode-field { flex-direction: row; align-items: center; gap: 6px; }
 .fuzzer-mode-field select { max-width: 230px; }
-.fuzzer-header-row .fuzzer-preflight-summary { flex: 1 1 180px; font-weight: 600; }
-.fuzzer-preflight { align-items: flex-start; padding-top: 0; border-top: 0; gap: 0 12px; }
-.fuzzer-preflight > .fuzzer-preview-disclosure { flex-basis: auto; }
-.fuzzer-preview-disclosure { margin-top: 0; }
-.fuzzer-options { border-bottom: 0; }
-.fuzzer-preflight > details[open] { flex-basis: 100%; }
-.fuzzer-preflight > #fuzzerPreflightNotice { margin: 0; padding: 4px 0; min-height: 24px; box-sizing: border-box; }
-.fuzzer-preflight > details > summary { padding: 4px 0; min-height: 24px; }
 .fuzzer-value-tools .fuzzer-quick-controls { padding: 0; border: 0; }
 /* Local setup helpers share the card scroll instead of nesting another scrollbar. */
 .fuzzer-top-row .fuzzer-control-disclosure > .fuzzer-disclosure-body { max-height: none; overflow: visible; }
@@ -11805,11 +11815,8 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .fuzzer-shell.fuzzer-results-empty .fuzzer-row-resizer,
 .fuzzer-shell.fuzzer-results-empty .fuzzer-results-card > .history-table-shell,
 .fuzzer-shell.fuzzer-results-empty .fuzzer-results-card > .fuzzer-result-status,
-.fuzzer-shell.fuzzer-results-empty .fuzzer-result-filters,
-.fuzzer-shell.fuzzer-results-empty .fuzzer-results-card > .panel-toolbar .toolbar-actions { display: none; }
+.fuzzer-shell.fuzzer-results-empty .fuzzer-result-filters { display: none; }
 .fuzzer-shell.fuzzer-results-empty .fuzzer-results-card { flex: 0 0 auto; min-height: 0 !important; border-top: 1px solid var(--line-strong); }
-.fuzzer-shell.fuzzer-results-empty .fuzzer-results-card > .panel-toolbar { padding-bottom: 0; }
-.fuzzer-shell.fuzzer-results-empty .fuzzer-result-tools { border-bottom: 0; }
 @container workspace (max-width: 640px) {
   .fuzzer-top-row { flex-direction: column; height: auto !important; min-height: 0; }
   .fuzzer-col-resizer,
@@ -11838,7 +11845,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
   .fuzzer-results-table th:nth-child(5) { width: 80px; }
   /* Below this the names of the columns run into each other: it scrolls. */
   .fuzzer-shell .fuzzer-results-table { min-width: 480px; }
-  .fuzzer-options .fuzzer-disclosure-body { grid-template-columns: 1fr; }
+  .fuzzer-options { grid-template-columns: 1fr; }
   .fuzzer-shell.fuzzer-results-empty .fuzzer-top-row { flex: 0 0 auto; }
 }
 

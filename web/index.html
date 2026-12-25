@@ -1481,48 +1481,44 @@
                     <option value="pitchfork" hidden>Pitchfork · one list per position</option>
                   </select>
                 </span>
-                <div id="fuzzerPreflightSummary" class="fuzzer-preflight-summary" role="status" aria-live="polite">No request selected</div>
+                <section class="fuzzer-preflight" aria-label="Review before running">
+                  <div id="fuzzerPreflightSummary" class="fuzzer-preflight-summary" role="status" aria-live="polite">No request selected</div>
+                  <p id="fuzzerStopStatus" class="fuzzer-help fuzzer-notice-error hidden" role="status" aria-live="polite"></p>
+                  <p id="fuzzerPreflightNotice" class="fuzzer-help" role="status" aria-live="polite"></p>
+                </section>
                 <button class="fuzzer-running-link hidden" id="fuzzerShowRunningButton" type="button" title="Show the running attack"></button>
                 <div class="toolbar-actions">
+                  <button class="fold-button hidden" id="fuzzerPreviewDisclosure" type="button" aria-expanded="false" aria-controls="fuzzerPreviewBody">Preview requests</button>
+                  <button class="fold-button" id="fuzzerOptionsButton" type="button" aria-expanded="false" aria-controls="fuzzerOptions">Options</button>
                   <button class="secondary-action" id="resetFuzzerButton" type="button">Reset</button>
                   <button class="secondary-action hidden" id="stopFuzzerButton" type="button" aria-describedby="fuzzerStopStatus">Stop</button>
                   <button class="primary-action" id="startFuzzerButton" type="button" aria-describedby="fuzzerPreflightSummary fuzzerPreflightNotice">Start</button>
                 </div>
               </div>
-              <section class="fuzzer-preflight" aria-label="Review before running">
-                <p id="fuzzerStopStatus" class="fuzzer-help fuzzer-notice-error hidden" role="status" aria-live="polite"></p>
-                <p id="fuzzerPreflightNotice" class="fuzzer-help" role="status" aria-live="polite"></p>
-                <details class="fuzzer-disclosure fuzzer-preview-disclosure hidden" id="fuzzerPreviewDisclosure">
-                  <summary>Preview requests</summary>
-                  <div class="fuzzer-disclosure-body">
-                    <p class="fuzzer-help" id="fuzzerPreviewNotes"></p>
-                    <div id="fuzzerPreviewSamples" class="fuzzer-preview-samples">Add a request and payloads to preview.</div>
-                  </div>
-                </details>
-                <details class="fuzzer-disclosure fuzzer-control-disclosure fuzzer-options">
-                  <summary>Options</summary>
-                  <div class="fuzzer-disclosure-body">
-                    <div class="fuzzer-control-row fuzzer-attack-options">
-                      <label class="compact-field fuzzer-concurrency-field" for="fuzzerConcurrency">
-                        <span>Concurrent requests</span>
-                        <input id="fuzzerConcurrency" type="number" min="1" max="16" step="1" value="4" />
-                      </label>
-                      <label class="compact-field fuzzer-delay-field" for="fuzzerDelay" title="Wait between requests: 500, or a random time in a range such as 200-800">
-                        <span>Delay (ms)</span>
-                        <input id="fuzzerDelay" type="text" inputmode="numeric" placeholder="0" spellcheck="false" autocomplete="off" />
-                      </label>
-                      <label class="fuzzer-check" for="fuzzerUrlEncode"><input id="fuzzerUrlEncode" type="checkbox" checked /> Encode for the URL, forms and JSON strings</label>
-                    </div>
-                    <div class="fuzzer-control-row fuzzer-stop-options">
-                      <label class="compact-field fuzzer-field-grow" for="fuzzerStopMatch" title="Stop the attack at the first response whose headers or body contain this, in any case">
-                        <span>Stop when the response contains</span>
-                        <input id="fuzzerStopMatch" type="text" maxlength="1024" spellcheck="false" autocomplete="off" />
-                      </label>
-                      <label class="fuzzer-check" for="fuzzerStopRegex"><input id="fuzzerStopRegex" type="checkbox" /> Regex</label>
-                    </div>
-                  </div>
-                </details>
-              </section>
+              <div class="fuzzer-disclosure-body hidden" id="fuzzerPreviewBody" hidden>
+                <p class="fuzzer-help" id="fuzzerPreviewNotes"></p>
+                <div id="fuzzerPreviewSamples" class="fuzzer-preview-samples">Add a request and payloads to preview.</div>
+              </div>
+              <div class="fuzzer-disclosure-body fuzzer-options" id="fuzzerOptions" hidden>
+                <div class="fuzzer-control-row fuzzer-attack-options">
+                  <label class="compact-field fuzzer-concurrency-field" for="fuzzerConcurrency">
+                    <span>Concurrent requests</span>
+                    <input id="fuzzerConcurrency" type="number" min="1" max="16" step="1" value="4" />
+                  </label>
+                  <label class="compact-field fuzzer-delay-field" for="fuzzerDelay" title="Wait between requests: 500, or a random time in a range such as 200-800">
+                    <span>Delay (ms)</span>
+                    <input id="fuzzerDelay" type="text" inputmode="numeric" placeholder="0" spellcheck="false" autocomplete="off" />
+                  </label>
+                  <label class="fuzzer-check" for="fuzzerUrlEncode"><input id="fuzzerUrlEncode" type="checkbox" checked /> Encode for the URL, forms and JSON strings</label>
+                </div>
+                <div class="fuzzer-control-row fuzzer-stop-options">
+                  <label class="compact-field fuzzer-field-grow" for="fuzzerStopMatch" title="Stop the attack at the first response whose headers or body contain this, in any case">
+                    <span>Stop when the response contains</span>
+                    <input id="fuzzerStopMatch" type="text" maxlength="1024" spellcheck="false" autocomplete="off" />
+                  </label>
+                  <label class="fuzzer-check" for="fuzzerStopRegex"><input id="fuzzerStopRegex" type="checkbox" /> Regex</label>
+                </div>
+              </div>
             </header>
             <!-- Horizontal resizer between top row and results -->
             <div class="fuzzer-row-resizer" id="fuzzerRowResizer"></div>
@@ -1532,45 +1528,33 @@
                 <div class="fuzzer-results-title">
                   <h2>Results</h2>
                   <p class="inline-copy" id="fuzzerMeta">No results yet</p>
+                  <p class="inline-copy" id="fuzzerSavedRunNotice" role="status" aria-live="polite"></p>
                   <button class="secondary-action hidden" id="fuzzerRetryWorkspaceButton" type="button">Retry load</button>
                 </div>
                 <div class="toolbar-actions">
                   <button class="secondary-action hidden" id="fuzzerCompareButton" type="button">Compare with base</button>
+                  <button class="fold-button fuzzer-result-filters" id="fuzzerResultFilterSummary" type="button" aria-expanded="false" aria-controls="fuzzerResultFilters">Filters <span id="fuzzerResultFilterBadge" class="fuzzer-filter-badge hidden"></span></button>
+                  <button class="fold-button" id="fuzzerSavedRunsButton" type="button" aria-haspopup="menu">Saved runs</button>
                 </div>
               </header>
-              <div class="fuzzer-result-tools">
-                <details class="fuzzer-disclosure fuzzer-result-filters">
-                  <summary id="fuzzerResultFilterSummary">Filters <span id="fuzzerResultFilterBadge" class="fuzzer-filter-badge hidden"></span></summary>
-                  <div class="fuzzer-disclosure-body">
-                    <div class="fuzzer-filter-grid">
-                      <label class="compact-field" for="fuzzerResultStatus">
-                        <span>Status</span>
-                        <select id="fuzzerResultStatus">
-                          <option value="all">All statuses</option>
-                          <option value="error">Errors</option>
-                          <option value="2xx">2xx</option>
-                          <option value="3xx">3xx</option>
-                          <option value="4xx">4xx</option>
-                          <option value="5xx">5xx</option>
-                        </select>
-                      </label>
-                      <label class="compact-field" for="fuzzerResultMinBytes"><span>Min bytes</span><input id="fuzzerResultMinBytes" type="number" min="0" step="1" placeholder="Any" /></label>
-                      <label class="compact-field" for="fuzzerResultMaxBytes"><span>Max bytes</span><input id="fuzzerResultMaxBytes" type="number" min="0" step="1" placeholder="Any" /></label>
-                      <label class="compact-field" for="fuzzerResultMinMs"><span>Min ms</span><input id="fuzzerResultMinMs" type="number" min="0" step="any" placeholder="Any" /></label>
-                      <label class="compact-field" for="fuzzerResultMaxMs"><span>Max ms</span><input id="fuzzerResultMaxMs" type="number" min="0" step="any" placeholder="Any" /></label>
-                    </div>
-                  </div>
-                </details>
-                <details class="fuzzer-disclosure fuzzer-saved-runs" id="fuzzerSavedRuns">
-                  <summary>Saved runs</summary>
-                  <div class="fuzzer-disclosure-body">
-                    <div class="fuzzer-control-row">
-                      <span class="compact-field fuzzer-field-grow"><select id="fuzzerSavedRunSelect" aria-label="Saved run"><option value="">Choose a saved run</option></select></span>
-                      <button class="secondary-action" id="fuzzerReuseRunButton" type="button" disabled>Reuse setup</button>
-                    </div>
-                    <p class="fuzzer-help" id="fuzzerSavedRunNotice" role="status" aria-live="polite"></p>
-                  </div>
-                </details>
+              <div class="fuzzer-disclosure-body fuzzer-result-filters" id="fuzzerResultFilters" hidden>
+                <div class="fuzzer-filter-grid">
+                  <label class="compact-field" for="fuzzerResultStatus">
+                    <span>Status</span>
+                    <select id="fuzzerResultStatus">
+                      <option value="all">All statuses</option>
+                      <option value="error">Errors</option>
+                      <option value="2xx">2xx</option>
+                      <option value="3xx">3xx</option>
+                      <option value="4xx">4xx</option>
+                      <option value="5xx">5xx</option>
+                    </select>
+                  </label>
+                  <label class="compact-field" for="fuzzerResultMinBytes"><span>Min bytes</span><input id="fuzzerResultMinBytes" type="number" min="0" step="1" placeholder="Any" /></label>
+                  <label class="compact-field" for="fuzzerResultMaxBytes"><span>Max bytes</span><input id="fuzzerResultMaxBytes" type="number" min="0" step="1" placeholder="Any" /></label>
+                  <label class="compact-field" for="fuzzerResultMinMs"><span>Min ms</span><input id="fuzzerResultMinMs" type="number" min="0" step="any" placeholder="Any" /></label>
+                  <label class="compact-field" for="fuzzerResultMaxMs"><span>Max ms</span><input id="fuzzerResultMaxMs" type="number" min="0" step="any" placeholder="Any" /></label>
+                </div>
               </div>
               <div class="fuzzer-result-status" id="fuzzerResultStatusRow">
                 <p class="fuzzer-help fuzzer-filter-count" id="fuzzerResultFilterCount" role="status" aria-live="polite">No results to filter</p>
