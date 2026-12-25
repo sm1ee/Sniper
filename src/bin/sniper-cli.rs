@@ -3987,7 +3987,8 @@ enum InterceptCommand {
 
 /// `list` only reports summaries, so an agent that wants to edit a held request
 /// has to poll for one and then fetch it. `wait` does both: it blocks until the
-/// queue has something and prints that record in full, ready to edit and forward.
+/// queue has something and prints that record in full, as JSON. `forward` sends
+/// an edit of it, and takes that as raw HTTP text.
 #[derive(Args, Debug, Serialize)]
 struct InterceptWaitArgs {
     #[arg(long)]
@@ -4011,8 +4012,11 @@ struct InterceptForwardArgs {
     session_id: Option<Uuid>,
     #[arg(long)]
     id: Uuid,
+    /// A file with the edited request as raw HTTP text: the request line, the
+    /// headers, an empty line, the body. Without it the request goes on as it is
     #[arg(long)]
     request_file: Option<PathBuf>,
+    /// Read the edited request from stdin, in the same form
     #[arg(long)]
     stdin: bool,
 }
@@ -4186,8 +4190,11 @@ struct ResponseInterceptForwardArgs {
     session_id: Option<Uuid>,
     #[arg(long)]
     id: Uuid,
+    /// A file with the edited response as raw HTTP text: the status line, the
+    /// headers, an empty line, the body. Without it the response goes on as it is
     #[arg(long)]
     response_file: Option<PathBuf>,
+    /// Read the edited response from stdin, in the same form
     #[arg(long)]
     stdin: bool,
 }
@@ -20316,6 +20323,13 @@ fn parse_editable_raw_request_bytes_with_version(
     parse_editable_raw_request_parts(head, RawRequestBody::Bytes(body), fallback)
 }
 
+/// An error does not repeat what it refuses: a request in another form can be
+/// one line, with all that signs it in.
+const RAW_REQUEST_FORM: &str =
+    "a request is raw HTTP text: the request line, the headers, an empty line, the body";
+const RAW_RESPONSE_FORM: &str =
+    "a response is raw HTTP text: the status line, the headers, an empty line, the body";
+
 /// The request as it is written, since that is how it is sent: the target with
 /// its spaces, the headers in their order and case, lengths that are wrong.
 fn parse_editable_raw_request_parts(
@@ -20325,9 +20339,8 @@ fn parse_editable_raw_request_parts(
 ) -> Result<ParsedEditableRequest> {
     let mut lines = head.lines();
     let (method, target, raw_http_version) = match lines.next().filter(|line| !line.is_empty()) {
-        Some(line) => {
-            split_request_line(line).ok_or_else(|| anyhow!("invalid request line: {line}"))?
-        }
+        Some(line) => split_request_line(line)
+            .ok_or_else(|| anyhow!("invalid request line; {RAW_REQUEST_FORM}"))?,
         None => fallback.map_or(("GET", "/", None), |request| {
             let path = match request.path.trim() {
                 "" => "/",
@@ -20337,7 +20350,7 @@ fn parse_editable_raw_request_parts(
         }),
     };
     if !is_http_method_token(method) {
-        bail!("invalid HTTP method: {method}");
+        bail!("invalid HTTP method; {RAW_REQUEST_FORM}");
     }
     let http_version = match raw_http_version {
         Some(value) => Some(
@@ -20354,7 +20367,7 @@ fn parse_editable_raw_request_parts(
             let (name, value) = line
                 .split_once(':')
                 .filter(|(name, _)| !name.is_empty())
-                .ok_or_else(|| anyhow!("invalid request header line: {line}"))?;
+                .ok_or_else(|| anyhow!("invalid request header line; {RAW_REQUEST_FORM}"))?;
             // Written back as `name: value`: the one space is not the value's.
             Ok(HeaderRecord {
                 name: name.to_string(),
@@ -22135,7 +22148,7 @@ fn parse_editable_raw_response_parts(
             header_lines.extend(lines);
             (fallback.map(|f| f.status).unwrap_or(200), header_lines)
         }
-        Some(line) => bail!("invalid response status line: {line}"),
+        Some(_) => bail!("invalid response status line; {RAW_RESPONSE_FORM}"),
         None => (fallback.map(|f| f.status).unwrap_or(200), Vec::new()),
     };
     let headers: Vec<HeaderRecord> = header_lines
@@ -22143,7 +22156,7 @@ fn parse_editable_raw_response_parts(
         .map(|line| {
             let idx = line
                 .find(':')
-                .ok_or_else(|| anyhow!("invalid response header line: {line}"))?;
+                .ok_or_else(|| anyhow!("invalid response header line; {RAW_RESPONSE_FORM}"))?;
             Ok(HeaderRecord {
                 name: line[..idx].trim().to_string(),
                 value: line[idx + 1..].trim().to_string(),
@@ -23951,6 +23964,27 @@ mod tests {
                 error.to_string().contains("invalid request line"),
                 "{line}: {error}"
             );
+        }
+    }
+
+    // What `intercept wait` prints, given back as it is, or on one line.
+    #[test]
+    fn an_error_says_the_form_of_a_request_and_does_not_repeat_it() {
+        let held = r#"{"headers":[{"name":"Authorization","value":"Bearer synthetic"}]}"#;
+        let cookie = r#"{"headers":[{"name":"Cookie","value":"sid=synthetic"}],"path": "/"}"#;
+        let header = "GET / HTTP/1.1\nAuthorization Bearer synthetic\n\n";
+        for raw in [held, cookie, header, "{\n  \"id\": 1\n}"] {
+            let error = parse_editable_raw_request(raw, None).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("raw HTTP text"), "{error}");
+            assert!(!error.contains("synthetic"), "{error}");
+        }
+        let response = "HTTP/1.1 200 OK\nSet-Cookie synthetic\n\n";
+        for raw in ["synthetic", response] {
+            let error = parse_editable_raw_response(raw, None).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("raw HTTP text"), "{error}");
+            assert!(!error.contains("synthetic"), "{error}");
         }
     }
 
