@@ -35,7 +35,7 @@ relationship and laid out left to right by link depth; polling never moves them.
 Relationship and source lists show at most 30 rows per pane, and API lists page
 50 entries at a time.
 
-- Minus, the percentage and plus zoom the graph from 10% to 200%. The percentage
+- Minus, the percentage and plus below the map zoom the graph from 10% to 200%. The percentage
   fits the cards, or returns to 100% once fitted. With the map focused, `+` and
   `-` zoom, `0` resets and `F` fits. A trackpad pinch or Ctrl with the wheel
   zooms around the pointer.
@@ -195,7 +195,7 @@ origins.
 
 A card shows up to two products declared in its response headers, with `+N` for
 the rest. The inspector gives each one's literal version, header, time and
-evidence. The **Products** toolbar filter narrows origins by exact
+evidence. **Filter by product…** in the toolbar's ⋯ narrows origins by exact
 product and version string (`1`, `01` and `1.0` differ), by **Multiple reported
 versions**, or by an unknown-version state. It also narrows the API catalog's
 origins, makes no reads, and is cleared by a session change.

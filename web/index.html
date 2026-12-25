@@ -1766,11 +1766,6 @@
                 <button class="service-map-mode" id="serviceMapCalled" type="button" aria-pressed="true">Called</button>
                 <button class="service-map-mode" id="serviceMapNotCalled" type="button" aria-pressed="false" title="Endpoints that a captured script, a form or an imported file names and no request went to">Not called</button>
               </div>
-              <div class="service-map-zoom-controls" id="serviceMapZoomControls" role="group" aria-label="Map zoom">
-                <button class="secondary-action" id="serviceMapZoomOut" type="button" aria-label="Zoom out">−</button>
-                <button class="secondary-action service-map-zoom-reset" id="serviceMapZoomReset" type="button" aria-label="Zoom 100%. Fit the map, or back to 100% once fitted" title="Fit the map; fitted, back to 100%">100%</button>
-                <button class="secondary-action" id="serviceMapZoomIn" type="button" aria-label="Zoom in">+</button>
-              </div>
               <input class="service-map-search" id="serviceMapSearch" type="search" placeholder="Search" aria-label="Filter origins and references" />
               <button class="scope-pill" id="serviceMapScopeOnly" type="button" aria-pressed="false" title="Show only in-scope origins">In scope</button>
               <button class="secondary-action service-map-filter" id="serviceMapFilterButton" type="button" aria-haspopup="dialog" aria-describedby="serviceMapFilterSummary">Filter</button>
@@ -1780,6 +1775,7 @@
               <details class="more-menu" id="serviceMapMore">
                 <summary class="secondary-action" id="serviceMapMoreButton" aria-label="More">⋯</summary>
                 <div class="context-menu more-menu-list" role="menu">
+                  <button class="context-menu-item" id="serviceMapMoreProducts" type="button" role="menuitem">Filter by product…</button>
                   <button class="context-menu-item" id="serviceMapMoreReload" type="button" role="menuitem">Reload</button>
                 </div>
               </details>
@@ -1789,7 +1785,7 @@
               <section class="service-map-graph" aria-label="Captured service origins">
                 <div class="service-map-body-overlay hidden" id="serviceMapBodyOverlay" aria-label="Shown retained inspections" aria-live="polite"></div>
                 <div class="service-map-viewport" id="serviceMapViewport" tabindex="0" aria-label="Service map. Plus or minus to zoom, zero to reset, F to fit."><div class="service-map-canvas" id="serviceMapCanvas"></div></div>
-                <div class="service-map-legend"><span id="serviceMapLinkKinds" class="service-map-kinds" role="group" aria-label="Origin and Referer links by request kind"></span><span id="serviceMapSiteControls" class="service-map-kinds" role="group" aria-label="Site grouping and origins hidden from the map"></span><details class="service-map-bounds-details hidden" id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits</summary><p class="service-map-status" id="serviceMapStatus"></p><p id="serviceMapGraphBounds"></p></details><span class="service-map-view-actions"><button class="service-map-mode" id="serviceMapDirectRelations" type="button" aria-pressed="false" title="Pin the selected origin and show only its direct retained relations">Direct relations</button><button class="secondary-action hidden" id="serviceMapFocusSelection" type="button">Focus selection</button><button class="secondary-action hidden" id="serviceMapFlowMermaid" type="button" title="Copy this flow as a Mermaid sequence diagram">Copy Mermaid</button></span></div>
+                <div class="service-map-legend"><span id="serviceMapLinkKinds" class="service-map-kinds" role="group" aria-label="Origin and Referer links by request kind"></span><span id="serviceMapSiteControls" class="service-map-kinds" role="group" aria-label="Site grouping and origins hidden from the map"></span><details class="service-map-bounds-details hidden" id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits</summary><p class="service-map-status" id="serviceMapStatus"></p><p id="serviceMapGraphBounds"></p></details><span class="service-map-view-actions"><button class="service-map-mode" id="serviceMapDirectRelations" type="button" aria-pressed="false" title="Pin the selected origin and show only its direct retained relations">Direct relations</button><button class="secondary-action hidden" id="serviceMapFocusSelection" type="button">Focus selection</button><button class="secondary-action hidden" id="serviceMapFlowMermaid" type="button" title="Copy this flow as a Mermaid sequence diagram">Copy Mermaid</button></span><span class="service-map-zoom-controls" role="group" aria-label="Map zoom"><button id="serviceMapZoomOut" type="button" aria-label="Zoom out">−</button><button class="service-map-zoom-reset" id="serviceMapZoomReset" type="button" aria-label="Zoom 100%. Fit the map, or back to 100% once fitted" title="Fit the map; fitted, back to 100%">100%</button><button id="serviceMapZoomIn" type="button" aria-label="Zoom in">+</button></span></div>
               </section>
               <div class="pane-resizer service-map-resizer" id="serviceMapResizer" role="separator" aria-orientation="vertical" aria-label="Resize the map and the inspector" tabindex="0" title="Drag to resize; double-click to reset"></div>
               <aside class="service-map-detail" id="serviceMapDetail" aria-label="Selected origin details"></aside>

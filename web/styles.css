@@ -10955,6 +10955,7 @@ button.utility-button.replay-tab-add {
 .service-map-reload { flex: 0 0 auto; white-space: nowrap; }
 .service-map-reload.service-map-background-refresh:disabled { opacity: 1; cursor: default; }
 .service-map-product-filters { min-width: 0; }
+.service-map-product-filters:not([open], .has-filter) { display: none; }
 .service-map-product-filters > summary { padding: 6px 8px; border: 1px solid var(--line-strong); border-radius: 7px; cursor: pointer; color: var(--text-soft); }
 .service-map-product-filters.has-filter > summary { color: var(--point-text, var(--point)); border-color: var(--point-border); }
 .service-map-product-filters > summary:focus-visible { outline: 2px solid var(--point); outline-offset: 2px; }
@@ -11025,8 +11026,7 @@ button.utility-button.replay-tab-add {
 .service-map-exposures h4 { color: var(--danger); }
 @container workspace (max-width: 560px) { .service-map-product-filter-controls { grid-template-columns: minmax(0, 1fr); } .service-map-product-filter-controls > button { justify-self: start; } }
 .service-map-zoom-controls { display: inline-flex; align-items: center; gap: 4px; }
-.service-map-toolbar .service-map-zoom-controls > .secondary-action { padding-inline: 8px; min-width: 28px; }
-.service-map-zoom-controls > .service-map-zoom-reset { min-width: 48px; font-variant-numeric: tabular-nums; }
+.service-map-zoom-controls > .service-map-zoom-reset { min-width: 44px; font-variant-numeric: tabular-nums; }
 .service-map-view-controls { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .service-map-mode { color: var(--text-soft); border: 1px solid var(--line-strong); padding: 6px 10px; border-radius: 7px; background: var(--panel-elevated); font: inherit; min-height: var(--control-h); cursor: pointer; }
 .service-map-mode[aria-pressed="true"] { color: var(--point-text, var(--point)); border-color: var(--point-border); background: var(--point-soft); }
@@ -11152,7 +11152,7 @@ button.utility-button.replay-tab-add {
 .service-map-kinds { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .service-map-kinds:empty { display: none; }
 /* What can be pressed in the line under the map has one shape. */
-:is(.service-map-kind, .service-map-view-actions > button) { font: inherit; min-height: 0; color: var(--text-soft); background: none; border: 1px solid var(--line-strong); border-radius: 12px; padding: 1px 8px; cursor: pointer; }
+:is(.service-map-kind, .service-map-view-actions > button, .service-map-zoom-controls > button) { font: inherit; min-height: 0; color: var(--text-soft); background: none; border: 1px solid var(--line-strong); border-radius: 12px; padding: 1px 8px; cursor: pointer; }
 .service-map-kind:hover { border-color: var(--point-border); }
 .service-map-hidden-list { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .service-map-hidden-list > summary { cursor: pointer; color: var(--text-soft); }
@@ -11207,7 +11207,7 @@ button.utility-button.replay-tab-add {
 .service-map-api-copy small { color: var(--text-dim); font-family: var(--sans); }
 /* An ID template's placeholders, and the paths it stands for once opened. */
 /* These choose among requests, and here there are none. */
-.shows-not-called :is(#serviceMapScopeOnly, #serviceMapFilterButton, #serviceMapFilterSummary, .service-map-product-filters) { display: none; }
+.shows-not-called :is(#serviceMapScopeOnly, #serviceMapFilterButton, #serviceMapFilterSummary, .service-map-product-filters, #serviceMapMoreProducts) { display: none; }
 .service-map-definitions { display: flex; flex-wrap: wrap; align-content: center; gap: 6px; min-width: 0; }
 .service-map-scripts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 8px 0; color: var(--text-dim); font-size: var(--font-xs); font-variant-numeric: tabular-nums; }
 /* Its one action, shown where the pointer or the focus is. */
@@ -11273,7 +11273,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
   .service-map-toolbar { flex-wrap: nowrap; gap: 6px; padding-inline: 10px; }
   .service-map-toolbar > :not(.service-map-search, .service-map-filter-summary) { flex: none; }
   .service-map-toolbar :is(.secondary-action, .scope-pill, .service-map-mode, .service-map-search, .service-map-product-filters > summary) { padding-inline: 8px; }
-  .service-map-search { min-width: 40px; }
+  .service-map-search { min-width: 120px; }
   .service-map-content { grid-template-columns: minmax(min(280px, 50%), 1fr) 1px clamp(min(260px, 46%), var(--service-map-detail-width, max(260px, 38%)), calc(100% - 292px)); }
   .service-map-detail-header { flex-wrap: wrap; }
 }
@@ -11285,7 +11285,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
   .service-map-detail { max-height: 560px; }
   .service-map-search { margin-left: 0; max-width: none; }
   /* Beside the map's own controls there is no room for it: Filter's title has it. */
-  .service-map-zoom-controls:not(.hidden) ~ .service-map-filter-summary { display: none; }
+  #serviceMapViewControls:not(.hidden) ~ .service-map-filter-summary { display: none; }
   .service-map-api-catalog { max-height: 650px; }
 }
 .service-map-edge.header-declaration { stroke-dasharray: 6 5; }

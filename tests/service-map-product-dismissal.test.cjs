@@ -83,6 +83,7 @@ function fixture() {
   const popover = els.panel.append(node('DETAILS'));
   const summary = popover.append(node('SUMMARY'));
   const products = popover.append(node()); products.id = 'serviceMapProductFilters';
+  els.moreButton = els.panel.append(node('SUMMARY')); els.moreProducts = els.panel.append(node('BUTTON'));
   const outside = document.body.append(node('BUTTON'));
   const context = vm.createContext({ URL, URLSearchParams, AbortController, console });
   vm.runInContext(source, context);
@@ -185,6 +186,19 @@ test('outside pointer dismisses even when its target stops bubbling, without can
   assert.equal(f.outside.emit('pointerdown').defaultPrevented, false);
   f.outside.emit('click');
   assert.equal(f.popover.open, false); assert.equal(clicked, 1);
+  f.controller.destroy();
+});
+
+test('the menu opens the product filters, and Escape gives the focus back to it while nothing is filtered', () => {
+  const css = fs.readFileSync(path.join(__dirname, '../web/styles.css'), 'utf8');
+  assert.match(css, /\.service-map-product-filters:not\(\[open\], \.has-filter\) \{ display: none; \}/);
+  const f = fixture(); f.els.moreProducts.emit('click');
+  assert.equal(f.popover.open, true); assert.equal(f.document.activeElement, f.product());
+  f.product().emit('keydown', { key: 'Escape' });
+  assert.equal(f.popover.open, false); assert.equal(f.document.activeElement, f.els.moreButton);
+  f.els.moreProducts.emit('click'); f.filter('product', 'nginx');
+  f.product().emit('keydown', { key: 'Escape' });
+  assert.equal(f.document.activeElement, f.summary, 'the bar has Products while it filters');
   f.controller.destroy();
 });
 

@@ -1695,12 +1695,12 @@ test('a flow draws its lane headers last, on a backdrop, so they can stay in vie
 
 test('Origins and Flow are the views; Direct relations and Copy Mermaid sit in the view they belong to', async () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  const toolbar = html.slice(html.indexOf('id="serviceMapViewControls"'), html.indexOf('id="serviceMapZoomControls"'));
+  const toolbar = html.slice(html.indexOf('id="serviceMapViewControls"'), html.indexOf('id="serviceMapAlert"'));
   assert.match(toolbar, /id="serviceMapAllOrigins"[^>]*>Origins</);
   assert.match(toolbar, /id="serviceMapFlow"/);
-  assert.doesNotMatch(toolbar, /serviceMapDirectRelations|serviceMapFocusSelection|serviceMapFlowMermaid/);
+  assert.doesNotMatch(toolbar, /serviceMapZoom|serviceMapDirectRelations|serviceMapFocusSelection|serviceMapFlowMermaid/);
   const legend = html.slice(html.indexOf('class="service-map-legend"'), html.indexOf('id="serviceMapResizer"'));
-  for (const id of ['serviceMapDirectRelations', 'serviceMapFocusSelection', 'serviceMapFlowMermaid']) assert.match(legend, new RegExp(`id="${id}"`), id);
+  for (const id of ['serviceMapZoomOut', 'serviceMapZoomReset', 'serviceMapZoomIn', 'serviceMapDirectRelations', 'serviceMapFocusSelection', 'serviceMapFlowMermaid']) assert.match(legend, new RegExp(`id="${id}"`), id);
   const f = fixture();
   await f.load(); f.controller.selectOrigin(originA);
   f.els.directRelations.dispatch('click');
@@ -2286,11 +2286,11 @@ test('Fit is safe for empty, one-origin, and dense maps and never changes displa
   assert.equal(f.els.canvas.innerHTML, html); assert.match(f.els.graphBounds.textContent, /24 \/ 30.*40 \/ /);
 });
 
-test('a map without an origin shows no zoom controls and no legend', async () => {
+test('a map without an origin has no foot, which holds the zoom', async () => {
   const f = fixture(); f.els.linkKinds.parentElement = node();
-  const hidden = () => [f.els.zoomControls, f.els.linkKinds.parentElement].map(element => element.classList.contains('hidden'));
-  await f.load(snapshot([])); assert.deepEqual(hidden(), [true, true]);
-  await f.load(); assert.deepEqual(hidden(), [false, false]);
+  const hidden = () => f.els.linkKinds.parentElement.classList.contains('hidden');
+  await f.load(snapshot([])); assert.equal(hidden(), true);
+  await f.load(); assert.equal(hidden(), false);
 });
 test('Reload in the menu of the toolbar reads the map again and closes the menu', async () => {
   const more = Object.assign(node(), { open: true }), moreReload = node();
@@ -2305,7 +2305,7 @@ test('zero-size, hidden, and API views cannot change zoom; resize and polling ne
   assert.equal(f.controller.fitGraph(), false); assert.equal(f.controller.setZoom(1.5), false);
   f.els.viewport.clientWidth = 350; observer.callback(); assert.equal(f.els.zoomReset.disabled, false); assert.equal(f.state.zoomScale, 0.7);
   f.controller.setVisible(false); assert.equal(f.controller.setZoom(1.5), false);
-  f.controller.setVisible(true, 'apis'); assert.equal(f.controller.fitGraph(), false); assert.equal(f.els.zoomControls.classList.contains('hidden'), true);
+  f.controller.setVisible(true, 'apis'); assert.equal(f.controller.fitGraph(), false);
   f.controller.setVisible(true, 'service-map'); assert.equal(f.state.zoomScale, 0.7);
   const count = f.requests.length, replacements = f.els.canvas.replacements;
   await f.load(); assert.equal(f.state.zoomScale, 0.7); assert.equal(f.requests.length, count + 1);

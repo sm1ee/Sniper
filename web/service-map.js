@@ -2021,7 +2021,9 @@
       if (!productFilterDisclosure?.open) return false;
       const restore = returnFocus && productFilterDisclosure.contains(doc?.activeElement);
       productFilterDisclosure.open = false;
-      if (restore) productFilterDisclosure.querySelector("summary")?.focus({ preventScroll: true });
+      // Without a filter the bar has no Products to go back to, only ⋯.
+      const opener = !state.productId && !state.productVersion && els.moreButton || productFilterDisclosure.querySelector("summary");
+      if (restore) opener?.focus({ preventScroll: true });
       return true;
     }
     if (productFilterDisclosure) {
@@ -2090,7 +2092,6 @@
       const available = zoomAvailable();
       // Nothing to zoom and no line to name on a map without an origin.
       const empty = !!state.snapshot && !state.snapshot.origins.length;
-      els.zoomControls?.classList.toggle("hidden", empty || state.view === "apis");
       els.linkKinds?.parentElement?.classList?.toggle("hidden", empty);
       if (els.zoomOut) els.zoomOut.disabled = !available || state.zoomScale <= ZOOM_LIMITS.min;
       if (els.zoomIn) els.zoomIn.disabled = !available || state.zoomScale >= ZOOM_LIMITS.max;
@@ -2292,14 +2293,15 @@
       const products = new Map(all.map((product) => [product.id, product.name]));
       const selected = all.filter((product) => !state.productId || product.id === state.productId);
       const versions = new Set(selected.flatMap((product) => [...product.versions]));
-      const options = new Map([["", "Any version/status"], ...PRODUCT_VERSION_OPTIONS,
+      const options = new Map([["", "Any version"], ...PRODUCT_VERSION_OPTIONS,
         ...[...versions].sort().map((version) => [`reported:${version}`, `Reported: ${version}`])]);
       const unavailableProduct = !!state.productId && !products.has(state.productId);
       const unavailableVersion = !!state.productVersion && !(state.snapshot?.origins || []).some((origin) => productMatches(origin, state.productId, state.productVersion));
       if (state.productId) products.set(state.productId, products.get(state.productId) ?? TECHNOLOGY_CATALOG_V2.get(state.productId)?.[0] ?? state.productId);
       if (state.productVersion.startsWith("reported:") && !options.has(state.productVersion)) options.set(state.productVersion, `Reported: ${state.productVersion.slice(9)} (unavailable)`);
-      replace(productFilterContainer, `<div class="service-map-product-filter-controls"><label>Product<select data-service-product-filter="product" data-service-focus="products:product" aria-describedby="serviceMapProductHelp"><option value="">All products</option>${[...products].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([id, name]) => `<option value="${escape(id)}" ${state.productId === id ? "selected" : ""}>${escape(name)}${unavailableProduct && state.productId === id ? " (unavailable)" : ""}</option>`).join("")}</select></label><label>Version<select data-service-product-filter="version" data-service-focus="products:version" title="${escape(options.get(state.productVersion))}" aria-describedby="serviceMapProductHelp">${[...options].map(([id, name]) => `<option value="${escape(id)}" ${state.productVersion === id ? "selected" : ""}>${escape(name)}</option>`).join("")}</select></label><button class="secondary-action" type="button" data-service-product-filter-clear="true" data-service-focus="products:clear" ${!state.productId && !state.productVersion ? "disabled" : ""}>Clear</button></div><p id="serviceMapProductHelp" class="service-map-muted">Matches exact reported product and version from loaded headers.</p>${unavailableProduct || unavailableVersion ? '<p class="service-map-filter-notice" role="status">Selected product/version is unavailable in the loaded snapshot. Filters retained; zero matching origins.</p>' : ""}`);
+      replace(productFilterContainer, `<div class="service-map-product-filter-controls"><label>Product<select data-service-product-filter="product" data-service-focus="products:product"><option value="">All products</option>${[...products].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([id, name]) => `<option value="${escape(id)}" ${state.productId === id ? "selected" : ""}>${escape(name)}${unavailableProduct && state.productId === id ? " (unavailable)" : ""}</option>`).join("")}</select></label><label>Version<select data-service-product-filter="version" data-service-focus="products:version" title="${escape(options.get(state.productVersion))}">${[...options].map(([id, name]) => `<option value="${escape(id)}" ${state.productVersion === id ? "selected" : ""}>${escape(name)}</option>`).join("")}</select></label><button class="secondary-action" type="button" data-service-product-filter-clear="true" data-service-focus="products:clear" ${!state.productId && !state.productVersion ? "disabled" : ""}>Clear</button></div>${unavailableProduct || unavailableVersion ? '<p class="service-map-filter-notice" role="status">Selected product/version is unavailable in the loaded snapshot. Filters retained; zero matching origins.</p>' : ""}`);
       productFilterContainer.parentElement?.classList.toggle("has-filter", !!state.productId || !!state.productVersion);
+      if (els.moreProducts) els.moreProducts.disabled = !products.size && !state.productVersion;
       const summary = productFilterContainer.parentElement?.querySelector("summary");
       if (summary) summary.textContent = state.productId || state.productVersion ? "Products · active" : "Products";
     }
@@ -3786,7 +3788,7 @@
       // asks for it: after a failed read, or a source that is gone.
       const asked = !!(state.error || state.evidenceError || (state.stale && state.refreshPaused));
       els.refresh.classList.toggle("hidden", !asked);
-      els.more?.classList.toggle("hidden", asked);
+      els.moreReload?.classList.toggle("hidden", asked);
       els.panel.setAttribute("aria-busy", String(state.loading && !state.backgroundLoading));
     }
     // One toggle per request kind seen in the loaded links, with how many links
@@ -4820,6 +4822,10 @@
     };
     listen(els.refresh, "click", reload);
     if (els.moreReload) listen(els.moreReload, "click", reload);
+    if (els.moreProducts) listen(els.moreProducts, "click", () => {
+      productFilterDisclosure.open = true;
+      productFilterContainer.querySelector("[data-service-focus]")?.focus();
+    });
     if (els.called) listen(els.called, "click", () => setShowNotCalled(false));
     if (els.notCalled) listen(els.notCalled, "click", () => setShowNotCalled(true));
     listen(els.allOrigins, "click", () => setMapMode(false));
