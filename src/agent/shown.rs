@@ -60,6 +60,7 @@ impl Written {
         request: &EditableRequest,
         target: Option<&RequestTargetOverride>,
         http_version: Option<&str>,
+        unspaced: &[usize],
     ) -> bool {
         let Some((mut its, its_version)) = self.read() else {
             return false;
@@ -69,6 +70,7 @@ impl Written {
         let place = |target| goes_to(request, target).map(|place| place.to_ascii_lowercase());
         *request == its
             && http_version == its_version.as_deref()
+            && unspaced == its.unspaced_in(&self.text)
             && matches!((place(target), place(Some(&self.target))), (Ok(to), Ok(its)) if to == its)
     }
 

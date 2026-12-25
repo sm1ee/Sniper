@@ -2785,7 +2785,7 @@ mod tests {
         assert!(sent.len() > 1000, "{}", sent.len());
         let is = |tab: &ReplayTabState, going: &Outgoing| {
             let (target, version) = (going.target.as_ref(), going.http_version.as_deref());
-            Written::of(tab).is(&going.request, target, version)
+            Written::of(tab).is(&going.request, target, version, &going.unspaced)
         };
         for (tab, going) in &sent {
             let (text, base) = (&tab.request_text, &tab.base_request);

@@ -9703,7 +9703,8 @@ async fn send_replay(
             let taken = taken.and_then(|(agent, shown)| {
                 if let Some(shown) = &shown {
                     let target = payload.target.as_ref();
-                    shown.lets_out(&payload.request, target, http_version.as_deref())?;
+                    let version = http_version.as_deref();
+                    shown.lets_out(&payload.request, target, version, &payload.unspaced)?;
                 }
                 Ok((agent, shown.is_some()))
             });
@@ -13211,9 +13212,12 @@ mod tests {
             ("/request/host", serde_json::json!("other.example.com")),
             ("/target", elsewhere),
             ("/http_version", serde_json::json!("HTTP/1.0")),
+            // Its text has the space.
+            ("/unspaced", serde_json::json!([0])),
         ] {
             let mut other = same.clone();
             other["target"] = serde_json::Value::Null;
+            other["unspaced"] = serde_json::json!([]);
             *other.pointer_mut(field).unwrap() = value;
             let (status, why) = send(yes().await, other).await;
             assert_eq!(status, 403, "{field}: {why}");

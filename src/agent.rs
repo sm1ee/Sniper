@@ -440,9 +440,10 @@ impl Shown {
         request: &EditableRequest,
         target: Option<&RequestTargetOverride>,
         http_version: Option<&str>,
+        unspaced: &[usize],
     ) -> Result<(), String> {
         let its = self.request.as_ref();
-        its.filter(|its| its.is(request, target, http_version))
+        its.filter(|its| its.is(request, target, http_version, unspaced))
             .map(|_| ())
             .ok_or_else(|| NOT_SHOWN.to_string())
     }
