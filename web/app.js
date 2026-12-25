@@ -987,7 +987,7 @@ for (const id of `
   trafficRegion historyWorkbenchResizer lowerWorkbench requestColumn responseColumn interceptPanel
   websocketPanel matchReplacePanel findingsPanel findingsBody findingsBadge findingsDetailResizer
   findingsDetailPanel findingsDetailContent findingsDetailTitle
-  findingsDetailSeverity findingsDetailCategory findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
+  findingsDetailDesc findingsDetailJump findingsDetailRetest findingsDetailCheck
   findingsDetailHide findingsHiddenButton findingsHiddenPill
   findingsDetailClose findingsReqView findingsReqLines findingsResView findingsResLines
   findingsReqSearchInput findingsReqSearchMeta findingsResSearchInput findingsResSearchMeta
@@ -13649,7 +13649,6 @@ function clearFindingDetail() {
     els.findingsDetailContent.classList.add("hidden");
   }
   if (els.findingsDetailTitle) els.findingsDetailTitle.textContent = "";
-  if (els.findingsDetailCategory) els.findingsDetailCategory.textContent = "";
   if (els.findingsDetailDesc) els.findingsDetailDesc.textContent = "";
   if (getCMView("findingsReq")) updateCodePaneCM("findingsReq", els.findingsReqCM, "", { mode: "http" });
   if (getCMView("findingsRes")) updateCodePaneCM("findingsRes", els.findingsResCM, "", { mode: "http" });
@@ -14380,10 +14379,8 @@ function showFindingDetail(finding, record) {
   openFindingDetailPane();
 
   // Header info
-  els.findingsDetailSeverity.className = `severity-badge ${severityClass(finding.severity)}`;
-  els.findingsDetailSeverity.textContent = severityLabel(finding.severity);
-  els.findingsDetailCategory.textContent = findingCategoryName(finding.category);
   els.findingsDetailTitle.textContent = finding.title;
+  els.findingsDetailTitle.title = [finding.title, severityLabel(finding.severity), findingCategoryName(finding.category)].join(" · ");
 
   // Description + evidence
   renderFindingDescription(finding);
@@ -14431,7 +14428,6 @@ function showFindingDetail(finding, record) {
       renderFindingsCodePane(els.findingsResView, els.findingsResLines, resText, evidence, "response", finding);
     }
     const fallbackLocation = fallbackFindingLocationFromPaneResults(finding, requestPaneResult, responsePaneResult);
-    renderFindingDescription(finding, fallbackLocation);
     scrollFindingLocationIntoView(finding.location || fallbackLocation);
   } else {
     const reqNote = cleared ? "This request is no longer in HTTP." : "Could not read this request.";
@@ -14607,13 +14603,8 @@ function updateFindingsCodePaneCM(key, container, text, evidence, finding, searc
   };
 }
 
-function renderFindingDescription(finding, fallbackLocation = null) {
+function renderFindingDescription(finding) {
   if (!els.findingsDetailDesc) return;
-  const location = normalizeFindingLocation(finding.location || fallbackLocation);
-  const locationLabel = formatFindingLocationLabel(location);
-  const locationHtml = locationLabel
-    ? `<span class="findings-location-chip">${escapeHtml(locationLabel)}</span>`
-    : "";
   // A known-vulnerability finding lists its advisories, and a template its
   // references, below a first line: they open from it instead of hiding past
   // the two-line clamp.
@@ -14625,7 +14616,7 @@ function renderFindingDescription(finding, fallbackLocation = null) {
     ? `<span class="findings-desc-text">${escapeHtml(detail)}</span>`
     : `<details class="findings-desc-more"><summary class="findings-desc-summary">${escapeHtml(detail.slice(0, lineBreak))}</summary><div class="findings-desc-rest">${escapeHtml(detail.slice(lineBreak + 1))}</div></details>`;
   // A person may add a finding without a note.
-  els.findingsDetailDesc.innerHTML = detail ? `${locationHtml}${text}` : locationHtml;
+  els.findingsDetailDesc.innerHTML = detail ? text : "";
 }
 
 function normalizeFindingLocation(location) {
@@ -14635,21 +14626,8 @@ function normalizeFindingLocation(location) {
   const line = Number(location.line);
   return {
     side,
-    section: String(location.section || "").toLowerCase(),
     line: Number.isFinite(line) && line > 0 ? Math.trunc(line) : null,
   };
-}
-
-function formatFindingLocationLabel(location) {
-  if (!location) return "";
-  const side = location.side === "request" ? "Request" : "Response";
-  const section = location.section
-    ? location.section.replace(/_/g, " ")
-    : "";
-  if (location.line) {
-    return section ? `${side} line ${location.line} · ${section}` : `${side} line ${location.line}`;
-  }
-  return section ? `${side} ${section}` : side;
 }
 
 function fallbackFindingLocationFromPaneResults(finding, requestPaneResult, responsePaneResult) {
@@ -14659,13 +14637,13 @@ function fallbackFindingLocationFromPaneResults(finding, requestPaneResult, resp
   const preferRequest = String(finding.category || "") === "auth"
     || String(finding.evidence || "").toLowerCase().startsWith("authorization:");
   if (preferRequest && requestLine) {
-    return { side: "request", section: "match", line: requestLine };
+    return { side: "request", line: requestLine };
   }
   if (responseLine) {
-    return { side: "response", section: "match", line: responseLine };
+    return { side: "response", line: responseLine };
   }
   if (requestLine) {
-    return { side: "request", section: "match", line: requestLine };
+    return { side: "request", line: requestLine };
   }
   return null;
 }

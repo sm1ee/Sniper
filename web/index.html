@@ -804,17 +804,18 @@
             <div class="findings-detail-panel" id="findingsDetailPanel">
               <div class="findings-detail-content hidden" id="findingsDetailContent">
                 <div class="findings-detail-header">
-                  <div class="findings-detail-info">
-                    <span class="severity-badge" id="findingsDetailSeverity"></span>
-                    <span class="detail-chip" id="findingsDetailCategory"></span>
-                    <h4 id="findingsDetailTitle"></h4>
-                  </div>
+                  <h4 id="findingsDetailTitle"></h4>
                   <div class="findings-detail-actions">
                     <button class="secondary-action findings-jump-btn" id="findingsDetailRetest" type="button" hidden>Retest</button>
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailJump" type="button">Show in HTTP</button>
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="⌘R" aria-label="Send to Replay"><span class="findings-send-to">Send to&nbsp;</span>Replay</button>
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendFuzzer" type="button" aria-label="Send to Fuzzer"><span class="findings-send-to">Send to&nbsp;</span>Fuzzer</button>
-                    <button class="secondary-action findings-jump-btn" id="findingsDetailHide" type="button">Hide</button>
+                    <button class="secondary-action findings-jump-btn" id="findingsDetailSendReplay" type="button" title="⌘R">Send to Replay</button>
+                    <details class="more-menu">
+                      <summary class="secondary-action findings-jump-btn" aria-label="More">⋯</summary>
+                      <div class="context-menu more-menu-list" role="menu">
+                        <button class="context-menu-item" id="findingsDetailJump" type="button" role="menuitem">Show in HTTP</button>
+                        <button class="context-menu-item" id="findingsDetailSendFuzzer" type="button" role="menuitem" data-shortcut="mod+i">Send to Fuzzer</button>
+                        <button class="context-menu-item" id="findingsDetailHide" type="button" role="menuitem">Hide</button>
+                      </div>
+                    </details>
                     <button class="frame-detail-close" id="findingsDetailClose" type="button" data-detail-close title="Close (Esc)" aria-label="Close finding detail">&times;</button>
                   </div>
                 </div>

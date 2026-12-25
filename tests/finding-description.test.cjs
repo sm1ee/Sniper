@@ -8,7 +8,7 @@ const { loadFunctions } = require("./frontend-test-helpers.cjs");
 function render(detail, also_at) {
   const desc = { innerHTML: "" };
   const c = loadFunctions(
-    ["renderFindingDescription", "normalizeFindingLocation", "formatFindingLocationLabel", "escapeHtml"],
+    ["renderFindingDescription", "escapeHtml"],
     { els: { findingsDetailDesc: desc } },
   );
   c.renderFindingDescription({ detail, also_at });

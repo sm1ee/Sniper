@@ -74,7 +74,7 @@ for (const useCodeMirror of [false, true]) {
     const element = () => ({ classList: { add: noop, remove: noop, contains: noop }, dataset: {} });
     const els = {
       findingsDetailPanel: element(), findingsDetailContent: element(),
-      findingsDetailSeverity: element(), findingsDetailCategory: element(), findingsDetailTitle: element(),
+      findingsDetailTitle: element(),
       findingsDetailJump: element(), findingsReqView: element(), findingsResView: element(),
       findingsReqCM: useCodeMirror ? element() : null, findingsResCM: useCodeMirror ? element() : null,
     };

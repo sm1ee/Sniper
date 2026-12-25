@@ -8033,21 +8033,9 @@ button.utility-button.replay-tab-add {
   flex-shrink: 0;
 }
 
-.findings-detail-info {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.findings-detail-info > .detail-chip {
-  flex: none;
-  white-space: nowrap;
-}
-
-.findings-detail-info h4 {
+.findings-detail-header h4 {
   margin: 0;
+  min-width: 0;
   font-size: var(--font-sm);
   white-space: nowrap;
   overflow: hidden;
@@ -8065,10 +8053,6 @@ button.utility-button.replay-tab-add {
   min-height: unset !important;
   padding: 4px 10px !important;
   font-size: var(--font-xs) !important;
-}
-
-@container workspace (max-width: 700px) {
-  .findings-send-to { display: none; }
 }
 
 /* As high with a check as without one, or the panes below jump from finding to
@@ -8096,16 +8080,6 @@ button.utility-button.replay-tab-add {
 .findings-check { display: flex; flex-shrink: 0; max-width: 60%; padding: 0 4px; }
 .findings-check .view-tab { overflow: hidden; text-overflow: ellipsis; }
 .findings-check[hidden], .findings-jump-btn[hidden] { display: none; }
-
-.findings-location-chip {
-  flex: 0 0 auto;
-  color: var(--point-text, var(--point));
-  background: var(--point-soft);
-  border: 1px solid var(--point-border);
-  border-radius: 4px;
-  padding: 2px 6px;
-  font-weight: 600;
-}
 
 .findings-desc-text {
   display: -webkit-box;

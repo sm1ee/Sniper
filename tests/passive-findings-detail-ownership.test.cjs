@@ -21,7 +21,7 @@ function fixture() {
   const rows = ["a", "b"].map(id => ({ ...element(), dataset: { findingId: id, recordId: `saved-${id}` } }));
   const els = Object.fromEntries([
     "findingsBody", "findingsDetailPanel", "findingsDetailContent",
-    "findingsDetailTitle", "findingsDetailCategory", "findingsDetailSeverity", "findingsDetailDesc",
+    "findingsDetailTitle", "findingsDetailDesc",
     "findingsDetailJump", "findingsDetailHide", "findingsDetailClose", "findingsReqView", "findingsResView",
   ].map(name => [name, element()]));
   els.findingsBody.querySelector = selector => selector === ".history-row.selected"
@@ -73,7 +73,7 @@ function fixture() {
   function snapshot() {
     return { selected: context.selectedFindingId, title: els.findingsDetailTitle.textContent,
       highlighted: rows.filter(row => row.classList.contains("selected")).map(row => row.dataset.findingId),
-      category: els.findingsDetailCategory.textContent, detail: els.findingsDetailDesc.textContent,
+      detail: els.findingsDetailDesc.textContent,
       recordId: els.findingsDetailJump.dataset.recordId, disabled: els.findingsDetailJump.disabled,
       request: els.findingsReqView.innerHTML, response: els.findingsResView.innerHTML,
       contentHidden: els.findingsDetailContent.classList.contains("hidden") };
@@ -167,6 +167,7 @@ test("the last finding stays until the next one has come, with its buttons off",
   assert.equal(f.els.findingsDetailHide.disabled, true, "Hide is for the finding that is not here yet");
   await f.finishLatest("second"); await reading;
   assert.equal(f.els.findingsDetailTitle.textContent, "second");
+  assert.match(f.els.findingsDetailTitle.title, /^second · Info · saved$/i, "what the narrow table leaves out");
   assert.equal(f.els.findingsDetailHide.disabled, false);
 });
 
