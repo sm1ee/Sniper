@@ -342,6 +342,16 @@ test("the reason that is met most often is told", () => {
   assert.equal(nothingLine({ rows: [], ended: [] }), "");
 });
 
+test("what was not judged is told beside a row that stands out too", async () => {
+  const limited = [8, 9].map((number) => row(number, `/orders/${number}`, { not_judged: "The owner gets 429" }));
+  const f = fixture({ checks: [{ ...summary({ endpoints: 4 }), rows: [...ROWS, ...limited] }] });
+  f.controller.setVisible(true);
+  await settle();
+  assert.equal(f.table().length, 1);
+  const left = "2 of 4 endpoints were not judged: The owner gets 429. Left out: 2 duplicates, 1 signing out";
+  assert.equal(f.get("accessLeftOut").textContent, left);
+});
+
 test("a check that sniper-cli or the agent starts comes on screen, and one a person chose stays", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const turn = async () => { for (let at = 0; at < 20; at++) await null; };

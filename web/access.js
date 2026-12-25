@@ -77,16 +77,20 @@
     return [...rows].sort((a, b) => turn * value(a).localeCompare(value(b), "en-US", { numeric: true }) || a.number - b.number);
   }
 
+  function notJudgedLine(rows) {
+    const reasons = new Map();
+    for (const { not_judged: why } of rows) if (why) reasons.set(why, (reasons.get(why) || 0) + 1);
+    const [often] = [...reasons].sort((a, b) => b[1] - a[1]), unjudged = [...reasons.values()].reduce((sum, times) => sum + times, 0);
+    return often ? `${unjudged.toLocaleString()} of ${count(rows.length, "endpoint")} ${unjudged === 1 ? "was" : "were"} not judged${reasons.size > 1 ? ", most often" : ""}: ${often[0].replace(/\.$/, "")}.` : "";
+  }
+
   // Where no row stands out: why, when that is no good news.
   function nothingLine({ running, rows, ended }) {
     if (running) return "Checking…";
     if (!rows.length) return "";
-    const reasons = new Map();
-    for (const { not_judged: why } of rows) if (why) reasons.set(why, (reasons.get(why) || 0) + 1);
-    const [often] = [...reasons].sort((a, b) => b[1] - a[1]), unjudged = [...reasons.values()].reduce((sum, times) => sum + times, 0);
     return [
       "Nothing stands out.",
-      often && `${unjudged.toLocaleString()} of ${count(rows.length, "endpoint")} ${unjudged === 1 ? "was" : "were"} not judged${reasons.size > 1 ? ", most often" : ""}: ${often[0].replace(/\.$/, "")}.`,
+      notJudgedLine(rows),
       ...(ended || []).map((name) => `${name} looks signed out.`),
     ].filter(Boolean).join(" ");
   }
@@ -316,8 +320,10 @@
         ? `${done.toLocaleString()} of ${count(open.endpoints, "endpoint")}, ${count(open.sent, "request")} sent${open.failed ? `, ${open.failed.toLocaleString()} failed` : ""}`
         : open.stopped ? `Stopped at ${done.toLocaleString()} of ${count(open.endpoints, "endpoint")}` : "";
       const left = leftOutLine(open?.left_out);
-      els.LeftOut.textContent = left && `Left out: ${left}`;
-      els.LeftOut.hidden = !left;
+      // The empty table says it itself.
+      const unjudged = open && !open.running && rowsShown().length ? notJudgedLine(open.rows) : "";
+      els.LeftOut.textContent = [unjudged, left && `Left out: ${left}`].filter(Boolean).join(" ");
+      els.LeftOut.hidden = !els.LeftOut.textContent;
       els.Stop.classList.toggle("hidden", !open?.running);
       els.ChecksBox.classList.toggle("hidden", !(checks?.length > 1));
       els.Checks.replaceChildren(...(checks || []).map((check) => {
