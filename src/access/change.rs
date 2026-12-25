@@ -331,7 +331,7 @@ fn shows_nothing(look: &TransactionRecord, before: &TransactionRecord) -> Option
 
 /// Whether an answer with 2xx is an error in place of the data: it says that
 /// it is one and what was there is gone, or it has nothing in common with it.
-fn is_an_error(before: &TransactionRecord, after: &TransactionRecord) -> bool {
+pub(crate) fn is_an_error(before: &TransactionRecord, after: &TransactionRecord) -> bool {
     let fields = |record: &TransactionRecord| match json(record) {
         Some(Value::Object(fields)) => Some(fields),
         _ => None,

@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
+    access::change::is_an_error,
     agent::{
         acts::{self, is_as_allowed, Allowed},
         hidden::CUT,
@@ -294,8 +295,8 @@ pub(crate) struct Plan {
     /// None where a request can change something each time it is sent. The
     /// attack goes out once then, and only when the person has confirmed it.
     pub(crate) control: Option<Going>,
-    /// What the control was answered when it was captured.
-    control_status: Option<u16>,
+    /// The control as it was captured.
+    control_was: Option<TransactionRecord>,
 }
 
 impl Plan {
@@ -323,7 +324,7 @@ impl Plan {
             attack,
             times,
             control,
-            control_status: captured.and_then(|it| it.status),
+            control_was: captured,
             finding,
         })
     }
@@ -353,7 +354,7 @@ impl Plan {
         let status = answer.status?;
         let is_of_the_server = match status {
             // To get past a limit is a bug too, and 429 its control.
-            429 => self.control_status != Some(429),
+            429 => self.control_was.as_ref().and_then(|it| it.status) != Some(429),
             502..=504 => true,
             // Beside a control, that one tells whether all of the server fails.
             408 | 500..=599 => self.control.is_none(),
@@ -362,6 +363,20 @@ impl Plan {
         is_of_the_server
             .then(|| format!("The server answered {status}, which says nothing of the finding."))
     }
+}
+
+/// Whether the control is answered as it was. A page that says "Back soon", a
+/// page to sign in on and an error can all come with 200.
+fn is_like(was: &TransactionRecord, now: &TransactionRecord) -> bool {
+    let kind = |record: &TransactionRecord| {
+        let kind = record.response.as_ref()?.content_type.as_deref()?;
+        let kind = kind.split(';').next().unwrap_or_default();
+        Some(kind.trim().to_ascii_lowercase())
+    };
+    now.status == was.status
+        && kind(now) == kind(was)
+        && (asks_password(was) || !asks_password(now))
+        && !is_an_error(was, now)
 }
 
 /// `status` is the one of the last answer to the attack: 403 can be the repair,
@@ -459,8 +474,11 @@ async fn check(
     let signed_out = signed_out && sign_ins::says_who(&plan.attack.request.headers);
     // It fails with the attack where the server is down, or where the session has
     // ended and the app has another answer for that than 401.
-    let answers_as_it_did =
-        |(answer, _): &(TransactionRecord, bool)| answer.status == plan.control_status;
+    let answers_as_it_did = |(answer, _): &(TransactionRecord, bool)| {
+        plan.control_was
+            .as_ref()
+            .is_some_and(|was| is_like(was, answer))
+    };
     if reproduced == 0 && !signed_out && !control.iter().all(answers_as_it_did) {
         let why = "The control no longer answers as it did, which says nothing of the finding.";
         return Err(why.to_string());

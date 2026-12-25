@@ -40,6 +40,10 @@ enum Shop {
     Answers(u16, u16),
     /// Everybody is asked to sign in, by a page with status 200.
     LoginPage,
+    /// One page with status 200 for everything.
+    BackSoon,
+    /// An error with status 200 for everything.
+    SaysError,
 }
 
 struct Toy {
@@ -72,6 +76,12 @@ async fn order(
     }
     if now == Shop::LoginPage {
         return r#"<form method="post"><input name="p" type="password"></form>"#.into_response();
+    }
+    if now == Shop::BackSoon {
+        return axum::response::Html("<h1>Back soon</h1>").into_response();
+    }
+    if now == Shop::SaysError {
+        return r#"{"error":"maintenance"}"#.into_response();
     }
     let owner = if id == 1001 { "alice" } else { "bob" };
     if let Shop::Answers(mine, bobs) = now {
@@ -1014,6 +1024,10 @@ async fn the_control_tells_a_repair_from_a_server_that_fails() {
         ("u=17", was(200), Shop::Answers(401, 401), FAILS),
         (ALICE, was(200), Shop::Answers(401, 401), "Signed out"),
         (ALICE, was(200), Shop::LoginPage, "Signed out"),
+        // A 200 can say so too.
+        (ALICE, was(200), Shop::BackSoon, FAILS),
+        (ALICE, was(200), Shop::SaysError, FAILS),
+        (VISITOR, was(200), Shop::LoginPage, FAILS),
         // The repair itself fails, for the attack alone.
         (ALICE, was(200), Shop::Answers(200, 500), "Gone (500)"),
         // Nobody was signed in, so 401 is the repair.
