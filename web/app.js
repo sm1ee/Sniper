@@ -15535,28 +15535,26 @@ async function loadOastCallbacks() {
 }
 
 // The status before the payload: off, missing its server, why the last poll failed,
-// registered, or the custom server it polls. Provider names are the Settings select's.
+// not registered, or the server it polls. Provider names are the Settings select's.
 function oastStatusLine(status, runtime) {
-  if (!runtime?.oast_enabled) return { text: "Turn on OAST", registered: false };
+  if (!runtime?.oast_enabled) return { text: "Turn on OAST" };
   // Callbacks are polled for one session only.
   if (sessionFeed(currentSessionId()).kind !== "main") {
-    return { text: "Polled only in the session the proxy records into", registered: false };
+    return { text: "Polled only in the session the proxy records into" };
   }
   const provider = { interactsh: "Interactsh", boast: "BOAST", custom: "Custom" }[status?.provider] || "Custom";
-  if (status.last_failure) return { text: `${provider} · ${status.last_failure}`, registered: false };
-  if (status.registered) {
-    return { text: `${provider} · Registered (${status.payload_domain || status.correlation_id || ""})`, registered: true };
-  }
+  if (status.last_failure) return { text: `${provider} · ${status.last_failure}` };
   const server = String(runtime.oast_server_url || "").trim();
-  if (!server) return { text: `${provider} · No server URL`, registered: false };
-  if (provider !== "Custom") return { text: `${provider} · Not registered`, registered: false };
+  if (!server) return { text: `${provider} · No server URL` };
+  if (provider !== "Custom" && !status.registered) return { text: `${provider} · Not registered` };
   let host = server;
   try {
     host = new URL(server).host || server;
   } catch (_error) {
     // Shown as typed; Settings reports a URL it cannot use.
   }
-  return { text: `${provider} · ${host}`, registered: false };
+  const name = status.registered && (status.payload_domain || status.correlation_id);
+  return { text: `${provider} · ${host}`, ...(name ? { title: `Registered as ${name}` } : {}) };
 }
 
 function openCaptureSettings(sectionId) {
@@ -15565,12 +15563,11 @@ function openCaptureSettings(sectionId) {
   document.getElementById(sectionId)?.scrollIntoView({ block: "start" });
 }
 
-function showOastStatus({ text, registered }) {
+function showOastStatus({ text, title = text }) {
   const status = document.getElementById("oastStatusText");
   if (!status) return;
   status.textContent = text;
-  status.title = `${text}\nOpen its settings`;
-  status.classList.toggle("registered", registered);
+  status.title = `${title}\nOpen its settings`;
 }
 
 function bindOastTable() {
@@ -15700,7 +15697,7 @@ function resetOastUiState() {
   renderOastCallbacks();
   updateOastBadge();
   clearOastDetail();
-  showOastStatus({ text: "OAST", registered: false });
+  showOastStatus({ text: "OAST" });
 }
 
 function handleOastActionError(error) {

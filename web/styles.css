@@ -9653,10 +9653,6 @@ button.utility-button.replay-tab-add {
   margin-left: auto;
 }
 
-#oastStatusText.registered {
-  color: var(--toggle-run);
-}
-
 .oast-table {
   table-layout: fixed;
 }
