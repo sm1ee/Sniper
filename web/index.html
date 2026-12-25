@@ -209,6 +209,7 @@
               <div class="filter-summary" id="historyMeta">Loading requests…</div>
               <button class="tcp-listener-link hidden" id="historyFirst" type="button"></button>
               <button class="tcp-listener-link hidden" id="historyUnread" type="button" aria-haspopup="dialog"></button>
+              <span id="httpCaptureState"></span>
             </div>
             <span class="agent-chip hidden" id="historySince">
               <span id="historySinceLabel"></span>
@@ -216,6 +217,10 @@
             </span>
 
             <div class="filter-actions">
+              <span class="tcp-intercept-control">
+                <span id="httpCaptureLabel">Capture</span>
+                <button class="switch" id="httpCaptureToggle" type="button" role="switch" aria-checked="true" aria-labelledby="httpCaptureLabel" aria-describedby="httpCaptureState"></button>
+              </span>
               <div class="color-tag-filter" id="colorTagFilter">
                 <button class="color-dot-btn" data-color="red" type="button" title="Red" aria-label="Filter red"><span class="color-dot color-dot-red"></span></button>
                 <button class="color-dot-btn" data-color="orange" type="button" title="Orange" aria-label="Filter orange"><span class="color-dot color-dot-orange"></span></button>
@@ -226,7 +231,6 @@
               </div>
               <button class="scope-pill" id="httpInScopeToggle" type="button" title="Show only in-scope hosts">In scope</button>
               <button class="scope-pill active" id="httpFindingsToggle" type="button" aria-pressed="true" title="Mark findings in the list">Findings</button>
-              <button class="scope-pill scope-pill-run" id="httpCaptureToggle" type="button" title="Pause recording proxied traffic">Capturing</button>
               <button class="secondary-action" id="openFilterSettingsButton" type="button">
                 Filter
               </button>

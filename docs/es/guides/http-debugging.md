@@ -320,9 +320,9 @@ disco. `sniper-cli capture proxy` lee la configuración y
 ## Ver llegar las peticiones
 
 En la interfaz, la subpestaña **HTTP** de **Capture** muestra el tráfico
-registrado que cumple los filtros actuales. El control de captura indica:
+registrado que cumple los filtros actuales. El interruptor **Capture** está
+encendido mientras se graba. La palabra a su lado indica los demás estados:
 
-- **Capturing**: la captura HTTP está activa.
 - **Paused**: la captura HTTP está desactivada; el tráfico sigue pasando.
 - **Capture unconfirmed**: Sniper no pudo confirmar el resultado de un cambio
   explícito de captura, así que puede estar encendida o apagada. El tooltip

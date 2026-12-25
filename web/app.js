@@ -32678,11 +32678,9 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   if (!pill) return;
   const unconfirmed = state.httpCaptureUnconfirmedSessions?.has(currentSessionId()) || false;
   const capturing = state.runtime?.http_capture_enabled !== false;
-  // Recording is on and nothing arrives: "Capturing" would not be true.
   const idle = capturing && !unconfirmed && sessionFeed(currentSessionId()).kind === "none";
-  pill.classList.toggle("active", capturing && !unconfirmed && !idle);
-  pill.classList.toggle("paused", !capturing && !unconfirmed);
-  pill.textContent = unconfirmed ? "Capture unconfirmed" : idle ? "Not receiving" : capturing ? "Capturing" : "Paused";
+  pill.setAttribute("aria-checked", String(capturing));
+  document.getElementById("httpCaptureState").textContent = unconfirmed ? "Capture unconfirmed" : capturing ? "" : "Paused";
   if (unconfirmed) {
     pill.title = `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`;
     return;

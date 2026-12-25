@@ -14,8 +14,10 @@ function deferred() {
 function fixture(capturing) {
   const requests = [], reads = [], paths = [], actions = [], toasts = [], scopeChanges = [], timers = new Map(), classes = new Set();
   let nextTimer = 0, listener;
+  const word = { textContent: "" };
   const button = {
-    disabled: false, textContent: "", title: "",
+    disabled: false, title: "", checked: null,
+    setAttribute(name, value) { assert.equal(name, "aria-checked"); button.checked = value; },
     classList: {
       add: (...names) => names.forEach(name => classes.add(name)),
       remove: (...names) => names.forEach(name => classes.delete(name)),
@@ -36,7 +38,7 @@ function fixture(capturing) {
     workspaceStateGeneration: 0,
     els: { targetScopeEditor: { value: "" }, targetScopeExcludeEditor: { value: "" } },
     syncTargetScopeDraft() {}, renderInterceptStatus() {}, renderProxySettings() {}, renderTarget() {},
-    document: { getElementById(id) { assert.equal(id, "httpCaptureToggle"); return button; } },
+    document: { getElementById(id) { assert.match(id, /^httpCapture(Toggle|State)$/); return id === "httpCaptureState" ? word : button; } },
     console: { error() {} }, showToast: (...args) => toasts.push(args),
     targetServiceMapController: { scopeChanged: (...args) => scopeChanges.push(args) },
     fetch(path, options) {
@@ -83,7 +85,7 @@ function fixture(capturing) {
     state.runtime = { http_capture_enabled: capturing, marker: "session-b" };
     c.syncHttpCapturePill();
   }
-  return { c, state, button, classes, timers, requests, reads, paths, actions, toasts, scopeChanges, click, changeSession };
+  return { c, state, button, word, classes, timers, requests, reads, paths, actions, toasts, scopeChanges, click, changeSession };
 }
 
 function assertIdle(f, capturing, { unconfirmed = false } = {}) {
@@ -92,9 +94,9 @@ function assertIdle(f, capturing, { unconfirmed = false } = {}) {
   assert.equal(f.classes.has("is-working"), false);
   assert.equal(f.classes.has("is-working-shown"), false);
   assert.equal(f.timers.size, 0);
-  assert.equal(f.button.textContent, unconfirmed ? "Capture unconfirmed" : capturing ? "Capturing" : "Paused");
-  assert.equal(f.classes.has("active"), capturing && !unconfirmed);
-  assert.equal(f.classes.has("paused"), !capturing && !unconfirmed);
+  // On needs no word: only what an empty list would hide is said.
+  assert.equal(f.word.textContent, unconfirmed ? "Capture unconfirmed" : capturing ? "" : "Paused");
+  assert.equal(f.button.checked, String(capturing));
   if (unconfirmed) {
     assert.equal(f.button.title, `Could not confirm: it was ${capturing ? "capturing" : "paused"}. Press to try again.`);
   } else {
@@ -259,7 +261,7 @@ for (const capturing of [true, false]) {
     await f.click();
     assert.equal(f.requests.length, 1);
     assert.equal(f.state.runtime, initialRuntime);
-    assert.equal(f.button.textContent, capturing ? "Capturing" : "Paused");
+    assert.equal(f.button.checked, String(capturing));
     assert.equal(f.button.disabled, true);
     assert.equal(f.classes.has("is-working"), true);
     assert.equal(f.timers.size, 1);

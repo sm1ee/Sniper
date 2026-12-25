@@ -184,9 +184,8 @@ console.log(String(await page.snapshot()));
 
 ## 查看捕获到的请求
 
-在 UI 中，**Capture** 标签下的 **HTTP** 子标签显示符合当前过滤条件的记录。抓包开关有三种状态：
+在 UI 中，**Capture** 标签下的 **HTTP** 子标签显示符合当前过滤条件的记录。记录时 **Capture** 开关为开启。其他状态显示在开关旁边：
 
-- **Capturing**：HTTP 捕获已开启。
 - **Paused**：HTTP 捕获已暂停，流量仍照常通过。
 - **Capture unconfirmed**：Sniper 未能确认一次显式切换 Capture 状态的结果，当前可能开启也可能关闭。悬停提示会显示上次确认的状态以及再次点击将发出的请求。Sniper 不会自动重试。
 

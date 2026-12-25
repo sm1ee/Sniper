@@ -328,9 +328,9 @@ sniper-cli capture connect-elsewhere get
 ## Watching requests arrive
 
 In the UI, the **Capture** tab's **HTTP** sub-tab shows recorded traffic that
-matches the current filters. The capture control reports:
+matches the current filters. The **Capture** switch is on while requests are
+recorded. The word beside it says what else can be the case:
 
-- **Capturing**: HTTP capture is enabled.
 - **Paused**: HTTP capture is disabled; traffic still passes through.
 - **Capture unconfirmed**: Sniper could not confirm the outcome of an explicit
   Capture change, so recording may be on or off. The tooltip shows the last

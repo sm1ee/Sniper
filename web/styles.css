@@ -3776,32 +3776,24 @@ a.secondary-action {
 
 /* No fill. Two of these sit side by side and are on most of the time; as filled
    blocks they dominated a row whose job is to be glanced at. The line and the
-   label share one colour. Paused below keeps its fill on purpose — that one is
-   the exception the operator has to notice. */
+   label share one colour. */
 .scope-pill.active {
   color: var(--toggle-on);
   border-color: var(--toggle-on);
-}
-
-/* Capture is the one pill in the row that reports what the proxy is doing
-   rather than what the table is filtered to, so it gets the colour the rest of
-   the app already uses for running — the same green as the proxy indicator and
-   the intercept On toggle — and pairs with amber when it stops. */
-.scope-pill-run.active {
-  color: var(--toggle-run);
-  border-color: var(--toggle-run);
 }
 
 /* Paused capture is a state the operator has to be able to spot: an empty
    history with recording off looks the same as an empty history with nothing
    happening. Amber rather than the blue "on" tint, and not red — it is a choice,
    not a fault. */
-.scope-pill.paused {
-  /* A translucent amber wash reads over either ground, so it stays a literal;
-     only the line and the label need the per-theme colour. */
-  background: rgba(224, 165, 63, 0.16);
+#httpCaptureState {
+  flex: none;
   color: var(--toggle-warn);
-  border-color: var(--toggle-warn);
+  font-size: var(--font-xs);
+}
+
+#httpCaptureState:empty {
+  display: none;
 }
 
 /* Where it only counts it is text: a box says there is something to press. The
@@ -10691,12 +10683,13 @@ button.utility-button.replay-tab-add {
   transition: none;
 }
 
-/* inset:0 + margin:auto rather than top/left 50% with a negative margin. The
+/* A switch keeps its knob, which is that same pseudo-element, and only dims.
+   inset:0 + margin:auto rather than top/left 50% with a negative margin. The
    global reset at the top of this file is `*`, which does not cover ::before
    and ::after, so a pseudo-element is content-box: the 2px border sat outside
    the 12px and pushed the ring 2px down and right of centre. This form does not
    care what the box model is. */
-.is-working-shown::after {
+.is-working-shown:where(:not(.switch))::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -10721,7 +10714,7 @@ button.utility-button.replay-tab-add {
     color: inherit;
   }
 
-  .is-working-shown::after {
+  .is-working-shown:where(:not(.switch))::after {
     content: none;
   }
 }
