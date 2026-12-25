@@ -1415,7 +1415,7 @@ async fn get_scripts(session: Arc<SessionContext>) -> Result<Act, String> {
     )
     .detail(detail)
     .on("map")
-    .reading(json!(scripts))
+    .reading(crate::not_called::reads(&session, &scripts).await)
     .sending(sends);
     act.always_asks = true;
     Ok(act)

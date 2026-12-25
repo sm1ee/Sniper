@@ -564,6 +564,42 @@ async fn the_agent_gets_them_after_one_card() {
     assert!(fixture.lines().is_empty());
 }
 
+// An app that loads itself again names the same scripts in a new request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_yes_counts_when_the_same_page_was_loaded_again() {
+    let fixture = Fixture::start().await;
+    let (names, more) = (["./users.js"], ["./users.js", "./roles.js"]);
+    let agents = &fixture.state.agents;
+    let token = agents.begin(fixture.session, Kind::Claude).0;
+    let another = [("Authorization", "Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0")];
+    for (what, names_then, headers, counts) in [
+        ("another account", &names[..], &another[..], false),
+        ("one more", &more[..], &[], false),
+        ("the same", &more[..], &[], true),
+    ] {
+        fixture.capture_names(&names).await;
+        let text: String = names_then
+            .iter()
+            .map(|name| format!("import(\"{name}\");"))
+            .collect();
+        if counts {
+            fixture.capture_names(&more).await;
+        }
+        let answer = async {
+            let (card, ..) = fixture.card().await;
+            let again = fixture.capture_at("/assets/index.js", &text, headers);
+            again.await;
+            assert!(agents.answer(fixture.session, card, Answer::Send));
+        };
+        let (got, ()) = tokio::join!(fixture.get(Some(&token)), answer);
+        assert_eq!(got.is_ok(), counts, "{what}: {got:?}");
+        assert_eq!(fixture.lines().is_empty(), !counts, "{what}");
+        if let Err(why) = got {
+            assert!(why.contains("Ask again"), "{what}: {why}");
+        }
+    }
+}
+
 // The names come from the site, which can put its harmless ones first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_card_says_as_whom_and_where_and_how_many_it_does_not_show() {

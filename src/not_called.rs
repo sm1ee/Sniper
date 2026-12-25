@@ -31,8 +31,8 @@ use crate::{
 
 pub use requests::Described;
 use requests::{filled, Examples, MAX_ADDRESS};
-pub(crate) use scripts::request_for;
 pub use scripts::{first_to_get, NotLoaded};
+pub(crate) use scripts::{reads, request_for};
 
 pub const MAX_ROWS: usize = 2_000;
 /// Of one description. The largest ones in public have about this many.

@@ -664,7 +664,13 @@ async fn newest_with(
 /// Whether a request says who sent it. Nearly every one of a browser has a
 /// cookie, and one that counts visitors or keeps a theme says nobody.
 pub(crate) fn says_who(headers: &[HeaderRecord]) -> bool {
-    pairs(headers).iter().any(|(_, who)| *who)
+    !who(headers).is_empty()
+}
+
+/// The credentials of a request that say who sent it.
+pub(crate) fn who(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
+    let pairs = pairs(headers).into_iter().filter(|(_, who)| *who);
+    pairs.map(|(pair, _)| pair).collect()
 }
 
 /// Whether a header goes when a request is signed in with others: it signs in,

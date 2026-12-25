@@ -494,6 +494,24 @@ pub fn first_to_get(mut scripts: Vec<NotLoaded>) -> Vec<NotLoaded> {
     scripts
 }
 
+/// What the person lets through: each script, and who asks for it. Not which
+/// request names it: an app that loads itself again would never be let through.
+pub(crate) async fn reads(session: &SessionContext, scripts: &[NotLoaded]) -> serde_json::Value {
+    let ids: HashSet<_> = scripts.iter().map(|script| Some(script.named_in)).collect();
+    let ids: Vec<_> = ids.into_iter().collect();
+    let read = |record: &TransactionRecord| Some((record.id, record.clone()));
+    let named_by = session.store.read_without_bodies(&ids, read).await;
+    let named_by: HashMap<_, _> = named_by.into_iter().flatten().collect();
+    let each = scripts.iter().map(|script| {
+        let request = named_by
+            .get(&script.named_in)
+            .zip(Url::parse(&script.url).ok());
+        let who = request.map(|(it, url)| sign_ins::who(&request_for(it, &url).headers));
+        json!((&script.url, who))
+    });
+    each.collect()
+}
+
 #[derive(Deserialize)]
 struct GetScripts {
     #[serde(default)]
@@ -541,7 +559,8 @@ async fn got(
         return Err(refuse("No script is named that HTTP does not have."));
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
-    is_as_allowed(allowed, || json!(scripts)).map_err(changed)?;
+    let reads = reads(&session, &scripts).await;
+    is_as_allowed(allowed, || reads).map_err(changed)?;
     let agent = agent_token(headers).map(str::to_string);
     // It outlives its caller by the request that is out, which gets its row.
     let waits = Arc::new(());
