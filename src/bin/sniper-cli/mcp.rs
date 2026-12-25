@@ -403,6 +403,8 @@ struct Secrets {
     /// The short ones, each as often as it was shown. A guess can be one of
     /// those, so no number says that two places have the same.
     short: Vec<String>,
+    /// The ids of Sniper's own sessions, which sign in nowhere.
+    sessions: HashSet<String>,
 }
 
 impl Secrets {
@@ -436,6 +438,7 @@ impl Secrets {
     fn known(&self) -> impl Iterator<Item = String> + '_ {
         self.numbers
             .keys()
+            .filter(|value| !self.sessions.contains(*value))
             .flat_map(|value| [value.clone(), encoded(value)])
     }
 
@@ -446,7 +449,8 @@ impl Secrets {
         let is_all = |at: &std::ops::Range<usize>| at.len() == text.len();
         named.retain(|at| {
             let value = &text[at.clone()];
-            is_all(at) || value != session && !value.contains(HIDDEN)
+            let is_own = value == session || self.sessions.contains(value);
+            is_all(at) || !is_own && !value.contains(HIDDEN)
         });
         let whole = |at: &std::ops::Range<usize>| {
             !is_all(at) && !text[at.end..].starts_with(CUT) && !text[..at.start].ends_with(CUT)

@@ -1189,6 +1189,12 @@ impl Tools {
             None => None,
         };
         let (from, turn) = (going_on("from"), going_on("turn"));
+        if operation.starts_with("session.") {
+            let sessions: Vec<Value> = self.get("/api/sessions/activity").await?;
+            let ids = sessions.iter().filter_map(|session| session["id"].as_str());
+            let mut secrets = self.secrets.lock().unwrap();
+            secrets.sessions.extend(ids.map(str::to_string));
+        }
         let mut data = match operation {
             "session.list" | "replay.list" | "tcp.list" => {
                 json!(self.list(operation, input, from.unwrap_or(0)).await?)

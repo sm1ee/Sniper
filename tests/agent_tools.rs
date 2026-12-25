@@ -3849,6 +3849,41 @@ async fn a_card_names_the_requests_that_it_deletes() {
     }
 }
 
+/// It took the id of a session for a sign-in, and could not name the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_agent_is_shown_the_ids_of_sessions() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let made = json!({ "name": "Other", "activate": false });
+    let made: Value = fixture
+        .post("/api/sessions", &made)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let other = made["id"].as_str().unwrap();
+    let action = |operation: &str| json!({ "operation": operation, "input": { "id": other } });
+    let (_, told) = fixture
+        .asked(&tools, "action", action("session.port.open"), Answer::Send)
+        .await;
+    let told = told.unwrap();
+    assert!(told.contains(other), "{told}");
+    let list = json!({ "operation": "session.list" });
+    let told = tools.call("action", list).await.unwrap();
+    assert!(told.contains(other), "{told}");
+    // One of a site is hidden as before.
+    let (name, theirs) = ("note.txt", Uuid::new_v4().to_string());
+    let note = json!({ "name": name, "text": format!("session_id={theirs}") });
+    tools.call("file_write", note).await.unwrap();
+    let told = tools.call("file_read", json!({ "file": name })).await;
+    let told = told.unwrap();
+    assert!(told.contains("session_id=[hidden"), "{told}");
+    let (_, told) = fixture
+        .asked(&tools, "action", action("session.port.close"), Answer::Send)
+        .await;
+    told.unwrap();
+}
+
 // An edit in Intercept goes out as it is written, and so would a request in it.
 // What is refused stays held, for the person or the agent to change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
