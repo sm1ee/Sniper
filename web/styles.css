@@ -8279,9 +8279,10 @@ button.utility-button.replay-tab-add {
 
 .replay-target-bar {
   display: grid;
-  /* The last column holds the HTTP version. 76px fitted "Auto" but not
-     "HTTP/1.1": the chevron reserves 34px of padding on its own. */
-  grid-template-columns: 86px minmax(160px, 1fr) 64px 96px;
+  /* HTTPS, five digits and HTTP/1.1 are read whole at every text size, and the
+     host gives them the room. */
+  --target-port: max(64px, calc(var(--ui-root-size) * 2.75 + 18px));
+  grid-template-columns: minmax(86px, max-content) minmax(160px, 1fr) var(--target-port) minmax(96px, max-content);
   gap: 8px;
   min-width: 0;
   width: 100%;
@@ -9503,7 +9504,7 @@ button.utility-button.replay-tab-add {
   }
 
   .replay-target-bar {
-    grid-template-columns: 86px minmax(60px, 1fr) 64px 96px;
+    grid-template-columns: minmax(86px, max-content) minmax(60px, 1fr) var(--target-port) minmax(96px, max-content);
   }
 
   .replay-response-copy {
@@ -11859,7 +11860,7 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 
 /* As in Replay, without a version: the request line has it. The × stands in the
    end of the host. */
-.fuzzer-request-target .replay-target-bar { grid-template-columns: 86px minmax(60px, 1fr) 64px; }
+.fuzzer-request-target .replay-target-bar { grid-template-columns: minmax(86px, max-content) minmax(60px, 1fr) var(--target-port); }
 .fuzzer-request-target .replay-target-field, .fuzzer-target-clear { grid-area: 1 / 2; }
 .fuzzer-target-clear { place-self: center end; padding-inline: 8px; }
 .fuzzer-request-target .compact-field:has(+ .fuzzer-target-clear:not(.hidden)) input { padding-right: 30px; }
