@@ -4512,6 +4512,48 @@ async fn a_card_shows_the_headers_that_decide_what_a_request_does() {
     }
 }
 
+/// A page that asks for its data every second, under another address each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_of_a_change_looks_at_the_page_that_its_card_named() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let signed_in = async |path: &str| {
+        let shop = &fixture.shop;
+        let request = json!({
+            "scheme": "http", "host": shop, "method": "GET", "path": path,
+            "headers": [
+                { "name": "Host", "value": shop },
+                { "name": "Cookie", "value": format!("session={SESSION}") },
+            ],
+        });
+        let send = json!({ "session_id": fixture.session, "request": request });
+        let sent = fixture.post("/api/replay/send", &send).await;
+        assert!(sent.status().is_success(), "{}", sent.text().await.unwrap());
+    };
+    signed_in("/orders/1002?_=1").await;
+    let write = json!({ "from": 1, "method": "POST", "url": format!("http://{}/orders/1002", fixture.shop) });
+    tools.call("replay_open", write).await.unwrap();
+    let call = {
+        let tools = tools.clone();
+        let change = json!({ "operation": "access.change", "input": { "tab_id": 1 } });
+        tokio::spawn(async move { tools.call("action", change).await })
+    };
+    let card = fixture.card().await;
+    signed_in("/orders/1002?_=2").await;
+    fixture.press(card, Answer::Send).await;
+    let told = call.await.unwrap().unwrap();
+    assert!(told.contains("\"verdict\""), "{told}");
+    // The one from before, and three looks.
+    let sent = tools
+        .call("history_search", json!({ "contains": "_=1" }))
+        .await;
+    let sent = sent.unwrap();
+    let rows = sent
+        .lines()
+        .filter(|it| it.starts_with('#') && it.contains("_=1"));
+    assert_eq!(rows.count(), 4, "{sent}");
+}
+
 // One card for all that go at the same moment, and the next ones ask again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_at_once_ask_with_their_number_each_time() {

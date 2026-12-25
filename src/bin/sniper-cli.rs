@@ -1357,12 +1357,21 @@ async fn handle_access(api: ApiClient, command: AccessCommand) -> Result<()> {
             let tab = find_replay_tab(&workspace.replay, &args.tab_id)?;
             ensure_http_replay_tab(tab, &args.tab_id)?;
             let (request, target, http_version) = replay_tab_request(tab)?;
-            let body = json!({
+            let mut body = json!({
                 "session_id": workspace.session_id, "request": request, "target": target,
                 "http_version": http_version, "source_transaction_id": tab.source_transaction_id,
                 "as": args.account, "signed_out": args.signed_out, "look": args.look,
                 "preview": args.dry_run,
             });
+            // A person answers the card later, when a page that loads its data
+            // again has a newer one.
+            let is_asked = env::var_os(mcp::TOKEN_ENV).is_some();
+            if is_asked && args.look.is_none() && !args.dry_run {
+                body["preview"] = true.into();
+                let shown: Value = api.post_json_long(ACCESS_CHANGE, &body).await?;
+                body["look"] = shown["looks"][0]["request"].clone();
+                body["preview"] = false.into();
+            }
             api.post_json_long(ACCESS_CHANGE, &body).await?
         }
         AccessCommand::Around(args) => {
