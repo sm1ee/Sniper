@@ -606,7 +606,7 @@ test("the search of HTTP comes first, and what is told beside it cannot move it"
   assert.ok(order[0] > 0);
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
-  assert.match(css, /^\.filter-facts \{[^}]*flex: 0 1 280px;[^}]*min-width: 0;/m);
+  assert.match(css, /^\.filter-facts \{[^}]*flex: 0 1 clamp\(200px, 26cqi, 360px\);[^}]*min-width: 0;/m);
 });
 
 test("the bar has a dot for a chosen color alone, and marking findings is in the ⋯", () => {

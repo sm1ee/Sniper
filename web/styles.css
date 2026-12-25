@@ -3818,7 +3818,7 @@ a.secondary-action {
 
 .filter-facts {
   display: flex;
-  flex: 0 1 280px;
+  flex: 0 1 clamp(200px, 26cqi, 360px);
   align-items: center;
   gap: 8px;
   min-width: 0;
