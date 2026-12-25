@@ -292,6 +292,8 @@
         : full ? "History is full. New connections are relayed but not recorded; clear history to record them." : "";
       text("tcpSettingsError", actionError?.message || warning);
       el("tcpRetrySaving").hidden = !status?.persistence_error;
+      // Said here, as WebKit does not look again at :has(:empty) when a text comes.
+      el("tcpSettingsFooter").hidden = !(actionError?.message || warning || status?.persistence_error);
       el("tcpRetrySaving").disabled = unavailable;
       renderListeners(all, unavailable);
       el("tcpListenerForm").hidden = editing === null;

@@ -1069,7 +1069,7 @@
                     <button class="primary-action" id="tcpSaveListener" type="submit">Save</button>
                   </div>
                 </form>
-                <div class="tcp-settings-footer">
+                <div class="tcp-settings-footer" id="tcpSettingsFooter" hidden>
                   <p id="tcpSettingsError" class="tcp-error" role="alert"></p>
                   <button class="secondary-action" id="tcpRetrySaving" type="button" hidden>Stop and retry saving</button>
                 </div>
@@ -1233,7 +1233,7 @@
                   </span>
                 </div>
                 <p class="inline-copy replay-response-copy" id="replayResponseMeta"></p>
-                <button class="secondary-action hidden" id="replayShowResponseButton" type="button">Show response</button>
+                <button class="accent-action hidden" id="replayShowResponseButton" type="button">Show response</button>
                 <button class="accent-action hidden" id="replayFollowRedirectButton" type="button">Follow</button>
               </header>
               <div class="replay-sign-in-line hidden" id="replaySignInLine" role="status">

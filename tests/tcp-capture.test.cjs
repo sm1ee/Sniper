@@ -323,6 +323,7 @@ test("a new listener's bind conflict is shown and nothing is retried",async()=>{
   f.requests[2].resolve(error,400);await tick();
   f.requests[3].resolve(status);f.requests[4].resolve([]);await tick();
   assert.equal(f.get("tcpSettingsError").textContent,error);
+  assert.equal(f.get("tcpSettingsFooter").hidden,false,"its line is on the screen");
   assert.equal(f.requests.filter(r=>r.options?.method==="POST").length,1);
 });
 
@@ -384,6 +385,7 @@ test("unsaved records offer Stop and retry saving, which clears once saved", asy
   f.requests[2].resolve({...status,persistence_error:false}); await tick();
   f.requests[3].resolve({...status,persistence_error:false}); f.requests[4].resolve([{id:"saved-later",status:"stopped",durable:true}]); await tick();
   assert.equal(f.get("tcpRetrySaving").hidden,true);
+  assert.equal(f.get("tcpSettingsFooter").hidden,true);
   assert.equal(f.get("tcpSettingsError").textContent,"");
 });
 test("safe persistence and shutdown messages survive response filtering", async () => {
