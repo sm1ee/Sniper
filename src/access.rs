@@ -35,6 +35,7 @@ use crate::{
     fuzzer::FuzzerDelay,
     model::{EditableRequest, HeaderRecord, TransactionRecord},
     proxy::{try_send_replay_request_for_session, SentFrom},
+    scanner::percent_decode,
     session::SessionContext,
     sign_ins::{looks_signed_out, of, put_as},
     state::AppState,
@@ -311,6 +312,18 @@ pub(crate) async fn number_of(session: &SessionContext, id: Option<Uuid>) -> Opt
 /// A name that nobody can guess, and that no site has.
 fn random_name() -> String {
     format!("k{}", &Uuid::new_v4().simple().to_string()[..15])
+}
+
+/// Whether such a name stands in a path.
+fn has_random_name(path: &str) -> bool {
+    let is_one = |part: &str| {
+        let digits = part.strip_prefix('k').unwrap_or_default();
+        digits.len() == 15 && digits.bytes().all(|it| it.is_ascii_hexdigit())
+    };
+    // `%3bk3f9…`: what is written in numbers ends before the name.
+    let path = percent_decode(path);
+    path.split(|letter: char| !letter.is_ascii_alphanumeric())
+        .any(is_one)
 }
 
 #[derive(Deserialize)]

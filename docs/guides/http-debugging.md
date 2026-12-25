@@ -699,8 +699,9 @@ endpoint. Left out are static files, WebSockets, paths that sign out, GraphQL
 mutations and subscriptions, a POST of GraphQL without its text (a persisted query that
 sends only a hash), URLs with a key or a one-time code, hosts outside Scope, requests
 without a sign-in, what the Fuzzer, a template scan or a check of Sniper tried and got no
-2xx for (a request that you check by itself goes out all the same), and, with **Signed
-out** off, hosts that none of the accounts is saved for.
+2xx for, the random names of **Through a cache** (a request that you check by itself goes
+out all the same), and, with **Signed out** off, hosts that none of the accounts is saved
+for.
 The owner is not asked twice: Sniper knows a saved account by its values, or by a token
 (JWT) that names the same account, such as the one before a refresh. A row without a name
 beside **Owner** can be of an account that you also ticked, so look at whose data it is.

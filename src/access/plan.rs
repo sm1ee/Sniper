@@ -10,7 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::cache::Caches;
+use super::{cache::Caches, has_random_name};
 use crate::{
     graphql::{self, Kind},
     model::{EditableRequest, TrafficKind, TransactionRecord},
@@ -342,7 +342,8 @@ impl Candidate {
         names.dedup();
         let group = path_group(path).unwrap_or_else(|| path.to_string());
         let good = matches!(record.status, Some(200..=299 | 304));
-        if record.is_a_guess() && !good && !is_chosen {
+        // At a name that a check made up a 200 is the page before it, once more.
+        if record.is_a_guess() && !is_chosen && (!good || has_random_name(&record.path)) {
             return Err(LeftOut::Guess);
         }
         Ok(Self {
@@ -553,6 +554,14 @@ mod tests {
                 assert_eq!(words(note, status), Some("guessed by Sniper"), "{status:?}");
             }
             assert_eq!(words(note, Some(200)), None);
+        }
+        // No site has the random names of a check, whatever it answers there.
+        for path in ["/me;k1411810ba2fe4fb.css", "/s/%2f..%2fme?k1411810ba2fe4fb"] {
+            let mut record = row("GET", path, &[SESSION], &[]);
+            record.notes = vec![crate::model::ACCESS_NOTE.to_string()];
+            assert_eq!(why(&record), Some(LeftOut::Guess), "{path}");
+            record.notes.clear();
+            assert_eq!(why(&record), None, "{path}");
         }
         // Somebody chose what Replay sent, and what a browser asked for is no guess.
         assert_eq!(words(REPLAY_NOTE, Some(403)), None);
