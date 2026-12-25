@@ -6077,6 +6077,10 @@ body.pane-resizing-y {
   overflow-wrap: anywhere;
 }
 
+.target-host-card.out-of-scope .target-host-title {
+  color: var(--text-dim);
+}
+
 .target-host-toggle .target-path-meta {
   line-height: 1.4;
   display: block;
@@ -11172,7 +11176,7 @@ button.utility-button.replay-tab-add {
 .service-map-detail-header > div { min-width: 0; }
 .service-map-detail h3 { font-size: var(--font-xl); margin: 0; overflow-wrap: anywhere; }
 .service-map-detail-header p { color: var(--text-soft); font-size: var(--font-xs); overflow-wrap: anywhere; margin: 4px 0 0; }
-.service-map-detail .detail-chip { white-space: nowrap; }
+.service-map-detail-header > span { flex: none; white-space: nowrap; }
 .service-map-detail .detail-chip.ok,
 .target-host-actions .detail-chip.ok { color: var(--point-text, var(--point)); background: var(--point-soft); border-color: var(--point-border); }
 .service-map-detail-tabs { display: flex; gap: 12px; padding: 0 16px; border-bottom: 1px solid var(--line); }

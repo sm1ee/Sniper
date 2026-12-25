@@ -21646,7 +21646,7 @@ function renderTarget() {
           // tree on a large session, and unfolding draws them from the site map.
           const drawnPaths = expanded ? paths : [];
           return `
-            <section class="target-host-card">
+            <section class="target-host-card${host.in_scope ? "" : " out-of-scope"}">
               <button
                 class="target-host-toggle ${expanded ? "expanded" : ""}"
                 type="button"
@@ -21655,10 +21655,10 @@ function renderTarget() {
               >
                 <div class="target-host-copy">
                   <div class="target-host-title">${escapeHtml(hostName)}</div>
-                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"} · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"}${clear.length ? ` · ${clear.join(", ")}` : ""}</div>
+                  <div class="target-path-meta">${requestCount.toLocaleString()} request${requestCount === 1 ? "" : "s"}${paths.length ? ` · ${paths.length.toLocaleString()} path${paths.length === 1 ? "" : "s"}` : ""}${clear.length ? ` · ${clear.join(", ")}` : ""}</div>
                 </div>
                 <div class="target-host-actions">
-                  ${host.in_scope ? '<span class="detail-chip ok">In scope</span>' : '<span class="detail-chip none">Out of scope</span>'}
+                  ${host.in_scope ? '<span class="detail-chip ok">In scope</span>' : '<span class="target-path-meta">Out of scope</span>'}
                   <span class="target-host-chevron" aria-hidden="true">▾</span>
                 </div>
               </button>
