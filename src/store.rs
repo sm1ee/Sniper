@@ -315,11 +315,15 @@ pub struct TransactionStore {
     library_versions: Mutex<LibraryCaches>,
     /// The last whole-history map, serialized; see `cached_service_map`.
     service_map_result: Mutex<Option<CachedServiceMap>>,
+    /// What the last site map was built from, and the tag of its bytes.
+    site_map_tag: Mutex<Option<(String, String)>>,
     max_entries: Option<usize>,
     next_sequence: AtomicU64,
     next_event_sequence: AtomicU64,
     #[cfg(test)]
     before_transaction_event_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(crate) site_map_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// A persistence plan binds its records to the journal and file versions from
@@ -1386,6 +1390,14 @@ impl StoreInner {
         )
     }
 
+    fn history_token(&self) -> (Uuid, Uuid, usize) {
+        (
+            self.service_map_metadata_epoch,
+            self.service_map_annotation_epoch,
+            self.entries.len(),
+        )
+    }
+
     fn index_of(&self, id: &Uuid) -> Option<usize> {
         let index = self.by_id.get(id)?.checked_sub(self.head_offset)?;
         (index < self.entries.len()).then_some(index)
@@ -1568,6 +1580,7 @@ impl TransactionStore {
             read_only_bodies: false,
             library_versions: Mutex::new(LibraryCaches::default()),
             service_map_result: Mutex::new(None),
+            site_map_tag: Mutex::new(None),
             max_entries,
             next_sequence: AtomicU64::new(max_seq.saturating_add(1)),
             next_event_sequence: AtomicU64::new(
@@ -1575,6 +1588,8 @@ impl TransactionStore {
             ),
             #[cfg(test)]
             before_transaction_event_hook: Mutex::new(None),
+            #[cfg(test)]
+            site_map_reads: Default::default(),
         }
     }
 
@@ -2721,12 +2736,22 @@ impl TransactionStore {
     /// metadata epoch, an annotation edit its own epoch, and an append the row
     /// count. Evidence and bounded-map publication ignore annotation-only edits.
     pub(crate) fn service_map_history_token(&self) -> (Uuid, Uuid, usize) {
-        let inner = self.inner.blocking_read();
-        (
-            inner.service_map_metadata_epoch,
-            inner.service_map_annotation_epoch,
-            inner.entries.len(),
-        )
+        self.inner.blocking_read().history_token()
+    }
+
+    /// The same for a caller that may not block.
+    pub(crate) async fn history_token(&self) -> (Uuid, Uuid, usize) {
+        self.inner.read().await.history_token()
+    }
+
+    pub(crate) fn site_map_tag(&self, built_from: &str) -> Option<String> {
+        let last = self.site_map_tag.lock().unwrap();
+        let (from, tag) = last.as_ref()?;
+        (from == built_from).then(|| tag.clone())
+    }
+
+    pub(crate) fn keep_site_map_tag(&self, built_from: String, tag: String) {
+        *self.site_map_tag.lock().unwrap() = Some((built_from, tag));
     }
 
     pub(crate) async fn service_map_metadata_epoch_matches(
@@ -3906,6 +3931,8 @@ impl TransactionStore {
         include: &[String],
         exclude: &[String],
     ) -> Vec<SiteMapRecord> {
+        #[cfg(test)]
+        self.site_map_reads.fetch_add(1, Ordering::Relaxed);
         let mut scope = ScopeMemo::new(include, exclude);
         let inner = self.inner.read().await;
         inner

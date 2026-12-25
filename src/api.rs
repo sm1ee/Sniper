@@ -7717,12 +7717,32 @@ async fn get_target_site_map(
     headers: HeaderMap,
     Query(query): Query<TargetSiteMapQuery>,
 ) -> Response {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     let session =
         ok_or_return!(resolve_read_session_for_optional_id(&state, query.session_id).await);
     let (include, exclude) = session.runtime.scope_lists().await;
+    let endpoints = session.recon.site_map_endpoints();
+    // Scope asks again every 1.2 seconds, and building the list of a large history
+    // takes a while. All that is in the list is in here, read ahead of the rows:
+    // one that comes meanwhile makes the next read build it again.
+    let built_from = format!(
+        "{:?}|{include:?}|{exclude:?}|{:x}",
+        session.store.history_token().await,
+        BuildHasherDefault::<DefaultHasher>::default().hash_one(&endpoints)
+    );
+    let head = |tag| {
+        [
+            (header::ETAG, tag),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+        ]
+    };
+    let known = session.store.site_map_tag(&built_from);
+    if let Some(tag) = known.filter(|tag| holds_tagged(&headers, tag)) {
+        return (StatusCode::NOT_MODIFIED, head(tag)).into_response();
+    }
     let hosts = target_site_map_hosts(
         session.store.site_map_records(&include, &exclude).await,
-        session.recon.site_map_endpoints(),
+        endpoints,
     );
 
     let mut site_map = Vec::with_capacity(hosts.len());
@@ -7750,7 +7770,7 @@ async fn get_target_site_map(
             host: host.host.clone(),
             schemes: host.schemes,
             request_count: host.request_count,
-            in_scope: session.runtime.is_in_scope(&host.host).await,
+            in_scope: crate::scope::is_host_in_scope(&host.host, &include, &exclude),
             paths,
         });
     }
@@ -7763,18 +7783,15 @@ async fn get_target_site_map(
             return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response()
         }
     };
-    // Scope asks again every 1.2 seconds, and a large history's paths are
-    // megabytes: the tag lets it keep the ones it holds.
+    // A large history's paths are megabytes: the tag lets Scope keep the ones it
+    // holds.
     let tag = crate::store::service_map_etag(&bytes);
-    let unchanged = holds_tagged(&headers, &tag);
-    let head = [
-        (header::ETAG, tag),
-        (header::CACHE_CONTROL, "no-store".to_string()),
-    ];
-    if unchanged {
-        return (StatusCode::NOT_MODIFIED, head).into_response();
+    session.store.keep_site_map_tag(built_from, tag.clone());
+    if holds_tagged(&headers, &tag) {
+        return (StatusCode::NOT_MODIFIED, head(tag)).into_response();
     }
-    (head, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
+    let kind = [(header::CONTENT_TYPE, "application/json")];
+    (head(tag), kind, bytes).into_response()
 }
 
 fn target_site_map_hosts(
@@ -26142,6 +26159,7 @@ mod tests {
         let first = read(None).await;
         assert_eq!(first.status(), StatusCode::OK);
         let known = tag(&first);
+        let first_tag = known.clone();
         for same in [known.clone(), format!("\"map-other\", W/{known}")] {
             let again = read(Some(same)).await;
             assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
@@ -26149,6 +26167,9 @@ mod tests {
             let body = axum::body::to_bytes(again.into_body(), usize::MAX).await;
             assert!(body.unwrap().is_empty());
         }
+        // Nor built again: for 90,000 rows that was 62 ms of work each time.
+        let built = &session.store.site_map_reads;
+        assert_eq!(built.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         session.store.insert(record("/two")).await;
         let captured = read(Some(known.clone())).await;
@@ -26166,7 +26187,42 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(read(Some(captured_tag)).await.status(), StatusCode::OK);
+        let scoped = read(Some(captured_tag)).await;
+        assert_eq!(scoped.status(), StatusCode::OK);
+
+        // Whatever else the list shows, once it changed.
+        let mut known = tag(&scoped);
+        let store = &session.store;
+        let late = record("/late");
+        let id = late.id;
+        let find = |source| {
+            session
+                .recon
+                .find_for_test("https://example.test/found", source)
+        };
+        for change in [
+            "row", "status", "note", "no note", "found", "source", "delete",
+        ] {
+            match change {
+                "row" => drop(store.insert(late.clone()).await),
+                "status" => drop(store.update_record(id, |it| it.status = Some(500)).await),
+                "note" => {
+                    let note = Some(Some("a note".to_string()));
+                    store.update_annotations(id, None, note).await.unwrap();
+                }
+                "no note" => drop(store.update_annotations(id, None, Some(None)).await),
+                "found" => find("wayback"),
+                "source" => find("urlscan"),
+                _ => assert_eq!(store.delete_ids(&[id]).await.unwrap(), 1),
+            }
+            let changed = read(Some(known.clone())).await;
+            assert_eq!(changed.status(), StatusCode::OK, "{change}");
+            known = tag(&changed);
+            let again = read(Some(known.clone())).await;
+            assert_eq!(again.status(), StatusCode::NOT_MODIFIED, "{change}");
+        }
+        // A tag from before a change is not that of the list as it is now.
+        assert_eq!(read(Some(first_tag)).await.status(), StatusCode::OK);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 

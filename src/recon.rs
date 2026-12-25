@@ -139,6 +139,21 @@ impl ReconStore {
         });
     }
 
+    /// Finds the address at its own host, as a source does.
+    #[cfg(test)]
+    pub(crate) fn find_for_test(&self, url: &str, source: &str) {
+        let found = Discovery {
+            url: url.into(),
+            method: "GET".into(),
+            kind: "history".into(),
+            location: "fixture".into(),
+            timestamp: None,
+            status: None,
+        };
+        let scope = ReconScope::new(url, false).unwrap();
+        self.merge(Uuid::new_v4(), &scope, source, vec![found], 0);
+    }
+
     /// Project only the metadata needed by Target's site map, leaving full raw
     /// URL spellings and evidence in the session inventory.
     pub fn site_map_endpoints(&self) -> Vec<crate::target::ReconSiteMapEndpoint> {
