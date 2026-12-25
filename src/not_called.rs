@@ -782,6 +782,20 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         .collect();
     let mut ids: Vec<_> = from.keys().copied().collect();
     ids.sort_by_key(|id| std::cmp::Reverse(from[id].0));
+    // A host that the Scope names is one to look at before anybody went there.
+    // Of one that HTTP has, only its captured origins are the site's.
+    fn host_of(origin: &str) -> &str {
+        origin.split_once("://").map_or(origin, |(_, host)| host)
+    }
+    let hosts: HashSet<String> = known.iter().map(|it| host_of(it).to_string()).collect();
+    let (wanted, unwanted) = (include.clone(), exclude.clone());
+    let known = move |origin: &str| {
+        let host = host_of(origin);
+        known.contains(origin)
+            || !wanted.is_empty()
+                && !hosts.contains(host)
+                && is_host_in_scope(host, &wanted, &unwanted)
+    };
     let missing = scripts::Missing::new(loaded, include, exclude);
     let written = (Vec::new(), graphql::MOST_READ);
     let texts = session.texts_read.clone();
@@ -794,13 +808,12 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             if *size > MAX_NAMED {
                 return;
             }
-            let known = |origin: &str| known.contains(origin);
             let kept = texts.all().get(&id).cloned();
             let kept = kept.filter(|text| {
                 text.bodies == Some(bodies) && text.page == pages[&id].0 && text.spent < *left
             });
             let text = kept.or_else(|| {
-                let text = TextRead::of(&read()?, bodies, &pages[&id], known, *left)?;
+                let text = TextRead::of(&read()?, bodies, &pages[&id], &known, *left)?;
                 let text = Arc::new(text);
                 if let Some(rest) = room
                     .checked_sub(text.size())
@@ -1200,6 +1213,35 @@ mod tests {
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
         list
+    }
+
+    #[tokio::test]
+    async fn a_host_of_the_scope_that_no_request_went_to_is_in_the_list() {
+        let config = config();
+        let state = crate::state::AppState::new(config.clone()).unwrap();
+        let session = state.session().await;
+        let text = r#"get("https://ops.example.com/debug");get("https://old.example.com/debug");
+            get("http://shop.example.com/api/me");get("https://ops.other.example/debug")"#;
+        let script = answered("/js/app.js".into(), "text/javascript", text);
+        session.store.insert(script).await;
+        let list = || async {
+            let list = read(&session).await.endpoints.into_iter();
+            list.map(|it| (it.origin + &it.path, it.like))
+                .collect::<Vec<_>>()
+        };
+        // Without a Scope nothing says that the host is one to look at.
+        assert_eq!(list().await, []);
+        let scope = crate::runtime::RuntimeSettingsUpdate {
+            scope_patterns: Some(vec!["*.example.com".to_string()]),
+            excluded_scope_patterns: Some(vec!["old.example.com".to_string()]),
+            ..Default::default()
+        };
+        session.runtime.update(scope).await.unwrap();
+        // Of a host that HTTP has, only the origin that requests went to.
+        let debug = "https://ops.example.com/debug".to_string();
+        assert_eq!(list().await, [(debug, None)]);
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
     }
 
     // What a text names is kept, or a session with 60 MB of scripts is read whole

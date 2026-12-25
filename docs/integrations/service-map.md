@@ -315,7 +315,8 @@ them.
 
 **Not called** lists what the app names and no request went to: paths in captured
 scripts and in the scripts of pages, forms, and the operations of captured OpenAPI
-documents, for the hosts in Scope. Where the site had a GraphQL request, it lists the
+documents, for the hosts in Scope, also for one that the Scope names and no request went
+to yet. Where the site had a GraphQL request, it lists the
 operations too whose text a script has, such as `mutation ImpersonateUser`: one opens
 with its text, the fragments it uses and null for each variable. `{id}` is where a script puts a value. A row
 opens in Replay with the headers of the newest request to that origin; nothing is
