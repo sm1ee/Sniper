@@ -648,8 +648,9 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         };
         let end = if !opened.is_empty() {
             // `"password="+e+"…"`: the quote ends a text, and code follows.
-            let code =
-                name_ends_quoted.is_empty() && rest.starts_with(['+', ')', ',', ';', ']', '}']);
+            let code = name_ends_quoted.is_empty()
+                && (rest.starts_with(['+', ')', ',', ';', ']', '}'])
+                    || rest.starts_with(".concat("));
             if opened.len() > DEEPEST {
                 continue;
             }
@@ -1584,6 +1585,7 @@ mod tests {
             // Code.
             "var t={password:e.password,token:t.token};n.password=r.password;f('&password='+e+'&a=1')",
             "(\"password:\"),a?t.format(\"x1y2z3\"):0",
+            r#"n="?access_token=".concat(t.access_token,"&token_type=refresh_token")"#,
             "f('-----BEGIN <KEY>'+e+'-----END <KEY>');g('MIIEowIBAAKCAQEA')",
             "-----BEGIN PUBLIC KEY-----\nMIIEowIBAAKCAQEA\n-----END PUBLIC KEY-----",
             // An address without a password, and one to fill in.
