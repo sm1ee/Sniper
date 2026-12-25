@@ -49,7 +49,7 @@ function loadFunctions(names, globals = {}) {
   // Whatever shows or leaves a finding draws the line that says what came of
   // sending it again. A fixture without that line has none.
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "clearFindingDetail"].includes(name))) {
-    names = [...new Set([...names, ...["showFindingCheck"].filter(name => !(name in globals))])];
+    names = [...new Set([...names, ...["showFindingCheck", "showFindingSending"].filter(name => !(name in globals))])];
   }
   if (names.includes("loadFindings")) context.refreshFindingCheck ??= async () => {};
   // A send says which headers were typed without a space after the colon.

@@ -13680,30 +13680,14 @@ function openFindingDetailPane() {
   if (index >= 0) keepFindingInView(index);
 }
 
+// The last finding stays on screen until this one has come, so that nothing
+// moves in between. What would act on it is off: a check of it that ends now
+// must not draw it again either.
 function renderFindingDetailLoading() {
+  state._findingCheck = null;
   setFindingDetailActionsEnabled(false);
-  showFindingCheck(null, null);
-  openFindingDetailPane();
-  if (els.findingsDetailSeverity) {
-    els.findingsDetailSeverity.className = "severity-badge";
-    els.findingsDetailSeverity.textContent = "";
-  }
-  if (els.findingsDetailCategory) els.findingsDetailCategory.textContent = "";
-  if (els.findingsDetailTitle) els.findingsDetailTitle.textContent = "Loading finding…";
-  if (els.findingsDetailDesc) els.findingsDetailDesc.textContent = "";
-  if (els.findingsReqCM) {
-    updateCodePaneCM("findingsReq", els.findingsReqCM, "Loading finding detail…", { mode: "http" });
-  } else if (els.findingsReqView) {
-    els.findingsReqView.innerHTML = '<span class="code-line code-line-empty">Loading finding detail…</span>';
-    if (els.findingsReqLines) els.findingsReqLines.textContent = "";
-  }
-  if (els.findingsResCM) {
-    updateCodePaneCM("findingsRes", els.findingsResCM, "", { mode: "http" });
-  } else if (els.findingsResView) {
-    els.findingsResView.innerHTML = "";
-    if (els.findingsResLines) els.findingsResLines.textContent = "";
-  }
-  resetFindingsSearchUi({ lineCount: 1 });
+  showFindingSending();
+  if (els.findingsDetailHide) els.findingsDetailHide.disabled = true;
 }
 
 function resetFindingsUiState() {
@@ -14392,6 +14376,7 @@ function showFindingDetail(finding, record) {
   // A finding outlives its request, but the buttons need it.
   const cleared = state._clearedFindingId === finding.id;
   setFindingDetailActionsEnabled(Boolean(finding.record_id) && !cleared);
+  if (els.findingsDetailHide) els.findingsDetailHide.disabled = false;
   openFindingDetailPane();
 
   // Header info
@@ -14582,6 +14567,7 @@ async function sendFindingAgain({ id, title }, sessionId, once = "") {
 function showFindingSending() {
   const isSending = Boolean(state._findingsSending?.has(state._findingCheck?.finding.id));
   const { findingsDetailRetest: button, findingsDetailJump: jump } = els;
+  if (!button) return;
   button.disabled = isSending || jump.disabled;
   for (const name of ["is-working", "is-working-shown"]) button.classList.toggle(name, isSending);
 }

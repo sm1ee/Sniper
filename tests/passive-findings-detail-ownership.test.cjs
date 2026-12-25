@@ -22,7 +22,7 @@ function fixture() {
   const els = Object.fromEntries([
     "findingsBody", "findingsDetailPanel", "findingsDetailContent",
     "findingsDetailTitle", "findingsDetailCategory", "findingsDetailSeverity", "findingsDetailDesc",
-    "findingsDetailJump", "findingsDetailClose", "findingsReqView", "findingsResView",
+    "findingsDetailJump", "findingsDetailHide", "findingsDetailClose", "findingsReqView", "findingsResView",
   ].map(name => [name, element()]));
   els.findingsBody.querySelector = selector => selector === ".history-row.selected"
     ? rows.find(row => row.classList.contains("selected"))
@@ -152,10 +152,28 @@ for (const transition of ["close", "session reset"]) {
   }
 }
 
+// Each row on the way down the list emptied the pane for a moment, and its
+// lower half jumped.
+test("the last finding stays until the next one has come, with its buttons off", async () => {
+  const f = fixture();
+  f.click(); await f.finishLatest("first");
+  f.state._findingCheck = { finding: { id: "a" } };
+  const shown = f.snapshot();
+  const reading = f.click("b");
+  assert.equal(f.state._findingCheck, null, "a check of it that ends now draws nothing");
+  const { recordId, disabled, selected, highlighted, ...screen } = f.snapshot();
+  assert.deepEqual({ ...shown, ...screen }, shown, "nothing on screen has changed");
+  assert.deepEqual([recordId, disabled, selected, highlighted], [undefined, true, "b", ["b"]]);
+  assert.equal(f.els.findingsDetailHide.disabled, true, "Hide is for the finding that is not here yet");
+  await f.finishLatest("second"); await reading;
+  assert.equal(f.els.findingsDetailTitle.textContent, "second");
+  assert.equal(f.els.findingsDetailHide.disabled, false);
+});
+
 for (const transaction of ["available", "non-OK", "fetch rejection", "JSON rejection"]) {
   test(`actual row click keeps ordinary detail with ${transaction} transaction`, async () => {
     const f = fixture(), reading = f.click();
-    assert.equal(f.els.findingsDetailTitle.textContent, "Loading finding…");
+    assert.equal(f.els.findingsDetailTitle.textContent, "", "nothing says that it loads");
     assert.equal(f.els.findingsDetailJump.disabled, true);
     assert.equal(f.els.findingsDetailJump.dataset.recordId, undefined);
     f.requests[0].resolve(f.response(f.finding("ordinary"))); await tick();
@@ -244,7 +262,7 @@ for (const revisit of [false, true]) {
       const f = fixture(), old = await pauseRead(f, "finding JSON");
       f.click(revisit ? "a" : "b");
       const before = f.snapshot(), count = f.requests.length;
-      assert.equal(before.title, "Loading finding…");
+      assert.equal(before.title, "");
       assert.equal(before.disabled, true);
       await old.settle(outcome);
       assert.deepEqual(f.snapshot(), before); assert.equal(f.requests.length, count);
