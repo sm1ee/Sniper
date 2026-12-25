@@ -731,7 +731,9 @@ the data and the third does not: "Anybody can read it at /me;<name>.css". When t
 gets it too no cache is needed, so it is **Unclear**: "Open to anybody under this form".
 `X-Cache: HIT` proves nothing, as a sign-in page can be kept too. The first endpoint of
 each first part of the path takes up to 17 requests, and the others there get only the
-forms that brought the data. The line in the dialog counts the most it can be.
+forms that it does not rule out: a form whose answer says too little to judge is asked
+again. Where all are ruled out, the pointer over the dash says so. The line in the dialog
+counts the most it can be.
 
 A hit leaves a copy of the page in the cache under its random name, so use a test
 account.

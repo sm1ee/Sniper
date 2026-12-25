@@ -314,6 +314,62 @@ async fn the_next_endpoints_get_the_forms_that_brought_the_page() {
         .all(|row| row.cache.as_ref().is_some_and(refused)));
 }
 
+/// The first one is asked first: one request starts at a time.
+async fn check_in_turn(app: &App, requests: &[Uuid]) -> AccessCheck {
+    let delay = json!({ "min_ms": 20, "max_ms": 20 });
+    let asked = json!({
+        "requests": requests, "signed_out": true, "through_cache": true, "delay": delay,
+    });
+    app.check(asked).await
+}
+
+#[tokio::test]
+async fn an_answer_that_says_little_teaches_the_next_endpoints_nothing() {
+    fn with_an_empty_list(path: &str, signed_in: bool) -> (u16, String) {
+        match percent_decode(path).split(';').next() {
+            Some("/api/news") if signed_in => (200, json!({ "items": [] }).to_string()),
+            _ => up_to_a_semicolon(path, signed_in),
+        }
+    }
+    let (app, _) = serve(by_ending, with_an_empty_list).await;
+    let ids = [
+        walk(&app, "/api/news", ("x-cache", "MISS")).await,
+        walk(&app, "/api/me", ("x-cache", "MISS")).await,
+    ];
+    let check = check_in_turn(&app, &ids).await;
+    let at = |path: &str| check.rows.iter().find(|row| row.path == path).unwrap();
+    let says = |path: &str| {
+        at(path)
+            .cache
+            .as_ref()
+            .map(|it| (it.verdict, it.why.clone()))
+    };
+    let nothing = "The answer says nothing".to_string();
+    assert_eq!(
+        says("/api/news"),
+        Some((Some(Verdict::Unclear), Some(nothing)))
+    );
+    assert!(at("/api/me").stands_out, "{:?}", at("/api/me"));
+}
+
+#[tokio::test]
+async fn an_endpoint_that_is_not_asked_through_a_cache_says_why() {
+    let (app, _) = serve(by_ending, own).await;
+    let ids = [
+        walk(&app, "/api/cards", ("x-cache", "MISS")).await,
+        walk(&app, "/api/me", ("x-cache", "MISS")).await,
+    ];
+    let check = check_in_turn(&app, &ids).await;
+    let of = |path: &str| {
+        let row = check.rows.iter().find(|row| row.path == path).unwrap();
+        let cache = row.cache.as_ref().unwrap_or_else(|| panic!("{row:?}"));
+        (cache.verdict, cache.why.as_deref())
+    };
+    assert_eq!(of("/api/cards"), (Some(Verdict::Refused), Some(NO_FORM)));
+    let why = "Not asked: no form of another address in /api brought its page";
+    assert_eq!(of("/api/me"), (None, Some(why)));
+}
+
 #[tokio::test]
 async fn it_is_there_where_http_shows_a_cache() {
     let (app, asked) = serve(by_ending, own).await;

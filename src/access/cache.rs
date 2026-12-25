@@ -154,8 +154,8 @@ impl Caches {
 
 // ── The run ──
 
-/// The forms that brought the account's page, by the place and the first part of
-/// the path. None until an endpoint there was asked in all of them.
+/// The forms that brought the account's page or may have, by the place and the
+/// first part of the path. None until an endpoint there was asked in all of them.
 #[derive(Default)]
 pub(super) struct Learned(Mutex<HashMap<(String, String), Arc<AsyncMutex<Option<Vec<Form>>>>>>);
 
@@ -169,7 +169,7 @@ const NO_SIGN: &str = "Nothing shows that it was the cache";
 impl Run {
     /// Asks for the owner's page in each form, and then for the same address
     /// signed out. The first endpoint of a part of the path is asked in all of
-    /// them, and the others in those that brought the page there.
+    /// them, and the others in those that it does not rule out.
     pub(super) async fn ask_the_cache(
         &self,
         endpoint: &Endpoint,
@@ -182,6 +182,15 @@ impl Run {
         let learned = Arc::clone(self.learned.0.lock().unwrap().entry(part).or_default());
         let mut learned = learned.lock().await;
         let forms = learned.clone().unwrap_or(forms);
+        if forms.is_empty() && learned.is_some() {
+            let part = first_part(&endpoint.asks.path);
+            return Some(AccessAnswer {
+                why: Some(format!(
+                    "Not asked: no form of another address in /{part} brought its page"
+                )),
+                ..AccessAnswer::default()
+            });
+        }
         let mut owner = request.clone();
         owner.headers.retain(|it| !asks_for_a_fresh_one(it));
         let mut nobody = owner.clone();
@@ -189,6 +198,7 @@ impl Run {
         let put = put_as(state, &self.session, &mut nobody, None, place);
         put.await.ok()?;
         let source = endpoint.request;
+        let is_unclear = |it: &AccessAnswer| it.verdict == Some(Verdict::Unclear);
         let (mut brought, mut answer) = (Vec::new(), None);
         for form in forms {
             // Whoever knows the address can read the page, so nobody may guess it.
@@ -200,6 +210,15 @@ impl Run {
                 return Some(given);
             }
             if given.verdict != Some(Verdict::Same) {
+                // An answer that says little, or a server that fails, is no word
+                // about this form for the others.
+                if !is_kept(&given) {
+                    brought.push(form);
+                }
+                if is_unclear(&given) && matches!(given.status, Some(200..=299)) {
+                    answer = answer.filter(is_unclear).or(Some(given));
+                    continue;
+                }
                 answer.get_or_insert(AccessAnswer {
                     verdict: Some(Verdict::Refused),
                     why: Some(NO_FORM.to_string()),
@@ -223,7 +242,6 @@ impl Run {
             if is_kept(&got) {
                 got.verdict = Some(Verdict::Refused);
             }
-            let is_unclear = |it: &AccessAnswer| it.verdict == Some(Verdict::Unclear);
             answer = answer.filter(is_unclear).or(Some(got));
         }
         learned.get_or_insert(brought);
