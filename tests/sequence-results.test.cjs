@@ -36,7 +36,7 @@ function fixture({ definitions = [definition("a"), definition("b")] } = {}) {
     readApiErrorMessage: async () => "gone",
     fetch: (url) => new Promise((resolve) => replies.push({ url, answer: (body) => resolve({ ok: true, json: async () => body }) })),
   });
-  return { c, state, replies, html: (id) => document.getElementById(id).innerHTML, text: (id) => document.getElementById(id).textContent };
+  return { c, state, replies, html: (id) => document.getElementById(id).innerHTML };
 }
 
 test("a step's result leads to its request, and an unsent step does not", () => {
@@ -45,9 +45,13 @@ test("a step's result leads to its request, and an unsent step does not", () => 
   f.c.renderSequenceRuns();
   assert.match(f.html("sequenceRunResultsBody"), /<tr class="history-row" data-transaction-id="tx-1">/);
   assert.match(f.html("sequenceRunResultsBody"), /<button type="button" class="seq-select">GET \/a<\/button>/);
-  assert.equal(f.text("sequenceRunMeta"), "Login <1> · Completed", "a run of another sequence says which");
+  assert.equal(f.html("sequenceRunMeta"), "Login &lt;1&gt;", "a run of another sequence says which");
   f.state.selectedSequenceId = "a"; f.c.renderSequenceRuns();
-  assert.equal(f.text("sequenceRunMeta"), "Completed");
+  assert.equal(f.html("sequenceRunMeta"), "", "a run that completed has nothing to say");
+  for (const [status, said] of [["failed", '<span class="sequence-run-failed">Failed</span>'], ["other", "Unknown"]]) {
+    f.state.sequenceRunResult = { ...run("run-1"), status }; f.c.renderSequenceRuns();
+    assert.equal(f.html("sequenceRunMeta"), said);
+  }
 
   f.state.sequenceRunResult = run("run-2", { transaction_id: null, status: null, error: "Host <b> is missing" });
   f.c.renderSequenceRuns();
@@ -71,7 +75,7 @@ test("a past run comes back into Results", async () => {
   await shown;
   assert.equal(f.state.sequenceRunResult.id, "run-1");
   assert.match(f.html("sequencePastRunsBody"), /<tr class="history-row selected" data-run-id="run-1">/);
-  assert.match(f.html("sequencePastRunsBody"), /<td>Failed<\/td>/);
+  assert.match(f.html("sequencePastRunsBody"), /<td><span class="sequence-run-failed">Failed<\/span><\/td>/);
 });
 
 test("a past run that arrives late does not replace what is shown now", async () => {

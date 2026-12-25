@@ -26293,8 +26293,9 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
   renderSequenceRuns();
 }
 
+// A run that completed has nothing to say.
 function sequenceRunStatusLabel(status) {
-  return status === "completed" ? "Completed" : status === "failed" ? "Failed" : "Unknown";
+  return status === "completed" ? "" : status === "failed" ? '<span class="sequence-run-failed">Failed</span>' : "Unknown";
 }
 
 function renderSequenceRuns() {
@@ -26306,8 +26307,8 @@ function renderSequenceRuns() {
   const own = state.sequencePastRuns.filter((past) => past.sequence_id === openId);
   const known = new Set(state.sequenceDefinitions.map((def) => def.id));
   const named = state.sequencePastRuns.filter((past) => past.sequence_id !== openId && !(openId && known.has(past.sequence_id)));
-  document.getElementById("sequenceRunMeta").textContent = run
-    ? `${run.sequence_id === openId ? "" : `${sequenceDisplayName(run.sequence_name)} · `}${sequenceRunStatusLabel(run.status)}` : "";
+  document.getElementById("sequenceRunMeta").innerHTML = run
+    ? [run.sequence_id === openId ? "" : escapeHtml(sequenceDisplayName(run.sequence_name)), sequenceRunStatusLabel(run.status)].filter(Boolean).join(" · ") : "";
   document.getElementById("sequenceRunResultsBody").innerHTML = run
     ? run.step_results.map((sr, i) => {
         const label = escapeHtml(sr?.label || `Step ${i + 1}`);

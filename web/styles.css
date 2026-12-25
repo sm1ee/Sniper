@@ -5576,7 +5576,8 @@ body.pane-resizing-y {
   color: var(--text-soft);
   overflow-wrap: anywhere;
 }
-.sequence-step-error { color: var(--danger); }
+.sequence-step-error,
+.sequence-run-failed { color: var(--danger); }
 
 .fuzzer-results-card {
   min-height: 180px;
