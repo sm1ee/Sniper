@@ -24,7 +24,7 @@ test("a text field's line breaks get their endings back", () => {
 const field = (value) => ({ value, attributes: {}, setAttribute(name, set) { this.attributes[name] = set; } });
 const note = () => ({ textContent: "", hidden: true, classList: { toggle(_name, on) { this.owner.hidden = on; } } });
 function card(text) {
-  const parts = { ".step-request-text": field(text), ".step-target": note(), ".step-target-text": { textContent: "" }, ".step-unset": note() };
+  const parts = { ".step-scheme": { value: "" }, ".step-request-text": field(text), ".step-target": note(), ".step-target-text": { textContent: "" }, ".step-unset": note() };
   for (const part of Object.values(parts)) if (part.classList) part.classList.owner = part;
   return { parts, querySelector: (selector) => parts[selector] || null, querySelectorAll: () => [] };
 }
@@ -161,4 +161,22 @@ test("steps that are not saved yet count too", async () => {
   await askToDeleteSequence("a");
   assert.deepEqual(deleted, []);
   assert.deepEqual(asked, ['Delete "Login" and its 1 step?']);
+});
+
+// A step of an HTTP server went out over HTTPS, and nothing on the screen said so.
+test("a step written by hand shows its scheme, and goes by the one that is chosen", () => {
+  const raw = "GET / HTTP/1.1\nHost: example.com:8080\n\n";
+  const f = fixture([{ id: "1", label: "", request: { raw, scheme: "https", host: "example.com:8080" }, target: null, extractions: [] }], [raw]);
+  const [step] = f.state.editingSequence.steps, scheme = f.cards[0].parts[".step-scheme"];
+  f.context.renderSequenceStepNotes();
+  assert.equal(scheme.value, "https");
+  scheme.value = "http";
+  f.context.syncSequenceStepFromDom();
+  assert.deepEqual([step.request.scheme, step.target, scheme.value], ["http", null, "http"]);
+  step.target = { scheme: "http", host: "other.example.com", port: "80" };
+  f.context.renderSequenceStepNotes();
+  scheme.value = "https";
+  f.context.syncSequenceStepFromDom();
+  assert.deepEqual({ ...step.target }, { scheme: "https", host: "other.example.com", port: "443" });
+  assert.equal(f.cards[0].parts[".step-target-text"].textContent, "Connects to https://other.example.com");
 });

@@ -79,7 +79,7 @@ function loadFunctions(names, globals = {}) {
   if (names.includes("renderSequencePanel") && !names.includes("keepSequencePaste")) names = [...names, "keepSequencePaste"];
   if (names.includes("renderSequencePanel") || names.includes("syncSequenceStepFromDom")) {
     names = [...new Set([...names, "sequenceShownText", "sequenceStoredText", "rawRequestWithBinaryBody", "rawRequestWithBase64Body", "withLineEndingsOf", "renderSequenceStepNotes", "sequenceTargetOrigin",
-      "followSequenceStepEdit", "urlTargetOfEdit", "requestUrlTarget"])];
+      "followSequenceStepEdit", "setSequenceStepScheme", "defaultHttpPortForScheme", "urlTargetOfEdit", "requestUrlTarget"])];
   }
   if (["resetFuzzer", "confirmFuzzerReset"].some(name => names.includes(name))) names = [...new Set([...names, "openedFuzzerBase"])];
   if (names.includes("updateFuzzerRequestText")) {

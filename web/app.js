@@ -25732,6 +25732,8 @@ function renderSequenceStepNotes() {
     const unsetNote = card.querySelector(".step-unset");
     if (!step || !targetNote || !unsetNote) return;
     const { target, request } = step;
+    const scheme = card.querySelector(".step-scheme");
+    if (scheme) scheme.value = target?.scheme || request?.scheme || "https";
     const origin = target ? sequenceTargetOrigin(target.scheme, `${target.host}:${target.port}`) : "";
     targetNote.classList.toggle("hidden", !origin || origin === sequenceTargetOrigin(request?.scheme, request?.host));
     card.querySelector(".step-target-text").textContent = `Connects to ${origin}`;
@@ -25741,6 +25743,16 @@ function renderSequenceStepNotes() {
     unsetNote.textContent = `No earlier step sets ${unset.map((name) => `{{${name}}}`).join(", ")}`;
     for (const rule of step.extractions || []) known.add(String(rule.variable_name || "").trim());
   });
+}
+
+// The scheme of a step that is written by hand, which its text does not say.
+function setSequenceStepScheme(step, scheme) {
+  const { target, request } = step, before = target?.scheme || request.scheme;
+  if (scheme === before) return;
+  request.scheme = scheme;
+  if (!target) return;
+  if (String(target.port) === defaultHttpPortForScheme(before)) target.port = defaultHttpPortForScheme(scheme);
+  target.scheme = scheme;
 }
 
 // Another Host is asked of the server the captured request went to. A step
@@ -25801,6 +25813,8 @@ function syncSequenceStepFromDom({ allowInvalidRequests = false } = {}) {
     if (!step) return;
     const labelInput = card.querySelector(".step-label");
     if (labelInput) step.label = labelInput.value;
+    const scheme = card.querySelector(".step-scheme")?.value;
+    if (scheme) setSequenceStepScheme(step, scheme);
     const reqTextarea = card.querySelector(".step-request-text");
     if (reqTextarea) {
       const previousText = step.request_text ?? buildEditableRawRequest(step.request);
@@ -26301,8 +26315,9 @@ function renderSequencePanel({ focusExtractionStepId = null } = {}) {
       }).join("");
 
       return `<div class="sequence-step-card" data-step-idx="${idx}" data-step-id="${escapeHtml(step.id)}">
-        <div class="step-header">
+        <div class="step-header${step.source_transaction_id ? "" : " with-scheme"}">
           <span class="step-number">#${idx + 1}</span>
+          ${step.source_transaction_id ? "" : `<select class="step-scheme" aria-label="Step ${idx + 1} scheme"><option value="https">HTTPS</option><option value="http">HTTP</option></select>`}
           <input class="step-label" value="${escapeHtml(step.label)}" placeholder="Step label" aria-label="Step ${idx + 1} label" />
           <button class="step-move" type="button" data-move-step="${idx}" data-move-direction="-1" title="Move step ${idx + 1} up" aria-label="Move step ${idx + 1} up" aria-disabled="${idx === 0}">&uarr;</button>
           <button class="step-move" type="button" data-move-step="${idx}" data-move-direction="1" title="Move step ${idx + 1} down" aria-label="Move step ${idx + 1} down" aria-disabled="${idx === editing.steps.length - 1}">&darr;</button>
