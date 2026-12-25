@@ -7111,12 +7111,6 @@ button.utility-button.replay-tab-add {
   flex: 0 1 auto;
 }
 
-/* The arrows of the history and Follow come past the address, which gives them
-   their room: Send and the first fields stay where they are. */
-.replay-toolbar-actions:not(:has(> :not([hidden], .hidden))) {
-  display: none;
-}
-
 .replay-toolbar-actions .primary-action,
 .replay-toolbar-actions .secondary-action {
   min-height: var(--control-h);
@@ -8423,6 +8417,17 @@ button.utility-button.replay-tab-add {
 
 .replay-panel-toolbar p {
   margin: 0;
+}
+
+/* The tabs start at the title. Fields, Render and Changes come and go at their
+   free end, and Follow at the edge, so that no tab moves. */
+.replay-panel-toolbar .view-tabs {
+  margin-right: auto;
+}
+
+/* A pixel taller than the tabs, which would move the response under it. */
+.replay-panel-toolbar .accent-action {
+  margin-block: -1px;
 }
 
 .replay-workbench > .panel-card {

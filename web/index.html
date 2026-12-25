@@ -1184,9 +1184,8 @@
               </div>
             </div>
             <div class="replay-toolbar-actions">
-              <button class="secondary-action replay-history-button" id="replayBackButton" type="button" aria-label="Previous replay history" hidden>&lt;</button>
-              <button class="secondary-action replay-history-button" id="replayForwardButton" type="button" aria-label="Next replay history" hidden>&gt;</button>
-              <button class="accent-action hidden" id="replayFollowRedirectButton" type="button">Follow</button>
+              <button class="secondary-action replay-history-button keeps-place" id="replayBackButton" type="button" aria-label="Previous replay history" hidden>&lt;</button>
+              <button class="secondary-action replay-history-button keeps-place" id="replayForwardButton" type="button" aria-label="Next replay history" hidden>&gt;</button>
             </div>
           </header>
 
@@ -1222,7 +1221,6 @@
             <section class="panel-card">
               <header class="panel-toolbar replay-panel-toolbar">
                 <h2>Response</h2>
-                <p class="inline-copy replay-response-copy" id="replayResponseMeta"></p>
                 <div class="view-tabs">
                   <button class="replay-view-tab active" data-replay-target="response" data-replay-view="pretty">Pretty</button>
                   <button class="replay-view-tab" data-replay-target="response" data-replay-view="raw">Raw</button>
@@ -1234,6 +1232,8 @@
                     <button class="view-tab replay-changes-caret" id="replayChangesMenu" type="button" aria-haspopup="menu" aria-label="Compare with" title="Compare with" hidden>▾</button>
                   </span>
                 </div>
+                <p class="inline-copy replay-response-copy" id="replayResponseMeta"></p>
+                <button class="accent-action hidden" id="replayFollowRedirectButton" type="button">Follow</button>
               </header>
               <div class="replay-sign-in-line hidden" id="replaySignInLine" role="status">
                 <span id="replaySignInText"></span>

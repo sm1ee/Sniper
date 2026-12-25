@@ -261,7 +261,7 @@ test("the marks stay until the text is another", () => {
 test("the page has the button over the response, and the script before app.js", () => {
   const read = (name) => fs.readFileSync(path.join(__dirname, "..", name), "utf8");
   const html = read("web/index.html"), app = read("web/app.js");
-  const response = html.slice(html.indexOf('id="replayResponseMeta"'), html.indexOf('id="replayResponseCM"'));
+  const response = html.slice(html.indexOf('data-replay-target="response"'), html.indexOf('id="replayResponseCM"'));
   assert.match(response, /id="replayChanges" hidden/);
   assert.match(response, /id="replayChangesButton"[^>]*aria-pressed="false"[^>]*>Changes</);
   assert.match(response, /id="replayChangesMenu"[^>]*aria-haspopup="menu"/);
