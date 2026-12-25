@@ -17,7 +17,7 @@ const FINDINGS = Object.freeze([
 ]);
 
 function fixture({ show = true, color = "severity", colorTags = [] } = {}) {
-  // HTTP's Findings pill and the Findings tab's Mark in HTTP show one setting.
+  // Mark findings in HTTP's menu and Mark in HTTP in that of Findings show one setting.
   const pills = { httpFindingsToggle: toggleButton(!show), findingsHistoryToggle: toggleButton(!show) };
   const pill = pills.httpFindingsToggle;
   const reads = [], redraws = { rows: 0, panes: 0, lists: 0 };
@@ -76,7 +76,7 @@ test("a read that brings the same findings does not draw the history rows again"
 
 test("records are marked by their worst finding, in the chosen colour, only while shown", () => {
   const f = fixture();
-  assert.equal(f.pill.checked, true);
+  assert.equal(f.pill.getAttribute("aria-checked"), "true");
   assert.equal(f.redraws.rows, 1);
   const a = f.state._historyFindings.get("rec-a");
   assert.deepEqual(Array.from(a.findings, item => item.id), ["f-medium", "f-low"]);
@@ -89,7 +89,7 @@ test("records are marked by their worst finding, in the chosen colour, only whil
 
   const hidden = fixture({ show: false });
   assert.equal(hidden.state._historyFindings, null);
-  assert.equal(hidden.pill.checked, false);
+  assert.equal(hidden.pill.getAttribute("aria-checked"), "false");
   assert.equal(hidden.pills.findingsHistoryToggle.getAttribute("aria-checked"), "false");
   assert.equal(f.pills.findingsHistoryToggle.getAttribute("aria-checked"), "true");
 });

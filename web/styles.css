@@ -3500,6 +3500,12 @@ a.secondary-action {
   cursor: pointer;
 }
 
+/* Only the colors the list is filtered to; the rest are in the Filter dialog. */
+.color-tag-filter:not(:has(.active)),
+.color-dot-btn:not(.active) {
+  display: none;
+}
+
 .color-tag-filter {
   display: flex;
   align-items: center;
@@ -3518,20 +3524,15 @@ a.secondary-action {
   border-radius: 50%;
   background: none;
   cursor: pointer;
-  opacity: 0.32;
-  transition: opacity 0.15s, border-color 0.15s;
+  transition: border-color 0.15s;
 }
 
 .color-dot-btn:hover {
-  opacity: 0.7;
-}
-
-.color-dot-btn.active {
-  opacity: 1;
   border-color: var(--text-soft);
 }
 
-.color-dot-btn .color-dot {
+.color-dot-btn .color-dot,
+#filterModal .color-dot {
   width: 8px;
   height: 8px;
   min-width: 8px;

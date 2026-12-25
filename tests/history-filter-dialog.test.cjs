@@ -42,6 +42,7 @@ function fixture() {
     "filterMimeHtml", "filterMimeScript", "filterMimeJson", "filterMimeCss", "filterMimeImage", "filterMimeWebsocket", "filterMimeOther",
     "filterStatus2xx", "filterStatus3xx", "filterStatus4xx", "filterStatus5xx", "filterStatusOther",
     "filterHiddenExtensions", "filterHideBrowserRequests", "filterPort",
+    "filterColorRed", "filterColorOrange", "filterColorYellow", "filterColorGreen", "filterColorBlue", "filterColorPurple",
   ]) {
     els[key] = element();
     const input = indexSource.match(new RegExp(`<input id="${key}" type="([^"]+)"`));
@@ -64,7 +65,7 @@ function fixture() {
   const mapFilterChanges = [];
   const context = loadFunctions([
     "createDefaultFilterSettings", "openFilterModal", "closeFilterModal", "isModalVisible", "restoreModalFocus", "trapModalFocus", "getActiveModalAction",
-    "hydrateFilterForm", "applyFilterSettings", "setHistorySince", "syncColorTagFilterUI", "truncateUiSettingsText", "sanitizeHttpFilterSettings", "sanitizeHttpBooleanMap", "sanitizeHttpColorTags", "serializeHttpFilterSettings",
+    "hydrateFilterForm", "filterColorInput", "applyFilterSettings", "setHistorySince", "syncColorTagFilterUI", "truncateUiSettingsText", "sanitizeHttpFilterSettings", "sanitizeHttpBooleanMap", "sanitizeHttpColorTags", "serializeHttpFilterSettings",
     "isUiSettingsLoadSnapshot", "loadUiSettings", "retireFindingActionProgress", "invalidateFindingNavigation", "applyUiSettingsSnapshot", "updateUiSettingsServerRevision", "snapshotUiSettings", "nextUiSettingsSnapshot", "scheduleUiSettingsSave", "scheduleUiSettingsRetry", "persistUiSettings",
     "serviceMapFilterApplied", "serviceMapFilterQuery", "serviceMapFilterSummary", "describeHttpFilters", "selectedMimeTypes", "selectedStatusClasses",
   ], { refreshHistoryFindings() {},
@@ -77,7 +78,7 @@ function fixture() {
     updateDisplaySettingsReadiness() {}, hydrateDisplaySettingsForm() {},
     uiSettingsClientId: "fixture-client", uiSettingsSaveVersion: 0, uiSettingsServerRevision: 0,
     uiSettingsDirty: false, uiSettingsInFlight: false, uiSettingsSavePromise: null, uiSettingsSaveTimer: null, lastUiSettingsPayload: null,
-    HTTP_COLOR_TAG_OPTIONS: new Set(["red", "orange", "yellow", "green", "blue", "purple"]), WS_COLUMN_RULES: {},
+    HTTP_COLOR_TAG_OPTIONS: new Set(["red", "orange", "yellow", "green", "blue", "purple"]), HTTP_COLOR_TAG_ORDER: ["red", "orange", "yellow", "green", "blue", "purple"], WS_COLUMN_RULES: {},
     window: {
       setTimeout(callback) { timers.set(++timerId, callback); return timerId; },
       clearTimeout(id) { timers.delete(id); }, getComputedStyle: node => ({ visibility: node.visibility }),
@@ -128,13 +129,17 @@ test("Filter Close discards edits, and reopening restores the applied settings",
   assert.equal(f.context.uiSettingsDirty, false); assert.equal(f.refreshes.length, 0);
 });
 
-test("Filter Apply saves validated values once and preserves toolbar color tags", async () => {
+test("Filter Apply saves validated values once, with the colors of its boxes", async () => {
   const f = fixture(); f.context.openFilterModal();
   f.els.filterSearchTerm.value = "  applied  "; f.els.filterOnlyNotes.checked = false;
+  assert.equal(f.els.filterColorRed.checked, true);
+  f.els.filterColorRed.checked = false; f.els.filterColorBlue.checked = true;
   f.context.applyFilterSettings();
   assert.equal(f.els.filterModal.classList.contains("hidden"), true);
   assert.equal(f.state.filterSettings.searchTerm, "applied"); assert.equal(f.state.filterSettings.onlyNotes, false);
-  assert.deepEqual([...f.state.filterSettings.colorTags], ["red"]);
+  assert.deepEqual([...f.state.filterSettings.colorTags], ["blue"]);
+  const [red, blue] = f.els.colorTagFilter.children;
+  assert.deepEqual([red, blue].map(dot => dot.classList.contains("active")), [false, true], "the bar has the dot of the chosen one");
   assert.equal(f.refreshes.length, 1); assert.equal(f.selectionClears, 1);
   await f.context.persistUiSettings();
   assert.equal(f.writes.length, 1); assert.equal(f.writes[0].http_filter_settings.search_term, "applied");
@@ -240,8 +245,9 @@ test("a settings snapshot updates toolbar colors while preserving the open Filte
   f.context.applyUiSettingsSnapshot({ http_filter_settings: { search_term: "loaded", color_tags: ["blue"] } });
   assert.equal(f.els.filterSearchTerm.value, "new draft");
   assert.equal(red.classList.contains("active"), false); assert.equal(blue.classList.contains("active"), true);
+  // The colors are part of the draft, as the rest of the dialog is.
   f.context.applyFilterSettings();
-  assert.deepEqual([...f.state.filterSettings.colorTags], ["blue"]);
+  assert.deepEqual([...f.state.filterSettings.colorTags], ["red"]);
 });
 
 for (const action of ["Close", "backdrop", "Escape"]) {
@@ -385,7 +391,7 @@ test("Reset remains explicit for every Filter control when the initial settings 
   await finishLoad();
   assert.equal(f.els.filterSearchTerm.value, ""); assert.equal(f.els.filterOnlyNotes.checked, false);
   f.context.applyFilterSettings(); await f.context.persistUiSettings();
-  assert.deepEqual(f.writes[0].http_filter_settings, { ...defaults, color_tags: ["blue"] });
+  assert.deepEqual(f.writes[0].http_filter_settings, defaults);
 });
 
 test("closing and reopening before the initial GET discards the old Filter draft intent", async () => {
@@ -601,4 +607,11 @@ test("the search of HTTP comes first, and what is told beside it cannot move it"
   assert.deepEqual(order, [...order].sort((a, b) => a - b));
   const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
   assert.match(css, /^\.filter-facts \{[^}]*flex: 0 1 280px;[^}]*min-width: 0;/m);
+});
+
+test("the bar has a dot for a chosen color alone, and marking findings is in the ⋯", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(css, /^\.color-tag-filter:not\(:has\(\.active\)\),\n\.color-dot-btn:not\(\.active\) \{\n  display: none;/m);
+  const menu = indexSource.match(/<details class="more-menu" id="historyMore">[^]*?<\/details>/)[0];
+  assert.match(menu, /id="httpFindingsToggle" type="button" role="menuitemcheckbox" aria-checked="true"[^>]*>Mark findings</);
 });

@@ -222,21 +222,21 @@
                 <button class="switch" id="httpCaptureToggle" type="button" role="switch" aria-checked="true" aria-labelledby="httpCaptureLabel" aria-describedby="httpCaptureState"></button>
               </span>
               <div class="color-tag-filter" id="colorTagFilter">
-                <button class="color-dot-btn" data-color="red" type="button" title="Red" aria-label="Filter red"><span class="color-dot color-dot-red"></span></button>
-                <button class="color-dot-btn" data-color="orange" type="button" title="Orange" aria-label="Filter orange"><span class="color-dot color-dot-orange"></span></button>
-                <button class="color-dot-btn" data-color="yellow" type="button" title="Yellow" aria-label="Filter yellow"><span class="color-dot color-dot-yellow"></span></button>
-                <button class="color-dot-btn" data-color="green" type="button" title="Green" aria-label="Filter green"><span class="color-dot color-dot-green"></span></button>
-                <button class="color-dot-btn" data-color="blue" type="button" title="Blue" aria-label="Filter blue"><span class="color-dot color-dot-blue"></span></button>
-                <button class="color-dot-btn" data-color="purple" type="button" title="Purple" aria-label="Filter purple"><span class="color-dot color-dot-purple"></span></button>
+                <button class="color-dot-btn" data-color="red" type="button" title="Remove the red filter" aria-label="Remove the red filter"><span class="color-dot color-dot-red"></span></button>
+                <button class="color-dot-btn" data-color="orange" type="button" title="Remove the orange filter" aria-label="Remove the orange filter"><span class="color-dot color-dot-orange"></span></button>
+                <button class="color-dot-btn" data-color="yellow" type="button" title="Remove the yellow filter" aria-label="Remove the yellow filter"><span class="color-dot color-dot-yellow"></span></button>
+                <button class="color-dot-btn" data-color="green" type="button" title="Remove the green filter" aria-label="Remove the green filter"><span class="color-dot color-dot-green"></span></button>
+                <button class="color-dot-btn" data-color="blue" type="button" title="Remove the blue filter" aria-label="Remove the blue filter"><span class="color-dot color-dot-blue"></span></button>
+                <button class="color-dot-btn" data-color="purple" type="button" title="Remove the purple filter" aria-label="Remove the purple filter"><span class="color-dot color-dot-purple"></span></button>
               </div>
               <button class="scope-pill" id="httpInScopeToggle" type="button" title="Show only in-scope hosts">In scope</button>
-              <button class="scope-pill active" id="httpFindingsToggle" type="button" aria-pressed="true" title="Mark findings in the list">Findings</button>
               <button class="secondary-action" id="openFilterSettingsButton" type="button">
                 Filter
               </button>
               <details class="more-menu" id="historyMore">
                 <summary class="secondary-action" id="historyMoreButton" aria-label="More">⋯</summary>
                 <div class="context-menu more-menu-list" role="menu">
+                  <button class="context-menu-item" id="httpFindingsToggle" type="button" role="menuitemcheckbox" aria-checked="true" title="Mark findings in the list">Mark findings</button>
                   <button class="context-menu-item" id="importButton" type="button" role="menuitem" title="A HAR file, or what Burp saved with Save items">Import…</button>
                   <div class="context-menu-divider"></div>
                   <button class="context-menu-item" id="clearHistoryButton" type="button" role="menuitem" title="Remove every captured request in this session">Clear history…</button>
@@ -2176,6 +2176,16 @@
             <label class="settings-toggle"><input id="filterStatus4xx" type="checkbox" checked /><span>4xx</span></label>
             <label class="settings-toggle"><input id="filterStatus5xx" type="checkbox" checked /><span>5xx</span></label>
             <label class="settings-toggle"><input id="filterStatusOther" type="checkbox" checked /><span>Other / none</span></label>
+          </section>
+
+          <section class="filter-group">
+            <h3>Color</h3>
+            <label class="settings-toggle"><input id="filterColorRed" type="checkbox" /><span class="color-dot color-dot-red"></span><span>Red</span></label>
+            <label class="settings-toggle"><input id="filterColorOrange" type="checkbox" /><span class="color-dot color-dot-orange"></span><span>Orange</span></label>
+            <label class="settings-toggle"><input id="filterColorYellow" type="checkbox" /><span class="color-dot color-dot-yellow"></span><span>Yellow</span></label>
+            <label class="settings-toggle"><input id="filterColorGreen" type="checkbox" /><span class="color-dot color-dot-green"></span><span>Green</span></label>
+            <label class="settings-toggle"><input id="filterColorBlue" type="checkbox" /><span class="color-dot color-dot-blue"></span><span>Blue</span></label>
+            <label class="settings-toggle"><input id="filterColorPurple" type="checkbox" /><span class="color-dot color-dot-purple"></span><span>Purple</span></label>
           </section>
 
           <section class="filter-group">

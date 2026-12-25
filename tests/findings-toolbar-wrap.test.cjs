@@ -117,7 +117,7 @@ test("the wrapping toolbar retains one ordered copy of every existing control", 
   const markup = html.slice(start, end);
   assert.deepEqual([...markup.matchAll(/\bid="([^"]+)"/g)].map(match => match[1]), ids);
   for (const id of ids) assert.equal(html.split(`id="${id}"`).length - 1, 1, id);
-  // The same outlined pill buttons as HTTP's In scope and Capturing.
+  // The same outlined pill buttons as HTTP's In scope.
   for (const id of ["findingsInScopeOnly", "scannerQuickToggle"]) {
     assert.match(markup, new RegExp(`<button class="scope-pill[^"]*" id="${id}" type="button" aria-pressed="(true|false)"`));
   }

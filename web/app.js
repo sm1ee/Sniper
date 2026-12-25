@@ -1019,6 +1019,7 @@ for (const id of `
   filterSearchTerm filterRegex filterCaseSensitive filterNegativeSearch filterMimeHtml
   filterMimeScript filterMimeJson filterMimeCss filterMimeImage filterMimeWebsocket filterMimeOther
   filterStatus2xx filterStatus3xx filterStatus4xx filterStatus5xx filterStatusOther
+  filterColorRed filterColorOrange filterColorYellow filterColorGreen filterColorBlue filterColorPurple
   filterHiddenExtensions filterHideBrowserRequests filterPort colorTagFilter interceptQueueShell
   interceptQueueSelectionStatus interceptTableBody interceptDetailPanel interceptDetailTitle interceptDetailRetryButton
   interceptDetailStatus interceptRequestHighlight interceptRequestEditor interceptMeta
@@ -1884,6 +1885,8 @@ function bindEvents() {
   els.colorTagFilter.addEventListener("click", (event) => {
     const btn = event.target.closest(".color-dot-btn");
     if (!btn) return;
+    // The dot goes with its filter, and a key press must not lose its place.
+    if (document.activeElement === btn) els.openFilterSettingsButton.focus();
     toggleColorTagFilter(btn.dataset.color);
   });
 
@@ -4665,8 +4668,8 @@ function adoptExternalReplayRequest(existing, incoming) {
   return true;
 }
 
-// Toggle the history filter for one colour tag. Shared by the colour dots in
-// the toolbar and the Ctrl+Cmd+1~6 shortcuts.
+// Toggle the history filter for one colour tag. Shared by the dots of the chosen
+// colours in the toolbar and the Ctrl+Cmd+1~6 shortcuts.
 function toggleColorTagFilter(color) {
   if (!HTTP_COLOR_TAG_OPTIONS.has(color)) return;
   const button = els.colorTagFilter?.querySelector(`.color-dot-btn[data-color="${color}"]`);
@@ -13743,7 +13746,7 @@ const historyFindingEvidence = new Map();
 const historyFindingEvidencePending = new Set();
 let historyFindingEvidenceSessionId = null;
 
-// HTTP's Findings pill and the Findings tab's "Mark in HTTP" share one setting.
+// "Mark findings" in HTTP's ⋯ and "Mark in HTTP" in that of Findings share one setting.
 function toggleHistoryFindings() {
   state.httpShowFindings = !state.httpShowFindings;
   scheduleUiSettingsSave();
@@ -13752,9 +13755,9 @@ function toggleHistoryFindings() {
 }
 
 function refreshHistoryFindings() {
-  const pill = document.getElementById("httpFindingsToggle");
-  if (pill) setToggleButton(pill, Boolean(state.httpShowFindings));
-  document.getElementById("findingsHistoryToggle")?.setAttribute("aria-checked", String(Boolean(state.httpShowFindings)));
+  for (const id of ["httpFindingsToggle", "findingsHistoryToggle"]) {
+    document.getElementById(id)?.setAttribute("aria-checked", String(Boolean(state.httpShowFindings)));
+  }
   const color = state.displaySettings?.findingsColor || "severity";
   let marks = null;
   if (state.httpShowFindings && findingsData.length) {
@@ -31181,6 +31184,7 @@ function openFilterModal(target) {
   els.filterOnlyNew?.closest?.("label")?.classList.toggle("hidden", forMap);
   // The map never has them.
   els.filterHideBrowserRequests?.closest?.("label")?.classList.toggle("hidden", forMap);
+  els.filterColorRed?.closest?.("section")?.classList.toggle("hidden", forMap);
   filterSettingsReturnFocus = document.activeElement;
   filterSettingsEditedControls.clear();
   hydrateFilterForm();
@@ -32695,6 +32699,10 @@ function syncHttpCapturePill({ confirmed = false, redrawSidebar = true } = {}) {
   if (redrawSidebar && typeof renderSessionSidebar === "function") renderSessionSidebar();
 }
 
+function filterColorInput(color) {
+  return els[`filterColor${color[0].toUpperCase()}${color.slice(1)}`];
+}
+
 function hydrateFilterForm({ preserveDraft = false } = {}) {
   const filters = state.filterModalTarget === "serviceMap" ? state.serviceMapFilterSettings : state.filterSettings;
   const update = (control, value) => {
@@ -32728,6 +32736,7 @@ function hydrateFilterForm({ preserveDraft = false } = {}) {
   update(els.filterHiddenExtensions, filters.hiddenExtensions);
   update(els.filterHideBrowserRequests, filters.hideBrowserRequests);
   update(els.filterPort, filters.port);
+  for (const color of HTTP_COLOR_TAG_ORDER) update(filterColorInput(color), filters.colorTags.has(color));
   syncColorTagFilterUI();
 }
 
@@ -32783,17 +32792,18 @@ function applyFilterSettings() {
     port: els.filterPort.value.trim(),
   };
   if (state.filterModalTarget === "serviceMap") {
-    // Scope and colour tags stay with the map toggle and History's colour dots.
+    // Scope has a toggle on the map, and colour tags are HTTP's.
     state.serviceMapFilterSettings = { ...next, inScopeOnly: false, colorTags: new Set() };
     closeFilterModal();
     serviceMapFilterApplied();
     return;
   }
-  state.filterSettings = { ...next, colorTags: state.filterSettings.colorTags };
+  state.filterSettings = { ...next, colorTags: new Set(HTTP_COLOR_TAG_ORDER.filter((color) => filterColorInput(color).checked)) };
   if (els.filterOnlyNew.checked !== Boolean(historySince())) {
     setHistorySince(els.filterOnlyNew.checked ? new Date().toISOString() : "");
   }
   closeFilterModal();
+  syncColorTagFilterUI();
   syncHttpInScopePill();
   syncHttpCapturePill();
   scheduleUiSettingsSave();
