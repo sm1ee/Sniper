@@ -11194,7 +11194,8 @@ button.utility-button.replay-tab-add {
 .service-map-filter-notice { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--point-border); border-radius: 6px; color: var(--text-soft); font-size: var(--font-xs); line-height: 1.5; overflow-wrap: anywhere; }
 .service-map-endpoint-counts { font-variant-numeric: tabular-nums; }
 .service-map-api-list { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
-.service-map-api-list > .empty-copy { padding: 6px 10px; }
+.service-map-api-list:has(> .empty-copy) { border: 0; }
+.service-map-api-list > .empty-copy { padding: 6px 0; }
 .service-map-api-row { display: flex; align-items: center; gap: 10px; border: 0; border-bottom: 1px solid var(--line); width: 100%; padding: 6px 10px; color: var(--text); background: transparent; text-align: left; cursor: pointer; }
 .service-map-api-row:last-child { border-bottom: 0; }
 .service-map-api-row:hover, .service-map-api-row.selected { background: var(--point-soft); }
