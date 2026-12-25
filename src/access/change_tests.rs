@@ -627,6 +627,15 @@ fn a_change_is_told_from_what_changes_by_itself() {
 }
 
 #[test]
+fn a_time_that_is_sent_is_not_how_long_the_answer_took() {
+    let track = |length: u32| format!(r#"{{"id":7,"durationMs":{length}}}"#);
+    let (old, new) = (track(213), track(900));
+    let says = |sent: Value| judged([&old, &old, &new], &sent).0;
+    assert_eq!(says(json!({ "durationMs": 900 })), Outcome::Changed);
+    assert_eq!(says(json!({ "note": "x" })), Outcome::Unclear);
+}
+
+#[test]
 fn a_value_that_stood_there_shows_no_write() {
     let look = answered(
         200,

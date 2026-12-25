@@ -442,6 +442,8 @@ fn changes(
     let body = text(second.response.as_ref()).unwrap_or_default();
     let units: Vec<u16> = body.encode_utf16().collect();
 
+    // One that is sent is what the write is about.
+    let sends_a_time = sent.iter().any(|(name, _)| is_time_spent(name));
     let (mut changes, mut doubt) = (Vec::new(), None);
     for change in in_body(&this) {
         let is_by_itself = match &change.range {
@@ -453,7 +455,7 @@ fn changes(
             None => own.iter().any(|it| it.range.is_none()),
         };
         let lists = lists.as_ref();
-        if is_by_itself || is_time_spent(&change.at) {
+        if is_by_itself || !sends_a_time && is_time_spent(&change.at) {
             // An item of a list that is another one each time can hide it.
             let hides = lists.is_some_and(|(own, this)| {
                 let own = own.names();

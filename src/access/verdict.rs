@@ -226,20 +226,24 @@ fn is_reordered(owner: Option<&str>, other: &TransactionRecord) -> bool {
     owner.is_some() && owner == text(other.response.as_ref()).and_then(|body| read(&body))
 }
 
-/// Whether a field says how long the answer took. Two answers have the same few
-/// milliseconds often enough, so what the owner got does not show that it moves.
+/// Whether a field says how long the answer took, by the words in its name. Two
+/// answers have the same few milliseconds often enough, so what the owner got
+/// does not show that it moves. `duration` alone is how long a film is.
 pub(super) fn is_time_spent(at: &str) -> bool {
+    static SPENT: LazyLock<Regex> = LazyLock::new(|| {
+        let small = "(?:ms|msecs?|millis(?:econds)?|us|micros(?:econds)?|ns|nanos(?:econds)?)";
+        let of = "(?:response|execution|exec|processing|process|query|search|render|db)";
+        Regex::new(&format!(
+            "^(?:(?:{of}|request|server|total)?(?:time)?(?:took|elapsed|latency)(?:time)?(?:in)?\
+             (?:{small}|s|secs?|seconds)?\
+             |{of}(?:time|duration)(?:in)?(?:{small}|s|secs?|seconds)?\
+             |(?:request|server|total)(?:time|duration)(?:in)?{small}\
+             |(?:duration|timetaken)(?:in)?{small})$"
+        ))
+        .expect("a valid pattern")
+    });
     let name = at.rsplit('.').next().unwrap_or_default();
-    matches!(
-        &*plain(name),
-        "took"
-            | "elapsed"
-            | "elapsedms"
-            | "latency"
-            | "responsetime"
-            | "executiontime"
-            | "processingtime"
-    )
+    SPENT.is_match(&plain(name))
 }
 
 /// Whether a value is the token of a page or a form, by what is written beside
@@ -388,6 +392,52 @@ mod tests {
 
     use super::*;
     use crate::model::{MessageRecord, CUT_OFF_NOTE};
+
+    #[test]
+    fn a_name_says_how_long_the_answer_took_by_its_words() {
+        for name in [
+            "took",
+            "tookMs",
+            "extensions.took_ms",
+            "elapsed",
+            "elapsedMs",
+            "elapsed_time",
+            "latency",
+            "latencyMs",
+            "dbLatencyMs",
+            "durationMs",
+            "duration_ms",
+            "responseTime",
+            "response_time_ms",
+            "executionTimeMs",
+            "processingTime",
+            "queryTimeMs",
+            "serverTimeMs",
+            "timeTakenMs",
+            "totalTimeMs",
+        ] {
+            assert!(is_time_spent(name), "{name}");
+        }
+        // A film, a race, a pill, an appointment: these are the data.
+        for name in [
+            "duration",
+            "durationMinutes",
+            "runtime",
+            "totalTime",
+            "time",
+            "timeMs",
+            "lapTimeMs",
+            "taken",
+            "tookPlaceAt",
+            "requestTime",
+            "latencyBudget",
+            "total",
+            "ms",
+            "took.id",
+        ] {
+            assert!(!is_time_spent(name), "{name}");
+        }
+    }
 
     fn answer(status: u16, kind: &str, body: &[u8]) -> TransactionRecord {
         let headers = [(http::header::CONTENT_TYPE, kind.parse().unwrap())];
