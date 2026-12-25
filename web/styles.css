@@ -470,7 +470,7 @@ body[data-theme="paper"] {
   --token-info-color: #687588;
   --token-plain-color: #5c5145;
   --token-string-color: #5c5145;
-  --token-version-color: #8a8478;
+  --token-version-color: #787368;
   --point: #8e775d;
   --point-soft: rgba(142, 119, 93, 0.12);
   --point-border: rgba(142, 119, 93, 0.36);
@@ -4815,6 +4815,23 @@ input.switch-input:focus-visible {
 .token-css-selector,
 .token-css-keyword {
   color: #b89f7c;
+}
+
+/* What the editor has for them, where the colours above fade into the paper. */
+body[data-theme="paper"] :is(.token-json-boolean, .token-meta, .token-markup-meta, .token-css-selector, .token-css-keyword) {
+  color: var(--token-info-color);
+}
+
+body[data-theme="paper"] :is(.token-cookie-name, .hex-byte-modified) {
+  color: var(--danger);
+}
+
+body[data-theme="paper"] .token-cookie-sep {
+  color: var(--info);
+}
+
+body[data-theme="paper"] .token-cookie-flag {
+  color: var(--success);
 }
 
 .search-hit {
