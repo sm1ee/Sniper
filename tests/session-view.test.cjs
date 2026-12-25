@@ -48,7 +48,7 @@ test("a write names its session and nothing about where the proxy listener recor
 
 const preflight = {
   preserveActiveHttpReplayDraftBeforeSessionChange: () => true,
-  flushTargetScopeDraft: async () => true, flushMatchReplaceDraft: async () => true,
+  keepUnsavedEdits() {}, restoreUnsavedEdits() {},
   flushSequenceDraft: async () => true, flushAllPendingAnnotations: async () => {},
   flushWorkspaceState: async () => {}, cleanupWsReplayTabsBeforeStateReset: async () => {},
   canLeaveSessionAfterDraftPreflight: () => true, canReloadWorkspaceAfterSessionAction: () => true,

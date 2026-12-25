@@ -78,7 +78,7 @@ function fixture() {
   });
   // Clean initialized sessions have no drafts to flush. Keep the production
   // transition/reset and session-list adoption, omitting unrelated painters.
-  for (const name of ["flushSequenceDraftBeforeExternalSessionReload", "flushTargetScopeDraft", "flushMatchReplaceDraft"]) c[name] = async () => true;
+  for (const name of ["flushSequenceDraftBeforeExternalSessionReload", "keepUnsavedEdits", "restoreUnsavedEdits"]) c[name] = async () => true;
   for (const name of ["flushAllPendingAnnotations", "cleanupWsReplayTabsBeforeStateReset"]) c[name] = async () => {};
   for (const name of [
     "clearReplaySendInFlight", "createHistoryPagingState", "createWebsocketPagingState", "clearHistoryBackfill",

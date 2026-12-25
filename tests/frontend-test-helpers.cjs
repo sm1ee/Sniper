@@ -44,6 +44,12 @@ function loadFunctions(names, globals = {}) {
   if (names.some(name => ["renderFindingDetailLoading", "showFindingDetail", "findingsArrowNav"].includes(name))) {
     names = [...new Set([...names, ...["openFindingDetailPane", "keepFindingInView"].filter(name => !(name in globals))])];
   }
+  // A session left keeps what is unsaved in Scope, Replace and Settings. A
+  // fixture that says nothing of it has none.
+  if (names.includes("reloadSessionWorkspace") && !names.includes("keepUnsavedEdits")) {
+    context.keepUnsavedEdits ??= () => {};
+    context.restoreUnsavedEdits ??= () => {};
+  }
   // Settings asks whether sniper-cli is on PATH each time it opens.
   if (names.includes("openDisplaySettingsModal") && !names.includes("loadCliPathStatus")) context.loadCliPathStatus ??= () => {};
   // Whatever shows or leaves a finding draws the line that says what came of
@@ -133,7 +139,7 @@ function loadFunctions(names, globals = {}) {
   }
   // A refused save of the Replace rules reads them again.
   if (names.some(name => ["saveMatchReplaceRules", "saveMatchReplaceSwitch"].includes(name))) {
-    names = [...new Set([...names, "adoptNewerMatchReplaceRules"])];
+    names = [...new Set([...names, "adoptNewerMatchReplaceRules", "putRuleEditsOnTop"])];
   }
   // A page in another charset is read as text by whatever shows a body.
   if (names.some(name => ["renderBody", "prettyFormat", "responseRenderModel", "copyMessageContentForRecord",

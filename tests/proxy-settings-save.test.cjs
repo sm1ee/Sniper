@@ -449,3 +449,30 @@ test("Revert drops what was typed, and typing during a save is not part of it", 
   assert.equal(f.value("proxySettingPassthroughHosts"), "later.example.com");
   assert.equal(f.c.proxySettingsDirty(), true);
 });
+
+// They were thrown away without a word when the window showed another session.
+test("settings that were not saved are unsaved on the way back to their session, and in no other", () => {
+  const f = fixture();
+  f.c.unsavedEdits = new Map();
+  for (const name of ["keepUnsavedEdits", "restoreUnsavedEdits"]) vm.runInContext(appSource.match(new RegExp(`^function ${name}\\([^]*?^}`, "m"))[0], f.c);
+  const show = (id) => {
+    f.c.keepUnsavedEdits();
+    f.state.proxySettingsFilled = null; // As the reset does.
+    f.state.activeSession = { id };
+    f.c.renderProxySettings();
+    f.c.restoreUnsavedEdits();
+  };
+  const hosts = f.element("proxySettingPassthroughHosts");
+  f.c.renderProxySettings();
+  hosts.value = "pay.example.com";
+  show("s-2");
+  assert.equal(hosts.value, "");
+  assert.equal(f.c.proxySettingsDirty(), false);
+  // Another client saved a setting that was not touched here.
+  f.state.runtime.upstream_bypass_hosts = ["cdn.example.com"];
+  show("s-1");
+  assert.equal(hosts.value, "pay.example.com");
+  assert.equal(f.element("proxyChainBypassHosts").value, "cdn.example.com");
+  assert.equal(f.c.proxySettingsDirty(), true, "Save and Revert are there");
+  assert.equal(f.posts.length, 0);
+});

@@ -6288,8 +6288,8 @@ function canLeaveSessionAfterDraftPreflight({ externalSessionChanged = false } =
   // An editor whose save already finished can become dirty while a later phase
   // waits. Only outstanding work blocks the transition; edits acknowledged by a
   // later save are safe, even when their draft versions changed during preflight.
-  if (!state.targetScopeDirty && !state.matchReplaceDirty
-    && !(state.sequenceDirty && state.editingSequence)
+  // Scope, Replace and Settings are no work of the window's: see keepUnsavedEdits.
+  if (!(state.sequenceDirty && state.editingSequence)
     && !hasPendingWorkspaceStateSave() && !workspaceSaveConflictPending
     && !state._pendingAnnotations?.size && !state._annotationInFlight?.size) return true;
   showToast(
@@ -6325,6 +6325,57 @@ async function cleanupWsReplayTabsBeforeStateReset(options = {}) {
   }
   if (hasPendingWorkspaceStateSave()) {
     await flushWorkspaceState(options);
+  }
+}
+
+// What was typed in Scope, Replace and Capture settings and not saved, by
+// session. None of it is sent when the window shows another session: a rule
+// typed halfway would change what goes through the proxy. It is unsaved still
+// when the session is back on screen.
+const unsavedEdits = new Map();
+
+function keepUnsavedEdits() {
+  const sessionId = currentSessionId();
+  if (!sessionId) return;
+  // A load that failed has not put the last ones back yet.
+  const kept = { ...unsavedEdits.get(sessionId) };
+  if (state.targetScopeDirty) {
+    kept.scope = { patterns: state.targetScopeDraft, excluded: state.targetScopeExcludeDraft, began: state.targetScopeBegan };
+  }
+  if (state.matchReplaceDirty) {
+    kept.rules = { rules: state.matchReplaceRules, saved: state.matchReplaceSavedRules, selected: state.selectedMatchReplaceRuleId };
+  }
+  const filled = state.proxySettingsFilled;
+  if (filled && proxySettingsDirty()) {
+    kept.settings = { filled, form: [...filled].map(([input, { key }]) => [input, key, input[key]]), clearToken: state.oastTokenClearPending };
+  }
+  if (Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
+}
+
+function restoreUnsavedEdits() {
+  const { scope, rules, settings } = unsavedEdits.get(currentSessionId()) || {};
+  unsavedEdits.delete(currentSessionId());
+  // What was typed while the session loaded is newer.
+  if (scope && !state.targetScopeDirty) {
+    state.targetScopeDraft = scope.patterns;
+    state.targetScopeExcludeDraft = scope.excluded;
+    state.targetScopeDirty = scope.patterns !== formatScopePatternsText(state.runtime?.scope_patterns)
+      || scope.excluded !== formatScopePatternsText(state.runtime?.excluded_scope_patterns);
+    // A save tells by these whether the lists changed elsewhere meanwhile.
+    if (state.targetScopeDirty) state.targetScopeBegan = scope.began;
+    state.targetScopeDraftVersion = (state.targetScopeDraftVersion || 0) + 1;
+    renderTarget();
+  }
+  if (rules && !state.matchReplaceDirty) {
+    putRuleEditsOnTop(rules.rules, rules.saved, state.matchReplaceRules);
+    if (state.matchReplaceRules.some((rule) => rule.id === rules.selected)) state.selectedMatchReplaceRuleId = rules.selected;
+    renderMatchReplaceRules();
+  }
+  if (settings && !proxySettingsDirty()) {
+    for (const [input, key, value] of settings.form) input[key] = value;
+    state.proxySettingsFilled = settings.filled;
+    state.oastTokenClearPending = settings.clearToken;
+    renderProxySettings();
   }
 }
 
@@ -6533,6 +6584,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   if (cleanupBeforeReset) {
     await cleanupWsReplayTabsBeforeStateReset();
   }
+  keepUnsavedEdits();
   resetSessionScopedUiState();
   // A newer reset owns subsequent reads; an old retry must never relabel it.
   let generation = workspaceStateGeneration;
@@ -6589,6 +6641,7 @@ async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
   ]);
   if (!isCurrent()) return false;
   if (typeof reconcileInterceptQueueTab === "function") reconcileInterceptQueueTab();
+  restoreUnsavedEdits();
   connectEvents();
   renderToolPanels();
   // Reported last. The session is on screen whether or not every panel could
@@ -6627,14 +6680,6 @@ async function handleExternalSessionChanged(previousSessionId = currentSessionId
     handleSequenceActionError(error);
     return;
   }
-  if (!(await flushTargetScopeDraft(staleSessionWriteOptions))) {
-    return;
-  }
-  if (!ownsWorkspace()) return;
-  if (!(await flushMatchReplaceDraft(staleSessionWriteOptions))) {
-    return;
-  }
-  if (!ownsWorkspace()) return;
   try {
     await flushAllPendingAnnotations(staleSessionWriteOptions);
   } catch (error) {
@@ -6685,10 +6730,6 @@ async function createSession(nameInput = els.sessionSidebarCreateName, group = n
   // Another action may reload the workspace while these draft saves settle.
   // Stop before the next phase can consume that workspace's inputs or drafts.
   try {
-    const scopeSaved = await flushTargetScopeDraft();
-    if (!canContinuePreflight() || !scopeSaved) return;
-    const matchReplaceSaved = await flushMatchReplaceDraft();
-    if (!canContinuePreflight() || !matchReplaceSaved) return;
     const sequenceSaved = await flushSequenceDraft();
     if (!canContinuePreflight() || !sequenceSaved) return;
     await flushAllPendingAnnotations();
@@ -6760,10 +6801,6 @@ async function viewSessionById(id) {
   // Another action may reload the workspace while these draft saves settle.
   // Stop before the next phase can consume that workspace's inputs or drafts.
   try {
-    const scopeSaved = await flushTargetScopeDraft();
-    if (!canContinuePreflight() || !scopeSaved) return;
-    const matchReplaceSaved = await flushMatchReplaceDraft();
-    if (!canContinuePreflight() || !matchReplaceSaved) return;
     const sequenceSaved = await flushSequenceDraft();
     if (!canContinuePreflight() || !sequenceSaved) return;
     await flushAllPendingAnnotations();
@@ -9499,6 +9536,23 @@ function followMatchReplaceChange(event) {
   loadMatchReplaceRules().catch((error) => console.error(error));
 }
 
+// The rules as the server has them now, with what was edited since `before` and
+// is not saved on top. Those edits stay unsaved.
+function putRuleEditsOnTop(edited, before, rules) {
+  const edits = edited.filter((rule) => matchReplaceRuleUnsaved(rule, before));
+  const merged = rules.map((rule) => {
+    const edit = edits.find((item) => item.id === rule.id) || {};
+    const saved = before.find((item) => item.id === rule.id) || {};
+    return { ...rule, ...Object.fromEntries(Object.entries(edit)
+      .filter(([field, value]) => (value ?? null) !== (saved[field] ?? null))) };
+  });
+  state.matchReplaceRules = [...edits.filter((edit) => !rules.some((rule) => rule.id === edit.id)), ...merged];
+  state.matchReplaceSavedRules = rules.map((rule) => ({ ...rule }));
+  state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
+  state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
+  state.matchReplaceEditorSessionId = currentSessionId();
+}
+
 // After a refused save: reads the rules again, puts what is not saved yet on top
 // and says so. False where the refusal had another reason than newer rules.
 async function adoptNewerMatchReplaceRules(response, write) {
@@ -9513,20 +9567,9 @@ async function adoptNewerMatchReplaceRules(response, write) {
   if (!matchReplaceWriteIsCurrent(write)) return true;
   const before = state.matchReplaceSavedRules;
   if (JSON.stringify(rules) === JSON.stringify(before)) return false;
-  const edits = state.matchReplaceRules.filter((rule) => matchReplaceRuleUnsaved(rule, before));
-  const merged = rules.map((rule) => {
-    const edit = edits.find((item) => item.id === rule.id) || {};
-    const saved = before.find((item) => item.id === rule.id) || {};
-    return { ...rule, ...Object.fromEntries(Object.entries(edit)
-      .filter(([field, value]) => (value ?? null) !== (saved[field] ?? null))) };
-  });
-  state.matchReplaceRules = [...edits.filter((edit) => !rules.some((rule) => rule.id === edit.id)), ...merged];
-  state.matchReplaceSavedRules = rules;
   // A later switch must not go by the list that the refused saves were made of.
   state.matchReplaceSaveOwner = null;
-  state.matchReplaceDraftVersion = (state.matchReplaceDraftVersion || 0) + 1;
-  state.matchReplaceDirty = state.matchReplaceRules.some(matchReplaceRuleUnsaved);
-  state.matchReplaceEditorSessionId = write.owner.sessionId;
+  putRuleEditsOnTop(state.matchReplaceRules, before, rules);
   if (!getSelectedMatchReplaceRule()) state.selectedMatchReplaceRuleId = state.matchReplaceRules[0]?.id ?? null;
   renderMatchReplaceRules();
   showToast("The rules changed elsewhere, so nothing was saved. Review them and try again.", "error", 7000);
@@ -9578,19 +9621,6 @@ async function saveMatchReplaceRules(options = {}) {
   }
 }
 
-async function flushMatchReplaceDraft(options = {}) {
-  if (!state.matchReplaceDirty) {
-    return true;
-  }
-  try {
-    return (await saveMatchReplaceRules(options)) !== false;
-  } catch (error) {
-    console.error(error);
-    showToast(error?.message || "Could not save the Replace rule.", "error");
-    return false;
-  }
-}
-
 function formatScopePatternsText(patterns) {
   return (patterns || []).join("\n");
 }
@@ -9617,22 +9647,6 @@ function syncTargetScopeDraft(force = false) {
     if (force) {
       state.targetScopeEditorSessionId = null;
     }
-  }
-}
-
-async function flushTargetScopeDraft(options = {}) {
-  if (!state.targetScopeDirty) {
-    return true;
-  }
-  try {
-    return (await saveTargetScope({
-      ...options,
-      skipReload: true,
-    })) !== false;
-  } catch (error) {
-    console.error(error);
-    showToast(error?.message || "Could not save the scope.", "error");
-    return false;
   }
 }
 

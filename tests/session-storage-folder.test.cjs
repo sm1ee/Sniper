@@ -90,7 +90,7 @@ function fixture({ render = true } = {}) {
     workspaceSaveDirty: false, workspaceSaveTimer: null, workspaceSaveInFlight: false, workspaceSaveLoopPromise: null,
     workspaceSaveConflictPending: false, workspaceSaveConflictLatest: null, wsTranscriptSaveTimer: null,
     preserveActiveHttpReplayDraftBeforeSessionChange: () => true,
-    flushTargetScopeDraft: async () => true, flushMatchReplaceDraft: async () => true, flushSequenceDraft: async () => true,
+    keepUnsavedEdits() {}, restoreUnsavedEdits() {}, flushSequenceDraft: async () => true,
     flushAllPendingAnnotations: async () => {}, flushWorkspaceState: async () => {}, cleanupWsReplayTabsBeforeStateReset: async () => {},
     reconcileSessionsAfterActionError() { assert.fail("The synthetic activation itself succeeds"); },
     // Execute every production reset mutation; only unrelated editors/painters and

@@ -64,7 +64,7 @@ function fixture() {
     },
   });
   // Clean initialized owners have no drafts or live replay connections to flush.
-  for (const name of ["flushSequenceDraftBeforeExternalSessionReload", "flushTargetScopeDraft", "flushMatchReplaceDraft"]) c[name] = async () => true;
+  for (const name of ["flushSequenceDraftBeforeExternalSessionReload", "keepUnsavedEdits", "restoreUnsavedEdits"]) c[name] = async () => true;
   for (const name of ["flushAllPendingAnnotations", "cleanupWsReplayTabsBeforeStateReset"]) c[name] = async () => {};
   for (const name of [
     "clearReplaySendInFlight", "closeContextMenu", "clearCompareState", "createHistoryPagingState",

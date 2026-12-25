@@ -18,7 +18,7 @@ function setup({ rendered = true } = {}) {
   for (const name of [
     'replayHexTextSource', 'replayHexPageText', 'syncReplayHexPager',
     'renderReplay', 'replayRequestHexText', 'retireFindingActionProgress', 'applyWorkspaceState', 'createSession', 'viewSessionById',
-    'reloadSessionWorkspace', 'resetSessionScopedUiState', 'renderReplayClearedState',
+    'reloadSessionWorkspace', 'resetSessionScopedUiState', 'keepUnsavedEdits', 'restoreUnsavedEdits', 'renderReplayClearedState',
     'renderReplayRequestHighlight', 'renderToolPanels', 'applyReplayTargetFields',
     'setReplayTargetInputValidity', 'startHexByteEdit', 'syncReplayRequestTextFromEditor',
     'clearReplayResponseForDraftChange', 'syncReplayToolbar', 'parseEditableRawRequest',
@@ -26,9 +26,8 @@ function setup({ rendered = true } = {}) {
     'editableRequestBodyLength', 'validateRawHttpBodyFraming', 'clearReplaySendInFlight',
   ]) vm.runInContext(source(name), f.context);
   vm.runInContext(appSource.match(/^class WorkspaceSessionMismatchError[^]*?^\}/m)[0], f.context);
-  for (const name of ['flushTargetScopeDraft', 'flushMatchReplaceDraft', 'flushSequenceDraft']) {
-    f.context[name] = async () => { f.log.push(name); return true; };
-  }
+  f.context.flushSequenceDraft = async () => { f.log.push('flushSequenceDraft'); return true; };
+  f.context.proxySettingsDirty = () => false; f.context.unsavedEdits = new Map();
   for (const name of ['flushAllPendingAnnotations', 'cleanupWsReplayTabsBeforeStateReset']) {
     f.context[name] = async () => { f.log.push(name); };
   }
@@ -197,8 +196,8 @@ for (const operation of ['create','view']) {
   const {pending}=await f.start(operation);assert.equal(f.requests.length,1);assert.equal(f.old.requestBytes,bytes);assert.equal(f.old.requestOriginalBytes,original);f.succeed(0,{});assert.equal(await pending,undefined);
  });
  test(`${operation}: draft preflight and conflict retain original failure semantics`,async()=>{
-  const f=setup();f.context.flushTargetScopeDraft=async()=>false;const {pending}=await f.start(operation);assert.equal(await pending,undefined);assert.equal(f.requests.length,0);
-  f.context.flushTargetScopeDraft=async()=>true;f.context.workspaceSaveConflictPending=true;const next=await f.start(operation);assert.equal((await next.pending).name,'WorkspaceStateConflictError');assert.equal(f.requests.length,0);
+  const f=setup();f.context.flushSequenceDraft=async()=>false;const {pending}=await f.start(operation);assert.equal(await pending,undefined);assert.equal(f.requests.length,0);
+  f.context.flushSequenceDraft=async()=>true;f.context.workspaceSaveConflictPending=true;const next=await f.start(operation);assert.equal((await next.pending).name,'WorkspaceStateConflictError');assert.equal(f.requests.length,0);
  });
  test(`${operation}: failed mutation leaves editor and workspace intact`,async()=>{
   const f=setup();f.dashboard();const {pending}=await f.start(operation);f.invalid();const before=take(f);
@@ -498,8 +497,7 @@ for (const operation of ['create', 'view']) test(`${operation}: a real post-disp
 
 // Entry/preflight races are separate from post-dispatch completion races. Each
 // phase is held synthetically; the replacement uses production reset/hydration.
-const preflightPhases = ['flushTargetScopeDraft', 'flushMatchReplaceDraft', 'flushSequenceDraft',
-  'flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset'];
+const preflightPhases = ['flushSequenceDraft', 'flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset'];
 const stoppedPreflightMessage = 'Workspace changed. Check the session and try again.';
 function replacePreflightWorkspace(f, sameId = false) {
   const id = sameId ? 'session-a' : 'session-b';
@@ -540,7 +538,7 @@ for (const operation of ['create', 'view']) {
     assert.equal(await action.pending, error); assert.deepEqual(gate.calls, calls);
     assert.equal(f.requests.length, 0); assert.equal(f.toasts.length, 0); assert.equal(f.confirms.length, 0);
   });
-  for (const phase of preflightPhases.slice(0, 3)) test(`${operation}: current-owner ${phase} refusal stays a quiet stop`, async () => {
+  for (const phase of preflightPhases.slice(0, 1)) test(`${operation}: current-owner ${phase} refusal stays a quiet stop`, async () => {
     const f = setupCompletedAction(), gate = pausePreflight(f, phase), action = await f.start(operation);
     const calls = [...gate.calls]; gate.resolve(false); assert.equal(await action.pending, undefined);
     assert.deepEqual(gate.calls, calls); assert.equal(f.requests.length, 0); assert.equal(f.toasts.length, 0);
@@ -569,7 +567,7 @@ for (const operation of ['create', 'view']) {
 }
 
 function useActualScopePreflight(f) {
-  for (const name of ['flushTargetScopeDraft', 'saveTargetScope', 'postRuntimeSettings', 'formatScopePatternsText',
+  for (const name of ['saveTargetScope', 'postRuntimeSettings', 'formatScopePatternsText',
     'scopePatternLines', 'scopeLists', 'savedOver', 'changedElsewhere']) {
     vm.runInContext(source(name), f.context);
   }
@@ -582,80 +580,6 @@ function useActualScopePreflight(f) {
   vm.runInContext(binding.slice(0, binding.indexOf('\n  });') + 6), f.context);
   return value => { f.els.targetScopeEditor.value = value; input(); };
 }
-for (const operation of ['create', 'view']) {
-  test(`${operation}: actual older scope save cannot dispatch after newer Open B and consume B drafts`, async () => {
-    const f = setupCompletedAction(), input = useActualScopePreflight(f); input('example.com');
-    const older = await f.start(operation, 'session-c'), newer = await f.start('view', 'session-b');
-    for (const index of [0, 1]) {
-      assert.equal(f.requests[index].url, '/api/runtime');
-      assert.equal(JSON.parse(f.requests[index].options.body).session_id, 'session-a');
-    }
-    f.succeed(1, { scope_patterns: ['example.com'], excluded_scope_patterns: [] }); await tick();
-    assert.equal(f.requests[2].url, '/api/settings?session_id=session-b'); await f.finishReload(newer, 2);
-    f.state.activeTool = 'target'; f.context.renderToolPanels(); input('new.example.com');
-    f.els.sessionSidebarCreateName.value = 'New B name draft';
-    const before = f.retained(), cleanup = f.log.filter(name => name === 'cleanupWsReplayTabsBeforeStateReset').length;
-    f.succeed(0, { scope_patterns: ['example.com'], excluded_scope_patterns: [] }); await tick();
-    assert.equal(f.requests.length, 5, 'old action must stop before a mutation or B draft save');
-    assert.equal(await older.pending, undefined); f.assertRetained(before);
-    assert.equal(f.state.targetScopeDraft, 'new.example.com'); assert.equal(f.state.targetScopeDirty, true);
-    assert.equal(f.state.targetScopeEditorSessionId, 'session-b');
-    assert.equal(f.log.filter(name => name === 'cleanupWsReplayTabsBeforeStateReset').length, cleanup);
-    assert.equal(f.toasts.at(-1)[0], stoppedPreflightMessage);
-  });
-  test(`${operation}: real same-owner preflight saves and a waiting name edit still permit ordinary dispatch`, async () => {
-    const f = setupCompletedAction(), input = useActualScopePreflight(f); input('example.com');
-    const action = await f.start(operation); f.els.sessionSidebarCreateName.value = '  Same owner new name  ';
-    f.succeed(0, { scope_patterns: ['example.com'], excluded_scope_patterns: [] }); await tick();
-    assert.equal(f.requests[1].url, operation === 'create' ? '/api/sessions' : '/api/settings?session_id=session-b');
-    if (operation === 'create') assert.equal(JSON.parse(f.requests[1].options.body).name, 'Same owner new name');
-    await f.finishReload(action, 1); assert.equal(f.toasts.length, 0);
-    assert.equal(f.state.activeSession.id, 'session-b');
-  });
-}
-for (const operation of ['create', 'view']) test(`${operation}: an edit saved during same-owner preflight does not invalidate the dispatch version`, async () => {
-  const f = setupCompletedAction(), input = useActualScopePreflight(f); input('example.com');
-  const action = await f.start(operation), initialVersion = f.context.workspaceSaveVersion;
-  f.edit(); assert.ok(f.context.workspaceSaveVersion > initialVersion);
-  f.succeed(0, { scope_patterns: ['example.com'], excluded_scope_patterns: [] }); await tick();
-  assert.equal(f.requests[1].url, '/api/workspace-state');
-  const body = JSON.parse(f.requests[1].options.body);
-  assert.equal(body.session_id, 'session-a'); assert.equal(body.expected_active_session_id, null);
-  assert.equal(body.replay.tabs[0].request_text, 'GET /pending-action-draft HTT');
-  f.succeed(1, { session_id: 'session-a', revision: 11 }); await tick();
-  assert.equal(f.requests[2].url, operation === 'create' ? '/api/sessions' : '/api/settings?session_id=session-b');
-  await f.finishReload(action, 2); assert.equal(f.toasts.length, 0);
-  assert.equal(f.state.activeSession.id, 'session-b');
-});
-// A preserved leaf draft must also stop its real create/open caller. Otherwise
-// the old unconditional flush success would authorize the following reset.
-for (const operation of ['create', 'view']) for (const editor of ['scope', 'rules']) {
-  test(`${operation}: actual ${editor} preflight preserves an edit typed while its save waits`, async () => {
-    const f = setupCompletedAction(); let edit;
-    if (editor === 'scope') { edit = useActualScopePreflight(f); edit('example.com'); }
-    else {
-      for (const name of ['flushMatchReplaceDraft', 'saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'readMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
-      f.context.URLSearchParams = URLSearchParams; f.context.TextEncoder = TextEncoder;
-  f.context.HTTP_COLOR_TAG_OPTIONS = new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']);
-      f.state.matchReplaceRules = [{ id: 'disabled-metadata', enabled: false, description: '', scope: 'request', target: 'any', search: '', replace: '', regex: false, case_sensitive: false }];
-      f.state.selectedMatchReplaceRuleId = 'disabled-metadata'; f.state.matchReplaceEditorSessionId = 'session-a'; f.state.matchReplaceDirty = true;
-      for (const [key, value] of Object.entries({ Scope: 'request', Target: 'any', Search: '', Replace: '', Host: '', Path: '' })) f.els[`matchReplace${key}`] = { value };
-      f.els.matchReplaceRegex = { checked: false }; f.els.matchReplaceCaseSensitive = { checked: false };
-  f.els.matchReplaceReplaceEnabled = { checked: true }; f.els.matchReplaceAnnotationNote = { value: '' }; f.els.matchReplaceAnnotationColor = { value: '' };
-      edit = () => { f.els.matchReplaceCaseSensitive.checked = true; f.context.syncMatchReplaceEditor(); };
-    }
-    const action = await f.start(operation), body = JSON.parse(f.requests[0].options.body);
-    assert.equal(body.session_id, 'session-a'); edit('new.example.com'); const before = f.retained();
-    f.succeed(0, editor === 'scope' ? { scope_patterns: ['example.com'], excluded_scope_patterns: [] } : body.rules);
-    await tick(); assert.equal(f.requests.length, 1, 'no session mutation, workspace save, or retry after superseded preflight');
-    assert.equal(await action.pending, undefined); f.assertRetained(before);
-    assert.equal(f.log.includes('cleanupWsReplayTabsBeforeStateReset'), false);
-    if (editor === 'scope') { assert.equal(f.state.targetScopeDraft, 'new.example.com'); assert.equal(f.state.targetScopeDirty, true); }
-    else { assert.equal(f.state.matchReplaceRules[0].case_sensitive, true); assert.equal(f.state.matchReplaceDirty, true); }
-    assert.equal(f.toasts.length, 1); assert.match(f.toasts[0][0], /earlier save completed/);
-  });
-}
-
 function useLateMetadataEditor(f, editor) {
   if (editor === 'definition') {
     // Empty saved-definition metadata only. Use the actual existing draft marker
@@ -676,7 +600,7 @@ function useLateMetadataEditor(f, editor) {
       save: () => f.context.saveTargetScope({ skipReload: true }),
       response: () => ({ scope_patterns: [f.state.targetScopeDraft], excluded_scope_patterns: [] }) };
   }
-  for (const name of ['flushMatchReplaceDraft', 'saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'readMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
+  for (const name of ['saveMatchReplaceRules', 'adoptNewerMatchReplaceRules', 'putRuleEditsOnTop', 'matchReplaceRuleUnsaved',  'readMatchReplaceRules', 'getSelectedMatchReplaceRule', 'matchReplaceRuleAddsHeader', 'syncMatchReplaceEditor', 'matchReplaceRuleActivity', 'setMatchReplaceRuleActivity', 'canonicalMatchReplaceRule', 'matchReplaceRulesPayload', 'matchReplaceRuleActions', 'matchReplaceRuleTitle', 'getMatchReplaceSaveOwner', 'beginMatchReplaceWrite', 'matchReplaceWriteIsCurrent', 'acknowledgeMatchReplaceRules', 'finishMatchReplaceWrite', 'sessionWritePath', 'jsonArray']) vm.runInContext(source(name), f.context);
   f.context.URLSearchParams = URLSearchParams; f.context.TextEncoder = TextEncoder;
   f.context.HTTP_COLOR_TAG_OPTIONS = new Set(['red', 'orange', 'yellow', 'green', 'blue', 'purple']);
   f.context.updateMatchReplaceSaveState = () => {}; // the Save button is not under test here
@@ -749,15 +673,10 @@ async function startDraftTransition(f, operation) {
   await tick(); return { pending };
 }
 const lateDraftPhases = {
-  scope: ['flushMatchReplaceDraft', 'flushSequenceDraft', 'flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset'],
-  rules: ['flushSequenceDraft', 'flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset'],
   definition: ['flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset'],
 };
-for (const operation of ['create', 'view', 'external']) for (const editor of ['scope', 'rules', 'definition']) {
-  const phases = operation === 'external'
-    ? (editor === 'definition' ? ['flushTargetScopeDraft', 'flushMatchReplaceDraft', 'flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset']
-      : lateDraftPhases[editor].filter(phase => phase !== 'flushSequenceDraft'))
-    : lateDraftPhases[editor];
+for (const operation of ['create', 'view', 'external']) for (const editor of ['definition']) {
+  const phases = lateDraftPhases[editor];
   for (const phase of phases) test(`${operation}: ${editor} edited after its preflight during ${phase} keeps its draft`, async () => {
     const f = setupCompletedAction(), field = useLateMetadataEditor(f, editor);
     if (operation === 'external') useExternalDraftTransition(f);
@@ -780,6 +699,30 @@ for (const operation of ['create', 'view', 'external']) for (const editor of ['s
     assert.equal(f.reloads?.length || 0, 0); assert.match(f.toasts.at(-1)?.[0] || '', /unsaved.*(draft|edits)|draft.*unsaved/i);
   });
 }
+
+// A rule typed halfway went live when the window showed another session, and
+// changed what the proxy sent on.
+for (const editor of ['scope', 'rules']) test(`${editor}: what was not saved is not sent on leaving, and is unsaved on the way back`, async () => {
+  const f = setupCompletedAction(), field = useLateMetadataEditor(f, editor);
+  if (editor === 'rules') {
+    const saved = plain(f.state.matchReplaceRules);
+    f.state.matchReplaceSavedRules = plain(saved);
+    f.context.loadMatchReplaceRules = async () => { f.state.matchReplaceRules = plain(saved); f.state.matchReplaceSavedRules = plain(saved); };
+  } else f.context.renderTarget = () => { f.els.targetScopeEditor.value = f.state.targetScopeDraft; };
+  field.edit(true); const { version, ...typed } = field.snapshot(); assert.equal(typed.dirty, true);
+  if (editor === 'rules') typed.value = typed.value.map(f.context.canonicalMatchReplaceRule);
+  const there = await f.start('view', 'session-b');
+  assert.deepEqual(f.requests.map(request => request.url), ['/api/settings?session_id=session-b']);
+  await f.finishReload(there, 0, 'session-b');
+  assert.equal(f.state.matchReplaceDirty || f.state.targetScopeDirty, false, 'the other session has no part of it');
+  const from = f.requests.length, back = await f.start('view', 'session-a');
+  await f.finishReload(back, from, 'session-a');
+  const { version: later, ...now } = field.snapshot();
+  if (editor === 'rules') now.value = now.value.map(f.context.canonicalMatchReplaceRule);
+  assert.deepEqual(plain(now), plain(typed)); assert.ok(later > version);
+  assert.equal(f.requests.some(request => /match-replace|runtime/.test(request.url)), false);
+  assert.equal(f.toasts.length, 0);
+});
 
 function useLateAnnotationEditor(f) {
   for (const name of ['updateAnnotations', 'flushPendingAnnotations', 'flushAllPendingAnnotations', 'sessionWritePath']) {
@@ -832,11 +775,10 @@ for (const operation of ['create', 'view', 'external']) {
     else { assert.equal(f.requests[1]?.url, operation === 'create' ? '/api/sessions' : '/api/settings?session_id=session-b'); await f.finishReload(action, 1); }
     assert.equal(f.toasts.length, 0);
   });
-  for (const editor of ['rules', 'definition']) test(`${operation}: ${editor} edited before its own later phase is saved and permits completion`, async () => {
+  for (const editor of ['definition']) test(`${operation}: ${editor} edited before its own later phase is saved and permits completion`, async () => {
     const f = setupCompletedAction(), field = useLateMetadataEditor(f, editor);
     if (operation === 'external') useExternalDraftTransition(f);
-    // External saved-definition persistence precedes Scope; hold its own entry.
-    const phase = operation === 'external' && editor === 'definition' ? 'flushSequenceDraftBeforeExternalSessionReload' : 'flushTargetScopeDraft';
+    const phase = operation === 'external' ? 'flushSequenceDraftBeforeExternalSessionReload' : 'flushSequenceDraft';
     if (editor === 'definition') {
       vm.runInContext(source('isCurrentSequenceSession'), f.context);
       f.context.loadSequences = async () => { f.state.sequenceDefinitions = [plain(f.state.editingSequence)]; return true; };
@@ -852,7 +794,7 @@ for (const operation of ['create', 'view', 'external']) {
 }
 
 for (const operation of ['create', 'view', 'external']) {
-  for (const editor of ['scope', 'rules', 'definition']) test(`${operation}: ${editor} saved by its real preflight is not cleared after a second edit`, async () => {
+  for (const editor of ['definition']) test(`${operation}: ${editor} saved by its real preflight is not cleared after a second edit`, async () => {
     const f = setupCompletedAction(), field = useLateMetadataEditor(f, editor);
     if (operation === 'external') useExternalDraftTransition(f);
     if (editor === 'definition') {
@@ -870,7 +812,7 @@ for (const operation of ['create', 'view', 'external']) {
   test(`${operation}: a queued annotation saved by its later production drain permits completion`, async () => {
     const f = setupCompletedAction(); if (operation === 'external') useExternalDraftTransition(f);
     const edit = useLateAnnotationEditor(f);
-    const gate = holdDraftPreflight(f, operation === 'external' ? 'flushSequenceDraftBeforeExternalSessionReload' : 'flushTargetScopeDraft');
+    const gate = holdDraftPreflight(f, operation === 'external' ? 'flushSequenceDraftBeforeExternalSessionReload' : 'flushSequenceDraft');
     const action = await startDraftTransition(f, operation);
     f.state._annotationInFlight = new Set(['synthetic-note']); await edit();
     assert.equal(f.requests.length, 0); f.state._annotationInFlight.clear(); gate.release(); await tick();
@@ -1023,8 +965,7 @@ for (const kind of ['partial', 'empty', 'target', 'version']) test(`external: in
   f.succeed(0, { session_id: 'session-a', revision: 11 }); assert.equal(await action.pending, undefined);
   assert.equal(f.reloads.length, 1); assert.equal(f.requests.length, 1); assert.equal(f.toasts.length, 0);
 });
-for (const phase of ['flushSequenceDraftBeforeExternalSessionReload', 'flushTargetScopeDraft', 'flushMatchReplaceDraft',
-  'flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset']) {
+for (const phase of ['flushSequenceDraftBeforeExternalSessionReload', 'flushAllPendingAnnotations', 'flushWorkspaceState', 'cleanupWsReplayTabsBeforeStateReset']) {
   for (const kind of ['partial', 'invalid target', 'delayed hex']) test(`external: ${kind} arriving during ${phase} survives its final reset boundary`, async () => {
     const f = setupCompletedAction(); useExternalDraftTransition(f);
     if (phase === 'flushWorkspaceState') f.context.scheduleWorkspaceStateSave();
@@ -1192,18 +1133,18 @@ test('refused final preservation keeps every simultaneous invalid control and te
 });
 
 for (const operation of ['create', 'view']) test(`${operation}: ordinary new-tab navigation preserves a normalized draft after session preflight stops`, async () => {
-  const f = setupCompletedAction(), scope = useLateMetadataEditor(f, 'scope');
+  const f = setupCompletedAction(), late = useLateMetadataEditor(f, 'definition');
   const original = f.old.requestText; f.versionSelect.value = 'HTTP/2';
   const gate = holdDraftPreflight(f, 'cleanupWsReplayTabsBeforeStateReset'), action = await f.start(operation);
   assert.equal(f.requests[0]?.url, '/api/workspace-state'); f.succeed(0, { session_id: 'session-a', revision: 11 }); await tick();
-  assert.equal(gate.reached(), true); scope.edit(true); gate.release(); assert.equal(await action.pending, undefined);
+  assert.equal(gate.reached(), true); late.edit(true); gate.release(); assert.equal(await action.pending, undefined);
   assert.equal(f.requests.length, 1); const accepted = f.old.requestText;
   assert.notEqual(accepted, original); assert.equal(f.els.replayRequestHighlight.innerText, original);
   vm.runInContext(source('openBlankReplayTab'), f.context); f.context.setActiveTool = value => { f.state.activeTool = value; };
   f.context.openBlankReplayTab();
   assert.notEqual(f.state.activeReplayTabId, f.old.id); assert.equal(f.state.replayTabs.includes(f.old), true);
   assert.equal(f.old.requestText, accepted); assert.equal(f.old.httpVersionMode, 'HTTP/2');
-  assert.equal(f.state.targetScopeDirty, true); assert.equal(f.requests.length, 1);
+  assert.equal(f.state.sequenceDirty, true); assert.equal(f.requests.length, 1);
 });
 
 for (const operation of ['create', 'view', 'external']) test(`${operation}: a valid normalization captured by the common navigation helper also survives session checks`, async () => {
@@ -1230,11 +1171,11 @@ for (const invalid of [false, true]) test(`ordinary navigation with a stale owne
 });
 
 async function stoppedVersionTransition(operation, kind) {
-  const f = setupCompletedAction(), editor = useOwnedDomEditor(f, kind), scope = useLateMetadataEditor(f, 'scope');
+  const f = setupCompletedAction(), editor = useOwnedDomEditor(f, kind), late = useLateMetadataEditor(f, 'definition');
   const original = editor.get(); f.versionSelect.value = 'HTTP/2';
   const gate = holdDraftPreflight(f, 'cleanupWsReplayTabsBeforeStateReset'), action = await f.start(operation);
   assert.equal(f.requests[0]?.url, '/api/workspace-state'); f.succeed(0, { session_id: 'session-a', revision: 11 }); await tick();
-  assert.equal(gate.reached(), true); scope.edit(true); gate.release(); assert.equal(await action.pending, undefined);
+  assert.equal(gate.reached(), true); late.edit(true); gate.release(); assert.equal(await action.pending, undefined);
   assert.equal(f.requests.length, 1); const accepted = f.old.requestText; assert.notEqual(accepted, original);
   vm.runInContext(source('syncActiveHttpReplayDraftFromDom'), f.context);
   return { f, editor, original, accepted };
@@ -1249,7 +1190,7 @@ for (const operation of ['create', 'view']) for (const kind of ['legacy', 'CodeM
       assert.equal(f.context.workspaceSaveVersion, before); assert.equal(f.context.workspaceSaveDirty, false);
       assert.equal(editor.get(), original);
     }
-    assert.equal(f.requests.length, 1); assert.equal(f.state.targetScopeDirty, true);
+    assert.equal(f.requests.length, 1); assert.equal(f.state.sequenceDirty, true);
   });
   test(`${operation}: passive ${kind} sync still captures a genuinely changed source after preflight stops`, async () => {
     const { f, editor } = await stoppedVersionTransition(operation, kind), next = 'GET /passive-genuine HTT';
