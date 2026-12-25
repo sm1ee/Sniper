@@ -3560,16 +3560,17 @@ async fn a_body_that_can_hold_a_second_request_goes_once_the_person_has_seen_it(
     }
 
     // An attack with it asks as well, and says why.
-    let direct = json!({
+    let socks = json!({
         "session_id": fixture.session, "block_out_of_scope": false,
-        "upstream_proxy": { "enabled": false, "url": "" },
+        "upstream_proxy": { "enabled": true, "url": format!("socks5h://{here}") },
     });
     assert!(fixture
-        .post("/api/runtime", &direct)
+        .post("/api/runtime", &socks)
         .await
         .status()
         .is_success());
-    let run = json!({ "tab": 1, "positions": ["/§orders§"], "payloads": ["2"] });
+    // The first of the tabs over SOCKS.
+    let run = json!({ "tab": 6, "positions": ["/§orders§"], "payloads": ["2"] });
     fixture.state.agents.set_mode(fixture.session, Mode::Never);
     let refused = tools.call("fuzzer_run", run.clone()).await.unwrap_err();
     assert!(refused.contains("in Never ask nobody does"), "{refused}");
@@ -3764,6 +3765,62 @@ async fn a_body_that_can_hold_a_second_request_asks_however_it_goes() {
         "{card:?}"
     );
     assert_eq!(session.intercepts.held().await, 1);
+}
+
+/// The person was asked, and what they let through was refused at the send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_refused_at_the_send_brings_up_no_card() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    let shop = &fixture.shop;
+    let action = |operation: &str, input: Value| json!({ "operation": operation, "input": input });
+    // Whether each of the three asks: Sniper says the length in the last two.
+    for (at, (way, odd, asks)) in [
+        ("chunks", "\nTransfer-Encoding: chunked", [false; 3]),
+        ("two hosts", "\nHOST: shop.example.com", [false; 3]),
+        ("a name", "\nX-Odd : 1", [false; 3]),
+        ("a length", "\nContent-Length: 3", [false, true, true]),
+        ("nothing odd", "\nContent-Length: 4", [true; 3]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tab = at + 1;
+        let open = json!({ "url": format!("http://{shop}/orders/1") });
+        tools.call("replay_open", open).await.unwrap();
+        let text = format!("POST /orders/1 HTTP/1.1\nHost: {shop}\nX-Name: 5{odd}\n\n0\n\n\n");
+        let edit = |workspace: &mut Value| {
+            workspace["replay"]["tabs"][at]["request_text"] = json!(text);
+        };
+        fixture.save_as_the_window(edit).await;
+        let steps = json!({ "name": "Orders", "steps": [{ "tab": tab }] });
+        let saved = tools.call("sequence_save", steps).await.unwrap();
+        let id = saved.split("Its id is ").nth(1).unwrap().split('.').next();
+        // A payload that no header can have says nothing of the rest.
+        let attack = json!({
+            "tab": tab, "positions": ["X-Name: §5§"], "payloads": ["\u{e9}", "6"],
+        });
+        let calls = [
+            (
+                "action",
+                action("replay.at_once", json!({ "tab_id": tab, "count": 2 })),
+            ),
+            ("action", action("sequence.run", json!({ "id": id }))),
+            ("fuzzer_run", attack),
+        ];
+        for ((tool, call), asks) in calls.into_iter().zip(asks) {
+            if asks {
+                let _ = fixture.asked(&tools, tool, call, Answer::Skip).await;
+                continue;
+            }
+            let refused = tools.call(tool, call).await.unwrap_err();
+            assert!(
+                refused.contains("The server on this machine may be a proxy"),
+                "{way}: {refused}"
+            );
+        }
+    }
+    assert!(fixture.seen.lock().unwrap().is_empty());
 }
 
 // An edit in Intercept goes out as it is written, and so would a request in it.

@@ -864,6 +864,18 @@ async fn attack(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let (count, origin) = (plan.requests.len(), origin(&as_run(request), target));
     let requests = if count == 1 { "request" } else { "requests" };
     let sets_length = state.ui_settings.snapshot().await.auto_content_length;
+    // Refused at the send, so nobody is asked: every request, unless a payload
+    // alone is what is wrong with one.
+    if let Ok(samples) = plan.samples(request, options.url_encode, sets_length) {
+        let mut refused = Vec::new();
+        for sample in &samples {
+            let checked = check_agent_ask(state, session, sample, target, false).await;
+            refused.extend(checked.err());
+        }
+        if refused.len() == samples.len() {
+            return Err(refused[0].to_string());
+        }
+    }
     let holds_another = plan.can_hold_another(request, sets_length);
     // Pitchfork's go together, one for each position.
     let payloads = plan.payloads.iter().map(|payloads| {
@@ -964,6 +976,16 @@ async fn sequence(
             ));
         }
         sends.extend(to);
+        // What is refused at the send brings up no card. One that a response
+        // fills in is not known yet.
+        if !json!(request).to_string().contains("{{") {
+            let mut goes = as_run(request);
+            if sets_length {
+                goes.normalize_content_length();
+            }
+            let checked = check_agent_ask(state, session, &goes, target, false).await;
+            checked.map_err(|why| format!("Step {}: {why}", at + 1))?;
+        }
         let varies = request.body.contains("{{");
         holds_another |= can_hold_another_filled_in(request, varies, sets_length);
         texts.push(as_sent(
@@ -2471,6 +2493,13 @@ pub async fn read_act(
         }
         ("POST", ["replay", "at-once"]) => {
             let asked: AtOncePayload = read(body)?;
+            for AtOnceRequest {
+                request, target, ..
+            } in &asked.requests
+            {
+                let checked = check_agent_ask(state, session, request, target.as_ref(), false);
+                checked.await.map_err(|why| why.to_string())?;
+            }
             let texts = at_once_texts(&asked.requests);
             at_once(&asked, &without_values(state, session, texts).await)?
         }

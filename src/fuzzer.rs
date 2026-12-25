@@ -883,6 +883,21 @@ pub(crate) struct AttackPlan {
 }
 
 impl AttackPlan {
+    /// The template without a payload, and the first request, as they go out.
+    pub(crate) fn samples(
+        &self,
+        template: &EditableRequest,
+        url_encode: bool,
+        sets_length: bool,
+    ) -> Result<[EditableRequest; 2]> {
+        let (position, payload) = self.requests[0];
+        let payloads: Vec<_> = self.payloads[payload].iter().map(String::as_str).collect();
+        let build = |payloads: &[&str], position| {
+            build_request_with(template, payloads, position, url_encode, sets_length)
+        };
+        Ok([build(&[""], Some(usize::MAX))?, build(&payloads, position)?])
+    }
+
     /// Whether the body of a request of this can hold another. A payload can be
     /// its length, or the name of a header that says where it ends.
     pub(crate) fn can_hold_another(&self, template: &EditableRequest, sets_length: bool) -> bool {
