@@ -8589,10 +8589,6 @@ button.utility-button.replay-tab-add {
   display: none;
 }
 
-.modal-card-wide {
-  width: min(1080px, 100%);
-}
-
 /* One column of parts with a line between them, as Capture ▸ Settings reads:
    boxes side by side left holes beside the short ones. */
 .display-settings-grid {
@@ -8794,6 +8790,11 @@ button.utility-button.replay-tab-add {
   box-shadow: var(--shadow);
   overflow: hidden;
   transition: transform var(--motion);
+}
+
+/* For lines that wrap at the usual width. What has fields gets holes. */
+.modal-card-wide {
+  width: min(1080px, 100%);
 }
 
 /* Near the top, so the field stays where it is while the list gets shorter. */
@@ -10761,7 +10762,7 @@ button.utility-button.replay-tab-add {
 }
 
 /* A definite width, the way #filterSettingsModal already does it. The card's
-   `min(1080px, 100%)` resolves against a backdrop that is sized by the card, so
+   `min(720px, 100%)` resolves against a backdrop that is sized by the card, so
    it needs the content to have an intrinsic width — and a nested grid whose
    columns are minmax(0, 1fr) contributes zero, which collapsed the whole modal
    to its border. It also gives the operator the fixed width they asked for. */
