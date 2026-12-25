@@ -1025,3 +1025,55 @@ async fn a_websocket_that_fails_elsewhere_names_that_server() {
         }
     }
 }
+
+// A WebSocket tab and Recon have no row in HTTP, so each says it with its own.
+#[tokio::test]
+async fn a_websocket_tab_and_recon_say_the_server_they_were_led_to() {
+    let bench = Bench::start("led-without-a-row").await;
+    let session = bench.state.session().await;
+    for (over, scheme) in [(Over::Http, "ws"), (Over::Https, "wss")] {
+        let site = Site::start(over).await;
+        let note = format!("Connected to {}", site.addr);
+        for led in [true, false] {
+            let host = if led { "shop.example.com" } else { "127.0.0.1" };
+            let elsewhere = json!([{ "host": "shop.example.com", "server": "127.0.0.1" }]);
+            let elsewhere = json!({ "connect_elsewhere": elsewhere });
+            bench.post("/api/runtime", elsewhere).await;
+            let id = Uuid::new_v4();
+            let tab = json!({ "id": id, "scheme": scheme, "host": host, "port": site.addr.port(), "path": "/" });
+            bench.post("/api/replay/ws-connect", tab).await;
+            let tab = until(async || {
+                let tab = bench.state.ws_replay.snapshot(id).await.unwrap();
+                tab.error.is_some().then_some(tab)
+            });
+            let said = tab.await.notes.contains(&note);
+            assert_eq!(said, led, "a tab over {scheme}");
+
+            // Recon trusts no certificate of its own making.
+            if over == Over::Http {
+                let target = format!("http://{host}:{}/", site.addr.port());
+                let job = json!({ "target_url": target, "sources": ["crawler"] });
+                bench.post("/api/recon/jobs", job).await;
+                let job = until(async || {
+                    let job = session.recon.snapshot().jobs.pop().unwrap();
+                    job.finished_at.is_some().then_some(job)
+                });
+                let said = job.await.sources[0].warnings.clone();
+                let times = said.iter().filter(|warning| **warning == note).count();
+                assert_eq!(times, usize::from(led), "{said:?}");
+            }
+        }
+    }
+}
+
+async fn until<T>(ready: impl AsyncFn() -> Option<T>) -> T {
+    let found = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Some(found) = ready().await {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    found.await.expect("it comes to an end")
+}

@@ -15,8 +15,12 @@ use uuid::Uuid;
 use crate::{
     as_written::settle_upgrade,
     model::{BodyEncoding, HeaderRecord, WebSocketFrameDirection, WebSocketFrameKind},
-    proxy::{open_upstream_websocket, websocket_name_at_address},
+    proxy::{
+        connected_note, open_upstream_websocket, websocket_name_at_address,
+        UpstreamWebSocketConnectError,
+    },
     session::SessionContext,
+    upstream_proxy::led_elsewhere,
 };
 
 const MAX_WS_REPLAY_FRAMES_PER_CONNECTION: usize = 10_000;
@@ -428,7 +432,13 @@ impl WsReplayStore {
                     &proxy,
                     name,
                 );
-                match opened.await {
+                let opened = opened.await;
+                if !matches!(opened, Err(UpstreamWebSocketConnectError::Other(_))) {
+                    let led = led_elsewhere(&proxy.connect_elsewhere, &server);
+                    let note = led.as_ref().and_then(connected_note);
+                    conn.write().await.notes.extend(note);
+                }
+                match opened {
                     Ok(connected) => {
                         drop(log_in);
                         let mut ws_stream = connected.websocket().await;

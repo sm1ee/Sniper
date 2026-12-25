@@ -1262,6 +1262,11 @@ async fn crawl(
             }
         };
         successful_responses += 1;
+        let led = url.as_str().parse().ok().and_then(|uri| client.dials(&uri));
+        let note = led.as_ref().and_then(crate::proxy::connected_note);
+        if let Some(note) = note.filter(|note| !report.warnings.contains(note)) {
+            report.warnings.push(note);
+        }
         let status = response.status().as_u16();
         let (added, truncated) = session.recon.merge_with_cancel(
             id,

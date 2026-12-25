@@ -2243,9 +2243,14 @@ pub(crate) fn target_for_the_log(target: &str) -> String {
 
 /// The note of a row whose connection went to another server than it says:
 /// Connect elsewhere has one for its host.
-fn connected_note(server: &Uri) -> Option<String> {
+pub(crate) fn connected_note(server: &Uri) -> Option<String> {
     let port = target_port(server)?;
-    let server = server_authority(server.scheme_str()?, server.host()?, port);
+    let scheme = match server.scheme_str()? {
+        "wss" => "https",
+        "ws" => "http",
+        scheme => scheme,
+    };
+    let server = server_authority(scheme, server.host()?, port);
     Some(format!("Connected to {server}"))
 }
 

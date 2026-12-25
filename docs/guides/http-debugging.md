@@ -313,10 +313,10 @@ is not looked for in the list again.
 
 Only the connection changes, for all that the session sends. `Host`, the name in
 TLS and the certificate check stay those of the host, and so does the row in HTTP,
-which has a note such as `Connected to 192.0.2.10:443`. Scope is about the host
-too. A proxy chain is asked for a tunnel to the new server, for plain HTTP as well,
-and **Connect directly to** is compared with it. TCP listeners keep the target they
-have.
+which has a note such as `Connected to 192.0.2.10:8443`, as have a WebSocket tab of
+Replay and a Recon job. Scope is about the host too. A proxy chain is asked for a
+tunnel to the new server, for plain HTTP as well, and **Connect directly to** is
+compared with it. TCP listeners keep the target they have.
 
 ```bash
 sniper-cli capture connect-elsewhere set --entry app.example.com=192.0.2.10 --yes
