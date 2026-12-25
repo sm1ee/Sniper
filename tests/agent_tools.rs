@@ -3823,6 +3823,32 @@ async fn what_is_refused_at_the_send_brings_up_no_card() {
     assert!(fixture.seen.lock().unwrap().is_empty());
 }
 
+/// Gone for good, so the person reads which.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_names_the_requests_that_it_deletes() {
+    let fixture = Fixture::start().await;
+    let (tools, _messages) = fixture.agent();
+    for order in 1..=7 {
+        let path = format!("/orders/{order}?ticket={order}");
+        fixture.capture(&path).await;
+    }
+    let rows = fixture.state.session().await.store.snapshot(None).await;
+    let ids: Vec<_> = rows.iter().rev().map(|row| row.id).collect();
+    let line = |order: usize| format!("#{order} GET {}/orders/{order}\n", fixture.shop);
+    let all: String = (1..=5).map(line).collect();
+    for (ids, detail) in [
+        (&ids[..1], line(1) + "It cannot be brought back."),
+        (&ids[..], all + "and 2 more\nThey cannot be brought back."),
+    ] {
+        let delete = json!({ "operation": "capture.http.delete", "input": { "ids": ids } });
+        let (card, _) = fixture.asked(&tools, "action", delete, Answer::Skip).await;
+        let What::Allow { detail: says, .. } = card else {
+            panic!("{card:?}");
+        };
+        assert_eq!(says, detail);
+    }
+}
+
 // An edit in Intercept goes out as it is written, and so would a request in it.
 // What is refused stays held, for the person or the agent to change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -34,7 +34,7 @@ use crate::{
     match_replace::MatchReplaceRule,
     model::{
         url_as_written, BodyEncoding, EditableRequest, EditableResponse, HeaderRecord,
-        RequestTargetOverride,
+        RequestTargetOverride, TransactionRecord,
     },
     proxy::{check_agent_ask, goes_to, leads_to_this_machine},
     recheck::{Going, Plan},
@@ -2264,7 +2264,25 @@ pub async fn read_act(
         }
         ("POST", ["transactions", "select"]) => Act::free(""),
         ("DELETE", ["transactions", "selected"]) => {
-            let ids = body["ids"].as_array().map_or(0, Vec::len);
+            let chosen: Vec<_> = body["ids"].as_array().into_iter().flatten().collect();
+            let first = chosen.iter().take(5);
+            let first: Vec<Option<Uuid>> =
+                first.map(|id| Uuid::parse_str(id.as_str()?).ok()).collect();
+            let ids = chosen.len();
+            // Without the query, as in `held`.
+            let line = |record: &TransactionRecord| {
+                let path = record.path.split('?').next().unwrap_or_default();
+                let line = format!(
+                    "#{} {} {}{path}",
+                    record.sequence, record.method, record.host
+                );
+                Some(short(&line, VALUE) + "\n")
+            };
+            let named = session.store.read_without_bodies(&first, line).await;
+            let mut named: String = named.into_iter().flatten().collect();
+            if ids > first.len() {
+                named += &format!("and {} more\n", ids - first.len());
+            }
             let title = match ids {
                 0 => "Delete these requests from HTTP?".to_string(),
                 1 => "Delete 1 request from HTTP?".to_string(),
@@ -2280,7 +2298,7 @@ pub async fn read_act(
                 _ => "They cannot be brought back.",
             };
             Act::asks(title, "Delete", "Deleted requests from HTTP")
-                .detail(fields(&filter) + gone)
+                .detail(fields(&filter) + &named + gone)
                 .on("history")
         }
         ("DELETE", ["transactions"]) => Act::asks(
