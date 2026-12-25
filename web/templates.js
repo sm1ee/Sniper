@@ -227,13 +227,13 @@
     return ["critical", "high", "medium", "low"].includes(severity) ? `severity-${severity}` : "severity-info";
   }
 
+  // A scan can send nearly every template, so the column names the rest.
   function supportLabel(meta) {
     const ways = [];
     if (meta.passive_supported) ways.push("Passive");
-    if (meta.active_supported) ways.push("Scan");
     // A scan sends it only where the session has an Interactsh server.
     if (meta.active_supported && meta.oast) ways.push("OAST");
-    if (ways.length) return ways.join(" · ");
+    if (ways.length || meta.active_supported) return ways.join(" · ");
     const reason = (meta.reasons || [])[0];
     return reason ? `No: ${reason}` : "No";
   }
@@ -613,17 +613,19 @@
         severityCell.append(element("span", `severity-badge ${severityClass(meta.severity)}`, meta.severity || "unknown"));
         const nameCell = element("td");
         nameCell.append(element("div", "templates-name", meta.name || meta.id), element("div", "recon-help", meta.id));
-        const tagsCell = element("td", "templates-tags");
-        for (const tag of (meta.tags || []).slice(0, 6)) tagsCell.append(element("span", "templates-tag", tag));
-        tagsCell.title = (meta.tags || []).join(", ");
-        row.append(toggleCell, severityCell, nameCell, element("td", "", supportLabel(meta)), tagsCell);
+        const modeCell = element("td", "", supportLabel(meta));
+        modeCell.title = meta.active_supported ? "A scan can send it" : meta.passive_supported ? "Only checks captured traffic" : "";
+        const tagsCell = element("td", "templates-tags", (meta.tags || []).join(", "));
+        tagsCell.title = tagsCell.textContent;
+        row.append(toggleCell, severityCell, nameCell, modeCell, tagsCell);
         els.Rows.append(row);
       }
       const first = total ? page * PAGE_SIZE + 1 : 0;
       els.PageMeta.textContent = total ? `${first.toLocaleString()}–${Math.min(total, first + items.length - 1).toLocaleString()} of ${total.toLocaleString()}` : "";
       els.Previous.disabled = page === 0;
       els.Next.disabled = (page + 1) * PAGE_SIZE >= total;
-      els.Meta.textContent = status?.library ? `${total.toLocaleString()} ${total === 1 ? "template" : "templates"}` : "";
+      // The library says how many there are; this, how many a search leaves.
+      els.Meta.textContent = status?.library && narrowed(filters()) ? `${total.toLocaleString()} ${total === 1 ? "template" : "templates"}` : "";
       renderBulk();
       renderViews();
     }
@@ -693,11 +695,7 @@
       field(fields, "CWE", selected.cwe);
       field(fields, "Authors", selected.authors);
       field(fields, "Path", selected.path);
-      if (selected.tags?.length) {
-        const tags = element("dd");
-        for (const tag of selected.tags) tags.append(element("span", "templates-tag", tag));
-        fields.append(element("dt", "", "Tags"), tags);
-      }
+      field(fields, "Tags", selected.tags);
       els.Detail.append(fields);
       if (selected.references?.length) {
         els.Detail.append(element("h4", "", "References"));
@@ -937,7 +935,7 @@
         button.setAttribute("aria-selected", active ? "true" : "false");
       }
       for (const node of [els.Table, els.ListControls, els.ListActions, els.Meta]) node.classList.toggle("hidden", results);
-      // One page holds the whole list: the count above says it all.
+      // One page holds the whole list.
       els.Pagination.classList.toggle("hidden", results || (page === 0 && total <= PAGE_SIZE));
       for (const node of [els.ResultsTable, els.ResultsTitle, els.ResultsNote]) node.classList.toggle("hidden", !results);
     }

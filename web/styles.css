@@ -53,8 +53,6 @@
   --severity-critical: #e8a0a0;
   --severity-high: #e8b88a;
   --severity-medium: #d4c87a;
-  --severity-low: #8cc8a0;
-  --severity-info: #8a9bab;
   --ui-root-size: 12px;
   /* Every control that sits in a tool's toolbar row — pills, buttons, search
      boxes, selects — is this tall. They were 28, 29 and 30px depending on which
@@ -375,8 +373,6 @@ body[data-theme="white"] {
   --severity-critical: #9f2d2d;
   --severity-high: #9a4a12;
   --severity-medium: #7c5c0c;
-  --severity-low: #266b3f;
-  --severity-info: #3d566e;
   --bg: #efede8;
   --bg-glow: rgba(160, 140, 100, 0.06);
   --shell: #f5f3ee;
@@ -430,8 +426,6 @@ body[data-theme="paper"] {
   --severity-critical: #9f2d2d;
   --severity-high: #9a4a12;
   --severity-medium: #7c5c0c;
-  --severity-low: #266b3f;
-  --severity-info: #3d566e;
   --bg: #e6e2da;
   --bg-glow: rgba(124, 110, 90, 0.08);
   --shell: #f2ede3;
@@ -485,8 +479,6 @@ body[data-theme="snow"] {
   --severity-critical: #9f2d2d;
   --severity-high: #9a4a12;
   --severity-medium: #7c5c0c;
-  --severity-low: #266b3f;
-  --severity-info: #3d566e;
   --bg: #eaf0f4;
   --bg-glow: rgba(60, 130, 150, 0.05);
   --shell: #f1f6f9;
@@ -540,8 +532,6 @@ body[data-theme="ivory"] {
   --severity-critical: #9f2d2d;
   --severity-high: #9a4a12;
   --severity-medium: #7c5c0c;
-  --severity-low: #266b3f;
-  --severity-info: #3d566e;
   --bg: #edeee6;
   --bg-glow: rgba(90, 110, 60, 0.06);
   --shell: #f2f3ec;
@@ -595,8 +585,6 @@ body[data-theme="frost"] {
   --severity-critical: #9f2d2d;
   --severity-high: #9a4a12;
   --severity-medium: #7c5c0c;
-  --severity-low: #266b3f;
-  --severity-info: #3d566e;
   --bg: #ecedf4;
   --bg-glow: rgba(90, 80, 140, 0.05);
   --shell: #f2f2f9;
@@ -7971,16 +7959,12 @@ button.utility-button.replay-tab-add {
   background: rgba(212, 200, 122, 0.08);
 }
 
-.severity-low {
-  color: var(--severity-low);
-  border: 1px solid rgba(140, 200, 160, 0.25);
-  background: rgba(140, 200, 160, 0.08);
-}
-
+/* A box is for what must be seen. The clear border keeps the words in line. */
+.severity-low,
 .severity-info {
-  color: var(--severity-info);
-  border: 1px solid rgba(138, 155, 171, 0.2);
-  background: rgba(138, 155, 171, 0.06);
+  border: 1px solid transparent;
+  color: var(--text-dim);
+  font-weight: 400;
 }
 
 .findings-badge {
@@ -11610,15 +11594,13 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .templates-risks { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .templates-chip-toggle { position: relative; display: inline-flex; cursor: pointer; }
 .templates-chip-toggle input { position: absolute; width: 1px; height: 1px; margin: 0; opacity: 0; }
-.templates-chip-toggle span,
-.templates-tag {
+.templates-chip-toggle span {
   display: inline-flex; align-items: center; height: 18px; padding: 0 8px;
   border: 1px solid var(--line-strong); border-radius: 999px;
   color: var(--text-soft); font-size: var(--font-2xs); white-space: nowrap;
 }
 .templates-chip-toggle input:checked + span { color: var(--point-text, var(--point)); border-color: var(--point-border); background: var(--point-soft); }
 .templates-chip-toggle input:focus-visible + span { outline: 2px solid var(--info); outline-offset: 1px; }
-.templates-tag { margin-right: 4px; }
 .templates-detail-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; margin: -4px 0 10px; }
 .templates-detail-id { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); color: var(--text-dim); font-size: var(--font-xs); }
 .templates-description { margin: 0 0 12px; color: var(--text-soft); line-height: 1.5; }
@@ -11626,7 +11608,6 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .templates-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
 .templates-facts dt { color: var(--text-dim); font-size: var(--font-xs); line-height: 18px; }
 .templates-facts dd { margin: 0; line-height: 18px; overflow-wrap: anywhere; }
-.templates-facts dd .templates-tag { margin-bottom: 4px; }
 .templates-yaml-comment { color: var(--text-dim); font-style: italic; }
 /* Templates | Results, there only once a scan has results to show. */
 .templates-views { display: flex; gap: 4px; }

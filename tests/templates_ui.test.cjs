@@ -115,21 +115,22 @@ test("rows show severity as Findings do, and a box wherever a template can run",
   assert.equal(passive.children[0].children[0].type, "checkbox");
   assert.equal(passive.children[0].children[0].dataset.templateToggle, "example-passive");
   assert.equal(dns.children[0].children[0].textContent, "—");
-  assert.deepEqual(active.children[4].children.map((chip) => [chip.className, chip.textContent]),
-    [["templates-tag", "cve"], ["templates-tag", "php"]]);
+  assert.equal(active.children[4].textContent, "cve, php");
+  assert.deepEqual([active, passive, dns].map((row) => row.children[3].textContent), ["", "Passive", "No: protocol:dns"]);
+  assert.equal(active.children[3].title, "A scan can send it");
   // Turning on what the list shows applies to passive templates, so it is
   // offered only while the list shows those.
   assert.equal(els.get("#templatesEnableShown").classList.contains("hidden"), true);
   controller.dispose();
 });
 
-test("the mode says passive, scan or the first reason a template cannot run", () => {
+test("the mode says what a template does besides a scan, or the first reason it cannot run", () => {
   assert.equal(templates.supportLabel({ passive_supported: true, passive: "global" }), "Passive");
   assert.equal(templates.supportLabel({ passive_supported: true, passive: "base_url_get" }), "Passive");
   assert.equal(templates.supportLabel({ passive_supported: false, reasons: ["protocol:dns", "x"] }), "No: protocol:dns");
-  assert.equal(templates.supportLabel({ passive_supported: true, passive: "base_url_get", active_supported: true }), "Passive · Scan");
-  assert.equal(templates.supportLabel({ active_supported: true, reasons: ["randomness"] }), "Scan");
-  assert.equal(templates.supportLabel({ active_supported: true, oast: true }), "Scan · OAST");
+  assert.equal(templates.supportLabel({ passive_supported: true, passive: "base_url_get", active_supported: true }), "Passive");
+  assert.equal(templates.supportLabel({ active_supported: true, reasons: ["randomness"] }), "");
+  assert.equal(templates.supportLabel({ active_supported: true, oast: true }), "OAST");
 });
 
 test("the list filters keep their own width beside the search box", () => {
@@ -714,10 +715,12 @@ test("the list shows what is turned on, and On goes on for many at once", async 
   assert.match(f.urls.filter((url) => url.startsWith("/api/templates?")).at(-1), /enabled=true/);
   assert.doesNotMatch(f.urls.filter((url) => url.startsWith("/api/templates?")).at(-1), /support=/);
   assert.equal(f.els.get("#templatesEnableShown").classList.contains("hidden"), false, "the list is narrowed");
+  assert.match(f.els.get("#templatesMeta").textContent, /templates?$/);
   support.value = "";
   support.dispatch("change", {});
   await settle();
   assert.equal(f.els.get("#templatesEnableShown").classList.contains("hidden"), true, "the whole library");
+  assert.equal(f.els.get("#templatesMeta").textContent, "", "the library says how many there are");
 
   const search = f.els.get("#templatesSearch");
   search.value = "example";
@@ -824,7 +827,7 @@ test("a refusal reads as what the server said, not as its JSON", async () => {
   f.controller.dispose();
 });
 
-test("the detail shows tags as chips and the template highlighted", async () => {
+test("the detail shows the tags and the template highlighted", async () => {
   const items = [{ id: "example-active", name: "Example Active", severity: "high", tags: ["cve", "php"], active_supported: true,
     yaml: "id: example-active\ninfo:\n  name: Example Active" }];
   const f = await listFixture(items, () => 0, { sessionId: "s-1" });
@@ -833,7 +836,7 @@ test("the detail shows tags as chips and the template highlighted", async () => 
   const nodes = [];
   const walk = (node) => { nodes.push(node); for (const child of node.children || []) walk(child); };
   walk(f.els.get("#templatesDetail"));
-  assert.deepEqual(nodes.filter((node) => node.className === "templates-tag").map((chip) => chip.textContent), ["cve", "php"]);
+  assert.ok(nodes.some((node) => node.textContent === "cve, php"));
   const yaml = nodes.find((node) => node.className === "templates-yaml");
   const keys = [];
   const collect = (node) => { if (node.className === "token-json-key") keys.push(node.textContent); for (const child of node.children || []) collect(child); };
