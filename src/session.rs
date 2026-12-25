@@ -1400,8 +1400,7 @@ impl SessionContext {
     /// and again until one works. So what it leaves unsaved is lost in a crash:
     /// the event log says so once, and the window for as long as it lasts.
     async fn tell_unsaved_capture(&self, error: Option<&anyhow::Error>) {
-        let unsaved =
-            self.websockets_unsaved.load(Ordering::Acquire) || self.store.has_unsaved().await;
+        let unsaved = self.has_unsaved_capture().await;
         let first = {
             let mut reason = self.unsaved_reason.lock().unwrap();
             match error {
@@ -1426,6 +1425,23 @@ impl SessionContext {
                 )
                 .await;
         }
+    }
+
+    /// Whether a journal did not take a row or a frame, so that only a full save has it.
+    async fn has_unsaved_capture(&self) -> bool {
+        self.websockets_unsaved.load(Ordering::Acquire) || self.store.has_unsaved().await
+    }
+
+    /// Saves what came since a full save, for whoever cannot wait for another.
+    /// The journals have the traffic. Fails if they lack some of it.
+    pub(crate) async fn persist_since_full_save(&self) -> Result<()> {
+        let _mutation_guard = self.mutation_lock.lock().await;
+        self.settle_journals().await?;
+        anyhow::ensure!(
+            !self.has_unsaved_capture().await,
+            "captured traffic is not in the journals"
+        );
+        self.persist_state_only().await
     }
 
     pub fn unsaved_capture(&self) -> Option<String> {

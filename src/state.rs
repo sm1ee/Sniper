@@ -1976,6 +1976,16 @@ impl AppState {
                     "this session records from its own port {port}; close that port before the proxy records into it"
                 )));
             }
+            // Whatever asks for the active session waits while it is locked, each
+            // request to the main port too, and a large session takes seconds to
+            // save. So it is saved first, and under the lock only what came since.
+            // Ahead of the operation locks, which a read of the next session takes,
+            // and of the wait for proxy work: a request that came during the save
+            // would refuse the switch.
+            let current = self.session().await;
+            if current.id() != id {
+                self.persist_session_context(&current).await?;
+            }
             let operation_lock = self.session_operation_lock(id).await;
             let operation_guard = operation_lock.lock_owned().await;
             if !self.sessions.contains_session(id) {
@@ -2102,7 +2112,9 @@ impl AppState {
                         "cannot switch sessions while proxy activity is still running ({busy})"
                     );
                 }
-                self.persist_session_context(&current).await?;
+                if current.persist_since_full_save().await.is_err() {
+                    self.persist_session_context(&current).await?;
+                }
                 {
                     let mut contexts = self.session_contexts.lock().await;
                     current.was_read.store(true, Ordering::Relaxed);
@@ -7109,6 +7121,92 @@ mod tests {
         }
     }
 
+    // A request to the main port waits for whoever holds the active session, and
+    // a move held it for as long as a large session takes to save.
+    #[tokio::test]
+    async fn a_move_saves_the_old_session_before_it_locks_the_active_one() {
+        for journal_is_full in [false, true] {
+            let (data_dir, state) = activation_commit_test_state();
+            let original = state.session().await;
+            let target = state
+                .sessions
+                .create_session(Some("Synthetic target".to_owned()))
+                .unwrap();
+            let row = |path: &str| {
+                let body = path.repeat(20);
+                let request =
+                    MessageRecord::from_headers_and_body(&Default::default(), body.as_bytes(), 200);
+                TransactionRecord::http(
+                    chrono::Utc::now(),
+                    "POST".into(),
+                    "http".into(),
+                    "example.com".into(),
+                    path.into(),
+                    Some(200),
+                    1,
+                    request,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            };
+            let (before, meanwhile) = (row("/before"), row("/meanwhile"));
+            original.store.insert(before.clone()).await;
+            let (entered, resume) =
+                original.pause_next_snapshot(crate::session::SnapshotTestPhase::Prepared);
+            let switch = tokio::spawn({
+                let state = state.clone();
+                async move { state.activate_session(target.id).await }
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                state.active_session.try_read().is_ok(),
+                "the active session is locked while its file is written"
+            );
+
+            let journal = original.storage_dir().join("transactions.journal");
+            let full_disks = || crate::store::FULL_DISKS.lock().unwrap();
+            if journal_is_full {
+                full_disks().push(journal.clone());
+            }
+            original.store.insert(meanwhile.clone()).await;
+            full_disks().retain(|full| *full != journal);
+            original
+                .store
+                .update_annotations(before.id, None, Some(Some("a note".into())))
+                .await
+                .unwrap();
+            original
+                .event_log
+                .push(crate::event_log::EventLevel::Info, "synthetic", "Late", "")
+                .await;
+            resume.send(()).unwrap();
+            switch.await.unwrap().unwrap();
+            assert_eq!(state.session().await.id(), target.id);
+
+            // Another full save only for what the journal did not take.
+            assert_eq!(original.journal_replay_bytes() == 0, journal_is_full);
+            // As it is here, and as a start after a crash finds it.
+            let restarted = state.sessions.load_context_read_only(original.id());
+            for session in [original, restarted.unwrap()] {
+                assert_eq!(session.event_log.list(None).await[0].title, "Late");
+                assert_eq!(session.store.len().await, 2);
+                for sent in [&before, &meanwhile] {
+                    let kept = session.store.get(sent.id).await.unwrap();
+                    assert_eq!(kept.request.body_preview, sent.request.body_preview);
+                    let note = (sent.id == before.id).then_some("a note");
+                    assert_eq!(kept.user_note.as_deref(), note);
+                }
+            }
+            drop(state);
+            std::fs::remove_dir_all(data_dir).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn activation_commit_old_snapshot_error_never_switches_target() {
         for after in [false, true] {
@@ -7215,6 +7313,8 @@ mod tests {
             assert_eq!(state.sessions.active_session_id(), original.id());
             assert!(Arc::ptr_eq(&original, &state.session().await));
             drop(activation_guard);
+            // The save of the old session goes on without its caller.
+            drop(original.owned_persist_guard().await);
             drop(original);
             drop(state);
             std::fs::remove_dir_all(data_dir).unwrap();
