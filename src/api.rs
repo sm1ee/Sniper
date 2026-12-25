@@ -14085,7 +14085,7 @@ mod tests {
             assert_eq!(
                 detail,
                 format!(
-                    "As user B\nPATCH http://{host}/orders/7\n{{\"status\":\"cancelled\"}}\nLooks at GET http://{host}/orders/7 as user A, twice before and once after"
+                    "As user B\nPATCH http://{host}/orders/7\nCookie: sid=[hidden]\n\n{{\"status\":\"cancelled\"}}\n\nLooks at GET http://{host}/orders/7 as user A, twice before and once after"
                 )
             );
         }

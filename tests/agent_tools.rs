@@ -4465,6 +4465,53 @@ async fn a_card_of_an_edit_shows_no_value_that_signs_in() {
     }
 }
 
+/// "2 × GET …" and no more, of requests that asked the server to delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_shows_the_headers_that_decide_what_a_request_does() {
+    let fixture = Fixture::start().await;
+    fixture.capture("/orders/1002").await;
+    let (tools, _messages) = fixture.agent();
+    let shop = format!("http://{}", fixture.shop);
+    let open = |tab: &str| {
+        json!({
+            "url": format!("{shop}/orders/1002"), "method": "POST", "body": "total=1",
+            "headers": {
+                "Cookie": format!("sid={SESSION}"), "X-HTTP-Method-Override": "DELETE",
+                "X-Tab": tab, "Content-Length": "7",
+            },
+        })
+    };
+    for tab in ["1", "2"] {
+        tools.call("replay_open", open(tab)).await.unwrap();
+        let group = json!({ "tab_id": tab.parse::<u8>().unwrap(), "group": "race" });
+        let update = json!({ "operation": "replay.update", "input": group });
+        tools.call("action", update).await.unwrap();
+    }
+    let line = format!("POST {shop}/orders/1002");
+    let of_all = "Cookie: sid=[hidden]\nX-HTTP-Method-Override: DELETE";
+    let action = |operation: &str, input: Value| json!({ "operation": operation, "input": input });
+    for (call, shown) in [
+        (
+            action("replay.at_once", json!({ "tab_id": 1, "count": 2 })),
+            format!("2 × {line}\n{of_all}\nX-Tab: 1\n\ntotal=1"),
+        ),
+        (
+            action("replay.at_once", json!({ "group": "race" })),
+            format!("{line}\nX-Tab: 1\ntotal=1\n{line}\nX-Tab: 2\ntotal=1\nEach with:\n{of_all}"),
+        ),
+        (
+            action("access.change", json!({ "tab_id": 1, "look": 1 })),
+            format!("{line}\n{of_all}\nX-Tab: 1\n\ntotal=1\n\nLooks at GET {shop}/orders/1002, "),
+        ),
+    ] {
+        let (card, _) = fixture.asked(&tools, "action", call, Answer::Skip).await;
+        let What::Allow { detail, .. } = card else {
+            panic!("{card:?}")
+        };
+        assert!(detail.contains(&shown), "{detail}\nand not\n{shown}");
+    }
+}
+
 // One card for all that go at the same moment, and the next ones ask again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn requests_at_once_ask_with_their_number_each_time() {

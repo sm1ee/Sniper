@@ -22,7 +22,7 @@ use crate::{
         StartCheck,
     },
     api::{keep_held_destination, names_a_server},
-    as_written::can_hold_another_filled_in,
+    as_written::{can_hold_another_filled_in, wrong_length_note},
     at_once::{AtOncePayload, AtOnceRequest},
     browser::{
         drive::{self, Drive, Found, Page},
@@ -725,6 +725,25 @@ async fn without_values(
     shown.map(|text| printable(&text)).collect()
 }
 
+/// A request of Replay as `as_sent` has it, with its length where that is wrong.
+fn as_replayed(sent: &AtOnceRequest) -> (String, usize) {
+    let (request, target) = (&sent.request, sent.target.as_ref());
+    let is_right = wrong_length_note(request).is_none();
+    as_sent(request, target, None, is_right)
+}
+
+/// Such a text as a card shows it, `longest` of its body: each header has a line
+/// there, so that none is behind what is cut off.
+fn on_the_card(shown: &str, longest: usize) -> (String, String) {
+    let (head, body) = shown.split_once("\n\n").unwrap_or((shown.trim_end(), ""));
+    let (line, headers) = head.split_once('\n').unwrap_or((head, ""));
+    let headers = headers
+        .lines()
+        .map(|header| format!("\n{}", cut(header, LINE)));
+    let head = line.to_string() + &headers.collect::<String>();
+    (head, cut(body, longest))
+}
+
 /// The bodies of requests for a card that has no other text of them.
 async fn bodies<'a>(
     state: &AppState,
@@ -763,7 +782,7 @@ fn as_sent(
 ) -> (String, usize) {
     let version = http_version.map_or(String::new(), |version| format!(" {version}"));
     // One line, so that the card can tell it from what follows.
-    let line = line(&as_run(request), target) + &version;
+    let line = line(request, target) + &version;
     let mut text = line.replace(['\r', '\n'], " ") + "\n";
     for HeaderRecord { name, value } in &request.headers {
         // The line has the one, and Sniper writes the other.
@@ -854,7 +873,12 @@ async fn attack(state: &AppState, session: &SessionContext, body: &Value) -> Res
     let payloads: Vec<_> = payloads.collect();
     let many = payloads.len();
     let texts = vec![
-        as_sent(request, target, attack.http_version.as_deref(), sets_length),
+        as_sent(
+            &as_run(request),
+            target,
+            attack.http_version.as_deref(),
+            sets_length,
+        ),
         (payloads.join(", "), 0),
     ];
     let texts = without_values(state, session, texts).await;
@@ -943,7 +967,7 @@ async fn sequence(
         let varies = request.body.contains("{{");
         holds_another |= can_hold_another_filled_in(request, varies, sets_length);
         texts.push(as_sent(
-            request,
+            &as_run(request),
             target,
             step.http_version.as_deref(),
             sets_length,
@@ -1097,36 +1121,54 @@ pub(crate) fn origins(requests: &[AtOnceRequest]) -> String {
     to.into_iter().collect::<Vec<_>>().join(", ")
 }
 
-/// One card for requests that go out at the same moment.
-fn at_once(asked: &AtOncePayload, bodies: &[String]) -> Result<Act, String> {
+/// The text of each of these requests, without the headers that all of them
+/// have, and one of those.
+fn at_once_texts(requests: &[AtOnceRequest]) -> Vec<(String, usize)> {
+    let is_of_all = |header: &HeaderRecord| {
+        let of_each = ["host", "content-length"];
+        let has = |other: &AtOnceRequest| other.request.headers.contains(header);
+        requests.len() > 1
+            && !of_each.contains(&&*header.name.to_lowercase())
+            && requests.iter().all(has)
+    };
+    let mut texts: Vec<_> = requests
+        .iter()
+        .map(|sent| {
+            let mut sent = sent.clone();
+            sent.request.headers.retain(|header| !is_of_all(header));
+            as_replayed(&sent)
+        })
+        .collect();
+    let headers = requests.iter().take(1).flat_map(|it| &it.request.headers);
+    let headers = headers.filter(|header| is_of_all(header));
+    let of_all: String = headers
+        .map(|HeaderRecord { name, value }| format!("\n{name}: {value}"))
+        .collect();
+    let head = of_all.len();
+    texts.push((of_all, head));
+    texts
+}
+
+/// One card for requests that go out at the same moment, whose texts these are.
+fn at_once(asked: &AtOncePayload, texts: &[String]) -> Result<Act, String> {
     let count = asked.sends()?.len();
     let to = origins(&asked.requests);
     let many = asked.requests.len();
-    let mut detail = match many {
-        1 => format!("{count} × "),
-        _ => String::new(),
+    let (mut detail, between) = match many {
+        1 => (format!("{count} × "), "\n\n"),
+        _ => (String::new(), "\n"),
     };
-    for (sent, body) in asked.requests.iter().zip(bodies) {
-        let AtOnceRequest {
-            request, target, ..
-        } = sent;
-        detail += &format!("{}\n", line(request, target.as_ref()));
-        // Two that look alike may still be different requests. The value can
-        // be what signs one in, and a card is saved.
-        let differs = |header: &&HeaderRecord| {
-            let shown = ["host", "content-length"];
-            let has = |other: &AtOnceRequest| other.request.headers.contains(header);
-            !shown.contains(&&*header.name.to_lowercase()) && !asked.requests.iter().all(has)
-        };
-        let differs = request.headers.iter().filter(differs);
-        let differs: Vec<_> = differs.map(|it| format!("{}: …", it.name)).collect();
-        if !differs.is_empty() {
-            detail += &format!("{}\n", differs.join(", "));
-        }
+    let (of_all, texts) = texts.split_last().expect("one more than the requests");
+    for text in texts {
+        let (head, body) = on_the_card(text, VALUE.min(DETAIL / 2 / many));
+        detail += &head;
         if !body.is_empty() {
-            let longest = VALUE.min(DETAIL / 2 / many);
-            detail += &format!("{}\n", cut(body, longest));
+            detail += &format!("{between}{body}");
         }
+        detail += "\n";
+    }
+    if !of_all.is_empty() {
+        detail += &format!("Each with:{}", on_the_card(of_all, 0).0);
     }
     // One that is cut out could be of any kind.
     if many > 1 && detail.chars().count() > DETAIL {
@@ -1213,12 +1255,13 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
         (None, true) => " signed out".to_string(),
         (None, false) => String::new(),
     };
-    let write = line(&asked.request, asked.target.as_ref());
-    let mut detail = format!("{write}\n");
-    for body in bodies(state, session, std::iter::once(&asked.request)).await {
-        if !body.is_empty() {
-            detail += &format!("{}\n", cut(&body, VALUE));
-        }
+    // The write as it goes out, so that the card names who it signs in.
+    let shown = without_values(state, session, vec![as_replayed(&plan.write)]).await;
+    let (head, body) = on_the_card(&shown[0], VALUE);
+    let write = head.lines().next().unwrap_or_default();
+    let mut detail = format!("{head}\n\n");
+    if !body.is_empty() {
+        detail += &format!("{body}\n\n");
     }
     let owner = look.owner.iter().map(|name| format!(" as {name}"));
     detail += &format!(
@@ -1227,13 +1270,12 @@ async fn change(state: &AppState, session: &SessionContext, body: &Value) -> Res
         cut(&look.path, VALUE),
         owner.collect::<String>(),
     );
-    // The write as it goes out, so that the card names who it signs in.
     let mut sends = Destination::all(&plan.write.request, asked.target.as_ref());
     sends.push(Destination::url(&plan.place)?);
     let mut act = Act::asks(
         format!("Change data at {to}{whom}?"),
         "Send",
-        format!("Checked whether {} changes data{whom}", short(&write, 200)),
+        format!("Checked whether {} changes data{whom}", short(write, 200)),
     )
     .detail(detail)
     .on("replay")
@@ -2429,8 +2471,8 @@ pub async fn read_act(
         }
         ("POST", ["replay", "at-once"]) => {
             let asked: AtOncePayload = read(body)?;
-            let requests = asked.requests.iter().map(|it| &it.request);
-            at_once(&asked, &bodies(state, session, requests).await)?
+            let texts = at_once_texts(&asked.requests);
+            at_once(&asked, &without_values(state, session, texts).await)?
         }
         ("POST", ["access", "checks"]) => access(state, session, body).await?,
         ("POST", ["access", "change"]) => change(state, session, body).await?,
@@ -2669,9 +2711,8 @@ button "Near" @26 https://pay.example.com/b"#,
 
     fn card_of(group: &Value) -> Result<Act, String> {
         let asked: AtOncePayload = read(group).unwrap();
-        let bodies = asked.requests.iter();
-        let bodies = bodies.map(|it| body_text(&it.request.body, &it.request.body_encoding));
-        at_once(&asked, &bodies.collect::<Vec<_>>())
+        let texts = at_once_texts(&asked.requests).into_iter();
+        at_once(&asked, &texts.map(|(text, _)| text).collect::<Vec<_>>())
     }
 
     // It said "…" for one letter and for a megabyte alike.
@@ -2731,7 +2772,7 @@ button "Near" @26 https://pay.example.com/b"#,
         assert_eq!(
             act.detail,
             format!(
-                "POST {line}\namount=1\nPOST {line}\namount=9&to=eve\nPURGE {line}\nX-Role: …\n{}… \
+                "POST {line}\namount=1\nPOST {line}\namount=9&to=eve\nPURGE {line}\nX-Role: admin\n{}… \
                  and 4726 more characters",
                 "a".repeat(274)
             )
