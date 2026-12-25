@@ -8461,9 +8461,9 @@ button.utility-button.replay-tab-add {
   margin-right: auto;
 }
 
-/* A pixel taller than the tabs, which would move the response under it. */
+/* Up to three pixels taller than the tabs, which would move the response under it. */
 .replay-panel-toolbar .accent-action {
-  margin-block: -1px;
+  margin-block: -2px;
 }
 
 .replay-workbench > .panel-card {
