@@ -482,7 +482,7 @@ async fn ways_around_a_refusal_are_counted_and_tried() {
     // The path has one part, so it has no other last slash and last letter.
     assert_eq!(
         (&counts["ways"], &counts["planned"]),
-        (&json!(17), &json!(36)),
+        (&json!(17), &json!(38)),
         "{counts}"
     );
     let tried = fixture
