@@ -1,11 +1,13 @@
 //! `sniper-cli agent`: gives work to the agent of Sniper's Agent panel and
-//! reads its answer, for an agent that works for the same person elsewhere.
+//! reads its answer and its files, for an agent that works for the same person
+//! elsewhere.
 //!
 //! There is no command for what is the person's: to answer a card, or to choose
 //! the mode, the program and the model. The panel's own agent has none of these
 //! commands (`NOT_OFFERED`), and the server refuses it their routes.
 
 use super::*;
+use sniper::agent::files::File;
 
 /// How often the server is asked how far the agent is.
 const LOOKS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
@@ -16,6 +18,8 @@ pub(super) enum AgentCommand {
     Send(AgentSendArgs),
     /// Read how far the agent is with a message, and its answer.
     Read(AgentReadArgs),
+    /// List the files of the agent's conversation, or read one.
+    File(AgentFileArgs),
     /// Stop what the agent works on.
     Stop(SessionIdArgs),
 }
@@ -46,6 +50,18 @@ pub(super) struct AgentReadArgs {
     #[command(flatten)]
     #[serde(flatten)]
     waiting: AgentWaitArgs,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+}
+
+#[derive(Args, Debug, Serialize)]
+pub(super) struct AgentFileArgs {
+    /// The file to print, by its id or its name: the last one of that name.
+    /// Without it, the files are listed.
+    file: Option<String>,
+    /// Write the file here instead of to stdout.
+    #[arg(long, requires = "file")]
+    output_file: Option<PathBuf>,
     #[arg(long)]
     session_id: Option<Uuid>,
 }
@@ -87,11 +103,16 @@ fn read_path(session_id: Option<Uuid>, after: Option<Uuid>) -> String {
     session_query_path(&path, session_id)
 }
 
+fn files_path(session_id: Option<Uuid>) -> String {
+    session_query_path("/api/agent/files", session_id)
+}
+
 impl AgentCommand {
     pub(super) fn operation_name(&self) -> &'static str {
         match self {
             Self::Send(_) => "agent.send",
             Self::Read(_) => "agent.read",
+            Self::File(_) => "agent.file",
             Self::Stop(_) => "agent.stop",
         }
     }
@@ -100,6 +121,9 @@ impl AgentCommand {
     pub(super) fn validate(&self) -> Result<()> {
         match self {
             Self::Send(args) => check_text(&args.text),
+            Self::File(args) if args.file.is_none() && args.output_file.is_some() => {
+                bail!("output_file needs file, which names what to write there")
+            }
             _ => Ok(()),
         }
     }
@@ -108,6 +132,7 @@ impl AgentCommand {
         match self {
             Self::Send(args) => json_preview(args),
             Self::Read(args) => json_preview(args),
+            Self::File(args) => json_preview(args),
             Self::Stop(args) => json_preview(args),
         }
     }
@@ -120,6 +145,7 @@ impl AgentCommand {
                 api_preview("POST", "/api/agent/message", Some(body))
             }
             Self::Read(args) => api_preview("GET", read_path(args.session_id, args.after), None),
+            Self::File(args) => api_preview("GET", files_path(args.session_id), None),
             Self::Stop(args) => {
                 let body = json!({ "session_id": args.session_id });
                 api_preview("POST", "/api/agent/stop", Some(body))
@@ -134,6 +160,7 @@ pub(super) fn manifest_operations() -> Vec<CliOperationSpec> {
     vec![
         op("agent.send", "agent send <text> [--wait]", "Send a message to the agent of Sniper's Agent panel, which has the session's traffic, its browser and what the person lets it send. The person sees who sent it. While the agent works the message waits until it comes to it. wait returns once the agent is done, or after timeout seconds; go on with agent.read and `after` then. status is done, working, waits_for_person (a card that only the person can answer, in the panel) or failed. new starts a new conversation first.", Write, true, &["text"], vec![json!({"text":"Which requests of the checkout carry a coupon code?","wait":true}), json!({"text":"Does this one check whose order it is?","request":12,"wait":true}), json!({"text":"Read the sign-in of shop.example.com and say how it renews its token.","new":true})]),
         op("agent.read", "agent read [--after <id>] [--wait]", "Read how far the panel's agent is with one message: its answer, what it did, and the card it waits with. `after` is what agent.send gave; without it this reads the last message of the conversation. wait returns once the agent is done, or after timeout seconds.", Read, false, &[], vec![json!({}), json!({"after":id,"wait":true})]),
+        op("agent.file", "agent file [<id-or-name>] [--output-file <path>]", "List the files of the panel's conversation: those that its agent made and those that the person sent. With one named, print its text as it is, or write it to output_file. In a call its text is in `text`.", Read, false, &[], vec![json!({}), json!({"file":"report.md"}), json!({"file":"report.md","output_file":"./report.md"})]),
         op("agent.stop", "agent stop", "Stop what the panel's agent works on, as Stop in the panel does, whoever asked for it. What was said stays. stopped is false when it did not work.", Write, true, &[], vec![json!({})]),
     ]
 }
@@ -142,6 +169,7 @@ pub(super) fn call_allowed_fields(operation: &str) -> Option<&'static [&'static 
     Some(match operation {
         "agent.send" => &["text", "request", "new", "wait", "timeout", "session_id"],
         "agent.read" => &["after", "wait", "timeout", "session_id"],
+        "agent.file" => &["file", "output_file", "session_id"],
         "agent.stop" => &["session_id"],
         _ => return None,
     })
@@ -162,6 +190,12 @@ pub(super) fn input_schema(operation: &str, required: &[&str]) -> Option<Value> 
             }
             "after" => {
                 legacy_uuid_input_schema(true, "The message to read about: `after` of an earlier answer. Omitted or null reads the last message.")
+            }
+            "file" => {
+                json!({"type":["string","null"],"description":"The file to read, by its id or its name: the last one of that name. Omitted or null lists the files."})
+            }
+            "output_file" => {
+                json!({"type":["string","null"],"description":"Write the file to this path and leave its text out of the answer."})
             }
             "wait" => {
                 json!({"type":["boolean","null"],"default":false,"description":"Wait until the agent is done."})
@@ -192,13 +226,32 @@ pub(super) fn output_schema(operation: &str) -> Option<Value> {
             "properties":{"session_id":session,"stopped":{"type":"boolean"}},
         }));
     }
+    if operation == "agent.file" {
+        let file = json!({
+            "type":"object", "additionalProperties":false, "required":["id","name","size","lines"],
+            "properties":{
+                "id":session, "name":{"type":"string"},
+                "size":{"type":"integer","minimum":0,"description":"In bytes."},
+                "lines":{"type":"integer","minimum":0},
+            },
+        });
+        return Some(json!({
+            "type":"object", "additionalProperties":false, "required":["session_id","files"],
+            "properties":{
+                "session_id":session,
+                "files":{"type":"array","items":file,"description":"The files of the conversation, oldest first, or the one that was read."},
+                "text":{"type":"string","description":"The one that was read, in a call. The command prints it alone."},
+                "output_file":{"type":"string","description":"Where it was written."},
+            },
+        }));
+    }
     let mut properties = json!({
         "session_id": session,
         "after": {"type":["string","null"],"format":"uuid","description":"Names the message for agent.read. Null for one that the person wrote."},
         "status": {"type":"string","enum":["done","working","waits_for_person","failed"]},
         "answer": {"type":"string","description":"The agent's words since the message. They are whole once status is done."},
         "steps": {"type":"integer","minimum":0,"description":"How many things it did."},
-        "files": {"type":"array","items":{"type":"object"},"description":"The files that it made, by name, size and lines. The person has them in the Agent panel."},
+        "files": {"type":"array","items":{"type":"object"},"description":"The files that it made, by name, size and lines. agent.file reads one."},
         "card": {
             "type":"object", "additionalProperties":false, "required":["title","detail"],
             "properties":{"title":{"type":"string"},"detail":{"type":"string"}},
@@ -246,6 +299,11 @@ pub(super) fn command_from_input(operation: &str, input: &Value) -> Result<Optio
             waiting: waiting()?,
             session_id,
         }),
+        "agent.file" => AgentCommand::File(AgentFileArgs {
+            file: call_optional(operation, input, "file")?,
+            output_file: call_optional(operation, input, "output_file")?,
+            session_id,
+        }),
         _ => AgentCommand::Stop(SessionIdArgs { session_id }),
     };
     Ok(Some(Command::Agent { command }))
@@ -282,6 +340,32 @@ pub(super) async fn handle(api: ApiClient, command: AgentCommand) -> Result<()> 
             let until = intercept_wait_deadline(args.waiting.timeout)?;
             let session_id = session(&api, args.session_id).await?;
             print_json(&follow(&api, session_id, args.after, args.waiting.wait, until).await?)
+        }
+        AgentCommand::File(args) => {
+            let session_id = session(&api, args.session_id).await?;
+            let mut files: Vec<File> = api.get_json(&files_path(Some(session_id))).await?;
+            let mut answer = json!({ "session_id": session_id });
+            if let Some(which) = &args.file {
+                let named = files.into_iter().rfind(|file| file.is(which));
+                let named = named.with_context(|| {
+                    format!("the conversation has no file “{which}”; without a name, `agent file` lists those that it has")
+                })?;
+                let path = format!("/api/agent/file?file={}", named.id);
+                let path = session_query_path(&path, Some(session_id));
+                let bytes = api.get_bytes(&path).await?;
+                if let Some(path) = &args.output_file {
+                    std::fs::write(path, bytes)
+                        .with_context(|| format!("failed to write {}", path.display()))?;
+                    answer["output_file"] = json!(path);
+                } else if output_context().success_envelope {
+                    answer["text"] = json!(String::from_utf8_lossy(&bytes));
+                } else {
+                    return write_stdout_bytes(&mut io::stdout().lock(), &bytes);
+                }
+                files = vec![named];
+            }
+            answer["files"] = json!(files);
+            print_json(&answer)
         }
         AgentCommand::Stop(args) => {
             let session_id = session(&api, args.session_id).await?;

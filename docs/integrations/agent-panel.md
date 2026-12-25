@@ -288,11 +288,15 @@ in the panel and read its answer:
 ```bash
 sniper-cli agent send 'Sign in to shop.example.com and say which request sets the cookie' --wait --yes
 sniper-cli agent read --after <id> --wait
+sniper-cli agent file
+sniper-cli agent file report.md --output-file report.md
 sniper-cli agent stop --yes
 ```
 
 `send` prints JSON: the `status`, the `answer`, and `after`, the id to read on with.
-`files` names the files that the agent made. You save those in the panel.
+`files` names the files that the agent made. `file` lists all files of the
+conversation, and with the name or the id of one prints it, or writes it to
+`--output-file`. Of two with the same name it takes the last one.
 With `--wait` it comes back when the agent is done. After 100 seconds it comes back
 too, with the status `working`, and `read` goes on from there. `--request 12` says
 which request in HTTP it is about, `--new` starts a new conversation, and

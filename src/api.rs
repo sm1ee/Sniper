@@ -794,6 +794,7 @@ fn router_with_access_control(state: Arc<AppState>, access_control: UiAccessCont
         .route("/api/agent/picture/:id", get(agent_picture))
         .route("/api/agent/captured/:number", get(agent_captured_picture))
         .route("/api/agent/file", get(agent_file).post(make_agent_file))
+        .route("/api/agent/files", get(agent_files))
         .route("/api/agent/choice", post(choose_agent))
         .route("/api/agent/settings", post(set_agent_settings))
         .route("/api/agent/answer", post(answer_agent))
@@ -1008,7 +1009,7 @@ async fn agent_run_guard(
     };
     let closed = match request.uri().path() {
         // For those who write to it from outside: it would wait for itself.
-        "/api/agent/turn" => true,
+        "/api/agent/turn" | "/api/agent/files" => true,
         // For a page in Render: a read that sends a request to any address.
         "/api/render-resource" => true,
         _ => false,
@@ -9984,6 +9985,18 @@ fn picture_response(bytes: Option<Vec<u8>>) -> Response {
         bytes,
     )
         .into_response()
+}
+
+/// The files of the conversation, for who reads it from outside.
+async fn agent_files(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<AgentPictureQuery>,
+) -> Response {
+    if !state.sessions.contains_session(query.session_id) {
+        return (StatusCode::NOT_FOUND, "There is no such session.").into_response();
+    }
+    state.agents.open(query.session_id).await;
+    Json(state.agents.files(query.session_id)).into_response()
 }
 
 #[derive(Debug, Deserialize)]

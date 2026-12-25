@@ -72,6 +72,7 @@ const NOT_TAKEN: &[&str] = &[
     "files",
     "request_file",
     "response_file",
+    "output_file",
     "stdin",
     "token",
     "token_stdin",

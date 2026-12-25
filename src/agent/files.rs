@@ -41,6 +41,11 @@ impl File {
         }
     }
 
+    /// Whether this is its name or its id.
+    pub fn is(&self, which: &str) -> bool {
+        self.name == which || self.id.to_string() == which
+    }
+
     /// As a program is told of one.
     pub(super) fn told(&self) -> String {
         let Self {
@@ -170,19 +175,21 @@ impl Agents {
         Ok(file)
     }
 
-    /// A file of a session's conversation, by its id or its name: the last one
-    /// of that name.
-    pub async fn file(&self, session: Uuid, which: &str) -> Option<(File, Vec<u8>)> {
-        let file = {
-            let sessions = self.sessions();
-            let conversation = sessions.get(&session)?;
-            let read = conversation.items.iter().flat_map(|item| of(&item.what));
-            let unread = conversation.unread.iter().flat_map(|it| &it.files);
-            read.chain(unread)
-                .rev()
-                .find(|file| file.name == which || file.id.to_string() == which)?
-                .clone()
+    /// The files of a session's conversation, in its order.
+    pub fn files(&self, session: Uuid) -> Vec<File> {
+        let sessions = self.sessions();
+        let Some(conversation) = sessions.get(&session) else {
+            return Vec::new();
         };
+        let read = conversation.items.iter().flat_map(|item| of(&item.what));
+        let unread = conversation.unread.iter().flat_map(|it| &it.files);
+        read.chain(unread).cloned().collect()
+    }
+
+    /// One of them, by its id or its name: the last one of that name.
+    pub async fn file(&self, session: Uuid, which: &str) -> Option<(File, Vec<u8>)> {
+        let mut files = self.files(session).into_iter().rev();
+        let file = files.find(|file| file.is(which))?;
         let bytes = self.read_kept(session, FOLDER, file.id).await?;
         Some((file, bytes))
     }

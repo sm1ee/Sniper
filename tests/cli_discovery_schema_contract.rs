@@ -290,6 +290,7 @@ fn agent_operations_are_discoverable_offline() {
     for (operation, write) in [
         ("agent.send", true),
         ("agent.read", false),
+        ("agent.file", false),
         ("agent.stop", true),
     ] {
         let spec = spec(operation);
