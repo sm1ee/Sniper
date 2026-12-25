@@ -9071,11 +9071,7 @@ async fn clear_transactions(
             Err(error) => return saved_transaction_delete_error(error),
         };
         session.listed_refusals.forget();
-        // Even when nothing was removed: clearing again after a failed purge finds
-        // nothing to delete, and is the only way left to take it off disk.
-        let purged = state
-            .purge_deleted_transactions_mutation_locked(&session, true)
-            .await;
+        // Before the purge, which saves the session: nothing else would save this.
         session
             .event_log
             .push_about(
@@ -9085,6 +9081,11 @@ async fn clear_transactions(
                 format!("{} removed", count_of(removed, "captured request")),
                 "history",
             )
+            .await;
+        // Even when nothing was removed: clearing again after a failed purge finds
+        // nothing to delete, and is the only way left to take it off disk.
+        let purged = state
+            .purge_deleted_transactions_mutation_locked(&session, true)
             .await;
 
         Json(serde_json::json!({
@@ -34676,6 +34677,10 @@ mod tests {
                 "{way}: {body}"
             );
             assert_eq!(copy.exists(), way == "a part", "{way}");
+            if way == "route" {
+                let saved = std::fs::read_to_string(session.storage_dir().join("state.json"));
+                assert!(saved.unwrap().contains("History cleared"));
+            }
             let _ = std::fs::remove_dir_all(data_dir);
         }
     }
