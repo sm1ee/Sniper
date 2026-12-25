@@ -701,6 +701,9 @@ sends only a hash), URLs with a key or a one-time code, hosts outside Scope, req
 without a sign-in, what the Fuzzer, a template scan or a check of Sniper tried and got no
 2xx for (a request that you check by itself goes out all the same), and, with **Signed
 out** off, hosts that none of the accounts is saved for.
+The owner is not asked twice: Sniper knows a saved account by its values, or by a token
+(JWT) that names the same account, such as the one before a refresh. A row without a name
+beside **Owner** can be of an account that you also ticked, so look at whose data it is.
 When the owner looks signed out, gets no 2xx or gets a GraphQL error, the row says so
 and nobody else is asked. Each session keeps its last 20 checks, or fewer when they have more than 5,000
 endpoints in all. The requests are in HTTP history.

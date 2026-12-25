@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex as AsyncMutex;
@@ -206,6 +207,22 @@ impl SignIns {
             .last()
             .is_none_or(|(it, _)| *it < most)
             .then_some(name)
+    }
+
+    /// Whose request it is: the saved sign-in that it carries, or the one whose
+    /// account its tokens name. A request that was changed to try a token names
+    /// one too, so nothing may be renewed by this.
+    pub(crate) fn owner(&self, headers: &[HeaderRecord], place: &str) -> Option<String> {
+        self.carried(headers, place).or_else(|| {
+            let own = identity(headers);
+            let saved = self.saved();
+            let mut named = saved.values().flatten().filter(|sign_in| {
+                let mut hosts = sign_in.hosts.iter().filter(|host| host.host == place);
+                hosts.any(|host| names_the_account(&own, &identity(&host.headers)))
+            });
+            let first = named.next()?;
+            named.next().is_none().then(|| first.name.clone())
+        })
     }
 
     /// Saves what signs `record` in, for the place it was sent to.
@@ -954,6 +971,42 @@ fn identity(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
     let none = !pairs.iter().any(|(_, who)| *who);
     let these = pairs.into_iter().filter(|(_, who)| *who || none);
     these.map(|(pair, _)| pair).collect()
+}
+
+/// Whether a request is of a saved account though it lacks a value of it: a page
+/// has no `Authorization`, and one from before a refresh has the token before.
+/// Each token of it has to name that account, and the rest has to be the same.
+/// In doubt it is not: whoever is taken for the owner is not asked, and that
+/// would hide what they get of somebody else's.
+fn names_the_account(own: &BTreeSet<Pair>, saved: &BTreeSet<Pair>) -> bool {
+    let accounts: Vec<_> = saved.iter().filter_map(account).collect();
+    let (tokens, rest): (Vec<_>, Vec<_>) = own.iter().partition(|it| account(it).is_some());
+    !tokens.is_empty()
+        && rest.iter().all(|it| saved.contains(it))
+        && tokens
+            .into_iter()
+            .filter_map(account)
+            .all(|it| accounts.contains(&it))
+}
+
+/// What a JSON Web Token says of its account: all that a new one for the same
+/// account has too. None when it names none.
+fn account((_, value): &Pair) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let token = credentials(value).1.trim_matches('"');
+    let parts: Vec<_> = token.split('.').collect();
+    let [_, claims, _] = parts[..] else {
+        return None;
+    };
+    let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
+    let mut claims: serde_json::Map<_, _> = serde_json::from_slice(&claims).ok()?;
+    for name in ["iat", "exp", "nbf", "auth_time", "jti"] {
+        claims.remove(name);
+    }
+    let named = claims.get("sub").is_some_and(|sub| match sub {
+        serde_json::Value::String(sub) => !sub.is_empty(),
+        sub => sub.is_number(),
+    });
+    named.then_some(claims)
 }
 
 fn each(saved: &Saved) -> impl Iterator<Item = (&Uuid, &SignIn)> {

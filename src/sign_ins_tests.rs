@@ -741,6 +741,95 @@ async fn a_request_carries_the_sign_in_whose_values_it_has() {
     assert_eq!(carried(&[]), None);
 }
 
+/// A token of the kind that names its account, and is a new one each few minutes.
+fn token(claims: Value) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let part = |it: Value| URL_SAFE_NO_PAD.encode(it.to_string());
+    let header = part(json!({ "alg": "HS256", "typ": "JWT" }));
+    format!("{header}.{}.c2lnbmF0dXJlLW9mLWl0", part(claims))
+}
+
+#[tokio::test]
+async fn a_token_of_the_same_account_tells_whose_a_request_is() {
+    let place = "https://shop.example.com";
+    let of = |sub: &str, at: u32| {
+        token(
+            json!({ "iss": place, "sub": sub, "role": "user", "iat": at, "exp": at + 900, "jti": at.to_string() }),
+        )
+    };
+    let app = App::new();
+    let session = app.session("a").await;
+    for (name, device, sub) in [
+        ("user A", "aaaa1111bbbb2222", "17"),
+        ("user B", "cccc3333dddd4444", "18"),
+    ] {
+        let (bearer, cookie) = (
+            of(sub, 1_760_000_900),
+            format!("sid={device}; at={}", of(sub, 1_760_000_900)),
+        );
+        let bearer = format!("Bearer {bearer}");
+        let sent = [("Authorization", &*bearer), ("Cookie", &*cookie)];
+        let record = row("https://shop.example.com/api/me", &sent, 200, &[]);
+        app.save(&session, name, record).await.unwrap();
+    }
+    let owner = |lines: &[(&str, &str)]| app.state.sign_ins.owner(&headers(lines), place);
+    let page = |device: &str, token: &str| format!("sid={device}; at={token}; theme=dark");
+    let (ours, old) = (of("17", 1_760_000_900), of("17", 1_760_000_000));
+    let name = Some("user A".to_string());
+    // A page has no `Authorization`, and a request from before a refresh has
+    // the token before.
+    let device = "aaaa1111bbbb2222";
+    assert_eq!(owner(&[("Cookie", &page(device, &ours))]), name);
+    assert_eq!(owner(&[("Cookie", &page(device, &old))]), name);
+    let bearer = format!("Bearer {old}");
+    assert_eq!(owner(&[("Authorization", &bearer)]), name);
+    // It does not carry the sign-in: a retest would send the new token, and a
+    // finding can be that the old one still works.
+    let sent = headers(&[("Authorization", &bearer)]);
+    assert_eq!(app.state.sign_ins.carried(&sent, place), None);
+
+    // Another account in the same browser, one with other rights, and one whose
+    // token names nobody.
+    let other = of("19", 1_760_000_000);
+    assert_eq!(owner(&[("Cookie", &page(device, &other))]), None);
+    let admin = token(json!({ "iss": place, "sub": "17", "role": "admin", "iat": 1_760_000_000 }));
+    assert_eq!(owner(&[("Cookie", &page(device, &admin))]), None);
+    let cookie = page(device, &other);
+    assert_eq!(
+        owner(&[("Authorization", &bearer), ("Cookie", &cookie)]),
+        None
+    );
+    assert_eq!(owner(&[("Cookie", "sid=aaaa1111bbbb2222")]), None);
+    // A token of the app beside a cookie of the person.
+    let elsewhere = page("eeee5555ffff6666", &old);
+    assert_eq!(owner(&[("Cookie", &elsewhere)]), None);
+}
+
+#[tokio::test]
+async fn a_token_without_an_account_tells_nobody() {
+    let place = "https://shop.example.com";
+    let of = |at: u32| {
+        format!(
+            "Bearer {}",
+            token(json!({ "iss": place, "jti": at.to_string(), "iat": at }))
+        )
+    };
+    let app = App::new();
+    let session = app.session("a").await;
+    let record = row(
+        "https://shop.example.com/api/me",
+        &[("Authorization", &of(1))],
+        200,
+        &[],
+    );
+    app.save(&session, "user A", record).await.unwrap();
+    let owner = app
+        .state
+        .sign_ins
+        .owner(&headers(&[("Authorization", &of(2))]), place);
+    assert_eq!(owner, None);
+}
+
 #[tokio::test]
 async fn two_accounts_behind_one_credential_are_two_sign_ins() {
     let place = "https://shop.example.com";

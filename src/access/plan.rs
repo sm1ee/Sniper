@@ -133,7 +133,7 @@ impl Plan {
                 Err(why) => why,
                 Ok(mut new) => {
                     let Endpoint { asks, place, .. } = &new.endpoint;
-                    new.endpoint.owner = sign_ins.carried(&asks.headers, place);
+                    new.endpoint.owner = sign_ins.owner(&asks.headers, place);
                     let had = best.entry((new.key.clone(), new.endpoint.owner.clone()));
                     match had {
                         std::collections::hash_map::Entry::Vacant(free) => {
