@@ -41,7 +41,7 @@ function fixture() {
   let now = 0, serial = 0, session = 'session-one', filter = {}, hiddenKinds = ['frame', 'script', 'static'], display = { groupSites: true, expandedSites: [], hidden: [] };
   const timers = new Map(), requests = [], root = events();
   const doc = { ...events(), hidden: false, activeElement: null, body: {}, querySelector: () => null };
-  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'allOrigins', 'directRelations', 'focusSelection', 'graphDiagnostics', 'siteControls'].map(key => [key, node()]));
+  const els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'viewport', 'allOrigins', 'directRelations', 'focusSelection', 'siteControls'].map(key => [key, node()]));
   els.canvas.style.setProperty = () => els.canvas.styleWrites++;
   const context = vm.createContext({ URL, URLSearchParams, AbortController, console, ...root,
     setTimeout(callback, ms) { const id = ++serial; timers.set(id, { callback, due: now + ms }); return id; },

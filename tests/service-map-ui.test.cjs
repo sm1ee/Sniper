@@ -40,7 +40,7 @@ function node() {
 function fixture(options = {}, more = {}) {
   let session = 'session-one';
   const requests = [];
-  const els = Object.fromEntries(['panel', 'apiDocs', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'flow', 'flowMermaid', 'linkKinds', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(name => [name, node()]));
+  const els = Object.fromEntries(['panel', 'apiDocs', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'flow', 'flowMermaid', 'linkKinds', 'focusSelection', 'boundsDetails', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn'].map(name => [name, node()]));
   Object.assign(els, more);
   els.viewport.clientWidth = 620; els.viewport.clientHeight = 500;
   const document = { activeElement: null, body: {}, documentElement: node(), querySelector: () => null };
@@ -124,7 +124,7 @@ test('late map JSON parse cannot resurrect old session data', async () => {
 test('removal/gap invalidation clears counts and evidence immediately, rejects old map response', async () => {
   const f = fixture(); await f.load(); const old = f.controller.refresh();
   const current = f.controller.invalidate();
-  assert.equal(f.state.snapshot, null); assert.doesNotMatch(f.els.status.textContent, /4 requests considered/);
+  assert.equal(f.state.snapshot, null); assert.doesNotMatch(f.els.status.textContent, /requests read/);
   f.requests[1].resolve(response(snapshot())); await old;
   assert.equal(f.state.snapshot, null);
   f.requests[2].resolve(response(snapshot([]))); await current;
@@ -280,7 +280,7 @@ test('refresh progress change preserves initial loading, stale summary and failu
 test('network errors keep prior map explicitly labelled; no payload text leaks', async () => {
   const f = fixture(); await f.load(); const pending = f.controller.refresh();
   f.requests.at(-1).reject(new Error('secret header body')); await pending;
-  assert.match(f.els.status.textContent, /previous snapshot/); assert.match(f.els.status.textContent, /4 requests considered/);
+  assert.match(f.els.status.textContent, /previous snapshot/); assert.match(f.els.status.textContent, /4 of 4 requests read/);
   assert.doesNotMatch(f.els.status.textContent, /secret/); assert.equal(f.els.refresh.disabled, false);
 });
 test('incomplete bounds and latest window are visible, graph capped independently of snapshot', async () => {
@@ -288,7 +288,7 @@ test('incomplete bounds and latest window are visible, graph capped independentl
   await f.load(snapshot(origins, 'session-one', { complete: false, retained_rows: 20000, considered_rows: 10000, stopped_by: ['max_records'], omitted_rows: 2 }));
   assert.equal((f.els.canvas.innerHTML.match(/data-service-origin=/g) || []).length, 24);
   assert.match(boundsText(f), /24 \/ 80/); assert.match(f.els.status.textContent, /max_records/);
-  assert.match(f.els.status.textContent, /20,000 retained/); assert.match(f.els.status.textContent, /2026-10-12T01/);
+  assert.match(f.els.status.textContent, /10,000 of 20,000 requests read · Incomplete: max_records · 2 omitted/); assert.match(f.els.status.textContent, /2026-10-12T01/);
   f.els.search.value = 'node79.'; f.els.search.dispatch('input'); assert.match(f.els.canvas.innerHTML, /node79/);
 });
 test('reference-only nodes carry no captured counts, no invented relationships; header direction is explicit', async () => {
@@ -604,7 +604,7 @@ test('map preview styles bound headers and long method/path rows without removin
 
 function redirect(target, target_path = '/', id = 'evidence-one') { return { target_origin: target, target_path, relationship: 'redirect_instruction', evidence: [id] }; }
 function header(source, relationship = 'origin_header', id = 'evidence-one') { return { source_origin: source, relationship, source: 'request_header_declaration', evidence: [id] }; }
-function boundsText(f) { return `${f.els.graphBounds.textContent} ${f.els.graphDiagnostics.textContent}`; }
+function boundsText(f) { return f.els.graphBounds.textContent; }
 function cardIds(f) { return [...f.els.canvas.innerHTML.matchAll(/data-service-origin="([^"]+)"/g)].map(match => match[1]); }
 function pin(f, id) { f.controller.selectOrigin(id); f.els.directRelations.dispatch('click'); }
 
@@ -672,16 +672,16 @@ test('search filters direct neighbors without hiding the anchor, with separate q
   assert.equal(cardIds(f).length, 24);
   assert.equal(cardIds(f)[0], originA);
   assert.match(boundsText(f), /30 known direct neighbors/);
-  assert.match(boundsText(f), /30 loaded neighbors · 0 query-hidden · 0 product\/version-hidden · 30 matching · 23 shown · 7 omitted by 24-card cap/);
+  assert.match(boundsText(f), /^23 \/ 30 .* · 7 omitted by 24-card cap$/);
   f.els.search.value = 'neighbor2'; f.els.search.dispatch('input');
   assert.equal(cardIds(f).length, 11);
   assert.equal(cardIds(f)[0], originA);
   assert.match(boundsText(f), /30 known direct neighbors/);
-  assert.match(boundsText(f), /30 loaded neighbors · 20 query-hidden · 0 product\/version-hidden · 10 matching · 10 shown · 0 omitted/);
+  assert.match(boundsText(f), /^10 \/ 30 .* · 20 hidden by query/); assert.doesNotMatch(boundsText(f), /omitted/);
   assert.match(boundsText(f), /Pinned anchor is outside the search query/);
   f.els.search.value = 'missing'; f.els.search.dispatch('input');
   assert.deepEqual(cardIds(f), [originA]);
-  assert.match(boundsText(f), /30 loaded neighbors · 30 query-hidden · 0 product\/version-hidden · 0 matching · 0 shown/);
+  assert.match(boundsText(f), /^0 \/ 30 .* · 30 hidden by query/);
   assert.doesNotMatch(boundsText(f), /No direct neighbors appear/);
   assert.equal(f.requests.length, 1);
 });
@@ -694,7 +694,7 @@ test('in-contract direct neighbors remain available beyond the global 100 and pa
   assert.equal(f.state.graphOriginsCache.length, 102);
   assert.equal(f.state.relationsByOrigin.get(originA).items.length, 30);
   assert.match(boundsText(f), /100 known direct neighbors/);
-  assert.match(boundsText(f), /100 loaded neighbors · 0 query-hidden · 0 product\/version-hidden · 100 matching · 23 shown · 77 omitted/);
+  assert.match(boundsText(f), /^23 \/ 100 .* · 77 omitted by 24-card cap$/);
   f.els.search.value = 'reference199'; f.els.search.dispatch('input');
   const extra = 'https://reference199.example.com';
   assert.deepEqual(cardIds(f), [originA, extra]);
@@ -723,20 +723,20 @@ test('direct arrows include only anchor-incident metadata, count distinct types,
   a.header_links = [header(c.origin, 'referer_header')];
   await f.load(snapshot([a, b, c])); pin(f, originA);
   assert.match(boundsText(f), /2 known direct neighbors/);
-  assert.match(boundsText(f), /Non-self distinct typed links: 1 incoming \/ 3 outgoing · 1 redirect \/ 1 Origin \/ 2 Referer/);
+  assert.match(boundsText(f), /1 incoming \/ 3 outgoing links/);
   // The redirects, Origin and Referer from A to B share one arrow.
-  assert.match(boundsText(f), /2 \/ 2 arrows between displayed cards \(cap 40\)/);
+  assert.equal((f.els.canvas.innerHTML.match(/marker-end=/g) || []).length, 2);
   assert.doesNotMatch(f.els.canvas.innerHTML, /api.example.com → https:\/\/third.example.com/);
   assert.match(f.els.detail.innerHTML, /api.example.com\/one/);
   assert.match(f.els.detail.innerHTML, /api.example.com\/two/);
 });
 
-test('direct arrow cap reports visible-card eligible arrows separately from off-card arrows', async () => {
+test('the direct arrow cap counts only the arrows between shown cards', async () => {
   const f = fixture(), app = origin(originA), peers = Array.from({ length: 30 }, (_, i) => origin(`https://peer${i}.example.com`));
   // Each peer and the anchor point at each other: two arrows a peer.
   peers.forEach(peer => { peer.header_links = [header(originA), header(originA, 'referer_header')]; peer.redirects = [redirect(originA)]; app.redirects.push(redirect(peer.origin)); });
   await f.load(snapshot([app, ...peers])); pin(f, originA);
-  assert.match(boundsText(f), /40 \/ 46 arrows between displayed cards \(cap 40\) · 14 arrows outside displayed cards/);
+  assert.match(boundsText(f), /6 arrows omitted by 40-arrow cap/);
   assert.equal((f.els.canvas.innerHTML.match(/marker-end=/g) || []).length, 40);
 });
 
@@ -933,27 +933,23 @@ test('routine projection advisories do not imply an incomplete direct neighborho
   data.warnings = ['Retained rows only.', 'Header declarations are not initiator proof.', 'Technology clues are not verified architecture.'];
   await f.load(data); pin(f, originA);
   assert.match(f.els.status.textContent, /3 metadata notice/);
-  assert.match(boundsText(f), /Loaded metadata only; no transitive links or confirmed calls/);
   assert.doesNotMatch(boundsText(f), /Known neighborhood is incomplete/);
   data.snapshot.complete = false; data.snapshot.stopped_by = ['max_records'];
   await f.load(data);
   assert.match(boundsText(f), /Known neighborhood is incomplete/);
 });
 
-test('direct primary summary stays compact while native disclosure retains all count and limit details', async () => {
+test('Limits says what was read, and of the cards only what was left out', async () => {
   const f = fixture(), app = origin(originA); app.redirects = [redirect(originB)];
   await f.load(snapshot([app, origin(originB)])); pin(f, originA);
   assert.equal(f.els.boundsDetails.classList.contains('hidden'), false);
   assert.match(f.els.graphBounds.textContent, /^1 \/ 1 known direct neighbors shown · 0 incoming \/ 1 outgoing links$/);
-  assert.doesNotMatch(f.els.graphBounds.textContent, /Non-self|typed|0 query-hidden|0 omitted|cap 40/);
-  assert.match(f.els.graphDiagnostics.textContent, /1 redirect \/ 0 Origin \/ 0 Referer/);
-  assert.match(f.els.graphDiagnostics.textContent, /1 \/ 1 arrows between displayed cards \(cap 40\)/);
-  assert.match(f.els.graphDiagnostics.textContent, /self-links are excluded/);
+  assert.match(f.els.status.textContent, /^4 of 4 requests read · 2026-10-12T01\S* to 2026-10-12T\S+ · Legacy/, 'no zeros');
   f.els.allOrigins.dispatch('click');
   assert.equal(f.els.boundsDetails.classList.contains('hidden'), false);
-  assert.match(f.els.graphDiagnostics.textContent, /2 loaded origins · 0 query-hidden · 0 product\/version-hidden · 2 matching/);
+  assert.equal(f.els.graphBounds.textContent, '', 'every origin is shown');
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  assert.match(html, /<details[^>]*id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits<\/summary><p class="service-map-status" id="serviceMapStatus"><\/p><p id="serviceMapGraphBounds"><\/p><p id="serviceMapGraphDiagnostics"><\/p><\/details>/, 'counts and coverage sit under Limits');
+  assert.match(html, /<details[^>]*id="serviceMapBoundsDetails"><summary id="serviceMapDetailsSummary">Limits<\/summary><p class="service-map-status" id="serviceMapStatus"><\/p><p id="serviceMapGraphBounds"><\/p><\/details>/, 'counts and coverage sit under Limits');
 });
 
 test('primary direct summary keeps meaningful omissions visible without opening details', async () => {
@@ -1499,7 +1495,6 @@ test('body arrows keep their type and metadata arrows merge per direction, with 
   await resolveBodyReferences(f, bodyReferences({ references: bodyTargets(peers.map(item => item.origin)), candidates_scanned: 23 })); clickOverlay(f);
   assert.match(boundsText(f), /23 known direct neighbors/);
   assert.match(boundsText(f), /69 metadata \/ 23 body URL links/);
-  assert.match(boundsText(f), /40 \/ 46 arrows/);
   assert.match(boundsText(f), /6 arrows omitted by 40-arrow cap/);
   const arrows = [...f.els.canvas.innerHTML.matchAll(/<path class="service-map-edge ([^"]*)" data-relationship="([^"]+)"(?: style="[^"]*")? d="([^"]+)"[^>]*><title>([^<]+)<\/title>/g)];
   assert.equal(arrows.length, 40);
@@ -1723,36 +1718,28 @@ test('Origins and Flow are the views; Direct relations and Copy Mermaid sit in t
   assert.equal(f.els.directRelations.classList.contains('hidden'), false);
 });
 
-test('the legend names only the lines the map draws', async () => {
+test('the map has no legend, and every arrow says what it is under the pointer', async () => {
   const html = fs.readFileSync(path.join(__dirname, '../web/index.html'), 'utf8');
-  assert.deepEqual([...html.matchAll(/class="service-map-legend-item" data-line="([\w-]+)"/g)].map(match => match[1]),
-    ['redirect', 'header-declaration', 'body-reference', 'link-declaration', 'preconnect-hint', 'peer-observation', 'client-request']);
-  const f = fixture();
-  const lines = ['redirect', 'header-declaration', 'client-request'].map(line => Object.assign(node(), { dataset: { line } }));
-  f.els.linkKinds.parentElement = Object.assign(node(), { querySelectorAll: () => lines });
-  const app = origin(originA); app.redirects = [redirect(originB)];
+  assert.doesNotMatch(html, /service-map-legend-|service-map-line/);
+  const f = fixture(), app = origin(originA); app.redirects = [redirect(originB)];
   await f.load(snapshot([app, origin(originB)]));
-  const drawn = [...f.els.canvas.innerHTML.matchAll(/class="service-map-edge ([\w-]+)/g)].map(match => match[1]);
-  assert.ok(drawn.length);
-  for (const item of lines) assert.equal(item.classList.contains('hidden'), !drawn.includes(item.dataset.line), item.dataset.line);
-  assert.ok(lines.some(item => item.classList.contains('hidden')));
+  const drawn = f.els.canvas.innerHTML.match(/class="service-map-edge /g).length;
+  const hits = [...f.els.canvas.innerHTML.matchAll(/<path class="service-map-hit"( data-service-edge="\d+")?[^>]*><title>([^<]+)</g)];
+  assert.equal(hits.length, drawn);
+  // One without an entry of its own is no button.
+  for (const [, opens, title] of hits) assert.equal(/Select to list/.test(title), !!opens, title);
 });
 
-test('in Flow the kind toggles count the flow\'s requests and the legend shows Flow lines', async () => {
+test('in Flow the kind toggles count the flow\'s requests', async () => {
   const f = fixture();
-  const legend = node();
-  f.els.linkKinds.parentElement = legend;
   await f.load(); f.controller.selectOrigin(originA);
   f.els.flow.dispatch('click');
   f.requests.at(-1).resolve(response(flowPayload()));
   await new Promise(resolve => setImmediate(resolve));
-  assert.match(f.els.linkKinds.innerHTML, /Requests:/);
   assert.match(f.els.linkKinds.innerHTML, /API calls 3/);
   assert.match(f.els.linkKinds.innerHTML, /Static files 2/);
-  assert.equal(legend.classList.contains('flow-active'), true);
   f.els.allOrigins.dispatch('click');
-  assert.doesNotMatch(f.els.linkKinds.innerHTML, /Requests:/);
-  assert.equal(legend.classList.contains('flow-active'), false);
+  assert.doesNotMatch(f.els.linkKinds.innerHTML, /API calls 3/);
 });
 
 test('Flow reads the selected origin and opens a step in HTTP history', async () => {

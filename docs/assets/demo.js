@@ -2451,7 +2451,6 @@
               </div>
             </div>
             <div class="sd-map-legend">
-              <span>Links by request:</span>
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 <button type="button" class="sd-mini-btn${state.mapLinks.api ? " is-on" : ""}" style="${state.mapLinks.api ? "border-color:var(--sd-toggle-on);color:var(--sd-toggle-on)" : ""}" data-act="toggle-map-link" data-link="api">API calls</button>
                 <button type="button" class="sd-mini-btn" style="${state.mapLinks.nav ? "border-color:var(--sd-point);color:var(--sd-point)" : ""}" data-act="toggle-map-link" data-link="nav">Page navigations</button>

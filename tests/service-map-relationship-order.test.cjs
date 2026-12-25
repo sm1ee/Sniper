@@ -41,7 +41,7 @@ function node() {
 }
 function fixture(options = {}, sniperMap = map) {
   const requests = [];
-  const els = Object.fromEntries(['panel', 'status', 'filterSummary', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn', 'linkKinds', 'siteControls', 'alert', 'detailsSummary'].map(name => [name, node()]));
+  const els = Object.fromEntries(['panel', 'status', 'filterSummary', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content', 'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'overlayStatus', 'viewport', 'zoomControls', 'zoomFit', 'zoomOut', 'zoomReset', 'zoomIn', 'linkKinds', 'siteControls', 'alert', 'detailsSummary'].map(name => [name, node()]));
   els.viewport.clientWidth = 300; els.viewport.clientHeight = 300;
   const document = { activeElement: null, body: {}, documentElement: node(), querySelector: () => null };
   document.documentElement.style.setProperty('--ui-root-size', '12px');
@@ -710,7 +710,7 @@ test('only an error or the first load shows above the map; counts sit under Limi
   assert.equal(f.els.alert.textContent, 'Loading retained HTTP metadata…');
   f.requests.at(-1).resolve(response(snapshot(relatedOrigins()))); await reading;
   assert.equal(f.els.alert.textContent, '');
-  assert.match(f.els.status.textContent, /requests considered/, 'the full status stays under Limits');
+  assert.match(f.els.status.textContent, /requests read/, 'the full status stays under Limits');
   assert.match(f.els.canvas.innerHTML, /service-map-card-role role-front"[^]*?>Front</, 'each card names its role');
   assert.equal(f.els.detailsSummary.textContent, 'Limits · 24 / 28 origins shown');
   const failing = f.controller.refresh({ force: true });

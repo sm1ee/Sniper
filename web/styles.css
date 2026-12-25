@@ -11113,16 +11113,9 @@ button.utility-button.replay-tab-add {
 .service-map-flow-step.redirect .service-map-flow-head { fill: var(--point); }
 .service-map-flow-step:is(:hover, :focus-visible) line { stroke-width: 2px; }
 .service-map-flow :focus-visible { outline: none; }
-/* The legend shows the map's line kinds, or in Flow the flow's; the wrappers
-   leave their samples items of the legend's own row. */
-.service-map-legend-lines, .service-map-legend-flow { display: contents; }
-.service-map-legend.flow-active .service-map-legend-lines, .service-map-legend:not(.flow-active) .service-map-legend-flow { display: none; }
-.service-map-line.flow-api { border-top-color: var(--token-url-color); }
-.service-map-line.flow-page { border-top-color: var(--text-soft); }
-.service-map-line.flow-static { border-top-color: var(--text-dim); }
-.service-map-line.flow-redirect { border-top: 2px dashed var(--point); }
-/* A wide transparent stroke over each recorded arrow takes the pointer. */
-.service-map-hit { fill: none; stroke: transparent; stroke-width: 10px; pointer-events: stroke; cursor: pointer; }
+/* A wide transparent stroke over each arrow takes the pointer. */
+.service-map-hit { fill: none; stroke: transparent; stroke-width: 10px; pointer-events: stroke; }
+.service-map-hit[data-service-edge] { cursor: pointer; }
 .service-map-card { display: flex; gap: 8px; position: absolute; width: var(--service-map-card-width); height: var(--service-map-card-height); box-sizing: border-box; align-items: flex-start; padding: 10px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--panel-elevated); color: var(--text); text-align: left; cursor: pointer; box-shadow: 0 4px 18px rgba(0,0,0,.12); }
 .service-map-card:hover { border-color: var(--point-border); }
 .service-map-card.pinned { box-shadow: 0 0 0 2px var(--point-soft), 0 4px 18px rgba(0,0,0,.12); }
@@ -11166,10 +11159,8 @@ button.utility-button.replay-tab-add {
 .service-map-scope-dot { position: absolute; right: 9px; top: 10px; width: 6px; height: 6px; border-radius: 50%; background: var(--text-dim); }
 .service-map-scope-dot.in-scope { background: var(--point); }
 .service-map-legend { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 8px 12px; color: var(--text-dim); font-size: var(--font-xs); border-top: 1px solid var(--line); }
-/* What only the shown view does sits with it, at the end of its legend. */
+/* What only the shown view does sits with it, at the end of its foot. */
 .service-map-view-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-.service-map-legend-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
-.service-map-line { width: 16px; border-top: 2px solid var(--point); }
 .service-map-kinds { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .service-map-kinds:empty { display: none; }
 /* What can be pressed in the line under the map has one shape. */
@@ -11191,6 +11182,7 @@ button.utility-button.replay-tab-add {
 .service-map-bounds-details summary { color: var(--text-soft); cursor: pointer; }
 .service-map-bounds-details summary:focus-visible { outline: 2px solid var(--point); outline-offset: 3px; }
 .service-map-bounds-details p { margin: 8px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
+.service-map-bounds-details p:empty { display: none; }
 .service-map-detail { display: flex; flex-direction: column; overflow: hidden; container: service-map-detail / inline-size; }
 .service-map-detail-header { display: flex; align-items: flex-start; gap: 8px; justify-content: space-between; padding: 14px 16px 8px; }
 .service-map-detail-header > div { min-width: 0; }
@@ -11312,7 +11304,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
   .service-map-api-catalog { max-height: 650px; }
 }
 .service-map-edge.header-declaration { stroke-dasharray: 6 5; }
-.service-map-line.dashed { border-top-style: dashed; border-top-color: var(--text-dim); }
 .service-map-card.referenced { border-style: dashed; background: var(--panel); box-shadow: none; }
 .service-map-card.referenced .service-map-card-symbol { border-style: dashed; }
 .service-map-search { background: var(--panel-code); border: 1px solid var(--line-strong); border-radius: 7px; color: var(--text); font: inherit; padding: 6px 10px; min-height: var(--control-h); }
@@ -11341,7 +11332,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .service-map-body-reference-limits summary { cursor: pointer; }
 .service-map-body-reference-limits p { margin: 8px 0 0; }
 .service-map-edge.body-reference { stroke-dasharray: 1 6; stroke-linecap: round; }
-.service-map-line.dotted { border-top-style: dotted; border-top-color: var(--text-soft); }
 .service-map-body-overlay { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--point-soft); font-size: var(--font-xs); line-height: 1.5; min-width: 0; }
 .service-map-body-overlay > div { flex: 1; min-width: 180px; }
 .service-map-body-overlay p { margin: 4px 0 0; overflow-wrap: anywhere; }
@@ -11349,14 +11339,11 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 .service-map-overlay-source { font-family: var(--mono); overflow-wrap: anywhere; }
 .service-map-body-overlay .service-map-overlay-source { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.service-map-edge.link-declaration, .service-map-line.link-declaration { stroke-dasharray: 10 3 2 3; }
-.service-map-edge.preconnect-hint, .service-map-line.preconnect-hint { stroke-dasharray: 3 3; }
+.service-map-edge.link-declaration { stroke-dasharray: 10 3 2 3; }
+.service-map-edge.preconnect-hint { stroke-dasharray: 3 3; }
 /* A client's own request: long dashes, unlike a page's Origin/Referer link. */
 .service-map-edge.client-request { stroke-dasharray: 16 4; }
-.service-map-line.client-request { height: 2px; border-top: 0; background: linear-gradient(to right, var(--text-dim) 75%, transparent 0) 0 0 / 12px 2px repeat-x; }
 .role-client .service-map-card-symbol { color: var(--text-soft); }
-.service-map-line.link-declaration { border-top-style: double; }
-.service-map-line.preconnect-hint { border-top-style: dashed; opacity: 0.65; }
 
 /* Explicit, temporary recorded address observations; never service-call arrows. */
 .service-map-edge.peer-observation { stroke-dasharray: 2 5; stroke-linecap: round; }
@@ -11375,7 +11362,6 @@ button.service-map-auth-method:hover > :last-child { color: var(--point-text, va
 @keyframes service-map-flow-7 { to { stroke-dashoffset: -7; } }
 @keyframes service-map-flow-11 { to { stroke-dashoffset: -11; } }
 @keyframes service-map-flow-18 { to { stroke-dashoffset: -18; } }
-.service-map-line.peer-observation { border-top-style: dotted; border-top-color: var(--text-soft); }
 .service-map-card.service-map-peer-address { border: 2px solid var(--text-soft); border-radius: 4px; padding: 9px; background: var(--panel-code); cursor: default; }
 .service-map-peer-address .service-map-card-symbol { border-radius: 4px; }
 .service-map-peer-origin { border-top: 1px solid var(--line); margin-top: 12px; }

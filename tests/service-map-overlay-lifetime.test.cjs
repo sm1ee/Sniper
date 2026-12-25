@@ -44,7 +44,7 @@ function scan(token = TOKEN, id = SOURCE, sequence = SEQUENCE, targets = [TARGET
 function fixture() {
   let session = SESSION, streamReady = true;
   const requests = [], els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content',
-    'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus'].map(name => [name, element()]));
+    'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'overlayStatus'].map(name => [name, element()]));
   const controller = map.createController({ elements: els, getSessionId: () => session, getEventStreamReady: () => streamReady, document: { activeElement: null, body: {}, querySelector: () => null },
     request(url, options) { const wait = pending(); requests.push({ url, options, ...wait }); return wait.promise; } });
   controller.setVisible(true);
@@ -228,8 +228,7 @@ test('body priority keeps separate metadata omissions and partial coverage visib
   await f.inspect(payload); assert.equal(f.controller.showBodyReferencesOnMap(), true); f.controller.selectOrigin(OTHER);
   assert.equal((f.els.canvas.innerHTML.match(/data-service-origin=/g) || []).length, 24);
   assert.equal((f.els.canvas.innerHTML.match(/data-relationship="body_url_reference"/g) || []).length, 23);
-  assert.match(f.els.graphDiagnostics.textContent, /Body URL typed arrows: 23 \/ 100 shown · 77 outside displayed cards · 0 omitted by arrow cap/);
-  assert.match(f.els.graphDiagnostics.textContent, /Metadata arrows: 0 \/ 25 shown · 25 outside displayed cards · 0 omitted by arrow cap/);
+  assert.match(f.els.graphBounds.textContent, /25 metadata \/ 100 body URL links · 23 \/ 100 body arrows shown/);
   assert.match(f.els.overlayStatus.innerHTML, /Partial retained-preview scan/);
   assert.match(f.els.overlayStatus.innerHTML, /Origin output limit reached/);
   assert.match(f.els.overlayStatus.innerHTML, /3 reference occurrences omitted/);

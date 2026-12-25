@@ -21482,7 +21482,6 @@ function initializeTargetWorkspace() {
       alert: document.getElementById("serviceMapAlert"),
       detailsSummary: document.getElementById("serviceMapDetailsSummary"),
       boundsDetails: document.getElementById("serviceMapBoundsDetails"),
-      graphDiagnostics: document.getElementById("serviceMapGraphDiagnostics"),
       overlayStatus: document.getElementById("serviceMapBodyOverlay"),
       detail: document.getElementById("serviceMapDetail"),
       content: document.getElementById("serviceMapContent"),

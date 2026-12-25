@@ -27,8 +27,8 @@ inspector. Each card leads with what its origin serves:
   [Sites and hidden origins](#sites-and-hidden-origins)).
 
 A card's icon is the origin's captured favicon, or else a declared product's
-logo. Snapshot counts, coverage and the row window are under **Limits** below
-the map.
+logo. How many requests were read, from when to when, and what was left out are
+under **Limits** below the map.
 
 The graph shows at most 24 cards and 40 arrows. Cards are ordered by
 relationship and laid out left to right by link depth; polling never moves them.
@@ -152,7 +152,7 @@ Referer header or a redirect. Each page load (a navigation) starts a card. The
 same request in one page load folds into one arrow with a count. A redirect is
 a dashed arrow back to the client. Each arrow shows the method, path, status and
 time since the flow's first request, and each lane shows its request count. The
-request kinds toggled under **Requests** and the Service Map filter apply. Click
+request kinds toggled below it and the Service Map filter apply. Click
 an arrow to open its newest row in HTTP history, or another lane to follow that
 origin. The lane headers stay at the top while the flow scrolls.
 

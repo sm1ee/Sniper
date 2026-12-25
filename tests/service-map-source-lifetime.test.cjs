@@ -44,7 +44,7 @@ function scan(token = TOKEN, id = SOURCE, sequence = SEQUENCE, targets = [TARGET
 function fixture() {
   let session = SESSION, streamReady = true;
   const requests = [], els = Object.fromEntries(['panel', 'status', 'refresh', 'search', 'scope', 'canvas', 'graphBounds', 'detail', 'content',
-    'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'graphDiagnostics', 'overlayStatus'].map(name => [name, element()]));
+    'catalog', 'mapControls', 'allOrigins', 'directRelations', 'focusSelection', 'boundsDetails', 'overlayStatus'].map(name => [name, element()]));
   const controller = map.createController({ elements: els, getSessionId: () => session, getEventStreamReady: () => streamReady, document: { activeElement: null, body: {}, querySelector: () => null },
     request(url, options) { const wait = pending(); requests.push({ url, options, ...wait }); return wait.promise; } });
   controller.setVisible(true);

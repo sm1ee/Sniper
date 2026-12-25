@@ -2617,7 +2617,6 @@
       if (els.flow) els.flow.disabled = !state.snapshot || !flow && !selected;
       els.flowMermaid?.classList.toggle("hidden", !flow || !state.flow);
       if (els.flowMermaid) els.flowMermaid.disabled = !flowIsCurrent();
-      els.linkKinds?.parentElement?.classList.toggle("flow-active", flow);
     }
     function renderFlow() {
       renderModeButtons(selectedOrigin());
@@ -2633,11 +2632,10 @@
       if (!shown) {
         currentLayout = null;
         const message = !flow ? state.flowError || "Reading the flow…" : steps
-          ? "No requests of the kinds shown. Turn more kinds on under Requests."
+          ? "No requests of the kinds shown. Turn more kinds on below."
           : "No matching requests in this window.";
         replace(els.canvas, `<div class="service-map-empty"><h3>${escape(message)}</h3></div>`);
         els.graphBounds.textContent = coverage;
-        if (els.graphDiagnostics) els.graphDiagnostics.textContent = "";
         updateZoomControls();
         return;
       }
@@ -2646,7 +2644,6 @@
       applyGraphScale();
       pinFlowHeads();
       els.graphBounds.textContent = `${shown} / ${steps} steps in ${layout.bands.length} page loads · ${coverage}`;
-      if (els.graphDiagnostics) els.graphDiagnostics.textContent = "";
     }
     function focusSelection() {
       if (state.sessionId !== getSessionId()) { reset(); return; }
@@ -3739,11 +3736,17 @@
       let status = "Open a session to view its retained history.";
       if (state.loading && !snapshot) status = "Loading retained HTTP metadata…";
       if (snapshot) {
-        status = `${count(snapshot.considered_rows).toLocaleString()} requests considered / ${count(snapshot.retained_rows).toLocaleString()} retained · ${state.snapshot.origins.length.toLocaleString()} origins`;
-        status += snapshot.complete === true ? " · Complete retained snapshot" : ` · Incomplete: ${array(snapshot.stopped_by).join(", ") || "projection bounds reached"}`;
-        status += ` · ${count(snapshot.included_rows)} included / ${count(snapshot.excluded_rows)} excluded / ${count(snapshot.omitted_rows)} omitted among analyzed`;
-        if (count(snapshot.filtered_rows)) status += ` · ${count(snapshot.filtered_rows).toLocaleString()} hidden by the filter`;
-        status += ` · Newest capture-sequence window: ${[snapshot.oldest_considered_at, snapshot.latest_considered_at].map((at) => at ? formatTime(at) : "unknown").join(" to ")}`;
+        status = `${count(snapshot.considered_rows).toLocaleString()} of ${count(snapshot.retained_rows).toLocaleString()} requests read`;
+        if (snapshot.complete !== true) status += ` · Incomplete: ${array(snapshot.stopped_by).join(", ") || "projection bounds reached"}`;
+        for (const [rows, why] of [[snapshot.filtered_rows, "hidden by the filter"], [snapshot.excluded_rows, "excluded"], [snapshot.omitted_rows, "omitted"]]) {
+          if (count(rows)) status += ` · ${count(rows).toLocaleString()} ${why}`;
+        }
+        if (snapshot.oldest_considered_at && snapshot.latest_considered_at) {
+          const from = formatTime(snapshot.oldest_considered_at), to = formatTime(snapshot.latest_considered_at);
+          // The day once, where both are of one.
+          const day = from.slice(0, from.lastIndexOf(" ") + 1);
+          status += ` · ${from} to ${to.startsWith(day) ? to.slice(day.length) : to}`;
+        }
         if (array(snapshot.stopped_by).includes("technology_token_scan_limit")) status += " · Header technology scan partial: token candidate limit reached";
         if (state.snapshot.legacyCatalog) status += ` · ${LEGACY_CATALOG_NOTICE}`;
         if (state.scopeOnly) status += " · In scope only";
@@ -3806,7 +3809,7 @@
       }
       const counted = (n) => flow ? `${n} request${n === 1 ? "" : "s"} in this flow` : `${n} Origin/Referer link${n === 1 ? "" : "s"}`;
       const toggles = REQUEST_KINDS.filter((kind) => links.get(kind) > 0).map((kind) => `<button class="service-map-kind kind-${kind}" type="button" data-link-kind="${kind}" data-service-focus="link-kind:${kind}" aria-pressed="${!hidden.has(kind)}" title="${REQUEST_KIND_LABELS[kind]}: ${counted(links.get(kind))}. ${hidden.has(kind) ? "Draw" : "Hide"} them."><span class="service-map-kind-swatch" aria-hidden="true"></span>${REQUEST_KIND_LABELS[kind]} ${links.get(kind)}</button>`).join("");
-      replace(els.linkKinds, toggles ? `<span class="service-map-kinds-label">${flow ? "Requests:" : "Links by request:"}</span>${toggles}` : "");
+      replace(els.linkKinds, toggles);
     }
     // Group by site, and every origin or site hidden from the map with a way
     // back for each.
@@ -3925,8 +3928,6 @@
       currentLayout = layout.nodes.length ? layout : null;
       applyGraphScale();
       els.boundsDetails?.classList.toggle("hidden", !state.snapshot);
-      if (!direct && els.graphDiagnostics) els.graphDiagnostics.textContent = state.snapshot
-        ? `${stages.loaded.length} loaded origins · ${stages.queryHidden} query-hidden · ${stages.productHidden} product/version-hidden · ${stages.matching.length} matching · ${shownOrigins} shown · ${Math.max(0, stages.matching.length - shownOrigins)} omitted by ${MAX_CARDS}-card cap. Counts describe only loaded origins and reference cards; server projection omissions and omitted reference declarations are separate. Unloaded products and distinct origins are not counted.` : "";
       els.mapControls?.classList.toggle("hidden", state.view === "apis");
       renderModeButtons(selected);
       if (els.focusSelection) {
@@ -3948,7 +3949,6 @@
         if (direct && !anchorShown) {
           replace(els.canvas, '<div class="service-map-empty"><h3>No visible origins</h3><p>Show hidden origins or change the neighbor filters to see this direct neighborhood.</p></div>');
           els.graphBounds.textContent = [`0 / ${direct.neighbors.length} known direct neighbors shown`, "Pinned anchor is hidden from the map; direct mode retained.", selectionNotice].filter(Boolean).join(" · ");
-          if (els.graphDiagnostics) els.graphDiagnostics.textContent = "";
           return;
         }
         const loading = state.loading && !state.snapshot, filtered = count(state.snapshot?.snapshot.filtered_rows) || state.query || state.scopeOnly || state.productId || state.productVersion;
@@ -3965,12 +3965,10 @@
       const cardName = (id) => String(id).startsWith("site:") ? `*.${id.slice(5)}` : String(id).startsWith("client:") ? clientName(clientById(id)) : id;
       const title = (edge) => `${escape(cardName(edge.source))} ${edge.undirected ? "—" : "→"} ${escape(edge.undirected ? findOrigin(edge.target)?.address : cardName(edge.target))} · ${escape((edge.labels || [edge.label]).join(" + "))} · ${(edge.relationships || [edge.relationship]).join(", ")}${requests(edge)}${edge.layers ? ` · ${edge.layers.length} inspected source${edge.layers.length === 1 ? "" : "s"}` : ""}`;
       const line = (edge) => edge.undirected ? "peer-observation" : edge.relationship === "body_url_reference" ? "body-reference" : edge.relationship === "link_preconnect" ? "preconnect-hint" : edge.relationship.startsWith("link_") ? "link-declaration" : edge.relationship === "client_request" ? "client-request" : edge.relationship !== "redirect_instruction" ? "header-declaration" : "redirect";
-      const drawn = new Set(layout.edges.map(line));
-      for (const item of els.linkKinds?.parentElement?.querySelectorAll?.("[data-line]") || []) item.classList.toggle("hidden", !drawn.has(item.dataset.line));
       const edges = layout.edges.map((edge) => `<path class="service-map-edge ${line(edge)}${edge.kind ? ` kind-${edge.kind}` : ""} ${[edge.source, edge.target].includes(selectedCard) ? "selected" : ""}" data-relationship="${edge.relationship}"${weight(edge.count) ? ` style="--edge-weight:${weight(edge.count)}px"` : ""} d="${edge.path}" ${edge.undirected ? "" : `marker-end="url(#service-map-arrow${[edge.source, edge.target].includes(selectedCard) ? "-selected" : edge.kind === "api" ? "-api" : ""})"`}><title>${title(edge)}</title></path>`).join("")
-        // Arrows are thin, so a wide transparent stroke over each recorded one
-        // takes the pointer: its tooltip, and a click that opens its entry.
-        + layout.edges.map((edge, index) => edge.kind ? `<path class="service-map-hit" data-service-edge="${index}" d="${edge.path}"><title>${title(edge)} · Select to list its requests and open a source</title></path>` : "").join("");
+        // Arrows are thin, so a wide transparent stroke over each takes the
+        // pointer: its tooltip, and for a recorded one a click that opens its entry.
+        + layout.edges.map((edge, index) => `<path class="service-map-hit"${edge.kind ? ` data-service-edge="${index}"` : ""} d="${edge.path}"><title>${title(edge)}${edge.kind ? " · Select to list its requests and open a source" : ""}</title></path>`).join("");
       const cards = layout.nodes.map((origin) => {
         if (origin.endpointNode) return `<div class="service-map-card service-map-peer-address" role="group" aria-label="Recorded address match, direct route, ${escape(origin.address)}" style="left:${origin.x}px;top:${origin.y}px"><span class="service-map-card-symbol" aria-hidden="true">◇</span><span class="service-map-card-copy"><strong title="${escape(origin.address)}">${escape(origin.address)}</strong><span class="service-map-card-scheme">Recorded address · direct · ${origin.family.toUpperCase()}</span><span class="service-map-card-meta">Undirected observations only; no shared ownership inferred</span></span></div>`;
         if (origin.client) {
@@ -4024,25 +4022,16 @@
           state.omittedGraphReferences ? `${state.omittedGraphReferences} metadata reference declarations omitted by ${MAX_REFERENCE_CARDS}-reference-card cap` : "",
           selectionNotice, state.modeNotice,
         ].filter(Boolean).join(" · ");
-        if (els.graphDiagnostics) els.graphDiagnostics.textContent = [
-          `${stages.loaded.length} loaded nodes · ${stages.queryHidden} query-hidden origins · ${stages.productHidden} product/version-hidden origins · ${origins.length} matching nodes · ${layout.nodes.length} shown · ${omitted} display-cap omitted. Address nodes follow matching observed origins; they have no product metadata.`,
-          direct ? `${direct.counts.incoming} incoming / ${direct.counts.outgoing} outgoing declarations and ${direct.counts.recorded_peer_observation || 0} undirected observations. Pinned anchor is context, excluded from matching counts; only direct incident links are included.` : "All loaded metadata and explicitly shown inspections share the same graph.",
-          "Graph links deduplicate by source, target and type; per-inspection provenance and coverage remain separate. Counts are not requests or connections. Display and API inspection omissions are separate. Unloaded origins and relationships are not counted.",
-          state.relationLayers.some((layer) => layer.kind === "peer") ? PEER_PRIVACY : "",
-        ].filter(Boolean).join(" · ");
         return;
       }
       if (direct) {
         const counts = direct.counts;
         const linkOverlay = state.bodyReferenceOverlay?.kind === "link";
         const overlayCount = linkOverlay ? Object.values(LINK_RELATIONS).reduce((sum, item) => sum + (counts[item.type] || 0), 0) : counts.body_url_reference;
-        const overlayName = linkOverlay ? "Link declaration" : "Body URL";
         const shownBodyArrows = layout.edges.filter((edge) => edge.relationship === "body_url_reference" || edge.relationship.startsWith("link_")).length;
-        const shownMetadataArrows = layout.edges.length - shownBodyArrows;
         const metadataArrows = direct.edgeCount - overlayCount;
         const visibleIds = new Set(layout.nodes.map((origin) => origin.origin));
         const availableBodyArrows = overlayEdges().filter((edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target)).length;
-        const availableMetadataArrows = layout.edgeCount - availableBodyArrows;
         const queryHidden = stages.queryHidden, productHidden = stages.productHidden;
         const shownNeighbors = shownOrigins - Number(anchorShown);
         const capOmitted = Math.max(0, matchingNeighbors.length - shownNeighbors);
@@ -4067,22 +4056,20 @@
           incomplete ? "Known neighborhood is incomplete; see snapshot bounds above." : "",
           selectionNotice,
         ];
-        const diagnostics = [
-          `Direct relations · ${direct.neighbors.length} known direct neighbors in loaded metadata${state.bodyReferenceOverlay ? linkOverlay ? " and temporary Link declarations (unique union)" : " and temporary body references (unique union)" : ""}`,
-          `${direct.neighbors.length} loaded neighbors · ${queryHidden} query-hidden · ${productHidden} product/version-hidden · ${matchingNeighbors.length} matching · ${shownNeighbors} shown · ${capOmitted} omitted by ${MAX_CARDS}-card cap (anchor ${anchorShown ? "included" : "hidden"}). Pinned anchor is context, excluded from matching counts`,
-          `Non-self distinct typed links: ${counts.incoming} incoming / ${counts.outgoing} outgoing · ${counts.redirect_instruction} redirect / ${counts.origin_header} Origin / ${counts.referer_header} Referer${state.bodyReferenceOverlay ? linkOverlay ? Object.values(LINK_RELATIONS).map((item) => ` / ${counts[item.type] || 0} ${item.type}`).join("") : ` / ${counts.body_url_reference} body_url_reference` : ""}`,
-          `${layout.edges.length} / ${layout.edgeCount} arrows between displayed cards (cap ${MAX_EDGES}) · ${direct.arrowCount - layout.edgeCount} arrows outside displayed cards`,
-          ...(state.bodyReferenceOverlay ? [
-            `${overlayName} typed arrows: ${shownBodyArrows} / ${overlayCount} shown · ${overlayCount - availableBodyArrows} outside displayed cards · ${availableBodyArrows - shownBodyArrows} omitted by arrow cap`,
-            `Metadata arrows: ${shownMetadataArrows} / ${direct.metadataArrowCount} shown · ${direct.metadataArrowCount - availableMetadataArrows} outside displayed cards · ${availableMetadataArrows - shownMetadataArrows} omitted by arrow cap`,
-            `${linkOverlay ? "Link" : "Body"} targets and arrows take priority within the same 24-card and 40-arrow limits.`,
-          ] : []),
-          "Links count distinct origin pairs and relationship types, not requests, URL occurrences or redirect paths. Incoming and outgoing are relative to the pinned anchor; self-links are excluded.",
-          state.bodyReferenceOverlay ? linkOverlay ? "Loaded metadata and explicitly shown retained-header inspections only; no transitive links or confirmed calls." : "Loaded metadata and explicitly shown retained-preview scans only; no transitive links or confirmed calls." : "Loaded metadata only; no transitive links or confirmed calls.",
-        ];
         els.graphBounds.textContent = summary.filter(Boolean).join(" · ");
-        if (els.graphDiagnostics) els.graphDiagnostics.textContent = diagnostics.join(" · ");
-      } else els.graphBounds.textContent = `${shownOrigins} / ${origins.length} matching origins${untyped ? ` · ${untyped} with no typed response hidden` : ""}${stages.queryHidden ? ` · ${stages.queryHidden} hidden by query` : ""}${stages.productHidden ? ` · ${stages.productHidden} hidden by products/versions` : ""}${origins.length > shownOrigins ? ` · ${origins.length - shownOrigins} omitted by ${MAX_CARDS}-card cap` : ""}${state.omittedGraphReferences ? ` · Reference-card cap ${MAX_REFERENCE_CARDS}; ${state.omittedGraphReferences} reference declarations omitted` : ""}${origins.length > MAX_CARDS ? " · Filter to find more" : ""}${layout.edgeCount > MAX_EDGES ? ` · ${MAX_EDGES} / ${layout.edgeCount} arrows shown` : ""}${selectionNotice ? ` · ${selectionNotice}` : ""}${state.modeNotice ? ` · ${state.modeNotice}` : ""}`;
+      } else {
+        const left = [
+          untyped ? `${untyped} with no typed response hidden` : "",
+          stages.queryHidden ? `${stages.queryHidden} hidden by query` : "",
+          stages.productHidden ? `${stages.productHidden} hidden by products/versions` : "",
+          origins.length > shownOrigins ? `${origins.length - shownOrigins} omitted by ${MAX_CARDS}-card cap` : "",
+          state.omittedGraphReferences ? `Reference-card cap ${MAX_REFERENCE_CARDS}; ${state.omittedGraphReferences} reference declarations omitted` : "",
+          origins.length > MAX_CARDS ? "Filter to find more" : "",
+          layout.edgeCount > MAX_EDGES ? `${MAX_EDGES} / ${layout.edgeCount} arrows shown` : "",
+          selectionNotice, state.modeNotice,
+        ].filter(Boolean);
+        els.graphBounds.textContent = left.length ? [`${shownOrigins} / ${origins.length} matching origins`, ...left].join(" · ") : "";
+      }
     }
     function endpointMatches(endpoint) {
       return (!state.endpointMethod || endpoint.method === state.endpointMethod) && endpointName(endpoint).includes(state.endpointPath);
