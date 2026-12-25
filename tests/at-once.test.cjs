@@ -65,6 +65,8 @@ const result = { asked: 20, together: 20, answered_early: 0, over: ["HTTP/1.1"],
 test("one request goes out as often as the number says, and each kind of answer opens one of its rows", async () => {
   const it = dialog(one, () => ({ ok: true, json: async () => result }));
   assert.equal(it.page.all("p")[0].textContent, one.summary);
+  const row = it.page.all("div").find((node) => node.className === "at-once-answers");
+  assert.ok(!row.hidden, "its room is there before the first answer, so that Send stays where it is");
   assert.equal(it.times.value, 20);
   for (const wrong of ["1", "51", "2.5", ""]) {
     it.times.value = wrong;

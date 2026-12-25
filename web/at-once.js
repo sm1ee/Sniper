@@ -58,7 +58,7 @@
     times.max = MOST;
     times.value = FIRST;
     field.append(element("span", "", "Requests"), times);
-    const says = element("p", "recon-help"), answers = element("div", "at-once-answers");
+    const says = element("p", "recon-help at-once-says"), answers = element("div", "at-once-answers");
     says.setAttribute("role", "status");
     body.append(element("p", "recon-help at-once-what", summary), ...(requests.length === 1 ? [field] : []), says, answers);
     const send = button("primary-action", "Send"), cancel = button("secondary-action", "Cancel", () => close());
@@ -83,7 +83,6 @@
         node.title = kind.error || "Open one in HTTP";
         return node;
       }));
-      answers.hidden = !kinds.length;
     }
 
     form.addEventListener("submit", async (event) => {
