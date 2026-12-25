@@ -1194,8 +1194,12 @@ async fn binary_data_is_shown_as_bytes_without_what_signs_in() {
     let long = [&[0xff; 240][..], b"password=", password.as_bytes()].concat();
     let mut headers = HeaderMap::new();
     headers.insert("content-type", "application/octet-stream".parse().unwrap());
-    for body in [&counted, &form, &wide, &long] {
-        let message = |body: &[u8]| MessageRecord::from_headers_and_body(&headers, body, 4096);
+    // Its first line says that it is a key, and is far before its last one.
+    let key = "lQVYBGcAAAABDAC7\n".repeat(700);
+    let key = format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{key}=ab3d\n-----END");
+    let key = [b"\xff\n", key.as_bytes()].concat();
+    for body in [&counted, &form, &wide, &long, &key] {
+        let message = |body: &[u8]| MessageRecord::from_headers_and_body(&headers, body, 1 << 16);
         let record = TransactionRecord::http(
             chrono::Utc::now(),
             "POST".into(),
@@ -1243,6 +1247,11 @@ async fn binary_data_is_shown_as_bytes_without_what_signs_in() {
     let shown = read(json!({ "request": 2 })).await.unwrap();
     assert!(shown.contains("password=[hidden"), "{shown}");
     assert!(shown.contains("shop"), "{shown}");
+
+    let from = json!({ "request": 5, "request_body_from": key.len() - 200 });
+    let shown = read(from).await.unwrap();
+    assert!(shown.contains("something in it is hidden)"), "{shown}");
+    assert!(!shown.contains("lQVYBG"), "{shown}");
 
     // What was relayed comes from another place, and through `action`.
     let (host, port) = fixture.shop.split_once(':').unwrap();

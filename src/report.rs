@@ -15,7 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    agent::hidden::CUT,
+    agent::hidden::{from_its_key, CUT},
     api::{finding_of, resolve_read_session_for_optional_id},
     model::{BodyEncoding, MessageRecord, TransactionRecord},
     scanner::{self, ScannerFinding},
@@ -263,11 +263,14 @@ fn keep_around(text: &mut String, body: usize, at: usize) -> usize {
         text.truncate(line.map_or(to, |line| after + line + 1));
         text.push(CUT);
     }
-    let from = text.floor_char_boundary(at.saturating_sub(BODY));
+    let mut from = text.floor_char_boundary(at.saturating_sub(BODY));
+    if from > body {
+        from += text[from..at].find('\n').unwrap_or_default();
+        from = from_its_key(text.as_bytes(), from);
+    }
     if from <= body {
         return at;
     }
-    let from = text[from..at].find('\n').map_or(from, |line| from + line);
     text.replace_range(body..from, CUT.encode_utf8(&mut [0; 4]));
     at - (from - body) + CUT.len_utf8()
 }
@@ -724,6 +727,22 @@ Check the owner.
                 "{before}: {report}"
             );
         }
+    }
+
+    /// Only the first line of a key says what it is.
+    #[tokio::test]
+    async fn the_end_of_a_long_private_key_is_hidden() {
+        let (state, session) = fixture().await;
+        let key = "lQVYBGcAAAABDAC7\n".repeat(1_200);
+        let page = format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{key}-----END\nneedle");
+        let page = message(&[("content-type", "text/plain")], page.as_bytes());
+        let id = found(&session, (message(&[], b""), Some(page)), |finding| {
+            finding.evidence = "needle".into();
+        })
+        .await;
+        let (_, report) = report_of(&state, &[id]).await;
+        assert!(report.contains("needle"), "{report}");
+        assert!(!report.contains("lQVYBG"), "{report}");
     }
 
     /// The CLI prints it, and a terminal acts on some characters.

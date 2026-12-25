@@ -16,7 +16,7 @@ use std::{
 use aho_corasick::AhoCorasick;
 use sniper::{
     agent::{
-        hidden::{encoded, in_headers, named, tells, Text, CUT, SHORTEST},
+        hidden::{encoded, from_its_key, in_headers, named, tells, Text, CUT, SHORTEST},
         pictures, File,
     },
     browser::drive,
@@ -1366,7 +1366,7 @@ impl Tools {
             let start = from.min(data.len());
             let part = start..data.len().min(start + BYTES_PART.min(room));
             room = room.saturating_sub(part.len().next_multiple_of(ROW));
-            let first = part.start.saturating_sub(AROUND);
+            let first = from_its_key(data, part.start.saturating_sub(AROUND));
             let around = &data[first..data.len().min(part.end + AROUND)];
             // A text of two bytes a character has a zero in each.
             let narrow: Vec<u8> = around.iter().copied().filter(|byte| *byte != 0).collect();

@@ -288,7 +288,10 @@ impl Unseen {
         let (from, to) = match is_head {
             true => (0, text.len()),
             false => (
-                text.floor_char_boundary(words.start.saturating_sub(AROUND)),
+                from_its_key(
+                    text.as_bytes(),
+                    text.floor_char_boundary(words.start.saturating_sub(AROUND)),
+                ),
                 text.ceil_char_boundary(words.end + AROUND),
             ),
         };
@@ -490,6 +493,17 @@ const DEEPEST: usize = 64;
 const BESIDE: usize = 200;
 /// How long an object or a tag is on either side of its value.
 const OBJECT: usize = 1024;
+
+/// Where to read a text from, to look for what is hidden from `from` on: at the
+/// first line of the private key that this can be in, as no other line tells.
+pub fn from_its_key(text: &[u8], from: usize) -> usize {
+    const BEGINS: &[u8] = b"-----BEGIN ";
+    let first = from.saturating_sub(LONGEST);
+    let before = &text[first..text.len().min(from + BEGINS.len() - 1)];
+    let mut places = before.windows(BEGINS.len());
+    let last = places.rposition(|place| place == BEGINS);
+    last.map_or(from, |last| first + last)
+}
 
 /// How long the value of a field is at least when it signs in, by the name of
 /// the field. None for a name that says nothing of the kind.
@@ -1307,6 +1321,25 @@ mod tests {
         };
         assert!(shows("some words") && shows("access_token\":\"") && shows("alice"));
         assert!(!shows("a1B2a1B2") && !shows("token\":\"a1B2"));
+        // Each line of a key is short, and only its first one says what it is.
+        let lines = "lQVYBGcAAAABDAC7\n".repeat(600);
+        let key = format!("{words}\n-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{lines}");
+        for text in [
+            format!("{key}=ab3d\n-----END PGP PRIVATE KEY BLOCK-----\nsome words"),
+            format!(
+                "{key}\n-----END PGP PRIVATE KEY BLOCK-----\n{}",
+                &words[..4_000]
+            ),
+        ] {
+            let at = text.rfind("some words").unwrap();
+            let end = text.rfind("DAC7").unwrap();
+            let shown = |place: Range<usize>, words| unseen.around(&text, place, words, false);
+            assert!(shown(end..end + 4, end..end + 4).is_none());
+            let (words, hidden) = shown(at..at + 4, at.saturating_sub(4_400)..at + 4).unwrap();
+            let shown = words.filter(|at| !hidden.iter().any(|it| it.contains(at)));
+            let shown: String = shown.map(|at| char::from(text.as_bytes()[at])).collect();
+            assert!(!shown.contains("lQVYBG"), "{shown}");
+        }
         let end = text.rfind("a1B2\"").unwrap();
         let middle = text.find(&long).unwrap() + long.len() / 2;
         for at in [end, middle] {
