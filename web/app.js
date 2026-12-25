@@ -2186,18 +2186,18 @@ function bindEvents() {
   els.clearEventLogButton.addEventListener("click", () => {
     const sessionId = currentSessionId();
     showConfirmDialog(
-      "Remove every entry of the event log in this session?\nThis cannot be undone.",
+      "Remove every entry in this session? This cannot be undone.",
       () => {
         if (sessionId !== currentSessionId()) {
-          showToast("The event log was not cleared because the session changed.", "error");
+          showToast("The Logger was not cleared because the session changed.", "error");
           return;
         }
         return withButtonProgress(els.clearEventLogButton, () => clearEventLog().catch((error) => {
           console.error(error);
-          showToast(error?.message || "Could not clear the event log.", "error");
+          showToast(error?.message || "Could not clear the Logger.", "error");
         }));
       },
-      { title: "Clear event log", confirmLabel: "Clear" },
+      { title: "Clear Logger", confirmLabel: "Clear" },
     );
   });
 
@@ -9442,7 +9442,7 @@ async function clearEventLog() {
     && workspaceGeneration === workspaceStateGeneration;
   try {
     const response = await fetch(sessionWritePath("/api/event-log", sessionId), { method: "DELETE" });
-    await requireOkResponse(response, "Could not clear the event log.");
+    await requireOkResponse(response, "Could not clear the Logger.");
     if (!ownsWorkspace()) return;
     _eventLogMutationGeneration += 1;
     _eventLogClearGeneration += 1;
@@ -13288,7 +13288,7 @@ function showConfirmDialog(message, onConfirm, { title = "Confirm", confirmLabel
 async function deleteSessionById(id) {
   const session = state.sessions.find((s) => s.id === id);
   const name = session ? session.name : id;
-  showConfirmDialog(`Delete session "${name}"?\nThis will permanently remove all session data.`, async () => {
+  showConfirmDialog("Everything in it is deleted. This cannot be undone.", async () => {
     const actionSessionId = currentSessionId();
     const actionWorkspaceGeneration = workspaceStateGeneration;
     try {
@@ -13308,7 +13308,7 @@ async function deleteSessionById(id) {
     if (id === currentSessionId()) {
       await showDefaultSessionAfterDelete(id).catch(handleWorkspaceActionError);
     }
-  });
+  }, { title: `Delete “${name}”?` });
 }
 
 function moveSessionSelection(offset) {
@@ -30818,26 +30818,12 @@ function bindVulndataControls() {
     document.getElementById("vulndataImportFile")?.click();
   });
   document.getElementById("vulndataImportFile")?.addEventListener("change", (event) => importVulndataFiles(event.target));
-  document.getElementById("vulndataLicenses")?.addEventListener("click", showVulndataLicenses);
   onClickWithProgress(document.getElementById("vulndataRescan"), async () => {
     const at = Date.now();
     if (!await rescanFindings()) return;
     vulndataScannedAt = at;
     renderVulndataStatus(vulndataStatus);
   });
-}
-
-function showVulndataLicenses() {
-  const backdrop = document.createElement("div");
-  backdrop.className = "modal-backdrop";
-  backdrop.innerHTML = `
-    <div class="modal-card vulndata-licenses" role="dialog" aria-modal="true" aria-label="Licenses">
-      <header class="modal-header"><h2>Licenses</h2><button class="modal-close" type="button" aria-label="Close">&times;</button></header>
-      <dl class="modal-list modal-body">${(vulndataStatus?.sources || []).map((source) => `<dt>${escapeHtml(source.name)}</dt><dd>${escapeHtml(source.license)}</dd>`).join("")}</dl>
-    </div>`;
-  const close = openOneUseDialog(backdrop);
-  backdrop.querySelector(".modal-close").addEventListener("click", close);
-  backdrop.querySelector(".modal-close").focus();
 }
 
 function loadVulndataStatus() {
@@ -30895,7 +30881,7 @@ function renderVulndataStatus(status) {
         : source.origin === "import" ? `Imported ${certificateDay(source.fetched_at)} · not verified`
           : formatTimestamp(source.fetched_at).replace(/:\d\d$/, "");
       const failed = source.error ? `<span class="vulndata-error">Last update failed: ${escapeHtml(source.error)}</span>` : "";
-      return `<li><strong>${escapeHtml(source.name)}</strong><span class="vulndata-facts">${escapeHtml(facts)}</span>${failed}</li>`;
+      return `<li><strong>${escapeHtml(source.name)}</strong><span class="vulndata-facts">${escapeHtml(facts)}</span><span class="vulndata-facts">${escapeHtml(source.license)}</span>${failed}</li>`;
     }).join("");
   }
   document.getElementById("vulndataRescan")?.classList.toggle("hidden",

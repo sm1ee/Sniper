@@ -44,10 +44,9 @@ test("a source whose last update failed says so, with why, and no dialog", () =>
   const html = f.node("vulndataSources").innerHTML;
   assert.match(html, /CISA KEV[\s\S]*Last update failed: data\.example\.com could not be reached/);
   // Where an imported file came from, Sniper cannot know. What each source
-  // allows is behind Licenses…
-  assert.match(html, /retire\.js<\/strong><span class="vulndata-facts">Imported day 2026-11-04T00:00:00Z · not verified<\/span>/);
+  // allows is beside its date.
+  assert.match(html, /retire\.js<\/strong><span class="vulndata-facts">Imported day 2026-11-04T00:00:00Z · not verified<\/span><span class="vulndata-facts">Apache-2\.0<\/span>/);
   assert.match(html, /FIRST EPSS<\/strong><span class="vulndata-facts">Not fetched yet<\/span>/);
-  assert.doesNotMatch(html, /Apache/);
   assert.equal(f.node("vulndataAutoUpdate").attributes["aria-checked"], "true");
   f.c.renderVulndataStatus(status({ sources: [source("kev", { fetched_at: "Dec 22 at 20:29:05", origin: "update" })] }));
   assert.match(f.node("vulndataSources").innerHTML, /CISA KEV<\/strong><span class="vulndata-facts">Dec 22 at 20:29<\/span>/);

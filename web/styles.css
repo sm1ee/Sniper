@@ -11629,10 +11629,9 @@ button.service-map-source-row:hover > :last-child { color: var(--point-text, var
 .vulndata-update { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .vulndata-update .switch { margin-left: auto; }
 .vulndata-sources { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 6px; }
-.vulndata-sources li { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 1px 14px; align-items: baseline; min-width: 0; }
+.vulndata-sources li { display: grid; grid-template-columns: 120px repeat(2, minmax(0, 1fr)); gap: 1px 14px; align-items: baseline; min-width: 0; }
 .vulndata-sources strong { font-size: var(--font-sm); font-weight: 400; }
 #vulndataRescan { margin-top: 10px; }
-.modal-card.vulndata-licenses { width: min(480px, 90%); }
 .vulndata-facts { color: var(--text-soft); font-size: var(--font-xs); overflow-wrap: anywhere; }
 .vulndata-error { grid-column: 1 / -1; color: var(--danger); font-size: var(--font-xs); overflow-wrap: anywhere; }
 .templates-auto-fields { display: grid; grid-template-columns: minmax(0, 1fr) 84px; gap: 10px; align-items: start; }
