@@ -29565,10 +29565,15 @@ function replayTabLabel(tab) {
 }
 
 // The button cuts a name at its end, and the end of a path is what tells two
-// tabs apart: a long one is cut in the middle instead.
+// tabs apart: the end of the host goes instead, and the start of the path only
+// when that is not enough.
 function replayTabStripLabel(tab) {
   const label = replayTabLabel(tab);
-  return tab.customLabel || label.length <= 28 ? label : `${label.slice(0, 14)}…${label.slice(-13)}`;
+  const over = label.length - 28;
+  if (tab.customLabel || over <= 0) return label;
+  const place = label.indexOf(" ", label.indexOf(" ") + 1) + 1;
+  const cut = Math.max(place, label.indexOf("/") - over - 1);
+  return `${label.slice(0, cut)}…${label.slice(cut + over + 1)}`;
 }
 
 function replayTabTooltipLabel(tab) {

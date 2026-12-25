@@ -6850,7 +6850,7 @@ button.target-path-item:focus-visible {
 }
 
 .replay-tab-button {
-  max-width: 180px;
+  max-width: 240px;
   padding: 4px 8px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -6997,7 +6997,7 @@ button.target-path-item:focus-visible {
 /* Who opened the tab, before its name. The name keeps the room it has on any
    other tab. */
 .replay-tab-button[data-actor] {
-  max-width: 240px;
+  max-width: 300px;
 }
 
 .replay-tab-button[data-actor]::before {
