@@ -577,7 +577,8 @@ mod tests {
         );
         let place = |address: &str| url::Url::parse(address).ok();
         let (_, unread) = described(&document, place, &Cell::default()).unwrap();
-        assert_eq!(unread, 2);
+        // A gateway writes `options` at each path, for CORS: nobody misses them.
+        assert_eq!(unread, 0);
     }
 
     // A schema can have itself in it, and one long example can stand behind

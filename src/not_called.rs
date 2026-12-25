@@ -301,8 +301,6 @@ pub(crate) fn described(
     for (path, item) in paths.into_iter().flatten() {
         let item = examples.whole(item);
         elsewhere += usize::from(item.is_null());
-        let others = ["head", "options", "trace"].iter();
-        elsewhere += others.filter(|it| item.get(it).is_some()).count();
         for method in METHODS {
             let Some(operation) = item.get(method) else {
                 continue;
