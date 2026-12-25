@@ -138,6 +138,19 @@ test("removing the body from the menu sets Content-Length as a typed edit does",
   assert.equal(tab.requestText, "POST /test HTTP/1.1\nHost: example.com\nContent-Length: 0");
 });
 
+test("the menu of a request names what its body item does", () => {
+  const item = { classList: { toggle() {} } }, tab = { id: "tab-1" };
+  const menu = { style: {}, classList: { remove() {} }, querySelectorAll: () => [], querySelector: () => item };
+  const ctx = loadFunctions(["showReplayContextMenu"], {
+    getActiveReplayTab: () => tab, getReplayContextMenu: () => menu, offerMenuEdits() {}, replayContextMenuTabId: null, window: {},
+  });
+  for (const [text, name] of [["GET / HTTP/1.1\r\nHost: example.com", "Add body"], ["POST / HTTP/1.1\nHost: example.com\n\na=1", "Remove body"]]) {
+    tab.requestText = text;
+    ctx.showReplayContextMenu({ preventDefault() {}, clientX: 1, clientY: 1 });
+    assert.equal(item.textContent, name);
+  }
+});
+
 test("replayHttpVersionFromText supports RFC 9110 extension methods like M-SEARCH", () => {
   const ctx = createRawEditorHarness(true);
   assert.equal(ctx.replayHttpVersionFromText("M-SEARCH * HTTP/1.1\r\nHost: example.com"), "HTTP/1.1");

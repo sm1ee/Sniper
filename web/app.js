@@ -39404,6 +39404,7 @@ function showReplayContextMenu(event) {
   const menu = getReplayContextMenu();
   // A finding is about a request that went out.
   menu.querySelector('[data-replay-action="add-finding"]')?.classList.toggle("hidden", !tab.responseRecord?.id);
+  menu.querySelector('[data-replay-action="toggle-body"]').textContent = /\r?\n\r?\n/.test(tab.requestText || "") ? "Remove body" : "Add body";
   const { clientX, clientY } = event;
   const place = () => {
     menu.style.left = `${Math.max(8, Math.min(clientX, window.innerWidth - menu.offsetWidth - 8))}px`;
