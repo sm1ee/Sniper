@@ -111,11 +111,11 @@ test("only the sessions not in use offer Open and Delete", () => {
 });
 
 // A session is made with the list's +, so the page has no New session of its own.
-test("All sessions starts with its numbers; what is done to the list is beside its tab", () => {
+test("All sessions starts with its table; what is done to the list is beside its tab", () => {
   const html = require("node:fs").readFileSync(require("node:path").join(__dirname, "../web/index.html"), "utf8");
   const page = html.slice(html.indexOf('id="dashboardShell"'), html.indexOf('id="proxyShell"'));
   const shell = page.slice(page.indexOf('id="sessionAllPanel"')), head = page.slice(0, page.indexOf('class="dashboard-shell"'));
-  assert.match(shell, /^id="sessionAllPanel">\s*<div class="dashboard-tiles" id="dashboardTiles">/);
+  assert.match(shell, /^id="sessionAllPanel">\s*<div class="history-table-shell">\s*<table [^>]*id="dashboardSessionsTable">/);
   // Reload stays reachable: the recovery messages tell people to use it.
   assert.match(head, /<details class="more-menu hidden" id="dashboardSessionsMore"[^]*id="dashboardReloadSessionsButton"[^>]*>Reload sessions<\/button>/);
   for (const gone of ["Status", "Requests", "Websockets", "Events", "Fuzzer", "Rules", "Created", "Opened"]) {

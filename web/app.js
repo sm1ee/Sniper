@@ -972,7 +972,7 @@ const els = {
 };
 for (const id of `
   reconShell templatesShell accessShell dashboardShell
-  dashboardTiles dashboardDetail
+  dashboardDetail
   sessionPageButton sessionOverviewPanel sessionAllPanel sessionOverviewName sessionOverviewStorage
   sessionOverviewPath sessionOverviewOpenStorageBtn sessionOverviewMoreButton sessionOverviewTiles
   sessionOverviewDetail dashboardSessionsMore dashboardReloadSessionsButton dashboardSessionsBody
@@ -11443,11 +11443,9 @@ function renderDashboard({ selectedRow = null } = {}) {
     state.selectedSessionId = activeSession.id;
   }
   const current = state.sessions.find((s) => s.id === state.selectedSessionId) || activeSession;
-  // What every session adds up to, and what the selected one holds: enough to
-  // know a session and what was done in it without opening it.
+  // What the selected session holds: enough to know it and what was done in it
+  // without opening it.
   const SEVERITIES = ["critical", "high", "medium", "low", "info"];
-  const severityLine = (findings) => SEVERITIES.filter((name) => findings?.[name])
-    .map((name) => `${Number(findings[name]).toLocaleString()} ${name}`).join(" · ");
   const more = (shown, total) => (total > shown ? ` +${total - shown}` : "");
   const tile = (label, value, note) => `<div class="dashboard-tile"><div class="dashboard-tile-value">${value}</div>`
     + `<div class="dashboard-tile-label">${label}</div>${note ? `<div class="dashboard-tile-note">${note}</div>` : ""}</div>`;
@@ -11527,7 +11525,7 @@ function renderDashboard({ selectedRow = null } = {}) {
   els.dashboardDetail.innerHTML = current ? `<h3>${escapeHtml(current.name)}</h3>${summary(current, true)}` : "";
 
   // Keep the original button under the pointer for the second click of a
-  // double-click. Selection changes neither the sort nor the totals.
+  // double-click. Selection does not change the sort.
   const body = els.dashboardSessionsBody;
   if (selectedRow && selectedRow.dataset.id === current?.id && body.contains?.(selectedRow)) {
     const previous = body.querySelector("tr.selected");
@@ -11537,31 +11535,6 @@ function renderDashboard({ selectedRow = null } = {}) {
     selectedRow.querySelector(".session-select-button")?.setAttribute("aria-pressed", "true");
     return;
   }
-
-  const totals = { bytes: 0, requests: 0, websockets: 0, tcp: 0, tcpUnknown: false, findings: {}, latest: null };
-  for (const session of state.sessions) {
-    totals.bytes += Number(session.storage_bytes) || 0;
-    totals.requests += Number(session.request_count) || 0;
-    totals.websockets += Number(session.websocket_count) || 0;
-    totals.tcp += Number(session.tcp_connection_count) || 0;
-    totals.tcpUnknown ||= session.tcp_connection_count === null;
-    for (const name of SEVERITIES) {
-      totals.findings[name] = (totals.findings[name] || 0) + (Number(session.overview?.findings?.[name]) || 0);
-    }
-    const at = session.overview?.last_captured_at;
-    if (at && (!totals.latest || new Date(at) > new Date(totals.latest.at))) totals.latest = { at, name: session.name };
-  }
-  const sessionCount = state.sessions.length;
-  const findingTotal = SEVERITIES.reduce((sum, name) => sum + totals.findings[name], 0);
-  els.dashboardTiles.innerHTML = sessionCount ? [
-    tile("On disk", formatSize(totals.bytes), `${sessionCount} session${sessionCount === 1 ? "" : "s"}`),
-    tile("Requests", totals.requests.toLocaleString(),
-      [totals.websockets ? `${totals.websockets.toLocaleString()} WebSocket` : "",
-        totals.tcp || totals.tcpUnknown ? `${totals.tcp.toLocaleString()}${totals.tcpUnknown ? "+" : ""} TCP${totals.tcpUnknown ? " · some unavailable" : ""}` : ""].filter(Boolean).join(" · ")),
-    tile("Findings", findingTotal.toLocaleString(), severityLine(totals.findings)),
-    totals.latest ? tile("Last HTTP capture", escapeHtml(formatTimestamp(totals.latest.at)), escapeHtml(totals.latest.name)) : "",
-  ].join("") : "";
-  const largest = Math.max(1, ...state.sessions.map((session) => Number(session.storage_bytes) || 0));
 
   // Sort sessions
   const sortedSessions = getSortedSessions();
@@ -11580,6 +11553,10 @@ function renderDashboard({ selectedRow = null } = {}) {
         arrow.setAttribute("aria-hidden", "true");
         arrow.textContent = state.sessionSortDir === "asc" ? "↑" : "↓";
         th.querySelector(".session-sort-button").appendChild(arrow);
+      }
+      if (th.dataset.sortKey === "storage_bytes") {
+        const bytes = state.sessions.reduce((sum, session) => sum + (Number(session.storage_bytes) || 0), 0);
+        th.title = `${formatSize(bytes)} in ${state.sessions.length} session${state.sessions.length === 1 ? "" : "s"}`;
       }
     });
   }
@@ -11601,7 +11578,7 @@ function renderDashboard({ selectedRow = null } = {}) {
               ? `<input class="session-name-input" type="text" value="${escapeHtml(state.sessionRename.draft)}" aria-label="Rename session ${escapeHtml(session.name)}" spellcheck="false" autocomplete="off" />`
               : `<button class="session-name session-select-button" type="button" title="${escapeHtml(session.name)}" aria-pressed="${session.id === state.selectedSessionId}" aria-label="Select session ${escapeHtml(session.name)}">${sessionMakerMark(session)}${escapeHtml(session.name)}</button>`}${port ? `<span class="session-sidebar-port in-table" title="${portTitle}">${escapeHtml(port)}</span>` : ""}</td>
             <td class="session-group-cell"${session.group ? ` title="${escapeHtml(session.group)}"` : ""}>${session.group ? escapeHtml(session.group) : '<span class="dashboard-dim">Default</span>'}</td>
-            <td><div class="session-size"><span class="session-size-bar"><span style="width:${Math.max(2, Math.round((Number(session.storage_bytes) || 0) / largest * 100))}%"></span></span>${formatSize(session.storage_bytes)}</div></td>
+            <td>${formatSize(session.storage_bytes)}</td>
             <td>${formatCappedCount(session.request_count)}</td>
             <td>${formatCappedCount(session.websocket_count, retainedEntriesCap())}</td>
             <td title="${session.tcp_connection_count == null ? "TCP count unavailable" : "Retained TCP connections"}">${session.tcp_connection_count == null ? "—" : Number(session.tcp_connection_count).toLocaleString()}</td>

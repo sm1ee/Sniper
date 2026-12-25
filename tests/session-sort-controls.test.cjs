@@ -11,7 +11,7 @@ const markup = html.match(/<table[^>]*id="dashboardSessionsTable"[^]*?<\/thead>/
 const keys = ['name', 'group', 'storage_bytes', 'request_count', 'websocket_count', 'tcp_connection_count', 'finding_count', 'last_captured_at', 'created_at'];
 
 function fixture() {
-  const state = { sessionSortKey: 'created_at', sessionSortDir: 'desc', selectedSessionId: 'selected' };
+  const state = { sessionSortKey: 'created_at', sessionSortDir: 'desc', selectedSessionId: 'selected', sessions: [] };
   const headers = keys.map(key => {
     const attributes = {}, listeners = {};
     const button = { appendChild(arrow) { this.arrow = arrow; } };
@@ -29,7 +29,7 @@ function fixture() {
   };
   let renders = 0;
   const renderSource = appSource.split('  // Render sort arrows in headers\n')[1].split('\n  els.dashboardSessionsBody.innerHTML')[0];
-  const context = vm.createContext({ state, document, renderDashboard() { renders++; vm.runInContext(`{${renderSource}}`, context); } });
+  const context = vm.createContext({ state, document, formatSize: String, renderDashboard() { renders++; vm.runInContext(`{${renderSource}}`, context); } });
   const bindingSource = appSource.split('  // Session table sort headers\n')[1].split('\n  els.clearEventLogButton.addEventListener(')[0];
   vm.runInContext(bindingSource, context);
   context.renderDashboard();

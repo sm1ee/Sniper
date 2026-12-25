@@ -2948,16 +2948,12 @@ a.secondary-action {
   padding: 0;
 }
 
-#dashboardTiles {
-  padding-top: 14px;
-}
-
 .session-page > .dashboard-shell {
   flex: 1 1 auto;
   height: auto;
 }
 
-/* A view reads top to bottom (totals, sessions, the selected one) and scrolls
+/* A view reads top to bottom (sessions, the selected one) and scrolls
    as one page, rather than squeezing the table between the others. */
 .dashboard-shell {
   display: grid;
@@ -7387,7 +7383,7 @@ button.utility-button.replay-tab-add {
 }
 
 .session-table thead th:nth-child(2) { width: 104px; }
-.session-table thead th:nth-child(3) { width: 128px; }
+.session-table thead th:nth-child(3) { width: 84px; }
 .session-table thead th:nth-child(4) { width: 88px; }
 .session-table thead th:nth-child(5) { width: 96px; }
 .session-table thead th:nth-child(6) { width: 64px; }
@@ -7401,8 +7397,6 @@ button.utility-button.replay-tab-add {
 @container workspace (max-width: 1100px) {
   .history-table.session-table { min-width: 852px; }
   .session-table thead th:nth-child(2) { width: 84px; }
-  .session-table thead th:nth-child(3) { width: 84px; }
-  .session-table .session-size-bar,
   .session-table tr > :nth-child(n + 5):nth-child(-n + 7) { display: none; }
 }
 
@@ -7535,29 +7529,6 @@ button.utility-button.replay-tab-add {
 
 .session-table .session-active .session-name {
   font-weight: 600;
-}
-
-.session-table .session-size {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.session-table .session-size-bar {
-  flex: none;
-  width: 44px;
-  height: 4px;
-  border-radius: 2px;
-  background: var(--line);
-  overflow: hidden;
-}
-
-.session-table .session-size-bar > span {
-  display: block;
-  height: 100%;
-  background: var(--point);
 }
 
 /* A session's worst finding tints its count when it calls for attention; theme

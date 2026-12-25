@@ -17,7 +17,7 @@ function setup() {
   f.reloads = []; f.errors = []; f.warnings = [];
   f.els.sessionSidebarCreateName = { value: 'New stored session' };
   for (const key of ['dashboardCurrentSessionStorage', 'dashboardCurrentSessionPath',
-    'dashboardSessionsBody', 'dashboardTiles', 'dashboardDetail', 'sessionOverviewName', 'sessionOverviewStorage',
+    'dashboardSessionsBody', 'dashboardDetail', 'sessionOverviewName', 'sessionOverviewStorage',
     'sessionOverviewPath', 'sessionOverviewTiles', 'sessionOverviewDetail']) f.els[key] = { querySelectorAll: () => [] };
   Object.assign(f.context, {
     sessionsLoadGeneration: 0, sessionsAppliedLoadGeneration: 0, resetFindingsUiState() {},

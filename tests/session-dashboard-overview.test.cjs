@@ -35,9 +35,9 @@ const sessions = [
 
 function render(selectedSessionId = "s-1", list = sessions) {
   const state = { sessions: list, activeSession: list[0] || null, selectedSessionId };
-  const els = new Proxy({}, { get: (object, key) => object[key] ||= { querySelectorAll: () => [] } });
+  const els = new Proxy({ sizeHead: { dataset: { sortKey: "storage_bytes" }, querySelector: () => null, setAttribute() {} } }, { get: (object, key) => object[key] ||= { querySelectorAll: () => [] } });
   const c = loadFunctions(["renderDashboard", "sessionFindingCount", "formatSize", "escapeHtml"], {
-    state, els, document: { getElementById: () => null }, getSortedSessions: () => list,
+    state, els, document: { getElementById: () => ({ querySelectorAll: () => [els.sizeHead] }) }, getSortedSessions: () => list,
     formatCappedCount: (value) => String(value ?? 0), retainedTransactionsCap() {}, retainedEntriesCap() {},
     formatTimestamp: (value) => `T(${value})`,
   });
@@ -45,14 +45,9 @@ function render(selectedSessionId = "s-1", list = sessions) {
   return els;
 }
 
-test("the tiles add up every session: disk, requests, findings by severity, and the last capture", () => {
-  const tiles = render().dashboardTiles.innerHTML;
-  assert.match(tiles, /4\.0 MB/);
-  assert.match(tiles, />130</);
-  assert.match(tiles, />8</);
-  assert.match(tiles, /1 high · 2 medium · 5 low/);
-  assert.match(tiles, /T\(2026-10-23T08:30:00Z\)/);
-  assert.match(tiles, /Checkout review/);
+test("the head of Size says what all the sessions take on disk", () => {
+  assert.equal(render().sizeHead.title, "4.0 MB in 2 sessions");
+  assert.equal(render("s-1", sessions.slice(0, 1)).sizeHead.title, "3.0 MB in 1 session");
 });
 
 test("a row has a session's size and findings, and leaves its scope and hosts to the detail", () => {
@@ -84,9 +79,8 @@ test("the selected session's detail says what was done in it, and leaves out wha
   }
 });
 
-test("with no sessions the tiles and the detail are empty", () => {
+test("with no sessions the detail is empty", () => {
   const els = render(null, []);
-  assert.equal(els.dashboardTiles.innerHTML, "");
   assert.equal(els.dashboardDetail.innerHTML, "");
 });
 
@@ -122,10 +116,8 @@ test("TCP-only sessions show retained connections without claiming HTTP requests
   const tcp = { ...sessions[0], request_count: 0, websocket_count: 0, tcp_connection_count: 4, overview: overview() };
   const els = render(tcp.id, [tcp]);
   assert.match(els.dashboardSessionsBody.innerHTML, /Retained TCP connections">4<\/td>/);
-  assert.match(els.dashboardTiles.innerHTML, /4 TCP</);
   assert.match(els.dashboardDetail.innerHTML, /<p>4 connections<\/p>/);
   assert.doesNotMatch(els.dashboardDetail.innerHTML, /Nothing recorded/);
-  assert.doesNotMatch(els.dashboardTiles.innerHTML, /Last HTTP capture/, "none yet, so no tile");
   assert.match(els.dashboardSessionsBody.innerHTML, /<td>—<\/td>/, "one sign for none in every column");
 });
 
@@ -133,6 +125,5 @@ test("unknown TCP counts stay unknown and legacy responses remain renderable", (
   const unknown = { ...sessions[0], tcp_connection_count: null };
   const els = render(unknown.id, [unknown]);
   assert.match(els.dashboardSessionsBody.innerHTML, /TCP count unavailable">—<\/td>/);
-  assert.match(els.dashboardTiles.innerHTML, /0\+ TCP · some unavailable/);
   assert.match(render().dashboardSessionsBody.innerHTML, /TCP count unavailable/);
 });
