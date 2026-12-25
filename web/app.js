@@ -16595,7 +16595,7 @@ function renderHistory(options = {}) {
     const actions = nothingCaptured ? emptySessionActions()
       : message === HISTORY_TEXT_NOT_FOUND && state.query ? '<button class="secondary-action" type="button" data-search-bodies>Search bodies</button>'
         : hidden && message === `The filter hides ${hidden}.` ? `<button class="secondary-action" type="button" data-show-extension>Show ${escapeHtml(hidden)}</button>` : "";
-    const emptyMarkup = `
+    const emptyMarkup = message && `
       <tr class="empty-row">
         <td colspan="${shownHistoryColumns().length}">
           ${escapeHtml(message)}
@@ -16715,6 +16715,8 @@ function historyEmptyMessage(hiddenConnectCount, paging) {
     return `HTTP filter error: ${state.historyListError}`;
   }
   if (!paging.fullyLoaded || paging.loading || paging.hasMore) {
+    // Until the first page is here nobody knows what matches.
+    if (!paging.total) return "";
     return paging.loading
       ? "No loaded traffic matches yet. Older history is still loading."
       : "No loaded traffic matches yet. Older history will load as needed.";

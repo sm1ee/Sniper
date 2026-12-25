@@ -72,6 +72,16 @@ test("the same mixed session without a filter still displays its captured HTTP r
   assert.equal(f.browserLaunchers, 0);
 });
 
+// Two sentences about older history stood there for a tenth of a second at each
+// change of the session, and then the rows.
+test("the list says nothing until its first page is here", () => {
+  const f = fixture();
+  f.state.items = [];
+  f.state.historyPaging = { querySignature: "", total: 0, filteredTotal: null, hiddenConnectTotal: null, fullyLoaded: false, loading: true, hasMore: true };
+  assert.equal(f.render(), "");
+  assert.equal(f.els.historyMeta.textContent, "Loading requests… · hiding browser requests, png, ico +8");
+});
+
 // It used to read "Filter settings: 1 loaded item visible | 1 CONNECT tunnel
 // hidden | 1/1 server-matched summaries loaded | 2 retained | sort: # desc".
 test("the filter summary is the match count and what the filter dialog hides", () => {

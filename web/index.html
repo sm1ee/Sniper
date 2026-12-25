@@ -188,21 +188,13 @@
           </nav>
 
           <section class="filter-bar" id="filterBar">
-            <div class="filter-summary" id="historyMeta">Loading requests…</div>
-            <button class="tcp-listener-link hidden" id="historyFirst" type="button"></button>
-            <button class="tcp-listener-link hidden" id="historyUnread" type="button" aria-haspopup="dialog"></button>
-            <span class="agent-chip hidden" id="historySince">
-              <span id="historySinceLabel"></span>
-              <button id="historySinceClear" type="button" data-detail-close aria-label="Show older requests too" title="Show older requests too (Esc)">×</button>
-            </span>
-
             <label class="search-box" aria-label="Search history">
               <input id="searchInput" type="search" placeholder="Search" />
             </label>
 
             <label class="select-box select-box-compact" aria-label="Filter method">
               <select id="methodFilter">
-                <option value="">All</option>
+                <option value="">All methods</option>
                 <option value="GET">GET</option>
                 <option value="POST">POST</option>
                 <option value="PUT">PUT</option>
@@ -212,6 +204,16 @@
                 <option value="OPTIONS">OPTIONS</option>
               </select>
             </label>
+
+            <div class="filter-facts">
+              <div class="filter-summary" id="historyMeta">Loading requests…</div>
+              <button class="tcp-listener-link hidden" id="historyFirst" type="button"></button>
+              <button class="tcp-listener-link hidden" id="historyUnread" type="button" aria-haspopup="dialog"></button>
+            </div>
+            <span class="agent-chip hidden" id="historySince">
+              <span id="historySinceLabel"></span>
+              <button id="historySinceClear" type="button" data-detail-close aria-label="Show older requests too" title="Show older requests too (Esc)">×</button>
+            </span>
 
             <div class="filter-actions">
               <div class="color-tag-filter" id="colorTagFilter">

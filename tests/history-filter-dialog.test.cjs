@@ -593,3 +593,12 @@ test("the map's site grouping and hidden origins load from settings and save bac
   assert.deepEqual([...saved.service_map_expanded_sites], ["example.net"]);
   assert.deepEqual([...saved.service_map_hidden], ["https://cdn.example.net"]);
 });
+
+test("the search of HTTP comes first, and what is told beside it cannot move it", () => {
+  const bar = indexSource.match(/<section class="filter-bar" id="filterBar">[^]*?<\/section>/)[0];
+  const order = ["searchInput", "methodFilter", "historyMeta", "historyFirst", "historyUnread", "httpInScopeToggle"].map((id) => bar.indexOf(`id="${id}"`));
+  assert.ok(order[0] > 0);
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
+  assert.match(css, /^\.filter-facts \{[^}]*flex: 0 1 280px;[^}]*min-width: 0;/m);
+});

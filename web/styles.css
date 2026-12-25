@@ -3806,7 +3806,8 @@ a.secondary-action {
 
 /* Where it only counts it is text: a box says there is something to press. The
    search beside it takes the width instead. */
-.filter-bar > div.filter-summary {
+.filter-bar > div.filter-summary,
+.filter-facts > .filter-summary {
   flex: 0 1 auto;
   align-content: center;
   padding: 4px;
@@ -3817,6 +3818,25 @@ a.secondary-action {
 
 .filter-bar > div.filter-summary ~ .search-box {
   max-width: none;
+}
+
+/* The search of HTTP comes first and takes what is free. What is told beside it
+   has one width, whatever it says, so no count that grows moves the bar. */
+#filterBar > .search-box {
+  flex: 1 1 180px;
+  max-width: none;
+}
+
+.filter-facts {
+  display: flex;
+  flex: 0 1 280px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.filter-facts > button {
+  flex: none;
 }
 
 .search-box,
