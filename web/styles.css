@@ -3812,7 +3812,7 @@ a.secondary-action {
 /* The search of HTTP comes first and takes what is free. What is told beside it
    has one width, whatever it says, so no count that grows moves the bar. */
 #filterBar > .search-box {
-  flex: 1 1 180px;
+  flex: 1 1 200px;
   max-width: none;
 }
 
