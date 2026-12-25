@@ -7670,6 +7670,8 @@ button.utility-button.replay-tab-add {
 }
 
 .findings-toolbar-actions {
+  /* At the right with no filters before it too. */
+  margin-left: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
