@@ -1005,7 +1005,7 @@ for (const id of `
   historyRetentionRefresh requestView requestLines responseView responseLines requestViewCM
   responseViewCM responseRenderView replayResponseRenderView requestSearchInput responseSearchInput
   requestSearchMeta responseSearchMeta requestMrToggle responseMrToggle requestResponseResizer
-  responseInspectorResizer detailTitle detailTags summaryList inspectorRailButton
+  responseInspectorResizer summaryList inspectorRailButton
   requestHeaderCount responseHeaderCount requestHeadersBody responseHeadersBody inspectorContent
   notesPanel notesCard loggerTab displaySettingsModal
   openDisplaySettingsButton closeDisplaySettingsButton
@@ -1013,7 +1013,7 @@ for (const id of `
   displayThemeSelect displaySizeInput displayUiFontSelect displayMonoFontSelect
   displayRenderResourcesInput displayFindingsColorSelect certificateName
   certificateExpiry certificatePemPath certificateDerPath certificatePage dataDir
-  downloadPemButton downloadDerButton closeInspectorButton interceptStatus openFilterSettingsButton
+  downloadPemButton downloadDerButton interceptStatus openFilterSettingsButton
   filterModal closeFilterModalButton applyFilterSettingsButton resetFilterSettingsButton
   filterInScopeOnly filterHideWithoutResponses filterOnlyParameterized filterOnlyNotes filterOnlyNew filterOnlyNewLabel
   filterSearchTerm filterRegex filterCaseSensitive filterNegativeSearch filterMimeHtml
@@ -2199,13 +2199,6 @@ function bindEvents() {
       },
       { title: "Clear Logger", confirmLabel: "Clear" },
     );
-  });
-
-  els.closeInspectorButton?.addEventListener("click", () => {
-    const ownsFocus = els.closeInspectorButton.closest(".inspector-main")?.contains(document.activeElement);
-    state.inspectorCollapsed = true;
-    renderInspectorPanels();
-    if (ownsFocus) focusPaneCloseTarget(els.inspectorRailButton);
   });
 
   document.getElementById("addInterceptRuleButton").addEventListener("click", addInterceptRule);
@@ -17395,7 +17388,7 @@ function scheduleHistoryDetailLoading(id, message = "Loading the request…", op
 }
 
 function renderDetail(record, options = {}) {
-  if (!els.detailTitle) return;
+  if (!els.summaryList) return;
   cancelHistoryDetailLoading();
   state.loadingDetailId = null;
   state.historyDetailError = "";
@@ -17403,8 +17396,6 @@ function renderDetail(record, options = {}) {
     state.showOriginal.request = false;
     state.showOriginal.response = false;
   }
-  els.detailTitle.textContent = "Inspector";
-  els.detailTags.innerHTML = "";
 
   const request = record.request || {};
   const response = record.response || null;
@@ -17412,13 +17403,11 @@ function renderDetail(record, options = {}) {
   const responseHeaders = normalizedHeaders(response?.headers);
   const notes = Array.isArray(record.notes) ? record.notes : [];
 
+  // What the Request pane does not say. Its Host names no scheme.
   const attributes = [
-    { label: "Method", value: record.method },
-    { label: "Path", value: record.path || "/" },
     ["Started", formatTimestamp(record.started_at)],
     ["Duration", `${record.duration_ms} ms`],
-    ["Host", `${record.scheme}://${displayHost(record.host, record.scheme)}`],
-    ["Protocol", recordProtocol(record)],
+    ["Protocol", `${recordProtocol(record)}${record.scheme === "https" ? " over TLS" : ""}`],
     ["Request size", formatSize(request.body_size)],
     ["Response size", formatSize(response?.body_size ?? 0)],
     ["MIME type", response?.content_type || request.content_type || "n/a"],
@@ -17447,8 +17436,6 @@ function renderEmptyDetail(errorMessage = "") {
   state.selectedRecord = null;
   state.loadingDetailId = null;
   state.historyDetailError = errorMessage;
-  els.detailTitle.textContent = "Inspector";
-  els.detailTags.innerHTML = "";
   els.requestHeaderCount.textContent = "0";
   els.responseHeaderCount.textContent = "0";
   // With no error the panes are blank: see .is-empty.
@@ -17464,8 +17451,6 @@ function renderLoadingDetail(message = "Loading the request…") {
   state.selectedRecord = null;
   state.loadingDetailId = state.selectedId;
   state.historyDetailError = "";
-  els.detailTitle.textContent = "Inspector";
-  els.detailTags.innerHTML = "";
   els.requestHeaderCount.textContent = "0";
   els.responseHeaderCount.textContent = "0";
   els.summaryList.innerHTML = renderSummaryRows([
