@@ -759,8 +759,9 @@ same path, then of the path above. Those of the account in **Send as** are not l
 what it could see before says nothing of what is somebody else's. When there is none,
 open the page that shows it.
 
-**Send** looks twice as the owner, sends the write once, and looks again. The write
-never goes out a second time, also when no answer comes. When the first look is no
+**Send** looks twice as the owner, sends the write once, and looks again. Where that
+look shows no change, another one two seconds later has to agree before it says
+**Unchanged**. The write never goes out a second time, also when no answer comes. When the first look is no
 whole 2xx, or looks signed out, the write does not go out.
 
 | Verdict | What it means |

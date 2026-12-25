@@ -19,6 +19,8 @@ struct Shop {
     asked: usize,
     changed: HashMap<String, usize>,
     writes: Vec<(String, String)>,
+    /// `/orders/later` was looked at since it was written.
+    is_seen: bool,
 }
 
 async fn shop(
@@ -50,7 +52,10 @@ async fn shop(
         *shop.changed.entry(of).or_default() += usize::from(does);
         return answer;
     }
-    let is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
+    let mut is_changed = shop.changed.get(&path).is_some_and(|times| *times > 0);
+    if is_changed && path == "/orders/later" {
+        is_changed = std::mem::replace(&mut shop.is_seen, true);
+    }
     let order = |status: &str| {
         let now = Utc::now().to_rfc3339();
         Json(json!({ "id": 7, "owner": "ada", "status": status, "views": at, "now": now }))
@@ -144,9 +149,25 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             json!([{ "at": "HTTP status", "old": "200", "new": "410" }]),
         ),
         // No answer came, and it goes out no second time.
-        ("PATCH", "dies", "cancelled", "changed", None, cancels),
+        (
+            "PATCH",
+            "dies",
+            "cancelled",
+            "changed",
+            None,
+            cancels.clone(),
+        ),
         ("PATCH", "asks", "cancelled", "refused", None, json!([])),
         ("PUT", "says", "cancelled", "unchanged", None, json!([])),
+        // A queue does it a moment after the answer.
+        (
+            "PUT",
+            "later",
+            "cancelled",
+            "changed",
+            None,
+            cancels.clone(),
+        ),
         ("PUT", "says", "open", "unclear", Some(stood), json!([])),
         ("PATCH", "asks", "open", "unclear", Some(stood), json!([])),
         (
@@ -181,10 +202,14 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
         assert_eq!(answer["why"].as_str(), why, "{path}");
         assert_eq!(answer["changes"], changes, "{path}");
         let rows = app.sent().await;
-        let all = if verdict == "not_sent" { 1 } else { 4 };
+        let all = match (verdict, name) {
+            ("not_sent", _) => 1,
+            ("unchanged", _) | (_, "later") => 5,
+            _ => 4,
+        };
         assert_eq!(rows.len() - sent, all, "{path}: {answer}");
         let writes = shop.lock().unwrap().writes.len() - writes;
-        assert_eq!(writes, usize::from(all == 4), "{path}");
+        assert_eq!(writes, usize::from(all > 1), "{path}");
         // The write went as bob, and the looks as the owner.
         for row in answer["sent"].as_array().unwrap() {
             let id = row["request"].as_str().unwrap();
@@ -275,7 +300,7 @@ async fn a_preview_lists_what_can_be_looked_at_and_sends_nothing() {
     assert_eq!(answer["accounts"], json!(["ada", "bob"]));
     assert_eq!(
         (&answer["carries"], &answer["planned"]),
-        (&json!("ada"), &json!(4))
+        (&json!("ada"), &json!(5))
     );
     assert_eq!(answer["looks"][0]["owner"], "bob");
     // What bob could read already is not what somebody else has.

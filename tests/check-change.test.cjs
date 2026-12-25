@@ -53,7 +53,7 @@ const looks = [
   { request: "r7", number: 7, path: "/orders" },
 ];
 const plan = (asked) => ({
-  accounts: ["user A", "user B"], carries: "user A", planned: 4,
+  accounts: ["user A", "user B"], carries: "user A", planned: 5,
   looks: looks.filter((look) => !asked.as || look.owner !== asked.as),
 });
 
@@ -90,7 +90,7 @@ test("it starts with another account than the request's, and with a look at what
   assert.deepEqual(it.choices(it.as), ["user A", "user B", "Signed out", "As written"]);
   assert.equal(it.as.value, "as:user B");
   assert.deepEqual(it.choices(it.look), ["#8 /orders/7 · user A", "#7 /orders"]);
-  assert.equal(it.says().textContent, "4 requests. This can change data.");
+  assert.equal(it.says().textContent, "At most 5 requests. This can change data.");
   assert.equal(it.button("Send").disabled, false);
   assert.ok(it.asked.every(([, asked]) => asked.preview));
 
@@ -151,7 +151,7 @@ test("only a change is offered as a finding, and what did not go out can be sent
 
 test("without a GET that shows it nothing goes out, and a closed dialog ends the check", async () => {
   const nothing = "HTTP has no GET that shows this. Open the page that does, then try again.";
-  const none = await dialog(() => changed, () => ({ accounts: [], planned: 4, looks: [], no_look: nothing }));
+  const none = await dialog(() => changed, () => ({ accounts: [], planned: 5, looks: [], no_look: nothing }));
   assert.equal(none.as.value, "written");
   assert.equal(none.says().textContent, nothing);
   assert.equal(none.button("Send").disabled, true);
@@ -179,7 +179,7 @@ test("an account that would look at its own is told to choose another", async ()
     const all = plan(asked);
     return asked.as === "user A" ? { ...all, looks: [], no_look: own } : { ...all, no_look: null };
   });
-  assert.equal(it.says().textContent, "4 requests. This can change data.");
+  assert.equal(it.says().textContent, "At most 5 requests. This can change data.");
   it.as.value = "as:user A";
   await it.as.listeners.change();
   assert.equal(it.says().textContent, own);

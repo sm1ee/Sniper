@@ -2,9 +2,10 @@
 //! another account sends it. What the server answers proves nothing: some say
 //! 200 and do nothing, and some say 404 and do it. So a GET that shows the thing
 //! goes out as its owner, twice before the write and once after it, and what
-//! differs by then tells. The write goes out once, whatever comes of it.
+//! differs by then tells. Where nothing does it goes out again, a moment later.
+//! The write goes out once, whatever comes of it.
 
-use std::{collections::HashSet, ops::Range, sync::Arc};
+use std::{collections::HashSet, ops::Range, sync::Arc, time::Duration};
 
 use axum::{
     extract::State,
@@ -40,8 +41,10 @@ use crate::{
 };
 
 const MOST_LOOKS: usize = 10;
-/// Two looks, the write, and a look.
-const SENDS: usize = 4;
+/// Two looks, the write, and a look, and another where that shows no change.
+const SENDS: usize = 5;
+/// A queue or a cache can take a moment after the server has said yes.
+const LATER: Duration = Duration::from_secs(2);
 /// Changes that an answer names, and how much of each value.
 const MOST_CHANGES: usize = 20;
 const LONGEST_VALUE: usize = 200;
@@ -698,33 +701,42 @@ impl Run {
         if !left {
             return Ok((not_sent(failed.unwrap_or_default()), rows));
         }
-        let (row, last) = self.send("look", &asks).await;
-        let last_failed = row.why.clone();
-        rows.push(row);
-        let Some(last) = last else {
-            let why = last_failed.unwrap_or_default();
-            return Ok((
-                Judged::unclear(format!("The last look failed: {why}")),
-                rows,
-            ));
-        };
         let is_as_written = self.asked.account.is_none() && !self.asked.signed_out;
         let kept = answer.as_ref().is_none_or(|it| is_as(&write, it));
-        if !is_as(&asks, &last) || !is_as_written && !kept {
-            return Ok((Judged::unclear(RULE), rows));
-        }
-        looks.push(last);
         let token = self.plan.has_others_token;
-        // A long body takes a while to compare.
-        let judging = tokio::task::spawn_blocking(move || {
-            let looks = [&looks[0], &looks[1], &looks[2]];
-            judge(looks, answer.as_ref(), &write.request, token)
-        });
-        // The write is out: its row must be said whatever happens here.
-        let failed = |_| Judged::unclear("The answers could not be compared");
-        let mut judged = judging.await.unwrap_or_else(failed);
-        self.hide(&mut judged.changes).await;
-        Ok((judged, rows))
+        let (answer, write) = (Arc::new(answer), Arc::new(write.request));
+        let mut is_later = false;
+        loop {
+            let (row, last) = self.send("look", &asks).await;
+            let last_failed = row.why.clone();
+            rows.push(row);
+            let Some(last) = last else {
+                let why = last_failed.unwrap_or_default();
+                return Ok((
+                    Judged::unclear(format!("The last look failed: {why}")),
+                    rows,
+                ));
+            };
+            if !is_as(&asks, &last) || !is_as_written && !kept {
+                return Ok((Judged::unclear(RULE), rows));
+            }
+            let looks = [looks[0].clone(), looks[1].clone(), last];
+            let (answer, write) = (Arc::clone(&answer), Arc::clone(&write));
+            // A long body takes a while to compare.
+            let judging = tokio::task::spawn_blocking(move || {
+                judge(looks.each_ref(), (*answer).as_ref(), &write, token)
+            });
+            // The write is out: its row must be said whatever happens here.
+            let failed = |_| Judged::unclear("The answers could not be compared");
+            let mut judged = judging.await.unwrap_or_else(failed);
+            if judged.verdict == Outcome::Unchanged && !is_later {
+                is_later = true;
+                tokio::time::sleep(LATER).await;
+                continue;
+            }
+            self.hide(&mut judged.changes).await;
+            return Ok((judged, rows));
+        }
     }
 
     /// Takes out the values that sign somebody in: these changes go into an

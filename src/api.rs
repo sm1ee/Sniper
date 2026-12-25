@@ -14069,7 +14069,7 @@ mod tests {
         lists["preview"] = true.into();
         let (status, text) = it.at_once("POST", path, lists).await;
         assert_eq!(
-            (status, text.contains("\"planned\":4")),
+            (status, text.contains("\"planned\":5")),
             (200, true),
             "{text}"
         );
@@ -14089,7 +14089,7 @@ mod tests {
             assert_eq!(
                 detail,
                 format!(
-                    "As user B\nPATCH http://{host}/orders/7\nCookie: sid=[hidden]\n\n{{\"status\":\"cancelled\"}}\n\nLooks at GET http://{host}/orders/7 as user A, twice before and once after"
+                    "As user B\nPATCH http://{host}/orders/7\nCookie: sid=[hidden]\n\n{{\"status\":\"cancelled\"}}\n\nLooks at GET http://{host}/orders/7 as user A, twice before and at most twice after"
                 )
             );
         }
@@ -14511,7 +14511,7 @@ mod tests {
         is_refused(it.let_through(&allowed, &path, &body).await, 4);
         let allowed = look(path.clone(), body.clone()).await;
         let (status, why) = it.let_through(&allowed, &path, &body).await;
-        assert_eq!((status, sent()), (200, 8), "{why}");
+        assert_eq!((status, sent()), (200, 9), "{why}");
 
         // A request that was left out is in Scope.
         let body = serde_json::json!({
@@ -14521,7 +14521,7 @@ mod tests {
         let allowed = look(path.clone(), body.clone()).await;
         let both = scope(&["127.0.0.1", "localhost"]);
         session.runtime.update(both).await.unwrap();
-        is_refused(it.let_through(&allowed, &path, &body).await, 8);
+        is_refused(it.let_through(&allowed, &path, &body).await, 9);
         assert!(session.access.list().is_empty());
 
         // HTTP shows a cache before the second host too.
@@ -14538,7 +14538,7 @@ mod tests {
         through_cache["through_cache"] = true.into();
         let allowed = look(path.clone(), through_cache.clone()).await;
         cached("localhost").await;
-        is_refused(it.let_through(&allowed, &path, &through_cache).await, 8);
+        is_refused(it.let_through(&allowed, &path, &through_cache).await, 9);
 
         // The request has the name of an account by then, as with the finding.
         for (at, (path, address, status)) in [
@@ -14556,7 +14556,7 @@ mod tests {
             let name = format!("user {at}");
             let saved = sign_ins.save(it.session, &name, &captured).await;
             saved.unwrap();
-            is_refused(it.let_through(&allowed, path, &body).await, 8);
+            is_refused(it.let_through(&allowed, path, &body).await, 9);
         }
 
         // Another captured script names one more.
@@ -14572,10 +14572,10 @@ mod tests {
         let get_scripts = "/api/target/service-map/get-scripts".to_string();
         let allowed = look(get_scripts.clone(), own.clone()).await;
         script("admin", "Users-9d0c1f2e").await;
-        is_refused(it.let_through(&allowed, &get_scripts, &own).await, 8);
+        is_refused(it.let_through(&allowed, &get_scripts, &own).await, 9);
         let allowed = look(get_scripts.clone(), own.clone()).await;
         let (status, why) = it.let_through(&allowed, &get_scripts, &own).await;
-        assert_eq!((status, sent()), (200, 10), "{why}");
+        assert_eq!((status, sent()), (200, 11), "{why}");
 
         let allowed = look(path.clone(), body.clone()).await;
         let (status, why) = it.let_through(&allowed, &path, &body).await;

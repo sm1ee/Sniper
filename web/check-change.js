@@ -130,7 +130,7 @@
       const before = look.value, looks = plan.looks.map((it) => it.request);
       look.replaceChildren(...plan.looks.map((it) => option(it.request, lookLabel(it))));
       if (looks.length) look.value = looks.includes(before) ? before : looks[0];
-      draw(plan.looks.length ? { line: `${plan.planned} requests. This can change data.` } : { line: plan.no_look, warns: true });
+      draw(plan.looks.length ? { line: `At most ${plan.planned} requests. This can change data.` } : { line: plan.no_look, warns: true });
     }
 
     as.addEventListener("change", () => preview());
