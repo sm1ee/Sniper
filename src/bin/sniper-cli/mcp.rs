@@ -443,12 +443,13 @@ impl Secrets {
     /// that their names tell. `session` is Sniper's own id of the session.
     fn hide(&mut self, text: &str, mut values: HashSet<String>, session: &str) -> Result<String> {
         let mut named = named(text);
+        let is_all = |at: &std::ops::Range<usize>| at.len() == text.len();
         named.retain(|at| {
             let value = &text[at.clone()];
-            value != session && !value.contains(HIDDEN)
+            is_all(at) || value != session && !value.contains(HIDDEN)
         });
         let whole = |at: &std::ops::Range<usize>| {
-            !text[at.end..].starts_with(CUT) && !text[..at.start].ends_with(CUT)
+            !is_all(at) && !text[at.end..].starts_with(CUT) && !text[..at.start].ends_with(CUT)
         };
         let (named, parts): (Vec<_>, Vec<_>) = named.into_iter().partition(whole);
         values.extend(named.iter().map(|at| text[at.clone()].to_string()));
@@ -2873,6 +2874,17 @@ mod tests {
         assert_eq!(text, format!("Nothing that could be read has it.\n{part}"));
         let text = matches_text(&found(json!([hit])), 3, AROUND);
         assert_eq!(text, format!("#3 GET example.com/\n{part}First: #3\n"));
+    }
+
+    #[test]
+    fn a_text_that_takes_too_long_to_read_is_hidden_whole() {
+        let lists = r"'a','a','token\':[\'a',".repeat(4_000);
+        // A site can write what stands for a value.
+        let text = format!("{lists}{HIDDEN}: value 1]");
+        let mut secrets = Secrets::default();
+        let shown = secrets.hide(&text, HashSet::new(), "").unwrap();
+        assert_eq!(shown, format!("{HIDDEN}]"));
+        assert!(secrets.numbers.is_empty());
     }
 
     #[test]

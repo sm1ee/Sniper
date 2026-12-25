@@ -734,13 +734,22 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         }
     }
     // What a server writes of the fields that it got: each can be there twice.
+    // One can begin in a text of another, which a site can go on with for hours:
+    // when so much is read, all of the text is hidden.
+    let mut left = (1 << 20) + 4 * text.len();
     for list in LIST.captures_iter(text) {
         let Some(shortest) = shortest(&list[1], false, false) else {
             continue;
         };
         let password = shortest < SHORTEST_PART;
-        let values = in_quotes(text, list.get(2).expect("a quote"), true).into_iter();
-        let values = values.map(|at| without_scheme(text, at));
+        let quote = list.get(2).expect("a quote");
+        let values = in_quotes(text, quote, true);
+        let end = values.last().map_or(quote.end(), |last| last.end);
+        left = left.saturating_sub(end - quote.end());
+        if left == 0 {
+            return vec![0..text.len()];
+        }
+        let values = values.into_iter().map(|at| without_scheme(text, at));
         found.extend(
             values.filter(|at| at.len() >= shortest && !says_nothing(&text[at.clone()], password)),
         );
@@ -1228,6 +1237,12 @@ mod tests {
             in_headers(&text);
             assert!(begun.elapsed().as_secs() < 90, "{}", &text[..30]);
         }
+        // Lists that begin in one another, each of which goes on to the end.
+        let lists = r"'a','a','token\':[\'a',".repeat(SIZE / 50);
+        assert_eq!(named(&lists), [0..lists.len()]);
+        assert!(begun.elapsed().as_secs() < 90, "{:?}", begun.elapsed());
+        let lists = r#"{"token":["a1B2c3D4","e5F6g7H8"]}"#.repeat(SIZE / 50);
+        assert_eq!(told(&lists).len(), 2 * (SIZE / 50));
         // All of a long value is hidden, and what comes behind it is read.
         let long = "a1B2,token=".repeat(1_000);
         let text = format!("id=1&token={long}&sid={HEX}&page=2");
