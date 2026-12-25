@@ -1042,7 +1042,7 @@ for (const id of `
   replayPortError replayRequestHighlight replayRequestEditor replayRequestSearchInput
   replayRequestSearchMeta replayResponseMeta replayResponseCM replayResponseSearchInput
   curlImportModal accessModal compareModal replayResponseSearchMeta sendReplayButton replaySendMenuButton
-  replayBackButton replayForwardButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
+  replayBackButton replayForwardButton replayShowResponseButton replayFollowRedirectButton eventLogList eventLogSearch eventLogProblems
   clearEventLogButton matchReplaceTableBody matchReplaceEditorTitle matchReplaceEditorHeader
   matchReplaceForm matchReplaceDescription matchReplaceScope matchReplaceTarget
   matchReplaceSearch matchReplaceReplace matchReplaceReplaceEnabled matchReplaceAnnotationNote
@@ -2570,6 +2570,7 @@ function bindEvents() {
   els.replayForwardButton.addEventListener("click", () => {
     navigateReplayHistory(1);
   });
+  els.replayShowResponseButton.addEventListener("click", showEarlierReplayResponse);
   els.replayFollowRedirectButton.addEventListener("click", () => {
     followRedirect().catch(handleReplayActionError);
   });
@@ -6579,6 +6580,7 @@ function renderReplayClearedState() {
   updateReplaySearchPane("response", "Loading session…");
   syncReplayHistoryButtons(null);
   if (els.replayFollowRedirectButton) els.replayFollowRedirectButton.classList.add("hidden");
+  els.replayShowResponseButton?.classList.add("hidden");
 }
 
 async function reloadSessionWorkspace({ cleanupBeforeReset = true } = {}) {
@@ -19960,7 +19962,7 @@ function renderReplay(options = {}) {
     els.replayPortInput.value = "";
     els.replaySchemeSelect.value = "https";
     setReplayTargetInputValidity({ hostError: "", portError: "" });
-    els.replayResponseMeta.textContent = "";
+    renderEarlierReplaySend(null);
     renderReplayResponseView("No response yet");
     updateReplaySearchPane("request", "");
     updateReplaySearchPane("response", "No response yet");
@@ -20078,8 +20080,7 @@ function renderReplay(options = {}) {
   const isRedirect = [301, 302, 303, 307, 308].includes(tab.responseRecord.status);
   const hasLocation = normalizedHeaders(tab.responseRecord.response?.headers).some((h) => headerNameEquals(h, "location"));
   els.replayFollowRedirectButton.classList.toggle("hidden", !(isRedirect && hasLocation));
-
-  els.replayResponseMeta.textContent = ""; // The response says its status; its foot, the time.
+  renderEarlierReplaySend(tab);
 
   const rawResponseText = buildRawResponse(tab.responseRecord);
   const respMode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
@@ -20309,13 +20310,53 @@ function followReplayRequestUrl(tab, previousText) {
   tab.targetPort = named.port;
 }
 
+// The send whose response a tab had, once its request is another than was sent.
+function earlierReplaySend(tab) {
+  const entry = tab?.historyEntries?.[tab.historyIndex];
+  return entry?.responseRecord && !_replaySendControllers.has(tab.id) && !replayTabIsAt(tab, entry) ? entry : null;
+}
+
+const REPLAY_REQUEST_CHANGED = "The request changed since its response";
+
+function renderEarlierReplaySend(tab) {
+  const earlier = earlierReplaySend(tab);
+  const shown = !!earlier && tab.responseRecord?.id === earlier.responseRecord.id;
+  els.replayResponseMeta.textContent = shown ? REPLAY_REQUEST_CHANGED : ""; // The response says its status; its foot, the time.
+  els.replayShowResponseButton?.classList.toggle("hidden", !earlier || shown || !!tab.notice);
+  // Its redirect would be followed with the request as it is now.
+  if (shown) els.replayFollowRedirectButton.classList.add("hidden");
+}
+
+function showEarlierReplayResponse() {
+  const tab = getActiveReplayTab();
+  const earlier = earlierReplaySend(tab);
+  if (!earlier) return;
+  tab.responseRecord = tab.earlierResponse = earlier.responseRecord;
+  renderReplayResponseOnly(tab);
+  renderReplayViewTabs();
+  scheduleWorkspaceStateSave();
+  // The button is gone, and the focus would go with it.
+  _replayResponseCMView?.view.focus();
+}
+
 function clearReplayResponseForDraftChange(tab) {
   if (!tab || tab.type === "websocket") return;
-  const hadResponseState = !!tab.responseRecord || !!tab.notice;
-  tab.responseRecord = null;
-  tab.notice = "";
-  if (hadResponseState && state.activeTool === "replay" && state.activeReplayTabId === tab.id) {
-    renderReplayEmptyResponse(tab);
+  const { responseRecord, notice, earlierResponse } = tab;
+  const entry = tab.historyEntries?.[tab.historyIndex];
+  if (entry && !_replaySendControllers.has(tab.id) && replayTabIsAt(tab, entry)) {
+    // The request that was sent is back, and so is what came of it.
+    tab.responseRecord = entry.responseRecord || null;
+    tab.notice = entry.notice || "";
+    tab.earlierResponse = undefined;
+  } else {
+    // One that was asked for stays beside the edits, until the next send.
+    if (!responseRecord || responseRecord !== earlierResponse) tab.responseRecord = null;
+    tab.notice = "";
+  }
+  if ((responseRecord !== tab.responseRecord || notice !== tab.notice || earlierResponse !== tab.earlierResponse)
+    && state.activeTool === "replay" && state.activeReplayTabId === tab.id) {
+    renderReplayResponseOnly(tab);
+    if (tab.responseRecord) renderReplayViewTabs();
   }
   // Its line can be about the values that were in the request.
   globalThis.SniperSignIns?.controller?.sync();
@@ -20516,8 +20557,8 @@ function syncReplayResponsePreview(placeholder) {
 }
 
 function renderReplayEmptyResponse(tab) {
-  const notice = tab?.notice || "No response yet";
-  els.replayResponseMeta.textContent = ""; // The pane says it.
+  const notice = tab?.notice || (earlierReplaySend(tab) ? REPLAY_REQUEST_CHANGED : "No response yet");
+  renderEarlierReplaySend(tab);
   renderReplayResponseView(notice);
   updateReplaySearchPane("response", notice);
   els.replayFollowRedirectButton.classList.add("hidden");
@@ -20533,7 +20574,7 @@ function renderReplayResponseOnly(tab) {
   const isRedirect = [301, 302, 303, 307, 308].includes(tab.responseRecord.status);
   const hasLocation = normalizedHeaders(tab.responseRecord.response?.headers).some((h) => headerNameEquals(h, "location"));
   els.replayFollowRedirectButton.classList.toggle("hidden", !(isRedirect && hasLocation));
-  els.replayResponseMeta.textContent = ""; // The response says its status; its foot, the time.
+  renderEarlierReplaySend(tab);
   const rawResponseText = buildRawResponse(tab.responseRecord);
   const respMode = shownResponseView(state.replayMessageViews.response, tab.responseRecord.response);
   let responseText;
@@ -27509,7 +27550,7 @@ async function sendReplay() {
     tab.notice = "";
     if (state.activeReplayTabId === sendingTabId) {
       els.replayFollowRedirectButton?.classList.add("hidden");
-      els.replayResponseMeta.textContent = "";
+      renderEarlierReplaySend(tab);
       renderReplayResponseView("");
     }
 
@@ -30244,13 +30285,18 @@ function replayEntryTarget(entry) {
   );
 }
 
+// The tab has the request and the target of this entry.
+function replayTabIsAt(tab, entry) {
+  return replayRequestTextsEquivalent(tab.requestText, entry.requestText || buildEditableRawRequest(entry.request))
+    && targetStatesEquivalent(getRepeaterTargetConfig(tab), replayEntryTarget(entry));
+}
+
 // An edit that was not sent becomes the newest entry before < or > leaves it, or
 // it would be gone from the screen without a word. > leads back to it.
 function keepUnsentReplayEdit(tab) {
   const entry = tab.historyEntries[tab.historyIndex];
   const target = getRepeaterTargetConfig(tab);
-  if (replayRequestTextsEquivalent(tab.requestText, entry.requestText || buildEditableRawRequest(entry.request))
-    && targetStatesEquivalent(target, replayEntryTarget(entry))) return;
+  if (replayTabIsAt(tab, entry)) return;
   const edit = {
     request: cloneEditableRequest(tab.baseRequest || createDefaultEditableRequest()),
     requestText: tab.requestText || "",

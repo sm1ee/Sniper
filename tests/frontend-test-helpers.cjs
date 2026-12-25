@@ -50,6 +50,12 @@ function loadFunctions(names, globals = {}) {
     context.keepUnsavedEdits ??= () => {};
     context.restoreUnsavedEdits ??= () => {};
   }
+  // An empty response pane of Replay says whether the request changed since.
+  if (["renderReplay", "renderReplayEmptyResponse", "renderReplayResponseOnly", "clearReplayResponseForDraftChange", "keepUnsentReplayEdit", "sendReplay"].some(name => names.includes(name))) {
+    names = [...new Set([...names, ...["earlierReplaySend", "renderEarlierReplaySend", "replayTabIsAt", "replayEntryTarget", "replayRequestTextsEquivalent"].filter(name => !(name in globals))])];
+    context.REPLAY_REQUEST_CHANGED ??= "The request changed since its response";
+    context._replaySendControllers ??= new Map();
+  }
   // Settings asks whether sniper-cli is on PATH each time it opens.
   if (names.includes("openDisplaySettingsModal") && !names.includes("loadCliPathStatus")) context.loadCliPathStatus ??= () => {};
   // Whatever shows or leaves a finding draws the line that says what came of
