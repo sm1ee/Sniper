@@ -3116,6 +3116,18 @@ async fn handle_forwardable_request(
                 let live = LiveBody::new(read, body, parts.version, max_preview);
                 (Bytes::new(), Some(live))
             }
+            Err(BodyCollectionError::Ended { error, read }) => {
+                warn!(%peer_addr, ?error, "a request ended before its body did");
+                let request = editable_request_from_parts(&parts, &read, &absolute_uri);
+                return answer_a_cut_upload(
+                    state,
+                    session,
+                    parts,
+                    request,
+                    BodyCollectionError::Read(error).to_string(),
+                    (started_at, started),
+                );
+            }
             Err(error) => {
                 warn!(%peer_addr, ?error, "failed to read request body");
                 let status = error.status();
@@ -3193,6 +3205,11 @@ enum BodyCollectionError {
         limit: usize,
         read: Bytes,
     },
+    /// The connection ended before the body did. With what came of it.
+    Ended {
+        error: String,
+        read: Bytes,
+    },
     Read(String),
 }
 
@@ -3200,7 +3217,7 @@ impl BodyCollectionError {
     fn status(&self) -> StatusCode {
         match self {
             Self::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::Read(_) => StatusCode::BAD_REQUEST,
+            Self::Ended { .. } | Self::Read(_) => StatusCode::BAD_REQUEST,
         }
     }
 }
@@ -3211,7 +3228,9 @@ impl std::fmt::Display for BodyCollectionError {
             Self::TooLarge { limit, .. } => {
                 write!(f, "request body exceeds {} bytes", limit)
             }
-            Self::Read(error) => write!(f, "body collection failed: {error}"),
+            Self::Ended { error, .. } | Self::Read(error) => {
+                write!(f, "body collection failed: {error}")
+            }
         }
     }
 }
@@ -3219,7 +3238,16 @@ impl std::fmt::Display for BodyCollectionError {
 async fn collect_body(body: &mut Incoming) -> std::result::Result<Bytes, BodyCollectionError> {
     let mut bytes = BytesMut::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| BodyCollectionError::Read(error.to_string()))?;
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(error) if is_the_end_of_a_connection(&error) => {
+                return Err(BodyCollectionError::Ended {
+                    error: error.to_string(),
+                    read: bytes.freeze(),
+                })
+            }
+            Err(error) => return Err(BodyCollectionError::Read(error.to_string())),
+        };
         if let Ok(data) = frame.into_data() {
             bytes.extend_from_slice(&data);
             if bytes.len() > MAX_PROXY_REQUEST_BODY_BYTES {
@@ -3231,6 +3259,84 @@ async fn collect_body(body: &mut Incoming) -> std::result::Result<Bytes, BodyCol
         }
     }
     Ok(bytes.freeze())
+}
+
+/// Whether the connection ended under a body. The client of one that is written
+/// wrong is there, and reads why.
+fn is_the_end_of_a_connection(error: &hyper::Error) -> bool {
+    let cause = std::error::Error::source(error);
+    cause
+        .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+        .is_some_and(|cause| {
+            use std::io::ErrorKind::*;
+            matches!(
+                cause.kind(),
+                UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe
+            )
+        })
+}
+
+/// How long the word that a client is gone may take to come back.
+const CUT_UPLOAD_PAUSE: Duration = Duration::from_millis(250);
+
+/// Refuses an upload that ended before its body did, and makes its row. A
+/// client that closed its connection looks like one that closed its sending
+/// half alone and reads the answer. Only the first has a socket that takes
+/// nothing more once a part of the answer has come there, so the answer goes
+/// out in two parts, and hyper drops one that it cannot send.
+fn answer_a_cut_upload(
+    state: Arc<AppState>,
+    session: Arc<SessionContext>,
+    client: Parts,
+    request: EditableRequest,
+    message: String,
+    since: (chrono::DateTime<Utc>, Instant),
+) -> Response<Body> {
+    // The task below makes the row.
+    if_cut(|cut| cut.note = None);
+    let (says, hears) = tokio::sync::mpsc::channel::<String>(1);
+    let (first, last) = message.split_at(message.len() - 1);
+    let parts = [first.to_string(), last.to_string()];
+    let id = session.id();
+    spawn_tracked_proxy_task(id, PROXY_WORK_CAPTURE_TASK, async move {
+        for part in parts {
+            let _ = says.send(part).await;
+            tokio::time::sleep(CUT_UPLOAD_PAUSE).await;
+        }
+        // The pauses are no part of how long it took.
+        let since = (since.0, since.1 + CUT_UPLOAD_PAUSE * 2);
+        if says.is_closed() {
+            let note = CLIENT_LEFT_IN_UPLOAD_NOTE;
+            // It makes the row as it goes.
+            KeepsUnansweredRequest::of(&state, &session, &request, since, Some(&client), note)
+                .await;
+            return;
+        }
+        drop(says);
+        let (started_at, started) = since;
+        record_http_rejection(
+            &state,
+            &session,
+            RejectedRequestIdentity::of_editable(&request),
+            &client.headers,
+            &request.body_bytes(),
+            Some(client.version),
+            started_at,
+            started,
+            StatusCode::BAD_REQUEST,
+            message,
+            "proxy request body rejected",
+        )
+        .await;
+    });
+    let parts = futures_util::stream::unfold(hears, |mut hears| async {
+        let part = hears.recv().await?;
+        Some((Ok::<_, std::convert::Infallible>(part), hears))
+    });
+    let mut answer = text_response(StatusCode::BAD_REQUEST, "");
+    answer.headers_mut().remove(CONTENT_LENGTH);
+    *answer.body_mut() = Body::from_stream(parts);
+    answer
 }
 
 /// The body of a request that is passed on as it comes, and what is kept of it:
@@ -7277,6 +7383,9 @@ const INTERCEPT_DID_NOT_HOLD_NOTE: &str =
 
 const HELD_REQUEST_CUT_NOTE: &str =
     "Not sent: the connection ended while Intercept held this request.";
+
+const CLIENT_LEFT_IN_UPLOAD_NOTE: &str =
+    "Not sent: the client's connection ended before its request was complete.";
 
 const CLIENT_LEFT_BEFORE_ANSWER_NOTE: &str =
     "The client's connection ended before the server's answer was read; the request may have reached the server.";
@@ -18684,6 +18793,73 @@ mod tests {
             "{:?}",
             row.notes
         );
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // The row had a status and a response that nobody was there to read.
+    #[tokio::test]
+    async fn an_upload_whose_client_is_gone_has_no_answer_in_its_row() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-cut-upload");
+        let session = state.session().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(serve_proxy(listener, state.clone()));
+
+        let part = "Content-Length: 100\r\n\r\nthe part";
+        let bad_chunk = "Transfer-Encoding: chunked\r\n\r\nzz\r\n";
+        for (path, rest) in [
+            ("/closed", part),
+            ("/reset", part),
+            ("/half-closed", part),
+            ("/bad-chunk", bad_chunk),
+        ] {
+            let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            let head = format!("POST http://example.com{path} HTTP/1.1\r\nHost: example.com\r\nX-Case: 1\r\n{rest}");
+            client.write_all(head.as_bytes()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            match path {
+                "/closed" => continue,
+                "/reset" => {
+                    client.set_zero_linger().unwrap();
+                    continue;
+                }
+                "/half-closed" => client.shutdown().await.unwrap(),
+                _ => {}
+            }
+            let mut answer = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(30), client.read_to_end(&mut answer))
+                .await
+                .expect("the answer does not end");
+            let answer = String::from_utf8(answer).unwrap();
+            assert!(answer.starts_with("HTTP/1.1 400"), "{path}: {answer}");
+            assert!(answer.contains("body collection failed"), "{answer}");
+        }
+        for _ in 0..1200 {
+            if session.store.len().await == 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rows = session.store.snapshot(None).await;
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let is_gone = matches!(&*row.path, "/closed" | "/reset");
+            assert_eq!(row.status, (!is_gone).then_some(400), "{}", row.path);
+            assert_eq!(row.response.is_none(), is_gone, "{}", row.path);
+            if is_gone {
+                assert_eq!(row.notes, [CLIENT_LEFT_IN_UPLOAD_NOTE]);
+                assert_eq!(row.request.body_bytes(), b"the part");
+                let named = row
+                    .request
+                    .headers
+                    .iter()
+                    .any(|header| header.name == "X-Case");
+                assert!(named, "{:?}", row.request.headers);
+            }
+        }
         proxy.abort();
         let _ = std::fs::remove_dir_all(data_dir);
     }
