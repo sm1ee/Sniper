@@ -2004,6 +2004,11 @@ impl AppState {
             } else {
                 None
             };
+            // Its files are read ahead of the lock as well. Not for a session with
+            // work and no context: that one is refused below.
+            if !crate::proxy::session_has_active_proxy_work(id) {
+                self.session_context_for_id_operation_locked(id).await?;
+            }
             // Give in-flight proxy work a moment to finish rather than refusing on the
             // spot — an ordinary request is done in milliseconds. This runs before the
             // active-session write lock is taken, so the rest of the app keeps serving
@@ -7205,6 +7210,31 @@ mod tests {
             drop(state);
             std::fs::remove_dir_all(data_dir).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_move_reads_the_next_session_before_it_locks_the_active_one() {
+        let (data_dir, state) = activation_commit_test_state();
+        let target = state
+            .sessions
+            .create_session(Some("Synthetic target".to_owned()))
+            .unwrap();
+        let (entered, resume) = state.sessions.pause_next_context_load();
+        let switch = tokio::spawn({
+            let state = state.clone();
+            async move { state.activate_session(target.id).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered)
+            .await
+            .unwrap()
+            .unwrap();
+        let is_free = state.active_session.try_read().is_ok();
+        resume.send(()).unwrap();
+        switch.await.unwrap().unwrap();
+        assert!(is_free, "the active session is locked while files are read");
+        assert_eq!(state.session().await.id(), target.id);
+        drop(state);
+        std::fs::remove_dir_all(data_dir).unwrap();
     }
 
     #[tokio::test]
