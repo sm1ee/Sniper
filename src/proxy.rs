@@ -5142,28 +5142,27 @@ async fn sniff_tunnel(
     Box<dyn Io>,
     TunnelStart,
     Option<(tokio::net::TcpStream, bool)>,
-    bool,
+    Option<tokio::time::Instant>,
 ) {
     // Only the proxy's own socket can be peeked; anything else is TLS, as before.
     let parts = match upgraded.downcast::<TokioIo<tokio::net::TcpStream>>() {
         Ok(parts) => parts,
         Err(upgraded) => {
             let client = Box::new(TokioIo::new(upgraded));
-            return (client, TunnelStart::Tls, None, false);
+            return (client, TunnelStart::Tls, None, None);
         }
     };
     let socket = parts.io.into_inner();
     // Bytes the client sent along with the CONNECT come first.
     let buffered = parts.read_buf;
     let mut upstream = None;
-    let mut unreachable = false;
+    let mut unreachable = None;
     if buffered.is_empty()
         && tokio::time::timeout(TUNNEL_QUIET, socket.readable())
             .await
             .is_err()
     {
         upstream = dial_tunnel_target(session, authority).await.ok();
-        unreachable = upstream.is_none();
         if let Some((server, _)) = &upstream {
             let client_speaks = async {
                 let _ = socket.readable().await;
@@ -5171,8 +5170,14 @@ async fn sniff_tunnel(
             let server_first =
                 target_speaks_first(client_speaks, speaks(server), TUNNEL_SILENT_TIMEOUT).await;
             if server_first {
-                return (Box::new(socket), TunnelStart::Other, upstream, false);
+                return (Box::new(socket), TunnelStart::Other, upstream, None);
             }
+        } else {
+            // What the client says is still told apart: one that waited for a
+            // greeting, and then speaks no TLS, got an alert of TLS.
+            let deadline = tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT;
+            let _ = tokio::time::timeout_at(deadline, socket.readable()).await;
+            unreachable = Some(deadline);
         }
     }
     let mut head = vec![0; TUNNEL_HEAD_BYTES];
@@ -5258,13 +5263,14 @@ async fn serve_connect_tunnel(
     };
     match start {
         TunnelStart::Tls => {
-            let deadline = tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT;
+            let deadline =
+                unreachable.unwrap_or_else(|| tokio::time::Instant::now() + TLS_ACCEPT_TIMEOUT);
             let mut heard = Vec::new();
             let hello = read_client_hello(&mut client, &mut heard);
             let hello = match tokio::time::timeout_at(deadline, hello).await {
                 Ok(Ok(hello)) => hello,
                 // It waited for a server that is not there to speak first.
-                _ if heard.is_empty() && unreachable => {
+                _ if heard.is_empty() && unreachable.is_some() => {
                     bail!("CONNECT tunnel could not reach the target, and its client sent nothing")
                 }
                 Ok(Err(error)) => {
@@ -18860,6 +18866,52 @@ mod tests {
                 assert!(named, "{:?}", row.request.headers);
             }
         }
+        proxy.abort();
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // It waits for a greeting that does not come, and then speaks no TLS.
+    #[tokio::test]
+    async fn a_client_that_speaks_late_is_told_nothing_of_tls_by_a_server_that_is_down() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-proxy-late-client");
+        let session = state.session().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy = tokio::spawn(serve_proxy(listener, state.clone()));
+        let gone = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = gone.local_addr().unwrap().to_string();
+        drop(gone);
+
+        let mut tunnel = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+        let connect = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+        tunnel.write_all(connect.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(tunnel.read_u8().await.unwrap());
+        }
+        tokio::time::sleep(TUNNEL_QUIET * 3).await;
+        tunnel.write_all(b"EHLO example.com\r\n").await.unwrap();
+        let mut heard = Vec::new();
+        // It may end with a reset: nobody read what the client said.
+        let _ = tokio::time::timeout(Duration::from_secs(30), tunnel.read_to_end(&mut heard))
+            .await
+            .expect("the tunnel stays open");
+        assert_eq!(heard, b"");
+        for _ in 0..400 {
+            if session.store.len().await == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let rows = session.store.snapshot(None).await;
+        let note = &rows[0].notes[0];
+        assert!(
+            note.starts_with("CONNECT tunnel could not reach the target: "),
+            "{note}"
+        );
+        assert!(session.store.unread_hosts(&[]).await.hosts.is_empty());
         proxy.abort();
         let _ = std::fs::remove_dir_all(data_dir);
     }
