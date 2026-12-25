@@ -3389,19 +3389,15 @@ impl LiveBody {
     }
 
     /// Whether this is a gRPC call that nothing here has to read first:
-    /// Intercept shows a whole request, and a rule replaces in a whole body.
+    /// Intercept shows a whole request. A rule never runs on the body of one.
     async fn fits(session: &SessionContext, parts: &Parts, absolute_uri: &Uri) -> bool {
         if parts.version != Version::HTTP_2 || !is_grpc(&parts.headers) {
             return false;
         }
         let request = editable_request_from_parts(parts, &Bytes::new(), absolute_uri);
-        let rules = (session.match_replace)
-            .applying_to(&request.host, &request.path)
-            .await;
         !holds_request(session, &request).await
             && !special_host::is_special_host(&request.host)
             && !should_buffer_for_response_intercept(session, &request).await
-            && !match_replace::reads_request_body(&rules)
     }
 }
 
@@ -8137,7 +8133,6 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
-/// gRPC itself, over HTTP/2. gRPC-Web is a request and an answer like any other.
 /// hyper tells of a stream that its server gave up with CANCEL or NO_ERROR as
 /// of one that ended. A gRPC answer says itself whether it is whole.
 fn lacks_its_status(response: &reqwest::Response) -> bool {
@@ -8151,8 +8146,7 @@ const NO_STATUS: &str = "the server ended the call without its status";
 
 fn is_grpc(headers: &HeaderMap) -> bool {
     let kind = headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes);
-    kind.and_then(|kind| kind.strip_prefix(b"application/grpc"))
-        .is_some_and(|rest| matches!(rest.first(), None | Some(b'+' | b';' | b' ')))
+    kind.is_some_and(match_replace::is_grpc)
 }
 
 async fn should_buffer_for_response_intercept(

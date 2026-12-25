@@ -1135,6 +1135,54 @@ async fn the_original_of_a_call_has_its_body_too() {
     }
 }
 
+// No rule can run on the frames of a call, so there is nothing to wait for.
+#[tokio::test]
+async fn a_rule_for_the_body_does_not_hold_a_call_and_the_row_says_it_did_not_run() {
+    let origin = origin(true, Arc::default()).await;
+    let (state, proxy) = start_proxy("grpc-body-rule").await;
+    let rule = |target: &str, search: &str| {
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "enabled": true, "description": "Body",
+            "scope": "request", "target": target,
+            "search": search, "replace": "9", "regex": true, "case_sensitive": true,
+        }))
+        .unwrap()
+    };
+    // The first finds something in a body that is empty, too, and the second
+    // finds the length that a client gives.
+    let rules = vec![rule("body", "^"), rule("any", "^10$")];
+    let session = state.session().await;
+    session.match_replace.replace_all(rules).await;
+    let mut channel = channel(&state, proxy, origin).await;
+
+    let (says, body) = as_it_comes();
+    let answer = channel.send_request(call(origin, "Chat", body));
+    says.send(Frame::data(message("one"))).unwrap();
+    let mut answer = soon("the answer", answer).await.unwrap().into_body();
+    assert_eq!(next(&mut answer).await, message("one"));
+    says.send(Frame::data(message("two"))).unwrap();
+    assert_eq!(next(&mut answer).await, message("two"));
+    drop(says);
+    soon("the end", answer.collect()).await.unwrap();
+
+    let mut ask = unary(origin, "Unary");
+    let length = HeaderValue::from_static("10");
+    ask.headers_mut().insert("content-length", length);
+    let answer = soon("the answer", channel.send_request(ask)).await.unwrap();
+    assert_eq!(answer.status(), 200);
+    let answer = soon("the body", answer.into_body().collect()).await;
+    assert_eq!(answer.unwrap().to_bytes(), message("hello"));
+
+    let both = [message("one"), message("two")].concat();
+    for (path, said) in [("Chat", &both[..]), ("Unary", &message("hello"))] {
+        let record = record_for(&state, &format!("/echo.Echo/{path}")).await;
+        assert_eq!(record.request.body_bytes(), said);
+        let note = "The request is a gRPC call, so a rule for the body did not run.";
+        let notes = record.notes.iter().filter(|said| *said == note);
+        assert_eq!(notes.count(), 1, "{:?}", record.notes);
+    }
+}
+
 // A server that is stopped in the middle of an answer resets it, and hyper
 // tells of that as of an ordinary end.
 #[tokio::test]

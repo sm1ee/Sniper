@@ -209,6 +209,7 @@ struct AnnotationCollector {
     seen: HashSet<Uuid>,
     body_unavailable: bool,
     rule_did_not_run: Option<&'static str>,
+    not_run_on_grpc: bool,
 }
 
 impl AnnotationCollector {
@@ -249,6 +250,10 @@ impl AnnotationCollector {
             self.effects.notes.push(format!(
                 "The {stage} body is not UTF-8 text, so a rule for the body did not run."
             ));
+        }
+        if self.not_run_on_grpc {
+            let note = "The request is a gRPC call, so a rule for the body did not run.";
+            self.effects.notes.push(note.to_string());
         }
         self.effects
     }
@@ -531,7 +536,7 @@ fn valid_restored_match_replace_rule(rule: &MatchReplaceRule) -> bool {
 }
 
 /// Whether a rule needs the body of a request.
-pub(crate) fn reads_request_body(rules: &[MatchReplaceRule]) -> bool {
+fn reads_request_body(rules: &[MatchReplaceRule]) -> bool {
     rules.iter().any(|rule| {
         rule.is_enabled()
             && (rule.replacement_enabled() || (rule.has_annotation() && !rule.search.is_empty()))
@@ -548,7 +553,10 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
     let mut notes = Vec::new();
     let mut body_changed = false;
     let mut length_changed = false;
-    let body_for_rules = reads_request_body(&rules)
+    // Its body is frames and no text, and may still be on its way.
+    let is_grpc = (request.headers.iter())
+        .any(|header| is_content_type(&header.name) && is_grpc(header.value.as_bytes()));
+    let body_for_rules = (!is_grpc && reads_request_body(&rules))
         .then(|| request.try_body_bytes().ok())
         .flatten();
     let decoded_body_for_rules = body_for_rules
@@ -568,6 +576,7 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
     .flatten();
     let mut byte_body_changed = false;
     let mut body_annotation_eligible = !request.preview_truncated
+        && !is_grpc
         && (!has_content_encoding(&request.headers) || decoded_body_for_rules.is_some());
     let mut annotations = AnnotationCollector::default();
 
@@ -668,7 +677,9 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
             rule.target,
             MatchReplaceTarget::Any | MatchReplaceTarget::Body
         ) {
-            if let Some(replaced) = on_bytes.and_then(|run| run.replaced) {
+            if is_grpc {
+                annotations.not_run_on_grpc |= !rule.search.is_empty();
+            } else if let Some(replaced) = on_bytes.and_then(|run| run.replaced) {
                 byte_body = Some(replaced);
                 matched = true;
                 body_changed = true;
@@ -715,7 +726,10 @@ fn apply_request_rules(request: EditableRequest, rules: Vec<MatchReplaceRule>) -
 
     // A rule that leaves the body and its length alone leaves them as written:
     // a wrong length may be what the request is about.
-    if body_changed || length_changed {
+    if is_grpc && length_changed {
+        // Nobody knows it before the call ends, and HTTP/2 does without.
+        (request.headers).retain(|header| !is_content_length(&header.name));
+    } else if body_changed || length_changed {
         if let Ok(body) = request.try_body_bytes() {
             normalize_content_length_records(&mut request.headers, body.len());
         }
@@ -971,6 +985,16 @@ fn normalize_content_length_records_with_raw(
             *raw = None;
         }
     }
+}
+
+fn is_content_type(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-type")
+}
+
+/// gRPC itself, over HTTP/2. gRPC-Web is a request and an answer like any other.
+pub(crate) fn is_grpc(content_type: &[u8]) -> bool {
+    (content_type.strip_prefix(b"application/grpc"))
+        .is_some_and(|rest| matches!(rest.first(), None | Some(b'+' | b';' | b' ')))
 }
 
 fn is_content_length(name: &str) -> bool {
