@@ -462,13 +462,13 @@ fn value() -> String {
     format!("7-{}", random_name())
 }
 
-/// A name as long as this one that no app has.
+/// A name as long as this one that no app has. It begins as this one does: a page
+/// can cut the address that it shows right there.
 fn made_up(name: &str) -> String {
-    random_name()
-        .chars()
-        .cycle()
-        .take(name.len().max(6))
-        .collect()
+    let random = random_name();
+    let rest = random[1..].chars().cycle();
+    let begins = name.chars().take(2);
+    begins.chain(rest).take(name.len().max(6)).collect()
 }
 
 // ── The run ──

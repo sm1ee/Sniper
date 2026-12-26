@@ -426,6 +426,21 @@ async fn a_page_can_tell_that_its_address_has_a_query() {
     assert_eq!(told, "1 name found.");
 }
 
+// Each made-up name began with `k`, so that a page that cuts its address after the
+// first letter of a name showed the same for all of them. Then each name of the
+// list changed the page.
+#[tokio::test]
+async fn a_page_that_cuts_its_address_shows_none() {
+    let app = serve(|it| {
+        let own = it.uri.to_string();
+        page(&format!("{SHOES}<i>{}…</i>", &own[..own.len().min(52)]))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/search?q=shoe", json!({})).await;
+    assert!(found.is_empty(), "{told} {found:?}");
+    assert_eq!(told, "Stopped: each unknown name changes the answer.");
+}
+
 #[tokio::test]
 async fn nothing_is_written_in_doubt() {
     let nothing = "Nothing found.";
