@@ -229,13 +229,21 @@ fn what_a_page_repeats_of_a_request_says_nothing() {
             r#"{"q":1}"#,
         ),
         (format!(r#"{{"debug":"{a}"}}"#), "{}"),
+        // Sorted, with those of the request itself in between.
+        (format!("/s?debug={a}&id=7&lang={b}"), "/s?id=7"),
+        (format!("/s?a={a}&b={b}&q=&z={a}"), "/s?q="),
+        (
+            format!("/s?a={a}&amp;b={b}&amp;ids%5B%5D=\""),
+            "/s?ids%5B%5D=\"",
+        ),
+        (format!("%3Fa%3D{a}%26b%3D{b}%26q%3D"), "%3Fq%3D"),
     ] {
-        assert_eq!(REPEATED.replace_all(&text, ""), left, "{text}");
-        assert_eq!(SENT.replace_all(&text, ""), left, "{text}");
+        assert_eq!(without_sent(&text, &REPEATED), left, "{text}");
+        assert_eq!(without_sent(&text, &SENT), left, "{text}");
     }
     let bare = format!("<b>{a}</b>");
-    assert_eq!(REPEATED.replace_all(&bare, ""), bare);
-    assert_eq!(SENT.replace_all(&bare, ""), "<b></b>");
+    assert_eq!(without_sent(&bare, &REPEATED), bare);
+    assert_eq!(without_sent(&bare, &SENT), "<b></b>");
 }
 
 #[tokio::test]
@@ -349,6 +357,24 @@ async fn a_name_that_does_something_is_told_with_what_it_does() {
             assert!(listed[0].detail.contains(line), "{}", listed[0].detail);
         }
     }
+}
+
+// Go and Rails write the names of an address in their own order. Each name before
+// `id` was told as one that changes the page.
+#[tokio::test]
+async fn a_page_that_sorts_the_names_of_its_address_shows_none() {
+    let app = serve(|it| {
+        let query = it.uri.query().unwrap_or_default().as_bytes();
+        let mut pairs: Vec<_> = url::form_urlencoded::parse(query).collect();
+        pairs.sort();
+        let mut own = url::form_urlencoded::Serializer::new(String::new());
+        let own = own.extend_pairs(pairs).finish().replace('&', "&amp;");
+        page(&format!("<a href=\"/search?{own}\">Here</a>{}", shoes(&it)))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/search?id=3", json!({})).await;
+    assert_eq!(found, ["include_deleted changes the answer"], "{told}");
+    assert_eq!(told, "1 name found.");
 }
 
 #[tokio::test]

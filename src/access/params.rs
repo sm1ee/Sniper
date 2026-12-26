@@ -123,16 +123,35 @@ const ACTS: [&str; 48] = [
 /// A value that was sent, in no other form than this, and with the name that it
 /// had: in an address, or in JSON that repeats what came.
 const VALUE: &str = "7-k[0-9a-f]{15}";
+const NAME: &str = "[0-9a-z_.-]{1,60}";
+/// What an address begins its names with, and what stands before each other one.
+const STARTS: &str = r"(?:\?|%(?:25)*3f)";
+const AND: &str = r"(?:&(?:amp|#0*38|#x0*26);|&|%(?:25)*26|\\+u0026)(?:amp;)*";
 static VALUES: LazyLock<Regex> = LazyLock::new(|| Regex::new(VALUE).expect("valid"));
+/// Those before a name that the request itself has, where a page sorts them.
+static SORTED: LazyLock<Regex> = LazyLock::new(|| {
+    let first = format!("(?i)({STARTS})(?:{}{AND})+", pair());
+    Regex::new(&first).expect("valid")
+});
 static REPEATED: LazyLock<Regex> = LazyLock::new(|| Regex::new(&repeated()).expect("valid"));
 static SENT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!("{}|{VALUE}", repeated())).expect("valid"));
 
-fn repeated() -> String {
-    let parts = r"(?:&(?:amp|#0*38|#x0*26);|[?&]|%(?:25)*(?:26|3f)|\\+u0026)(?:amp;)*";
+fn pair() -> String {
     let is = r"(?:=|%(?:25)*3d|\\+u003d|&(?:#0*61|#x0*3d|equals);)";
-    let field = format!(r#""[\w.-]{{1,60}}"\s*:\s*"{VALUE}""#);
-    format!(r"(?i:{parts}[\w.-]{{1,60}}{is}{VALUE}|,\s*{field}|{field}\s*,?)")
+    format!("{NAME}{is}{VALUE}")
+}
+
+fn repeated() -> String {
+    let field = format!(r#""{NAME}"\s*:\s*"{VALUE}""#);
+    let pair = pair();
+    format!(r"(?i:(?:{STARTS}|{AND}){pair}|,\s*{field}|{field}\s*,?)")
+}
+
+/// A text without what was sent: `sent` is `REPEATED` or `SENT`.
+pub(super) fn without_sent(text: &str, sent: &Regex) -> String {
+    let text = SORTED.replace_all(text, "$1");
+    sent.replace_all(&text, "").into_owned()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -504,7 +523,7 @@ fn values_in(record: &TransactionRecord, repeats: bool) -> HashMap<String, Strin
         return found;
     };
     let mut look = |text: &str, place: &str| {
-        let bare = repeats.then(|| REPEATED.replace_all(text, ""));
+        let bare = repeats.then(|| without_sent(text, &REPEATED));
         for value in VALUES.find_iter(bare.as_deref().unwrap_or(text)) {
             let place = || place.to_string();
             found

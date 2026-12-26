@@ -25,7 +25,9 @@ use uuid::Uuid;
 
 use super::{
     around::RULE,
-    is_conditional, named, number_of, random_name, session_load_error,
+    is_conditional, named, number_of,
+    params::without_sent,
+    random_name, session_load_error,
     verdict::{in_body, is_time_spent, SIGNED_OUT},
     wait_for, with_why, Sender,
 };
@@ -410,7 +412,7 @@ fn is_like(
 ) -> Option<bool> {
     let leads_to = |record: &TransactionRecord| {
         let location = record.response.as_ref()?.header_value("location")?;
-        Some(echo.replace_all(location, "").into_owned())
+        Some(without_sent(location, echo))
     };
     if one.status != other.status || leads_to(one) != leads_to(other) {
         return Some(false);
@@ -420,7 +422,7 @@ fn is_like(
     }
     let without = |record: &TransactionRecord| {
         let mut record = record.clone();
-        let body = text(record.response.as_ref()).map(|it| echo.replace_all(&it, "").into_owned());
+        let body = text(record.response.as_ref()).map(|it| without_sent(&it, echo));
         if let (Some(response), Some(body)) = (&mut record.response, body) {
             response.body_encoding = BodyEncoding::Utf8;
             response.body_preview = body;
