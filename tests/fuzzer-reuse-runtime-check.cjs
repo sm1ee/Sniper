@@ -48,10 +48,10 @@ async function reuse(record, expected, subset = false, superseded = false) {
   const record = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
   assert.equal(Boolean(record.running), false); // serde omits false
   assert.equal(record.stopped, true);
-  assert.deepEqual(record.results.map(row => row.index), [0, 2, 3, 4, 5]);
+  assert.deepEqual(record.results.map(row => row.index), [0, 1, 2, 3, 4, 5]);
   await reuse(record, ['A', 'B', 'C']);
   // Derived in-memory controls, not additional runtime records or sends.
-  const subset = { ...record, results: record.results.filter(row => row.index !== 4) };
+  const subset = { ...record, results: record.results.filter(row => row.payload !== 'B') };
   await reuse(subset, ['A', 'C'], true);
   const duplicates = { ...record, results: record.results.map(row => ({ ...row, payload: ['same', 'same', ''][row.index % 3] })) };
   await reuse(duplicates, ['same', 'same', '']);

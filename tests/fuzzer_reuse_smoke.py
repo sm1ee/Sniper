@@ -1,4 +1,4 @@
-"""Six tiny local sends -> stopped persisted gap -> served-JS Reuse in inert VM.
+"""Six tiny local sends -> stopped persisted row -> served-JS Reuse in inert VM.
 
 Run: python3 tests/fuzzer_reuse_smoke.py [binary directory] [--evidence-dir DIR]
 No browser/DOM engine, third-party target, real session or auto-resend is used.
@@ -142,8 +142,11 @@ def main():
                 eventually(five_completed)
                 stopped = api(attack_path + "/stop", {"session_id": session})
                 assert stopped.get("stopped") and not stopped.get("running")
-                assert [row["index"] for row in stopped["results"]] == [0, 2, 3, 4, 5]
-                assert all(row.get("status") == 200 and row.get("transaction_id") for row in stopped["results"])
+                assert [row["index"] for row in stopped["results"]] == [0, 1, 2, 3, 4, 5]
+                answered = [row for row in stopped["results"] if row["index"] != 1]
+                assert all(row.get("status") == 200 and row.get("transaction_id") for row in answered)
+                cut = stopped["results"][1]
+                assert cut["note"] == "Stopped before the answer came." and not cut.get("status")
 
                 def persisted():
                     try:
@@ -160,7 +163,7 @@ def main():
                 saved = api(attack_path + "?session_id=" + session)
                 assert saved == stopped, "Persisted stopped record changed on restart"
                 ids = []
-                for row in saved["results"]:
+                for row in answered:
                     captured = api(f"/api/transactions/{row['transaction_id']}?session_id={session}")
                     assert captured["id"] == row["transaction_id"] and captured["path"] == "/owned-gap"
                     assert captured["request"]["body_preview"] == expected_bodies[row["index"]]
@@ -185,7 +188,7 @@ def main():
                     (args.evidence_dir / "stopped-record.json").write_bytes(record_path.read_bytes())
                     (args.evidence_dir / "runtime-proof.json").write_text(json.dumps(proof, indent=2) + "\n")
                 print(json.dumps(proof), flush=True)
-                print("PASS: exactly 6 tiny sends, stopped gap persisted before kill, identical restart and 5 readable exchange bodies; no resume", flush=True)
+                print("PASS: exactly 6 tiny sends, stopped row persisted before kill, identical restart and 5 readable exchange bodies; no resume", flush=True)
                 subprocess.run(["node", str(Path(__file__).with_name("fuzzer-reuse-runtime-check.cjs")),
                                 str(source_path), str(record_path)], env=env, timeout=20, check=True, creationflags=flags)
                 with lock:
