@@ -4215,6 +4215,8 @@ fn secret_candidate_is_public_identifier(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
         || lower.starts_with("pk_live_")
         || lower.starts_with("pk_test_")
+        // The `client_secret` of a payment, which Stripe makes for the browser.
+        || (["pi_", "seti_"].iter().any(|of| lower.starts_with(of)) && lower.contains("_secret_"))
 }
 
 fn is_card_number_label(label: &str) -> bool {
@@ -4239,11 +4241,14 @@ fn database_connection_string_has_credentials(candidate: &str) -> bool {
     let Ok(url) = url::Url::parse(candidate) else {
         return false;
     };
-    url.password().is_some_and(|password| {
-        !password.is_empty()
-            && !secret_candidate_is_masked(password)
-            && !secret_candidate_is_placeholder(password)
-    })
+    // The parser writes the `<password>` of a page as `%3Cpassword%3E`, and a
+    // page can have it escaped.
+    let password = percent_decode(url.password().unwrap_or_default());
+    !password.is_empty()
+        && !password.starts_with("&lt")
+        && !(password.starts_with('<') && password.ends_with('>'))
+        && !secret_candidate_is_masked(&password)
+        && !secret_candidate_is_placeholder(&password)
 }
 
 fn mailgun_key_match_has_context(body: &str, m: &regex::Match<'_>) -> bool {
@@ -4337,16 +4342,19 @@ fn card_number_is_known_test(candidate: &str) -> bool {
         .chars()
         .filter(|ch| ch.is_ascii_digit())
         .collect::<String>();
-    matches!(
-        digits.as_str(),
-        "4111111111111111"
-            | "4242424242424242"
-            | "4000000000000002"
-            | "4000000000009995"
-            | "5555555555554444"
-            | "5105105105105100"
-            | "2223003122003222"
-    )
+    // Stripe has one of these for each country and each way a payment ends.
+    digits.starts_with("400000")
+        || matches!(
+            digits.as_str(),
+            "4111111111111111"
+                | "4242424242424242"
+                | "4000056655665556"
+                | "4100000000000019"
+                | "5200828282828210"
+                | "5555555555554444"
+                | "5105105105105100"
+                | "2223003122003222"
+        )
 }
 
 // ── Rule 5: CORS ──
@@ -12012,6 +12020,39 @@ mod tests {
                 ["Possible Visa card number detected in response"],
                 "{body}"
             );
+        }
+    }
+
+    #[test]
+    fn what_a_page_shows_as_an_example_or_hands_to_the_browser_is_no_secret() {
+        let titles = |body: &str| -> Vec<String> {
+            let record = make_record(vec![], vec![("content-type", "text/html")], body, 200);
+            let found = findings_for_rule(&record, "disclosure").into_iter();
+            found.map(|finding| finding.title).collect()
+        };
+        let stripe = "3MtwBwLkdIwHu7ix28a3tqPa_secret_YrKJUKribcBjcG8HVhfZluoGH";
+        for body in [
+            "<p>mysql://root:<password>@localhost/db</p>",
+            "<p>mysql://root:&lt;password&gt;@localhost/db</p>",
+            "<p>postgres://app:&lt;your-pass&gt;@localhost/db</p>",
+            "<p>Visa card 4000 0025 0000 3155, or 4000 0566 5566 5556 for debit</p>",
+            "<p>Brazil: Visa card 4000000760000002</p>",
+            &format!(r#"{{"client_secret":"pi_{stripe}"}}"#),
+            &format!(r#"{{"client_secret":"seti_{stripe}"}}"#),
+        ] {
+            assert_eq!(titles(body), Vec::<String>::new(), "{body}");
+        }
+        for (body, title) in [
+            (
+                "<p>mysql://root:Tr0ub4dor%263@localhost/db</p>",
+                "MySQL connection string detected in response",
+            ),
+            (
+                &format!(r#"{{"client_secret":"{stripe}"}}"#),
+                "Secret/Token pattern detected in response",
+            ),
+        ] {
+            assert_eq!(titles(body), [title], "{body}");
         }
     }
 

@@ -85,6 +85,8 @@ struct Token<'a> {
     of: [String; 2],
     signed: &'a str,
     signature: Vec<u8>,
+    /// The one that jwt.io shows, and every guide after it.
+    is_example: bool,
 }
 
 impl<'a> Token<'a> {
@@ -109,6 +111,7 @@ impl<'a> Token<'a> {
             of: [header["kid"].to_string(), payload["iss"].to_string()],
             signed,
             signature,
+            is_example: payload["sub"] == "1234567890" && payload["name"] == "John Doe",
         })
     }
 
@@ -151,7 +154,7 @@ impl Tried {
         jwt_tokens(request, response)
             .iter()
             .filter_map(|(source, token)| {
-                let token = Token::read(token)?;
+                let token = Token::read(token).filter(|token| !token.is_example)?;
                 let secret = self.secret(&record.host, &token)?;
                 Some(finding(record, source, &token.alg, secret))
             })
@@ -387,6 +390,24 @@ mod tests {
         assert_eq!(findings[0].severity, Severity::High);
         config.rules.insert("jwt".to_string(), false);
         assert!(scan(&config).is_empty());
+    }
+
+    // The page of jwt.io has it, and each guide that shows a token. It signs
+    // nobody in, and the host's own tokens are still tried.
+    #[test]
+    fn the_example_token_of_jwt_io_says_nothing_of_the_host() {
+        let example = r#"{"sub":"1234567890","name":"John Doe","iat":1516239022}"#;
+        let example = token(HS256, example, b"your-256-bit-secret");
+        let own = token(HS256, r#"{"sub":"1234567890","name":"A"}"#, b"secret");
+        let tried = Tried::default();
+        assert_eq!(
+            known(&tried.findings(&record(&example, "{}", &[]))),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            known(&tried.findings(&record(&own, "{}", &[]))),
+            ["Signed with \"secret\""]
+        );
     }
 
     // The person signs a token by hand and sends it: that says nothing of the
