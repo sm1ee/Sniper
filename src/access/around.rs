@@ -30,7 +30,7 @@ use super::{
 use crate::{
     agent::acts::{is_as_allowed, Allowed},
     at_once::AtOnceRequest,
-    model::{HeaderRecord, TrafficKind, TransactionRecord},
+    model::{HeaderRecord, TrafficKind, TransactionRecord, AROUND_NOTE},
     recheck::{asks_password, is_cut},
     response_changes::{compare, text, Change, Stopped},
     scanner::percent_decode,
@@ -819,7 +819,7 @@ async fn checked(
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
-    wait_for(state, session, headers, |sender| async move {
+    wait_for(state, session, headers, AROUND_NOTE, |sender| async move {
         let run = Run {
             sender,
             plan,

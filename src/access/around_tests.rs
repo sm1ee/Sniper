@@ -10,7 +10,7 @@ use super::{
     super::tests::{App, ADA, BOB},
     *,
 };
-use crate::{model::ACCESS_NOTE, runtime::RuntimeSettingsUpdate};
+use crate::{model::AROUND_NOTE, runtime::RuntimeSettingsUpdate};
 
 fn written(path: &str) -> Vec<String> {
     WAYS.iter().filter_map(|way| way.path(path)).collect()
@@ -180,7 +180,7 @@ async fn a_front_that_compares_letters_is_gone_around() {
     for (record, with) in &sent {
         assert_eq!((&*record.method, with), ("GET", &as_bob));
         assert_eq!(record.host, app.shop.to_string());
-        assert!(record.is_a_guess() && record.notes.iter().any(|it| it == ACCESS_NOTE));
+        assert!(record.is_a_guess() && record.notes.iter().any(|it| it == AROUND_NOTE));
         let hosts = record.request.headers.iter();
         let hosts = hosts.filter(|it| it.name.to_lowercase().contains("host"));
         assert!(hosts.count() == 0, "{:?}", record.request.headers);

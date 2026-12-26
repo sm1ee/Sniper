@@ -7,7 +7,7 @@ use super::{
     super::tests::{App, ADA, BOB},
     *,
 };
-use crate::model::MessageRecord;
+use crate::model::{MessageRecord, CHANGE_NOTE};
 
 const ADAS_TOKEN: &str = "3f9a8b7c-of-ada";
 const BOBS_TOKEN: &str = "9c8b7a6d-of-bob";
@@ -208,6 +208,9 @@ async fn what_the_owner_is_given_tells_whether_the_write_took_effect() {
             _ => 4,
         };
         assert_eq!(rows.len() - sent, all, "{path}: {answer}");
+        for (row, _) in &rows {
+            assert!(row.notes.iter().any(|it| it == CHANGE_NOTE), "{path}");
+        }
         let writes = shop.lock().unwrap().writes.len() - writes;
         assert_eq!(writes, usize::from(all > 1), "{path}");
         // The write went as bob, and the looks as the owner.

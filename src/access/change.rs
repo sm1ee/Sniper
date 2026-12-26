@@ -30,7 +30,7 @@ use crate::{
     agent::acts::{is_as_allowed, Allowed},
     api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
-    model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord},
+    model::{EditableRequest, RequestTargetOverride, TrafficKind, TransactionRecord, CHANGE_NOTE},
     recheck::{asks_password, is_cut},
     response_changes::{compare, is_a_moment, text, Change, Stopped},
     session::SessionContext,
@@ -800,7 +800,7 @@ async fn checked(
     }
     let changed = |why: String| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
-    wait_for(state, session, headers, |sender| async move {
+    wait_for(state, session, headers, CHANGE_NOTE, |sender| async move {
         let run = Run {
             sender,
             asked,

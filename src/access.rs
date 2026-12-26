@@ -837,7 +837,10 @@ impl Run {
             None,
             Some(source),
             None,
-            SentFrom::Access { by_agent },
+            SentFrom::Access {
+                by_agent,
+                note: crate::model::ACCESS_NOTE,
+            },
             &[],
         );
         // Counted before the answer: a stop leaves a row of what is out then.
@@ -896,6 +899,8 @@ struct Sender {
     agent: Option<String>,
     /// Nothing more goes out once it is gone.
     caller: Weak<()>,
+    /// Says on each row which check sent it.
+    note: &'static str,
 }
 
 impl Sender {
@@ -917,7 +922,10 @@ impl Sender {
             sent.target.clone(),
             sent.source_transaction_id,
             sent.http_version.clone(),
-            SentFrom::Access { by_agent },
+            SentFrom::Access {
+                by_agent,
+                note: self.note,
+            },
             &[],
         );
         let (record, why) = match sent.await {
@@ -951,6 +959,7 @@ async fn wait_for<F>(
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     headers: &HeaderMap,
+    note: &'static str,
     check: impl FnOnce(Sender) -> F,
 ) -> Result<serde_json::Value, Response>
 where
@@ -973,6 +982,7 @@ where
         session,
         agent,
         caller: Arc::downgrade(&waits),
+        note,
     });
     let went = tokio::spawn(async move {
         let _owner = owner;

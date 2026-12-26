@@ -34,7 +34,9 @@ use crate::{
     api::{agent_token, version_to_send_again},
     at_once::AtOnceRequest,
     event_log::count_of,
-    model::{percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord},
+    model::{
+        percent_encode, BodyEncoding, EditableRequest, TrafficKind, TransactionRecord, INPUTS_NOTE,
+    },
     recheck::{self, FindingCheck, Shows},
     response_changes::{compare, members, text, Stopped},
     scanner::{
@@ -1135,7 +1137,7 @@ async fn checked(
     }
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
-    wait_for(state, session, headers, |sender| async move {
+    wait_for(state, session, headers, INPUTS_NOTE, |sender| async move {
         let run = Run {
             sender,
             plan,

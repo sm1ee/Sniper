@@ -695,6 +695,11 @@ pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
 /// The note a row that Check access sent carries.
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
 
+/// The same for what Check inputs, Try ways around and Check change sent.
+pub const INPUTS_NOTE: &str = "Sent by Check inputs.";
+pub const AROUND_NOTE: &str = "Sent by Try ways around.";
+pub const CHANGE_NOTE: &str = "Sent by Check change.";
+
 /// The note a row carries of a script that Sniper got because another one names
 /// it.
 pub const SCRIPT_NOTE: &str = "Sent by Get scripts.";
@@ -715,7 +720,7 @@ pub const DECRYPTED_TCP_NOTE: &str =
     "TLS without HTTP inside: decrypted, relayed and recorded in TCP history.";
 
 impl TransactionRecord {
-    /// Whether a Fuzzer attack, a scan or Check access sent it: its path is a
+    /// Whether a Fuzzer attack, a scan or one of the checks sent it: its path is a
     /// guess, or one of another row, and no sign that the site has it.
     pub(crate) fn is_a_guess(&self) -> bool {
         self.notes.iter().any(|note| {
@@ -724,6 +729,9 @@ impl TransactionRecord {
                 TEMPLATE_SCAN_NOTE,
                 LEGACY_TEMPLATE_SCAN_NOTE,
                 ACCESS_NOTE,
+                INPUTS_NOTE,
+                AROUND_NOTE,
+                CHANGE_NOTE,
             ]
             .contains(&note.as_str())
         })
@@ -771,6 +779,9 @@ impl TransactionRecord {
                 FUZZER_NOTE,
                 SEQUENCE_NOTE,
                 ACCESS_NOTE,
+                INPUTS_NOTE,
+                AROUND_NOTE,
+                CHANGE_NOTE,
                 SCRIPT_NOTE,
                 AGENT_NOTE,
             ]

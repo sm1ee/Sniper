@@ -118,7 +118,8 @@ const HISTORY_COLUMNS_THAT_GO = ["tls", "edited", "mime", "notes", "started_at",
 // What Sniper notes on a row by itself, as the Notes column says it.
 const HISTORY_OWN_NOTES = [
   ["Sent from Replay.", "Replay"], ["Sent from Fuzzer.", "Fuzzer"], ["Sent from Sequence.", "Sequence"], ["Sent by the agent.", "Agent"],
-  ["Sent by Check access.", "Access"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
+  ["Sent by Check access.", "Access"], ["Sent by Check inputs.", "Check inputs"],
+  ["Sent by Try ways around.", "Ways around"], ["Sent by Check change.", "Check change"], ["Sent by Get scripts.", "Get scripts"], ["Sent by Active Scan.", "Active scan"], ["Sent at the same moment as others.", "At once"], ["WebSocket upgrade proxied", "WebSocket"],
 ];
 const HISTORY_TIME_FORMATTER = new Intl.DateTimeFormat("en-US", {
   month: "short",

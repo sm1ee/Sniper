@@ -8,11 +8,7 @@ use axum::{http::Uri, response::IntoResponse};
 use serde_json::{json, Value};
 
 use super::*;
-use crate::{
-    config::AppConfig,
-    model::{MessageRecord, ACCESS_NOTE},
-    runtime::RuntimeSettingsUpdate,
-};
+use crate::{config::AppConfig, model::MessageRecord, runtime::RuntimeSettingsUpdate};
 
 // No key that a scanner of this repository could take for a real one.
 pub(super) const ADA: &str = "sid=3f9a8b7c6d5e4f3a2b1c";
@@ -238,7 +234,7 @@ impl App {
         let mut sent = Vec::new();
         for row in self.session.store.list(&Default::default()).await {
             let record = self.session.store.get(row.id).await.unwrap();
-            if record.notes.iter().any(|note| note == ACCESS_NOTE) {
+            if record.is_a_guess() {
                 let with = credentials(&record.request.headers);
                 sent.push((record, with));
             }

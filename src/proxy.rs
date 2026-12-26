@@ -753,9 +753,11 @@ pub enum SentFrom {
     Sequence {
         by_agent: bool,
     },
-    /// Check access, and whether the agent beside the session started it.
+    /// Check access or another check, by the note of its rows, and whether the
+    /// agent beside the session started it.
     Access {
         by_agent: bool,
+        note: &'static str,
     },
     /// Requests that go out at the same moment, and whether the agent beside
     /// the session asked for them.
@@ -779,7 +781,7 @@ impl SentFrom {
             Self::Replay => false,
             Self::Fuzzer { by_agent }
             | Self::Sequence { by_agent }
-            | Self::Access { by_agent }
+            | Self::Access { by_agent, .. }
             | Self::AtOnce { by_agent } => by_agent,
             Self::Script | Self::Agent(_) | Self::AgentAllowed(_) => true,
         }
@@ -1005,7 +1007,7 @@ pub(crate) async fn send_replay_at_once(
             SentFrom::Replay | SentFrom::AtOnce { .. } => crate::model::REPLAY_NOTE,
             SentFrom::Fuzzer { .. } => crate::model::FUZZER_NOTE,
             SentFrom::Sequence { .. } => crate::model::SEQUENCE_NOTE,
-            SentFrom::Access { .. } => crate::model::ACCESS_NOTE,
+            SentFrom::Access { note, .. } => note,
             SentFrom::Script => crate::model::SCRIPT_NOTE,
             SentFrom::Agent(_) | SentFrom::AgentAllowed(_) => crate::model::AGENT_NOTE,
         }

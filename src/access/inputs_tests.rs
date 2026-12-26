@@ -8,7 +8,10 @@ use super::{
     super::tests::{App, ADA},
     *,
 };
-use crate::{model::HeaderRecord, runtime::RuntimeSettingsUpdate};
+use crate::{
+    model::{HeaderRecord, INPUTS_NOTE},
+    runtime::RuntimeSettingsUpdate,
+};
 
 /// What a page answers to a value, and to which request in a row.
 type Page = fn(&str, usize) -> Response;
@@ -609,6 +612,9 @@ async fn what_can_change_data_needs_a_yes() {
         let answer = run(&app, id, json!({ "can_change": true })).await.unwrap();
         let says = format!("{name} reacts to a quote: ' gives 500, '' gives 200");
         assert_eq!(answer["values"][0]["says"], says, "{answer}");
+    }
+    for (row, _) in app.sent().await {
+        assert!(row.notes.iter().any(|it| it == INPUTS_NOTE));
     }
     let asked: CheckInputs = serde_json::from_value(json!({
         "session_id": app.session.id(), "request": "1", "can_change": true,
