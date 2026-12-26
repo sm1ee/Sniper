@@ -54,6 +54,11 @@ function loadFunctions(names, globals = {}) {
   if (["flushBeforeNativeClose", "performSelfUpdate"].some(name => names.includes(name)) && !names.includes("askAboutUnsavedEdits")) {
     context.askAboutUnsavedEdits ??= () => false;
   }
+  // So does the browser, before its tab closes.
+  if (names.includes("flushWorkspaceStateOnUnload") && !names.includes("sessionsWithUnsavedEdits")) {
+    context.sessionsWithUnsavedEdits ??= () => [];
+  }
+  if (names.includes("askAboutUnsavedEdits")) names = [...new Set([...names, "sessionsWithUnsavedEdits"])];
   // An empty response pane of Replay says whether the request changed since.
   if (["renderReplay", "renderReplayEmptyResponse", "renderReplayResponseOnly", "clearReplayResponseForDraftChange", "keepUnsentReplayEdit", "sendReplay"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["earlierReplaySend", "renderEarlierReplaySend", "replayTabIsAt", "replayEntryTarget", "replayRequestTextsEquivalent"].filter(name => !(name in globals))])];

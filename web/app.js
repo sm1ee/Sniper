@@ -5646,8 +5646,10 @@ function flushWorkspaceStateOnUnload(event) {
   wsTranscriptSaveTimer = null;
   wsTranscriptFirstDirtyAt = 0;
   syncReplayDraftsBeforeWorkspaceClose();
-  disconnectWsReplayTabsOnUnload();
-  if (state.sequenceDirty && state.editingSequence) {
+  // The person can still stay when the browser asks; pagehide means they left.
+  if (event?.type !== "beforeunload") disconnectWsReplayTabsOnUnload();
+  // The desktop app asks about these itself, before it ends.
+  if ((state.sequenceDirty && state.editingSequence) || (!window.ipc && sessionsWithUnsavedEdits().length)) {
     requestWorkspaceUnloadPrompt(event);
   }
   if (workspaceSaveConflictPending) {
@@ -6360,6 +6362,13 @@ function keepUnsavedEdits() {
   if (sessionId && Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
 }
 
+// Those of each session that is there still, by its id.
+function sessionsWithUnsavedEdits() {
+  const current = currentSessionId();
+  return [...new Map(unsavedEdits).set(current, currentUnsavedEdits())].filter(([id, edits]) => Object.keys(edits).length
+    && (id === current || state.sessions.some((session) => session.id === id)));
+}
+
 // What the person let go. An edit after that is asked about again, for the quit
 // can still fail.
 let editsToLose = "";
@@ -6370,10 +6379,9 @@ function askAboutUnsavedEdits(verb, go) {
   const current = currentSessionId();
   const lines = [];
   const edits = [];
-  for (const [id, { scope, rules, settings }] of new Map(unsavedEdits).set(current, currentUnsavedEdits())) {
+  for (const [id, { scope, rules, settings }] of sessionsWithUnsavedEdits()) {
     const places = [scope && "Scope", rules && "Replace", settings && "Capture settings"].filter(Boolean).join(", ");
     const other = id !== current && state.sessions.find((session) => session.id === id);
-    if (!places || !(other || id === current)) continue;
     lines.push(other ? `${places} in “${other.name}”` : places);
     edits.push(id, scope, rules, settings?.form.map(([, , value]) => value), settings?.clearToken);
   }
