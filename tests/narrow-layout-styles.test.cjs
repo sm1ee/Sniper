@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
+const { loadFunctions } = require("./frontend-test-helpers.cjs");
 
 const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8")
   .replace(/\r\n/g, "\n").replace(/\/\*[^]*?\*\//g, "");
@@ -43,5 +44,14 @@ test("HTTPS, a port and HTTP/1.1 are read whole at the largest text", () => {
     const columns = bodies(selector).map((body) => body.match(/grid-template-columns: ([^;]*)/)?.[1]).filter(Boolean);
     assert.ok(columns.length);
     for (const column of columns) assert.match(column, /^minmax\(86px, max-content\) minmax\(\d+px, 1fr\) var\(--target-port\)( minmax\(96px, max-content\))?$/);
+  }
+});
+
+// Findings read "Pass…" beside a quarter of the table that belonged to no column.
+test("a spacer row adds no column to a table that hides some in a narrow centre", () => {
+  for (const name of ["renderFindingsVirtual", "renderWebsocketSessionTable"]) {
+    const spacers = loadFunctions([name])[name].toString().match(/virtual-spacer"><td[^>]*>/g);
+    assert.equal(spacers.length, 2, name);
+    for (const spacer of spacers) assert.doesNotMatch(spacer, /colspan/, name);
   }
 });

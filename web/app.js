@@ -14379,10 +14379,12 @@ function renderFindingsVirtual() {
       </tr>`);
     }
 
+    // One cell without a colspan: a span over the columns that a narrow centre
+    // hides makes empty ones, which take the room of the title.
     writeRows(els.findingsBody,
-      (topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="6" style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
+      (topPadding > 0 ? `<tr class="virtual-spacer"><td style="height:${topPadding}px;padding:0;border:none"></td></tr>` : "") +
       rows.join("") +
-      (bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="6" style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : ""));
+      (bottomPadding > 0 ? `<tr class="virtual-spacer"><td style="height:${bottomPadding}px;padding:0;border:none"></td></tr>` : ""));
     if (hasQuery) {
       for (const row of els.findingsBody.querySelectorAll(".history-row.selected")) {
         if (row.dataset.findingId !== selectedFindingId) row.classList.remove("selected");
@@ -18749,9 +18751,9 @@ function renderWebsocketSessionTable(sortedEntries = getSortedWebsocketEntries()
     })
     .join("");
   const wsSessionMarkup =
-    (windowed.topPadding > 0 ? `<tr class="virtual-spacer"><td colspan="7" style="height:${windowed.topPadding}px;padding:0;border:none"></td></tr>` : "") +
+    (windowed.topPadding > 0 ? `<tr class="virtual-spacer"><td style="height:${windowed.topPadding}px;padding:0;border:none"></td></tr>` : "") +
     rows +
-    (windowed.bottomPadding > 0 ? `<tr class="virtual-spacer"><td colspan="7" style="height:${windowed.bottomPadding}px;padding:0;border:none"></td></tr>` : "");
+    (windowed.bottomPadding > 0 ? `<tr class="virtual-spacer"><td style="height:${windowed.bottomPadding}px;padding:0;border:none"></td></tr>` : "");
   if (els.websocketTableBody._rows !== wsSessionMarkup) {
     els.websocketTableBody.innerHTML = wsSessionMarkup;
     els.websocketTableBody._rows = wsSessionMarkup;
