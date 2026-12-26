@@ -408,6 +408,24 @@ async fn a_page_can_write_the_query_in_other_forms() {
     assert_eq!(told, "1 name found.");
 }
 
+// Next.js writes `__PAGE__` for a page without a query and `__PAGE__?{…}` for one
+// with any, and a shop shows "Clear filters" there.
+#[tokio::test]
+async fn a_page_can_tell_that_its_address_has_a_query() {
+    let app = serve(|it| {
+        let clear = if it.uri.query().is_some() {
+            "<a href=/shoes>Clear filters</a>"
+        } else {
+            ""
+        };
+        page(&format!("{clear}{}", shoes(&it)))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/shoes", json!({})).await;
+    assert_eq!(found, ["include_deleted changes the answer"], "{told}");
+    assert_eq!(told, "1 name found.");
+}
+
 #[tokio::test]
 async fn nothing_is_written_in_doubt() {
     let nothing = "Nothing found.";

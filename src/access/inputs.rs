@@ -539,7 +539,7 @@ pub(super) struct Asker {
     place: String,
     /// The request as it is, and whether its captured answer was one to somebody
     /// signed out.
-    request: AtOnceRequest,
+    pub(super) request: AtOnceRequest,
     is_signed_out: bool,
     /// The most that go out.
     most: usize,

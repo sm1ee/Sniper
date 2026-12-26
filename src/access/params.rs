@@ -683,7 +683,20 @@ impl Run {
         }
         // One alone tells whether it is their number.
         if let Some(why) = self.refuses(&many(0)).await? {
-            return Err(why);
+            // Or whether there is any: a page can show that it has a query.
+            self.asker.request = self.plan.with(&[(random_name(), value())]);
+            let base = self.asker.first().await?;
+            if base.status != self.base.status {
+                return Err(why);
+            }
+            self.base = base;
+            // Three, as one more would not show that it is their number after all.
+            if self.refuses(&many(3 * cost("a_name_more"))).await?.is_some() {
+                return Err(why);
+            }
+            if self.refuses(&many(self.room)).await?.is_none() {
+                return Ok(());
+            }
         }
         while self.room > 2 * LONGEST_NAME {
             self.room /= 2;
