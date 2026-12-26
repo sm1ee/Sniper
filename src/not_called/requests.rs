@@ -185,7 +185,14 @@ impl<'a> Examples<'a> {
                 }
                 "query" => {
                     let mut pairs = form_urlencoded::Serializer::new(String::new());
-                    for value in each(value.unwrap_or_default()) {
+                    let values = match (value.unwrap_or_default(), joined_by(parameter)) {
+                        (Value::Array(all), Some(by)) if !all.is_empty() => {
+                            let all = all.iter().map(plain).collect::<Vec<_>>();
+                            vec![Value::String(all.join(by))]
+                        }
+                        (value, _) => each(value),
+                    };
+                    for value in values {
                         if !self.spend(name.len()) {
                             return None;
                         }
@@ -450,6 +457,28 @@ fn set_body(request: &mut Described, kind: &str, value: Option<Value>) {
     }
 }
 
+/// What stands between the values of a list that is one pair in the query. None
+/// where each value has a pair of its own.
+fn joined_by(parameter: &Value) -> Option<&'static str> {
+    // Swagger 2.0 has the type beside the name, and a word for it.
+    if parameter["type"] == "array" {
+        return match parameter["collectionFormat"].as_str() {
+            Some("multi") => None,
+            Some("pipes") => Some("|"),
+            Some("ssv") => Some(" "),
+            Some("tsv") => Some("\t"),
+            _ => Some(","),
+        };
+    }
+    let (by, explode) = match parameter["style"].as_str() {
+        Some("pipeDelimited") => ("|", false),
+        Some("spaceDelimited") => (" ", false),
+        _ => (",", true),
+    };
+    let explode = parameter["explode"].as_bool().unwrap_or(explode);
+    (!explode).then_some(by)
+}
+
 fn each(value: Value) -> Vec<Value> {
     match value {
         Value::Array(all) => all,
@@ -546,6 +575,62 @@ mod tests {
                 "GET https://eu.example.com/v2/users/{name}/files/{id} -> /v2/users/{name}/files/a%2Fb ",
             ]
         );
+    }
+
+    // csv is what Swagger 2.0 says of a list that says nothing.
+    #[test]
+    fn a_list_in_the_query_is_written_as_the_description_says() {
+        let ids = |more: Value| {
+            let mut it = json!({ "name": "ids", "in": "query", "example": [1, 2] });
+            let more = more.as_object().unwrap().clone();
+            it.as_object_mut().unwrap().extend(more);
+            it
+        };
+        let list = json!({ "type": "array", "items": { "type": "integer" } });
+        let v2 = |format: Option<&str>| {
+            let mut it = ids(list.clone());
+            if let Some(format) = format {
+                it["collectionFormat"] = json!(format);
+            }
+            json!({ "swagger": "2.0", "host": "example.com",
+                    "paths": { "/v2": { "get": { "parameters": [it] } } } })
+        };
+        let v3 = |mut more: Value| {
+            more["schema"] = list.clone();
+            json!({ "openapi": "3.0.0", "paths": { "/v3": { "get": { "parameters": [ids(more)] } } } })
+        };
+        for (document, query) in [
+            (v2(None), "ids=1%2C2"),
+            (v2(Some("csv")), "ids=1%2C2"),
+            (v2(Some("pipes")), "ids=1%7C2"),
+            (v2(Some("ssv")), "ids=1+2"),
+            (v2(Some("tsv")), "ids=1%092"),
+            (v2(Some("multi")), "ids=1&ids=2"),
+            (v3(json!({})), "ids=1&ids=2"),
+            (
+                v3(json!({ "style": "form", "explode": true })),
+                "ids=1&ids=2",
+            ),
+            (
+                v3(json!({ "style": "form", "explode": false })),
+                "ids=1%2C2",
+            ),
+            (v3(json!({ "style": "pipeDelimited" })), "ids=1%7C2"),
+            (
+                v3(json!({ "style": "spaceDelimited", "explode": false })),
+                "ids=1+2",
+            ),
+            (
+                v3(json!({ "style": "pipeDelimited", "explode": true })),
+                "ids=1&ids=2",
+            ),
+        ] {
+            let shown = shown(document.clone());
+            assert!(
+                shown[0].ends_with(&format!("?{query} ")),
+                "{shown:?} {document}"
+            );
+        }
     }
 
     // YAML makes a number of a port without quotes. The import then said that
