@@ -74,7 +74,8 @@ const SIGNS: [(&str, &str); 3] = [
 ];
 
 /// Where nothing was sent that an answer can have.
-static NOTHING: LazyLock<Regex> = LazyLock::new(|| Regex::new("[^\\s\\S]").expect("valid"));
+pub(super) static NOTHING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("[^\\s\\S]").expect("valid"));
 
 // A misspelled `preview` would send all of it.
 #[derive(Debug, Deserialize)]
@@ -196,19 +197,27 @@ fn inputs(request: &EditableRequest, is_graphql: bool) -> Vec<Input> {
     let mut seen = HashSet::new();
     found.retain(|it| {
         let name = it.name.to_ascii_lowercase();
-        // A wrong password sixteen times locks an account.
-        let is_secret = names_a_session(&name, &it.value)
-            || is_against_forgery(&name)
-            || name.contains("passw")
-            || name.contains("pwd");
         // The text of an operation is no value of it.
         let is_an_operation = is_graphql && it.part != Part::Path && !name.contains("variables");
-        !name.is_empty() && !is_secret && !is_an_operation && seen.insert(it.name.clone())
+        !name.is_empty()
+            && !is_secret(&name, &it.value)
+            && !is_an_operation
+            && seen.insert(it.name.clone())
     });
     for input in &mut found {
         input.name = input.name.chars().take(LONGEST_NAME).collect();
     }
     found
+}
+
+/// Whether it signs in or is against forgery: a wrong password sixteen times
+/// locks an account.
+pub(super) fn is_secret(name: &str, value: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    names_a_session(&name, value)
+        || is_against_forgery(&name)
+        || name.contains("passw")
+        || name.contains("pwd")
 }
 
 fn pairs(text: &str, from: usize, part: Part, found: &mut Vec<Input>) {
@@ -264,6 +273,43 @@ pub(crate) struct Plan {
     is_signed_out: bool,
 }
 
+/// The captured request with this id or number, as it goes out again, with the
+/// place that it goes to and the saved sign-in that it carries. The error is a
+/// sentence for whoever asked.
+pub(super) async fn to_send_again(
+    session: &SessionContext,
+    state: &AppState,
+    request: &str,
+) -> Result<(TransactionRecord, String, Option<String>, AtOnceRequest), String> {
+    let id = named(session, request).await?;
+    let captured = session.store.get(id).await;
+    let captured = captured.ok_or("This session has no such request.")?;
+    if !matches!(captured.kind, TrafficKind::Http) || !captured.path.starts_with('/') {
+        return Err("This is for a request of HTTP.".to_string());
+    }
+    let (include, exclude) = session.runtime.scope_lists().await;
+    if !is_host_in_scope(&captured.host, &include, &exclude) {
+        return Err(format!("{} is outside Scope.", captured.host));
+    }
+    let place = place_of(&captured)?;
+    let mut request = captured.editable_request();
+    request.headers.retain(|header| !is_conditional(header));
+    let sign_in = state.sign_ins.carried(&request.headers, &place);
+    if let Some(name) = &sign_in {
+        let values = state.sign_ins.headers(name, &place)?;
+        sign_ins::renew(&mut request.headers, &values);
+    }
+    let request = AtOnceRequest {
+        request,
+        target: None,
+        source_transaction_id: Some(captured.id),
+        http_version: version_to_send_again(captured.http_version.as_deref()),
+        unspaced: Vec::new(),
+    };
+    request.check()?;
+    Ok((captured, place, sign_in, request))
+}
+
 impl CheckInputs {
     /// The error is a sentence for whoever asked.
     pub(crate) async fn plan(
@@ -271,38 +317,14 @@ impl CheckInputs {
         session: &SessionContext,
         state: &AppState,
     ) -> Result<Plan, String> {
-        let id = named(session, &self.request).await?;
-        let captured = session.store.get(id).await;
-        let captured = captured.ok_or("This session has no such request.")?;
-        if !matches!(captured.kind, TrafficKind::Http) || !captured.path.starts_with('/') {
-            return Err("This is for a request of HTTP.".to_string());
-        }
-        let (include, exclude) = session.runtime.scope_lists().await;
-        if !is_host_in_scope(&captured.host, &include, &exclude) {
-            return Err(format!("{} is outside Scope.", captured.host));
-        }
-        let place = place_of(&captured)?;
-        let mut request = captured.editable_request();
-        request.headers.retain(|header| !is_conditional(header));
-        let sign_in = state.sign_ins.carried(&request.headers, &place);
-        if let Some(name) = &sign_in {
-            let values = state.sign_ins.headers(name, &place)?;
-            sign_ins::renew(&mut request.headers, &values);
-        }
-        let mut inputs = inputs(&request, captured.graphql.is_some());
+        let (captured, place, sign_in, request) =
+            to_send_again(session, state, &self.request).await?;
+        let mut inputs = inputs(&request.request, captured.graphql.is_some());
         if inputs.is_empty() {
             return Err("This request has no value to check.".to_string());
         }
         let left_out = inputs.len().saturating_sub(MOST_VALUES);
         inputs.truncate(MOST_VALUES);
-        let request = AtOnceRequest {
-            request,
-            target: None,
-            source_transaction_id: Some(captured.id),
-            http_version: version_to_send_again(captured.http_version.as_deref()),
-            unspaced: Vec::new(),
-        };
-        request.check()?;
         Ok(Plan {
             place,
             request,
@@ -464,9 +486,9 @@ struct Outcome {
     values: Vec<Checked>,
 }
 
-type Answer = Arc<TransactionRecord>;
+pub(super) type Answer = Arc<TransactionRecord>;
 /// Why a check ends before its last value.
-type Ended = String;
+pub(super) type Ended = String;
 
 /// How a value reacted, before it is written down.
 struct Found {
@@ -500,30 +522,54 @@ struct Asked {
     plain: Option<Answer>,
 }
 
-const DIFFER: &str = "its answers do not agree";
-const MOVES: &str = "the page changes by itself";
+pub(super) const DIFFER: &str = "its answers do not agree";
+pub(super) const MOVES: &str = "the page changes by itself";
 
 fn short() -> String {
     random_name()[..5].to_string()
 }
 
-struct Run {
-    sender: Sender,
-    plan: Plan,
-    sent: usize,
+/// Sends the requests of a check, counts them, and compares the answers.
+pub(super) struct Asker {
+    pub(super) sender: Sender,
+    /// The request as it is, and whether its captured answer was one to somebody
+    /// signed out.
+    request: AtOnceRequest,
+    is_signed_out: bool,
+    /// The most that go out.
+    most: usize,
+    pub(super) sent: usize,
     silent: usize,
     /// Why the bodies cannot be compared, so that only the status counts.
-    by_status: Option<&'static str>,
-    /// Why nothing can be said of the value that is asked for now.
-    doubt: Option<String>,
+    pub(super) by_status: Option<&'static str>,
+    /// Why nothing can be said of what is asked for now.
+    pub(super) doubt: Option<String>,
 }
 
-impl Run {
+impl Asker {
+    pub(super) fn new(
+        sender: Sender,
+        request: &AtOnceRequest,
+        is_signed_out: bool,
+        most: usize,
+    ) -> Self {
+        Self {
+            sender,
+            request: request.clone(),
+            is_signed_out,
+            most,
+            sent: 0,
+            silent: 0,
+            by_status: None,
+            doubt: None,
+        }
+    }
+
     /// Sends one request, once. It is an end when no more may go out, and None
     /// when it got no answer that counts.
-    async fn send(&mut self, asks: &AtOnceRequest) -> Result<Option<Answer>, Ended> {
+    pub(super) async fn send(&mut self, asks: &AtOnceRequest) -> Result<Option<Answer>, Ended> {
         // Whatever is wrong here, the person said yes to so many.
-        if self.sent == self.plan.sends() {
+        if self.sent == self.most {
             return Err("all that was counted went out".to_string());
         }
         let sent = self.sender.send(asks).await;
@@ -555,7 +601,12 @@ impl Run {
 
     /// Whether two answers are alike. None when nobody can tell, so ask for the
     /// one that has to be so.
-    async fn alike(&mut self, one: &Answer, other: &Answer, echo: &Regex) -> Option<bool> {
+    pub(super) async fn alike(
+        &mut self,
+        one: &Answer,
+        other: &Answer,
+        echo: &Regex,
+    ) -> Option<bool> {
         let (one, other, echo) = (Arc::clone(one), Arc::clone(other), echo.clone());
         let by_status = self.by_status.is_some();
         // A long body takes a while to read.
@@ -567,26 +618,59 @@ impl Run {
         like
     }
 
-    fn unclear(&mut self) -> String {
+    pub(super) fn unclear(&mut self) -> String {
         self.doubt.take().unwrap_or_else(|| DIFFER.to_string())
     }
 
+    /// The request as it is, twice: what differs between the two changes by
+    /// itself.
+    pub(super) async fn first(&mut self) -> Result<Answer, Ended> {
+        let asks = self.request.clone();
+        let base = self.send(&asks).await?;
+        let base = base.ok_or_else(|| self.unclear())?;
+        let status = base.status.unwrap_or_default();
+        if status >= 500 {
+            return Err(format!("the request as it is answers {status}"));
+        }
+        if looks_signed_out(&base) && !self.is_signed_out {
+            return Err(SIGNED_OUT.to_string());
+        }
+        let again = self.send(&asks).await?;
+        let again = again.ok_or_else(|| self.unclear())?;
+        if base.status != again.status {
+            return Err(MOVES.to_string());
+        }
+        self.by_status = match self.alike(&base, &again, &NOTHING).await {
+            Some(true) => None,
+            Some(false) => Some(MOVES),
+            None => Some("the page is too long to compare"),
+        };
+        Ok(base)
+    }
+}
+
+struct Run {
+    asker: Asker,
+    plan: Plan,
+}
+
+impl Run {
     async fn go(mut self) -> Result<Outcome, String> {
-        let base = match self.first().await {
+        let base = match self.asker.first().await {
             Ok(base) => base,
-            Err(why) if self.sent == 0 => return Err(with_why("Not sent", &why)),
+            Err(why) if self.asker.sent == 0 => return Err(with_why("Not sent", &why)),
             Err(why) => {
                 return Ok(Outcome {
                     says: with_why("Stopped", &why),
                     checked: 0,
-                    sent: self.sent,
+                    sent: self.asker.sent,
                     values: Vec::new(),
                 })
             }
         };
         let (mut values, mut stopped) = (Vec::new(), None);
         for input in self.plan.inputs.clone() {
-            self.doubt = None;
+            self.asker.doubt = None;
             let name = input.name.clone();
             let (base, word) = (Arc::clone(&base), short());
             let plain = None;
@@ -599,8 +683,8 @@ impl Run {
             match self.check(&mut asked).await {
                 Ok(Some(judged)) => values.push((name, Some(judged))),
                 Ok(None) => {
-                    let why = self.by_status.map(str::to_string);
-                    values.push((name, self.doubt.take().or(why).map(Judged::Unclear)));
+                    let why = self.asker.by_status.map(str::to_string);
+                    values.push((name, self.asker.doubt.take().or(why).map(Judged::Unclear)));
                 }
                 Err(why) => {
                     stopped = Some(why);
@@ -628,7 +712,7 @@ impl Run {
             match (judged, &last) {
                 (Some(Judged::Reacts(found)), Ok(())) => {
                     let id = Some(found.shown_by.id);
-                    value.number = number_of(&self.sender.session, id).await;
+                    value.number = number_of(&self.asker.sender.session, id).await;
                     value.finding = self.write(&found).await;
                     (value.came, value.says) = (Came::Reacts, Some(found.says));
                     value.request = id;
@@ -647,35 +731,9 @@ impl Run {
         Ok(Outcome {
             says: in_words(self.plan.inputs.len(), checked, &told, stopped),
             checked,
-            sent: self.sent,
+            sent: self.asker.sent,
             values: told,
         })
-    }
-
-    /// The request as it is, twice: what differs between the two changes by
-    /// itself.
-    async fn first(&mut self) -> Result<Answer, Ended> {
-        let asks = self.plan.request.clone();
-        let base = self.send(&asks).await?;
-        let base = base.ok_or_else(|| self.unclear())?;
-        let status = base.status.unwrap_or_default();
-        if status >= 500 {
-            return Err(format!("the request as it is answers {status}"));
-        }
-        if looks_signed_out(&base) && !self.plan.is_signed_out {
-            return Err(SIGNED_OUT.to_string());
-        }
-        let again = self.send(&asks).await?;
-        let again = again.ok_or_else(|| self.unclear())?;
-        if base.status != again.status {
-            return Err(MOVES.to_string());
-        }
-        self.by_status = match self.alike(&base, &again, &NOTHING).await {
-            Some(true) => None,
-            Some(false) => Some(MOVES),
-            None => Some("the page is too long to compare"),
-        };
-        Ok(base)
     }
 
     /// The request as it is once more. One server of several can fail, and its
@@ -683,10 +741,10 @@ impl Run {
     async fn last(&mut self, base: &Answer, reacts: bool) -> Result<(), String> {
         let asks = self.plan.request.clone();
         let times = if reacts { TURNS } else { 1 };
-        for _ in 0..times.min(self.plan.sends() - self.sent) {
-            let answer = self.send(&asks).await?;
-            let answer = answer.ok_or_else(|| self.unclear())?;
-            if self.alike(base, &answer, &NOTHING).await != Some(true) {
+        for _ in 0..times.min(self.plan.sends() - self.asker.sent) {
+            let answer = self.asker.send(&asks).await?;
+            let answer = answer.ok_or_else(|| self.asker.unclear())?;
+            if self.asker.alike(base, &answer, &NOTHING).await != Some(true) {
                 return Err(MOVES.to_string());
             }
         }
@@ -784,7 +842,7 @@ impl Run {
                 let text = if at == 0 { &one } else { &two };
                 let asks = asked.input.put(&self.plan.request, "", text);
                 let mut fits = false;
-                if let Some(answer) = self.send(&asks).await? {
+                if let Some(answer) = self.asker.send(&asks).await? {
                     fits = match at {
                         0 => {
                             let was = shown.as_ref().map(|(it, _)| it.status);
@@ -798,7 +856,7 @@ impl Run {
                 match round {
                     _ if fits => {}
                     0 => return Ok(Pair::Nothing),
-                    _ => return Ok(Pair::Unclear(self.unclear())),
+                    _ => return Ok(Pair::Unclear(self.asker.unclear())),
                 }
             }
             if let ([Some(one), Some(two)], None) = (answers, &shown) {
@@ -819,7 +877,7 @@ impl Run {
         // A filter in front stops the sign, and the app does not see it.
         let is_filter = matches!(answer.status, Some(403 | 406));
         if is_filter && answer.status != asked.base.status
-            || self.alike(&asked.base, answer, echo).await != Some(false)
+            || self.asker.alike(&asked.base, answer, echo).await != Some(false)
         {
             return Ok(false);
         }
@@ -828,10 +886,10 @@ impl Run {
         }
         if asked.plain.is_none() {
             let asks = asked.input.put(&self.plan.request, "", &asked.word);
-            asked.plain = self.send(&asks).await?;
+            asked.plain = self.asker.send(&asks).await?;
         }
         Ok(match &asked.plain {
-            Some(plain) => self.alike(plain, answer, echo).await == Some(false),
+            Some(plain) => self.asker.alike(plain, answer, echo).await == Some(false),
             None => false,
         })
     }
@@ -845,7 +903,7 @@ impl Run {
     ) -> bool {
         let plain = asked.plain.as_ref().filter(|_| plain);
         for like in [Some(&asked.base), plain].into_iter().flatten() {
-            if self.alike(like, answer, echo).await == Some(true) {
+            if self.asker.alike(like, answer, echo).await == Some(true) {
                 return true;
             }
         }
@@ -869,15 +927,15 @@ impl Run {
             let ways = [(&back, true), (&other, false), (&query, false)];
             let echo = echo(&[&other, &query, &back]);
             for (text, leads_back) in ways.into_iter().take(3 - round) {
-                let answer = self.send(&input.put(&request, text, "")).await?;
+                let answer = self.asker.send(&input.put(&request, text, "")).await?;
                 let like = match &answer {
-                    Some(answer) => self.alike(&asked.base, answer, &echo).await,
+                    Some(answer) => self.asker.alike(&asked.base, answer, &echo).await,
                     None => None,
                 };
                 match answer.filter(|_| like == Some(leads_back)) {
                     Some(answer) => shown.push(answer),
                     None if round == 0 => return Ok(None),
-                    None => return Ok(Some(Judged::Unclear(self.unclear()))),
+                    None => return Ok(Some(Judged::Unclear(self.asker.unclear()))),
                 }
             }
         }
@@ -901,7 +959,7 @@ impl Run {
                 let text = marks.map(|(open, close)| format!("{open}{one}*{two}{close}"));
                 let asks = asked.input.put(&self.plan.request, "", &text.concat());
                 let mut product = None;
-                if let Some(answer) = self.send(&asks).await? {
+                if let Some(answer) = self.asker.send(&asks).await? {
                     let (base, its) = (Arc::clone(&asked.base), Arc::clone(&answer));
                     let look = move || match number_in(&base, one * two) {
                         None => number_in(&its, one * two),
@@ -913,7 +971,7 @@ impl Run {
                 match product {
                     Some(product) => shown = shown.or(Some(product)),
                     None if round == 0 => break,
-                    None => return Ok(Some(Judged::Unclear(self.unclear()))),
+                    None => return Ok(Some(Judged::Unclear(self.asker.unclear()))),
                 }
             }
             if let Some((answer, product, sum)) = shown {
@@ -944,7 +1002,7 @@ impl Run {
             format!("{word}'"),
         ];
         let asks = input.put(&self.plan.request, "", &signs.concat());
-        let Some(answer) = self.send(&asks).await? else {
+        let Some(answer) = self.asker.send(&asks).await? else {
             return Ok(None);
         };
         let alone = signs.map(|sign| {
@@ -953,7 +1011,7 @@ impl Run {
             record.request.body_preview = asks.request.body;
             record
         });
-        let (store, word) = (Arc::clone(&self.sender.session.store), word.clone());
+        let (store, word) = (Arc::clone(&self.asker.sender.session.store), word.clone());
         let look = move || {
             let found = |it| returned_input::findings(&store, it, |_| false);
             // Another value of the request can come back too.
@@ -1039,7 +1097,7 @@ impl Run {
 
     /// Lists a finding, and gives its id or that of the listed one.
     async fn write(&self, found: &Found) -> Option<Uuid> {
-        let (state, session) = (&self.sender.state, &self.sender.session);
+        let (state, session) = (&self.asker.sender.state, &self.asker.sender.session);
         let mut finding = found.finding.clone();
         if let Some((control, shows)) = found.control.clone() {
             let shown_by = &found.shown_by;
@@ -1138,14 +1196,8 @@ async fn checked(
     let changed = |why| (StatusCode::CONFLICT, why).into_response();
     is_as_allowed(allowed, || plan.reads()).map_err(changed)?;
     wait_for(state, session, headers, INPUTS_NOTE, |sender| async move {
-        let run = Run {
-            sender,
-            plan,
-            sent: 0,
-            silent: 0,
-            by_status: None,
-            doubt: None,
-        };
+        let asker = Asker::new(sender, &plan.request, plan.is_signed_out, plan.sends());
+        let run = Run { asker, plan };
         let outcome = serde_json::json!(run.go().await?);
         for (name, value) in outcome.as_object().into_iter().flatten() {
             answer[name] = value.clone();

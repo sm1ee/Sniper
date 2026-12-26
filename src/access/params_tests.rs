@@ -1,0 +1,643 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::{http::Uri, response::Html};
+use serde_json::json;
+
+use super::{
+    super::tests::{App, ADA},
+    *,
+};
+use crate::runtime::RuntimeSettingsUpdate;
+
+/// What a server is asked: the value of a name in the address or of a header,
+/// the address, and which request in a row it is.
+struct Asked<'a> {
+    uri: &'a Uri,
+    headers: &'a HeaderMap,
+    at: usize,
+}
+
+impl Asked<'_> {
+    fn has(&self, name: &str) -> Option<String> {
+        let query = self.uri.query().unwrap_or_default();
+        let mut pairs = url::form_urlencoded::parse(query.as_bytes());
+        let value = pairs.find(|(it, _)| it == name).map(|it| it.1.into_owned());
+        let header = || self.headers.get(name)?.to_str().ok().map(str::to_string);
+        value.or_else(header)
+    }
+
+    fn names(&self) -> usize {
+        self.uri.query().map_or(0, |it| it.matches('&').count() + 1)
+    }
+}
+
+type Page = fn(Asked) -> Response;
+
+fn page(body: &str) -> Response {
+    Html(format!("<title>Shop</title><main>{body}</main>")).into_response()
+}
+
+fn status(status: u16, body: &str) -> Response {
+    let status = StatusCode::from_u16(status).unwrap();
+    (status, body.to_string()).into_response()
+}
+
+const SHOES: &str = "<ul><li>Red shoe</li><li>Blue shoe</li></ul>";
+
+/// The shoes, and those that were deleted for whoever knows the name.
+fn shoes(asked: &Asked) -> String {
+    match asked.has("include_deleted") {
+        Some(_) => SHOES.replace("</ul>", "<li>Old boot</li></ul>"),
+        None => SHOES.to_string(),
+    }
+}
+
+async fn serve(page: Page) -> App {
+    let count = Arc::new(AtomicUsize::new(0));
+    let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+        let at = count.fetch_add(1, Ordering::SeqCst);
+        let (uri, headers) = (&uri, &headers);
+        let answer = page(Asked { uri, headers, at });
+        async move { answer }
+    });
+    App::with(router).await
+}
+
+async fn run(app: &App, request: Uuid, more: Value) -> Result<Value, String> {
+    let mut asked = json!({ "session_id": app.session.id(), "request": request.to_string() });
+    let fields = asked.as_object_mut().unwrap();
+    fields.extend(more.as_object().unwrap().clone());
+    let asked = serde_json::from_value(asked).unwrap();
+    match guessed(Arc::clone(&app.state), &None, &HeaderMap::new(), asked).await {
+        Ok(answer) => Ok(answer),
+        Err(response) => {
+            let status = response.status().as_u16();
+            let body = axum::body::to_bytes(response.into_body(), 4096).await;
+            let why = String::from_utf8_lossy(&body.unwrap()).into_owned();
+            Err(format!("{status} {why}"))
+        }
+    }
+}
+
+/// The rows that a run left.
+async fn sent(app: &App) -> Vec<TransactionRecord> {
+    let mut sent = Vec::new();
+    for row in app.session.store.list(&Default::default()).await {
+        let record = app.session.store.get(row.id).await.unwrap();
+        if record.notes.iter().any(|note| note == PARAMS_NOTE) {
+            assert!(record.is_a_guess() && record.is_sent_by_sniper());
+            sent.push(record);
+        }
+    }
+    sent
+}
+
+async fn listed(app: &App) -> Vec<ScannerFinding> {
+    let mut found = app.session.scanner.snapshot(None).await;
+    found.retain(|it| it.category == PARAMS);
+    found
+}
+
+/// What a run says, and what it found, once it is sure that it kept to what it
+/// counted.
+async fn says(app: &App, path: &str, more: Value) -> (String, Vec<String>, u64) {
+    let id = app.walk(path, &[("cookie", ADA)]).await;
+    let mut preview = more.clone();
+    preview["preview"] = true.into();
+    let planned = run(app, id, preview).await.unwrap()["planned"].clone();
+    let before = sent(app).await.len();
+    let answer = run(app, id, more).await.unwrap();
+    let went = sent(app).await.len() - before;
+    assert_eq!(answer["sent"], went, "{answer}");
+    assert!(went as u64 <= planned.as_u64().unwrap(), "{answer}");
+    let values = answer["values"].as_array().unwrap().iter();
+    let found = values.filter(|it| it["came"] != "unclear");
+    let found: Vec<_> = found
+        .map(|it| it["says"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(answer["finding"].is_string(), !found.is_empty(), "{answer}");
+    (
+        answer["says"].as_str().unwrap().to_string(),
+        found,
+        went as u64,
+    )
+}
+
+#[test]
+fn the_names_that_are_listed() {
+    let count = |part| listed_names(part).len();
+    assert!((1_000..=1_500).contains(&count(Part::Query)));
+    assert!((90..=120).contains(&count(Part::Headers)));
+    fn listed_names(part: Part) -> Vec<&'static str> {
+        super::listed(part).collect()
+    }
+    let query = listed_names(Part::Query);
+    assert_eq!(query.iter().collect::<HashSet<_>>().len(), query.len());
+    for name in query {
+        assert!(is_a_name(name), "{name}");
+    }
+
+    let headers = listed_names(Part::Headers);
+    let plain: HashSet<_> = headers.iter().map(|it| it.to_ascii_lowercase()).collect();
+    assert_eq!(plain.len(), headers.len());
+    // They end or split a request, move it, or say how its body is read.
+    let never = [
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "expect",
+        "range",
+        "if-range",
+        "te",
+        "trailer",
+        "keep-alive",
+        "http2-settings",
+        "content-encoding",
+        "content-type",
+        "accept-encoding",
+        "cookie",
+        "authorization",
+        "max-forwards",
+    ];
+    for name in &plain {
+        assert!(!never.contains(&&**name), "{name}");
+        let is_apart = ["proxy-", "sec-", "x-sniper", ":"];
+        assert!(!is_apart.iter().any(|it| name.starts_with(it)), "{name}");
+        let header = HeaderRecord {
+            name: name.clone(),
+            value: value(),
+        };
+        assert!(crate::sign_ins::of(&[header]).is_empty(), "{name}");
+        assert!(name
+            .bytes()
+            .all(|it| it.is_ascii_alphanumeric() || it == b'-'));
+    }
+}
+
+#[test]
+fn what_an_old_app_does_by_a_name_is_not_asked_for() {
+    for name in [
+        "delete",
+        "doDelete",
+        "delete_user",
+        "logout",
+        "user.remove",
+        "RESET",
+        "sendMail",
+        // Nor what signs in, an id, an address or a text.
+        "password",
+        "sid",
+        "access_token",
+        "csrf_token",
+        "64a7c3f29b1d0e8f5a6b7c8d",
+        "ada@example.com",
+        "12",
+        "a b",
+        "",
+    ] {
+        assert!(!is_a_name(name), "{name}");
+    }
+    for name in [
+        "include_deleted",
+        "isDeleted",
+        "logout_url",
+        "address",
+        "user.name",
+        "_method",
+        "Q",
+    ] {
+        assert!(is_a_name(name), "{name}");
+    }
+}
+
+#[test]
+fn what_a_page_repeats_of_a_request_says_nothing() {
+    let (a, b) = (value(), value());
+    for (text, left) in [
+        (format!("/me?debug={a}&lang={b}"), "/me"),
+        (format!("/s?q=1&amp;debug={a}&amp;lang={b}\""), "/s?q=1\""),
+        (format!("%2Fs%3Fdebug%3D{a}%26lang%3d{b}"), "%2Fs"),
+        (format!(r"/s?q=1\u0026debug={a}"), "/s?q=1"),
+        (
+            format!(r#"{{"debug":"{a}","lang": "{b}","q":1}}"#),
+            r#"{"q":1}"#,
+        ),
+        (
+            format!(r#"{{"q":1,"debug":"{a}", "lang":"{b}"}}"#),
+            r#"{"q":1}"#,
+        ),
+        (format!(r#"{{"debug":"{a}"}}"#), "{}"),
+    ] {
+        assert_eq!(REPEATED.replace_all(&text, ""), left, "{text}");
+        assert_eq!(SENT.replace_all(&text, ""), left, "{text}");
+    }
+    let bare = format!("<b>{a}</b>");
+    assert_eq!(REPEATED.replace_all(&bare, ""), bare);
+    assert_eq!(SENT.replace_all(&bare, ""), "<b></b>");
+}
+
+#[tokio::test]
+async fn a_name_that_does_something_is_told_with_what_it_does() {
+    let changes = "include_deleted changes the answer";
+    let cases: [(&str, &str, Page, &[&str]); 10] = [
+        (
+            "a hidden name",
+            "/search?q=shoe",
+            |it| page(&shoes(&it)),
+            &[changes],
+        ),
+        (
+            "without a query of its own",
+            "/me",
+            |it| page(&shoes(&it)),
+            &[changes],
+        ),
+        (
+            "one that comes back",
+            "/search?q=shoe",
+            |it| page(&format!("<html lang={:?}>{SHOES}", it.has("lang"))),
+            &["lang comes back in the page"],
+        ),
+        (
+            "one that comes back in a header",
+            "/search?q=shoe",
+            |it| match it.has("next") {
+                Some(next) => (StatusCode::OK, [("x-next", next)], SHOES).into_response(),
+                None => page(SHOES),
+            },
+            &["next comes back in x-next"],
+        ),
+        (
+            "one in a cookie that is there anyway",
+            "/search?q=shoe",
+            |it| {
+                let lang = it.has("lang").unwrap_or("en".into());
+                ([("set-cookie", format!("lang={lang}"))], page(SHOES)).into_response()
+            },
+            &["lang comes back in set-cookie"],
+        ),
+        // `format` hides what the others of its group do.
+        (
+            "three of one group",
+            "/search?q=shoe",
+            |it| match it.has("format") {
+                Some(_) => status(400, "No such format"),
+                None => page(&format!("{}{:?}", shoes(&it), it.has("lang"))),
+            },
+            &[
+                "lang comes back in the page",
+                "format changes the answer: 400 and not 200",
+                changes,
+            ],
+        ),
+        (
+            "a time and a random id in each answer",
+            "/search?q=shoe",
+            |it| {
+                let at = format!("2026-01-02T10:{:02}:{:02}Z", it.at / 60 % 60, it.at % 60);
+                let id = Uuid::new_v4();
+                page(&format!("{}<p>{at}</p><!-- {id} -->", shoes(&it)))
+            },
+            &[changes],
+        ),
+        // A page that names its own address has each name.
+        (
+            "a page that repeats its address",
+            "/search?q=shoe",
+            |it| {
+                let own = it.uri.to_string().replace('&', "&amp;");
+                let lang = it.has("lang").unwrap_or_default();
+                page(&format!(
+                    "<link rel=canonical href=\"{own}\"><b title=\"{lang}\">{}",
+                    shoes(&it)
+                ))
+            },
+            &["lang comes back in the page", changes],
+        ),
+        (
+            "an error that repeats the address",
+            "/search?q=shoe",
+            |it| match it.has("format") {
+                Some(_) => status(400, &format!("Bad request: {}", it.uri)),
+                None => page(SHOES),
+            },
+            &["format changes the answer: 400 and not 200"],
+        ),
+        (
+            "a list that got one more in between",
+            "/search?q=shoe",
+            |it| {
+                let more = if it.at > 6 { "<p>Green shoe</p>" } else { "" };
+                page(&format!("{}{more}", shoes(&it)))
+            },
+            &[changes],
+        ),
+    ];
+    for (what, path, page, expected) in cases {
+        let app = serve(page).await;
+        let (told, found, sent) = says(&app, path, json!({})).await;
+        eprintln!("{what}: {sent} requests: {told}");
+        assert_eq!(found, expected, "{what}: {told}");
+        let count = count_of(expected.len(), "name");
+        assert_eq!(told, format!("{count} found."), "{what}");
+        let listed = listed(&app).await;
+        assert_eq!(listed.len(), 1, "{what}");
+        assert_eq!(listed[0].title, "Parameters that nothing shows");
+        for line in expected {
+            assert!(listed[0].detail.contains(line), "{}", listed[0].detail);
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_written_in_doubt() {
+    let nothing = "Nothing found.";
+    let cases: [(&str, Page, &str); 9] = [
+        ("ignored", |_| page(SHOES), nothing),
+        (
+            "a counter",
+            |it| page(&format!("{SHOES}{} people look at this", 1000 + it.at * 7)),
+            "Nothing found. Only the status was compared: the page changes by itself.",
+        ),
+        (
+            "each unknown name is refused",
+            |it| match it.names() {
+                1 => page(SHOES),
+                _ => status(400, "Unknown parameter"),
+            },
+            "Stopped: each unknown name is answered with 400.",
+        ),
+        (
+            "each unknown name is counted",
+            |it| page(&format!("{SHOES}{} filters", it.names())),
+            "Stopped: each unknown name changes the answer.",
+        ),
+        // Each name of a request is in a list of the page, without its value.
+        (
+            "it signs out",
+            |_| axum::response::Redirect::to("/login").into_response(),
+            "Stopped: Looks signed out.",
+        ),
+        (
+            "down",
+            |_| status(503, "Down"),
+            "Stopped: the server answers 503.",
+        ),
+        (
+            "a cache that does not look at the names",
+            |it| {
+                (
+                    [("x-cache", if it.at > 0 { "HIT" } else { "MISS" })],
+                    page(SHOES),
+                )
+                    .into_response()
+            },
+            "Stopped: a cache gives one answer whatever names the address has.",
+        ),
+        (
+            "it has had enough",
+            |it| match it.at {
+                0..=4 => page(SHOES),
+                _ => status(429, "Slow down"),
+            },
+            "the server answers 429.",
+        ),
+        (
+            "a 500 now and then",
+            |it| match it.at % 7 {
+                6 => status(500, "Oops"),
+                _ => page(SHOES),
+            },
+            "Nothing found.",
+        ),
+    ];
+    for (what, page, expected) in cases {
+        let app = serve(page).await;
+        let (told, found, sent) = says(&app, "/search?q=shoe", json!({})).await;
+        eprintln!("{what}: {sent} requests: {told}");
+        assert!(found.is_empty(), "{what}: {found:?}");
+        match what {
+            "it has had enough" => {
+                assert!(told.starts_with("Stopped after "), "{told}");
+                assert!(told.ends_with(expected), "{told}");
+            }
+            "a 500 now and then" => assert!(told.starts_with(expected), "{told}"),
+            _ => assert_eq!(told, expected, "{what}"),
+        }
+        assert!(listed(&app).await.is_empty(), "{what}");
+    }
+}
+
+// A name that makes the page longer than what Sniper keeps of one did nothing, it
+// said, and neither did the others that went out with it.
+#[tokio::test]
+async fn names_whose_answer_cannot_be_compared_are_counted() {
+    let app = serve(|it| {
+        let last = super::listed(Part::Query).last().unwrap();
+        let more = it
+            .has(last)
+            .map_or(String::new(), |_| "Shoe ".repeat(2_000));
+        page(&format!("{}{more}", shoes(&it)))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/search?q=shoe", json!({})).await;
+    assert_eq!(found, ["include_deleted changes the answer"], "{told}");
+    // It has `q`.
+    let names = super::listed(Part::Query).filter(|it| *it != "q");
+    let names: Vec<_> = names.map(String::from).collect();
+    let last = groups(&names, LONGEST_ADDRESS - "/search?q=shoe".len());
+    let expected = format!(
+        "1 name found. {} names without an answer: its answers cannot be compared.",
+        last.last().unwrap().len()
+    );
+    assert_eq!(told, expected);
+}
+
+// Many a server takes no address of 6,000 bytes, nor 40 headers more.
+#[tokio::test]
+async fn a_server_that_takes_less_gets_less() {
+    for limit in [2_000, 700] {
+        let router = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let bytes: usize = headers
+                .iter()
+                .map(|(a, b)| a.as_str().len() + b.len())
+                .sum();
+            let (uri, headers) = (&uri, &headers);
+            let asked = Asked {
+                uri,
+                headers,
+                at: 0,
+            };
+            let answer = match () {
+                () if uri.to_string().len() > limit => status(414, "Too long"),
+                () if bytes > limit => status(431, "Too many"),
+                () => page(&format!("{}{:?}", shoes(&asked), asked.has("x-debug"))),
+            };
+            async move { answer }
+        });
+        let app = App::with(router).await;
+        for (part, expected) in [
+            ("query", "include_deleted changes the answer"),
+            ("headers", "X-Debug comes back in the page"),
+        ] {
+            let (told, found, sent) = says(&app, "/search?q=shoe", json!({ "in": part })).await;
+            eprintln!("{limit} {part}: {sent} requests: {told}");
+            assert_eq!(found, [expected], "{told}");
+        }
+        assert!(sent(&app).await.iter().any(|it| it.status == Some(414)));
+    }
+}
+
+// A cache keeps what one name did in the page for whoever asks for the address,
+// where it leaves that name out of what it goes by.
+#[tokio::test]
+async fn each_guess_goes_to_an_address_that_nobody_else_asks_for() {
+    let app = serve(|it| {
+        let source = it.has("utm_source").or_else(|| it.has("x-forwarded-host"));
+        page(&format!(
+            "<script src=//{}/a.js></script>",
+            source.unwrap_or("a".into())
+        ))
+    })
+    .await;
+    for (part, expected, title) in [
+        (
+            "query",
+            "utm_source comes back in the page",
+            "Parameters that nothing shows",
+        ),
+        (
+            "headers",
+            "X-Forwarded-Host comes back in the page",
+            "Headers that nothing shows",
+        ),
+    ] {
+        let (told, found, count) = says(&app, "/me", json!({ "in": part })).await;
+        eprintln!("{part}: {count} requests: {told}");
+        assert_eq!(found, [expected]);
+        assert!(listed(&app).await.iter().any(|it| it.title == title));
+    }
+    assert_eq!(listed(&app).await.len(), 2);
+    let mut others = HashSet::new();
+    for record in sent(&app).await {
+        let guesses = VALUES.is_match(&format!("{} {:?}", record.path, record.request.headers));
+        assert_eq!(guesses, record.path != "/me", "{}", record.path);
+        if guesses {
+            let first = record.path.split(['?', '&']).nth(1).unwrap();
+            assert!(first.starts_with('k') && first.len() == 35, "{first}");
+            others.insert(first.to_string());
+        }
+    }
+    let guesses = sent(&app).await;
+    let guesses = guesses.iter().filter(|it| it.path != "/me").count();
+    assert_eq!(others.len(), guesses);
+}
+
+#[tokio::test]
+async fn the_names_of_the_session_go_first() {
+    let app = serve(|it| page(&shoes(&it))).await;
+    app.walk("/orders?team=1&page=2&sid=3&delete=1", &[]).await;
+    app.walk("/orders?team=1", &[]).await;
+    // This one is known to take it.
+    app.walk("/items/7?wide=1", &[]).await;
+    let id = app.walk("/api/me", &[]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    record.id = Uuid::new_v4();
+    let answer = record.response.as_mut().unwrap();
+    answer.content_type = Some("application/json".to_string());
+    answer.body_preview =
+        json!([{ "is_owner": true, "links": { "self": 1, "ada@example.com": 2 } }]).to_string();
+    answer.body_size = answer.body_preview.len();
+    app.session.store.insert(record.clone()).await;
+    // Another site, and what a check asked for.
+    (record.id, record.host) = (Uuid::new_v4(), "other.example.com".to_string());
+    record.path = "/a?theirs=1".to_string();
+    app.session.store.insert(record.clone()).await;
+    (record.id, record.host) = (Uuid::new_v4(), app.shop.to_string());
+    record.path = "/a?guessed=1".to_string();
+    record.notes = vec![PARAMS_NOTE.to_string()];
+    app.session.store.insert(record).await;
+
+    let id = app.walk("/items/8?q=1", &[]).await;
+    let asked: GuessParameters = serde_json::from_value(json!({
+        "session_id": app.session.id(), "request": id.to_string(),
+    }))
+    .unwrap();
+    let plan = asked.plan(&app.session, &app.state).await.unwrap();
+    assert_eq!(
+        plan.names[..5],
+        ["team", "page", "is_owner", "links", "self"]
+    );
+    assert_eq!(plan.of_the_session, 5);
+    let has = |name: &str| plan.names.iter().filter(|it| *it == name).count();
+    assert_eq!((has("page"), has("wide"), has("q")), (1, 0, 0));
+    let counts = run(&app, id, json!({ "preview": true })).await.unwrap();
+    assert_eq!(
+        (&counts["of_the_session"], &counts["in"]),
+        (&json!(5), &json!("query"))
+    );
+    // The one that was there.
+    assert_eq!(sent(&app).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_second_run_takes_the_place_of_the_first() {
+    static TAKES: AtomicUsize = AtomicUsize::new(0);
+    static STOPS: AtomicUsize = AtomicUsize::new(usize::MAX);
+    let app = serve(|it| {
+        if it.at > STOPS.load(Ordering::SeqCst) {
+            return status(429, "Slow down");
+        }
+        let lang = it.has("lang").filter(|_| TAKES.load(Ordering::SeqCst) > 0);
+        page(&format!("{}{lang:?}", shoes(&it)))
+    })
+    .await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let one = run(&app, id, json!({})).await.unwrap();
+    let first = listed(&app).await.remove(0);
+    assert_eq!(one["finding"], json!(first.id));
+    assert_eq!(first.evidence, "include_deleted");
+
+    TAKES.store(1, Ordering::SeqCst);
+    let two = run(&app, id, json!({})).await.unwrap();
+    let found = listed(&app).await;
+    assert_eq!((found.len(), &two["finding"]), (1, &json!(first.id)));
+    assert_eq!(found[0].evidence, "lang\ninclude_deleted");
+    assert_ne!(found[0].record_id, first.record_id);
+
+    // One that was stopped has not seen what the last one saw.
+    let went = sent(&app).await.len();
+    STOPS.store(went + 14, Ordering::SeqCst);
+    let three = run(&app, id, json!({})).await.unwrap();
+    assert!(three["says"]
+        .as_str()
+        .unwrap()
+        .starts_with("Stopped after "));
+    assert!(!three["values"].as_array().unwrap().is_empty(), "{three}");
+    assert!(three["finding"].is_null(), "{three}");
+    assert_eq!(listed(&app).await[0].evidence, "lang\ninclude_deleted");
+}
+
+#[tokio::test]
+async fn only_a_get_or_head_in_scope_goes_out() {
+    let app = serve(|it| page(&shoes(&it))).await;
+    let id = app.walk("/search?q=shoe", &[]).await;
+    let mut record = app.session.store.get(id).await.unwrap();
+    (record.id, record.method) = (Uuid::new_v4(), "PATCH".to_string());
+    let write = record.id;
+    app.session.store.insert(record).await;
+    let why = "400 Only a GET or HEAD is guessed at: a PATCH can change data each time.";
+    for more in [json!({ "preview": true }), json!({})] {
+        assert_eq!(run(&app, write, more).await.unwrap_err(), why);
+    }
+    let scope = RuntimeSettingsUpdate {
+        scope_patterns: Some(vec!["other.example.com".to_string()]),
+        ..Default::default()
+    };
+    app.session.runtime.update(scope).await.unwrap();
+    let why = run(&app, id, json!({})).await.unwrap_err();
+    assert_eq!(why, format!("400 {} is outside Scope.", app.shop));
+    assert!(sent(&app).await.is_empty());
+}

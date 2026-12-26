@@ -74,7 +74,7 @@ fn first_part(path: &str) -> &str {
 
 /// Whether an answer says that a cache stands before the app, and whether it came
 /// out of it.
-fn shows_a_cache(answer: &MessageRecord) -> (bool, bool) {
+pub(super) fn shows_a_cache(answer: &MessageRecord) -> (bool, bool) {
     let (mut is_there, mut is_kept) = (false, false);
     for header in &answer.headers {
         let value = header.value.to_ascii_lowercase();

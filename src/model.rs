@@ -695,8 +695,10 @@ pub const SEQUENCE_NOTE: &str = "Sent from Sequence.";
 /// The note a row that Check access sent carries.
 pub const ACCESS_NOTE: &str = "Sent by Check access.";
 
-/// The same for what Check inputs, Try ways around and Check change sent.
+/// The same for what Check inputs, Guess parameters, Try ways around and Check
+/// change sent.
 pub const INPUTS_NOTE: &str = "Sent by Check inputs.";
+pub const PARAMS_NOTE: &str = "Sent by Guess parameters.";
 pub const AROUND_NOTE: &str = "Sent by Try ways around.";
 pub const CHANGE_NOTE: &str = "Sent by Check change.";
 
@@ -730,6 +732,7 @@ impl TransactionRecord {
                 LEGACY_TEMPLATE_SCAN_NOTE,
                 ACCESS_NOTE,
                 INPUTS_NOTE,
+                PARAMS_NOTE,
                 AROUND_NOTE,
                 CHANGE_NOTE,
             ]
@@ -780,6 +783,7 @@ impl TransactionRecord {
                 SEQUENCE_NOTE,
                 ACCESS_NOTE,
                 INPUTS_NOTE,
+                PARAMS_NOTE,
                 AROUND_NOTE,
                 CHANGE_NOTE,
                 SCRIPT_NOTE,

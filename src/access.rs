@@ -45,6 +45,7 @@ pub(crate) mod around;
 mod cache;
 pub(crate) mod change;
 pub(crate) mod inputs;
+pub(crate) mod params;
 pub(crate) mod plan;
 pub mod verdict;
 

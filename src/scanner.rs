@@ -40,6 +40,8 @@ pub const AGENT_CATEGORY: &str = "agent";
 pub const YOU: &str = "you";
 /// The same of what Check inputs found.
 pub const INPUTS: &str = "inputs";
+/// And of what Guess parameters found.
+pub const PARAMS: &str = "params";
 pub const MAX_SCANNER_CUSTOM_RULES: usize = 250;
 pub const MAX_SCANNER_FIELD_BYTES: usize = 64 * 1024;
 pub const MAX_SCANNER_CONFIG_BYTES: usize = 4 * 1024 * 1024;
