@@ -55,3 +55,13 @@ test("a spacer row adds no column to a table that hides some in a narrow centre"
     for (const spacer of spacers) assert.doesNotMatch(spacer, /colspan/, name);
   }
 });
+
+// With a frame open at 1100x700 and both side panels, none was left to click.
+test("an open frame, dragged taller or not, gives way before the list of frames does", () => {
+  for (const selector of [".websocket-frames-column .history-table-shell", ".websocket-workbench .history-table-shell"]) {
+    for (const body of bodies(selector)) assert.doesNotMatch(body, /min-height: 0/);
+  }
+  assert.match(bodies(".websocket-frames-column .history-table-shell").join(), /min-height: 80px/);
+  assert.match(bodies(".frame-detail-panel").join(), /flex: 0 1 240px/);
+  assert.match(loadFunctions(["initFrameDetailResizer"]).initFrameDetailResizer.toString(), /style\.flex = "0 1 " \+ h/);
+});

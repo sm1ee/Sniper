@@ -6306,7 +6306,7 @@ button.target-path-item:focus-visible {
   border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
-  flex: 0 0 240px;
+  flex: 0 1 240px;
   overflow: hidden;
 }
 
@@ -6366,11 +6366,6 @@ button.target-path-item:focus-visible {
   font-size: var(--font-xs);
   text-align: center;
   background: rgba(255, 255, 255, 0.025);
-}
-
-.websocket-workbench .history-table-shell {
-  min-height: 0;
-  height: 100%;
 }
 
 .stack-panel {

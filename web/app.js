@@ -34194,7 +34194,7 @@ function initFrameDetailResizer() {
       cursor: "row-resize",
       onMove: (me) => {
         const h = Math.min(Math.max(120, startHeight + startY - me.clientY), container.getBoundingClientRect().height * 0.8);
-        els.frameDetailPanel.style.flex = "0 0 " + h + "px";
+        els.frameDetailPanel.style.flex = "0 1 " + h + "px";
       },
       onFinish: () => { finishResize = null; },
     });
