@@ -218,7 +218,7 @@ sniper-cli skills install --all --yes
 
 | 문서 | 다루는 내용 |
 | --- | --- |
-| [Sniper로 HTTP 디버깅하기](../ko/guides/http-debugging.md) | 실행, 사전 연결 브라우저, 외부 머신 UI 접속, 프록시 체인, Render, 스코프, Replay |
+| [Sniper로 HTTP 디버깅하기](../ko/guides/http-debugging.md) | 실행, 사전 연결 브라우저, 외부 머신 UI 접속, 프록시 체인, Render, Scope, Replay |
 | [sniper-cli 사용법](../ko/guides/cli.md) | PATH 설정, 자주 쓰는 명령, 읽기/쓰기 규칙, 에이전트 스킬, CLI 계약 |
 | [Service Map](../integrations/service-map.md) | 캡처된 오리진·클라이언트·API의 패시브 맵 (영문) |
 | [Recon](../integrations/recon.md) | 엔드포인트 탐색, 외부 서비스 동의, 요청 한도 (영문) |
