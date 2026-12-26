@@ -1161,7 +1161,7 @@ const BODY_RULES: &[(&str, &str)] = &[
 
 // What a script, page or error body gives away by mistake: where its source
 // map is, a credential written into it, an internal address. Only the finding
-// is reported, never the matched value; View source opens the row.
+// is reported, never the matched value; its row in the Map opens the request.
 const EXPOSURE_RULES: &[(&str, &str)] = &[
     ("source_map", r#"//[#@] ?sourceMappingURL=[^\s'"]"#),
     ("aws_access_key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),

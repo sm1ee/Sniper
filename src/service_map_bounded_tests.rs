@@ -1195,7 +1195,7 @@ fn front_technologies_keep_evidence_with_each_source_origin() {
                 for evidence in &item.evidence {
                     assert_eq!(
                         evidence_origins[evidence], item.source_origin,
-                        "View source must select the evidence's own origin"
+                        "a technology's row must open a request of the evidence's own origin"
                     );
                 }
             }
