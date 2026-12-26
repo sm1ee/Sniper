@@ -3675,7 +3675,7 @@ struct TargetSetScopeArgs {
 
 #[derive(Subcommand, Debug)]
 enum ReplayCommand {
-    List(SessionIdArgs),
+    List(ReplayListArgs),
     Open(ReplayOpenArgs),
     Update(ReplayUpdateArgs),
     /// Close one saved HTTP tab and its saved replay history without sending traffic.
@@ -3688,6 +3688,16 @@ enum ReplayCommand {
     /// Send one tab's request many times, or each tab of a group once, all at
     /// the same moment.
     AtOnce(ReplayAtOnceArgs),
+}
+
+#[derive(Args, Debug, Serialize)]
+struct ReplayListArgs {
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// One short row for each tab, without its request text, answers and history
+    #[arg(long)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    summary: bool,
 }
 
 #[derive(Args, Debug, Default, Serialize)]
@@ -5555,7 +5565,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("capture.http.annotate", "capture http annotate --id <uuid>", "Set or clear a transaction note/color.", Write, false, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000","note":"interesting"})]);
         ("scope.get", "scope get-scope", "Read the active scope patterns, and whether requests to hosts outside them are blocked.", Read, false, &[], vec![json!({})]);
         ("scope.set", "scope set-scope", "Replace or clear active scope patterns. block_out_of_scope true makes the session send nothing to a host outside them, whatever sends it; with no pattern set nothing is outside.", Write, false, &[], vec![json!({"patterns":["*.example.com"]}), json!({"block_out_of_scope":true})]);
-        ("replay.list", "replay list", "List Replay tabs.", Read, false, &[], vec![json!({})]);
+        ("replay.list", "replay list", "List Replay tabs, each with its request text, its answers and its history. `summary` gives one short row for each instead.", Read, false, &[], vec![json!({"summary":true})]);
         ("replay.open", "replay open", "Open a new Replay tab.", Write, false, &[], vec![json!({"transaction_id":"00000000-0000-0000-0000-000000000000"})]);
         ("replay.update", "replay update --tab-id <id>", "Update an HTTP Replay request or target, or change only the saved label of an HTTP or WebSocket tab. Label-only updates preserve all other saved tab fields and use workspace revision checks.", Write, false, &["tab_id"], vec![json!({"tab_id":"tab-1","host":"example.com"}), json!({"tab_id":"11111111-1111-4111-8111-111111111111","label":"Saved conversation"})]);
         ("replay.close", "replay close --tab-id <exact-id> [--session-id <uuid>]", "Close one saved HTTP Replay tab and its saved history using one revision-checked write. No traffic is sent; conflicts and lost responses are never retried.", Write, true, &["tab_id"], vec![json!({"tab_id":"tab-1"})]);
@@ -8267,6 +8277,14 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
                 "Session UUID. Omitted or null selects the active session.",
             ),
         );
+        properties.insert(
+            "summary".into(),
+            json!({
+                "type":"boolean",
+                "default":false,
+                "description":"For each tab its id, label, group, opened_by, method, url, the status of its answer and the number of its sends, and nothing else."
+            }),
+        );
     }
     if session_read_output_schema(operation).is_some() {
         properties.insert(
@@ -8469,7 +8487,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "capture.http.annotate" => "id session_id color clear_color note clear_note",
         "scope.get" => "session_id",
         "scope.set" => "session_id clear patterns pattern file stdin excludes exclude clear_excludes block_out_of_scope",
-        "replay.list" => "session_id",
+        "replay.list" => "session_id summary",
         "replay.open" => "session_id transaction_id request_file stdin scheme host port label group sign_in signed_out",
         "fuzzer.set_template" => "session_id transaction_id request_file stdin scheme host port body_positions body_position sign_in signed_out",
         "replay.update" => "tab_id session_id request_file stdin scheme host port label group sign_in signed_out",
@@ -10796,7 +10814,10 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
             }
         }
         "replay.list" => Command::Replay {
-            command: ReplayCommand::List(call_session_id(operation, input)?),
+            command: ReplayCommand::List(ReplayListArgs {
+                session_id: call_optional(operation, input, "session_id")?,
+                summary: call_bool(operation, input, "summary")?,
+            }),
         },
         "replay.open" => {
             let transaction_id = call_optional(operation, input, "transaction_id")?;
@@ -15237,10 +15258,12 @@ async fn handle_replay(api: ApiClient, command: ReplayCommand) -> Result<()> {
             let mut replay = serde_json::to_value(&workspace.replay)?;
             if let Some(object) = replay.as_object_mut() {
                 let tabs = &workspace.replay.tabs;
-                object.insert(
-                    "tabs".to_string(),
-                    with_labels(tabs, |tab| replay_tab_label(tab, tabs)),
-                );
+                let shown = if args.summary {
+                    tabs.iter().map(|tab| replay_tab_row(tab, tabs)).collect()
+                } else {
+                    with_labels(tabs, |tab| replay_tab_label(tab, tabs))
+                };
+                object.insert("tabs".to_string(), shown);
             }
             print_json(&replay)
         }
@@ -16299,16 +16322,7 @@ fn replay_tab_label(tab: &ReplayTabState, tabs: &[ReplayTabState]) -> String {
     let host = replay_tab_host(tab);
     let mut hosts = tabs.iter().map(replay_tab_host);
     let differ = hosts.any(|other| other != "draft" && other != host);
-    let (method, path) = if tab.tab_type == "websocket" {
-        ("WS".to_string(), tab.ws_path.clone())
-    } else {
-        let read = read_replay_tab(tab);
-        let request = read.ok().map(|read| read.request);
-        request
-            .or_else(|| tab.base_request.clone())
-            .map(|request| (request.method, request.path))
-            .unwrap_or_else(|| ("GET".to_string(), String::new()))
-    };
+    let (method, path) = replay_tab_line(tab);
     let path = match path.split(['?', '#']).next().unwrap_or_default() {
         "" => "/",
         path => path,
@@ -16321,6 +16335,48 @@ fn replay_tab_label(tab: &ReplayTabState, tabs: &[ReplayTabState]) -> String {
     format!("{}. {method} {place}", tab.sequence)
 }
 
+fn replay_tab_line(tab: &ReplayTabState) -> (String, String) {
+    if tab.tab_type == "websocket" {
+        return ("WS".to_string(), tab.ws_path.clone());
+    }
+    let read = read_replay_tab(tab);
+    let request = read.ok().map(|read| read.request);
+    request
+        .or_else(|| tab.base_request.clone())
+        .map(|request| (request.method, request.path))
+        .unwrap_or_else(|| ("GET".to_string(), String::new()))
+}
+
+/// What tells a tab from the others, without the answers it holds: those of a
+/// few tabs are megabytes, and an agent reads the list to find one of them.
+fn replay_tab_row(tab: &ReplayTabState, tabs: &[ReplayTabState]) -> Value {
+    let (method, path) = replay_tab_line(tab);
+    let url = match replay_tab_host(tab).as_str() {
+        "draft" => None,
+        host => Some(format!("{}://{host}{path}", replay_tab_scheme(tab))),
+    };
+    json!({
+        "id": tab.id,
+        "label": replay_tab_label(tab, tabs),
+        "group": tab.group.as_deref().filter(|group| !group.is_empty()),
+        "opened_by": tab.opened_by,
+        "method": method,
+        "url": url,
+        "status": tab.response_record.as_ref().and_then(|record| record.status),
+        "sends": tab.history_entries.len(),
+    })
+}
+
+fn replay_tab_scheme(tab: &ReplayTabState) -> &str {
+    if tab.tab_type == "websocket" {
+        return &tab.ws_scheme;
+    }
+    match (tab.target_scheme.trim(), &tab.base_request) {
+        ("", Some(request)) => &request.scheme,
+        (scheme, _) => scheme,
+    }
+}
+
 fn replay_tab_host(tab: &ReplayTabState) -> String {
     if tab.tab_type == "websocket" {
         let port = tab.ws_port.to_string();
@@ -16329,13 +16385,9 @@ fn replay_tab_host(tab: &ReplayTabState) -> String {
             (host, "" | "null") => host.to_string(),
             (host, port) => format!("{host}:{port}"),
         };
-        return without_usual_port(&tab.ws_scheme, &authority).to_string();
+        return without_usual_port(replay_tab_scheme(tab), &authority).to_string();
     }
-    let scheme = match (tab.target_scheme.trim(), &tab.base_request) {
-        ("", Some(request)) => &request.scheme,
-        (scheme, _) => scheme,
-    };
-    without_usual_port(scheme, &replay_tab_authority(tab)).to_string()
+    without_usual_port(replay_tab_scheme(tab), &replay_tab_authority(tab)).to_string()
 }
 
 /// An authority as History writes it.
@@ -22336,6 +22388,49 @@ mod label_rule_tests {
             "7. GET api.example.com:8443/v1/me",
         ];
         assert_eq!(labels(&tabs), differ);
+    }
+
+    // Eight tabs of a large answer were ten megabytes to an agent that looked
+    // for one of them.
+    #[test]
+    fn a_row_of_the_summary_finds_a_tab_and_has_none_of_its_bytes() {
+        let answer: sniper::model::TransactionRecord = serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::new_v4(), "started_at": "2026-01-01T00:00:00Z",
+            "duration_ms": 1, "kind": "http", "method": "GET", "scheme": "http",
+            "host": "127.0.0.1:8080", "path": "/a?x=1", "status": 404, "request": {},
+            "response": { "body_preview": "SECRET BYTES" },
+        }))
+        .unwrap();
+        let entry = super::ReplayHistoryEntryState {
+            response_record: Some(answer.clone()),
+            ..Default::default()
+        };
+        let mut tab = super::ReplayTabState {
+            id: "one".into(),
+            sequence: 3,
+            request_text: "GET /a?x=1 HTTP/1.1\nHost: 127.0.0.1:8080\n\nSECRET BYTES".into(),
+            target_scheme: "http".into(),
+            target_host: "127.0.0.1".into(),
+            target_port: "8080".into(),
+            opened_by: Some("Claude".into()),
+            group: Some("orders".into()),
+            history_entries: vec![entry.clone(), entry],
+            response_record: Some(answer),
+            ..Default::default()
+        };
+        let mut row = serde_json::json!({
+            "id": "one", "label": "3. GET /a", "group": "orders", "opened_by": "Claude",
+            "method": "GET", "url": "http://127.0.0.1:8080/a?x=1", "status": 404, "sends": 2,
+        });
+        assert_eq!(super::replay_tab_row(&tab, &[]), row);
+
+        tab.target_host.clear();
+        (tab.group, tab.opened_by, tab.response_record) = (Some(String::new()), None, None);
+        for empty in ["group", "opened_by", "url", "status"] {
+            row[empty] = serde_json::Value::Null;
+        }
+        row["label"] = "3. GET draft".into();
+        assert_eq!(super::replay_tab_row(&tab, &[]), row);
     }
     // The server applies the rule again to what the CLI sends, and the CLI then
     // compares the saved label with its own result.

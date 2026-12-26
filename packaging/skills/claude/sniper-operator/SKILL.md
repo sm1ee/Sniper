@@ -282,7 +282,7 @@ sniper-cli scope get-scope
 sniper-cli scope set-scope --pattern '*.example.com' --dry-run
 sniper-cli scope set-scope --exclude 'cdn.example.com' --dry-run
 sniper-cli scope set-scope --block-out-of-scope true --dry-run
-sniper-cli replay list
+sniper-cli --output compact replay list --summary
 sniper-cli replay open --transaction-id <uuid> --label "login: no password" --group "login" --dry-run
 sniper-cli replay update --tab-id <tab-id> --label "IDOR: other user's profile" --yes
 sniper-cli replay send --tab-id <tab-id> --dry-run
@@ -355,7 +355,7 @@ On every launch the desktop app overwrites this skill in the default skill folde
 
 - If `sniper-cli` is missing from `PATH`, say so briefly. Do not fall back to scraping the GUI.
 - Do not switch sessions silently before changing scope, Replay state or queued-request decisions.
-- Read `capture http get`, `replay list` or `capture web-socket get` before you assume anything about stored request state.
+- Read `capture http get`, `replay list` or `capture web-socket get` before you assume anything about stored request state. `replay list` prints the whole workspace, each tab with its request and answers: find the tab with `--summary`, one short row for each.
 - `capture web-socket get` gives the newest 1,000 frames. When `older_before_index` is in the answer there are older ones: pass it as `--before-index` before you say that a message is not there.
 - Give a match-replace rule a `host_pattern` (as in Scope) and a `path_pattern` (a part of the path) when it is for one place; without them it changes every site. Such a rule is listed with `enabled: false`, for older versions: `conditional_enabled` is whether it is on.
 - `templates library download` contacts GitHub; ask the user before you run it with `--yes`. `--main` takes main's newest commit: templates not released yet, with no checksum. A downloaded library then updates itself once a day; run `templates library auto-update --enabled false` only when the user asks. Turned-on templates check only captured traffic of in-scope hosts and never send requests; their findings appear under category `nuclei`.

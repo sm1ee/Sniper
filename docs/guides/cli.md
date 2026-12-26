@@ -161,6 +161,10 @@ sniper-cli --output compact call replay.send --input '{"tab_id":"<tab-id>"}' --y
 printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom --url https://oast.example --token-stdin --yes
 ```
 
+`replay list` prints the whole workspace, each tab with its request and its answers.
+`replay list --summary` prints a short row for each tab instead: its ID, label, group,
+who opened it, method, URL, last status and number of sends.
+
 The window and other commands save the workspace too, with its Replay tabs.
 `replay send` and `fuzzer run` try again when one of them did, and fail with
 `WORKSPACE_CONFLICT` only when their own tab or draft changed; nothing was sent then.

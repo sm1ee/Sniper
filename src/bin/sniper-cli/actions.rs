@@ -80,6 +80,8 @@ const NOT_TAKEN: &[&str] = &[
     // The server takes it from the person alone.
     "once",
     "r#async",
+    // The agent gets rows of the tabs as it is.
+    "summary",
 ];
 
 /// Operations that take a text of their own, and what it is.
