@@ -4,6 +4,8 @@
 
 Claude CodeはUIではなく [`sniper-cli`](../guides/cli.md) 経由でSniperを操作します。同梱スキルには、コマンドの使い方、書き込み時に `--yes` の前に `--dry-run` が必要なこと、およびキャプチャに実際の認証情報が含まれることが記載されています。
 
+Sniperの中からClaude Codeに依頼する場合は、[Agentパネル](../../integrations/agent-panel.md) を使います。スキルは不要です。
+
 ## スキルをインストールする
 
 ```bash
@@ -68,7 +70,7 @@ sniper-cli scope set-scope --pattern '*.example.com' --dry-run
 sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
-スコープは表示と保留のフィルタであり、キャプチャ自体は止めません。パターンは正規化され、`127.0.0.1:18913` は `127.0.0.1` として保存されます。
+スコープは表示と保留のフィルタであり、キャプチャ自体は止めません。パターンは正規化され、`127.0.0.1:18913` は `127.0.0.1` として保存されます。ほかのホストへのリクエストを送信させないようにするには、`--block-out-of-scope true` も付けます。
 
 **「次のリクエストを送信前に保留して見せて。」**
 
@@ -89,7 +91,7 @@ sniper-cli --output compact replay send --tab-id <tab-id> --yes
 
 `replay open` は `request_text` と独立した `target_host` / `target_port` を持つタブを返します。ターゲットは接続先のみを指し、リクエスト本文の `Host:` ヘッダーとは独立しています。`replay send` は `"notes": ["Sent from Replay."]` が付いた完全なトランザクションレコードを返します。
 
-`findings list`、`findings get --id <uuid>`、`findings count`、`event-log list` は読み取りだけのため `--yes` は不要です。`findings retest` はリクエストを送信するため `--yes` が必要です。一覧は既定で最新100件を返し、`--session-id` で切り替えずに別セッションを読めます。詳細は [CLI契約](../guides/cli.md#reads-writes-and-the-manifest) を参照してください。
+`findings list`、`findings get --id <uuid>`、`findings count`、`event-log list` は読み取りだけのため `--yes` は不要です。`findings retest` と `findings check-inputs` はリクエストを送信するため `--yes` が必要です。一覧は既定で最新100件を返し、`--session-id` で切り替えずに別セッションを読めます。詳細は [CLI契約](../guides/cli.md#reads-writes-and-the-manifest) を参照してください。
 
 ## 承認が必要な操作
 

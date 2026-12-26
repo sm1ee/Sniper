@@ -61,12 +61,12 @@ HTTPSの行も同様の形式で `"scheme":"https"` になります。各トン�
 
 ```console
 $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pattern '127.0.0.1:18937' --dry-run
-{"api":{"body":{"scope_patterns":null,"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
+{"api":{"body":{"scope_patterns":["127.0.0.1:18937"],"session_id":null},"method":"POST","path":"/api/runtime"},"command":"scope set-scope","dry_run":true,"input":{"clear":false,"clear_excludes":false,"excludes":[],"file":null,"patterns":["127.0.0.1:18937"],"session_id":null,"stdin":false},"notes":["Use --yes to apply this side-effecting operation after reviewing the dry-run."],"operation":"scope.set","requires_confirmation":true,"side_effect":"write"}
 ```
 
-確認すべき対象は `api.body` ではなく `input` です。プレビューのボディはリクエスト構造を示すため `scope_patterns` が `null` になっており、実際のパターンは `input` に入っています。
+`api.body` が、実際に送信される内容です。ドライランはファイルやstdinを読まないため、そこから渡す行は内容ではなく参照元だけが表示されます。`--pattern` と `--exclude` は、それぞれの一覧全体を置き換えます。ホストを含まないパターンは、何も送信せずに拒否されます。
 
-`--api` の代わりに `SNIPER_API_ADDR=http://127.0.0.1:18927` や `SNIPER_DATA_DIR=/tmp/sniper-doc-harness` でも実行中インスタンスを指定できます。
+`--api` の代わりに `SNIPER_API_ADDR=http://127.0.0.1:18927` も使えます。`SNIPER_DATA_DIR=/tmp/sniper-doc-harness` を指定した場合は、CLIがそのディレクトリから実行中のインスタンスを見つけます。
 
 ## データ境界
 
