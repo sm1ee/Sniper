@@ -160,12 +160,14 @@ pub struct GuessParameters {
 // ── The names ──
 
 fn listed(part: Part) -> impl Iterator<Item = &'static str> {
-    let (query, headers) = LIST.split_once("# Headers\n").expect("two parts");
+    // A checkout on Windows ends its lines with \r\n.
+    let (query, headers) = LIST.split_once("# Headers").expect("two parts");
     let names = match part {
         Part::Query => query,
         Part::Headers => headers,
     };
-    names.lines().filter(|it| !it.starts_with('#'))
+    let names = names.lines();
+    names.filter(|it| !it.is_empty() && !it.starts_with('#'))
 }
 
 /// `doDelete` and `delete_user`, but not `deleted` or `logout_url`.
