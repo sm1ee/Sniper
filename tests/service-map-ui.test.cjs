@@ -3417,7 +3417,7 @@ test('an operation that nobody called opens in Replay with its body', async () =
   f.controller.setVisible(true, 'apis');
   f.els.notCalled.dispatch('click');
   const row = { origin: originA, method: 'POST', path: '/graphql', operation: 'query {order, me}', request: { path: '/graphql', body: '{"query":"…"}' }, named_in_url: originA, like: 'newest' };
-  const listed = { ...row, operation: 'mutation pay', named_in_url: `${originA}/graphql?a=1` };
+  const listed = { ...row, path: '/graphql?a=1', operation: 'mutation pay', named_in_url: `${originA}/graphql?a=1` };
   f.requests.at(-1).resolve(response({ schema_version: 1, session_id: 'session-one', endpoints: [row, listed] }));
   await flush();
   assert.match(f.els.catalog.innerHTML, />\/<wbr>graphql · query \{order, me\}</, 'not marked as a value of the path');

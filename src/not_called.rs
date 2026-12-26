@@ -183,7 +183,7 @@ impl Named {
     }
 
     /// Its origin, and its path without the query.
-    fn address(&self) -> (String, String) {
+    pub(crate) fn address(&self) -> (String, String) {
         let path = self.path.split('?').next().unwrap_or("");
         (self.origin.clone(), path.to_string())
     }
@@ -514,6 +514,8 @@ struct Row {
     script: Option<String>,
     source: Option<Source>,
     path: String,
+    /// What of the query belongs to the address, where it is GraphQL.
+    query: String,
     graphql: Option<graphql::Operations>,
     /// It has a body in JSON, and an older version did not say of what kind.
     is_untold: bool,
@@ -558,6 +560,11 @@ impl Row {
             return None;
         }
         let path = record.path.split(['?', '#']).next().unwrap_or("");
+        let query = record
+            .path
+            .split_once('?')
+            .filter(|_| record.graphql.is_some());
+        let query = query.map_or("", |(_, it)| it.split('#').next().unwrap_or(""));
         let is_answer = matches!(record.status, Some(200..=299 | 404 | 410));
         Some(Self {
             script: (is_answer && scripts::is_script(path)).then(|| percent_decode(path)),
@@ -568,6 +575,7 @@ impl Row {
             is_file: record.status == Some(101)
                 || matches!(request_kind(record), "script" | "static"),
             path: path.to_string(),
+            query: query_of_graphql(query),
             is_unfilled: has_unfilled_name(path),
             graphql: record.graphql.clone(),
             is_untold: record.graphql.is_none()
@@ -771,6 +779,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     // The path that GraphQL last went to at each origin in Scope, and the
     // operations of each origin.
     let mut asked_at: BTreeMap<String, (String, Uuid)> = BTreeMap::new();
+    let mut queries: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
     let (mut asked, mut untold) = (Asked::default(), Vec::new());
     // The newest request to each GraphQL.
     let mut graphql_at = HashMap::new();
@@ -805,7 +814,9 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
                 older.push((row.origin.clone(), id));
             }
             asked.add(&row.origin, &row.path, graphql);
-            graphql_at.insert((row.origin.clone(), row.path.clone()), id);
+            let at = (row.origin.clone(), row.path.clone());
+            queries.entry(at.clone()).or_default().insert(row.query);
+            graphql_at.insert(at, id);
             if row.in_scope {
                 asked_at.insert(row.origin.clone(), (row.path, id));
             }
@@ -817,6 +828,16 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             called.entry(key).or_default().insert(row.method);
         }
     }
+
+    // `/index.php?graphql` is an address, and `/graphql?op=Me` one of its requests.
+    let with_query = |origin: &str, path: &str| {
+        let queries = queries.get(&(origin.to_string(), path.to_string()));
+        let one = queries.filter(|it| it.len() == 1).and_then(|it| it.first());
+        match one.filter(|it| !it.is_empty()) {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_string(),
+        }
+    };
 
     // A path in a script is one of the page that has it, whatever host the
     // script is from, and another script can have asked for it.
@@ -870,7 +891,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             } else {
                 let origin = source.url.origin().ascii_serialization();
                 let path = asked_at.get(&origin).filter(|_| !source.script);
-                path.and_then(|(path, _)| source.url.join(path).ok())
+                path.and_then(|(path, _)| source.url.join(&with_query(&origin, path)).ok())
             };
             (*id, (page.clone(), script, graphql))
         })
@@ -1042,6 +1063,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
             partial = true;
             continue;
         };
+        let path = with_query(origin, path);
         let mut request = Described {
             path: path.clone(),
             body,
@@ -1051,7 +1073,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         endpoints.push(NotCalled {
             origin: origin.clone(),
             method: Some("POST".to_string()),
-            path: path.clone(),
+            path,
             operation: Some(operation),
             named_in: Some(id),
             named_in_sequence: Some(from[&id].0),
@@ -1079,7 +1101,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
 
 /// What of a query belongs to the address: `/index.php?graphql` is that of one,
 /// and what was asked for is not.
-fn query_of_graphql(query: &str) -> String {
+pub(crate) fn query_of_graphql(query: &str) -> String {
     let is_of_it = |pair: &&str| {
         let asks = ["query", "variables", "operationName", "extensions"];
         !pair.is_empty() && !asks.contains(&pair.split('=').next().unwrap_or(""))
@@ -1756,6 +1778,17 @@ mod tests {
             (&*list[0].path, &*list[0].request.as_ref().unwrap().path),
             (at, at)
         );
+        // What a script asks for goes there too.
+        let script = r#"const q = gql`query Orders { orders { id } }`;"#;
+        let mut app = answered("/app.js".into(), "text/javascript", script);
+        app.host = "shop.example.com".into();
+        session.store.insert(app).await;
+        let list = read(&session).await.endpoints;
+        let paths: Vec<_> = list
+            .iter()
+            .map(|it| (&*it.path, &*it.request.as_ref().unwrap().path))
+            .collect();
+        assert_eq!(paths, [(at, at); 2]);
         // Import suggests it, and the path alone where each request has its own.
         let suggested = graphql_address(&session).await.unwrap();
         assert_eq!(suggested, format!("{}{at}", list[0].origin));

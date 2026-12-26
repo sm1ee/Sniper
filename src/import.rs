@@ -293,6 +293,8 @@ fn base_address(text: &str) -> Option<Url> {
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
         return None;
     }
+    let query = crate::not_called::query_of_graphql(url.query().unwrap_or_default());
+    url.set_query(Some(&*query).filter(|it| !it.is_empty()));
     url.set_fragment(None);
     Some(url)
 }
@@ -749,6 +751,19 @@ mod tests {
         send("shop.json", &shop, at).await;
         let list = crate::not_called::read(&session).await.endpoints;
         assert!(list.iter().any(|it| it.path == "/index.php?graphql"));
+        // One that was given a wrong address first is put right by the next, and
+        // what somebody asked for there is no part of an address.
+        let at = "https://shop.example.com/index.php?tenant=7&query=%7Bme%7D&operationName=Me";
+        send("shop.json", &shop, at).await;
+        let list = crate::not_called::read(&session).await;
+        let there = list.endpoints.iter().map(|it| &*it.path);
+        let there: std::collections::BTreeSet<_> =
+            there.filter(|it| it.starts_with("/index")).collect();
+        assert_eq!(
+            there.into_iter().collect::<Vec<_>>(),
+            ["/index.php?tenant=7"]
+        );
+        assert_eq!(list.definitions.len(), 4);
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
     }

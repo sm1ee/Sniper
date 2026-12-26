@@ -94,7 +94,7 @@ pub(super) async fn add(session: &Arc<SessionContext>, new: Definition) -> anyho
         };
         let graphql = |of: &Definition| {
             let first = of.endpoints.first().filter(|it| it.by_field)?;
-            Some((first.origin.clone(), first.path().to_string()))
+            Some(first.address())
         };
         all.retain(|it| match (graphql(it), graphql(&new)) {
             (None, None) => it.name != new.name || origins(it) != origins(&new),

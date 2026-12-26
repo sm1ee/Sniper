@@ -4506,7 +4506,7 @@
         const source = String(row.named_in_url || "");
         const [address] = source.split(/[?#]/);
         // What GraphQL itself says of its operations is its schema.
-        const file = row.operation && address === row.origin + row.path ? "Schema" : address.split("/").pop() || "/";
+        const file = row.operation && address === row.origin + row.path.split("?")[0] ? "Schema" : address.split("/").pop() || "/";
         return `${row.origin === rows[at - 1]?.row.origin ? "" : `<h4 class="service-map-api-origin" title="${escape(row.origin)}">${escape(row.origin)}</h4>`}<button class="service-map-api-row service-map-not-called" type="button" title="Open in Replay" data-service-not-called="${index}" data-service-focus="not-called:${escape(JSON.stringify([row.origin, method, name]))}"><span class="service-map-method method-pill ${methodTone(method)}">${escape(method)}</span><span class="service-map-api-copy"><span title="${escape(name)}">${path}</span><small title="${escape(source)}">${escape(file)}</small></span><span class="service-map-api-count"><span class="service-map-chevron" aria-hidden="true">›</span></span></button>`;
       }).join("");
       const empty = state.notCalledError || (!state.notCalled ? "Reading the captured scripts…" : allHidden ? "No endpoints match"
