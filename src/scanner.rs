@@ -5070,6 +5070,8 @@ fn error_pattern_has_token_boundary(pattern: &str, body_lower: &str) -> bool {
         && after.is_none_or(|ch| !ch.is_ascii_alphanumeric())
 }
 
+/// Whether only the words "stack trace" are there, as in the title of an
+/// article, and nothing that a trace has.
 fn stack_trace_pattern_is_suppressed(body_lower: &str) -> bool {
     let Some(index) = body_lower.find("stack trace") else {
         return false;
@@ -5077,37 +5079,44 @@ fn stack_trace_pattern_is_suppressed(body_lower: &str) -> bool {
     let start = previous_char_boundary(body_lower, index.saturating_sub(32));
     let end = next_char_boundary(body_lower, (index + 96).min(body_lower.len()));
     let context = &body_lower[start..end];
-    [
-        "no stack trace",
-        "stack trace disabled",
-        "stack trace unavailable",
-        "stack trace not available",
-        "stack trace suppressed",
-        "stack trace hidden",
-        "stack trace omitted",
-        "stack trace redacted",
-    ]
-    .iter()
-    .any(|marker| context.contains(marker))
+    let is_shown = body_lower[index + "stack trace".len()..]
+        .trim_start_matches('"')
+        .starts_with(':')
+        || TRACE_MARKERS.iter().any(|marker| context.contains(marker));
+    !is_shown
+        || [
+            "no stack trace",
+            "stack trace disabled",
+            "stack trace unavailable",
+            "stack trace not available",
+            "stack trace suppressed",
+            "stack trace hidden",
+            "stack trace omitted",
+            "stack trace redacted",
+        ]
+        .iter()
+        .any(|marker| context.contains(marker))
 }
 
+const TRACE_MARKERS: &[&str] = &[
+    "exception",
+    "traceback",
+    "caused by",
+    "\n    at ",
+    "\n at ",
+    " in /",
+    ".php on line",
+    ".js:",
+    ".py:",
+    ".rb:",
+    ".java:",
+];
+
 fn internal_server_error_has_details(body_lower: &str) -> bool {
-    [
-        "exception",
-        "stack trace",
-        "traceback",
-        "caused by",
-        "\n    at ",
-        "\n at ",
-        " in /",
-        ".php on line",
-        ".js:",
-        ".py:",
-        ".rb:",
-        ".java:",
-    ]
-    .iter()
-    .any(|marker| body_lower.contains(marker))
+    body_lower.contains("stack trace")
+        || TRACE_MARKERS
+            .iter()
+            .any(|marker| body_lower.contains(marker))
 }
 
 fn sql_error_indicator_has_database_context(body_lower: &str) -> bool {
@@ -5128,6 +5137,9 @@ fn sql_error_indicator_has_database_context(body_lower: &str) -> bool {
     .any(|marker| body_lower.contains(marker))
 }
 
+/// Whether something is said of the database that a page names. An error page
+/// has "error" and "table" in it by itself, and a menu has "Connect", so those
+/// count beside the name alone.
 fn database_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool {
     let Some(index) = body_lower.find(pattern) else {
         return false;
@@ -5138,27 +5150,52 @@ fn database_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool {
         (index + pattern.len() + 128).min(body_lower.len()),
     );
     let context = &body_lower[start..end];
-    [
-        "error",
-        "exception",
-        "syntax",
-        "query",
-        "driver",
-        "odbc",
-        "jdbc",
-        "database",
-        "sqlstate",
-        "constraint",
-        "table",
-        "column",
-        "connect",
-        "connection",
-        "stack",
-        "trace",
-        "failed",
-    ]
-    .iter()
-    .any(|marker| context.contains(marker))
+    let (before, after) = (
+        &body_lower[start..index],
+        &body_lower[index + pattern.len()..end],
+    );
+    // `mysql_connect()`, or `SQLITE_CANTOPEN:`.
+    let is_of_its_api = after.starts_with('_')
+        && after
+            .trim_start_matches(|ch: char| ch.is_ascii_alphanumeric() || ch == '_')
+            .starts_with(['(', ':']);
+    is_of_its_api
+        || [
+            "exception",
+            "syntax",
+            "driver",
+            "odbc",
+            "jdbc",
+            "sqlstate",
+            "constraint",
+        ]
+        .iter()
+        .any(|marker| context.contains(marker))
+        || [
+            " error",
+            " query failed",
+            " connection error",
+            " connection failed",
+            " connection refused",
+            " connection to ",
+            " native client",
+            " server has gone away",
+            " server during query",
+            " server on '",
+            " server through socket",
+        ]
+        .iter()
+        .any(|marker| after.starts_with(marker))
+        || [
+            "failed to connect to ",
+            "unable to connect to ",
+            "not connect to ",
+            // "can't" and "couldn't", also with the quote as HTML writes it.
+            "t connect to ",
+            "error connecting to ",
+        ]
+        .iter()
+        .any(|marker| before.ends_with(marker))
 }
 
 fn framework_error_pattern_has_context(pattern: &str, body_lower: &str) -> bool {
@@ -16449,6 +16486,77 @@ mod tests {
         // A health check that says what is down is that, not a database's error.
         let health = r#"{"status":"DOWN","components":{"redis":{"status":"DOWN","details":{"error":"RedisConnectionException"}}}}"#;
         assert_eq!(titles(health, 503), ["Spring Boot Actuator health exposed"]);
+    }
+
+    #[test]
+    fn an_error_page_that_names_a_database_or_a_trace_shows_neither() {
+        let titles = |kind: &str, body: &str| -> Vec<String> {
+            let record = make_record(vec![], vec![("content-type", kind)], body, 404);
+            let found = findings_for_rule(&record, "error").into_iter();
+            found.map(|finding| finding.title).collect()
+        };
+        const HTML: &str = "text/html";
+        const JSON: &str = "application/json";
+        for (kind, body) in [
+            (
+                HTML,
+                "<nav><a>Connect a database</a><a>MySQL</a><a>MongoDB</a></nav><h1>Error 404</h1>",
+            ),
+            (HTML, "<li>PostgreSQL</li><li>Tables</li><li>Queries</li>"),
+            (
+                HTML,
+                "<li>SQLite</li><li>Redis connections</li><p>The page failed to load</p>",
+            ),
+            (HTML, "<p>Recent posts: How to connect to MySQL</p>"),
+            (
+                HTML,
+                "<p>Recent posts: <a>Understanding a stack trace</a></p>",
+            ),
+            (
+                JSON,
+                r#"{"status":404,"error":"Not Found","message":"No plugin named mysql"}"#,
+            ),
+            (JSON, r#"{"error":"not_found","table":"redis"}"#),
+        ] {
+            assert_eq!(titles(kind, body), Vec::<String>::new(), "{body}");
+        }
+        for (body, title) in [
+            ("MySQL error 1045 (28000)", "MySQL error disclosure"),
+            ("MySQL server has gone away", "MySQL error disclosure"),
+            (
+                "Warning: mysql_fetch_array() expects parameter 1",
+                "MySQL error disclosure",
+            ),
+            (
+                "Failed to connect to MySQL: (2002)",
+                "MySQL error disclosure",
+            ),
+            (
+                "Can't connect to local MySQL server through socket",
+                "MySQL error disclosure",
+            ),
+            ("SQLITE_ERROR: no such column: x", "SQLite error disclosure"),
+            (
+                "Could not connect to Redis at 127.0.0.1:6379",
+                "Redis error disclosure",
+            ),
+            (
+                "Redis connection to 127.0.0.1:6379 failed",
+                "Redis error disclosure",
+            ),
+            (
+                "org.postgresql.util.PSQLException: no such relation",
+                "PostgreSQL error disclosure",
+            ),
+            ("Stack trace:\n#0 main", "Stack trace disclosure"),
+            (
+                "<h2>Stack trace</h2><pre>NullPointerException",
+                "Stack trace disclosure",
+            ),
+        ] {
+            let title = format!("{title} in error response");
+            assert_eq!(titles("text/plain", body), [title], "{body}");
+        }
     }
 
     #[test]
