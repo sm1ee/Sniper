@@ -1,5 +1,7 @@
 # Sniper로 HTTP 디버깅하기
 
+<!-- {% raw %} so that Pages shows two braces as they are -->
+
 [English](../../guides/http-debugging.md) · **한국어** · [日本語](../../ja/guides/http-debugging.md) · [简体中文](../../zh-cn/guides/http-debugging.md) · [Español](../../es/guides/http-debugging.md)
 
 Sniper는 인터셉팅 프록시입니다. 이 문서는 클라이언트가 보낸 요청과 돌아온 응답을 보는 방법, 요청을 고쳐 보내고 결과를 비교하는 방법을 다룹니다. 데스크톱 UI와 `sniper-cli`는 실행 중인 같은 프로세스를 조작합니다.
@@ -126,7 +128,7 @@ CLI에서는 다음과 같이 실행합니다.
 
 #### 다시 열어도 로그인 유지하기
 
-브라우저마다 `<SNIPER_DATA_DIR>/browser-profiles/<browser>`에 프로필 하나를 둡니다. Sniper가 연 창에서 한 번 로그인하세요. 같은 데이터 디렉터리를 쓰고 `--fresh`를 주지 않으면 다음에 열 때도 로그인이 유지됩니다. Sniper는 다른 프로필의 로그인을 복사하지 않습니다. 사이트가 계속 로그인을 요구하면 열 때마다 `chrome://version`의 프로필 경로가 같은지 비교하세요.
+브라우저마다 `<SNIPER_DATA_DIR>/browser-profiles/<browser>`에 프로필 하나를 둡니다. Sniper가 연 창에서 한 번 로그인하세요. 같은 데이터 디렉터리를 쓰고 `--fresh`를 주지 않으면 다음에 열 때도 로그인이 유지됩니다. **Share sign-ins**를 켰을 때만 Sniper의 다른 프로필에서 로그인을 복사합니다. 사이트가 계속 로그인을 요구하면 열 때마다 `chrome://version`의 프로필 경로가 같은지 비교하세요.
 
 깨끗한 상태로 한 번만 테스트하려면 `--fresh`를 쓰세요. 저장된 프로필은 그대로 남습니다. 저장된 로그인을 지우려면 Sniper가 연 브라우저에서 사이트 데이터를 지웁니다. Sniper에는 초기화 기능이 따로 없습니다. 로그인 요구가 반복된다고 해서 사이트 데이터나 Aside의 비밀번호 보관함을 지우지는 마세요.
 
@@ -233,7 +235,7 @@ UI에서는 요청이나 응답에서 4~200자인 값을 선택하고 우클릭 
 
 ## 파일 가져오기
 
-HTTP의 **⋯ ▸ Import…**는 HAR 파일이나 Burp의 **Save items** 파일(XML, 최대 64 MiB)에서 요청을 가져옵니다. 요청마다 행이 하나 생기고, 원래 시각과 `Imported` 메모가 붙습니다. Findings, Map, 검색은 캡처한 요청과 똑같이 동작합니다. 응답이 없는 항목은 응답 없는 행이 되고, 읽지 못한 항목은 메시지에 개수로 나옵니다. 네트워크로는 아무것도 보내지 않습니다. CLI에서는 다음과 같이 가져오며, `--dry-run`을 쓰면 무엇이 들어올지 먼저 볼 수 있습니다.
+HTTP의 **⋯ ▸ Import…**는 HAR 파일이나 Burp의 **Save items** 파일(XML)에서 최대 64 MiB까지 요청을 가져옵니다. 요청마다 행이 하나 생기고, 원래 시각과 `Imported` 메모가 붙습니다. Findings, Map, 검색은 캡처한 요청과 똑같이 동작합니다. 응답이 없는 항목은 응답 없는 행이 되고, 읽지 못한 항목은 메시지에 개수로 나옵니다. 네트워크로는 아무것도 보내지 않습니다. CLI에서는 다음과 같이 가져오며, `--dry-run`을 쓰면 무엇이 들어올지 먼저 볼 수 있습니다.
 
 ```bash
 ./target/release/sniper-cli --api http://127.0.0.1:18901 capture http import traffic.har --yes
@@ -254,7 +256,7 @@ UI에서 행을 누르면 상세 패널이 열립니다. CLI에서는 다음과 
 
 결과에는 `method`, `scheme`, `host`, `path`, `status`, `duration_ms`와 `request`, `response` 객체가 있습니다. 두 객체에는 각각 `headers`, `body_preview`, `body_size`, `body_encoding`, `content_type`, `preview_truncated`가 있습니다.
 
-멤버가 여러 개인 gzip 본문은 전체를 한 번에 풉니다. 멤버가 손상되었거나 푼 결과가 한도인 16 MiB를 넘으면 일부만 보여 주지 않고 인코딩된 바이트를 그대로 둡니다. `body_size`는 전송된 크기이고, 본문을 풀면 `decoded_body_size`와 `content_decoded`가 추가됩니다. 이 방식이 들어오기 전에 캡처한 요청은 예전 미리보기를 그대로 씁니다. 나머지를 보려면 트래픽을 다시 캡처하세요.
+멤버가 여러 개인 gzip 본문은 전체를 한 번에 풉니다. 멤버가 손상되었거나 푼 결과가 한도인 16 MiB를 넘으면 일부만 보여 주지 않고 인코딩된 바이트를 그대로 둡니다. `body_size`는 전송된 크기이고, 본문을 풀면 `decoded_body_size`와 `content_decoded`가 추가됩니다. 0.3.3보다 오래된 버전에서 캡처한 요청은 예전 미리보기를 그대로 씁니다. 나머지를 보려면 트래픽을 다시 캡처하세요.
 
 ## 두 응답 비교하기
 
@@ -556,8 +558,10 @@ OAST가 켜져 있을 때(**Capture ▸ Settings ▸ OAST**) Replay나 Fuzzer에
 - 인증서를 피닝한 앱은 Sniper의 루트를 거부합니다. **Capture ▸ Settings**의 **TLS passthrough**에 호스트를 추가하면 트래픽을 읽지 않고 통과시킵니다. IP 주소로 접속하는 클라이언트도 TLS에서 요청하는 이름으로 판단합니다. 목록에 IP 주소를 넣으면 그 주소의 모든 이름이 통과합니다. Sniper가 터널을 읽지 않으므로 **Out of scope**에 있는 이름도 통과합니다. HTTP 기록의 요청 수 옆에 있는 **hosts not read**는 앱이 인증서를 거부했거나 연결을 끊은 호스트를 보여 주며, 버튼으로 하나씩 통과시킬 수 있습니다. `sniper-cli capture http unread`도 같은 목록을 출력합니다.
 - MITM은 클라이언트와 HTTP/1.1로 통신합니다. gRPC 클라이언트처럼 HTTP/2만 제시하는 클라이언트는 예외입니다. 따라서 브라우저의 HTTP/2 문제를 디버깅하는 데는 맞지 않습니다.
 - CLI로 할 수 있는 일은 `sniper-cli manifest`에 나옵니다. 기록의 In scope 버튼과 Tools 탭은 여기에 없습니다.
-- Findings는 이미 지나간 트래픽을 패시브로 점검한 결과입니다. 스스로 대상을 크롤링하거나 탐색하지 않습니다. 문제는 호스트, 엔드포인트, 값마다 한 번만 나오고, 처음 드러난 요청으로 연결됩니다.
+- 패시브 점검의 Findings는 이미 지나간 트래픽에서만 나옵니다. 스스로 대상을 크롤링하거나 탐색하지 않습니다. 문제는 호스트, 엔드포인트, 값마다 한 번만 나오고, 처음 드러난 요청으로 연결됩니다.
 
 ## 정리하기
 
 임시 인스턴스를 멈추고 그 `SNIPER_DATA_DIR`을 지웁니다. 캡처, 루트 CA, 세션 파일이 모두 그 안에 있습니다. 이 디렉터리 밖에 쓰는 명령도 있습니다. `sniper-cli skills install`은 Claude와 Codex의 스킬 디렉터리에 쓰고, `SNIPER_INSTALL_CLI_PATH=1`은 셸 프로필을 고칩니다.
+
+<!-- {% endraw %} -->
