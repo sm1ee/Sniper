@@ -1019,6 +1019,12 @@ pub(crate) async fn send_replay_at_once(
             ));
         }
     }
+    // The task it runs in is the API's, and outlives the last save. Cut before
+    // that, it leaves a row.
+    let (abort, registration) = AbortHandle::new_pair();
+    let send_id = Uuid::new_v4();
+    remember_proxy_connection(send_id, ConnectionOwner::OwnSend, abort);
+    let _listed = ForgetsConnection(send_id);
     let exchange = execute_http_exchange(
         state.clone(),
         session.clone(),
@@ -1040,8 +1046,10 @@ pub(crate) async fn send_replay_at_once(
         None,
         None,
         as_written,
-    )
-    .await;
+    );
+    let exchange = Abortable::new(exchange, registration)
+        .await
+        .map_err(|_| ReplaySendError::without_record(anyhow!(SEND_STOPPED_BEFORE_ANSWER_NOTE)))?;
 
     let mut record = exchange.record.clone();
     if let Some(sent_to) = sent_to {
@@ -11182,6 +11190,8 @@ enum ConnectionOwner {
     SessionPort(Uuid),
     /// A long-running task of this session: a tunnel, a relay, post-capture work.
     SessionTask(Uuid),
+    /// What Sniper itself sends. No listener carries it, so only a shutdown cuts it.
+    OwnSend,
 }
 
 static ACTIVE_PROXY_CONNECTIONS: LazyLock<Mutex<HashMap<Uuid, (ConnectionOwner, AbortHandle)>>> =
@@ -18153,6 +18163,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!((row.status, row.host.as_str()), (None, place.as_str()));
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Nothing else ends it before the last save: it runs in the API's own task.
+    #[tokio::test]
+    async fn a_send_that_a_shutdown_cuts_leaves_a_row() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (state, data_dir) = test_proxy_state("send-cut-by-shutdown");
+        let mut request = editable_request(&listener.local_addr().unwrap().to_string());
+        request.scheme = "http".to_string();
+        let sending = state.clone();
+        let send = tokio::spawn(async move {
+            super::send_replay_request(sending, request, None, None, None).await
+        });
+        // The server has the request and never answers.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let taken = tokio::io::AsyncReadExt::read(&mut socket, &mut [0u8; 4096]).await;
+        assert!(taken.unwrap() > 0);
+
+        drain_proxy_connections(Duration::from_secs(1)).await;
+
+        let rows = state.session().await.store.snapshot(None).await;
+        let kept: Vec<_> = rows
+            .iter()
+            .map(|row| (row.status, &row.notes[..]))
+            .collect();
+        let [(None, [.., note])] = kept[..] else {
+            panic!("not the one row: {kept:?}");
+        };
+        assert_eq!(note, SEND_STOPPED_BEFORE_ANSWER_NOTE);
+        assert!(send.await.unwrap().is_err());
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
