@@ -59,6 +59,7 @@ test('every map toolbar control uses the standard compact toolbar sizing, and Re
   assert.match(html, /<button class="secondary-action service-map-reload hidden" id="serviceMapRefresh"[^>]*>Reload<\/button>/);
   assert.match(html, /<button class="scope-pill" id="serviceMapScopeOnly" type="button" aria-pressed="false"[^>]*>In scope<\/button>/);
   assert.ok(html.indexOf('id="serviceMapSearch"') < html.indexOf('id="serviceMapScopeOnly"') && html.indexOf('id="serviceMapScopeOnly"') < html.indexOf('id="serviceMapFilterButton"'), 'search, scope and filter sit together, as in HTTP history');
+  assert.match(html, /id="serviceMapSearch" type="search" placeholder="Search hosts"/, 'the paths have a field of their own, under it in APIs');
   const [, selectors, compact] = css.match(/\.service-map-toolbar :is\(([^)]+)\) \{([^}]+)\}/) || [];
   const standard = css.match(/\.toolbar-actions \.secondary-action \{([^}]+)\}/)?.[1];
   assert.ok(compact); assert.ok(standard);
