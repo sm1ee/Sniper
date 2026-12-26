@@ -131,6 +131,33 @@ const CHECK_INPUTS: &str = "/api/access/inputs";
 const CHECK_INPUTS_ASKS: &str = "Confirm that it goes out again and again.";
 const CHECK_INPUTS_CAN_CHANGE: &str = "Add --can-change to send it.";
 
+#[derive(Debug, Clone, Args, Serialize)]
+struct FindingGuessArgs {
+    /// The request, by its ID or its number in HTTP history
+    #[arg(long, value_name = "ID_OR_NUMBER")]
+    request: String,
+    /// Where the names go
+    #[arg(long = "in", value_parser = ["query", "headers"], default_value = "query")]
+    #[serde(rename = "in")]
+    part: String,
+    #[arg(long)]
+    session_id: Option<Uuid>,
+    /// From --dry-run, which everywhere else asks Sniper nothing.
+    #[arg(skip)]
+    dry_run: bool,
+}
+
+impl FindingGuessArgs {
+    fn body(&self, session_id: Option<Uuid>) -> Value {
+        json!({
+            "session_id": session_id, "request": self.request, "in": self.part,
+            "preview": self.dry_run,
+        })
+    }
+}
+
+const GUESS_PARAMETERS: &str = "/api/access/params";
+
 /// How `Plan::refuses` in src/recheck.rs ends for a person.
 const RETEST_ASKS: &str = "Confirm that it goes out once more.";
 const RETEST_ONCE: &str = "Add --once to send it once.";
@@ -546,6 +573,9 @@ enum FindingsCommand {
     /// Send harmless signs in each value of one request, and list the values
     /// that the server stumbles over. With --dry-run, count the requests.
     CheckInputs(FindingCheckInputsArgs),
+    /// Send names in one GET or HEAD that nothing shows it takes, and list
+    /// those that do something. With --dry-run, count the requests.
+    GuessParameters(FindingGuessArgs),
     /// Take a finding out of the list. A rescan does not bring it back.
     Hide(SessionItemIdArgs),
     /// Put a hidden finding back into the list.
@@ -5432,7 +5462,7 @@ macro_rules! impl_op_names {
 }
 
 impl_op_names! {
-    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Retest => "findings.retest", CheckInputs => "findings.check_inputs", Hide => "findings.hide", Unhide => "findings.unhide" };
+    FindingsCommand => { List => "findings.list", Get => "findings.get", Count => "findings.count", Report => "findings.report", Retest => "findings.retest", CheckInputs => "findings.check_inputs", GuessParameters => "findings.guess_parameters", Hide => "findings.hide", Unhide => "findings.unhide" };
     EventLogCommand => { List => "event_log.list" };
     ReplayCommand => {
         List => "replay.list", Open => "replay.open", Update => "replay.update",
@@ -5511,6 +5541,7 @@ fn manifest_operations() -> Vec<CliOperationSpec> {
         ("findings.report", "findings report <uuid>...", "Write findings up as a report in Markdown, ready to paste into a bug bounty program: severity, host and path, what the finding says, the raw request, the part of the response that shows it, and what the last retest said. Values that sign in are replaced with [hidden]. The command prints the Markdown; call returns it as a string. At most 100 findings. Omitted session_id pins the active session.", Read, false, &["ids"], vec![json!({"ids":["00000000-0000-0000-0000-000000000000"]})]);
         ("findings.retest", "findings retest --id <uuid>", "Send the requests of a finding again and say whether it is still there. For a finding the agent wrote with a control request: the attack goes out three times and the control once, and Sniper judges the answers by the condition the finding has. A request that can change something, such as a POST, goes out once and only with once. `says` is the result in words, `result` one of still_there, not_reproduced, gone, control_same and signed_out. Exits 0 whatever the result.", Write, true, &["id"], vec![json!({"id":"00000000-0000-0000-0000-000000000000"})]);
         ("findings.check_inputs", "findings check-inputs --request <id or number>", "Send harmless signs in the values of one request of HTTP, and tell which value the server stumbles over: a quote, a double quote and a backslash (each beside two of it), /0 and /1 behind a number, a comment, ../ in an id, a sum in the marks of a template, and signs that a page has to escape. The values are those of the query, of a form and of JSON, and the ids of the path; what signs in, passwords and tokens against forgery are left out. It writes a finding only where the answers differ in the same way each time, and in doubt none. `says` is the result in words. values has each one with came: `reacts` (`finding` is its id, for findings.get), `nothing` or `unclear`. At most 16 requests for a value and 3 more, for at most 10 values, one after the other; a 429 or 503 ends it. The host has to be in Scope. A request that can change data, such as a POST, goes out only with can_change. dry_run names the values and counts the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12})]);
+        ("findings.guess_parameters", "findings guess-parameters --request <id or number>", "Find parameters that a GET or HEAD of HTTP takes and no page, script or answer shows, such as debug or include_deleted. Names of the session go first (parameters of its other endpoints, fields of its JSON answers), then a list of Sniper's own. Many go out in one request, each with a random value, and a group that is answered in another way is halved until one name is left; that one has to do the same three times, with a made-up name beside it that does nothing. in is `query` (the default) or `headers`, which puts a random name in each address so that no cache gives the answer to others. `says` is the result in words. values has each name that did something, with came: `changes` (another answer), `comes_back` (its value stands in the answer) or `unclear`, and `request` as its row in HTTP. What was found is one Info finding of the endpoint (`finding`), which a second run replaces. Names that sign in, and those that say what to do, such as delete, are left out. A 429 or 503 ends it. The host has to be in Scope. dry_run counts the names and the requests (`usual` and at most `planned`), and sends nothing.", Write, true, &["request"], vec![json!({"request":12,"dry_run":true}), json!({"request":12}), json!({"request":12,"in":"headers"})]);
         ("event_log.list", "event-log list", "List newest stored session event messages, which can contain sensitive metadata. Defaults to 100; limit-only, not cursor pagination. Omitted session_id pins the active session.", Read, false, &[], vec![json!({"limit":20})]);
         ("capture.browser.list", "capture browser list", "List the browsers Sniper knows on this platform: whether each is installed, how an agent drives it, what that driver offers, and what is missing. `default` marks the one that opens when none is named; `preferred` marks the one the user saved; `install_url` is where to download one that is missing.", Read, false, &[], vec![json!({})]);
         ("capture.browser.open", "capture browser open", "Open a browser already wired to this Sniper: proxy set, CA trusted, persistent Sniper profile. With no browser named it opens the saved default, else ego, Aside or BrowserOS neo when installed, else Chrome or another Chromium-family browser, so read `control` rather than assume a DevTools endpoint. Pass agent to get a `control` an agent can drive it with. Pass session_id to open it for a session of your own: it goes through that session's own port, opened if it is closed, and has a browser profile of its own; Aside is not opened that way. `color` and `color_name` say the colour the window wears, so the person can be told which window it is; `sign_ins_copied` says it started with sign-ins of Sniper's other browsers of the same kind.", Write, false, &[], vec![json!({"browser":"auto","agent":true})]);
@@ -8353,6 +8384,16 @@ fn input_schema(operation: &str, required_fields: &[&'static str]) -> Value {
             properties.insert(name.into(), schema);
         }
     }
+    if operation == "findings.guess_parameters" {
+        for (name, schema) in [
+            ("request", json!({"type":["string","integer"],"description":"The GET or HEAD, by its number in HTTP history or its ID."})),
+            ("in", json!({"type":"string","enum":["query","headers"],"default":"query","description":"Where the names go."})),
+            ("dry_run", json!({"type":"boolean","default":false,"description":"Count the names and the requests, and send nothing."})),
+            ("session_id", legacy_uuid_input_schema(true, "Work in this session without switching it; omitted or null pins the active session.")),
+        ] {
+            properties.insert(name.into(), schema);
+        }
+    }
     if operation == "findings.retest" {
         properties.insert("once".into(), json!({
             "type":"boolean",
@@ -8452,6 +8493,7 @@ fn call_allowed_fields(operation: &str) -> Option<Vec<&'static str>> {
         "findings.report" => "ids session_id",
         "findings.retest" => "id session_id once",
         "findings.check_inputs" => "request session_id can_change dry_run",
+        "findings.guess_parameters" => "request in session_id dry_run",
         "scanner.config.get" | "scanner.custom.list" => "session_id",
         "scanner.config.set_enabled" => "session_id enabled",
         "scanner.builtin.set_enabled" => "session_id id enabled",
@@ -8615,6 +8657,7 @@ fn command_input_preview(command: &Command) -> Value {
             FindingsCommand::Report(args) => json_preview(args),
             FindingsCommand::Retest(args) => json_preview(args),
             FindingsCommand::CheckInputs(args) => json_preview(args),
+            FindingsCommand::GuessParameters(args) => json_preview(args),
             FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => json_preview(args),
         },
         Command::EventLog {
@@ -9568,6 +9611,9 @@ fn findings_api_preview(command: &FindingsCommand) -> Value {
         FindingsCommand::CheckInputs(args) => {
             return api_preview("POST", CHECK_INPUTS, Some(args.body(args.session_id)))
         }
+        FindingsCommand::GuessParameters(args) => {
+            return api_preview("POST", GUESS_PARAMETERS, Some(args.body(args.session_id)))
+        }
         FindingsCommand::Hide(args) | FindingsCommand::Unhide(args) => {
             let hidden = matches!(command, FindingsCommand::Hide(_));
             let body = finding_hide_body(args.id, args.session_id, hidden);
@@ -9720,6 +9766,7 @@ fn dry_run_notes(command: &Command) -> Vec<&'static str> {
             | "tcp.replay"
             | "findings.retest"
             | "findings.check_inputs"
+            | "findings.guess_parameters"
     ) {
         notes.push("This operation may send traffic; failed sends should not be retried blindly.");
     }
@@ -10525,6 +10572,21 @@ fn command_from_operation_input(operation: &str, input: &Value) -> Result<Comman
                     },
                     session_id: call_optional(operation, input, "session_id")?,
                     can_change: call_bool(operation, input, "can_change")?,
+                    dry_run: call_bool(operation, input, "dry_run")?,
+                }),
+            }
+        }
+        "findings.guess_parameters" => {
+            let request: Value = call_required(operation, input, "request")?;
+            Command::Findings {
+                command: FindingsCommand::GuessParameters(FindingGuessArgs {
+                    request: match request.as_str() {
+                        Some(id) => id.to_string(),
+                        None => request.to_string(),
+                    },
+                    part: call_optional(operation, input, "in")?
+                        .unwrap_or_else(|| "query".to_string()),
+                    session_id: call_optional(operation, input, "session_id")?,
                     dry_run: call_bool(operation, input, "dry_run")?,
                 }),
             }
@@ -11831,7 +11893,9 @@ async fn run(cli: Cli) -> Result<()> {
                 | AccessCommand::Around(AccessAroundArgs { dry_run: asked, .. }),
         }
         | Command::Findings {
-            command: FindingsCommand::CheckInputs(FindingCheckInputsArgs { dry_run: asked, .. }),
+            command:
+                FindingsCommand::CheckInputs(FindingCheckInputsArgs { dry_run: asked, .. })
+                | FindingsCommand::GuessParameters(FindingGuessArgs { dry_run: asked, .. }),
         }
         | Command::Capture {
             command:
@@ -18362,6 +18426,12 @@ async fn handle_findings(api: ApiClient, command: FindingsCommand) -> Result<()>
                 }
             })?;
             print_session_read_json(&checked, session_id)
+        }
+        FindingsCommand::GuessParameters(args) => {
+            let session_id = pinned_read_session_id(&api, args.session_id).await?;
+            let body = args.body(Some(session_id));
+            let guessed: Value = api.post_json_long(GUESS_PARAMETERS, &body).await?;
+            print_session_read_json(&guessed, session_id)
         }
         FindingsCommand::Hide(ref args) | FindingsCommand::Unhide(ref args) => {
             let session_id = pinned_read_session_id(&api, args.session_id).await?;
@@ -27317,6 +27387,40 @@ mod tests {
             );
             assert!(plan["notes"].to_string().contains("may send traffic"));
         }
+    }
+
+    #[test]
+    fn guessed_parameters_go_where_they_are_asked_for() {
+        let id = "22222222-2222-2222-2222-222222222222";
+        for (args, more, part) in [
+            (vec!["--request", "12"], json!({"request":12}), "query"),
+            (
+                vec!["--request", id, "--in", "headers"],
+                json!({"request":id,"in":"headers"}),
+                "headers",
+            ),
+        ] {
+            let argv = ["sniper-cli", "findings", "guess-parameters"];
+            let argv = argv.into_iter().chain(["--session-id", id]);
+            let direct = Cli::try_parse_from(argv.chain(args.clone())).unwrap();
+            let mut input = more;
+            input["session_id"] = json!(id);
+            let call = command_from_operation_input("findings.guess_parameters", &input).unwrap();
+            assert_eq!(
+                command_input_preview(&direct.command),
+                command_input_preview(&call)
+            );
+            assert!(call.requires_confirmation());
+            let plan = dry_run_command(&call).unwrap();
+            assert_eq!(plan["api"]["path"], "/api/access/params");
+            assert_eq!(
+                plan["api"]["body"],
+                json!({"session_id":id,"request":args[1],"in":part,"preview":false})
+            );
+            assert!(plan["notes"].to_string().contains("may send traffic"));
+        }
+        let body = ["sniper-cli", "findings", "guess-parameters", "--request"];
+        assert!(Cli::try_parse_from(body.into_iter().chain(["1", "--in", "body"])).is_err());
     }
 
     // --dry-run has the server read the file, so it has to reach it.
