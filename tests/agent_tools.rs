@@ -5149,6 +5149,17 @@ async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
             "does not take `session_id`",
         ),
         // It says how to go on, in the names that this tool has.
+        ("scope.get", json!({ "session_id": "x" }), "takes no fields"),
+        (
+            "capture.auto_replace.set",
+            json!({ "content": "[]" }),
+            "give `content` beside `input`, not in it",
+        ),
+        (
+            "capture.intercept.forward",
+            json!({ "id": Uuid::new_v4(), "content": "GET / HTTP/1.1" }),
+            "give `content` beside `input`, not in it",
+        ),
         (
             "access.check",
             json!({}),

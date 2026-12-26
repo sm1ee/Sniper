@@ -1161,6 +1161,12 @@ impl Tools {
         let mut input = action.input;
         let taken = fields(&spec);
         if let Some(name) = input.keys().find(|name| !taken.contains(name)) {
+            if name == "content" && takes_content(operation).is_some() {
+                bail!("give `content` beside `input`, not in it");
+            }
+            if taken.is_empty() {
+                bail!("{operation} does not take `{name}`: it takes no fields");
+            }
             bail!(
                 "{operation} does not take `{name}` here. It takes: {}",
                 taken.join(", ")
