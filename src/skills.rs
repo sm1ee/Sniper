@@ -506,6 +506,22 @@ mod tests {
         assert!(mutation_examples > 0);
     }
 
+    // Claude Code and Codex read past a mistake here, and `npx skills` skips the
+    // skill: `: ` in a value without quotes is one.
+    #[test]
+    fn packaged_skills_start_with_valid_yaml() {
+        for template in [super::CODEX_SKILL_TEMPLATE, super::CLAUDE_SKILL_TEMPLATE] {
+            let template = template.replace("\r\n", "\n");
+            let head = template.strip_prefix("---\n").unwrap();
+            let (head, _) = head.split_once("\n---\n").unwrap();
+            let head: serde_json::Value = serde_saphyr::from_str(head).unwrap();
+            assert_eq!(head["name"], super::SKILL_NAME);
+            // The most that a description may have.
+            let length = head["description"].as_str().unwrap().chars().count();
+            assert!((1..=1024).contains(&length), "{length}");
+        }
+    }
+
     #[test]
     fn packaged_skill_maintenance_guidance_stays_in_sync() {
         fn maintenance(template: &str) -> String {

@@ -1,6 +1,6 @@
 ---
 name: sniper-operator
-description: Inspect captured HTTP/HTTPS traffic and debug APIs through a local Sniper proxy with sniper-cli. Covers captured requests and responses, replay with changes, holding and editing live traffic, TCP and UDP relay connections, scope, saved sign-ins, checking which other accounts get an endpoint's data, authorized Recon endpoint discovery, fuzzer runs, WebSocket frames, match-replace rules, tags and notes, session switching, and opening a browser wired to Sniper (ego lite, Aside, BrowserOS neo, Chrome): open it here first, then drive it with ego-browser. Not for routing LLM API calls or hosting a reverse proxy.
+description: "Inspect captured HTTP/HTTPS traffic and debug APIs through a local Sniper proxy with sniper-cli. Covers captured requests and responses, replay with changes, holding and editing live traffic, TCP and UDP relay connections, scope, saved sign-ins, checking which other accounts get an endpoint's data, authorized Recon endpoint discovery, fuzzer runs, WebSocket frames, match-replace rules, tags and notes, session switching, and opening a browser wired to Sniper (ego lite, Aside, BrowserOS neo, Chrome): open it here first, then drive it with ego-browser. Not for routing LLM API calls or hosting a reverse proxy."
 ---
 
 # Sniper Operator
