@@ -13,8 +13,9 @@ the new body file and its in-memory offsets together.
   quarters of it is still in use.
 - A save after a delete puts spaces in that copy for every line without a row, the
   earlier lines of a row too, before the swap. The other lines stay where they
-  are. Where the disk can share the blocks of a copy, as APFS does, it writes
-  little more than those lines and the cache.
+  are. With no new row since the last save, the cache is such a copy too. Where the
+  disk can share the blocks of a copy, as APFS does, little more than those lines
+  is written.
 - A record changed since capture keeps its newer body. An annotation-only edit
   keeps its annotations and adopts the moved body.
 - Cancelling a save waiter neither stops a running writer nor frees its lock.

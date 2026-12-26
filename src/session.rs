@@ -4948,6 +4948,7 @@ fn append_transactions(
     let storage_dir = path
         .parent()
         .context("the transactions file has no directory")?;
+    let only_deleted = locators.len() == entries.len();
     let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
     let temp = TempJsonFile::new(tmp_path.clone());
     // On APFS and some others the copy shares its blocks with the file.
@@ -4998,20 +4999,98 @@ fn append_transactions(
     if copied != bytes {
         bail!("the copy of the transactions file has another length");
     }
-    write_transactions_meta_of(
-        &tmp_path,
-        bytes,
-        storage_dir.join(TRANSACTIONS_NEXT_META_FILE),
-        entries
-            .iter()
-            .map(|(record, _)| (record, locators[&record.id])),
-    )?;
+    let next_meta = storage_dir.join(TRANSACTIONS_NEXT_META_FILE);
+    let header = TransactionsMetaHeader {
+        source_len: bytes,
+        records: entries.len(),
+        source_written: last_written(&tmp_path),
+    };
+    let copied = only_deleted
+        && copy_transactions_meta(storage_dir, len, &header, &next_meta, &locators)
+            .inspect_err(|error| warn!(?error, "writing the transaction metadata anew"))
+            .is_ok();
+    if !copied {
+        write_transactions_meta_of(
+            &tmp_path,
+            bytes,
+            next_meta,
+            entries
+                .iter()
+                .map(|(record, _)| (record, locators[&record.id])),
+        )?;
+    }
     Ok(PreparedTransactionsFile {
         temp: Some(temp),
         locators,
         metadata: None,
         bytes,
     })
+}
+
+/// Writes to `path` the metadata for a transactions file that only lost lines: a
+/// copy of what there is for the file of `source_len` bytes, blanked as that file
+/// is. It is a hundred megabytes for 100,000 rows.
+fn copy_transactions_meta(
+    storage_dir: &Path,
+    source_len: u64,
+    header: &TransactionsMetaHeader,
+    path: &Path,
+    locators: &HashMap<Uuid, BodyLocator>,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Line {
+        #[serde(rename = "o")]
+        offset: u64,
+    }
+    let source_written = last_written(&transactions_path(storage_dir));
+    let current = transactions_meta_paths(storage_dir)
+        .into_iter()
+        .find(|path| {
+            read_transactions_meta_header(path).is_some_and(|it| {
+                it.source_len == source_len && it.source_written == source_written
+            })
+        })
+        .context("no metadata fits the transactions file")?;
+    let offsets: HashSet<u64> = locators.values().map(|line| line.offset).collect();
+    let mut reader = BufReader::with_capacity(1 << 20, fs::File::open(&current)?);
+    let mut line = Vec::new();
+    let mut len = reader.read_until(b'\n', &mut line)? as u64;
+    let mut kept = vec![BodyLocator {
+        offset: 0,
+        len: u32::try_from(len)?.saturating_sub(1),
+    }];
+    let mut first = serde_json::to_vec(header)?;
+    // Spaces after it are no part of the JSON.
+    anyhow::ensure!(first.len() < line.len(), "a longer first line has no room");
+    first.resize(line.len() - 1, b' ');
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        let row = trim_ascii_whitespace(&line);
+        if !row.is_empty() && offsets.contains(&serde_json::from_slice::<Line>(row)?.offset) {
+            kept.push(BodyLocator {
+                offset: len,
+                len: u32::try_from(read)? - 1,
+            });
+        }
+        len += read as u64;
+    }
+    anyhow::ensure!(kept.len() == header.records + 1, "a row has no metadata");
+    replace_file_finalizing(
+        path,
+        |tmp_path| {
+            anyhow::ensure!(fs::copy(&current, tmp_path)? == len, "it was changed");
+            blank_other_lines(tmp_path, len, kept)?;
+            let mut file = fs::OpenOptions::new().write(true).open(tmp_path)?;
+            file.write_all(&first)?;
+            Ok(file)
+        },
+        finalize_json,
+    )
+    .map_err(|failure| failure.error)
 }
 
 /// Puts spaces for all but the lines at `kept`, which stay where they are. A load
@@ -14352,6 +14431,31 @@ mod tests {
             assert_eq!(whole_rows(&session).await, rows);
             let read = super::read_transactions_file(&dir).unwrap();
             assert_eq!(read.len(), rows.len());
+        }
+
+        // Where nothing but deletes came, the metadata is a copy as well.
+        let meta = || std::fs::read(super::transactions_meta_path(&dir)).unwrap();
+        for deleted in [35, 9] {
+            let before = meta().len();
+            let rows = session.store.snapshot(None).await;
+            let row = rows.iter().find(|row| row.path == format!("/{deleted}"));
+            let row_id = row.unwrap().id;
+            session.store.delete_ids(&[row_id]).await.unwrap();
+            session.persist().await.unwrap();
+            assert_eq!(meta().len(), before, "the metadata was written anew");
+            assert!(!has(&meta(), &row_id.to_string()));
+            let listed = |rows: Vec<(TransactionRecord, super::BodyLocator)>| {
+                rows.into_iter()
+                    .map(|(mut row, at)| {
+                        crate::store::strip_transaction_bodies(&mut row);
+                        (serde_json::to_string(&row).unwrap(), at)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                listed(super::read_transactions_meta(&dir).unwrap()),
+                listed(super::read_transactions_file(&dir).unwrap())
+            );
         }
 
         // With more than a quarter of it blank, the file is written anew.
