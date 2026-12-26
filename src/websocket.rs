@@ -6,7 +6,7 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, RwLock, RwLockWriteGuard};
 use uuid::Uuid;
 
 use crate::agent::hidden::Unseen;
@@ -25,6 +25,9 @@ pub struct WebSocketStore {
     max_entries: usize,
     max_frames_per_session: usize,
     inner: RwLock<WebSocketStoreInner>,
+    /// Another number for each change of `inner`: a full save writes the records
+    /// when the file has them with another one.
+    revision: AtomicU64,
     events: broadcast::Sender<WebSocketSessionSummary>,
     retention_events: broadcast::Sender<()>,
     next_sequence: AtomicU64,
@@ -187,10 +190,23 @@ impl WebSocketStore {
             max_entries,
             max_frames_per_session,
             inner: RwLock::new(inner),
+            revision: AtomicU64::new(0),
             events,
             retention_events,
             next_sequence: AtomicU64::new(max_sequence.saturating_add(1)),
         }
+    }
+
+    /// Read it before the records: a change in between is then saved again, not
+    /// taken for saved.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(AtomicOrdering::Acquire)
+    }
+
+    async fn inner_to_change(&self) -> RwLockWriteGuard<'_, WebSocketStoreInner> {
+        let inner = self.inner.write().await;
+        self.revision.fetch_add(1, AtomicOrdering::Release);
+        inner
     }
 
     /// Gives a record that has no number the next one, as `open` does.
@@ -213,7 +229,7 @@ impl WebSocketStore {
         let started_at = session.started_at;
         let id = session.id;
         let entry = WebSocketSessionEntry::from(session);
-        let mut inner = self.inner.write().await;
+        let mut inner = self.inner_to_change().await;
         remove_ordered_session(&mut inner, id);
         if inner.started_at_desc_ordered {
             inner.started_at_desc_ordered = inner
@@ -237,7 +253,7 @@ impl WebSocketStore {
     }
 
     pub async fn append_frame(&self, id: Uuid, frame: WebSocketFrameRecord) -> bool {
-        let mut inner = self.inner.write().await;
+        let mut inner = self.inner_to_change().await;
         if let Some(session) = inner.sessions.get_mut(&id) {
             let next_frame_count = frame.index.saturating_add(1);
             session.frames.push_back(frame);
@@ -264,7 +280,7 @@ impl WebSocketStore {
         duration_ms: u64,
         note: Option<String>,
     ) -> bool {
-        let mut inner = self.inner.write().await;
+        let mut inner = self.inner_to_change().await;
         if let Some(session) = inner.sessions.get_mut(&id) {
             session.closed_at = Some(closed_at);
             session.duration_ms = Some(duration_ms);
@@ -479,7 +495,7 @@ impl WebSocketStore {
     }
 
     pub async fn replace_all(&self, records: Vec<WebSocketSessionRecord>) {
-        let mut inner = self.inner.write().await;
+        let mut inner = self.inner_to_change().await;
         *inner = inner_from_records(
             sessions_with_live_preserved(records, self.max_entries, self.max_frames_per_session),
             self.max_entries,

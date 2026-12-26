@@ -190,7 +190,7 @@ several files under the session's storage directory:
 
 | File | Holds |
 | --- | --- |
-| `snapshot.json` | Session metadata |
+| `snapshot.json` | Session metadata, and every WebSocket with its frames, which no other file but the journal has. Those and the Fuzzer's attacks stand first: a save where none changed copies the start of the file and writes the rest (`write_snapshot` in `src/session.rs`) |
 | `state.json` | Small, frequently-changing components. The workspace is in it only while `workspace.json` is missing or older (`write_state` in `src/session.rs`) |
 | `workspace.json` | UI workspace: replay tabs, layout. `snapshot.json` has a copy, as old as the last full save, for when this file is damaged |
 | `fuzzer.json` | The Fuzzer's attacks with their results, written only when one changed (`write_fuzzer_attacks` in `src/session.rs`). A version before 0.5.2 does not read it: it lists none of these attacks and keeps its own in `state.json`, and a load puts the two together. `snapshot.json` has a copy, as for the workspace |

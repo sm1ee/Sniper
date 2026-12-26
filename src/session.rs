@@ -546,11 +546,14 @@ struct StoredSessionSnapshot {
     transactions: Vec<TransactionRecord>,
     #[serde(default)]
     transaction_event_sequence: u64,
+    /// Left out when empty, as in `state.json`: `write_snapshot` puts these and
+    /// the attacks before the rest.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     websockets: Vec<WebSocketSessionRecord>,
     event_log: Vec<EventLogEntry>,
     #[serde(default, deserialize_with = "deserialize_restored_match_replace_rules")]
     match_replace_rules: Vec<MatchReplaceRule>,
-    #[serde(alias = "intruder_attacks")]
+    #[serde(alias = "intruder_attacks", skip_serializing_if = "Vec::is_empty")]
     fuzzer_attacks: Vec<FuzzerAttackRecord>,
     /// See `FuzzerStore::revision`. `fuzzer.json` alone has it.
     #[serde(skip)]
@@ -854,6 +857,8 @@ pub struct SessionContext {
     /// The journal did not take a frame, an open or a close. As `unsaved` of
     /// the store, for the WebSocket sessions.
     websockets_unsaved: AtomicBool,
+    /// What the last full save wrote at the start of `snapshot.json`.
+    snapshot_start: Arc<std::sync::Mutex<Option<SnapshotStart>>>,
     /// Why a full save could not make up for that either, while it cannot.
     unsaved_reason: std::sync::Mutex<Option<String>>,
     /// Used since the last look at it; see `drop_if_unread` and
@@ -1068,6 +1073,7 @@ impl SessionContext {
             state_persist_scheduled: AtomicBool::new(false),
             state_persist_dirty: AtomicBool::new(false),
             websockets_unsaved: AtomicBool::new(false),
+            snapshot_start: Default::default(),
             unsaved_reason: Default::default(),
             was_read: AtomicBool::new(false),
             #[cfg(test)]
@@ -2079,6 +2085,7 @@ impl SessionContext {
                 let _ = resume.await;
             }
         }
+        let websocket_revision = self.websockets.revision();
         let websockets = self
             .websockets
             .snapshot_to_save(Some(self.max_entries))
@@ -2112,6 +2119,7 @@ impl SessionContext {
         metadata.counted_journals = None;
 
         let snapshot_file = snapshot_path(&self.storage_dir);
+        let snapshot_start = Arc::clone(&self.snapshot_start);
         let transactions_file = transactions_path(&self.storage_dir);
         let storage_dir = self.storage_dir.clone();
         let store = Arc::clone(&self.store);
@@ -2153,7 +2161,12 @@ impl SessionContext {
             // Before the copy in snapshot.json: a load takes an attack from
             // this file where both have it.
             write_fuzzer_attacks(&storage_dir, &mut state)?;
-            write_json(&snapshot_file, &snapshot)?;
+            write_snapshot(
+                &snapshot_file,
+                &mut snapshot,
+                websocket_revision,
+                &snapshot_start,
+            )?;
             write_state(&storage_dir, state)?;
             #[cfg(test)]
             wait_snapshot_gate(&mut snapshot_gate, SnapshotTestPhase::BeforeCleanup);
@@ -6915,6 +6928,86 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     write_json_with_commit_status(path, value).map_err(|failure| failure.error)
 }
 
+/// The WebSocket records and the Fuzzer's attacks stand before the rest in a
+/// `snapshot.json`, up to `end`.
+struct SnapshotStart {
+    websocket_revision: u64,
+    fuzzer_revision: u64,
+    end: u64,
+    /// The file as it was then: its length, and when it was written.
+    file: (u64, Option<u64>),
+}
+
+/// Writes `snapshot.json` with what is large in it first. While that is as in the
+/// last save, a copy of the file, which shares its blocks where the disk can do
+/// that, only gets a new end: hundreds of megabytes of frames were written again
+/// by each full save. Any version reads the file, whatever the order in it.
+fn write_snapshot(
+    path: &Path,
+    snapshot: &mut StoredSessionSnapshot,
+    websocket_revision: u64,
+    last: &std::sync::Mutex<Option<SnapshotStart>>,
+) -> Result<()> {
+    let websockets = std::mem::take(&mut snapshot.websockets);
+    let attacks = std::mem::take(&mut snapshot.fuzzer_attacks);
+    let rest = serde_json::to_vec_pretty(snapshot).context("failed to serialize JSON file")?;
+    let written = |path: &Path| Some((fs::metadata(path).ok()?.len(), last_written(path)));
+    // Taken: after a failure the next save writes it all.
+    let start = last.lock().unwrap().take().filter(|start| {
+        start.websocket_revision == websocket_revision
+            && start.fuzzer_revision == snapshot.fuzzer_revision
+            && written(path) == Some(start.file)
+    });
+    let mut end = 0;
+    replace_file_finalizing(
+        path,
+        |tmp_path| {
+            let copied = start.as_ref().and_then(|start| {
+                let copied = copy_start(path, tmp_path, start);
+                copied
+                    .inspect_err(|error| warn!(?error, "failed to copy a session snapshot"))
+                    .ok()
+            });
+            let mut file = match copied {
+                Some(file) => file,
+                None => {
+                    let mut writer = BufWriter::new(create_private_file(tmp_path)?);
+                    writer.write_all(b"{\n  \"websockets\": ")?;
+                    serde_json::to_writer(&mut writer, &websockets)?;
+                    writer.write_all(b",\n  \"fuzzer_attacks\": ")?;
+                    serde_json::to_writer(&mut writer, &attacks)?;
+                    writer.into_inner().map_err(|error| error.into_error())?
+                }
+            };
+            end = file.stream_position()?;
+            // Without its opening brace.
+            file.write_all(b",")?;
+            file.write_all(&rest[1..])?;
+            Ok(file)
+        },
+        finalize_json,
+    )
+    .map_err(|failure| failure.error)?;
+    *last.lock().unwrap() = written(path).map(|file| SnapshotStart {
+        websocket_revision,
+        fuzzer_revision: snapshot.fuzzer_revision,
+        end,
+        file,
+    });
+    Ok(())
+}
+
+fn copy_start(path: &Path, tmp_path: &Path, start: &SnapshotStart) -> io::Result<fs::File> {
+    let copied = fs::copy(path, tmp_path)?;
+    if copied != start.file.0 {
+        return Err(io::Error::other("the copy has another length"));
+    }
+    let mut file = fs::OpenOptions::new().write(true).open(tmp_path)?;
+    file.set_len(start.end)?;
+    file.seek(io::SeekFrom::End(0))?;
+    Ok(file)
+}
+
 struct JsonWriteFailure {
     error: anyhow::Error,
     committed: bool,
@@ -6924,23 +7017,40 @@ fn write_json_with_commit_status(
     path: &Path,
     value: &impl Serialize,
 ) -> std::result::Result<(), JsonWriteFailure> {
-    write_json_finalizing(path, value, |path| {
-        tighten_private_file(path).with_context(|| {
-            format!(
-                "failed to set private permissions on session JSON {}",
-                path.display()
-            )
-        })?;
-        if let Some(parent) = path.parent() {
-            sync_directory(parent, "session JSON directory")?;
-        }
-        Ok(())
-    })
+    write_json_finalizing(path, value, finalize_json)
+}
+
+fn finalize_json(path: &Path) -> Result<()> {
+    tighten_private_file(path).with_context(|| {
+        format!(
+            "failed to set private permissions on session JSON {}",
+            path.display()
+        )
+    })?;
+    if let Some(parent) = path.parent() {
+        sync_directory(parent, "session JSON directory")?;
+    }
+    Ok(())
 }
 
 fn write_json_finalizing(
     path: &Path,
     value: &impl Serialize,
+    finalize: impl FnOnce(&Path) -> Result<()>,
+) -> std::result::Result<(), JsonWriteFailure> {
+    let write = |tmp_path: &Path| {
+        let mut writer = BufWriter::new(create_private_file(tmp_path)?);
+        serde_json::to_writer_pretty(&mut writer, value)
+            .context("failed to serialize JSON file")?;
+        Ok(writer.into_inner().map_err(|error| error.into_error())?)
+    };
+    replace_file_finalizing(path, write, finalize)
+}
+
+/// Puts what `write` leaves at the path that it is given in place of `path`.
+fn replace_file_finalizing(
+    path: &Path,
+    write: impl FnOnce(&Path) -> Result<fs::File>,
     finalize: impl FnOnce(&Path) -> Result<()>,
 ) -> std::result::Result<(), JsonWriteFailure> {
     let mut committed = false;
@@ -6953,16 +7063,8 @@ fn write_json_finalizing(
         let tmp_path = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
         let mut tmp_guard = TempJsonFile::new(tmp_path.clone());
         {
-            let mut file = create_private_file(&tmp_path)
+            let file = write(&tmp_path)
                 .with_context(|| format!("failed to write {}", tmp_path.display()))?;
-            {
-                let mut writer = BufWriter::new(&mut file);
-                serde_json::to_writer_pretty(&mut writer, value)
-                    .context("failed to serialize JSON file")?;
-                writer
-                    .flush()
-                    .with_context(|| format!("failed to flush {}", tmp_path.display()))?;
-            }
             file.sync_all()
                 .with_context(|| format!("failed to sync {}", tmp_path.display()))?;
         }
@@ -11982,6 +12084,87 @@ mod tests {
         let loaded = registry.load_context(active.id()).unwrap();
         assert_eq!(numbers(loaded.websockets.snapshot(None).await), before);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Each full save wrote every WebSocket frame again, hundreds of megabytes,
+    // also when none had come since the last.
+    #[tokio::test]
+    async fn a_full_save_writes_the_frames_only_when_one_came() {
+        let (root, registry, session) = snapshot_correction_fixture().await;
+        let (id, path) = (session.id(), super::snapshot_path(session.storage_dir()));
+        let socket = Uuid::new_v4();
+        let record: WebSocketSessionRecord = serde_json::from_value(serde_json::json!({
+            "id": socket, "started_at": "2026-01-01T00:00:00Z", "scheme": "wss",
+            "host": "example.com", "path": "/socket", "request": { "headers": [] }
+        }))
+        .unwrap();
+        session.open_websocket_capture(record).await.unwrap();
+        let send = async |body: &str| {
+            let frame = WebSocketFrameRecord {
+                index: 0,
+                captured_at: Utc::now(),
+                direction: WebSocketFrameDirection::ServerToClient,
+                kind: WebSocketFrameKind::Text,
+                body_preview: body.into(),
+                body_encoding: BodyEncoding::Utf8,
+                body_size: body.len(),
+                preview_truncated: false,
+            };
+            let appended = session
+                .append_websocket_capture_frames(socket, vec![frame])
+                .await;
+            assert!(appended.unwrap());
+        };
+        send("the frame AAAA").await;
+        session.fuzzer.insert(attack(1, 3)).await;
+        // Puts other bytes in the file, which a save must have written since if
+        // they are gone. The time of writing would tell on them.
+        let swap = |from: &str, to: &str| {
+            let written = std::fs::metadata(&path).unwrap().modified().unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(from), "{from}");
+            std::fs::write(&path, text.replace(from, to)).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path);
+            file.unwrap().set_modified(written).unwrap();
+        };
+        let has = |text: &str| std::fs::read_to_string(&path).unwrap().contains(text);
+        session.persist().await.unwrap();
+        swap("AAAA", "BBBB");
+        for title in ["a long title of a line that comes first", "short"] {
+            let level = crate::event_log::EventLevel::Info;
+            session.event_log.push(level, "test", title, "").await;
+            session.persist().await.unwrap();
+            assert!(has("BBBB") && has(title), "the frames were written again");
+            let saved: super::StoredSessionSnapshot =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved.websockets[0].frames.len(), 1);
+            assert_eq!(attacks_of(&saved.fuzzer_attacks), [(1, 3)]);
+        }
+
+        // Whatever is new or not as it was left is written whole.
+        send("the frame CCCC").await;
+        session.persist().await.unwrap();
+        assert!(has("AAAA") && has("CCCC") && !has("BBBB"));
+        swap("AAAA", "BBBB");
+        session.fuzzer.insert(attack(2, 1)).await;
+        session.persist().await.unwrap();
+        assert!(has("AAAA") && has(&Uuid::from_u128(2).to_string()));
+        std::fs::write(&path, b"{}").unwrap();
+        session.persist().await.unwrap();
+        assert!(has("AAAA") && has("CCCC"));
+        std::fs::remove_file(&path).unwrap();
+        session.persist().await.unwrap();
+
+        let loaded = registry.load_context(id).unwrap();
+        let loaded = loaded.websockets.get(socket).await.unwrap();
+        let bodies: Vec<_> = loaded
+            .frames
+            .iter()
+            .map(|frame| &frame.body_preview[..])
+            .collect();
+        assert_eq!(bodies, ["the frame AAAA", "the frame CCCC"]);
+        drop((session, registry));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // Each row that came during the wait asked for a save of its own, and got the
