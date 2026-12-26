@@ -704,6 +704,8 @@ impl Run {
         }
         while self.room > 2 * LONGEST_NAME {
             self.room /= 2;
+            // It answered one name, so it is a long address that gets no answer.
+            self.asker.silent = 0;
             if self.refuses(&many(self.room)).await?.is_none() {
                 break;
             }

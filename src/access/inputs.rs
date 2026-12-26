@@ -544,7 +544,7 @@ pub(super) struct Asker {
     /// The most that go out.
     most: usize,
     pub(super) sent: usize,
-    silent: usize,
+    pub(super) silent: usize,
     /// Why the bodies cannot be compared, so that only the status counts.
     pub(super) by_status: Option<&'static str>,
     /// Why nothing can be said of what is asked for now.

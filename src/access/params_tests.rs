@@ -574,6 +574,19 @@ async fn a_server_that_takes_less_gets_less() {
     }
 }
 
+// Some give no answer to a long address, but close the connection. After three
+// of them the server was said to give no answer any more.
+#[tokio::test]
+async fn a_server_that_gives_no_answer_to_a_long_address_gets_a_shorter_one() {
+    let app = serve(|it| {
+        assert!(it.uri.to_string().len() < 500, "too long");
+        page(&shoes(&it))
+    })
+    .await;
+    let (told, found, _) = says(&app, "/me", json!({})).await;
+    assert_eq!(found, ["include_deleted changes the answer"], "{told}");
+}
+
 // A cache keeps what one name did in the page for whoever asks for the address,
 // where it leaves that name out of what it goes by.
 #[tokio::test]
