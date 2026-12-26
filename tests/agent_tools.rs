@@ -4020,6 +4020,28 @@ async fn a_body_that_can_hold_a_second_request_asks_however_it_goes() {
     assert_eq!(session.intercepts.held().await, 1);
 }
 
+/// A search for two words: the refusal says what to change, and that way goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_request_says_how_it_goes() {
+    let fixture = Fixture::start().await;
+    fixture.state.agents.set_mode(fixture.session, Mode::Any);
+    let (tools, _messages) = fixture.agent();
+    let open = |tab: Value| tools.call("replay_open", tab);
+    let url = |path: &str| format!("http://{}/orders/{path}", fixture.shop);
+
+    open(json!({ "url": url("1?q=red shoes") })).await.unwrap();
+    let send = |tab: u64| tools.call("replay_send", json!({ "tab": tab }));
+    let refused = send(1).await.unwrap_err();
+    assert!(
+        refused.contains("is not sent as it is: write the space in the address as %20."),
+        "{refused}"
+    );
+    open(json!({ "url": url("1?q=red%20shoes") }))
+        .await
+        .unwrap();
+    send(2).await.unwrap();
+}
+
 /// The person was asked, and what they let through was refused at the send.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_is_refused_at_the_send_brings_up_no_card() {
