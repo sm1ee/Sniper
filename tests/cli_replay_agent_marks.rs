@@ -179,7 +179,7 @@ async fn a_tab_says_who_opened_it_and_who_changed_a_persons_tab() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tab_codex_opens_says_codex() {
     let fixture = Fixture::start().await;
-    let cases: [(&[(&str, &str)], &str); 6] = [
+    let cases: [(&[(&str, &str)], &str); 7] = [
         (&[("CODEX_THREAD_ID", "thread")], "Codex"),
         (&[("CODEX_SANDBOX", "seatbelt")], "Codex"),
         (&[("CODEX_MANAGED_PACKAGE_ROOT", "/opt/codex")], "Codex"),
@@ -199,6 +199,7 @@ async fn a_tab_codex_opens_says_codex() {
             &[("SNIPER_ACTOR", "Reviewer"), ("CODEX_THREAD_ID", "thread")],
             "Reviewer",
         ),
+        (&[("SNIPER_ACTOR", "검토자")], "검토자"),
     ];
     let mut opened = Vec::new();
     for (actor, expected) in cases {

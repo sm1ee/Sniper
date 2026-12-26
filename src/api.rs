@@ -4077,14 +4077,15 @@ async fn duplicate_saved_http_tab(
 /// Who sniper-cli says drives it. Any local client can send the header, so it
 /// is a short label at most.
 fn named_actor(headers: &HeaderMap) -> Option<String> {
-    let name = headers.get("x-sniper-actor")?.to_str().ok()?;
+    // Not `to_str`: that one takes ASCII alone.
+    let name = std::str::from_utf8(headers.get("x-sniper-actor")?.as_bytes()).ok()?;
     actor_label(name)
 }
 
 fn actor_label(name: &str) -> Option<String> {
-    let name = name.trim();
-    let is_label = !name.is_empty() && name.len() <= 32 && !name.contains(char::is_control);
-    is_label.then(|| name.to_string())
+    let name: String = name.trim().chars().take(32).collect();
+    let is_label = !name.is_empty() && !name.contains(char::is_control);
+    is_label.then(|| name.trim_end().to_string())
 }
 
 /// `named_actor`, for Replay to name on the tabs it opens or changes. Only
@@ -12426,6 +12427,28 @@ mod tests {
         assert_eq!(state.session().await.id().to_string(), created["id"]);
 
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A name that was dropped left a session that nobody had made.
+    #[test]
+    fn an_agent_is_named_in_any_script_and_a_long_name_is_cut() {
+        let named = |name: &str| {
+            let mut headers = HeaderMap::new();
+            let name = axum::http::HeaderValue::from_bytes(name.as_bytes()).unwrap();
+            headers.insert("x-sniper-actor", name);
+            super::named_actor(&headers)
+        };
+        let long = "가나다라마".repeat(8);
+        assert_eq!(named(" 한글봇 ").as_deref(), Some("한글봇"));
+        assert_eq!(
+            named(&long).unwrap(),
+            long.chars().take(32).collect::<String>()
+        );
+        assert_eq!(
+            named(&format!("{} b", "a".repeat(31))).unwrap(),
+            "a".repeat(31)
+        );
+        assert_eq!(named(" "), None);
     }
 
     // sniper-cli names the agent that drives it on every request. A session
