@@ -108,7 +108,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 | **Browsers** | 클릭 한 번으로 프록시와 CA가 연결된 브라우저를 엽니다. AI 에이전트도 이 브라우저를 조작할 수 있습니다 |
 | **Capture** | HTTP 기록, WebSocket 세션, Intercept 대기열, Replace 규칙, 샌드박스 안에서의 HTML·이미지 렌더링. **hosts not read**는 HTTPS를 읽지 못한 호스트와 그 이유를 보여 줍니다. <strong>Import…</strong>는 HAR 파일이나 Burp에서 저장한 요청을 가져옵니다 |
 | **TCP** | HTTP가 아닌 프로토콜을 위한 릴레이입니다. 대상별 TCP·UDP 리스너(TLS 복호화, 허용하면 다른 기기 접속)와 HTTP를 나르지 않는 CONNECT 터널(TLS면 복호화해서)을 기록합니다. 연결마다 Hex나 Text 대화로 읽고 메시지 단위로 검색합니다. Intercept로 멈춰 고치거나 보내거나 버리고, Replay로 다시 보냅니다([가이드](../guides/tcp-relay.md)) |
-| **Findings** | 민감 정보, CORS, 빠진 헤더, JWT 문제, Service Map이 찾아낸 관리 엔드포인트와 백엔드 주소를 패시브로 점검합니다. 호스트·엔드포인트·값마다 한 번만 기록하고, 한 호스트의 같은 문제는 펼칠 수 있는 한 행으로 묶습니다. **Rescan**은 이미 캡처한 트래픽을 다시 점검합니다. 요청 메뉴의 <strong>Check inputs…</strong>는 값마다 해롭지 않은 기호를 보내고, 서버가 잘못 처리하는 값을 보여 줍니다. **Copy report**는 finding을 요청과 함께 보고서로 만들고 로그인 정보는 뺍니다 |
+| **Findings** | 민감 정보, CORS, 빠진 헤더, JWT 문제, Service Map이 찾아낸 관리 엔드포인트와 백엔드 주소를 패시브로 점검합니다. 호스트·엔드포인트·값마다 한 번만 기록하고, 한 호스트의 같은 문제는 펼칠 수 있는 한 행으로 묶습니다. **Rescan**은 이미 캡처한 트래픽을 다시 점검합니다. 요청 메뉴의 <strong>Check inputs…</strong>는 값마다 해롭지 않은 기호를 보내고, 서버가 잘못 처리하는 값을 보여 줍니다. <strong>Guess parameters…</strong>는 GET 요청에 파라미터 이름 약 1,450개나 헤더 104개를 넣어 보고, 응답이 달라지는 것을 보여 줍니다. **Copy report**는 finding을 요청과 함께 보고서로 만들고 로그인 정보는 뺍니다 |
 | **Scan ▸ Recon** | Scope 안의 크롤러, urlscan, Wayback으로 세션별 엔드포인트를 찾습니다. 외부 서비스마다 동의를 따로 받고 한도를 정할 수 있습니다 |
 | **Scan ▸ Active scan** | Nuclei 커뮤니티 템플릿입니다. 켜 둔 템플릿은 아무것도 보내지 않고 Scope 안의 캡처된 트래픽을 점검하고, 수동 스캔은 고른 템플릿을 지정한 대상에 보냅니다 |
 | **Scan ▸ Access** | 요청 메뉴의 <strong>Check access…</strong>는 그 요청이나 목록의 엔드포인트마다 요청 하나씩을 다른 계정과 로그아웃 상태로 보내고, 누가 같은 데이터를 받는지 알려 줍니다. GET, HEAD, GraphQL 쿼리만 보냅니다. **Through a cache**는 캐시가 내 페이지를 아무에게나 내주는지도 확인합니다. 401이나 403을 받은 요청의 <strong>Try ways around…</strong>는 주소를 최대 24가지로 다르게 써서 보내고, 거부를 지나간 것만 보여 줍니다 |
@@ -119,7 +119,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 | **Tools** | 디코드, 인코드, 해시, JWT 읽기와 서명, 데이터 변환 |
 | **Sessions** | 기록, Scope, 상태를 따로 갖는 작업 공간이며 모든 도구 옆에 목록이 있습니다. 클릭 한 번으로 세션을 보고, 행에서 수신 포트, 보류된 요청, 실행 중이거나 끝난 작업을 확인합니다. 세션마다 자기 프록시 포트, 브라우저, TCP 리스너로 다른 세션과 동시에 캡처할 수 있습니다. 목록에서 세션을 묶고 고정하고 정렬하며, 이름 아래에 보일 항목(도메인, 마지막 캡처, 생성 시각, 요청 수)을 고릅니다 |
 | **Scope** | 캡처된 호스트와 경로 옆에서 호스트·와일드카드 필터를 관리합니다. 스위치를 켜면 다른 호스트로 가는 요청이 나가지 않습니다 |
-| **Map** | 캡처된 오리진, 오리진 사이의 관계, 제공하는 API를 그리는 패시브 Service Map입니다. **Not called**는 캡처된 스크립트, 폼, OpenAPI 문서나 가져온 API 정의에 이름이 있지만 요청이 간 적 없는 엔드포인트를 보여 줍니다. **Get them**은 앱이 이름만 남기고 불러오지 않은 스크립트를 받습니다. GraphQL은 오퍼레이션마다 한 줄입니다 |
+| **Map** | 캡처된 오리진, 오리진 사이의 관계, 제공하는 API를 그리는 패시브 Service Map입니다. **Not called**는 캡처된 스크립트, 폼, OpenAPI 문서, GraphQL 스키마, 가져온 API 정의에 이름이 있지만 요청이 간 적 없는 엔드포인트를 보여 줍니다. **Get them**은 앱이 이름만 남기고 불러오지 않은 스크립트를 받습니다. GraphQL은 오퍼레이션마다 한 줄입니다 |
 | **Agent** | 설치된 Claude Code, Codex, OMP, OpenCode를 세션 옆 패널에서 실행합니다. 할 일을 말하면 트래픽을 읽고, 요청을 보내고, 브라우저에서 페이지를 열고, Scope, Sequence, Fuzzer와 다른 화면을 대신 씁니다. 변경과 전송은 건마다 허용하거나 Scope 안에서는 맡길 수 있습니다([가이드](../integrations/agent-panel.md)) |
 | **Themes** | 다크 7종, 라이트 5종(총 12종) |
 | **CLI** | 스크립트 자동화를 위한 JSON 중심 `sniper-cli` |
