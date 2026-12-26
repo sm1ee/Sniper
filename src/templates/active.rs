@@ -1074,6 +1074,22 @@ http:
         );
     }
 
+    // Nuclei reads a flag by YAML 1.1 and a text as it stands.
+    #[test]
+    fn a_yes_is_a_text_in_a_header_and_a_word_and_true_in_a_flag() {
+        let template = compiled(
+            "id: example-words\ninfo: {}\nhttp:\n  - method: GET\n    path: ['{{BaseURL}}/?y={{y}}']\n    stop-at-first-match: yes\n    redirects: off\n    unsafe: no\n    headers:\n      X-Flag: off\n    payloads:\n      y: [no, y]\n    matchers:\n      - type: word\n        words: [yes]\n",
+        );
+        let block = &template.blocks[0];
+        assert!(block.stop_at_first_match);
+        let (url, base_path) = target("https://example.com");
+        let run = template.start_run(&url, None).unwrap();
+        block.load_pass(&run, 0).unwrap();
+        let built = block.build(0, &base_path, &run).unwrap();
+        assert_eq!(built.headers, [("X-Flag".to_string(), "off".to_string())]);
+        assert_eq!(built.target, "/?y=no");
+    }
+
     #[test]
     fn variables_and_random_values_are_shared_by_the_run() {
         let template = compiled(

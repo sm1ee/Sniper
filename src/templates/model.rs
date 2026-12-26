@@ -62,8 +62,9 @@ pub fn parse(text: &str) -> Result<ParsedTemplate, ParseError> {
         ));
     }
     // Snippets would echo template text into every error; the code and
-    // position are enough to find it.
-    let options = serde_saphyr::options! { with_snippet: false };
+    // position are enough to find it. An `off` or a `yes` stays a word, as a
+    // header or a matcher has it; `engine::flag` reads one in a flag.
+    let options = serde_saphyr::options! { with_snippet: false, strict_booleans: true };
     let value: Value = serde_saphyr::from_str_with_options(text, options)
         .map_err(|error| ParseError::new("yaml", error.to_string()))?;
     let Value::Object(root) = value else {
@@ -385,7 +386,10 @@ pub fn classify(template: &ParsedTemplate) -> Classification {
             .into_iter()
             .flatten()
         {
-            if extractor.get("internal") == Some(&Value::Bool(true)) {
+            if extractor
+                .as_object()
+                .is_some_and(|it| is_on(it, "internal"))
+            {
                 if let Some(name) = extractor.get("name").map(scalar_text) {
                     declared.insert(name.trim().to_string());
                 }
@@ -435,7 +439,7 @@ fn passive_shape(block: &Map<String, Value>, blocks: usize) -> Option<PassiveKin
     if blocks != 1 {
         return None;
     }
-    if block.get("global-matchers") == Some(&Value::Bool(true)) {
+    if is_on(block, "global-matchers") {
         return (!block.contains_key("path") && !block.contains_key("raw"))
             .then_some(PassiveKind::Global);
     }
@@ -454,8 +458,12 @@ fn passive_shape(block: &Map<String, Value>, blocks: usize) -> Option<PassiveKin
     base_only.then_some(PassiveKind::BaseUrlGet)
 }
 
+fn is_on(map: &Map<String, Value>, key: &str) -> bool {
+    matches!(super::engine::flag(map, key), Ok(true))
+}
+
 fn check_block(out: &mut Classification, block: &Map<String, Value>, declared: &BTreeSet<String>) {
-    let global = block.get("global-matchers") == Some(&Value::Bool(true));
+    let global = is_on(block, "global-matchers");
     if global {
         // Global matchers judge other templates' responses and send nothing:
         // there is no request to run actively.
@@ -468,7 +476,7 @@ fn check_block(out: &mut Classification, block: &Map<String, Value>, declared: &
         }
         if let Some((_, reason)) = LATER_REQUEST_KEYS.iter().find(|(k, _)| *k == key) {
             // A false flag is the default and changes nothing.
-            if value == &Value::Bool(false) {
+            if matches!(super::engine::flag(block, key), Ok(false)) {
                 continue;
             }
             out.passive_reasons.insert((*reason).to_string());

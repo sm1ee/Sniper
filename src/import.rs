@@ -262,8 +262,10 @@ fn value_of(file: &[u8]) -> Result<Value, String> {
     let text = std::str::from_utf8(file).map_err(|_| "This file is not text.")?;
     // A description of a large API has a million of them. How deep they stand
     // in each other, and what an alias can stand for, stay limited.
+    // `no` and `y` are the names of parameters, not flags.
     let options = serde_saphyr::options! {
         with_snippet: false,
+        strict_booleans: true,
         budget: serde_saphyr::budget! { max_nodes: 4_000_000, max_events: 16_000_000 },
     };
     serde_saphyr::from_str_with_options(text, options).map_err(|error| {
@@ -500,6 +502,30 @@ mod tests {
         let told = answer_of(send(large).await).await;
         assert_eq!(told, said("Send one file of at most 64 MiB."));
         let _ = std::fs::remove_dir_all(&state.config.data_dir);
+    }
+
+    // `y` is the row of a map tile, and `NO` is Norway.
+    #[test]
+    fn yes_no_on_and_off_are_words_in_yaml() {
+        let words = "[y, Y, n, N, yes, Yes, YES, no, No, NO, on, On, ON, off, Off, OFF]";
+        let read = value_of(format!("a: {words}").as_bytes()).unwrap();
+        let read: Vec<_> = read["a"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(Value::as_str)
+            .collect();
+        let asked: Vec<_> = words
+            .trim_matches(['[', ']'])
+            .split(", ")
+            .map(Some)
+            .collect();
+        assert_eq!(read, asked);
+        let read =
+            value_of(b"a: [true, True, TRUE, false, False, FALSE, null, Null, NULL, ~]").unwrap();
+        let (t, f, n) = (json!(true), json!(false), Value::Null);
+        let asked = [&t, &t, &t, &f, &f, &f, &n, &n, &n, &n];
+        assert!(read["a"].as_array().unwrap().iter().eq(asked));
     }
 
     #[test]
