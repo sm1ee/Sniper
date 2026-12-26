@@ -6,7 +6,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 const { appSource, loadFunctions } = require("./frontend-test-helpers.cjs");
 
-const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8").replace(/\r\n/g, "\n");
 const settings = fs.readFileSync(path.join(__dirname, "../src/ui_settings.rs"), "utf8");
 const plain = value => JSON.parse(JSON.stringify(value));
 const cellContext = () => loadFunctions(["renderHistoryCell", "escapeHtml"]);
