@@ -1189,17 +1189,18 @@ fn identity(headers: &[HeaderRecord]) -> BTreeSet<Pair> {
 /// Whether a request is of a saved account though it lacks a value of it: a page
 /// has no `Authorization`, and one from before a refresh has the token before.
 /// Each token of it has to name that account, and the rest has to be the same.
-/// In doubt it is not: whoever is taken for the owner is not asked, and that
-/// would hide what they get of somebody else's.
+/// An admin who acts as somebody sends a token of each, so one is compared with
+/// the saved one of its name. In doubt it is not: whoever is taken for the owner
+/// is not asked, and that would hide what they get of somebody else's.
 fn names_the_account(own: &BTreeSet<Pair>, saved: &BTreeSet<Pair>) -> bool {
-    let accounts: Vec<_> = saved.iter().filter_map(account).collect();
     let (tokens, rest): (Vec<_>, Vec<_>) = own.iter().partition(|it| account(it).is_some());
-    !tokens.is_empty()
-        && rest.iter().all(|it| saved.contains(it))
-        && tokens
-            .into_iter()
-            .filter_map(account)
-            .all(|it| accounts.contains(&it))
+    let is_saved = |token: &&Pair| {
+        let is_named = |it: &&Pair| it.0 == token.0;
+        let any = !saved.iter().any(|it| is_named(&it));
+        let mut these = saved.iter().filter(|it| any || is_named(it));
+        these.any(|it| account(it) == account(token))
+    };
+    !tokens.is_empty() && rest.iter().all(|it| saved.contains(it)) && tokens.iter().all(is_saved)
 }
 
 /// What a JSON Web Token says of its account: all that a new one for the same

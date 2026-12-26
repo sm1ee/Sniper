@@ -1113,6 +1113,58 @@ async fn a_sign_in_follows_its_account_before_something_goes_out() {
     assert_eq!(host["captured_at"], json!(later), "{number:?}");
 }
 
+/// What a sign-in has after a client of its session sent something later.
+async fn followed(saved: &[(&str, &str)], later: &[(&str, &str)], status: u16) -> bool {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let first = row(shop, saved, 200, &[]);
+    app.save(&home, "user A", first).await.unwrap();
+    let mut second = row(shop, later, status, &[]);
+    second.started_at += chrono::Duration::seconds(1);
+    home.store.insert(second).await;
+    let now = newest(&app.state, "user A", place).await.unwrap();
+    assert!(now == headers(saved) || now == headers(later));
+    now == headers(later)
+}
+
+#[tokio::test]
+async fn a_sign_in_as_somebody_else_does_not_become_the_one_behind_it() {
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let cookie = |at: i64| format!("admin_token={}", token_of("1", at));
+    let (old, new) = (1_760_000_900, 1_760_001_200);
+    let saved = [
+        ("Authorization", &*bearer("17", old)),
+        ("Cookie", &*cookie(old)),
+    ];
+    // The admin acts as 17, and then as nobody else.
+    let as_17 = [
+        ("Authorization", &*bearer("17", new)),
+        ("Cookie", &*cookie(new)),
+    ];
+    let as_admin = [
+        ("Authorization", &*bearer("1", new)),
+        ("Cookie", &*cookie(new)),
+    ];
+    assert!(followed(&saved, &as_17, 200).await);
+    assert!(!followed(&saved, &as_admin, 200).await);
+
+    // Nor is what the admin sends a request of that sign-in.
+    let app = App::new();
+    let home = app.session("home").await;
+    let first = row("https://shop.example.com/", &saved, 200, &[]);
+    app.save(&home, "user A", first).await.unwrap();
+    let owner = |lines: &[(&str, &str)]| {
+        let sign_ins = &app.state.sign_ins;
+        sign_ins.owner(&headers(lines), "https://shop.example.com")
+    };
+    assert_eq!(owner(&as_17).as_deref(), Some("user A"));
+    assert_eq!(owner(&as_admin), None);
+}
+
 #[tokio::test]
 async fn a_history_without_an_answer_to_a_client_is_not_read_again() {
     use std::sync::atomic::Ordering;
