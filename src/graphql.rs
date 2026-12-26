@@ -299,7 +299,7 @@ fn first_fields(parts: &[Part], runs: Option<&Part>) -> Vec<String> {
     found
 }
 
-fn cut(name: &str) -> String {
+pub(crate) fn cut(name: &str) -> String {
     match name.char_indices().nth(LONGEST_NAME) {
         Some((end, _)) => format!("{}…", &name[..end]),
         None => name.to_string(),

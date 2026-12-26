@@ -175,7 +175,7 @@ impl Named {
             return Some(operation.clone());
         }
         let (kind, field) = operation.split_once(' ')?;
-        Some(format!("{kind} {{{field}}}"))
+        Some(format!("{kind} {{{}}}", graphql::cut(field)))
     }
 
     pub(crate) fn path(&self) -> &str {
@@ -1691,6 +1691,28 @@ mod tests {
                 row("/graphql", "query users", mine.id),
             ]
         );
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
+    // PostGraphile names a mutation after the columns that it goes by.
+    #[tokio::test]
+    async fn an_operation_with_a_long_name_was_called_too() {
+        let config = config();
+        let state = crate::state::AppState::new(config.clone()).unwrap();
+        let session = state.session().await;
+        let long = format!("update{}", "ByUserId".repeat(11));
+        let mut row = crate::store::tests::graphql_request("{ __schema { types { name } } }");
+        let schema =
+            json!({ "__schema": { "types": [{ "name": "Query", "fields": [{ "name": long }] }] } });
+        row.response = Some(message("application/json", &schema.to_string()));
+        session.store.insert(row).await;
+        let list = || async { read(&session).await.endpoints };
+        let name = format!("query {long}");
+        assert_eq!(list().await[0].operation.as_deref(), Some(&*name));
+        let asked = crate::store::tests::graphql_request(&format!("{{ {long} }}"));
+        session.store.insert(asked).await;
+        assert_eq!(list().await, []);
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
     }
