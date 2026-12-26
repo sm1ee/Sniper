@@ -293,7 +293,6 @@ fn base_address(text: &str) -> Option<Url> {
     if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
         return None;
     }
-    url.set_query(None);
     url.set_fragment(None);
     Some(url)
 }
@@ -746,6 +745,10 @@ mod tests {
         let here = list.endpoints.iter().filter(|it| it.path == "/graphql");
         let here: Vec<_> = here.map(|it| it.operation.as_deref().unwrap()).collect();
         assert_eq!(here, ["query news"]);
+        let at = "https://shop.example.com/index.php?graphql";
+        send("shop.json", &shop, at).await;
+        let list = crate::not_called::read(&session).await.endpoints;
+        assert!(list.iter().any(|it| it.path == "/index.php?graphql"));
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
     }

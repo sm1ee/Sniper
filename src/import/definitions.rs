@@ -42,6 +42,11 @@ pub(super) fn read(file: &Value, base: Option<&Url>) -> Option<File> {
         return Some(File::Endpoints(endpoints, unread, 0));
     }
     let has_no_host = Cell::new(false);
+    // The paths of an API stand below its address, and a query does not.
+    let base = base.cloned().map(|mut base| {
+        base.set_query(None);
+        base
+    });
     let place = |address: &str| {
         let whole = match address.strip_prefix("//") {
             Some(rest) => Url::parse(&format!("https://{rest}")),
@@ -51,7 +56,7 @@ pub(super) fn read(file: &Value, base: Option<&Url>) -> Option<File> {
             return matches!(whole.scheme(), "http" | "https").then_some(whole);
         }
         has_no_host.set(true);
-        let base = base?.clone();
+        let base = base.clone()?;
         // `/` says nothing that the person who gave the address did not say.
         let is_more = !address.trim_matches('/').is_empty();
         Some(

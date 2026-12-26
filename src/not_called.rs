@@ -754,9 +754,7 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
     let definitions = crate::import::definitions::of(session).await;
     let imported = definitions.iter().flat_map(|it| &it.endpoints);
     let operations = imported.clone().filter(|it| it.operation.is_some());
-    let operations: HashSet<_> = operations
-        .map(|it| (it.origin.clone(), it.path.clone()))
-        .collect();
+    let operations: HashSet<_> = operations.map(Named::address).collect();
     let imported: BTreeSet<_> = imported.map(|it| it.origin.clone()).collect();
     let ids: Vec<_> = session.store.ids().await.into_iter().map(Some).collect();
     let rows = session
@@ -864,7 +862,14 @@ pub async fn read(session: &SessionContext) -> NotCalledList {
         .map(|(_, id, source, page)| {
             let script = source.script.then(|| source.url.clone());
             let mut graphql = source.url.clone();
-            graphql.set_query(None);
+            // `/index.php?graphql` is the address of one, and what was asked for is not.
+            let is_of_it = |pair: &&str| {
+                let asks = ["query", "variables", "operationName", "extensions"];
+                !pair.is_empty() && !asks.contains(&pair.split('=').next().unwrap_or(""))
+            };
+            let query = source.url.query().unwrap_or_default().split('&');
+            let query = query.filter(is_of_it).collect::<Vec<_>>().join("&");
+            graphql.set_query(Some(&*query).filter(|it| !it.is_empty()));
             // A schema in a file is that of the GraphQL beside it.
             let graphql = if source.is_schema {
                 Some(graphql)
@@ -1685,6 +1690,29 @@ mod tests {
                 row("/admin/graphql", "query users", admin.id),
                 row("/graphql", "query users", mine.id),
             ]
+        );
+        drop((session, state));
+        let _ = std::fs::remove_dir_all(config.data_dir);
+    }
+
+    // WordPress has its GraphQL at `/index.php?graphql`, and a gateway its key there.
+    #[tokio::test]
+    async fn a_graphql_keeps_the_query_of_its_address() {
+        let config = config();
+        let state = crate::state::AppState::new(config.clone()).unwrap();
+        let session = state.session().await;
+        let mut row = crate::store::tests::graphql_request("{ __schema { types { name } } }");
+        row.path = "/index.php?graphql&operationName=Ask&key=a%2Fb&variables=%7B%7D".into();
+        let schema =
+            json!({ "__schema": { "types": [{ "name": "Query", "fields": [{ "name": "me" }] }] } });
+        row.response = Some(message("application/json", &schema.to_string()));
+        session.store.insert(row).await;
+        let list = read(&session).await.endpoints;
+        let at = "/index.php?graphql&key=a%2Fb";
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            (&*list[0].path, &*list[0].request.as_ref().unwrap().path),
+            (at, at)
         );
         drop((session, state));
         let _ = std::fs::remove_dir_all(config.data_dir);
