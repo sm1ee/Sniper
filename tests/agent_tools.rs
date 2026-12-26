@@ -5148,6 +5148,22 @@ async fn the_agent_uses_the_rest_of_sniper_as_the_person_lets_it() {
             json!({ "session_id": Uuid::new_v4() }),
             "does not take `session_id`",
         ),
+        // It says how to go on, in the names that this tool has.
+        (
+            "access.check",
+            json!({}),
+            "choose requests by `requests` or by a filter such as `host`, one of the two",
+        ),
+        (
+            "access.check",
+            json!({ "requests": ["1"] }),
+            "name an account with `as`, or give `signed_out`",
+        ),
+        (
+            "capture.http.annotate",
+            json!({ "id": Uuid::new_v4() }),
+            "give at least one of `color`, `clear_color`, `note` and `clear_note`",
+        ),
         ("capture.auto_replace.set", json!({}), "needs `content`"),
         ("sequence.run", json!({ "id": Uuid::new_v4() }), "sequence"),
     ] {

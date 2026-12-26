@@ -137,8 +137,8 @@ const ROW: &[(&str, &str)] = &[(
 /// Rows of a list in one answer.
 const LIST_ROWS: usize = 100;
 
-/// Words of the command line in what an operation says of itself, and what the
-/// agent reads instead.
+/// Words of the command line in what an operation says of itself or refuses,
+/// and what the agent reads instead.
 const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     (" Requires --yes.", ""),
     (
@@ -148,6 +148,18 @@ const COMMAND_LINE_WORDS: &[(&str, &str)] = &[
     (", separate from --yes", ""),
     ("; repeat --id in the legacy command", ""),
     ("`--page`", "`page`"),
+    (
+        "choose requests by --request or by a filter such as --host",
+        "choose requests by `requests` or by a filter such as `host`",
+    ),
+    (
+        "name an account with --as, or use --signed-out",
+        "name an account with `as`, or give `signed_out`",
+    ),
+    (
+        "provide at least one of --color, --clear-color, --note, or --clear-note",
+        "give at least one of `color`, `clear_color`, `note` and `clear_note`",
+    ),
     ("--clear-color", "`clear_color`"),
     ("`scope service-map --all-rows`", "the service_map tool"),
     ("`capture http annotate`", "capture.http.annotate"),
@@ -1457,12 +1469,10 @@ impl Tools {
             bail!(why);
         }
         match answer {
-            Some(answer) => bail!(
-                "{}",
-                answer["error"]["message"]
-                    .as_str()
-                    .unwrap_or("it did not work")
-            ),
+            Some(answer) => {
+                let why = answer["error"]["message"].as_str();
+                bail!(in_its_words(why.unwrap_or("it did not work").to_string()))
+            }
             None => bail!("{}", String::from_utf8_lossy(&output.stderr).trim()),
         }
     }
