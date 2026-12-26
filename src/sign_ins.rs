@@ -741,7 +741,8 @@ pub(crate) async fn renew_as(
 }
 
 /// The same for one request of several, which can go on for longer than a token
-/// lives. One whose sign-in was removed meanwhile stays as it is.
+/// lives. One whose sign-in was removed meanwhile stays as it is, and so does
+/// one whose sign-in's name has another account's values by now.
 pub(crate) async fn renewed(
     state: &AppState,
     sign_in: Option<&String>,
@@ -749,7 +750,8 @@ pub(crate) async fn renewed(
     request: &EditableRequest,
 ) -> EditableRequest {
     let mut request = request.clone();
-    if let Some(name) = sign_in {
+    let had = state.sign_ins.had(&request.headers, place);
+    if let Some(name) = sign_in.filter(|name| had.as_ref() == Some(*name)) {
         let _ = renew_as(state, name, place, &mut request.headers).await;
     }
     request

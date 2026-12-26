@@ -1228,6 +1228,31 @@ async fn a_name_that_was_saved_again_meanwhile_keeps_what_it_was_given() {
 }
 
 #[tokio::test]
+async fn a_run_stays_with_the_account_that_it_began_as() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let ours = bearer("17", 1_760_000_900);
+    let sent = |value: &str| row(shop, &[("Authorization", value)], 200, &[]);
+    app.save(&home, "user A", sent(&ours)).await.unwrap();
+    let name = "user A".to_string();
+    let request = draft("https", "shop.example.com", &[("Authorization", &ours)]);
+    let goes_out = || async {
+        let request = renewed(&app.state, Some(&name), place, &request).await;
+        request.headers[0].value.clone()
+    };
+    assert_eq!(goes_out().await, ours);
+    // The name is another account's by now.
+    let theirs = sent(&bearer("18", 1_760_001_200));
+    app.save(&home, "user A", theirs).await.unwrap();
+    assert_eq!(goes_out().await, ours);
+}
+
+#[tokio::test]
 async fn a_history_without_an_answer_to_a_client_is_not_read_again() {
     use std::sync::atomic::Ordering;
     let app = App::new();
