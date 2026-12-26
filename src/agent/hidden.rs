@@ -432,8 +432,9 @@ static PART: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&part).expect("a valid pattern")
 });
 /// The value of an object, or of a tag, whose name is another field of it.
+/// A `meta` tag calls it `content`.
 static VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    let value = r#"(?i)[\s,{"'\\]value\\*["']?\s*[:=]\s*((?:\\*["'])?)"#;
+    let value = r#"(?i)[\s,{"'\\](?:value|content)\\*["']?\s*[:=]\s*((?:\\*["'])?)"#;
     Regex::new(value).expect("a valid pattern")
 });
 static ITS_NAME: LazyLock<Regex> = LazyLock::new(|| {
@@ -445,6 +446,13 @@ static ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
     let element = r"(?i)<(?:[a-z0-9_-]+:)?([a-z][a-z0-9_.-]*)(?:\s[^<>]*)?>([^<>…]+)(?:<|…)";
     Regex::new(element).expect("a valid pattern")
 });
+/// One that holds its text as it is, up to that text.
+static CDATA: LazyLock<Regex> = LazyLock::new(|| {
+    let element = r"(?i)<(?:[a-z0-9_-]+:)?([a-z][a-z0-9_.-]*)(?:\s[^<>]*)?>";
+    Regex::new(&format!(r"{element}{GAP}<!\[CDATA\[")).expect("a valid pattern")
+});
+static CDATA_END: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"\]\]>|{CUT}")).expect("a valid pattern"));
 /// A field of a page in the browser, as `drive::tree` and ego lite write it.
 static ON_A_PAGE: LazyLock<Regex> = LazyLock::new(|| {
     let role = "(?:textbox|searchbox|combobox|spinbutton)";
@@ -620,6 +628,23 @@ pub fn looks_random(value: &str) -> bool {
         && !says_nothing(value, false)
 }
 
+/// Whether a text is a credential where its name alone does not tell: `tokens`
+/// are the words of a text too, or contracts on a chain, and what stands behind
+/// `"token",` in a script is often the next name.
+fn is_made(value: &str) -> bool {
+    let is_contract = value.strip_prefix("0x").is_some_and(|it| it.len() == 40);
+    looks_random(value)
+        && !is_contract
+        && value
+            .split(|letter: char| !letter.is_ascii_alphanumeric())
+            .any(|part| {
+                let has = |is: fn(&u8) -> bool| part.as_bytes().iter().any(is);
+                part.len() >= SHORTEST_PART
+                    && has(u8::is_ascii_digit)
+                    && has(u8::is_ascii_alphabetic)
+            })
+}
+
 /// Where a text has a value whose name tells that it signs in: in a URL, a
 /// form, JSON or a file of settings. Sniper may never have seen it in a header.
 pub fn named(text: &str) -> Vec<Range<usize>> {
@@ -738,22 +763,32 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
     // One can begin in a text of another, which a site can go on with for hours:
     // when so much is read, all of the text is hidden.
     let mut left = (1 << 20) + 4 * text.len();
-    for list in LIST.captures_iter(text) {
-        let Some(shortest) = shortest(&list[1], false, false) else {
+    let lists = LIST.captures_iter(text).map(|it| (it, true));
+    let pairs = PAIR.captures_iter(text).map(|it| (it, false));
+    for (it, in_list) in lists.chain(pairs) {
+        let name = &it[1];
+        let is_sure = in_list && shortest(name, false, false).is_some();
+        // `tokens`
+        let one = name
+            .strip_suffix(['s', 'S'])
+            .filter(|_| in_list && !is_sure);
+        let Some(shortest) = shortest(one.unwrap_or(name), false, false) else {
             continue;
         };
         let password = shortest < SHORTEST_PART;
-        let quote = list.get(2).expect("a quote");
-        let values = in_quotes(text, quote, true);
+        let quote = it.get(2).expect("a quote");
+        let values = in_quotes(text, quote, in_list);
         let end = values.last().map_or(quote.end(), |last| last.end);
         left = left.saturating_sub(end - quote.end());
         if left == 0 {
             return vec![0..text.len()];
         }
         let values = values.into_iter().map(|at| without_scheme(text, at));
-        found.extend(
-            values.filter(|at| at.len() >= shortest && !says_nothing(&text[at.clone()], password)),
-        );
+        found.extend(values.filter(|at| {
+            let value = &text[at.clone()];
+            let told = is_sure || in_list && password || is_made(value);
+            told && value.len() >= shortest && !says_nothing(value, password)
+        }));
     }
     for part in PART.captures_iter(text) {
         let from = part.get(0).expect("whole").end();
@@ -779,7 +814,7 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         let (all, opened) = (value.get(0).expect("whole"), &value[1]);
         let from = text.floor_char_boundary(all.start().saturating_sub(OBJECT));
         let before = &text[from..=all.start()];
-        let before = &before[before.rfind(['{', '<']).unwrap_or(before.len())..];
+        let (outside, before) = before.split_at(before.rfind(['{', '<']).unwrap_or(before.len()));
         let rest = &text[all.end()..];
         let end = match (opened, before.starts_with('<')) {
             ("", true) => {
@@ -802,7 +837,16 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         let mut names = [before, after]
             .into_iter()
             .flat_map(|part| ITS_NAME.captures_iter(part));
-        if names.any(|name| tells(&name[1], &rest[..end], false)) {
+        // `"token":{"value":"…"}`
+        let its = outside.trim_end().strip_suffix([':', '=']);
+        let its = its.filter(|_| before.starts_with('{')).unwrap_or_default();
+        let its = its.trim_end().trim_end_matches(['"', '\'', '\\']);
+        let its = its
+            .rsplit(|letter: char| !letter.is_ascii_alphanumeric() && !"_.$-".contains(letter))
+            .next()
+            .unwrap_or_default();
+        if tells(its, &rest[..end], false) || names.any(|name| tells(&name[1], &rest[..end], false))
+        {
             found.push(all.end()..all.end() + end);
             if end > LONGEST_LABEL {
                 long = all.end() + end;
@@ -816,6 +860,19 @@ pub fn named(text: &str) -> Vec<Range<usize>> {
         let its = value.as_str().trim();
         if tells(&field[1], its, typed) {
             found.push(start..start + its.len());
+        }
+    }
+    // Each that begins in the text of another ends with it.
+    let (mut ends, mut done) = (0, 0);
+    for element in CDATA.captures_iter(text) {
+        let start = element.get(0).expect("whole").end();
+        if ends < start {
+            let end = CDATA_END.find(&text[start..]);
+            ends = end.map_or(text.len(), |end| start + end.start());
+        }
+        if start >= done && tells(&element[1], &text[start..ends], false) {
+            found.push(start..ends);
+            done = ends;
         }
     }
     for address in IN_ADDRESS.captures_iter(text) {
@@ -1216,6 +1273,8 @@ mod tests {
             many(r#""token":["a","#),
             format!(r#""token":[{}"#, many(r#""a","#)),
             many(id) + &many(&format!("{AWS} ")),
+            many("<token><![CDATA["),
+            many(r#""token","\""#),
             many("://a:b"),
             format!("://{}", many(":b@")),
             many(&format!("-----BEGIN {KEY}")),
@@ -1519,6 +1578,15 @@ mod tests {
             "<password><></password>",
             "<s:Envelope><wsse:Password Type=\"a#b\">\n <>\n</wsse:Password></s:Envelope>",
             "…<password><>…",
+            "<password><![CDATA[<>]]></password>",
+            "<s:Token>\n  <![CDATA[<>]]>\n</s:Token><user><![CDATA[alice]]></user>",
+            "<a><![CDATA[<p>a</p><password><></password>]]></a>",
+            "…<token><![CDATA[<>…",
+            // The value of an object that is under the name.
+            r#"{"password":{"value":"<>"},"user":{"value":"alice1234"}}"#,
+            r#"{"token" : { "type": "bearer", "value": "<>" }}"#,
+            r#"{"body":"{\"token\":{\"value\":\"<>\"}}"}"#,
+            "f({password:{value:'<>',error:null}})",
             "--b\r\nContent-Type: text/plain\r\nContent-Disposition: form-data; name=password\r\n\r\n<>\r\n",
             "; name=\"password\"; charset=utf-8\r\nContent-Type: text/plain\r\n\r\n<>\r\n--b--",
             r#"{"body":"; name=\"token\"\r\nContent-Type: text/plain\r\n\r\n<>\r\n--b"}"#,
@@ -1538,6 +1606,54 @@ mod tests {
             "<token></token><user>Vb7kQ2mZ</user>",
             "heading \"Change password\" [ref=4]: Vb7kQ2mZ",
             "; name=\"password\"\r\n\r\n\r\nVb7kQ2mZ",
+            "<password><![CDATA[Your password]]></password><q><![CDATA[Vb7kQ2mZ]]></q>",
+            "<password><![CDATA[]]></password><q>Vb7kQ2mZ</q>",
+            r#"{"password":{"value":""},"q":{"value":"Vb7kQ2mZ"},"token":{"id":"Vb7kQ2mZ"}}"#,
+            r#"{"password":{"value":"Password","hint":"Vb7kQ2mZ"},"token":{"value":"string"}}"#,
+        ] {
+            assert!(told(text).is_empty(), "{text}: {:?}", told(text));
+        }
+    }
+
+    #[test]
+    fn a_name_of_many_and_one_that_is_an_argument_tell_a_credential() {
+        for text in [
+            r#"{"tokens":["<>"],"a":["b"]}"#,
+            r#"{"refresh_tokens": [ "<>" ]}"#,
+            r#"{"api_keys":["<>","string"],"passwords":["Your password"]}"#,
+            r#"{"body":"{\"accessTokens\":[\"<>\"]}"}"#,
+            r#"localStorage.setItem("access_token","<>")"#,
+            "sessionStorage.setItem('jwt', '<>');n('theme','dark-mode-v2-default')",
+            r#"document.write("<a>");s["refresh_token"] = "<>""#,
+            r#"{"html":"<script>x.setItem(\"token\",\"<>\")</script>"}"#,
+            "<meta name=\"api-key\" content=\"<>\"><meta name=\"theme\" content=\"dark1234\">",
+            "<meta content='<>' name='access_token'/>",
+        ] {
+            let text = text.replace("<>", HEX);
+            assert_eq!(told(&text), [HEX], "{text}");
+        }
+        let many = r#"{"passwords":["Vb7kQ2!x","hunter22"],"secrets":["Vb7kQ2!y"]}"#;
+        assert_eq!(told(many), ["Vb7kQ2!x", "hunter22", "Vb7kQ2!y"]);
+        for text in [
+            // The parts of a text, contracts on a chain, places in a list.
+            r#"{"tokens":["international","@@ization","2026-12-25T10:00:00Z","covid19"]}"#,
+            r#"{"tokens":["0x3f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c3f9a8b7c"]}"#,
+            r#"{"page_tokens":["3f9a8b7c6d5e4f3a2b1c0d9e"],"csrfTokens":["3f9a8b7c6d5e4f3a2b1c"]}"#,
+            r#"{"sessions":["intro-to-fuzzing-2026","keynote"],"keys":["3f9a8b7c6d5e4f3a2b1c"]}"#,
+            // JSON of a schema, and of a form with its labels.
+            r#"{"type":"token","tokens":["access_token","refresh_token"],"kind":["password"]}"#,
+            r#"{"type":"object","required":["username","password","password2"]}"#,
+            r#"{"password":{"type":"string","minLength":8},"token":{"type":"token"}}"#,
+            r#"[["password","Choose a password with 12 letters"],["token","Token from the e-mail"]]"#,
+            // A page about passwords.
+            "<h1>Password</h1><p>A password such as \"password\", \"hunter22\" is weak.</p>",
+            "<meta name=\"password\" content=\"How to choose a password\">",
+            "<meta name=\"csrf-token\" content=\"3f9a8b7c6d5e4f3a2b1c0d9e\">",
+            // Scripts.
+            r#"e("password","password-field-v2"),t("token","tokenizer-base-v1.2.3")"#,
+            r##"$("password","#input-password-2");cn("session","mt-4 px-2")"##,
+            r#"n.setItem("token",e.token),r.getItem("token"),["token","sessionId"].map(a)"#,
+            r#"import("auth","https://example.com/auth/3f9a8b7c6d5e4f3a.js")"#,
         ] {
             assert!(told(text).is_empty(), "{text}: {:?}", told(text));
         }

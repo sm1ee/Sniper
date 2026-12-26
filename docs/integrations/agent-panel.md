@@ -325,7 +325,9 @@ characters or more the same number is the same value, so the agent can tell whet
 A shorter one has another number at each place, beginning with 0, because a guess with the number of the real one would
 tell it. A comparison of two responses leaves the short ones out. It also hides a value whose name says that
 it signs in, such as `access_token`, `password`, `client_secret` or `api_key`, in a
-URL, JSON, a form or a header of its own name, and an AWS secret key beside its id.
+URL, JSON, XML, a form or a header of its own name, and an AWS secret key beside its id.
+In a list such as `tokens` and in a script, as in `setItem("access_token", "…")`, it
+hides what looks random, as words and names stand there too.
 The name stays, and so do labels and places to fill in, such as `{{token}}`.
 A sign-in you saved in Sniper the agent can put on a request by its name, for the
 hosts it was saved for. It cannot save, update, rename or remove one. A request of
