@@ -670,6 +670,11 @@ fn name_example_id(name: &str, value: &mut Value) {
     }
 }
 
+/// Behind every refusal of a place, or it would tell a right guess. The value
+/// is empty first: what is filled in would stand in front of the hidden one.
+const FILL_IN: &str = "To fill in a value that signs in, open a tab in which it is empty, and \
+                       give `password=§§`";
+
 /// Puts the places to fill into a request: each is a text of it, with § around
 /// the value to replace. `shown` is the request with zeros for what the agent
 /// is not shown: a place that has some of it is as one that is not there.
@@ -688,7 +693,7 @@ fn mark(text: &str, shown: &str, positions: &[String]) -> Result<String> {
             .filter(|(at, _)| shown[*at..].starts_with(&plain))
             .collect();
         match found.as_slice() {
-            [] => bail!("the request has no `{plain}`"),
+            [] => bail!("the request, as it is shown to you, has no `{plain}`. {FILL_IN}"),
             [(at, _)] => places.push((*at, plain.len(), position)),
             found => bail!(
                 "the request has `{plain}` {} times: write more of the text around it",
@@ -935,7 +940,7 @@ impl Tools {
             bail!("give `payload_lists` one list for each of `positions`");
         }
         if run.positions.iter().any(|text| text.contains(HIDDEN)) {
-            bail!("a hidden value cannot be a position");
+            bail!("a hidden value cannot be a position. {FILL_IN}");
         }
         let mut payloads = run.payload_lists.iter().flatten().chain(&run.payloads);
         if let Some(text) = payloads.find(|text| text.contains(HIDDEN)) {
@@ -1870,6 +1875,17 @@ mod tests {
             mark(&["§§ HTTP/1.1"]).unwrap(),
             "GET /orders/1002?of=1002§§ HTTP/1.1\nHost: shop.example.com\n\n"
         );
+        // One of a hidden value and one that is not there get the same answer,
+        // which says how such a value is filled in.
+        let text = "POST /login HTTP/1.1\n\npassword=Vb7kQ2mZ";
+        let shown = text.replace("Vb7kQ2mZ", "\0\0\0\0\0\0\0\0");
+        let refused = |guess: &str| {
+            let position = [format!("password=§{guess}§")];
+            let refused = super::mark(text, &shown, &position).unwrap_err();
+            refused.to_string().replace(guess, "<>")
+        };
+        assert_eq!(refused("Vb7kQ2mZ"), refused("Vb7kQ2mA"));
+        assert!(refused("AAAA").contains("open a tab in which it is empty"));
         for (positions, why) in [
             (&["§1002§"][..], "2 times"),
             (&["of=§1003§"], "has no"),

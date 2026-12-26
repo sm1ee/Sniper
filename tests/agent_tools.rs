@@ -4020,7 +4020,8 @@ async fn a_body_that_can_hold_a_second_request_asks_however_it_goes() {
     assert_eq!(session.intercepts.held().await, 1);
 }
 
-/// A search for two words: the refusal says what to change, and that way goes.
+/// A search for two words, and a password that the agent wants to try: the
+/// refusal says what to change, and that way goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_request_says_how_it_goes() {
     let fixture = Fixture::start().await;
@@ -4040,6 +4041,25 @@ async fn a_refused_request_says_how_it_goes() {
         .await
         .unwrap();
     send(2).await.unwrap();
+
+    let login = |body: &str| json!({ "url": url("1"), "method": "POST", "body": body });
+    open(login("user=alice&password=AAAA")).await.unwrap();
+    open(login("user=alice&password=")).await.unwrap();
+    let run = |tab: u64, position: &str| {
+        let run = json!({ "tab": tab, "positions": [position], "payloads": ["letmein"] });
+        tools.call("fuzzer_run", run)
+    };
+    let how = "open a tab in which it is empty, and give `password=§§`";
+    for position in [
+        "password=§AAAA§".to_string(),
+        "password=§BBBB§".to_string(),
+        format!("password=§{HIDDEN} 01]§"),
+    ] {
+        let refused = run(3, &position).await.unwrap_err();
+        assert!(refused.contains(how), "{refused}");
+    }
+    let ran = run(4, "password=§§").await.unwrap();
+    assert!(ran.contains("letmein → "), "{ran}");
 }
 
 /// The person was asked, and what they let through was refused at the send.
