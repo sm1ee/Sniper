@@ -2691,7 +2691,8 @@ async fn run_abortable_intercept_wait<F: Future>(
     let (abort, registration) = AbortHandle::new_pair();
     remember_session_task(session_id, task_id, PROXY_WORK_HTTP_REQUEST, abort);
     // Only the queue wait is cancellable, never transaction journaling. The
-    // caller must return without forwarding or recording on cancellation.
+    // caller must not forward on cancellation, and leaves the row to the guard
+    // that kept what was held.
     // Its service can also disappear on disconnect, so unregister on Drop.
     let _registration_guard = SessionTaskRegistration {
         session_id,
@@ -7183,10 +7184,12 @@ async fn maybe_intercept_request(
         },
         other => other,
     });
-    // The wait came back, so its caller decides what is recorded.
-    kept.request = None;
-    if_cut(|cut| cut.note = Some(CLIENT_LEFT_AT_ONCE_NOTE));
-    if resolution.is_err() {
+    if resolution.is_ok() {
+        // The wait came back, so its caller decides what is recorded.
+        kept.request = None;
+        if_cut(|cut| cut.note = Some(CLIENT_LEFT_AT_ONCE_NOTE));
+    } else {
+        kept.note = HELD_REQUEST_SWITCHED_NOTE;
         // Only the cancelled consumer was closed. Keep other live queue entries
         // held even if activation subsequently fails or a different owner is busy.
         session.intercepts.discard_cancelled().await;
@@ -7316,6 +7319,7 @@ async fn maybe_intercept_response(
         state: state.clone(),
         session: session.clone(),
         record: Some(record.clone()),
+        note: CLIENT_LEFT_HELD_ANSWER_NOTE,
     };
     let resolution = run_abortable_intercept_wait(
         session.id(),
@@ -7335,9 +7339,11 @@ async fn maybe_intercept_response(
             }),
     )
     .await;
-    // The wait came back, so its caller decides what is recorded.
-    kept.record = None;
-    if resolution.is_err() {
+    if resolution.is_ok() {
+        // The wait came back, so its caller decides what is recorded.
+        kept.record = None;
+    } else {
+        kept.note = HELD_ANSWER_SWITCHED_NOTE;
         // Only the cancelled consumer was closed. Keep other live queue entries
         // held even if activation subsequently fails or a different owner is busy.
         session.response_intercepts.discard_cancelled().await;
@@ -7363,12 +7369,14 @@ const CLIENT_LEFT_HELD_ANSWER_NOTE: &str =
 /// server had answered, and with no row the operator could not find in
 /// History what they had just seen held.
 ///
-/// A wait that a forced switch cuts does come back, to a caller that leaves
-/// the exchange out as that switch says it will.
+/// A wait that a forced switch cuts does come back, and nobody decided about
+/// the answer: the exchange is stored here then too.
 struct KeepsHeldAnswerRecord {
     state: Arc<AppState>,
     session: Arc<SessionContext>,
     record: Option<TransactionRecord>,
+    /// Says on the row what cut the wait short.
+    note: &'static str,
 }
 
 impl Drop for KeepsHeldAnswerRecord {
@@ -7380,7 +7388,7 @@ impl Drop for KeepsHeldAnswerRecord {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
-        record.notes.push(CLIENT_LEFT_HELD_ANSWER_NOTE.to_string());
+        record.notes.push(self.note.to_string());
         let (state, session) = (self.state.clone(), self.session.clone());
         spawn_tracked_proxy_task(session.id(), PROXY_WORK_CAPTURE_TASK, async move {
             store_record_and_scan(&state, &session, record).await;
@@ -7396,6 +7404,12 @@ const INTERCEPT_DID_NOT_HOLD_NOTE: &str =
 
 const HELD_REQUEST_CUT_NOTE: &str =
     "Not sent: the connection ended while Intercept held this request.";
+
+const HELD_REQUEST_SWITCHED_NOTE: &str =
+    "Not sent: the session stopped receiving while Intercept held this request.";
+
+const HELD_ANSWER_SWITCHED_NOTE: &str =
+    "The session stopped receiving while Intercept held this response; it was not passed on.";
 
 const CLIENT_LEFT_IN_UPLOAD_NOTE: &str =
     "Not sent: the client's connection ended before its request was complete.";
@@ -7445,7 +7459,8 @@ impl UnansweredRequest {
 ///
 /// If the wait never comes back, this stores the request alone, with no
 /// status and a note. A forced switch that cuts the tunnel a request came
-/// through ends the wait the same way.
+/// through ends the wait the same way, and one that Intercept holds is stored
+/// when the switch cuts that wait.
 struct KeepsUnansweredRequest {
     state: Arc<AppState>,
     session: Arc<SessionContext>,
@@ -12354,8 +12369,8 @@ pub(crate) async fn end_session_port_work(
     abort_session_tasks_where(session_id, |reason| {
         reason == PROXY_WORK_TUNNEL || reason == PROXY_WORK_PASSTHROUGH_TUNNEL
     });
-    // After the tunnels: a wait cut first comes back to a caller that leaves
-    // the held request out, as a forced switch wants.
+    // After the tunnels: the row of a held request that came through one says
+    // that its connection ended.
     abort_session_tasks_where(session_id, |reason| reason == PROXY_WORK_HTTP_REQUEST);
     signal_streamed_response_pumps(session_id);
     let relays = close_session_websocket_relays(
@@ -16271,6 +16286,8 @@ mod tests {
         assert!(held.await.unwrap().is_err());
         assert_eq!(state.active_session_summary().await.id, original.id());
         assert!(original.intercepts.list().await.is_empty());
+        // Its row is stored in a moment, and nothing else is left.
+        wait_for_session_proxy_work_to_finish(original.id(), Duration::from_secs(30)).await;
         assert!(!session_has_active_proxy_work(original.id()));
         assert_eq!(abort_session_tracked_tasks(original.id()), 0);
         assert_eq!(
@@ -16279,6 +16296,59 @@ mod tests {
         );
         drop(original);
         drop(state);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // Whoever read or edited it had nothing left of it, and HTTP no row.
+    #[tokio::test]
+    async fn what_a_forced_switch_takes_out_of_intercept_leaves_a_row() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let (state, data_dir) = test_proxy_state("sniper-held-row-forced-switch");
+        let session = state.session().await;
+        let settings = serde_json::json!({
+            "intercept_enabled": true, "intercept_scope_only": false
+        });
+        let settings = serde_json::from_value(settings).unwrap();
+        session.runtime.update(settings).await.unwrap();
+        for (what, status, note) in [
+            ("request", None, HELD_REQUEST_SWITCHED_NOTE),
+            ("response", Some(200), HELD_ANSWER_SWITCHED_NOTE),
+        ] {
+            let held = tokio::spawn({
+                let (state, session) = (state.clone(), session.clone());
+                async move {
+                    if what == "request" {
+                        let peer = "127.0.0.1:1".parse().unwrap();
+                        let (request, now) = (editable_request(what), (Utc::now(), Instant::now()));
+                        maybe_intercept_request(&state, session, peer, request, false, now, None)
+                            .await
+                            .is_err()
+                    } else {
+                        let record = captured_transaction(what);
+                        let (headers, body) = (HeaderMap::new(), Bytes::from_static(b"ok"));
+                        let ok = StatusCode::OK;
+                        maybe_intercept_response(&state, session, &record, ok, &headers, &body)
+                            .await
+                            .is_err()
+                    }
+                }
+            });
+            while session.intercepts.held().await + session.response_intercepts.held().await == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(abort_session_carriers(session.id()), 1);
+            assert!(held.await.unwrap(), "the {what} was let go");
+            drain_proxy_connections(Duration::from_secs(30)).await;
+            let rows = session.store.snapshot(None).await;
+            let kept: Vec<_> = rows.iter().filter(|row| row.host == what).collect();
+            let [row] = kept[..] else {
+                panic!("{} rows of the held {what}", kept.len());
+            };
+            assert_eq!(
+                (row.status, &row.notes[..]),
+                (status, &[note.to_string()][..])
+            );
+        }
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
