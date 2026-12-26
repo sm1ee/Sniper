@@ -11224,9 +11224,9 @@ static CONNECTION_RUNTIMES: LazyLock<Mutex<HashMap<Uuid, tokio::runtime::Id>>> =
 static ACTIVE_PROXY_SESSION_OWNERS: LazyLock<Mutex<HashMap<Uuid, BTreeMap<&'static str, usize>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Abort handles for long-running per-session proxy tasks, so a forced session
-/// switch can stop exactly that session's work.
+/// switch can stop exactly that session's work, and when each began.
 static ACTIVE_SESSION_TASKS: LazyLock<
-    Mutex<HashMap<Uuid, HashMap<Uuid, (&'static str, AbortHandle)>>>,
+    Mutex<HashMap<Uuid, HashMap<Uuid, (&'static str, Instant, AbortHandle)>>>,
 > = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A response still being streamed to the client. Stoppable by a forced switch.
@@ -11726,7 +11726,7 @@ fn forget_streamed_response_pump(pump_id: Uuid) {
     pumps.remove(&pump_id);
 }
 
-fn signal_streamed_response_pumps(session_id: Uuid) -> usize {
+pub(crate) fn signal_streamed_response_pumps(session_id: Uuid) -> usize {
     let pumps = {
         let mut active = ACTIVE_STREAMED_RESPONSE_PUMPS
             .lock()
@@ -11922,7 +11922,7 @@ fn remember_session_task(
         .unwrap_or_else(|error| error.into_inner())
         .entry(session_id)
         .or_default()
-        .insert(task_id, (reason, abort));
+        .insert(task_id, (reason, Instant::now(), abort));
 }
 
 fn forget_session_task(session_id: Uuid, task_id: Uuid) {
@@ -11944,12 +11944,36 @@ fn forget_session_task(session_id: Uuid, task_id: Uuid) {
 /// (`KeepsUnansweredRequest`). Not what stores an exchange that is over: cut
 /// between the journal and the list in memory, its row was in neither session.
 pub fn abort_session_carriers(session_id: Uuid) -> usize {
-    abort_session_tasks_where(session_id, |reason| reason != PROXY_WORK_CAPTURE_TASK)
+    abort_session_tasks_where(session_id, |reason, _| reason != PROXY_WORK_CAPTURE_TASK)
 }
 
-/// The same with the tasks that store an exchange.
-pub fn abort_session_tracked_tasks(session_id: Uuid) -> usize {
-    abort_session_tasks_where(session_id, |_| true)
+/// Aborts the tasks that store or scan an exchange and are at it for `limit`.
+pub(crate) fn abort_session_capture_tasks(session_id: Uuid, limit: Duration) -> usize {
+    abort_session_tasks_where(session_id, |reason, began| {
+        reason == PROXY_WORK_CAPTURE_TASK && began.elapsed() >= limit
+    })
+}
+
+#[cfg(test)]
+fn abort_session_tracked_tasks(session_id: Uuid) -> usize {
+    abort_session_tasks_where(session_id, |_, _| true)
+}
+
+/// Whether all that a session is busy with ends only when it is cut: tunnels
+/// and relays, and no request, answer or task beside them.
+pub(crate) fn session_only_has_carriers(session_id: Uuid) -> bool {
+    !session_has_work_where(session_id, |reason| {
+        ![
+            PROXY_WORK_TUNNEL,
+            PROXY_WORK_PASSTHROUGH_TUNNEL,
+            PROXY_WORK_WEBSOCKET,
+        ]
+        .contains(&reason)
+    })
+}
+
+pub(crate) fn session_has_streamed_responses(session_id: Uuid) -> bool {
+    session_has_work_where(session_id, |reason| reason == PROXY_WORK_STREAMED_RESPONSE)
 }
 
 /// Aborts only a session's idle transport: the HTTPS tunnels a browser holds open
@@ -11979,10 +12003,13 @@ pub fn session_only_has_idle_tunnels(session_id: Uuid) -> bool {
 }
 
 pub fn abort_session_idle_tunnels(session_id: Uuid) -> usize {
-    abort_session_tasks_where(session_id, |reason| reason == PROXY_WORK_TUNNEL)
+    abort_session_tasks_where(session_id, |reason, _| reason == PROXY_WORK_TUNNEL)
 }
 
-fn abort_session_tasks_where(session_id: Uuid, matches: impl Fn(&'static str) -> bool) -> usize {
+fn abort_session_tasks_where(
+    session_id: Uuid,
+    matches: impl Fn(&'static str, Instant) -> bool,
+) -> usize {
     let aborts = {
         let mut tasks = ACTIVE_SESSION_TASKS
             .lock()
@@ -11992,12 +12019,12 @@ fn abort_session_tasks_where(session_id: Uuid, matches: impl Fn(&'static str) ->
         };
         let ids = session_tasks
             .iter()
-            .filter_map(|(task_id, (reason, _))| matches(reason).then_some(*task_id))
+            .filter_map(|(task_id, (reason, began, _))| matches(reason, *began).then_some(*task_id))
             .collect::<Vec<_>>();
         let aborts = ids
             .into_iter()
             .filter_map(|task_id| session_tasks.remove(&task_id))
-            .map(|(_, abort)| abort)
+            .map(|(_, _, abort)| abort)
             .collect::<Vec<_>>();
         if session_tasks.is_empty() {
             tasks.remove(&session_id);
@@ -12371,12 +12398,12 @@ pub(crate) async fn end_session_port_work(
     // With one feed for each session, every tunnel, held request and
     // streamed response of the session came through this port.
     abort_session_port_connections(session_id);
-    abort_session_tasks_where(session_id, |reason| {
+    abort_session_tasks_where(session_id, |reason, _| {
         reason == PROXY_WORK_TUNNEL || reason == PROXY_WORK_PASSTHROUGH_TUNNEL
     });
     // After the tunnels: the row of a held request that came through one says
     // that its connection ended.
-    abort_session_tasks_where(session_id, |reason| reason == PROXY_WORK_HTTP_REQUEST);
+    abort_session_tasks_where(session_id, |reason, _| reason == PROXY_WORK_HTTP_REQUEST);
     signal_streamed_response_pumps(session_id);
     let relays = close_session_websocket_relays(
         state,
@@ -17186,6 +17213,23 @@ mod tests {
         is_stored.await.expect("what stores the row was cut");
         assert_eq!(state.session().await.id(), target);
         let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A forced switch that ran out of time cut every such task, the one that had
+    // just begun to store an answered request too.
+    #[tokio::test]
+    async fn only_a_capture_task_that_took_too_long_is_cut() {
+        let _global_proxy_work = GLOBAL_PROXY_WORK_TEST_LOCK.lock().await;
+        let session = Uuid::new_v4();
+        for reason in [PROXY_WORK_CAPTURE_TASK, PROXY_WORK_TUNNEL] {
+            spawn_tracked_proxy_task(session, reason, std::future::pending::<()>());
+        }
+        let cut = |limit| abort_session_capture_tasks(session, limit);
+
+        assert_eq!(cut(Duration::from_secs(600)), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(cut(Duration::from_millis(10)), 1);
+        assert_eq!(abort_session_tracked_tasks(session), 1, "the tunnel");
     }
 
     // A page with a WebSocket had each forced switch, and each close of a session

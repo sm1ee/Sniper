@@ -37,8 +37,18 @@ const APP_LATEST_RELEASE_API_URL: &str =
 /// How long a session switch waits for in-flight proxy work before giving up. Long
 /// enough for a request that is nearly done, short enough not to feel like a hang.
 const SESSION_SWITCH_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long a forced switch waits before and after stopping streamed responses.
+/// How long a forced switch waits before it cuts what waits for an answer.
 const SESSION_SWITCH_FORCE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a task that stores or scans an exchange may take before a forced
+/// switch cuts it. Its client has the answer, and the row is in no session then.
+const SESSION_SWITCH_CAPTURE_LIMIT: Duration = Duration::from_secs(6);
+/// When a forced switch gives up on work that it cannot cut.
+const SESSION_SWITCH_FORCE_LIMIT: Duration = Duration::from_secs(9);
+/// How long a switch keeps new requests waiting at a time. Work in the session
+/// that is left can need one: a server that is asked asks through Sniper too.
+const SESSION_SWITCH_HOLD: Duration = Duration::from_millis(300);
+/// How long they go on before it tries again.
+const SESSION_SWITCH_PAUSE: Duration = Duration::from_millis(200);
 /// How often a loaded session that does not receive is looked at, and dropped if
 /// nobody has used it since. It holds all the session's records in memory, and
 /// loading it again takes a fraction of a second.
@@ -175,6 +185,11 @@ pub struct AppState {
     pub proxy_online: Arc<AtomicBool>,
     proxy_listener_status: Arc<AtomicU64>,
     active_session: Arc<RwLock<Arc<SessionContext>>>,
+    /// A switch has it to itself while the session it leaves ends its work. A
+    /// request to the main listener takes it to ask which session is active, so
+    /// a new one waits, and goes to the next session. It comes before
+    /// `active_session`, which the UI and the API ask all the time.
+    main_listener_gate: Arc<RwLock<()>>,
     app_version_cache: Arc<RwLock<Option<CachedAppVersionInfo>>>,
     /// Why the update that ended the run before this one failed.
     update_failure: Option<String>,
@@ -379,6 +394,7 @@ impl AppState {
             proxy_online: Arc::new(AtomicBool::new(false)),
             proxy_listener_status: Arc::new(AtomicU64::new(proxy_listener_status_word(0, false))),
             active_session: Arc::new(RwLock::new(active_session)),
+            main_listener_gate: Arc::default(),
             app_version_cache: Arc::new(RwLock::new(None)),
             update_failure,
             update_in_progress: Arc::new(AtomicBool::new(false)),
@@ -916,8 +932,9 @@ impl AppState {
     pub(crate) async fn session_with_proxy_owner(
         &self,
     ) -> (Arc<SessionContext>, crate::proxy::ActiveProxySessionGuard) {
-        let active_session = self.active_session.read().await;
-        let session = active_session.clone();
+        // Until the work is announced: a switch must not miss it.
+        let _gate = self.main_listener_gate.read().await;
+        let session = self.active_session_for_read().await;
         let owner = crate::proxy::remember_active_proxy_session_owner(
             session.id(),
             crate::proxy::PROXY_WORK_HTTP_REQUEST,
@@ -2039,149 +2056,66 @@ impl AppState {
             if current.id() != id && current.needs_full_save().await {
                 self.persist_session_context(&current).await?;
             }
-            let operation_lock = self.session_operation_lock(id).await;
-            let operation_guard = operation_lock.lock_owned().await;
-            if !self.sessions.contains_session(id) {
-                drop(operation_guard);
-                self.remove_session_operation_lock(id).await;
-                anyhow::bail!("session {id} was not found");
-            }
-            let current_id = self.sessions.active_session_id();
-            let _current_operation_guard = if current_id != id {
-                Some(
-                    self.session_operation_lock(current_id)
-                        .await
-                        .lock_owned()
-                        .await,
-                )
-            } else {
-                None
-            };
-            // Its files are read ahead of the lock as well. Not for a session with
-            // work and no context: that one is refused below.
-            if !crate::proxy::session_has_active_proxy_work(id) {
-                self.session_context_for_id_operation_locked(id).await?;
-            }
-            // Give in-flight proxy work a moment to finish rather than refusing on the
-            // spot — an ordinary request is done in milliseconds. This runs before the
-            // active-session write lock is taken, so the rest of the app keeps serving
-            // while we wait.
-            //
-            // Only the session the main listener leaves is asked: its capture
-            // stops being recorded there, so all of its work has to end. The
-            // session it moves to has only work the API started in it, such
-            // as a Replay or a Fuzzer attack from a window that shows it. That
-            // work goes on in the same context, so it is neither waited for
-            // nor cut.
-            let session_id = current_id;
-            if current_id != id {
-                if crate::proxy::session_has_active_proxy_work(session_id) {
-                    if force {
-                        // Stops everything a session can be holding: streamed
-                        // responses, and the long-running tasks behind HTTPS tunnels
-                        // and WebSocket relays. A browser keeps tunnels open for
-                        // minutes, so none of this drains on its own. Whatever they
-                        // were carrying is cut. A request that waits for its
-                        // answer keeps a row with no answer.
-                        crate::proxy::wait_for_session_proxy_work_to_finish(
-                            session_id,
-                            SESSION_SWITCH_FORCE_TIMEOUT,
-                        )
-                        .await;
-                        if crate::proxy::session_has_active_proxy_work(session_id) {
-                            // A browser connects again at once, and the listener
-                            // still records here, so what came back is cut too.
-                            // What writes the row of an answered request is done
-                            // in a moment, and is cut only at the end.
-                            let deadline = Instant::now() + SESSION_SWITCH_FORCE_TIMEOUT;
-                            loop {
-                                let last = Instant::now() >= deadline;
-                                // Relays first, through their own handles: one cut
-                                // with its outer task stays registered and refuses
-                                // every later delete of the session.
-                                // In a task of its own: this part of a switch is
-                                // dropped when its caller goes away, and a close
-                                // dropped half way leaves the relay registered too.
-                                let state = self.clone();
-                                let closed = tokio::spawn(async move {
-                                    crate::proxy::close_session_websocket_relays(
-                                        &state,
-                                        session_id,
-                                        "A forced session switch closed the live WebSocket relay.",
-                                    )
-                                    .await
-                                })
-                                .await;
-                                if !matches!(closed, Ok(Ok(()))) {
-                                    tracing::warn!(
-                                        ?closed,
-                                        %session_id,
-                                        "failed to save WebSocket relays closed for a forced session switch"
-                                    );
-                                }
-                                let aborted = if last {
-                                    crate::proxy::abort_session_tracked_tasks(session_id)
-                                } else {
-                                    crate::proxy::abort_session_carriers(session_id)
-                                };
-                                if aborted > 0 {
-                                    tracing::warn!(
-                                        %session_id,
-                                        aborted,
-                                        "cut long-running proxy tasks for a forced session switch"
-                                    );
-                                }
-                                if last {
-                                    crate::proxy::wait_for_session_proxy_work_to_finish(
-                                        session_id,
-                                        SESSION_SWITCH_FORCE_TIMEOUT,
-                                    )
-                                    .await;
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(20)).await;
-                                if !crate::proxy::session_has_active_proxy_work(session_id)
-                                    && !crate::proxy::session_has_live_websocket_relays(session_id)
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    } else {
-                        // Give work that is about to finish a moment to do so.
-                        let deadline = Instant::now() + SESSION_SWITCH_DRAIN_TIMEOUT;
-                        while crate::proxy::session_has_active_proxy_work(session_id)
-                            && Instant::now() < deadline
-                        {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                        // What is usually left is an idle HTTPS tunnel a browser keeps
-                        // open between requests. That carries nothing — a request
-                        // inside one registers its own work and would still be holding
-                        // the session here — so close them rather than making the user
-                        // confirm on every single switch. The client reconnects.
-                        if crate::proxy::session_only_has_idle_tunnels(session_id) {
-                            let closed = crate::proxy::abort_session_idle_tunnels(session_id);
-                            if closed > 0 {
-                                tracing::info!(
-                                    %session_id,
-                                    closed,
-                                    "closed idle HTTPS tunnels to switch sessions"
-                                );
-                                let deadline = Instant::now() + SESSION_SWITCH_DRAIN_TIMEOUT;
-                                while crate::proxy::session_has_active_proxy_work(session_id)
-                                    && Instant::now() < deadline
-                                {
-                                    tokio::time::sleep(Duration::from_millis(20)).await;
-                                }
-                            }
-                        }
-                    }
+            let mut first_look = None;
+            let mut closing = None;
+            let (operation_guard, _current_operation_guard, gate) = loop {
+                let operation_lock = self.session_operation_lock(id).await;
+                let operation_guard = operation_lock.lock_owned().await;
+                if !self.sessions.contains_session(id) {
+                    drop(operation_guard);
+                    self.remove_session_operation_lock(id).await;
+                    anyhow::bail!("session {id} was not found");
                 }
-            }
-
-            let active_session = self.active_session.clone().write_owned().await;
-            let current = active_session.clone();
+                let current_id = self.sessions.active_session_id();
+                let current_operation_guard = if current_id != id {
+                    Some(
+                        self.session_operation_lock(current_id)
+                            .await
+                            .lock_owned()
+                            .await,
+                    )
+                } else {
+                    None
+                };
+                // Its files are read ahead of the lock as well. Not for a session with
+                // work and no context: that one is refused below.
+                if !crate::proxy::session_has_active_proxy_work(id) {
+                    self.session_context_for_id_operation_locked(id).await?;
+                }
+                // Only the session the main listener leaves is asked: its capture
+                // stops being recorded there, so all of its work has to end. The
+                // session it moves to has only work the API started in it, such
+                // as a Replay or a Fuzzer attack from a window that shows it. That
+                // work goes on in the same context, so it is neither waited for
+                // nor cut.
+                //
+                // From here a new request to the main port waits, and is recorded in
+                // the next session. Without that a client that sends one after
+                // another always had one under way.
+                let gate = self.main_listener_gate.clone().write_owned().await;
+                let first_look = *first_look.get_or_insert_with(Instant::now);
+                let limit = if force {
+                    SESSION_SWITCH_FORCE_LIMIT
+                } else {
+                    SESSION_SWITCH_DRAIN_TIMEOUT
+                };
+                if current_id == id
+                    || self
+                        .left_session_is_quiet(current_id, force, first_look, &mut closing)
+                        .await
+                    || first_look.elapsed() >= limit
+                {
+                    break (operation_guard, current_operation_guard, gate);
+                }
+                // What is left takes longer. Whoever waits for one of the locks goes
+                // on meanwhile, and the main listener records where it did.
+                drop((gate, current_operation_guard, operation_guard));
+                if let Some(closing) = closing.take() {
+                    let _ = closing.await;
+                }
+                tokio::time::sleep(SESSION_SWITCH_PAUSE).await;
+            };
+            let current = self.active_session_for_read().await;
             let current_id = current.id();
             let session = if current_id != id {
                 if crate::proxy::session_has_active_proxy_work(current_id) {
@@ -2242,7 +2176,8 @@ impl AppState {
                 _activation_guard,
                 operation_guard,
                 _current_operation_guard,
-                active_session,
+                gate,
+                self.active_session.clone().write_owned().await,
                 current,
                 session,
             ))
@@ -2266,6 +2201,7 @@ impl AppState {
                     _activation_guard,
                     _operation_guard,
                     _current_operation_guard,
+                    _gate,
                     mut active_session,
                     current,
                     session,
@@ -2355,6 +2291,113 @@ impl AppState {
             | SessionActivationOutcome::BeforeActivationReplacement { error }
             | SessionActivationOutcome::Uncertain { error } => Err(error),
         }
+    }
+
+    /// Waits up to `SESSION_SWITCH_HOLD` for the session that a switch leaves to
+    /// have no work, and says whether it has none. The caller holds the gate, so
+    /// nothing new comes from the main listener. `closing` gets a close of relays
+    /// that takes longer.
+    async fn left_session_is_quiet(
+        &self,
+        session_id: uuid::Uuid,
+        force: bool,
+        first_look: Instant,
+        closing: &mut Option<tokio::task::JoinHandle<()>>,
+    ) -> bool {
+        use crate::proxy;
+        let until = Instant::now() + SESSION_SWITCH_HOLD;
+        let overdue = force && first_look.elapsed() >= SESSION_SWITCH_FORCE_TIMEOUT;
+        if overdue {
+            proxy::signal_streamed_response_pumps(session_id);
+        }
+        loop {
+            let has_work = proxy::session_has_active_proxy_work(session_id);
+            if !has_work && !(force && proxy::session_has_live_websocket_relays(session_id)) {
+                return true;
+            }
+            if force {
+                // Relays, and tunnels between requests, end only when they are cut.
+                // What waits for an answer gets its time first, and then keeps a row
+                // with no answer. A stream stores what came of it before that.
+                if proxy::session_only_has_carriers(session_id)
+                    || overdue && !proxy::session_has_streamed_responses(session_id)
+                    || first_look.elapsed() >= SESSION_SWITCH_FORCE_TIMEOUT * 2
+                {
+                    let cut = closing.get_or_insert_with(|| self.cut_session_carriers(session_id));
+                    let left = until.saturating_duration_since(Instant::now());
+                    if tokio::time::timeout(left, cut).await.is_ok() {
+                        *closing = None;
+                    }
+                }
+                if overdue {
+                    let cut = proxy::abort_session_capture_tasks(
+                        session_id,
+                        SESSION_SWITCH_CAPTURE_LIMIT,
+                    );
+                    if cut > 0 {
+                        tracing::warn!(
+                            %session_id,
+                            cut,
+                            "cut tasks that took too long to store or scan an exchange for a forced session switch"
+                        );
+                    }
+                }
+            } else if proxy::session_only_has_idle_tunnels(session_id) {
+                // A browser keeps an idle HTTPS tunnel open between requests. That
+                // carries nothing: a request inside one registers its own work and
+                // would still be holding the session here. So close them rather
+                // than making the user confirm on every single switch. The client
+                // reconnects.
+                let closed = proxy::abort_session_idle_tunnels(session_id);
+                if closed > 0 {
+                    tracing::info!(
+                        %session_id,
+                        closed,
+                        "closed idle HTTPS tunnels to switch sessions"
+                    );
+                }
+            } else if has_work && proxy::session_only_has_carriers(session_id) {
+                // A relay lasts longer than anybody should wait here.
+                return false;
+            }
+            if Instant::now() >= until {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Cuts the relays and tunnels of a session for a forced switch, with the
+    /// requests that wait for an answer in them. In a task of its own: this part
+    /// of a switch is dropped when its caller goes away, and a relay that was
+    /// closed half way stays registered.
+    fn cut_session_carriers(&self, session_id: uuid::Uuid) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            // Relays first, through their own handles: one cut with its outer
+            // task stays registered and refuses every later delete of the session.
+            let closed = crate::proxy::close_session_websocket_relays(
+                &state,
+                session_id,
+                "A forced session switch closed the live WebSocket relay.",
+            )
+            .await;
+            if let Err(error) = closed {
+                tracing::warn!(
+                    ?error,
+                    %session_id,
+                    "failed to save WebSocket relays closed for a forced session switch"
+                );
+            }
+            let aborted = crate::proxy::abort_session_carriers(session_id);
+            if aborted > 0 {
+                tracing::warn!(
+                    %session_id,
+                    aborted,
+                    "cut long-running proxy tasks for a forced session switch"
+                );
+            }
+        })
     }
 
     async fn cleanup_failed_session_activation(&self, id: uuid::Uuid) {
@@ -8619,6 +8662,41 @@ mod tests {
             next.id
         );
 
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    // A move that waited for a slow server had the locks of both sessions for
+    // seconds, and a note on a row or a Replay in either waited for it.
+    #[tokio::test]
+    async fn a_move_that_waits_lets_others_work_in_both_sessions() {
+        let (data_dir, state) = activation_commit_test_state();
+        let original = state.session().await.id();
+        let next = state
+            .create_inactive_session(Some("next".to_owned()))
+            .await
+            .unwrap()
+            .id;
+        let request = crate::proxy::remember_active_proxy_session_owner(
+            original,
+            crate::proxy::PROXY_WORK_HTTP_REQUEST,
+        );
+        let moving = tokio::spawn({
+            let state = state.clone();
+            async move { state.activate_session_with_options(next, true).await }
+        });
+        while state.session_activation_lock.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+
+        for id in [original, next, original, next] {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            drop(state.session_operation_lock(id).await.lock_owned().await);
+            assert_eq!(state.session().await.id(), original);
+        }
+        assert!(!moving.is_finished(), "they waited for the end of the move");
+
+        drop(request);
+        assert_eq!(moving.await.unwrap().unwrap().id, next);
         let _ = std::fs::remove_dir_all(data_dir);
     }
 
