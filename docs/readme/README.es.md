@@ -135,11 +135,11 @@ ventana en `127.0.0.1:23001`.
 
 | Categoría | Qué incluye |
 |---|---|
-| **Proxy** | Reenvío HTTP, MITM HTTPS, llamadas gRPC, cadena de proxy upstream HTTP/SOCKS5 con credenciales, CA raíz persistente, página de certificado `https://sniper` |
+| **Proxy** | Reenvío HTTP, MITM HTTPS, llamadas gRPC, cadena de proxy upstream HTTP/SOCKS5 con credenciales, CA raíz persistente, página de certificado `https://sniper`. **Connect elsewhere** lleva un host a otro servidor y deja su nombre en la petición y en TLS |
 | **Browsers** | Un clic abre un navegador conectado al proxy y a la CA, que también puede controlar un agente de IA |
-| **Capture** | Historial HTTP, sesiones WebSocket, cola de interceptación, reglas Replace, renderizado de respuestas HTML e imágenes en sandbox. **hosts not read** lista los hosts cuyo HTTPS Sniper no pudo leer, y por qué |
-| **TCP** | Relés para protocolos no HTTP: listeners TCP o UDP hacia un destino, con descifrado TLS y acceso desde otros dispositivos si lo permites, además de túneles CONNECT que no sean TLS ni HTTP. Cada conexión se lee como conversación en Hex o Texto, dividida en mensajes y buscable; Intercept retiene, edita, reenvía o descarta lecturas, y Replay las vuelve a enviar ([guía](../guides/tcp-relay.md)) |
-| **Findings** | Comprobaciones pasivas de datos sensibles, CORS, cabeceras faltantes, problemas de JWT y los endpoints de gestión y direcciones de backend que detecta Service Map. Una entrada por problema y host, endpoint o valor, y las de un mismo problema en un host son una sola fila que se despliega; **Rescan** vuelve a revisar el tráfico capturado. **Check inputs…**, en el menú de una petición, envía signos inofensivos en cada uno de sus valores y muestra los que hacen tropezar al servidor |
+| **Capture** | Historial HTTP, sesiones WebSocket, cola de interceptación, reglas Replace, renderizado de respuestas HTML e imágenes en sandbox. **hosts not read** lista los hosts cuyo HTTPS Sniper no pudo leer, y por qué. **Import…** trae un archivo HAR o peticiones guardadas desde Burp |
+| **TCP** | Relés para protocolos no HTTP: listeners TCP o UDP hacia un destino, con descifrado TLS y acceso desde otros dispositivos si lo permites, además de túneles CONNECT que no llevan HTTP, descifrados si van en TLS. Cada conexión se lee como conversación en Hex o Texto, dividida en mensajes y buscable; Intercept retiene, edita, reenvía o descarta lecturas, y Replay las vuelve a enviar ([guía](../guides/tcp-relay.md)) |
+| **Findings** | Comprobaciones pasivas de datos sensibles, CORS, cabeceras faltantes, problemas de JWT y los endpoints de gestión y direcciones de backend que detecta Service Map. Una entrada por problema y host, endpoint o valor, y las de un mismo problema en un host son una sola fila que se despliega; **Rescan** vuelve a revisar el tráfico capturado. **Check inputs…**, en el menú de una petición, envía signos inofensivos en cada uno de sus valores y muestra los que hacen tropezar al servidor. **Copy report** redacta un hallazgo con sus peticiones, sin los datos de inicio de sesión |
 | **Scan ▸ Recon** | Descubrimiento de endpoints por sesión con un rastreador limitado al Scope, urlscan y Wayback, con consentimiento por servicio externo y límites opcionales |
 | **Scan ▸ Active scan** | Plantillas comunitarias de Nuclei: las plantillas activadas revisan el tráfico capturado dentro del Scope sin enviar nada; un escaneo manual envía las que elijas a los destinos que indiques |
 | **Scan ▸ Access** | **Check access…**, en el menú de una petición, la envía, o envía una por cada endpoint de la lista, con tus otras cuentas y sin sesión iniciada, e indica quién recibe los mismos datos. Solo salen GET, HEAD y consultas GraphQL. **Through a cache** pregunta además si una caché entrega tu página a cualquiera. **Try ways around…**, en un 401 o 403, escribe la dirección de hasta 24 formas más y muestra solo las que lo evitan |
@@ -150,7 +150,7 @@ ventana en `127.0.0.1:23001`.
 | **Tools** | Decodificación, codificación, hashes, lectura y firma de JWT y transformaciones de datos |
 | **Sessions** | Espacios de trabajo separados, cada uno con sus registros, Scope y estado, listados junto a cada herramienta: un clic muestra una sesión y su fila indica desde dónde recibe, peticiones retenidas y tareas activas o terminadas. Una sesión puede capturar por un puerto propio mientras las demás también capturan, con su propio navegador y listeners TCP. La lista agrupa, fija y ordena sesiones, y permite elegir qué mostrar bajo el nombre: dominios, última captura, fecha de creación o peticiones |
 | **Scope** | Filtros de hosts y comodines junto a los hosts y rutas capturados, y un interruptor que impide que salgan peticiones a cualquier otro host |
-| **Map** | Service Map pasivo de los orígenes capturados, cómo se relacionan y las APIs que exponen. **Not called** lista endpoints que nombran los scripts, formularios y documentos OpenAPI capturados y a los que no fue ninguna petición. Cada operación GraphQL tiene su propia fila |
+| **Map** | Service Map pasivo de los orígenes capturados, cómo se relacionan y las APIs que exponen. **Not called** lista endpoints que nombran los scripts, formularios y documentos OpenAPI capturados, o una definición de API importada, y a los que no fue ninguna petición; **Get scripts** carga los scripts que la aplicación nombra y no cargó. Cada operación GraphQL tiene su propia fila |
 | **Agent** | Ejecuta tu Claude Code, Codex, OMP u OpenCode en un panel junto a la sesión. Dile qué hacer: lee el tráfico, envía peticiones, abre páginas en un navegador y usa Scope, Sequence, el Fuzzer y las demás pantallas por ti. Tú permites cada cambio y cada envío, o dejas que envíe dentro de Scope ([guía](../integrations/agent-panel.md)) |
 | **Themes** | 12 temas: 7 oscuros, 5 claros |
 | **CLI** | `sniper-cli`, automatización en JSON para scripts |
@@ -158,14 +158,14 @@ ventana en `127.0.0.1:23001`.
 
 ## Capturas de pantalla
 
-Todas tomadas en Sniper v0.5.0 con tráfico sintético de `example.com`.
+Todas tomadas en Sniper v0.5.1 con tráfico sintético de `example.com`.
 
 ### Session
 
 Tamaño, peticiones, hallazgos, Scope, elementos fijados, reglas y escaneos de una sesión en una sola página, con una tabla de todas las sesiones en la pestaña contigua. El icono de engranaje sobre la lista de sesiones abre esta vista.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-session.jpg" width="800" alt="Página Session junto a la lista de sesiones: peticiones, Findings, última captura y tamaño de la sesión abierta, su Scope, hosts más activos, peticiones marcadas, escaneo manual y Findings por severidad. La lista tiene una sesión fijada, dos grupos y Default, y muestra en qué puerto recibe cada sesión" />
+  <img src="../assets/sniper-v0.5.1-session.jpg" width="800" alt="Página Session junto a la lista de sesiones: peticiones, Findings, última captura y tamaño de la sesión abierta, su Scope, hosts más activos, peticiones marcadas, escaneo manual y Findings por severidad. La lista tiene una sesión fijada, dos grupos y Default, y muestra en qué puerto recibe cada sesión" />
 </p>
 
 ### Replay
@@ -173,7 +173,7 @@ Tamaño, peticiones, hallazgos, Scope, elementos fijados, reglas y escaneos de u
 Edita una petición capturada, vuelve a enviarla y lee la respuesta al lado. **Changes** marca lo que difiere de la respuesta anterior.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-replay.jpg" width="800" alt="Replay con dos pestañas en un grupo llamado Orders y una que abrió el agente: a la izquierda una petición POST /v1/cart con otro cupón y a la derecha su respuesta JSON 201 con los dos valores que cambiaron marcados" />
+  <img src="../assets/sniper-v0.5.1-replay.jpg" width="800" alt="Replay con dos pestañas en un grupo llamado Orders y una que abrió el agente: a la izquierda una petición POST /v1/cart con otro cupón y a la derecha su respuesta JSON 201 con los dos valores que cambiaron marcados" />
 </p>
 
 ### Scan ▸ Active scan
@@ -181,7 +181,7 @@ Edita una petición capturada, vuelve a enviarla y lee la respuesta al lado. **C
 Ejecuta plantillas de Nuclei contra los destinos que indiques; cada coincidencia se abre con el intercambio que la demuestra.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-scan.jpg" width="800" alt="Scan, Active scan: un escaneo manual terminado de admin.example.com con ocho plantillas y cuatro coincidencias, y la petición y respuesta coincidentes de /actuator/env" />
+  <img src="../assets/sniper-v0.5.1-scan.jpg" width="800" alt="Scan, Active scan: un escaneo manual terminado de admin.example.com con ocho plantillas y cuatro coincidencias, y la petición y respuesta coincidentes de /actuator/env" />
 </p>
 
 ### Scan ▸ Access
@@ -189,7 +189,7 @@ Ejecuta plantillas de Nuclei contra los destinos que indiques; cada coincidencia
 Envía peticiones con tus otras cuentas y sin sesión iniciada, y mira quién recibe los mismos datos.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-access.jpg" width="800" alt="Scan, Access: nueve endpoints de Alice comprobados como Bob y sin sesión iniciada. Bob recibe los mismos datos en un pedido de Alice y su factura, y ambas respuestas están abiertas una al lado de la otra" />
+  <img src="../assets/sniper-v0.5.1-access.jpg" width="800" alt="Scan, Access: nueve endpoints de Alice comprobados como Bob y sin sesión iniciada. Bob recibe los mismos datos en un pedido de Alice y su factura, y ambas respuestas están abiertas una al lado de la otra" />
 </p>
 
 ### Intercept
@@ -197,7 +197,7 @@ Envía peticiones con tus otras cuentas y sin sesión iniciada, y mira quién re
 Retén una petición antes de salir, edítala y luego reenvíala o descártala.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-intercept.jpg" width="800" alt="Intercept reteniendo tres peticiones: POST /v1/cart está abierta con cabeceras y cuerpo JSON para editar, y botones Drop y Forward" />
+  <img src="../assets/sniper-v0.5.1-intercept.jpg" width="800" alt="Intercept reteniendo tres peticiones: POST /v1/cart está abierta con cabeceras y cuerpo JSON para editar, y botones Drop y Forward" />
 </p>
 
 ### Fuzzer
@@ -206,7 +206,7 @@ Envía listas de payloads en posiciones marcadas y compara código de estado, lo
 La [guía rápida de Fuzzer (한국어)](../guides/fuzzer-assisted-workflow.ko.md) muestra qué pegar, cómo marcar un valor y cómo previsualizar antes de enviar.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-fuzzer.jpg" width="800" alt="Fuzzer con un número de pedido marcado y resultados ordenados por Odd: primero una respuesta más larga que las demás, luego los 404, con el cliente de cada pedido en una columna" />
+  <img src="../assets/sniper-v0.5.1-fuzzer.jpg" width="800" alt="Fuzzer con un número de pedido marcado y resultados ordenados por Odd: primero una respuesta más larga que las demás, luego los 404, con el cliente de cada pedido en una columna" />
 </p>
 
 ### Findings
@@ -214,7 +214,7 @@ La [guía rápida de Fuzzer (한국어)](../guides/fuzzer-assisted-workflow.ko.m
 Comprobaciones pasivas y coincidencias de plantillas, cada una con su evidencia resaltada. Un hallazgo del agente se puede enviar de nuevo: **Retest** indica si sigue ahí ([cómo](../integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-findings.jpg" width="800" alt="Findings con lo más grave primero: un problema hallado en tres sitios es una sola fila marcada ×3, y un hallazgo del agente está abierto con «Reproduced 3 of 3» y las palabras coincidentes resaltadas en su respuesta" />
+  <img src="../assets/sniper-v0.5.1-findings.jpg" width="800" alt="Findings con lo más grave primero: un problema hallado en tres sitios es una sola fila marcada ×3, y un hallazgo del agente está abierto con «Reproduced 3 of 3» y las palabras coincidentes resaltadas en su respuesta" />
 </p>
 
 ### Map ▸ Flow
@@ -222,7 +222,7 @@ Comprobaciones pasivas y coincidencias de plantillas, cada una con su evidencia 
 Las peticiones de un origen en orden cronológico, carga de página por carga de página.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-flow.jpg" width="800" alt="Map, Flow: el cliente, www.example.com, api.example.com, auth.example.org y static.example.net en carriles, con peticiones y redirecciones de cada carga de página en orden temporal" />
+  <img src="../assets/sniper-v0.5.1-flow.jpg" width="800" alt="Map, Flow: el cliente, www.example.com, api.example.com, auth.example.org y static.example.net en carriles, con peticiones y redirecciones de cada carga de página en orden temporal" />
 </p>
 
 ### Tools
@@ -230,7 +230,7 @@ Las peticiones de un origen en orden cronológico, carga de página por carga de
 Pegar un JWT abre la herramienta JWT: cabecera y claims decodificados, el token firmado con la clave que escribas y variantes <code>alg: none</code> listas.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-tools.jpg" width="800" alt="Tools con un JWT pegado: cabecera y claims decodificados, el token firmado con la clave escrita abajo y variantes alg none" />
+  <img src="../assets/sniper-v0.5.1-tools.jpg" width="800" alt="Tools con un JWT pegado: cabecera y claims decodificados, el token firmado con la clave escrita abajo y variantes alg none" />
 </p>
 
 ## CLI y agentes de IA

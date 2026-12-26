@@ -104,11 +104,11 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 
 | 항목 | 내용 |
 |---|---|
-| **Proxy** | HTTP 포워딩, HTTPS MITM, gRPC 호출, 로그인을 지원하는 업스트림 HTTP/SOCKS5 프록시 체인, 영구 루트 CA, `https://sniper` 인증서 페이지 |
+| **Proxy** | HTTP 포워딩, HTTPS MITM, gRPC 호출, 로그인을 지원하는 업스트림 HTTP/SOCKS5 프록시 체인, 영구 루트 CA, `https://sniper` 인증서 페이지. **Connect elsewhere**는 요청과 TLS의 이름은 그대로 두고 호스트를 다른 서버로 연결합니다 |
 | **Browsers** | 클릭 한 번으로 프록시와 CA가 연결된 브라우저를 엽니다. AI 에이전트도 이 브라우저를 조작할 수 있습니다 |
-| **Capture** | HTTP 기록, WebSocket 세션, Intercept 대기열, Replace 규칙, 샌드박스 안에서의 HTML·이미지 렌더링. **hosts not read**는 HTTPS를 읽지 못한 호스트와 그 이유를 보여 줍니다 |
-| **TCP** | HTTP가 아닌 프로토콜을 위한 릴레이입니다. 대상별 TCP·UDP 리스너(TLS 복호화, 허용하면 다른 기기 접속)와 TLS도 HTTP도 아닌 CONNECT 터널을 기록합니다. 연결마다 Hex나 Text 대화로 읽고 메시지 단위로 검색합니다. Intercept로 멈춰 고치거나 보내거나 버리고, Replay로 다시 보냅니다([가이드](../guides/tcp-relay.md)) |
-| **Findings** | 민감 정보, CORS, 빠진 헤더, JWT 문제, Service Map이 찾아낸 관리 엔드포인트와 백엔드 주소를 패시브로 점검합니다. 호스트·엔드포인트·값마다 한 번만 기록하고, 한 호스트의 같은 문제는 펼칠 수 있는 한 행으로 묶습니다. **Rescan**은 이미 캡처한 트래픽을 다시 점검합니다. 요청 메뉴의 **Check inputs…**는 값마다 해롭지 않은 기호를 보내고, 서버가 잘못 처리하는 값을 보여 줍니다 |
+| **Capture** | HTTP 기록, WebSocket 세션, Intercept 대기열, Replace 규칙, 샌드박스 안에서의 HTML·이미지 렌더링. **hosts not read**는 HTTPS를 읽지 못한 호스트와 그 이유를 보여 줍니다. **Import…**는 HAR 파일이나 Burp에서 저장한 요청을 가져옵니다 |
+| **TCP** | HTTP가 아닌 프로토콜을 위한 릴레이입니다. 대상별 TCP·UDP 리스너(TLS 복호화, 허용하면 다른 기기 접속)와 HTTP를 나르지 않는 CONNECT 터널(TLS면 복호화해서)을 기록합니다. 연결마다 Hex나 Text 대화로 읽고 메시지 단위로 검색합니다. Intercept로 멈춰 고치거나 보내거나 버리고, Replay로 다시 보냅니다([가이드](../guides/tcp-relay.md)) |
+| **Findings** | 민감 정보, CORS, 빠진 헤더, JWT 문제, Service Map이 찾아낸 관리 엔드포인트와 백엔드 주소를 패시브로 점검합니다. 호스트·엔드포인트·값마다 한 번만 기록하고, 한 호스트의 같은 문제는 펼칠 수 있는 한 행으로 묶습니다. **Rescan**은 이미 캡처한 트래픽을 다시 점검합니다. 요청 메뉴의 **Check inputs…**는 값마다 해롭지 않은 기호를 보내고, 서버가 잘못 처리하는 값을 보여 줍니다. **Copy report**는 finding을 요청과 함께 보고서로 만들고 로그인 정보는 뺍니다 |
 | **Scan ▸ Recon** | Scope 안의 크롤러, urlscan, Wayback으로 세션별 엔드포인트를 찾습니다. 외부 서비스마다 동의를 따로 받고 한도를 정할 수 있습니다 |
 | **Scan ▸ Active scan** | Nuclei 커뮤니티 템플릿입니다. 켜 둔 템플릿은 아무것도 보내지 않고 Scope 안의 캡처된 트래픽을 점검하고, 수동 스캔은 고른 템플릿을 지정한 대상에 보냅니다 |
 | **Scan ▸ Access** | 요청 메뉴의 **Check access…**는 그 요청이나 목록의 엔드포인트마다 요청 하나씩을 다른 계정과 로그아웃 상태로 보내고, 누가 같은 데이터를 받는지 알려 줍니다. GET, HEAD, GraphQL 쿼리만 보냅니다. **Through a cache**는 캐시가 내 페이지를 아무에게나 내주는지도 확인합니다. 401이나 403을 받은 요청의 **Try ways around…**는 주소를 최대 24가지로 다르게 써서 보내고, 거부를 지나간 것만 보여 줍니다 |
@@ -119,7 +119,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 | **Tools** | 디코드, 인코드, 해시, JWT 읽기와 서명, 데이터 변환 |
 | **Sessions** | 기록, Scope, 상태를 따로 갖는 작업 공간이며 모든 도구 옆에 목록이 있습니다. 클릭 한 번으로 세션을 보고, 행에서 수신 포트, 보류된 요청, 실행 중이거나 끝난 작업을 확인합니다. 세션마다 자기 프록시 포트, 브라우저, TCP 리스너로 다른 세션과 동시에 캡처할 수 있습니다. 목록에서 세션을 묶고 고정하고 정렬하며, 이름 아래에 보일 항목(도메인, 마지막 캡처, 생성 시각, 요청 수)을 고릅니다 |
 | **Scope** | 캡처된 호스트와 경로 옆에서 호스트·와일드카드 필터를 관리합니다. 스위치를 켜면 다른 호스트로 가는 요청이 나가지 않습니다 |
-| **Map** | 캡처된 오리진, 오리진 사이의 관계, 제공하는 API를 그리는 패시브 Service Map입니다. **Not called**는 캡처된 스크립트, 폼, OpenAPI 문서에 이름이 있지만 요청이 간 적 없는 엔드포인트를 보여 줍니다. GraphQL은 오퍼레이션마다 한 줄입니다 |
+| **Map** | 캡처된 오리진, 오리진 사이의 관계, 제공하는 API를 그리는 패시브 Service Map입니다. **Not called**는 캡처된 스크립트, 폼, OpenAPI 문서나 가져온 API 정의에 이름이 있지만 요청이 간 적 없는 엔드포인트를 보여 줍니다. **Get scripts**는 앱이 이름만 남기고 불러오지 않은 스크립트를 받습니다. GraphQL은 오퍼레이션마다 한 줄입니다 |
 | **Agent** | 설치된 Claude Code, Codex, OMP, OpenCode를 세션 옆 패널에서 실행합니다. 할 일을 말하면 트래픽을 읽고, 요청을 보내고, 브라우저에서 페이지를 열고, Scope, Sequence, Fuzzer와 다른 화면을 대신 씁니다. 변경과 전송은 건마다 허용하거나 Scope 안에서는 맡길 수 있습니다([가이드](../integrations/agent-panel.md)) |
 | **Themes** | 다크 7종, 라이트 5종(총 12종) |
 | **CLI** | 스크립트 자동화를 위한 JSON 중심 `sniper-cli` |
@@ -127,14 +127,14 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 
 ## 스크린샷
 
-모두 Sniper v0.5.0에서 합성 `example.com` 트래픽으로 찍은 화면입니다.
+모두 Sniper v0.5.1에서 합성 `example.com` 트래픽으로 찍은 화면입니다.
 
 ### Session
 
 세션의 크기, 요청 수, Findings, Scope, 고정 탭, 규칙, 스캔을 한 페이지에서 보여 주고, 옆 탭에는 모든 세션의 표가 있습니다. 세션 목록 위의 톱니바퀴로 엽니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-session.jpg" width="800" alt="세션 목록 옆의 Session 화면: 열린 세션의 요청 수, Findings, 마지막 캡처, 크기, Scope, 요청이 많은 호스트, 표시한 요청, 수동 스캔, 심각도별 Findings. 목록에는 고정한 세션, 그룹 두 개, Default가 있고 세션마다 수신 포트가 보입니다" />
+  <img src="../assets/sniper-v0.5.1-session.jpg" width="800" alt="세션 목록 옆의 Session 화면: 열린 세션의 요청 수, Findings, 마지막 캡처, 크기, Scope, 요청이 많은 호스트, 표시한 요청, 수동 스캔, 심각도별 Findings. 목록에는 고정한 세션, 그룹 두 개, Default가 있고 세션마다 수신 포트가 보입니다" />
 </p>
 
 ### Replay
@@ -142,7 +142,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 캡처한 요청을 고쳐 다시 보내고 응답을 옆에서 읽습니다. **Changes**는 이전 응답과 달라진 곳을 표시합니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-replay.jpg" width="800" alt="Orders 그룹의 탭 두 개와 에이전트가 연 탭이 있는 Replay: 왼쪽에는 쿠폰을 바꾼 POST /v1/cart 요청, 오른쪽에는 달라진 값 두 개가 표시된 201 JSON 응답" />
+  <img src="../assets/sniper-v0.5.1-replay.jpg" width="800" alt="Orders 그룹의 탭 두 개와 에이전트가 연 탭이 있는 Replay: 왼쪽에는 쿠폰을 바꾼 POST /v1/cart 요청, 오른쪽에는 달라진 값 두 개가 표시된 201 JSON 응답" />
 </p>
 
 ### Scan ▸ Active scan
@@ -150,7 +150,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 지정한 대상에 Nuclei 템플릿을 실행합니다. 일치한 항목은 근거가 된 요청·응답과 함께 열립니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-scan.jpg" width="800" alt="Scan의 Active scan: 템플릿 여덟 개로 admin.example.com을 수동 스캔해 네 개가 일치한 결과와, 일치한 /actuator/env 요청과 응답" />
+  <img src="../assets/sniper-v0.5.1-scan.jpg" width="800" alt="Scan의 Active scan: 템플릿 여덟 개로 admin.example.com을 수동 스캔해 네 개가 일치한 결과와, 일치한 /actuator/env 요청과 응답" />
 </p>
 
 ### Scan ▸ Access
@@ -158,7 +158,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 다른 계정과 로그아웃 상태로 요청을 보내 누가 같은 데이터를 받는지 확인합니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-access.jpg" width="800" alt="Scan의 Access: Alice의 엔드포인트 아홉 개를 Bob과 로그아웃 상태로 확인한 결과. Bob이 Alice의 주문과 그 청구서에서 같은 데이터를 받으며, 두 응답이 나란히 열려 있습니다" />
+  <img src="../assets/sniper-v0.5.1-access.jpg" width="800" alt="Scan의 Access: Alice의 엔드포인트 아홉 개를 Bob과 로그아웃 상태로 확인한 결과. Bob이 Alice의 주문과 그 청구서에서 같은 데이터를 받으며, 두 응답이 나란히 열려 있습니다" />
 </p>
 
 ### Intercept
@@ -166,7 +166,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 나가는 요청을 멈춰 고친 뒤 보내거나 버립니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-intercept.jpg" width="800" alt="요청 세 개를 잡아 둔 Intercept: 헤더와 JSON 본문을 고칠 수 있게 열린 POST /v1/cart와 Drop·Forward 버튼" />
+  <img src="../assets/sniper-v0.5.1-intercept.jpg" width="800" alt="요청 세 개를 잡아 둔 Intercept: 헤더와 JSON 본문을 고칠 수 있게 열린 POST /v1/cart와 Drop·Forward 버튼" />
 </p>
 
 ### Fuzzer
@@ -175,7 +175,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 [Fuzzer 빠른 시작 (한국어)](../guides/fuzzer-assisted-workflow.ko.md)에서 붙여 넣기, 위치 표시, 전송 전 미리보기를 안내합니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-fuzzer.jpg" width="800" alt="주문 번호를 표시한 Fuzzer와 Odd로 정렬한 결과: 다른 것보다 긴 응답이 맨 위에, 다음에 404가 있고, 주문마다 고객 이름이 열로 나옵니다" />
+  <img src="../assets/sniper-v0.5.1-fuzzer.jpg" width="800" alt="주문 번호를 표시한 Fuzzer와 Odd로 정렬한 결과: 다른 것보다 긴 응답이 맨 위에, 다음에 404가 있고, 주문마다 고객 이름이 열로 나옵니다" />
 </p>
 
 ### Findings
@@ -183,7 +183,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 패시브 점검과 템플릿 일치 결과를 근거를 강조해 보여 줍니다. 에이전트가 찾은 항목은 다시 보낼 수 있습니다. **Retest**가 아직 남아 있는지 알려 줍니다([방법](../integrations/agent-panel.md#checking-a-finding)).
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-findings.jpg" width="800" alt="심각한 것부터 나오는 Findings: 세 곳에서 나온 같은 문제는 ×3이 붙은 한 행이고, 에이전트가 찾은 항목이 “Reproduced 3 of 3”과 함께 열려 응답에서 일치한 부분이 강조되어 있습니다" />
+  <img src="../assets/sniper-v0.5.1-findings.jpg" width="800" alt="심각한 것부터 나오는 Findings: 세 곳에서 나온 같은 문제는 ×3이 붙은 한 행이고, 에이전트가 찾은 항목이 “Reproduced 3 of 3”과 함께 열려 응답에서 일치한 부분이 강조되어 있습니다" />
 </p>
 
 ### Map ▸ Flow
@@ -191,7 +191,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 한 오리진의 요청을 페이지 로드별로 시간순으로 보여 줍니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-flow.jpg" width="800" alt="Map의 Flow: 클라이언트, www.example.com, api.example.com, auth.example.org, static.example.net 레인에 페이지 로드별 요청과 리다이렉트를 시간순으로 그린 화면" />
+  <img src="../assets/sniper-v0.5.1-flow.jpg" width="800" alt="Map의 Flow: 클라이언트, www.example.com, api.example.com, auth.example.org, static.example.net 레인에 페이지 로드별 요청과 리다이렉트를 시간순으로 그린 화면" />
 </p>
 
 ### Tools
@@ -199,7 +199,7 @@ node --test tests/*.test.cjs      # 프론트엔드 회귀 테스트 (Node.js 18
 JWT를 붙여 넣으면 JWT 도구가 열립니다. 디코드한 헤더와 클레임, 입력한 키로 서명한 토큰, `alg: none` 변형이 나옵니다.
 
 <p align="center">
-  <img src="../assets/sniper-v0.5.0-tools.jpg" width="800" alt="JWT를 붙여 넣은 Tools: 디코드한 헤더와 클레임, 아래에 넣은 키로 서명한 토큰, alg none 변형" />
+  <img src="../assets/sniper-v0.5.1-tools.jpg" width="800" alt="JWT를 붙여 넣은 Tools: 디코드한 헤더와 클레임, 아래에 넣은 키로 서명한 토큰, alg none 변형" />
 </p>
 
 ## CLI와 AI 에이전트
