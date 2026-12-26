@@ -4309,6 +4309,9 @@ fn card_number_match_has_payment_context(body: &str, m: &regex::Match<'_>) -> bo
     ]
     .iter()
     .any(|word| words.contains(word))
+        || ["카드번호", "카드 번호", "신용카드", "체크카드"]
+            .iter()
+            .any(|word| body[start..end].contains(word))
 }
 
 fn luhn_valid(candidate: &str) -> bool {
@@ -12064,6 +12067,7 @@ mod tests {
             r#"{"panel":"left","cardinality":3,"id":"4539148803436467"}"#,
             r#"{"paymentId":"4539148803436467"}"#,
             "<p>Order 4539148803436467</p><h2>Billing address</h2>",
+            "<h2>카드뉴스</h2><p>4539148803436467</p>",
         ] {
             assert_eq!(titles(body), Vec::<String>::new(), "{body}");
         }
@@ -12076,6 +12080,7 @@ mod tests {
             r#"{"accountPAN":"4539148803436467"}"#,
             r#"<input name="cc-number" value="4539148803436467">"#,
             "<p>Credit card: 4539 1488 0343 6467</p>",
+            "<dt>카드 번호</dt><dd>4539-1488-0343-6467</dd>",
             "<td>Visa</td><td>4539148803436467</td>",
             r#"<div class="card"><b>Card number</b> <span>4539148803436467</span></div>"#,
         ] {
