@@ -20976,6 +20976,7 @@ function syncReplayToolbar(tab, { force = false } = {}) {
   if ((force || document.activeElement !== els.replayPortInput) && els.replayPortInput.value !== target.port) {
     els.replayPortInput.value = target.port;
   }
+  els.replayPortInput.placeholder = target.port || defaultHttpPortForScheme(target.scheme);
   if ((force || document.activeElement !== els.replaySchemeSelect) && els.replaySchemeSelect.value !== target.scheme) {
     els.replaySchemeSelect.value = target.scheme;
   }
