@@ -334,7 +334,8 @@ impl SignIns {
             let record = history.newest(|record| old.is_renewed_by(record)).await;
             // The newest one counts. An older one would sign in as somebody
             // who has left meanwhile.
-            newer.extend(record.and_then(|it| Host::of(&it, by_client(&it)).ok()));
+            let new = record.and_then(|it| Host::of(&it, by_client(&it)).ok());
+            newer.extend(new.map(|new| (old, new)));
         }
         self.replace(session, name, newer).await?;
         self.info(name)
@@ -370,7 +371,7 @@ impl SignIns {
                 let home = self.session_of(name);
                 if let Ok(home) = home {
                     // What went wrong is in the log, and the old value stays.
-                    let _ = self.replace(home, name, vec![newer]).await;
+                    let _ = self.replace(home, name, vec![(old, newer)]).await;
                 }
             }
         }
@@ -388,17 +389,21 @@ impl SignIns {
         hosts.find(|it| it.host == place).map(get)
     }
 
-    async fn replace(&self, session: Uuid, name: &str, mut newer: Vec<Host>) -> Answer<()> {
+    /// Gives a sign-in newer values, each for the ones it was compared with. If
+    /// the name was saved again meanwhile, it can be of another account.
+    async fn replace(&self, session: Uuid, name: &str, mut newer: Vec<(Host, Host)>) -> Answer<()> {
         let to_update = name.to_string();
         self.change(session, move |saved| {
-            newer.retain(|host| saved_as(saved, session, &to_update, host).is_none());
+            newer.retain(|(_, host)| saved_as(saved, session, &to_update, host).is_none());
             if newer.is_empty() {
                 return Err(NOTHING_NEWER.to_string());
             }
             let mut sign_ins = saved.get(&session).cloned().unwrap_or_default();
             for old in named(&mut sign_ins, &to_update)?.hosts.iter_mut() {
-                if let Some(at) = newer.iter().position(|host| host.host == old.host) {
-                    *old = newer.swap_remove(at).after(Some(old));
+                let is_it =
+                    |(was, _): &(Host, Host)| was.host == old.host && was.headers == old.headers;
+                if let Some(at) = newer.iter().position(is_it) {
+                    *old = newer.swap_remove(at).1.after(Some(old));
                 }
             }
             Ok(sign_ins)

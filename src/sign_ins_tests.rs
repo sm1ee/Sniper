@@ -1191,6 +1191,43 @@ async fn a_token_that_somebody_changed_is_no_newer_one() {
 }
 
 #[tokio::test]
+async fn a_name_that_was_saved_again_meanwhile_keeps_what_it_was_given() {
+    let app = App::new();
+    let home = app.session("home").await;
+    let (shop, place) = (
+        "https://shop.example.com/api/me",
+        "https://shop.example.com",
+    );
+    let bearer = |sub: &str, at: i64| format!("Bearer {}", token_of(sub, at));
+    let mut rows = [
+        ("17", 1_760_000_900),
+        ("17", 1_760_001_200),
+        ("18", 1_760_001_200),
+    ]
+    .map(|(sub, at)| row(shop, &[("Authorization", &bearer(sub, at))], 200, &[]));
+    for (at, row) in rows.iter_mut().enumerate() {
+        row.started_at += chrono::Duration::seconds(at as i64);
+    }
+    let [first, second, other] = rows;
+    app.save(&home, "user A", first).await.unwrap();
+    home.store.insert(second).await;
+    // The person gives the name to another account while a send looks for newer
+    // values of the old one. The save is first in line.
+    let sign_ins = &app.state.sign_ins;
+    let saving = Arc::clone(&sign_ins.saving).lock_owned().await;
+    let save = sign_ins.save(home.id(), "user A", &other);
+    let release = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(saving);
+    };
+    let (saved, _, ()) = tokio::join!(save, newest(&app.state, "user A", place), release);
+    saved.unwrap();
+    let now = sign_ins.headers("user A", place).unwrap();
+    let theirs = bearer("18", 1_760_001_200);
+    assert_eq!(now, headers(&[("Authorization", &theirs)]));
+}
+
+#[tokio::test]
 async fn a_history_without_an_answer_to_a_client_is_not_read_again() {
     use std::sync::atomic::Ordering;
     let app = App::new();
