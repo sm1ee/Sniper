@@ -91,7 +91,7 @@ test("in the desktop app Download stays busy until the save ends, a cancel inclu
 // A quit the desktop app refuses left the window as it was and said nothing.
 test("the desktop app says why it did not quit", () => {
   const toasts = [];
-  const { reportDesktopCloseBlocked } = loadFunctions(["reportDesktopCloseBlocked"], { showToast: (...args) => toasts.push(args) });
+  const { reportDesktopCloseBlocked } = loadFunctions(["reportDesktopCloseBlocked"], { ASKED_BEFORE_QUIT: "asked", showToast: (...args) => toasts.push(args) });
   reportDesktopCloseBlocked("Finish or cancel the note edit before closing again.");
   assert.equal(toasts[0][0], "Did not quit. Finish or cancel the note edit before closing again.");
   assert.equal(toasts[0][1], "error");

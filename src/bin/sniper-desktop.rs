@@ -714,6 +714,10 @@ fn run_desktop() -> Result<()> {
                     *control_flow = block_desktop_shutdown(anyhow::anyhow!(
                         "failed to flush webview state before desktop shutdown"
                     ));
+                    // The page says or asks why, and a quit from the Dock finds
+                    // the window minimized.
+                    window.set_minimized(false);
+                    window.set_focus();
                     return;
                 }
                 match persist_desktop_session_state(&runtime, close_state.as_ref()) {
@@ -774,6 +778,10 @@ fn run_desktop() -> Result<()> {
 }
 
 fn desktop_user_event_from_ipc(message: &str) -> Option<DesktopUserEvent> {
+    // The answer to the page's question about edits that are not saved.
+    if message == "sniper:quit" {
+        return Some(DesktopUserEvent::ShutdownSignal);
+    }
     if let Some(generation) = message.strip_prefix(DESKTOP_CLOSE_FLUSH_OK_PREFIX) {
         return generation.parse::<u64>().ok().map(|generation| {
             DesktopUserEvent::WebviewCloseFlushFinished {
@@ -1759,6 +1767,10 @@ mod tests {
                 generation: 8,
                 ok: false,
             })
+        );
+        assert_eq!(
+            desktop_user_event_from_ipc("sniper:quit"),
+            Some(DesktopUserEvent::ShutdownSignal)
         );
         assert_eq!(desktop_user_event_from_ipc("sniper:unrelated"), None);
     }

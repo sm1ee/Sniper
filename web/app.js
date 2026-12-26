@@ -3857,9 +3857,12 @@ function reportDesktopDownload(result) {
   else showToast(`Could not save ${result.place}.`, "error", 6000);
 }
 window.__sniperDownloadFinished = reportDesktopDownload;
+// Why a quit stopped when a dialog asks about it. That needs no notice too.
+const ASKED_BEFORE_QUIT = "Some edits are not saved.";
 // The desktop app stays open when it cannot save before it quits. With no
 // word from it, Cmd+Q looked ignored.
 function reportDesktopCloseBlocked(reason) {
+  if (reason === ASKED_BEFORE_QUIT) return;
   showToast(`Did not quit. ${reason}`, "error", 8000);
 }
 window.__sniperCloseBlocked = reportDesktopCloseBlocked;
@@ -3897,6 +3900,7 @@ async function performSelfUpdate() {
   // aria-disabled and not `disabled`: a disabled button may show no tooltip, and the
   // tooltip is where the percentage is.
   if (button.getAttribute("aria-disabled") === "true") return;
+  if (askAboutUnsavedEdits("Update", performSelfUpdate)) return;
   // Retire the previous failure before a retry captures its clean idle state.
   pendingSelfUpdateFailureReset?.();
   button.setAttribute("aria-disabled", "true");
@@ -5589,6 +5593,9 @@ async function drainWsReplayFramesBeforeHidden() {
 async function flushBeforeNativeClose({ closing = true } = {}) {
   await flushAllPendingAnnotations();
   await flushProxySettingsSaveBeforeClose();
+  if (closing && askAboutUnsavedEdits("Quit", () => window.ipc.postMessage("sniper:quit"))) {
+    throw new Error(ASKED_BEFORE_QUIT);
+  }
   if (await flushSequenceDraft({ preserveSelection: true }) === null) {
     throw new Error("The open sequence was changed elsewhere. Reload it before closing again.");
   }
@@ -6338,11 +6345,10 @@ async function cleanupWsReplayTabsBeforeStateReset(options = {}) {
 // when the session is back on screen.
 const unsavedEdits = new Map();
 
-function keepUnsavedEdits() {
-  const sessionId = currentSessionId();
-  if (!sessionId) return;
+// Those of the session on screen.
+function currentUnsavedEdits() {
   // A load that failed has not put the last ones back yet.
-  const kept = { ...unsavedEdits.get(sessionId) };
+  const kept = { ...unsavedEdits.get(currentSessionId()) };
   if (state.targetScopeDirty) {
     kept.scope = { patterns: state.targetScopeDraft, excluded: state.targetScopeExcludeDraft, began: state.targetScopeBegan };
   }
@@ -6353,7 +6359,39 @@ function keepUnsavedEdits() {
   if (filled && proxySettingsDirty()) {
     kept.settings = { filled, form: [...filled].map(([input, { key }]) => [input, key, input[key]]), clearToken: state.oastTokenClearPending };
   }
-  if (Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
+  return kept;
+}
+
+function keepUnsavedEdits() {
+  const sessionId = currentSessionId();
+  const kept = currentUnsavedEdits();
+  if (sessionId && Object.keys(kept).length) unsavedEdits.set(sessionId, kept);
+}
+
+// What the person let go. An edit after that is asked about again, for the quit
+// can still fail.
+let editsToLose = "";
+
+// Asks before the app ends with edits that are not saved, those of the sessions
+// not on screen too. Says whether it asked.
+function askAboutUnsavedEdits(verb, go) {
+  const current = currentSessionId();
+  const lines = [];
+  const edits = [];
+  for (const [id, { scope, rules, settings }] of new Map(unsavedEdits).set(current, currentUnsavedEdits())) {
+    const places = [scope && "Scope", rules && "Replace", settings && "Capture settings"].filter(Boolean).join(", ");
+    const other = id !== current && state.sessions.find((session) => session.id === id);
+    if (!places || !(other || id === current)) continue;
+    lines.push(other ? `${places} in “${other.name}”` : places);
+    edits.push(id, scope, rules, settings?.form.map(([, , value]) => value), settings?.clearToken);
+  }
+  const found = JSON.stringify(edits);
+  if (!lines.length || found === editsToLose) return false;
+  showConfirmDialog(`Not saved:${lines.length > 1 ? "\n" : " "}${lines.join("\n")}`, () => {
+    editsToLose = found;
+    go();
+  }, { title: `${verb} without saving?`, confirmLabel: verb });
+  return true;
 }
 
 function restoreUnsavedEdits() {

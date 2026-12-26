@@ -454,7 +454,7 @@ test("Revert drops what was typed, and typing during a save is not part of it", 
 test("settings that were not saved are unsaved on the way back to their session, and in no other", () => {
   const f = fixture();
   f.c.unsavedEdits = new Map();
-  for (const name of ["keepUnsavedEdits", "restoreUnsavedEdits"]) vm.runInContext(appSource.match(new RegExp(`^function ${name}\\([^]*?^}`, "m"))[0], f.c);
+  for (const name of ["currentUnsavedEdits", "keepUnsavedEdits", "restoreUnsavedEdits"]) vm.runInContext(appSource.match(new RegExp(`^function ${name}\\([^]*?^}`, "m"))[0], f.c);
   const show = (id) => {
     f.c.keepUnsavedEdits();
     f.state.proxySettingsFilled = null; // As the reset does.

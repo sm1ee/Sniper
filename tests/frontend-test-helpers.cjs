@@ -50,6 +50,10 @@ function loadFunctions(names, globals = {}) {
     context.keepUnsavedEdits ??= () => {};
     context.restoreUnsavedEdits ??= () => {};
   }
+  // A quit and an update ask about the same edits.
+  if (["flushBeforeNativeClose", "performSelfUpdate"].some(name => names.includes(name)) && !names.includes("askAboutUnsavedEdits")) {
+    context.askAboutUnsavedEdits ??= () => false;
+  }
   // An empty response pane of Replay says whether the request changed since.
   if (["renderReplay", "renderReplayEmptyResponse", "renderReplayResponseOnly", "clearReplayResponseForDraftChange", "keepUnsentReplayEdit", "sendReplay"].some(name => names.includes(name))) {
     names = [...new Set([...names, ...["earlierReplaySend", "renderEarlierReplaySend", "replayTabIsAt", "replayEntryTarget", "replayRequestTextsEquivalent"].filter(name => !(name in globals))])];
