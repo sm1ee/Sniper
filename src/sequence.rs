@@ -770,6 +770,29 @@ fn unescaped_json(text: &str, value: Range<usize>) -> Option<String> {
     serde_json::from_str(&format!("\"{taken}\"")).ok()
 }
 
+/// The value that a browser reads in an attribute or the text of a page, where
+/// `&#43;` is a `+`. The code of a script has no such references.
+fn unescaped_html(
+    headers: &[crate::model::HeaderRecord],
+    text: &str,
+    value: Range<usize>,
+) -> Option<String> {
+    let kind = headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("content-type"))?;
+    let kind = kind.value.trim_start().to_ascii_lowercase();
+    if !kind.starts_with("text/html") && !kind.starts_with("application/xhtml+xml") {
+        return None;
+    }
+    let taken = &text[value.clone()];
+    if !taken.contains('&') {
+        return None;
+    }
+    let before = text[..value.start].to_ascii_lowercase();
+    let is_code = before.rfind("<script") > before.rfind("</script");
+    (!is_code).then(|| crate::recon_sources::entity_decode(taken))
+}
+
 /// The value each rule takes, by its name. `url_encoded` is told which of them
 /// are percent-encoded. The agent, with what is `unseen` by it, takes no part of
 /// a hidden value: a later request would show it as any other text.
@@ -846,7 +869,8 @@ fn extract_from_response<'a>(
             ));
         }
         let value = match rule.source {
-            ExtractionSource::ResponseBody => unescaped_json(text, range.clone()),
+            ExtractionSource::ResponseBody => unescaped_json(text, range.clone())
+                .or_else(|| unescaped_html(response_headers, text, range.clone())),
             ExtractionSource::ResponseHeader => None,
         }
         .unwrap_or_else(|| text[range.clone()].to_string());
@@ -1637,6 +1661,49 @@ mod tests {
         let sent = apply_variables_to_request(&request, &variables, &url_encoded, true).unwrap();
         crate::api::validate_runnable_editable_request(&sent).unwrap();
         sent
+    }
+
+    // Go's html/template writes a `+` as `&#43;`, and a browser sends the `+`.
+    #[test]
+    fn a_value_out_of_a_page_is_what_its_references_stand_for() {
+        let taken = |kind: &str, body: &str| {
+            let headers = [HeaderRecord {
+                name: "Content-Type".to_string(),
+                value: kind.to_string(),
+            }];
+            let form = "application/x-www-form-urlencoded";
+            let sent = sent_with("v=\"([^\"]*)", &headers, body, "/", form, "v={{v}}");
+            url::form_urlencoded::parse(sent.body.as_bytes())
+                .next()
+                .unwrap()
+                .1
+                .into_owned()
+        };
+        const HTML: &str = "text/html; charset=utf-8";
+        let token = r#"<input name="csrf" v="Qx7&#43;9a/Z&#43;k==">"#;
+        for (kind, body, value) in [
+            (HTML, token, "Qx7+9a/Z+k=="),
+            (
+                HTML,
+                r#"<script>x</script><input v="https://sp.example.com/acs?a=1&amp;b=&quot;2&quot;">"#,
+                r#"https://sp.example.com/acs?a=1&b="2""#,
+            ),
+            (HTML, r#"<input v="50% &amp;#43;">"#, "50% &#43;"),
+            // Code is no text of the page, and JSON and plain text have none.
+            (HTML, r#"<script>v="a&amp;b"</script>"#, "a&amp;b"),
+            ("application/json", r#"{"html":"","v="a&#43;b"}"#, "a&#43;b"),
+            ("text/plain", r#"v="a&#43;b""#, "a&#43;b"),
+        ] {
+            assert_eq!(taken(kind, body), value, "{body}");
+        }
+        // A header is no page, whatever the body is.
+        let headers =
+            [("Content-Type", HTML), ("Location", "/next?v=a&#43;b")].map(|it| HeaderRecord {
+                name: it.0.to_string(),
+                value: it.1.to_string(),
+            });
+        let sent = sent_with("location: v=(.*)", &headers, "", "/", "text/plain", "{{v}}");
+        assert_eq!(sent.body, "a&#43;b");
     }
 
     /// The window shows such a step as text, so its variables have to work.
