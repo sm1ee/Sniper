@@ -51,7 +51,7 @@ test("a tool without a result says why in its place", () => {
   assert.equal(note("time", "1700000000123", ["55840-11-08"]), "Read as seconds. As milliseconds it is 2023-11-14T22:13:20.123Z.");
   assert.equal(note("time", "1700000000", ["2023-11-14"]), "");
   const cipher = (input, values, key = "k") => note("cipher", input, values, { key, titles: ["AES-256", "AES-256 decrypt"] });
-  assert.equal(cipher("U2FsdGVkX1/abc", ["U2Fs", ""]), "This key decrypts it with no cipher here.");
+  assert.equal(cipher("U2FsdGVkX1/abc", ["U2Fs", ""]), "No cipher here decrypts it with this key.");
   assert.equal(cipher("U2FsdGVkX1/abc", ["U2Fs", "user"]), "");
   assert.equal(cipher("user", ["U2Fs", ""]), "");
   assert.equal(cipher("U2FsdGVkX1/abc", ["U2Fs", ""], ""), "Enter a key.");

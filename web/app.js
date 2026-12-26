@@ -11394,7 +11394,7 @@ function decoderOutputsNote(tab, input, shown) {
   }
   // "Salted__" in Base64: what the ciphers here, and openssl, begin with.
   if (tab === tabs.cipher && input.startsWith("U2FsdGVkX1") && !shown.some((title) => title.endsWith(" decrypt"))) {
-    return "This key decrypts it with no cipher here.";
+    return "No cipher here decrypts it with this key.";
   }
   return "";
 }
