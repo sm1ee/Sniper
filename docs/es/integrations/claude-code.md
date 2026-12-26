@@ -100,7 +100,7 @@ sniper-cli scope set-scope --pattern '*.example.com' --dry-run
 sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 ```
 
-Scope filtra vistas y retenciones; no detiene la captura. Los patrones se
+Scope filtra las vistas y qué peticiones retiene Intercept; no detiene la captura. Los patrones se
 normalizan: `127.0.0.1:18913` se guarda como `127.0.0.1`. Para que además no
 salgan peticiones a otros hosts, añade `--block-out-of-scope true`.
 

@@ -48,7 +48,7 @@ curl -s -o /dev/null --noproxy "" -x http://127.0.0.1:18928 \
 
 `--noproxy ""` 可防止针对回环地址的 `no_proxy` 配置让 curl 忽略 `-x` 改为直连，否则什么也抓不到。
 
-Agent 通过 CLI 读取捕获结果。过滤在服务端完成，Agent 只会拿到自己请求的记录。不传 `--limit` 时，单页最多返回 5000 条：
+Agent 通过 CLI 读取捕获结果。过滤在服务端完成，Agent 只会收到符合过滤条件的记录。不传 `--limit` 时，单页最多返回 5000 条：
 
 ```console
 $ sniper-cli --api http://127.0.0.1:18927 --output compact capture http list --status-range 4xx --page
@@ -76,7 +76,7 @@ $ sniper-cli --api http://127.0.0.1:18927 --output compact scope set-scope --pat
 
 操作员需要负责以下事项：
 
-- 配置 Scope；如果不允许访问其他主机，则拦截 Scope 之外的请求
+- 配置 Scope；如果不允许访问其他主机，则阻止 Scope 之外的请求
 - 决定只给 Agent 开放 `list` 还是同时开放 `get`
 - 避免将数据目录放在共享存储上
 - 在传 `--yes` 之前先审阅 `--dry-run` 计划

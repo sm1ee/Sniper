@@ -110,8 +110,8 @@ sniper-cli session port close --id <session-uuid> --yes
   navegador apuntado al proxy manualmente no se detecta.
 - `session port list` también lista los listeners del relé TCP y UDP activos en
   cada sesión (`tcp`): puerto local, destino y si están corriendo. Una sesión
-  ejecuta sus listeners mientras recibe tráfico.
-  `tcp listeners add --session-id <session-uuid>` abre el puerto de la sesión si
+  ejecuta sus listeners mientras es la activa o tiene abierto su puerto. `tcp
+  listeners add --session-id <session-uuid>` abre el puerto de la sesión si
   estaba cerrado, y cerrar el puerto detiene los listeners de esa sesión.
 - Indica la sesión en cada comando con `--session-id <session-uuid>`.
 - Se puede escribir en una sesión mientras hay trabajo en curso en ella. Un
@@ -133,8 +133,8 @@ sniper-cli session port close --id <session-uuid> --yes
   de él. Una sesión sin grupo aparece bajo «Default», el nombre que la lista da
   a no tener grupo; la CLI trata ese nombre igual. Para la CLI, un grupo son las
   sesiones que llevan su nombre, así que al salir la última el grupo desaparece.
-  La lista conserva además un grupo creado o arrastrado allí mientras no tenga
-  sesiones.
+  La lista conserva además un grupo creado o arrastrado allí aunque no tenga
+  ninguna sesión.
 - El orden de sesiones y grupos, las sesiones fijadas, el criterio de
   ordenación, lo que muestra cada fila bajo el nombre y el ancho de la lista son
   solo de la UI y la CLI no los lee.
@@ -186,8 +186,8 @@ Los comandos `findings` y `event-log`, salvo `findings retest`, `check-inputs`,
 otra con `--session-id <uuid>` sin cambiar a ella; `call` devuelve el ID usado
 en `meta.session_id`. Las listas devuelven las 100 entradas más recientes por
 defecto, `--limit` debe ser positivo y no hay paginación. `findings get`
-devuelve la evidencia tal como se capturó, sin redacción, así que revísala antes
-de pasarla a un agente o guardarla.
+devuelve la evidencia tal como se capturó, sin ocultar nada, así que revísala
+antes de pasarla a un agente o guardarla.
 
 `findings report` imprime hallazgos en Markdown, igual que los copia **Copy
 report** en [Findings](http-debugging.md#findings-in-the-history). Las

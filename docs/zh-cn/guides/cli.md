@@ -68,7 +68,7 @@ sniper-cli session port close --id <session-uuid> --yes
 - 活动会话直接使用主代理监听器，不会另开端口。已有开启端口的会话不能被切换为活动会话或删除，需先关闭端口。否则 `session switch` 和 `session delete` 会返回 409，并说明这一原因。
 - `capture browser open --session-id` 会为该会话打开浏览器：自动走其专属端口（若未开则先开启），并使用不与其他会话共享的独立浏览器配置文件。Aside 不支持该方式，因为它的命令无法指定单个窗口。
 - `session port list` 会标明每个会话当前是否仍有 Sniper 启动的浏览器在向它发流量（`browser`），即接入该会话接收端口（活动会话为主代理端口，其余为会话独立端口）的浏览器。UI 的会话列表会在端口号前显示一个地球图标。手动配置代理的浏览器不在此列。
-- `session port list` 还会列出每个会话配置的 TCP 与 UDP 中继监听器（`tcp`）：本地端口、目标地址及运行状态。会话仅在处于接收状态时运行其监听器。`tcp listeners add --session-id <session-uuid>` 在会话端口关闭时会自动开启该端口，关闭端口则会停止该会话的监听器。
+- `session port list` 还会列出每个会话已开启的 TCP 与 UDP 中继监听器（`tcp`）：本地端口、目标地址及是否正在运行。会话仅在处于接收状态时运行其监听器。`tcp listeners add --session-id <session-uuid>` 在会话端口关闭时会自动开启该端口，关闭端口则会停止该会话的监听器。
 - 在每条命令中用 `--session-id <session-uuid>` 指定目标会话。
 - 会话中有任务运行时依然允许写入。无论会话是否处于活动状态，正在执行 Replay 时都不会再让同一会话中的备注修改、工作区保存或另一条 Replay 返回 409。
 - `session switch` 只切换主代理监听器，不做其他改动。它会等待原活动会话的任务结束（传入 `--force` 则中止），而切入会话中由 API 启动的任务继续运行。
@@ -130,7 +130,7 @@ sniper-cli skills install --all --yes
 
 - [Recon 端点发现](../../integrations/recon.md)：查看、启动和停止发现任务，需明确确认目标与外部服务。
 - [Nuclei 模板](../../integrations/nuclei-templates.md)：模板库、被动模板、手动与自动扫描。
-- [Service Map](../../integrations/service-map.md)：基于已捕获源站被动生成的拓扑及 `scope service-map` 的返回结构。
+- [Service Map](../../integrations/service-map.md)：由已捕获的各个源（origin）被动生成的地图，以及 `scope service-map` 的返回内容。
 - [被动扫描器配置](../../integrations/passive-scanner.md)：开关内置检测项以及管理自定义规则。
 - [已保存配置编辑](../../integrations/saved-configuration-edits.md)：修改已保存的拦截规则或 Replay 标签页名称。
 - [已保存 Replay 标签页](../../integrations/saved-replay-tabs.md)：关闭、复制与置顶已保存的 HTTP Replay 标签页。

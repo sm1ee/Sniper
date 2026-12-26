@@ -106,7 +106,7 @@ sniper-cli --output compact replay send --tab-id <tab-id> --yes
 
 ## 에이전트가 보는 데이터
 
-`capture http list`에는 헤더와 본문이 없습니다. `capture http get`, `replay open`, `replay send`는 둘 다 원문 그대로 돌려줍니다. 캡처에 있는 쿠키, `Authorization` 헤더, 토큰은 모델의 컨텍스트에 들어가고, Claude Code 설정에 따라 대화 기록이나 로그에도 남습니다. `findings get`이 돌려주는 근거에도 같은 값이 있을 수 있고, Finding 메타데이터와 이벤트 로그 메시지도 민감할 수 있습니다. `recon list`에는 URL, URL의 원래 표기, 근거의 위치가 들어 있어 캡처된 본문이 없어도 경로나 쿼리 값이 드러날 수 있습니다. Sniper는 이 가운데 아무것도 가리지 않습니다. 스킬은 붙여 넣지 말고 요약하라고 에이전트에게 요청할 뿐입니다. 에이전트가 어떤 캡처를 열어도 되는지는 사용자가 정합니다.
+`capture http list`에는 헤더와 본문이 없습니다. `capture http get`, `replay open`, `replay send`는 헤더와 본문을 모두 원문 그대로 돌려줍니다. 캡처에 있는 쿠키, `Authorization` 헤더, 토큰은 모델의 컨텍스트에 들어가고, Claude Code 설정에 따라 대화 기록이나 로그에도 남습니다. `findings get`이 돌려주는 근거에도 같은 값이 있을 수 있고, Finding 메타데이터와 이벤트 로그 메시지도 민감할 수 있습니다. `recon list`에는 URL, URL의 원래 표기, 근거의 위치가 들어 있어 캡처된 본문이 없어도 경로나 쿼리 값이 드러날 수 있습니다. Sniper는 이 가운데 아무것도 가리지 않습니다. 스킬은 붙여 넣지 말고 요약하라고 에이전트에게 요청할 뿐입니다. 에이전트가 어떤 캡처를 열어도 되는지는 사용자가 정합니다.
 
 에이전트는 `--session-id`를 주지 않으면 다른 세션의 트래픽을 보지 못하고, 데스크톱 창은 전혀 보지 못합니다. Replay 작업 공간은 볼 수 있습니다. `replay list`는 모든 탭을 요청 텍스트, 전송 이력과 함께 돌려줍니다. 가려져서 나오는 값은 설정한 OAST 토큰(`********`)뿐입니다.
 

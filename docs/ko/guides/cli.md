@@ -113,7 +113,7 @@ printf "%s" "$OAST_TOKEN" | sniper-cli capture oast configure --provider custom 
 
 `findings retest`는 Finding의 요청을 다시 보내고 결과를 출력합니다. `result`는 `still_there`, `not_reproduced`, `gone`, `control_same`, `signed_out` 중 하나이고, `says`는 같은 결과를 문장으로 알려 줍니다. 에이전트가 [대조 요청(control)](../../integrations/agent-panel.md#checking-a-finding)과 함께 적은 Finding에 쓸 수 있습니다. POST처럼 데이터를 바꿀 수 있는 요청에는 `--once`가 필요하고, 한 번만 보냅니다.
 
-`findings check-inputs --request <id or number>`는 [요청 메뉴](http-debugging.md#checking-the-values-of-a-request)의 **Check inputs…**와 같습니다. `says`가 결과이고, `values`의 항목마다 `came`이 있습니다. `came`은 `reacts`(이때 적은 Finding이 `finding`에 있습니다), `nothing`, `unclear` 중 하나입니다. POST처럼 데이터를 바꿀 수 있는 요청에는 `--can-change`가 필요합니다.
+`findings check-inputs --request <id or number>`는 [요청 메뉴](http-debugging.md#checking-the-values-of-a-request)의 <strong>Check inputs…</strong>와 같습니다. `says`가 결과이고, `values`의 항목마다 `came`이 있습니다. `came`은 `reacts`(이때 적은 Finding이 `finding`에 있습니다), `nothing`, `unclear` 중 하나입니다. POST처럼 데이터를 바꿀 수 있는 요청에는 `--can-change`가 필요합니다.
 
 `findings hide`는 Finding을 목록과 개수에서 빼며, 다시 스캔해도 돌아오지 않습니다. `findings list --hidden`은 숨긴 Finding을 보여 주고, `findings unhide`는 되돌립니다.
 
@@ -132,7 +132,7 @@ Claude Code와 Codex용 `sniper-operator` 스킬을 설치합니다. `sniper-cli
 - [Nuclei templates](../../integrations/nuclei-templates.md): 템플릿 라이브러리, 패시브 템플릿, 수동·자동 스캔입니다.
 - [Service Map](../../integrations/service-map.md): 캡처한 오리진의 패시브 맵과 `scope service-map`이 돌려주는 내용입니다.
 - [Passive scanner configuration](../../integrations/passive-scanner.md): 내장 점검을 켜고 끄고, 직접 만든 규칙을 관리합니다.
-- [Saved configuration edits](../../integrations/saved-configuration-edits.md): 저장된 인터셉트 규칙이나 Replay 탭의 이름을 바꿉니다.
+- [Saved configuration edits](../../integrations/saved-configuration-edits.md): 저장된 인터셉트 규칙을 고치거나 Replay 탭의 이름을 바꿉니다.
 - [Saved Replay tabs](../../integrations/saved-replay-tabs.md): 저장된 HTTP Replay 탭을 닫고, 복제하고, 고정합니다.
 - [Saved data v1](../../integrations/saved-data-v1.md): 변경 영수증을 디스크에 남기는 `saved.v1.*` 작업이며, 원할 때만 씁니다.
 - [HTTP history retention](../../integrations/http-history-retention.md): 자동 정리이며 기본값은 꺼짐입니다. 켜면 보호되지 않은 가장 오래된 행을 영구 삭제합니다.

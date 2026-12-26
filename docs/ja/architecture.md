@@ -46,7 +46,7 @@ flowchart LR
 - `src/certificate.rs`、`src/special_host.rs`：永続ルートCAと、それをPEM・DER形式で配信する `http://sniper` / `https://sniper` ポータル。
 - `src/store.rs`：UIへライブイベントを送出する有界リングバッファ型のトランザクションストア。
 - `src/session.rs`：セッションメタデータとアクティブワークスペースの管理。各セッションの設定、レコード、WebSocket、ルール、Fuzzer記録を `data_dir/sessions/<session-id>` 配下に永続化します。
-- `src/session_ports.rs`：アクティブセッションにかかわらず指定の1セッションへ記録するループバックプロキシポート。複数セッションの並行キャプチャを実現します。開いたポートはそのセッション唯一の書き込み可能コンテキストを保持し、リクエストがそれを直接使います。ポート番号は18081から順に1度だけ割り当てられ、セッション削除まで `session-ports.json` に保持されます。また、Sniper自身へのループバック接続を防ぐ各ガードが参照する「Sniper自身のリスナー一覧」も管理します。設計の詳細は [セッションポートの設計](../superpowers/specs/2026-11-19-session-proxy-ports-design.md) にあります。
+- `src/session_ports.rs`：アクティブセッションにかかわらず指定の1セッションへ記録するループバックプロキシポート。複数セッションの並行キャプチャを実現します。開いたポートはそのセッション唯一の書き込み可能コンテキストを保持し、リクエストがそれを直接使います。ポート番号は18081から順に1度だけ割り当てられ、セッション削除まで `session-ports.json` に保持されます。また、接続がSniper自身へ戻ってくるのを防ぐ各ガードが参照する「Sniper自身のリスナー一覧」も管理します。設計の詳細は [セッションポートの設計](../superpowers/specs/2026-11-19-session-proxy-ports-design.md) にあります。
 - `src/model.rs`：プロキシ、API、その他ツールが共有するトランザクションスキーマ。
 - `src/unread.rs`：HTTPSで読み取る予定だったのに読み取れなかったホストと、その理由。行が追加されるたびにストアが更新します。
 - `src/graphql.rs`：GraphQLリクエストの操作の名前と種類。リクエストの記録時にストアが一度だけ読み取り、HTTP、Map、Check access、Not calledはその結果を使います。

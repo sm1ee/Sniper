@@ -25,7 +25,7 @@ OpenCode 读取同一份技能文件，因此上述安装同样适用。按 [Ope
 sniper-cli skills install --claude --claude-dir ~/.config/opencode/skills --yes
 ```
 
-不要同时装进两个目录，否则同名技能重复，OpenCode 可能会报错提示。
+同时装进两个目录会出现两个同名技能，OpenCode 可能会提示重复。
 
 ## 确认 Claude Code 已加载
 
@@ -80,7 +80,7 @@ sniper-cli --output compact capture intercept list
 sniper-cli --output compact capture intercept forward --id <uuid> --yes
 ```
 
-`intercept_scope_only` 默认为 `true`，因此作用域外的请求会直接放行且不报错。请先设好目标 Scope。`capture intercept off` 会把队列中仍滞留的请求全部放行，行为与 UI 开关一致。
+`intercept_scope_only` 默认为 `true`，因此 Scope 外的请求会直接放行且不报错。请先设好目标 Scope。`capture intercept off` 会把队列中仍滞留的请求全部放行，行为与 UI 开关一致。
 
 **“把那条 404 请求重发一遍，看看结果是否一致。”**
 
@@ -101,13 +101,13 @@ sniper-cli --output compact replay send --tab-id <tab-id> --yes
 - **被动扫描器变更**（`scanner config set-enabled`、`scanner builtin set-enabled`、`scanner custom create`、`update`、`delete`）不会发出网络流量。写冲突不会自动重试，重试前先重读配置。见 [被动扫描器 CLI 契约](../../integrations/passive-scanner.md)。
 - **Recon 端点发现**（`recon start`）会爬取已授权目标或查询外部历史服务。先用 `--dry-run` 预览，确认准确的目标、数据源和正数配额后再以 `--yes` 启动。每条 Recon 命令都需要显式指定会话 UUID。查询外部历史与发起新的 urlscan 扫描各自需要单独的信息披露确认。CLI 超时不会取消任务，Stop 也无法撤销已被远端接收的扫描。操作前请先阅读 [Recon CLI 契约](../../integrations/recon.md#cli-and-operator-skill)。
 - **Nuclei 模板**：`templates library download` 会连接 GitHub，执行前应先询问。`templates passive set-enabled` 不发送流量。`templates scan start` 会向 Scope 内的目标发送所选模板的请求；应先运行 `templates scan preview`，经确认后用 `--yes` 启动，再用 `templates scan get` 跟进结果。见 [模板契约](../../integrations/nuclei-templates.md)。
-- **Socket 对端地址捕获**（`capture http upstream-peer set`）默认关闭。关闭后，已记录的对端信息仍保留在会话文件、导出结果与完整 JSON 记录中。对端可能是代理、CDN 或共享出口，并不能说明源站归属。操作前请先阅读 [捕获、隐私与恢复契约](../../integrations/observed-socket-peer.md)。
+- **Socket 对端地址捕获**（`capture http upstream-peer set`）默认关闭。关闭后，已记录的对端信息仍保留在会话文件、导出结果与完整 JSON 记录中。对端可能是代理、CDN 或共享端点，并不能说明源站归属。操作前请先阅读 [捕获、隐私与恢复契约](../../integrations/observed-socket-peer.md)。
 
 ## Agent 能看到什么
 
 `capture http list` 不返回请求头或正文；`capture http get`、`replay open` 和 `replay send` 会原样返回两者。捕获流量里的 Cookie、`Authorization` 请求头和令牌都会进入模型上下文，以及你的 Claude Code 环境保留的任何对话记录或日志。`findings get` 返回的已存证据也可能含同样内容，发现项元数据与事件日志同样可能带敏感信息。`recon list` 包含 URL、原始 URL 写法与证据位置，即使没有捕获正文，也可能暴露路径或查询参数值。Sniper 不做任何脱敏；技能只要求 Agent 概括内容，不要直接粘贴。哪些记录允许 Agent 打开，由你决定。
 
-除非显式传入 `--session-id`，Agent 看不到其他会话的流量，也看不到桌面窗口。它能看到当前会话的 Replay 工作区：`replay list` 会返回所有标签页的请求文本与发送历史。唯一被掩码返回的只有已配置的 OAST token（显示为 `********`）。
+Agent 看不到桌面窗口；除非传入 `--session-id`，也看不到其他会话的流量。它能看到当前会话的 Replay 工作区：`replay list` 会返回所有标签页的请求文本与发送历史。唯一被掩码返回的只有已配置的 OAST token（显示为 `********`）。
 
 ## 故障排查
 

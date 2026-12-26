@@ -448,7 +448,7 @@ HTTP history does not record them. Scripts never run.
 
 ## Findings in the history
 
-With **Findings** on in HTTP (or **Mark in HTTP** in Findings), requests with a
+With **⋯ ▸ Mark findings** on in HTTP (or **Mark in HTTP** in Findings), requests with a
 finding get a severity badge in Notes, a row tint (Settings ▸ Display) that the
 colour filter can gather, and the highlighted evidence. A note or colour tag you
 set takes precedence.

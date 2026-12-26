@@ -69,7 +69,7 @@ sniper-cli --output compact scope set-scope --pattern '*.example.com' --yes
 - **被动扫描器变更**（`scanner config set-enabled`、`scanner builtin set-enabled`、`scanner custom create`、`update`、`delete`）不会发出网络流量。写冲突不会自动重试，重试前先重读配置。见 [被动扫描器 CLI 契约](../../integrations/passive-scanner.md)。
 - **Recon 端点发现**（`recon start`）会爬取已授权目标或查询外部历史服务。先用 `--dry-run` 预览，确认准确的目标、数据源和正数配额后再以 `--yes` 启动。每条 Recon 命令都需要显式指定会话 UUID。查询外部历史与发起新的 urlscan 扫描各自需要单独的信息披露确认。CLI 超时不会取消任务，Stop 也无法撤销已被远端接收的扫描。操作前请先阅读 [Recon CLI 契约](../../integrations/recon.md#cli-and-operator-skill)。
 - **Nuclei 模板**：`templates library download` 会连接 GitHub，执行前应先询问。`templates passive set-enabled` 不发送流量。`templates scan start` 会向 Scope 内的目标发送所选模板的请求；应先运行 `templates scan preview`，经确认后用 `--yes` 启动，再用 `templates scan get` 跟进结果。见 [模板契约](../../integrations/nuclei-templates.md)。
-- **Socket 对端地址捕获**（`capture http upstream-peer set`）默认关闭。关闭后，已记录的对端信息仍保留在会话文件、导出结果与完整 JSON 记录中。对端可能是代理、CDN 或共享出口，并不能说明源站归属。操作前请先阅读 [捕获、隐私与恢复契约](../../integrations/observed-socket-peer.md)。
+- **Socket 对端地址捕获**（`capture http upstream-peer set`）默认关闭。关闭后，已记录的对端信息仍保留在会话文件、导出结果与完整 JSON 记录中。对端可能是代理、CDN 或共享端点，并不能说明源站归属。操作前请先阅读 [捕获、隐私与恢复契约](../../integrations/observed-socket-peer.md)。
 
 ## Codex 能看到什么
 

@@ -182,7 +182,7 @@ El navegador recibe:
 - El proxy y la CA raíz de Sniper solo para ese proceso del navegador, sin
   añadir nada al sistema operativo ni a ningún almacén de certificados.
 - Loopback a través del proxy, para que una aplicación local aparezca en el
-  historial. Chromium envía `localhost` y `127.0.0.1` en directo por defecto.
+  historial. Por defecto, Chromium conecta con `localhost` y `127.0.0.1` directamente, sin el proxy.
 - Su propio perfil, separado de tu perfil habitual. `--fresh` usa un perfil
   temporal que se borra al cerrar el navegador. En macOS, cerrar la última
   ventana no sale de la aplicación.
@@ -269,10 +269,11 @@ console.log(String(await page.snapshot()));
 Con `aside-cli`, controla Aside mediante `aside repl '<code>'` con pasos
 deterministas, no a través de su asistente (`aside "<task>"`, `aside exec`). El
 comando `aside` controla la instancia de Aside que esté abierta, así que cierra
-antes cualquier otro Aside o no se capturará nada. Sniper envía en directo el
-daemon compartido de Aside (`127.0.0.1:21420`) para mantener su tráfico de
-cuenta y gestor de contraseñas fuera del historial. En el primer arranque de un
-perfil Aside no muestra la página solicitada; abrirlo de nuevo sí la muestra.
+antes cualquier otro Aside o no se capturará nada. El tráfico hacia el daemon
+compartido de Aside (`127.0.0.1:21420`) va directo, sin pasar por el proxy, para
+mantener su cuenta y su gestor de contraseñas fuera del historial. En el primer
+arranque de un perfil Aside no muestra la página solicitada; abrirlo de nuevo sí
+la muestra.
 
 Con `browseros-mcp`, abre con `--agent` y conecta un cliente MCP (Streamable
 HTTP) a `control.endpoint`. Sin `--agent` el servidor queda apagado. Con él, el
@@ -481,7 +482,7 @@ scripts nunca se ejecutan.
 <a id="findings-in-the-history"></a>
 ## Hallazgos en el historial
 
-Con **Findings** activado en HTTP (o **Mark in HTTP** en Findings), las
+Con **⋯ ▸ Mark findings** activado en HTTP (o **Mark in HTTP** en Findings), las
 peticiones con algún hallazgo muestran una insignia de severidad en Notes, un
 tinte de fila (Settings ▸ Display) que el filtro de color puede agrupar y la
 evidencia resaltada. Una nota o etiqueta de color que pongas tú tiene prioridad.
@@ -982,7 +983,7 @@ así que no edites estos archivos mientras Sniper esté en ejecución.
 
 ## Qué devuelve la CLI
 
-Las capturas se guardan tal como se enviaron y nada las redacta.
+Las capturas se guardan tal como se enviaron y nada oculta sus datos sensibles.
 `capture http get` devuelve cookies, cabeceras `Authorization` y cuerpos de
 petición a cualquier destino al que redirijas su salida: un archivo de log, un
 fragmento pegado o un agente de programación. Tú decides qué sale de tu máquina.
@@ -1013,7 +1014,7 @@ ser la que iniciaste. Pasa `--api` cuando haya más de una instancia en marcha.
   problemas específicos de HTTP/2 de un navegador.
 - `sniper-cli manifest` lista todo lo que cubre la CLI. El filtro de historial
   por Scope y la pestaña Tools no están ahí.
-- Los hallazgos vienen de un análisis pasivo del tráfico que ya circuló; nada
+- Los hallazgos del análisis pasivo vienen del tráfico que ya circuló; nada
   rastrea ni sondea un objetivo por su cuenta. Cada problema se lista una vez
   por host, endpoint o valor, y enlaza a la primera petición donde apareció.
 

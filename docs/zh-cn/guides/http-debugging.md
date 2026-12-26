@@ -272,7 +272,7 @@ HTTP 历史、Replay 和 Fuzzer 结果中的 **Render** 标签页会在沙盒 if
 <a id="findings-in-the-history"></a>
 ## 在历史记录中查看 Findings
 
-在 HTTP 视图打开 **Findings**（或在 Findings 中打开 **Mark in HTTP**）后，带发现项的请求会在 Notes 列显示严重级别徽章、套用行底色（可在 Settings ▸ Display 调整，且支持按颜色筛选），并高亮证据。你自己设置的备注或颜色标签优先级更高。
+在 HTTP 视图打开 **⋯ ▸ Mark findings**（或在 Findings 中打开 **Mark in HTTP**）后，带发现项的请求会在 Notes 列显示严重级别徽章、套用行底色（可在 Settings ▸ Display 调整，且支持按颜色筛选），并高亮证据。你自己设置的备注或颜色标签优先级更高。
 
 在 Findings 列表中，同一主机上的同一问题只占一行，无论在多少个路径上发现；`×42` 表示数量。点击这个数字，或在选中的行上按 `→`，可在下方展开各条，按 `←` 收起。代表这一行的是其中最严重的一条，严重级别相同时取最新的。Agent 或你自己添加的发现项不会合并。
 
@@ -354,7 +354,7 @@ printf 'GET /api/orders?status=closed HTTP/1.1\r\nhost: 127.0.0.1:18911\r\naccep
 
 通过 `--request-file` 或 `--stdin` 读入的请求本身不含协议方案（scheme）。此时传入 `--scheme`，或给 `--host` 传入带协议的 URL，只是补全协议而非覆盖目标。两者都不传时，无论端口是多少，都使用 HTTPS。只要 `--host` 和 `--port` 与请求中的 `Host:` 头一致，这类请求就可以通过明文 HTTP 发往 `127.0.0.1`。
 
-在 `replay open` 和 `replay update` 中使用 `--label` 可以给标签页命名，方便连续发送多个测试请求的 Agent 标注每条请求的用途：`replay update --tab-id <tab-id> --label "closed orders" --yes`。传入 `--label ""` 清除名称。仅修改标签名的操作也适用于已保存的 WebSocket 标签页，不会发送请求。标签名会折叠连续空白并限制在 80 个字符以内。将 `--label` 与请求正文或目标参数合用时，目标必须是 HTTP 标签页。
+在 `replay open` 和 `replay update` 中使用 `--label` 可以给标签页命名，方便连续发送多个测试请求的 Agent 标注每条请求的用途：`replay update --tab-id <tab-id> --label "closed orders" --yes`。传入 `--label ""` 清除名称。仅修改标签名的操作也适用于已保存的 WebSocket 标签页，不会发送请求。标签名会折叠连续空白并限制在 80 个字符以内。将 `--label` 与修改请求或目标的参数合用时，标签页必须是 HTTP 标签页。
 
 同样的命令加上 `--group` 会把标签页放进该名称的分组，名称不存在时会新建分组：`replay open --request-file login.txt --group "login" --yes`。传入 `--group ""` 会把标签页移出分组。仅支持 HTTP 标签页。在应用中，右键点击标签页即可移入分组，也可以直接拖进去；点击分组名可折叠。用 Cmd+点击（Windows 和 Linux 为 Ctrl+点击）或 Shift+点击可选中多个标签页一起移动。
 

@@ -107,7 +107,7 @@ En lugar de `--api`, la CLI acepta `SNIPER_API_ADDR=http://127.0.0.1:18927` o
 `SNIPER_DATA_DIR=/tmp/sniper-doc-harness`, con lo que localiza la instancia en
 ejecución.
 
-## Límites de datos
+## Qué datos salen y adónde van
 
 `capture http list` solo devuelve metadatos: método, host, ruta, estado,
 tamaños, duración y tipo MIME. `capture http get` devuelve el registro completo:
@@ -122,8 +122,8 @@ borrado del directorio de datos las elimine.
 
 El operador es responsable de:
 
-- fijar el Scope, y bloquear lo que queda fuera cuando no se pueda llegar a otro
-  host
+- fijar el Scope, y bloquear lo que queda fuera cuando no esté permitido
+  contactar con ningún otro host
 - decidir si un agente tiene acceso solo a `list` o también a `get`
 - mantener el directorio de datos fuera de almacenamiento compartido
 - revisar los planes de `--dry-run` antes de aplicar `--yes`
@@ -140,7 +140,7 @@ solo uso que Sniper imprime al arrancar.
   peticiones en tu cliente o servidor es más directo y no requiere una CA.
 - Quieres respuestas fijas en vez de observar tráfico real. Un servidor stub o
   una grabación (cassette) da determinismo; Sniper registra la realidad y no la
-  simula por ti.
+  reproduce por ti.
 - Solo necesitas las llamadas a LLM. Los SDK de proveedores y los gateways ya
   registran peticiones y respuestas con conteo de tokens.
 - El tráfico no es HTTP ni WebSocket. Sniper también retransmite otro TCP y UDP

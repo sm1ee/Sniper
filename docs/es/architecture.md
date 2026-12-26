@@ -100,7 +100,7 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   recibe el dueño, y no lo que respondió la escritura, indica si tuvo efecto.
 - `src/access/around.rs`, `web/around.js`: Try ways around. Un GET rechazado
   sale con su ruta escrita de otras formas, y también una ruta que no existe:
-  solo hay un paso si las dos reciben respuestas distintas.
+  la forma solo cuenta como vía de paso si las dos reciben respuestas distintas.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Cada valor de una
   petición sale con un signo y con dos. Solo lo que lee el signo como algo más
   que texto responde al primero de otra forma que al segundo.
@@ -119,8 +119,8 @@ instalación en una carpeta de aplicación de solo lectura siga funcionando.
   Sniper. El proxy le entrega los túneles CONNECT que no llevan HTTP,
   descifrados si van en TLS, y los túneles passthrough (`serve_connect_tunnel`
   en `src/proxy.rs`). Registra las lecturas de cada dirección con vistas previas
-  acotadas, retiene rangos de lectura para Intercept, reenvía conversaciones y
-  guarda un registro por conexión en `tcp-history/` de la sesión.
+  acotadas, retiene rangos de lectura para Intercept, repite una conversación en
+  Replay y guarda un registro por conexión en `tcp-history/` de la sesión.
 - `src/agent.rs`, `src/agent/` y `web/agent.js`: el agente junto a la sesión.
   Sniper ejecuta el Claude Code, Codex, OMP u OpenCode instalado con sus propias
   herramientas desactivadas; el agente llega a Sniper por `sniper-cli mcp`, con
@@ -213,9 +213,9 @@ probar primero esa sesión, salvo que entretanto se haya activado otra.
 El historial de escritorio añade `search_headers=true` a sus lecturas de página,
 de modo que las búsquedas rápidas y avanzadas también encuentran nombres y
 valores completos de cabeceras de petición y respuesta. Una coincidencia nunca
-cruza el límite entre metadatos y cabeceras. La búsqueda normal en cabeceras
-ignora mayúsculas y minúsculas ASCII salvo que esté activa la coincidencia
-exacta. El almacén guarda en caché una cadena de cabeceras con mayúsculas
+cruza el límite entre metadatos y cabeceras. La búsqueda normal en cabeceras no
+distingue mayúsculas y minúsculas ASCII salvo que esté activo **Case
+sensitive**. El almacén guarda en caché una cadena de cabeceras con mayúsculas
 originales y otra plegada a minúsculas ASCII por registro, sin cargar cuerpos,
 con un coste en memoria y carga útil proporcional al tamaño de las cabeceras.
 Las páginas de UI y los resúmenes en vivo transportan ese texto. El flujo de

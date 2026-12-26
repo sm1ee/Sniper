@@ -37,8 +37,8 @@ dirección:
 export SNIPER_API_ADDR=http://127.0.0.1:23001
 ```
 
-La CLI no recurre a la detección automática si ya fijaste una dirección. Si lo
-que escucha allí no es Sniper, el comando falla con `API_UNAVAILABLE` y código
+La CLI no recurre a la detección automática si ya fijaste una dirección. Si en
+esa dirección no hay un Sniper, el comando falla con `API_UNAVAILABLE` y código
 de salida `6`.
 
 Códigos de salida: `0` éxito, `1` error de CLI, `2` entrada inválida, `5` error
@@ -148,7 +148,7 @@ cuerpo. `findings get` devuelve evidencia almacenada que puede contener los
 mismos valores; los metadatos de hallazgos y los mensajes del registro de
 eventos también pueden ser sensibles. `recon list` incluye URLs, grafías
 originales de URLs y ubicaciones de evidencia, lo que puede exponer rutas o
-parámetros de consulta incluso sin cuerpos capturados. Nada se redacta. Lo que
+parámetros de consulta incluso sin cuerpos capturados. Sniper no oculta nada de esto. Lo que
 lee Codex va al proveedor del modelo y puede acabar en una transcripción o en
 un archivo de sesión en disco. La skill le pide resumir respuestas sensibles en
 lugar de pegarlas, pero sigue leyéndolas.
