@@ -2699,6 +2699,47 @@ async fn an_address_finds_its_requests_however_it_is_written() {
     }
 }
 
+// Each map reads bodies for a second at most and says how many are left. The
+// agent took the first one, and could not tell that products were missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_map_is_read_until_its_bodies_are_in_it() {
+    let mut fixture = Fixture::start().await;
+    fixture.row("https", "example.com", "/orders").await;
+    // The last goes first, and a map that is refused has none.
+    let left = Arc::new(Mutex::new(vec![Some(40_u32), Some(900)]));
+    let waiting = left.clone();
+    let slow = axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let is_map = request.uri().path() == "/api/target/service-map";
+            let left = is_map.then(|| waiting.lock().unwrap().pop()).flatten();
+            async move {
+                let mut response = next.run(request).await;
+                if left == Some(None) {
+                    *response.status_mut() = axum::http::StatusCode::TOO_MANY_REQUESTS;
+                } else if let Some(Some(left)) = left {
+                    let name = "x-sniper-service-map-waiting";
+                    response.headers_mut().insert(name, left.into());
+                }
+                response
+            }
+        },
+    );
+    let app = sniper::api::router(fixture.state.clone()).layer(slow);
+    let (api, server) = serve(app).await;
+    fixture.api = format!("http://{api}");
+    let (tools, _messages) = fixture.agent();
+    let map = tools.call("service_map", json!({})).await.unwrap();
+    assert!(left.lock().unwrap().is_empty());
+    assert!(map.contains("/orders"), "{map}");
+    assert!(!map.contains("not read yet"), "{map}");
+
+    *left.lock().unwrap() = vec![None, Some(40), Some(900)];
+    let map = tools.call("service_map", json!({})).await.unwrap();
+    assert!(map.contains("/orders"), "{map}");
+    assert!(map.contains("Bodies that are not read yet: 40."), "{map}");
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_map_says_what_its_limits_left_out() {
     let fixture = Fixture::start().await;

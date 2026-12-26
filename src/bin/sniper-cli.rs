@@ -14906,6 +14906,25 @@ async fn read_service_map_body_references(
     Ok(result)
 }
 
+/// Asks for a map until it has read every body, and says how many are left when
+/// that takes too long.
+async fn read_service_map_to_its_end(
+    api: &ApiClient,
+    client: &reqwest::Client,
+    path: &str,
+    catalog_version: Option<u32>,
+) -> Result<(ServiceMap, usize)> {
+    let read = || service_map_get_and_waiting(api, client, path, catalog_version);
+    let began = std::time::Instant::now();
+    let (mut result, mut waiting) = read().await?;
+    while waiting > 0 && began.elapsed() < SERVICE_MAP_READS_FOR {
+        // What was read is a map all the same.
+        let Ok(next) = read().await else { break };
+        (result, waiting) = next;
+    }
+    Ok((result, waiting))
+}
+
 async fn read_service_map(api: &ApiClient, args: &ServiceMapArgs) -> Result<ServiceMap> {
     let client = service_map_read_client()?;
     let session_id = if let Some(session_id) = args.session_id {
@@ -14918,21 +14937,9 @@ async fn read_service_map(api: &ApiClient, args: &ServiceMapArgs) -> Result<Serv
     };
     let path = service_map_path(args, Some(session_id));
     let catalog = Some(args.technology_catalog_version);
-    let read = || service_map_get_and_waiting::<ServiceMap>(api, &client, &path, catalog);
-    let began = std::time::Instant::now();
-    let (mut result, mut waiting) = read().await?;
-    while waiting > 0 {
-        let next = if began.elapsed() < SERVICE_MAP_READS_FOR {
-            read().await.ok()
-        } else {
-            None
-        };
-        // What was read is a map all the same.
-        let Some(next) = next else {
-            eprintln!("Warning: Bodies that are not read yet: {waiting}. Products and their versions can be missing; run this again for the rest.");
-            break;
-        };
-        (result, waiting) = next;
+    let (result, waiting) = read_service_map_to_its_end(api, &client, &path, catalog).await?;
+    if waiting > 0 {
+        eprintln!("Warning: Bodies that are not read yet: {waiting}. Products and their versions can be missing; run this again for the rest.");
     }
     validate_service_map_response(&result, args, session_id)?;
     warn_legacy_service_map_catalog(result.technology_catalog_version);

@@ -1485,16 +1485,17 @@ impl Tools {
         Ok(shown.collect())
     }
 
-    async fn map(&self, origin: Option<String>) -> Result<ServiceMap> {
+    /// Also says how many bodies the map has yet to read.
+    async fn map(&self, origin: Option<String>) -> Result<(ServiceMap, usize)> {
         let mut query = vec![("all_rows".to_string(), "true".to_string())];
         query.extend(origin.map(|origin| ("origin".to_string(), origin)));
         let path = format!("/api/target/service-map?{}", encode_query(query));
-        self.get(&session_query_path(&path, Some(self.session)))
-            .await
+        let path = session_query_path(&path, Some(self.session));
+        read_service_map_to_its_end(&self.api, &self.api.long_client, &path, None).await
     }
 
     async fn service_map(&self, read: ServiceMapRead) -> Result<String> {
-        let map = match &read.origin {
+        let (map, waiting) = match &read.origin {
             None => self.map(None).await?,
             Some(asked) => {
                 // The server takes an origin in one spelling, with no default
@@ -1503,9 +1504,9 @@ impl Tools {
                     Some(origin) => Some(self.map(Some(origin)).await?),
                     None => None,
                 };
-                match map.filter(|map| !map.origins.is_empty()) {
+                match map.filter(|(map, _)| !map.origins.is_empty()) {
                     Some(map) => map,
-                    None => bail!(no_origin_text(asked, self.map(None).await?.origins)),
+                    None => bail!(no_origin_text(asked, self.map(None).await?.0.origins)),
                 }
             }
         };
@@ -1527,7 +1528,12 @@ impl Tools {
         }
         self.step("Read the service map", None, None).await;
         let named = not_called_text(&named, whole) + &not_loaded_text(&named);
-        Ok(map_text(&map, &runtime, whole) + &named)
+        // First, as a long answer is cut at its end.
+        let missing = match waiting {
+            0 => String::new(),
+            _ => format!("Bodies that are not read yet: {waiting}. Products and their versions can be missing; read the map again for the rest.\n"),
+        };
+        Ok(missing + &map_text(&map, &runtime, whole) + &named)
     }
 
     async fn findings_read(&self, read: FindingsRead) -> Result<String> {
