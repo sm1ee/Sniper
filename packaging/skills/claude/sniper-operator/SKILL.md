@@ -48,6 +48,7 @@ For a browser that sends its traffic through Sniper, run `sniper-cli capture bro
 - `access around --request <id or number>` tells whether a GET or HEAD that got 401 or 403 is refused only by a proxy in front. It writes the path in up to 24 other ways, with the same sign-in and host, and sends at most 52 requests one after the other. `--dry-run` counts them. Run it with `--yes` on an authorized target only. `says` is the result; in `answers`, `came` is `same_as` (what another sign-in was given), `got_through`, `any_path` (a path that does not exist gets the same: no way through) or `unclear` (with `why`). Read the response of a `got_through` before you report it.
 - `findings report <id>...` prints findings as Markdown for a bug report: what is wrong, the raw request, the part of the response that shows it. Values that sign in are replaced with `[hidden]`, other captured data is not: read it before it goes to somebody.
 - `findings check-inputs --request <id or number>` tells which value of a request the server takes for more than text: it sends a quote and two of it, a sum, a comment, `../` and the like in each value, and writes a finding only for one that reacts in the same way each time. At most 16 requests for a value and 3 more. `--dry-run` names the values and counts them. Run it with `--yes` on an authorized target only. A POST, PUT, PATCH or DELETE can change data each time, so it needs `--can-change`: ask the user first. `says` is the result; `came` of a value is `reacts` (read its `finding` before you report it), `nothing` or `unclear`.
+- `findings guess-parameters --request <id or number>` looks for parameters that a GET or HEAD takes and nothing shows, such as `debug` or `include_deleted`: names of the session and a list, many in one request with random values. `--in headers` guesses headers instead. `--dry-run` counts the requests. Run it with `--yes` on an authorized target only. `says` is the result; `came` of a name in `values` is `changes`, `comes_back` (its value stands in the answer, a lead for XSS) or `unclear`, and `request` is its row. `finding` lists them all.
 - `findings retest` sends the requests of a finding again and says whether it is still there, for a finding of the panel's agent that has a control request. One that can change something, such as a POST, needs `--once` and goes out once: ask the user first.
 
 ## Fuzzer runs
@@ -305,6 +306,8 @@ sniper-cli findings report <uuid>
 sniper-cli findings retest --id <uuid> --dry-run
 sniper-cli --output compact findings check-inputs --request <request> --dry-run
 sniper-cli --output compact findings check-inputs --request <request> --yes
+sniper-cli --output compact findings guess-parameters --request <request> --dry-run
+sniper-cli --output compact findings guess-parameters --request <request> --yes
 sniper-cli findings hide --id <uuid> --dry-run
 sniper-cli --output compact findings list --hidden
 sniper-cli fuzzer set-template --transaction-id <uuid> --dry-run

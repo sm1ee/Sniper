@@ -174,8 +174,8 @@ with `--async`). Do not send it again for that.
 
 ## Findings and the event log
 
-The `findings` and `event-log` commands but `findings retest`, `check-inputs`, `hide`
-and `unhide` are reads and need no `--yes`. They read the active session, or another one with
+The `findings` and `event-log` commands but `findings retest`, `check-inputs`,
+`guess-parameters`, `hide` and `unhide` are reads and need no `--yes`. They read the active session, or another one with
 `--session-id <uuid>` without switching to it; `call` returns the ID it used in `meta.session_id`. Lists return the
 newest 100 entries by default, `--limit` must be positive, and there is no
 paging. `findings get` returns evidence as captured, unredacted, so review it
@@ -195,6 +195,11 @@ change something, such as a POST, needs `--once` and is sent once.
 [menu of a request](http-debugging.md#checking-the-values-of-a-request). `says` is the
 result, and each of `values` has `came`: `reacts`, with the `finding` it wrote,
 `nothing` or `unclear`. One that can change data, such as a POST, needs `--can-change`.
+
+`findings guess-parameters --request <id or number>` is **Guess parameters…** in the
+[same menu](http-debugging.md#guessing-parameters), for a GET or HEAD. `--in headers`
+guesses headers. `values` has the names that did something, and `came` is `changes`,
+`comes_back` or `unclear`. `finding` is the one that lists them.
 
 `findings hide` takes a finding out of the list and the count, and no rescan brings
 it back. `findings list --hidden` lists those, and `findings unhide` puts one back.

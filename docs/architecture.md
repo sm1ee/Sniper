@@ -98,6 +98,9 @@ works.
 - `src/access/inputs.rs`, `web/inputs.js`: Check inputs. Each value of a request
   goes out with one sign and with two of it. Only what reads the sign as more than
   text answers the first in another way than the second.
+- `src/access/params.rs`: Guess parameters, in the dialog of Check inputs. Many names
+  go out in one request, and a group that is answered in another way is halved until
+  one is left. A made-up name beside it shows that any name does not do the same.
 - `src/at_once.rs`, `web/at-once.js`: Replay's Send at once. Each request goes
   out as Replay sends it, and a hook in the vendored reqwest keeps its end back
   until the others are there.

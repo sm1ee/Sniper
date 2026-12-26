@@ -866,6 +866,41 @@ sniper-cli findings check-inputs --request 12 --yes
 sniper-cli findings check-inputs --request 14 --can-change --yes
 ```
 
+### Guessing parameters
+
+An endpoint can take parameters that no page, script or answer shows, such as `debug` or
+`include_deleted`. Right-click a GET or HEAD in HTTP history and choose **Guess
+parameters…** to look for them. Choose **Query** or **Headers**: the dialog says how many
+names go out, and in how many requests. The host has to be in Scope.
+
+For **Query** the names of this session go first: parameters that other endpoints of the
+site take, and fields of its JSON answers. Then come some 1,400 that apps often have.
+**Headers** has some 100 that servers and frameworks read, such as `X-Forwarded-Host`.
+Names that sign in are left out, and so are those that say what to do, such as `delete`.
+
+Many names go out in one request, each with a random value such as
+`7-k3f0a9c41b7d2e85`. Where the answer is another one, Sniper halves the group until one
+name is left. That name has to do the same three times, with a made-up name beside it
+that does nothing. The dialog then says one of two things:
+
+- `include_deleted changes the answer`
+- `lang comes back in the page`: its value stands there, so look at how it is escaped
+
+A line opens the request in HTTP history. **Findings** has one Info finding for the
+endpoint with all the names, and a later run replaces it. When nothing is found, nothing
+is written. A page that changes by itself is compared by its status alone, and the result
+says so. Where a server refuses each name that it does not know, nothing can be found.
+
+A request for **Headers** has a random name in its address, so no cache keeps the answer
+for others. A 429 or 503 ends the run, and so do three requests in a row without an
+answer. **Stop** ends it too.
+
+```bash
+sniper-cli findings guess-parameters --request 12 --dry-run
+sniper-cli findings guess-parameters --request 12 --yes
+sniper-cli findings guess-parameters --request 12 --in headers --yes
+```
+
 ### Finding the request that caused a callback
 
 While OAST is on (**Capture ▸ Settings ▸ OAST**), right-click the request in Replay
